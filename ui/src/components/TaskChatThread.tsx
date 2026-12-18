@@ -3685,7 +3685,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         historyVisible={historyRevealed}
                         onboardingWelcomeAnimation={props.onboardingWelcomeAnimation}
                         scrollingHistory={scrollingHistory}
-                        taskTranscript={!conversationMode}
+                        transcriptKind={conversationMode ? "agent" : "task"}
+                        entryFocusBlocked={Boolean(composerTakeover || composerPause || props.onboardingWelcomeAnimation)}
                         attachments={attachments}
                         header={<>{threadHeaderWithBlockers}{!issueBrief ? historyControl : null}<CoordinatorChatQuestionStatus query={pendingQuestions} /><CoordinatorChatReceiptStatus query={decisionReceipts} scroll={!!scrollingHistory} /><CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} /></>}
                         renderInteraction={renderInteraction}

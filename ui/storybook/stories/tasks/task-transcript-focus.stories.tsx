@@ -30,7 +30,7 @@ function TaskTranscriptFocus() {
           <div className="flex min-h-0 flex-1 flex-col" data-task-chat-shell="" data-testid="task-chat-thread">
             <TaskChatThreadView
               items={items}
-              taskTranscript
+              transcriptKind="task"
               renderMessageActions={item => item.id === "sample-23"
                 ? <Button variant="outline" size="sm" onClick={() => setReviewed(value => !value)}>Toggle review</Button>
                 : null}

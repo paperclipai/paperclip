@@ -1,3 +1,4 @@
+import { TranscriptEntryFocusProvider } from "@/components/task-chat/TranscriptEntryFocus";
 import { AnnouncementVisitProvider } from "./context/AnnouncementVisitContext";
 import { useCoordinatorWorkspaceEnabled } from "./hooks/useCoordinatorWorkspaceEnabled";
 import { AgentChats } from "./pages/AgentChats";
@@ -971,7 +972,9 @@ export function App() {
     <AnnouncementVisitProvider userId={userId}>
       <ConnectionStatusBanner />
       <PageLoadTracker routes={routeTree} />
-      <Suspense fallback={<PaperclipLoading />}><Routes>{routeTree}</Routes></Suspense>
+      <TranscriptEntryFocusProvider pathname={pathname}>
+        <Suspense fallback={<PaperclipLoading />}><Routes>{routeTree}</Routes></Suspense>
+      </TranscriptEntryFocusProvider>
       <OnboardingWizardVariant />
     </AnnouncementVisitProvider>
   );

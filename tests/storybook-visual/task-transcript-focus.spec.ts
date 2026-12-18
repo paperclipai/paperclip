@@ -5,6 +5,19 @@ test("the task transcript scrolls from keyboard focus or a plain message click",
   const region = page.getByRole("region", { name: "Task conversation messages" });
   const position = () => region.evaluate(node => node.scrollTop);
   const maximum = () => region.evaluate(node => node.scrollHeight - node.clientHeight);
+  const pressScrollKey = async (key: string) => {
+    const settled = region.evaluate(node => new Promise<void>(resolve => {
+      const timeout = window.setTimeout(finish, 500);
+      function finish() {
+        window.clearTimeout(timeout);
+        node.removeEventListener("scrollend", finish);
+        resolve();
+      }
+      node.addEventListener("scrollend", finish, { once: true });
+    }));
+    await page.keyboard.press(key);
+    await settled;
+  };
   await expect(region).toBeVisible();
   await expect.poll(maximum).toBeGreaterThan(0);
   await expect.poll(position).toBe(await maximum());
@@ -17,17 +30,19 @@ test("the task transcript scrolls from keyboard focus or a plain message click",
 
   for (const key of ["ArrowUp", "PageUp"]) {
     const before = await position();
-    await page.keyboard.press(key);
+    await pressScrollKey(key);
     await expect.poll(position).toBeLessThan(before);
   }
-  await page.keyboard.press("Home");
+  await expect(region).toHaveCSS("outline-style", "solid");
+  await expect(region).toHaveCSS("outline-offset", "-2px");
+  await pressScrollKey("Home");
   await expect.poll(position).toBe(0);
   for (const key of ["ArrowDown", "PageDown"]) {
     const before = await position();
-    await page.keyboard.press(key);
+    await pressScrollKey(key);
     await expect.poll(position).toBeGreaterThan(before);
   }
-  await page.keyboard.press("End");
+  await pressScrollKey("End");
   await expect.poll(position).toBe(await maximum());
 
   const message = region.getByText(/The final review is ready/);
@@ -38,10 +53,12 @@ test("the task transcript scrolls from keyboard focus or a plain message click",
   const before = await position();
   await message.click();
   await expect(region).toBeFocused();
+  await expect(region).toHaveCSS("outline-style", "none");
   await expect.poll(position).toBe(before);
-  await page.keyboard.press("PageUp");
+  await pressScrollKey("PageUp");
   await expect.poll(position).toBeLessThan(before);
-  await page.keyboard.press("End");
+  await expect(region).toHaveCSS("outline-style", "none");
+  await pressScrollKey("End");
   await expect.poll(position).toBe(await maximum());
 
   await message.dblclick();

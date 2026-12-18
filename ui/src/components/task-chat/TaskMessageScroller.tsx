@@ -5,7 +5,7 @@ import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { ArrowDown } from "lucide-react";
 import { parseCssTimeMs } from "./motion-tokens";
 import { taskChatHashAnchor, useTaskChatScrollNavigation } from "./scroll-navigation";
-import { focusTaskListEntry } from "./task-list-entry-focus";
+import { useTranscriptEntryFocus } from "./TranscriptEntryFocus";
 
 const PIN_THRESHOLD_PX = 48;
 const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"]);
@@ -40,7 +40,8 @@ export interface ScrollingHistory {
 
 interface TaskMessageScrollerProps {
   scrollingHistory?: ScrollingHistory;
-  taskTranscript?: boolean;
+  transcriptKind?: "task" | "agent";
+  entryFocusBlocked?: boolean;
   children: ReactNode;
   /** Value that changes whenever content that could grow the thread updates. */
   contentKey: unknown;
@@ -63,9 +64,11 @@ interface TaskMessageScrollerProps {
  * the glide cancels it and treats the user as unpinned. Content-driven follow
  * while pinned stays instant, so no reflow/jump happens during streaming.
  */
-export function TaskMessageScroller({ children, contentKey, className, scrollingHistory, taskTranscript = false }: TaskMessageScrollerProps) {
+export function TaskMessageScroller({ children, contentKey, className, scrollingHistory, transcriptKind, entryFocusBlocked = false }: TaskMessageScrollerProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const navigation = useTaskChatScrollNavigation();
+  const detailEntry = useTranscriptEntryFocus();
+  const keyboardTranscript = transcriptKind !== undefined;
   const initialPositionApplied = useRef(false);
   const appliedNavigation = useRef({ key: navigation.key, hash: navigation.hash });
   const pendingHashTarget = useRef(taskChatHashAnchor(navigation.hash ?? ""));
@@ -342,21 +345,22 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
 
   useLayoutEffect(() => {
     const el = ref.current;
-    if (taskTranscript && el && el.clientHeight > 0 && navigation.ready && navigation.listEntryPath
-      && focusTaskListEntry(navigation.listEntryPath, el)) el.dataset.taskEntryFocused = "true";
-  }, [contentKey, navigation.key, navigation.listEntryPath, navigation.ready, taskTranscript]);
+    if (keyboardTranscript && el && el.clientHeight > 0 && navigation.ready && navigation.pathname) {
+      return detailEntry?.register(el, navigation.pathname, entryFocusBlocked);
+    }
+  }, [contentKey, detailEntry, entryFocusBlocked, navigation.pathname, navigation.ready, keyboardTranscript]);
 
   return (
     <div className="relative min-h-0 flex-1">
       <div
         ref={ref}
         onScroll={handleScroll}
-        onBlur={taskTranscript ? event => { delete event.currentTarget.dataset.taskEntryFocused; } : undefined}
+        onBlur={keyboardTranscript ? event => { delete event.currentTarget.dataset.silentTaskFocus; } : undefined}
         onPointerDown={() => { pendingHashTarget.current = null; }}
-        tabIndex={taskTranscript || scrollingHistory ? 0 : undefined}
-        role={taskTranscript || scrollingHistory ? "region" : undefined}
-        aria-label={taskTranscript ? "Task conversation messages" : scrollingHistory ? "Conversation messages" : undefined}
-        onClick={taskTranscript ? event => {
+        tabIndex={keyboardTranscript || scrollingHistory ? 0 : undefined}
+        role={keyboardTranscript || scrollingHistory ? "region" : undefined}
+        aria-label={transcriptKind === "task" ? "Task conversation messages" : keyboardTranscript || scrollingHistory ? "Conversation messages" : undefined}
+        onClick={keyboardTranscript ? event => {
           const { currentTarget, target } = event;
           if (event.defaultPrevented || event.detail !== 1 || event.button !== 0 ||
             event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
@@ -365,12 +369,14 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
           if (control && control !== currentTarget) return;
           const selection = currentTarget.ownerDocument.getSelection();
           if (selection && !selection.isCollapsed) return;
+          currentTarget.dataset.silentTaskFocus = "true";
           if (currentTarget.ownerDocument.activeElement !== currentTarget) {
             currentTarget.focus({ preventScroll: true });
           }
+          if (currentTarget.ownerDocument.activeElement !== currentTarget) delete currentTarget.dataset.silentTaskFocus;
         } : undefined}
         onKeyDown={event => {
-          if (taskTranscript && (event.defaultPrevented || event.target !== event.currentTarget)) return;
+          if (keyboardTranscript && (event.defaultPrevented || event.target !== event.currentTarget)) return;
           if (SCROLL_KEYS.has(event.key)) pendingHashTarget.current = null;
           if (EARLIER_HISTORY_KEYS.has(event.key) && ref.current && ref.current.scrollTop <= 192) requestEarlierHistory();
         }}
@@ -385,6 +391,8 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
         }}
         onTouchEnd={() => { touchStartY.current = null; }}
         onWheel={event => {
+          const el = event.currentTarget;
+          if (keyboardTranscript && el.ownerDocument.activeElement === el) el.dataset.silentTaskFocus = "true";
           pendingHashTarget.current = null;
           upwardIntent.current = event.deltaY < 0;
           if (event.deltaY < 0 && ref.current && ref.current.scrollTop <= 192) requestEarlierHistory();
@@ -397,7 +405,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
         // placing the scrollbar against the properties-panel boundary.
         className={cn(
           "task-chat-scroll-viewport scrollbar-while-scrolling absolute inset-y-0 left-0 overflow-y-auto",
-          taskTranscript && "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring data-[task-entry-focused=true]:outline-2 data-[task-entry-focused=true]:-outline-offset-2 data-[task-entry-focused=true]:outline-ring",
+          keyboardTranscript && "data-[silent-task-focus=true]:outline-none [:focus-visible:not([data-silent-task-focus])]:outline-2 [:focus-visible:not([data-silent-task-focus])]:-outline-offset-2 [:focus-visible:not([data-silent-task-focus])]:outline-ring",
           streamlined
             ? "-right-4 overflow-x-hidden pr-4 md:-right-6 md:pr-6"
             : "right-0",

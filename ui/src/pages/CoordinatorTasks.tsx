@@ -335,7 +335,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     message={narrowed ? "No tasks match this view" : archivedView ? "No archived tasks" : needsAttention ? "No tasks need a decision." : "No tasks in this organization"}
     action={narrowed ? "Clear filters" : needsAttention || archivedView ? undefined : "New Task"}
     onAction={narrowed ? clearFilters : () => openNewIssue()} />;
-  const issueLinkState = createIssueDetailLocationState("Tasks", `${location.pathname}${location.search}`, "issues", { focusTaskTranscriptOnOpen: true });
+  const issueLinkState = createIssueDetailLocationState("Tasks", `${location.pathname}${location.search}`, "issues");
   const retry = () => {
     update.reset();
     void (needsAttention ? attention.refetch() : tasks.refetch());

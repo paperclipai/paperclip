@@ -2,7 +2,7 @@ import { parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { type ThreadScrollAnchor, threadScrollAnchorDelta } from "./scroll-anchor";
 import { createContext, useContext } from "react";
 
-export const TaskChatScrollNavigation = createContext<{ key: string; restore: boolean; hash: string; listEntryPath?: string } | null>(null);
+export const TaskChatScrollNavigation = createContext<{ key: string; restore: boolean; hash: string; pathname?: string } | null>(null);
 export const TaskChatScrollReady = createContext(true);
 
 /** Decision links name the conversation anchor separately from the artifact. */
@@ -39,7 +39,7 @@ export function useTaskChatScrollNavigation() {
   return {
     key: navigation?.key,
     hash: navigation?.hash,
-    listEntryPath: navigation?.listEntryPath,
+    pathname: navigation?.pathname,
     ready,
     initialPosition(root: Element, viewportTop: number, scrollTop: number, options?: { restore?: boolean }): number | null {
       if (!navigation) return null;

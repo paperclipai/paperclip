@@ -929,7 +929,6 @@ function StreamlinedInbox({
         surfaceLabel,
         `${location.pathname}${location.search}${location.hash}`,
         "inbox",
-        { focusTaskTranscriptOnOpen: surfaceLabel === "Tasks" },
       ),
     [surfaceLabel, location.pathname, location.search, location.hash],
   );
