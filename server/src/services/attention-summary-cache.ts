@@ -61,8 +61,10 @@ export type InFlightSummaryEntry = {
 
 export type CompanySummaryCacheBucket = {
   generation: number;
+  refreshSeq: number;
   entries: Map<string, CachedSummaryEntry>;
   inFlight: Map<string, InFlightSummaryEntry>;
+  latestRefreshSeqByKey: Map<string, number>;
 };
 
 export type AttentionSummaryCacheStore = {
@@ -119,6 +121,7 @@ function invalidateStoreForCompany(store: AttentionSummaryCacheStore, companyId?
       bucket.generation += 1;
       bucket.entries.clear();
       bucket.inFlight.clear();
+      bucket.latestRefreshSeqByKey.clear();
     }
     store.byCompanyId.clear();
     return;
@@ -128,6 +131,7 @@ function invalidateStoreForCompany(store: AttentionSummaryCacheStore, companyId?
   bucket.generation += 1;
   bucket.entries.clear();
   bucket.inFlight.clear();
+  bucket.latestRefreshSeqByKey.clear();
 }
 
 export function invalidateAttentionSummaryCache(targetDb?: Db | object, companyId?: string): void {
@@ -188,8 +192,10 @@ function getOrCreateCompanySummaryBucket(
   }
   bucket = {
     generation: 0,
+    refreshSeq: 0,
     entries: new Map(),
     inFlight: new Map(),
+    latestRefreshSeqByKey: new Map(),
   };
   store.byCompanyId.set(companyId, bucket);
   return bucket;
@@ -307,12 +313,14 @@ function pruneCompanySummaryBucket(
       entry.globalGeneration !== store.globalGeneration
     ) {
       bucket.entries.delete(key);
+      if (!bucket.inFlight.has(key)) bucket.latestRefreshSeqByKey.delete(key);
     }
   }
   while (bucket.entries.size >= MAX_SUMMARY_ACTORS_PER_COMPANY) {
     const oldestKey = bucket.entries.keys().next().value;
     if (oldestKey === undefined) break;
     bucket.entries.delete(oldestKey);
+    if (!bucket.inFlight.has(oldestKey)) bucket.latestRefreshSeqByKey.delete(oldestKey);
   }
 }
 
@@ -340,6 +348,8 @@ export async function readAttentionSummaryWithSwr(params: {
   const startRefresh = (background: boolean): Promise<AttentionSummary> => {
     const startGlobalGeneration = store.globalGeneration;
     const startCompanyGeneration = bucket.generation;
+    const refreshSeq = (bucket.refreshSeq += 1);
+    bucket.latestRefreshSeqByKey.set(actorCacheKey, refreshSeq);
     const promise = loadColdSummary({ background }).then(
       (value) => {
         if (bucket.inFlight.get(actorCacheKey)?.promise === promise) {
@@ -348,7 +358,8 @@ export async function readAttentionSummaryWithSwr(params: {
         if (
           store.byCompanyId.get(companyId) === bucket &&
           store.globalGeneration === startGlobalGeneration &&
-          bucket.generation === startCompanyGeneration
+          bucket.generation === startCompanyGeneration &&
+          bucket.latestRefreshSeqByKey.get(actorCacheKey) === refreshSeq
         ) {
           const writeNowMs = now?.() ?? Date.now();
           const baseTimeMs = background ? writeNowMs : nowMs;
@@ -382,6 +393,7 @@ export async function readAttentionSummaryWithSwr(params: {
             store.byCompanyId.get(companyId) === bucket &&
             store.globalGeneration === startGlobalGeneration &&
             bucket.generation === startCompanyGeneration &&
+            bucket.latestRefreshSeqByKey.get(actorCacheKey) === refreshSeq &&
             currentEntry.globalGeneration === startGlobalGeneration &&
             currentEntry.companyGeneration === startCompanyGeneration
           ) {

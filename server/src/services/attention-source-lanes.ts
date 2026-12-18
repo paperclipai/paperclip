@@ -770,8 +770,10 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
     const companyPendingOrRevisionApprovalsPromise = includeAllSources
       ? loadCompanyPendingOrRevisionApprovals(readDb, companyId)
       : null;
-    if (companyAgentsPromise) void companyAgentsPromise.catch(() => undefined);
-    if (companyPendingOrRevisionApprovalsPromise) void companyPendingOrRevisionApprovalsPromise.catch(() => undefined);
+    const eagerCompanyQueries = [companyAgentsPromise, companyPendingOrRevisionApprovalsPromise].filter(
+      (query): query is NonNullable<typeof query> => query !== null,
+    );
+    for (const query of eagerCompanyQueries) void query.catch(() => undefined);
 
     const reviewAndInteractionPrePromise = loadReviewAndInteractionPreLane(
       options,
@@ -971,15 +973,21 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
       };
     });
 
-    const [hydrated, reviewAttentionByIssueId] = await Promise.all([
-      hydrationLanePromise,
-      reviewAttentionLanePromise,
-    ]);
+    try {
+      const [hydrated, reviewAttentionByIssueId] = await Promise.all([
+        hydrationLanePromise,
+        reviewAttentionLanePromise,
+      ]);
 
-    return {
-      ...hydrated,
-      reviewAttentionByIssueId,
-    };
+      return {
+        ...hydrated,
+        reviewAttentionByIssueId,
+      };
+    } finally {
+      if (eagerCompanyQueries.length > 0) {
+        await Promise.allSettled(eagerCompanyQueries);
+      }
+    }
   });
 }
 

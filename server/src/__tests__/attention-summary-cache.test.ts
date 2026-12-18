@@ -338,4 +338,71 @@ describe("attention summary SWR cache", () => {
     expect(afterStaleWindow.totalCount).toBe(3);
     expect(calls).toBe(3);
   });
+
+  it("prevents an older background refresh crossing nextSnoozeAt from overwriting a newer foreground entry", async () => {
+    const fakeDb = {};
+    const companyId = "company-swr-snooze-race";
+    let nowMs = 6_000_000;
+    const snoozeAtIso = new Date(nowMs + 10_000).toISOString();
+    const olderBgGate = deferred<AttentionSummary>();
+    let calls = 0;
+
+    const loadCold = vi.fn(async ({ background }: { background: boolean }) => {
+      calls += 1;
+      if (calls === 1) {
+        expect(background).toBe(false);
+        return makeSummary(1, snoozeAtIso);
+      }
+      if (calls === 2) {
+        expect(background).toBe(true);
+        return olderBgGate.promise;
+      }
+      expect(background).toBe(false);
+      return makeSummary(7, null);
+    });
+
+    const initial = await readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs,
+      loadColdSummary: loadCold,
+    });
+    expect(initial.totalCount).toBe(1);
+
+    nowMs += DEFAULT_ATTENTION_SUMMARY_CACHE_TTL_MS + 1_000;
+    const staleHit = await readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs,
+      loadColdSummary: loadCold,
+    });
+    expect(staleHit.totalCount).toBe(1);
+    expect(calls).toBe(2);
+
+    nowMs += 5_000;
+    const postSnoozeForeground = await readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs,
+      loadColdSummary: loadCold,
+    });
+    expect(postSnoozeForeground.totalCount).toBe(7);
+    expect(calls).toBe(3);
+
+    olderBgGate.resolve(makeSummary(1, snoozeAtIso));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const subsequent = await readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs + 100,
+      loadColdSummary: loadCold,
+    });
+    expect(subsequent.totalCount).toBe(7);
+    expect(calls).toBe(3);
+  });
 });

@@ -750,4 +750,63 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
     expect(totalStatements).toBeGreaterThan(ATTENTION_READ_CONCURRENCY);
     expect(maxActiveStatements).toBeLessThanOrEqual(ATTENTION_READ_CONCURRENCY);
   });
+
+  it("waits for eager company agent and approval queries to settle before returning on empty lanes", async () => {
+    const agentsGate = deferred<Array<Record<string, unknown>>>();
+    const approvalsGate = deferred<Array<Record<string, unknown>>>();
+    let settled = false;
+
+    const readDb = {
+      select: (fields?: Record<string, unknown>) => {
+        let promise: Promise<unknown[]> = Promise.resolve([]);
+        if (fields && "reportsTo" in fields) {
+          promise = agentsGate.promise;
+        } else if (fields && "approvalId" in fields && "issueId" in fields && "status" in fields) {
+          promise = approvalsGate.promise;
+        }
+        const builder: Record<string, unknown> = {
+          from: () => builder,
+          innerJoin: () => builder,
+          leftJoin: () => builder,
+          where: () => builder,
+          orderBy: () => builder,
+          limit: () => builder,
+          then: promise.then.bind(promise),
+          catch: promise.catch.bind(promise),
+          finally: promise.finally.bind(promise),
+        };
+        return builder;
+      },
+      selectDistinct: () => createFakeReadDb().selectDistinct(),
+    } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+
+    const runPromise = loadAttentionSourceLanes({
+      readDb,
+      companyId: "company-1",
+      readCondition: sql`true`,
+      dismissals: new Map(),
+      timing: createAttentionReadTiming(),
+      summaryOnly: true,
+      countsOnly: true,
+      includeQueues: false,
+      includeApprovals: true,
+      includeAllSources: true,
+      includeJoins: true,
+      openDecisionLimit: 50,
+    }).then((result) => {
+      settled = true;
+      return result;
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(settled).toBe(false);
+
+    agentsGate.resolve([]);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(settled).toBe(false);
+
+    approvalsGate.resolve([]);
+    await runPromise;
+    expect(settled).toBe(true);
+  });
 });
