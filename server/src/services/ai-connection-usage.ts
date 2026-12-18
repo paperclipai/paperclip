@@ -498,6 +498,15 @@ interface UsageCacheEntry {
 }
 
 /**
+ * A usage check. It returns `{ restartUnder }` instead of a result when the
+ * credential it resolved belongs to a different cache key than `key`.
+ */
+export type UsageCacheProbe = (signal: AbortSignal, key: string) => Promise<
+  { usage: AiConnectionUsage; retryAfterMs: number | null } | { restartUnder: string }
+>;
+const MAX_USAGE_CHECK_RESTARTS = 2;
+
+/**
  * One bounded cache with in-flight coalescing for provider usage checks. Both
  * the on-demand usage route and pool routing read through it, so concurrent or
  * repeated callers share one provider call, and a backed-off failure is
@@ -560,11 +569,12 @@ export function createAiConnectionUsageCache(options: { maxEntries?: number; now
      * The probe receives a signal that aborts at the deadline. It must check the
      * signal after any wait (such as credential resolution) and pass it to the
      * provider request, so an expired check never calls the provider later.
-     * An expired check never publishes its result either. When the credential
-     * changed between reading the key and the check, the probe returns the key
-     * of the credential it actually used, and the result is stored there.
+     * An expired check never publishes its result either. If the credential
+     * changed after the key was read, the probe returns `{ restartUnder }` with
+     * the key of the credential it resolved, before calling the provider; this
+     * check then stores nothing and every caller joins the check under that key.
      */
-    observe(key: string, probe: (signal: AbortSignal) => Promise<{ usage: AiConnectionUsage; retryAfterMs: number | null; key?: string }>): Promise<AiConnectionUsage> {
+    observe(key: string, probe: UsageCacheProbe, restarts = 0): Promise<AiConnectionUsage> {
       const cached = this.peek(key);
       if (cached) return Promise.resolve(cached);
       let pending = inFlight.get(key);
@@ -574,10 +584,14 @@ export function createAiConnectionUsageCache(options: { maxEntries?: number; now
         const expired = new Promise<never>((_, reject) => {
           controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
         });
-        const started: Promise<AiConnectionUsage> = Promise.race([Promise.resolve().then(() => probe(controller.signal)), expired])
-          .then(({ usage, retryAfterMs, key: checkedKey }) => {
+        const started: Promise<AiConnectionUsage> = Promise.race([Promise.resolve().then(() => probe(controller.signal, key)), expired])
+          .then((result) => {
             controller.signal.throwIfAborted();
-            return settle(checkedKey ?? key, usage, retryAfterMs);
+            if (!("restartUnder" in result)) return settle(key, result.usage, result.retryAfterMs);
+            if (result.restartUnder === key || restarts >= MAX_USAGE_CHECK_RESTARTS) {
+              throw new Error("The credential kept changing during the usage check.");
+            }
+            return this.observe(result.restartUnder, probe, restarts + 1);
           })
           .finally(() => { clearTimeout(timer); if (inFlight.get(key) === started) inFlight.delete(key); });
         // The abandoned probe may still settle later; its outcome is ignored.

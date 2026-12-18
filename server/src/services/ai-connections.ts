@@ -265,17 +265,18 @@ export function aiConnectionService(db: Db) {
       return { ...identity, ...await probeAiConnectionUsage(metadata, "") };
     }
     // Authorization above runs on every call; only the provider check is shared.
-    return aiConnectionUsageCache.observe(await usageCacheKey(companyId, row.grant), async (signal) => {
+    return aiConnectionUsageCache.observe(await usageCacheKey(companyId, row.grant), async (signal, key) => {
       const { value, secret } = await versionedCredential(row);
       // The credential wait may outlast the check's deadline; never probe after it.
       signal.throwIfAborted();
-      const { usage, retryAfterMs } = await probeAiConnectionUsageDetailed(metadata, value, { signal });
-      // The credential may have rotated after the key was read; store the result
-      // (and any backoff) under the version that was actually checked.
-      const key = secret ? aiConnectionUsageCacheKey({
+      // If the credential rotated after the key was read, check it under its own
+      // key, so its result and backoff are shared with callers already using it.
+      const resolvedKey = secret ? aiConnectionUsageCacheKey({
         companyId, grantId: row.grant.id, secretId: secret.id, secretVersion: secret.version, grantUpdatedAt: row.grant.updatedAt,
-      }) : undefined;
-      return { usage: { ...identity, ...usage }, retryAfterMs, key };
+      }) : key;
+      if (resolvedKey !== key) return { restartUnder: resolvedKey };
+      const { usage, retryAfterMs } = await probeAiConnectionUsageDetailed(metadata, value, { signal });
+      return { usage: { ...identity, ...usage }, retryAfterMs };
     });
   }
   async function accountIdentity(companyId: string, userId: string, connectionId: string, grantId?: string,
