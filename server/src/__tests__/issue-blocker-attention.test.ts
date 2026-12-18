@@ -156,6 +156,7 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     companyId: string;
     issueId: string;
     continuationPolicy?: string;
+    dismissedAt?: Date;
   }) {
     await db.insert(issueThreadInteractions).values({
       companyId: input.companyId,
@@ -164,6 +165,7 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       status: "pending",
       continuationPolicy: input.continuationPolicy ?? "wake_assignee",
       payload: { version: 1, prompt: "Proceed?" },
+      dismissedAt: input.dismissedAt ?? null,
     });
   }
 
@@ -1898,6 +1900,72 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
 
       expect(parent?.blockerAttention).toMatchObject({ state: "covered", blockingTreeLive: true });
+    });
+
+    it("does not count a dismissed pending request as a waiting path", async () => {
+      const { companyId, agentId } = await createCompany("PBH");
+      const issueId = await insertIssue({
+        companyId,
+        identifier: "PBH-1",
+        title: "Only a dismissed request remains",
+        status: "blocked",
+        assigneeAgentId: agentId,
+      });
+      await pendingInteraction({ companyId, issueId, dismissedAt: new Date() });
+
+      const issue = (await svc.list(companyId, { status: "blocked" })).find((row) => row.id === issueId);
+
+      expect(issue?.blockerAttention).toMatchObject({
+        state: "needs_attention",
+        blockingTreeLive: false,
+        terminalBlockerIssueId: issueId,
+      });
+    });
+
+    it("covers a blocked issue whose current pending request can wake its assignee", async () => {
+      const { companyId, agentId } = await createCompany("PBC");
+      const issueId = await insertIssue({
+        companyId,
+        identifier: "PBC-1",
+        title: "Waiting on a current request",
+        status: "blocked",
+        assigneeAgentId: agentId,
+      });
+      await pendingInteraction({ companyId, issueId });
+
+      const issue = (await svc.list(companyId, { status: "blocked" })).find((row) => row.id === issueId);
+
+      expect(issue?.blockerAttention).toMatchObject({ state: "covered", blockingTreeLive: true });
+    });
+
+    it("applies the same active-request rule to preloaded interaction facts", async () => {
+      const { companyId, agentId } = await createCompany("PBL");
+      const issueId = await insertIssue({
+        companyId,
+        identifier: "PBL-1",
+        title: "Preloaded request facts",
+        status: "blocked",
+        assigneeAgentId: agentId,
+      });
+      const [root] = await svc.listBlockerAttentionRoots(companyId, { status: "blocked" });
+      const preloadedWith = (active: boolean) => ({
+        preloaded: {
+          activeRuns: [],
+          activeWakes: [],
+          pendingOrRevisionApprovals: [],
+          livenessEscalationIssues: [],
+          activeRecoveryActions: [],
+          pendingInteractions: [
+            { companyId, issueId, status: "pending", continuationPolicy: "wake_assignee", active },
+          ],
+        },
+      });
+
+      const historical = await svc.listBlockerAttention(companyId, [root], db, preloadedWith(false));
+      const current = await svc.listBlockerAttention(companyId, [root], db, preloadedWith(true));
+
+      expect(historical.get(issueId)).toMatchObject({ state: "needs_attention", blockingTreeLive: false });
+      expect(current.get(issueId)).toMatchObject({ state: "covered", blockingTreeLive: true });
     });
   });
 });
