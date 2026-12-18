@@ -37,7 +37,6 @@ import { builtInAgentsApi, type BuiltInManagedResourceKind } from "../api/builtI
 import { heartbeatsApi } from "../api/heartbeats";
 import { runCancellationLabel } from "../lib/run-cancellation-label";
 import { stopFailedNativeRun } from "../lib/native-run-stop";
-import { instanceSettingsApi } from "../api/instanceSettings";
 import { ApiError } from "../api/client";
 import { activityApi } from "../api/activity";
 import { accessApi } from "../api/access";
@@ -180,6 +179,8 @@ import { AgentChip, AgentMetricTile, AgentPanel, AgentSectionHeading } from "../
 import { AgentHistoryDialog } from "./agent-detail/AgentHistoryDialog";
 import {
   OVERVIEW_RECENT_TASKS_LIMIT,
+  agentDetailBoardAccessQueryOptions,
+  agentDetailBuiltInAgentsQueryOptions,
   agentDetailCompanyAgentsQueryOptions,
   agentDetailHeartbeatsQueryOptions,
   agentOverviewActivitySummaryQueryOptions,
@@ -191,6 +192,7 @@ import {
   selectAgentOverviewRecentIssues,
   selectAgentOverviewSkillNames,
 } from "./agent-detail/overview-queries";
+import { experimentalSettingsQueryOptions } from "./records/records-queries";
 import {
   isAgentDetailReadinessGateEnabled,
   resolveAgentDetailPageContentReady,
@@ -198,6 +200,7 @@ import {
   resolvePromptsTabPageContentReady,
 } from "./agent-detail/agent-detail-readiness";
 import { usePageContentReady } from "../hooks/usePageContentReady";
+import { agentRuntimeStateQueryOptions } from "../lib/agent-runtime-state-query";
 import { countSince, formatWindowCount } from "./agent-detail/overview-counts";
 import { InlineEditor } from "../components/InlineEditor";
 import {
@@ -489,11 +492,7 @@ export function AgentDetail() {
   }, [canonicalAgentRef, navigate, prepareAgentNavigation, routeAgentRef]);
   const agentLookupRef = agent?.id ?? routeAgentRef;
   const resolvedAgentId = agent?.id ?? null;
-  const { data: boardAccess } = useQuery({
-    queryKey: queryKeys.access.currentBoardAccess,
-    queryFn: () => accessApi.getCurrentBoardAccess(),
-    enabled: !isRedirectingToDefaultTab,
-  });
+  const { data: boardAccess } = useQuery(agentDetailBoardAccessQueryOptions({ enabled: !isRedirectingToDefaultTab }));
   const canUseProviderTrace =
     boardAccess?.source === "local_implicit" ||
     boardAccess?.isInstanceAdmin === true;
@@ -503,17 +502,16 @@ export function AgentDetail() {
     ? resourceMembershipState(membershipsQuery.data, "agent", resolvedAgentId)
     : "joined";
 
-  const { data: experimentalSettings } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-    enabled: !isRedirectingToDefaultTab && !!resolvedCompanyId,
-  });
+  const { data: experimentalSettings } = useQuery(
+    experimentalSettingsQueryOptions({ enabled: !isRedirectingToDefaultTab && !!resolvedCompanyId }),
+  );
   const builtInAgentsEnabled = experimentalSettings?.enableBuiltInAgents === true;
-  const { data: builtInStates } = useQuery({
-    queryKey: queryKeys.builtInAgents.list(resolvedCompanyId!),
-    queryFn: () => builtInAgentsApi.list(resolvedCompanyId!),
-    enabled: !isRedirectingToDefaultTab && !!resolvedCompanyId && builtInAgentsEnabled,
-  });
+  const { data: builtInStates } = useQuery(
+    agentDetailBuiltInAgentsQueryOptions({
+      companyId: resolvedCompanyId,
+      enabled: !isRedirectingToDefaultTab && builtInAgentsEnabled,
+    }),
+  );
   const builtInState = builtInAgentsEnabled
     ? builtInStates?.find((entry) => entry.agentId === resolvedAgentId) ?? null
     : null;
@@ -577,11 +575,14 @@ export function AgentDetail() {
           ? "disable"
           : null;
 
-  const { data: runtimeState } = useQuery({
-    queryKey: queryKeys.agents.runtimeState(resolvedAgentId ?? routeAgentRef),
-    queryFn: () => agentsApi.runtimeState(resolvedAgentId!, resolvedCompanyId ?? undefined),
-    enabled: Boolean(resolvedAgentId) && needsOverviewData,
-  });
+  const { data: runtimeState } = useQuery(
+    agentRuntimeStateQueryOptions({
+      agentId: resolvedAgentId,
+      fallbackAgentRef: routeAgentRef,
+      companyId: resolvedCompanyId,
+      enabled: needsOverviewData,
+    }),
+  );
 
   const agentAiBinding = useMemo(
     () => aiRuntimeConnectionBindingSchema.safeParse(asRecord(agent?.runtimeConfig)?.aiConnection).data,
@@ -3585,21 +3586,11 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
       });
     }
   }, [isTerminalRun, queryClient, run.companyId, run.id]);
-  const { data: boardAccess } = useQuery({
-    queryKey: queryKeys.access.currentBoardAccess,
-    queryFn: () => accessApi.getCurrentBoardAccess(),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
+  const { data: boardAccess } = useQuery(agentDetailBoardAccessQueryOptions());
   const canUseProviderTrace =
     boardAccess?.source === "local_implicit" ||
     boardAccess?.isInstanceAdmin === true;
-  const { data: experimentalSettings } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: ({ signal }) => instanceSettingsApi.getExperimental({ signal }),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
+  const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions());
   const paperclipDeveloperMode =
     experimentalSettings?.enablePaperclipDeveloperMode === true;
   const runToolbarSlotsResult = usePluginSlots({

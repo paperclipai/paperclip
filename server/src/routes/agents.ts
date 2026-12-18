@@ -188,6 +188,7 @@ import { isFixedClaudeOAuthBinding, secretService } from "../services/secrets.js
 import { authorizationDeniedDetails, issueReadSqlCondition } from "../services/authorization.js";
 import { skillAccessService } from "../services/skill-access.js";
 import { agentActivitySummaryQuerySchema, countAgentActivitySince } from "../services/agent-activity-summary.js";
+import { buildAgentSkillSnapshotPayload } from "./agent-skills-runtime-helpers.js";
 import { providerTraceStore } from "../services/provider-trace-store.js";
 import { AGENT_TERMINATED_STOP_REASON } from "../services/governance-pause-stop.js";
 import {
@@ -1991,7 +1992,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }
     if (!req.actor.agentId) throw forbidden("Agent authentication required");
 
-    const actorAgent = await svc.getById(req.actor.agentId);
+    const actorAgent = typeof svc.getScopeById === "function"
+      ? await svc.getScopeById(req.actor.agentId)
+      : await svc.getById(req.actor.agentId);
     if (!actorAgent || actorAgent.companyId !== targetAgent.companyId) {
       throw forbidden("Agent key cannot access another company");
     }
@@ -4133,7 +4136,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
   router.get("/agents/:id/skills", async (req, res) => {
     const id = req.params.id as string;
-    const agent = await svc.getById(id);
+    const agent = await svc.getSkillConfigById(id);
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
       return;
@@ -4142,9 +4145,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
     const adapter = findActiveServerAdapter(agent.adapterType);
     if (!adapter?.listSkills) {
-      const preference = readPaperclipSkillSyncPreference(
-        agent.adapterConfig as Record<string, unknown>,
-      );
+      const preference = readPaperclipSkillSyncPreference(agent.adapterConfig);
       const desiredSkillEntries = preference.desiredSkillEntries.filter(
         (entry, index, entries) => entries.findIndex((candidate) => candidate.key === entry.key) === index,
       );
@@ -4152,53 +4153,24 @@ function inlineAgentFileMimeType(filename: string): string | null {
       return;
     }
 
-    const rawAdapterConfig = agent.adapterConfig as Record<string, unknown>;
-    const preference = readPaperclipSkillSyncPreference(rawAdapterConfig);
-    const hasRequestedVersionPin = preference.desiredSkillEntries.some((entry) => entry.versionId !== null);
-    const [
-      { config: runtimeConfig },
-      runtimeSkillEntries,
-      connectorAssignments,
-    ] = await Promise.all([
-      secretsSvc.resolveAdapterConfigForRuntime(
-        agent.companyId,
-        agent.adapterConfig,
-        buildActorSecretContext(req, { consumerType: "agent", consumerId: agent.id }),
-        { adapterType: agent.adapterType, skipUserSecrets: true },
-      ),
-      (async () => {
-        const betaSkillsEnabled = hasRequestedVersionPin
-          ? (await instanceSettings.getExperimental()).enableBetaSkills === true
-          : false;
-        const versionSelections = skillVersionSelectionMap(preference.desiredSkillEntries, {
-          versionPinsEnabled: betaSkillsEnabled,
-        });
-        return typeof companySkills.listReadOnlyRuntimeSkillEntries === "function"
-          ? companySkills.listReadOnlyRuntimeSkillEntries(agent.companyId, { versionSelections })
-          : companySkills.listRuntimeSkillEntries(agent.companyId, {
-              materializeMissing: false,
-              versionSelections,
-            });
-      })(),
-      resolveConnectorAssignments(db, { companyId: agent.companyId, agentId: agent.id }),
-    ]);
-    const runtimeSkillConfig = {
-      ...runtimeConfig,
-      paperclipRuntimeSkills: runtimeSkillEntries,
-    };
-    const connectorConfig = await applyConnectorSkills(
-      runtimeSkillConfig,
-      runtimeSkillConfig.paperclipRuntimeSkills,
-      connectorAssignments,
-      { materialize: false },
-    );
-    const snapshot = await adapter.listSkills({
-      agentId: agent.id,
-      companyId: agent.companyId,
-      adapterType: agent.adapterType,
-      config: connectorConfig,
+    const payload = await buildAgentSkillSnapshotPayload({
+      db,
+      agent,
+      adapterListSkills: adapter.listSkills,
+      skillListingEnvKeys: adapter.skillListingEnvKeys,
+      resolveSecrets: () =>
+        secretsSvc.resolveAdapterConfigForRuntime(
+          agent.companyId,
+          agent.adapterConfig,
+          buildActorSecretContext(req, { consumerType: "agent", consumerId: agent.id }),
+          { adapterType: agent.adapterType, skipUserSecrets: true },
+        ),
+      getExperimentalSettings: () => instanceSettings.getExperimental(),
+      listReadOnlyRuntimeSkillEntries: companySkills.listReadOnlyRuntimeSkillEntries,
+      listRuntimeSkillEntries: companySkills.listRuntimeSkillEntries,
+      withAssignedSkillVersions,
     });
-    res.json(annotateConnectorSkills(withAssignedSkillVersions(snapshot, rawAdapterConfig), connectorAssignments));
+    res.json(payload);
   });
 
   router.post(
@@ -4881,7 +4853,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
   router.get("/agents/:id/runtime-state", async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
-    const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    const agent = await getAccessibleResource(req, res, svc.getRuntimeScopeById(id), "Agent not found");
     if (!agent) return;
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
 
