@@ -7,6 +7,15 @@ import { parseCssTimeMs } from "./motion-tokens";
 import { taskChatHashAnchor, useTaskChatScrollNavigation } from "./scroll-navigation";
 
 const PIN_THRESHOLD_PX = 48;
+const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"]);
+const EARLIER_HISTORY_KEYS = new Set(["ArrowUp", "PageUp", "Home"]);
+const INTERACTIVE_TRANSCRIPT_TARGET = [
+  "a", "button", "input", "textarea", "select", "label", "summary", "iframe",
+  "audio[controls]", "video[controls]", "[tabindex]", "[contenteditable]:not([contenteditable='false'])",
+  "[role='button']", "[role='link']", "[role='radio']", "[role='checkbox']", "[role='switch']",
+  "[role='menuitem']", "[role='option']", "[role='tab']", "[role='textbox']", "[role='combobox']",
+  "[data-markdown-image]",
+].join(",");
 
 /** Visibility lifecycle of the scroll-to-latest pill. */
 type PillPhase = "hidden" | "in" | "out";
@@ -30,6 +39,7 @@ export interface ScrollingHistory {
 
 interface TaskMessageScrollerProps {
   scrollingHistory?: ScrollingHistory;
+  taskTranscript?: boolean;
   children: ReactNode;
   /** Value that changes whenever content that could grow the thread updates. */
   contentKey: unknown;
@@ -52,7 +62,7 @@ interface TaskMessageScrollerProps {
  * the glide cancels it and treats the user as unpinned. Content-driven follow
  * while pinned stays instant, so no reflow/jump happens during streaming.
  */
-export function TaskMessageScroller({ children, contentKey, className, scrollingHistory }: TaskMessageScrollerProps) {
+export function TaskMessageScroller({ children, contentKey, className, scrollingHistory, taskTranscript = false }: TaskMessageScrollerProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const navigation = useTaskChatScrollNavigation();
   const initialPositionApplied = useRef(false);
@@ -335,12 +345,26 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
         ref={ref}
         onScroll={handleScroll}
         onPointerDown={() => { pendingHashTarget.current = null; }}
-        tabIndex={scrollingHistory ? 0 : undefined}
-        role={scrollingHistory ? "region" : undefined}
-        aria-label={scrollingHistory ? "Conversation messages" : undefined}
+        tabIndex={taskTranscript || scrollingHistory ? 0 : undefined}
+        role={taskTranscript || scrollingHistory ? "region" : undefined}
+        aria-label={taskTranscript ? "Task conversation messages" : scrollingHistory ? "Conversation messages" : undefined}
+        onClick={taskTranscript ? event => {
+          const { currentTarget, target } = event;
+          if (event.defaultPrevented || event.detail !== 1 || event.button !== 0 ||
+            event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+            !(target instanceof Element) || !currentTarget.contains(target)) return;
+          const control = target.closest(INTERACTIVE_TRANSCRIPT_TARGET);
+          if (control && control !== currentTarget) return;
+          const selection = currentTarget.ownerDocument.getSelection();
+          if (selection && !selection.isCollapsed) return;
+          if (currentTarget.ownerDocument.activeElement !== currentTarget) {
+            currentTarget.focus({ preventScroll: true });
+          }
+        } : undefined}
         onKeyDown={event => {
-          if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(event.key)) pendingHashTarget.current = null;
-          if (["ArrowUp", "PageUp", "Home"].includes(event.key) && ref.current && ref.current.scrollTop <= 192) requestEarlierHistory();
+          if (taskTranscript && (event.defaultPrevented || event.target !== event.currentTarget)) return;
+          if (SCROLL_KEYS.has(event.key)) pendingHashTarget.current = null;
+          if (EARLIER_HISTORY_KEYS.has(event.key) && ref.current && ref.current.scrollTop <= 192) requestEarlierHistory();
         }}
         onTouchStart={event => { pendingHashTarget.current = null; touchStartY.current = event.touches.length === 1 ? event.touches[0]!.clientY : null; }}
         onTouchMove={event => {
@@ -365,6 +389,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
         // placing the scrollbar against the properties-panel boundary.
         className={cn(
           "task-chat-scroll-viewport scrollbar-while-scrolling absolute inset-y-0 left-0 overflow-y-auto",
+          taskTranscript && "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring",
           streamlined
             ? "-right-4 overflow-x-hidden pr-4 md:-right-6 md:pr-6"
             : "right-0",

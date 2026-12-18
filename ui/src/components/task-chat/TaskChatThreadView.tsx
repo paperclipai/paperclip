@@ -44,6 +44,7 @@ const EMPTY_ATTACHMENTS: IssueAttachment[] = [];
 
 interface TaskChatThreadViewProps {
   scrollingHistory?: ScrollingHistory;
+  taskTranscript?: boolean;
   onboardingWelcomeAnimation?: WelcomeAnimation;
   historyVisible?: boolean;
   items: TaskChatItem[];
@@ -432,6 +433,7 @@ function taskChatItemSpacingClass(
  */
 export function TaskChatThreadView({
   scrollingHistory,
+  taskTranscript,
   items,
   onboardingWelcomeAnimation,
   historyVisible = true,
@@ -585,7 +587,7 @@ export function TaskChatThreadView({
   if (!scroll) return body;
 
   return (
-    <TaskMessageScroller contentKey={contentKey ?? taskChatContentKey(items)} scrollingHistory={scrollingHistory}>
+    <TaskMessageScroller contentKey={contentKey ?? taskChatContentKey(items)} scrollingHistory={scrollingHistory} taskTranscript={taskTranscript}>
       {body}
     </TaskMessageScroller>
   );
