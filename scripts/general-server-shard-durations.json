@@ -10,9 +10,9 @@
     }
   ],
   "coverage": {
-    "measured": 1694,
-    "withSetup": 1580,
-    "inventory": 1753
+    "measured": 1695,
+    "withSetup": 1581,
+    "inventory": 1754
   },
   "durations": {
     "server/scripts/build-config.test.mjs": 10828,
@@ -193,6 +193,7 @@
     "server/src/__tests__/chat-channels/github-retry-and-recovery.integration.test.ts": 67500,
     "server/src/__tests__/chat-channels/github-review-finding-threads.integration.test.ts": 57428,
     "server/src/__tests__/chat-channels/github-review-publications.integration.test.ts": 28492,
+    "server/src/__tests__/chat-channels/github-tool-unavailable-reasons.integration.test.ts": 28492,
     "server/src/__tests__/chat-channels/github-review-response-maintenance.integration.test.ts": 34444,
     "server/src/__tests__/chat-channels/github-review-workflow.integration.test.ts": 58821,
     "server/src/__tests__/chat-channels/github-setup-and-access.integration.test.ts": 20202,

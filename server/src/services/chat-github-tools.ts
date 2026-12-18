@@ -41,6 +41,18 @@ export const GITHUB_DURABLE_PUBLICATION_TOOLS = [
   "publish_artifact",
 ] as const;
 
+export type GitHubBotToolUnavailableReason =
+  | "github_bot_session_unscoped"
+  | "github_bot_endpoint_not_assigned"
+  | "github_bot_conversation_unbound"
+  | "github_bot_endpoint_inactive"
+  | "github_bot_tools_disabled"
+  | "github_bot_connection_disabled"
+  | "github_bot_tool_unknown"
+  | "github_bot_entry_missing"
+  | "github_bot_entry_quarantined"
+  | "github_bot_entry_inactive";
+
 export const GITHUB_BOT_TOOLS = [
   {
     name: "read_pull_request",
@@ -442,6 +454,51 @@ export async function githubBotToolsForSession(
       },
     ];
   });
+}
+
+export async function githubBotToolUnavailableReasonForSession(
+  db: Db,
+  session: Pick<ToolGatewaySession, "companyId" | "agentId" | "issueId" | "runId">,
+  toolName: string,
+): Promise<GitHubBotToolUnavailableReason | null> {
+  const parsed = /^github-bot\.([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([^:]+)$/i.exec(toolName);
+  if (!parsed) return null;
+  const endpointId = parsed[1]!;
+  const upstreamToolName = parsed[2]!;
+  const [row] = await db.select({
+    endpoint: chatEndpoints,
+    configuration: chatGitHubConfigurations.configuration,
+    connection: toolConnections,
+  }).from(chatEndpoints)
+    .innerJoin(chatGitHubConfigurations, eq(chatGitHubConfigurations.endpointId, chatEndpoints.id))
+    .innerJoin(toolConnections, eq(toolConnections.id, chatEndpoints.connectionId))
+    .where(and(
+      eq(chatEndpoints.id, endpointId),
+      eq(chatEndpoints.companyId, session.companyId),
+      eq(chatEndpoints.provider, "github"),
+    ));
+  if (!row) return null;
+  if (!session.agentId || !session.issueId || !session.runId) return "github_bot_session_unscoped";
+  if (row.endpoint.assignedAgentId !== session.agentId) return "github_bot_endpoint_not_assigned";
+  const [conversation] = await db.select({ id: chatConversations.id }).from(chatConversations).where(and(
+    eq(chatConversations.companyId, session.companyId),
+    eq(chatConversations.endpointId, row.endpoint.id),
+    eq(chatConversations.issueId, session.issueId),
+  )).limit(1);
+  if (!conversation) return "github_bot_conversation_unbound";
+  if (!["active", "verifying"].includes(row.endpoint.status)) return "github_bot_endpoint_inactive";
+  if (!row.configuration.toolsEnabled) return "github_bot_tools_disabled";
+  if (!row.connection.enabled || row.connection.status !== "active") return "github_bot_connection_disabled";
+  if (!GITHUB_BOT_TOOLS.some(tool => tool.name === upstreamToolName)) return "github_bot_tool_unknown";
+  const [entry] = await db.select({ status: toolCatalogEntries.status, quarantinedAt: toolCatalogEntries.quarantinedAt })
+    .from(toolCatalogEntries).where(and(
+      eq(toolCatalogEntries.connectionId, row.connection.id),
+      eq(toolCatalogEntries.name, `github_bot:${upstreamToolName}`),
+    )).limit(1);
+  if (!entry) return "github_bot_entry_missing";
+  if (entry.quarantinedAt) return "github_bot_entry_quarantined";
+  if (entry.status !== "active") return "github_bot_entry_inactive";
+  return null;
 }
 
 /** Only a run on the endpoint's bound task may realize its channel tools. */

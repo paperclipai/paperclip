@@ -72,6 +72,7 @@ import { executeSlackTool } from "./connectors/slack.js";
 import {
   GITHUB_DURABLE_PUBLICATION_TOOLS,
   githubGuestBotConnectionForSession,
+  githubBotToolUnavailableReasonForSession,
   githubBotToolsForSession,
 } from "./chat-github-tools.js";
 import { githubChatReviewService, type StopSupersededGitHubReviewRun } from "./chat-github-reviews.js";
@@ -3927,10 +3928,11 @@ export function createToolGatewayService(
       )
       .find((candidate) => candidate.name === toolName);
     if (!tool) {
+      const githubReason = await githubBotToolUnavailableReasonForSession(db, session, toolName);
       throw new ToolGatewayHttpError(
         404,
         `Tool "${toolName}" not found`,
-        "tool_not_found",
+        githubReason ?? "tool_not_found",
         { tool: toolName },
       );
     }
