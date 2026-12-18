@@ -157,7 +157,11 @@ export function publicationAdapter(db: Db, packageDb: Db, storage: StorageServic
       }
       const [current] = await tx.select().from(companySkills).where(and(eq(companySkills.companyId, base.companyId), eq(companySkills.id, base.id))).for("update");
       if (!current) throw notFound("Skill not found");
-      if ((revision?.updateCurrentVersion !== false && current.currentVersionId !== base.currentVersionId) || current.key !== base.key || current.sourceType !== base.sourceType
+      // Edits derive their contents from the base. An independent snapshot
+      // can append behind another writer unless the caller pinned its base.
+      const expected = revision ? options.expectedVersionId : base.currentVersionId;
+      if ((expected !== undefined && current.currentVersionId !== expected)
+        || current.key !== base.key || current.sourceType !== base.sourceType
         || current.accessSourceId !== (base.accessSourceId ?? null)) {
         throw conflict("Skill version changed. Read the current version before retrying.");
       }

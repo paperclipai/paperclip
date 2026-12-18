@@ -319,7 +319,10 @@ describe.skipIf(!support.supported)('skill source persistence', () => {
       } };
       const service = skillSourceService(db);
       const created = await service.create(companyId, { repositoryUrl: 'https://github.com/acme/skills', trackingRef: 'work-budget', commitSha: commit, selectedPaths: ['budget/SKILL.md'] }, budgetContext);
-      const start = new Date();
+      // The DB seeds the token bucket and may run ahead of the test host.
+      const [initial] = await db.select({ at: companySkillSources.automaticBudgetAt }).from(companySkillSources)
+        .where(eq(companySkillSources.id, created.source.id));
+      const start = initial!.at;
       for (let index = 0; index < 4; index++) {
         files['budget/SKILL.md'] = md(`budget revision ${index}`); commit = (7 + index).toString(16).repeat(40);
         await service.refresh(companyId, created.source.id, budgetContext, undefined, undefined, { checkCommit: true, automatic: true, now: start });

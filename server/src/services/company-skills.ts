@@ -4737,7 +4737,9 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const content = options.database ? publisherFor(options.database) : publisher;
     const release = options.release;
     const { version: versionRow } = await content.publish(skill, candidate, {}, actor, {
-      ...options.publication, expectedVersionId: input.expectedVersionId, label: input.label?.trim() || null,
+      ...options.publication, label: input.label?.trim() || null,
+      expectedVersionId: input.expectedVersionId === undefined && !options.fileInventory
+        ? skill.currentVersionId : input.expectedVersionId,
     }, {
       repositorySnapshotId: options.repositorySnapshotId ?? previousVersion?.repositorySnapshotId,
       repositorySkillPath: options.repositorySkillPath ?? previousVersion?.repositorySkillPath,
