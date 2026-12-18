@@ -17433,7 +17433,7 @@ describe("native warm session supervision", () => {
         protocolVersion: 1 as const,
         lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 20 },
       },
-      runtimeContext: { aggregateDigest: "runtime-context" },
+      runtimeContext: nativeRuntimeContextFixture(),
     } as unknown as NativeExecutionInputV1;
     const lowered = {
       ...base,
