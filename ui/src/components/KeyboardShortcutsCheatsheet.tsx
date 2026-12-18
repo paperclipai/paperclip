@@ -63,6 +63,11 @@ function buildSections(coordinatorDecisions: boolean): ShortcutSection[] {
         { keys: ["y"], label: "Quick-archive back to inbox" },
         { keys: ["g", "i"], label: "Go to inbox" },
         { keys: ["g", "c"], label: "Focus comment composer" },
+        { keys: ["s", "d"], label: "Set status to Done" },
+        { keys: ["s", "t"], label: "Set status to Todo" },
+        { keys: ["s", "p"], label: "Set status to In progress" },
+        { keys: ["s", "r"], label: "Set status to In review" },
+        { keys: ["s", "b"], label: "Set status to Blocked" },
       ],
     },
     {

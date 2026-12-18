@@ -20,6 +20,18 @@ export type IssueDetailGoKeyAction =
   | "focus_comment"
   | "open_file_viewer"
   | "disarm";
+export const ISSUE_DETAIL_STATUS_CHORD_KEYS = {
+  d: "done",
+  t: "todo",
+  p: "in_progress",
+  r: "in_review",
+  b: "blocked",
+} as const;
+export type IssueDetailStatusKeyAction =
+  | "ignore"
+  | "arm"
+  | "disarm"
+  | { status: (typeof ISSUE_DETAIL_STATUS_CHORD_KEYS)[keyof typeof ISSUE_DETAIL_STATUS_CHORD_KEYS] };
 export type AttentionQueueKeyAction = "ignore" | "next" | "previous" | "toggle" | "dismiss";
 export type CoordinatorDecisionKeyAction =
   | "ignore"
@@ -335,5 +347,39 @@ export function resolveIssueDetailGoKeyAction({
   if (normalizedKey === "c") return "focus_comment";
   if (normalizedKey === "f") return "open_file_viewer";
   if (normalizedKey === "g") return "arm";
+  return "disarm";
+}
+
+export function resolveIssueDetailStatusKeyAction({
+  armed,
+  defaultPrevented,
+  key,
+  metaKey,
+  ctrlKey,
+  altKey,
+  target,
+  hasOpenDialog,
+}: {
+  armed: boolean;
+  defaultPrevented: boolean;
+  key: string;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  altKey: boolean;
+  target: EventTarget | null;
+  hasOpenDialog: boolean;
+}): IssueDetailStatusKeyAction {
+  if (defaultPrevented) return armed ? "disarm" : "ignore";
+  if (metaKey || ctrlKey || altKey || isModifierOnlyKey(key)) return "ignore";
+  if (hasOpenDialog || isKeyboardShortcutTextInputTarget(target)) {
+    return armed ? "disarm" : "ignore";
+  }
+
+  const normalizedKey = key.toLowerCase();
+  if (!armed) return normalizedKey === "s" ? "arm" : "ignore";
+  if (normalizedKey in ISSUE_DETAIL_STATUS_CHORD_KEYS) {
+    return { status: ISSUE_DETAIL_STATUS_CHORD_KEYS[normalizedKey as keyof typeof ISSUE_DETAIL_STATUS_CHORD_KEYS] };
+  }
+  if (normalizedKey === "s") return "arm";
   return "disarm";
 }

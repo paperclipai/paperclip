@@ -10,6 +10,7 @@ import {
   resolveAttentionQueueKeyAction,
   resolveCoordinatorDecisionKeyAction,
   resolveIssueDetailGoKeyAction,
+  resolveIssueDetailStatusKeyAction,
   resolveInboxQuickArchiveKeyAction,
   resolveInboxUndoArchiveKeyAction,
   shouldBlurPageSearchOnEnter,
@@ -405,6 +406,32 @@ describe("keyboardShortcuts helpers", () => {
       target: input,
       hasOpenDialog: false,
     })).toBe("disarm");
+  });
+
+  it("sets status from an s chord and disarms on other keys", () => {
+    const button = document.createElement("button");
+    const press = (armed: boolean, key: string, target: EventTarget = button) =>
+      resolveIssueDetailStatusKeyAction({
+        armed,
+        defaultPrevented: false,
+        key,
+        metaKey: false,
+        ctrlKey: false,
+        altKey: false,
+        target,
+        hasOpenDialog: false,
+      });
+
+    expect(press(false, "s")).toBe("arm");
+    expect(press(false, "d")).toBe("ignore");
+    expect(press(true, "d")).toEqual({ status: "done" });
+    expect(press(true, "t")).toEqual({ status: "todo" });
+    expect(press(true, "p")).toEqual({ status: "in_progress" });
+    expect(press(true, "r")).toEqual({ status: "in_review" });
+    expect(press(true, "b")).toEqual({ status: "blocked" });
+    expect(press(true, "c")).toBe("disarm");
+    expect(press(true, "d", document.createElement("textarea"))).toBe("disarm");
+    expect(press(false, "s", document.createElement("textarea"))).toBe("ignore");
   });
 
   it("ignores repeated keydown events for coordinator decision actions except next/previous", () => {
