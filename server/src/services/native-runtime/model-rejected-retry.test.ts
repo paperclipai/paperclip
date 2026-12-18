@@ -55,6 +55,24 @@ describe.skipIf(!support.supported)("retrying a run whose model the provider rej
     expect(await check(await seed({ agentModel, overrideModel, errorCode }))).toBeNull();
   });
 
+  it("allows the retry once a harness switch left the rejected task model unused", async () => {
+    const f = await seed({ agentModel: WORKING, overrideModel: REJECTED });
+    await db.update(agents).set({ adapterConfig: { provider: "acpx", acpxAgent: "grok", model: "grok-build" } }).where(eq(agents.id, f.agent.id));
+    await db.update(issues).set({ assigneeAdapterOverrides: { adapterConfig: { model: REJECTED }, harnessType: "opencode_local" } })
+      .where(eq(issues.id, f.issue.id));
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agent.id));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issue.id));
+    expect(await rejectedModelRetryRefusal(db, { failedRun: f.run, agent: agent!, issue: issue! })).toBeNull();
+  });
+
+  it("still names the task's model override when it was recorded for the agent's current harness", async () => {
+    const f = await seed({ agentModel: WORKING, overrideModel: REJECTED });
+    await db.update(issues).set({ assigneeAdapterOverrides: { adapterConfig: { model: REJECTED }, harnessType: "opencode_local" } })
+      .where(eq(issues.id, f.issue.id));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issue.id));
+    expect((await rejectedModelRetryRefusal(db, { failedRun: f.run, agent: f.agent, issue: issue! }))?.details.setting).toBe("task_model_override");
+  });
+
   it("compares the model a new run would resolve, including provider defaults", async () => {
     const f = await seed({ agentModel: "" });
     await db.update(agents).set({ adapterConfig: { provider: "acpx", acpxAgent: "grok", model: "grok-build" } }).where(eq(agents.id, f.agent.id));
