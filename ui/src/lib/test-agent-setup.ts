@@ -14,6 +14,7 @@ export async function testAgentSetup(input: {
   aiConnection?: import("@paperclipai/shared").AiRuntimeConnectionBinding;
   testCredentials?: Record<string, string>;
   environmentId: string | null;
+  environmentDriver?: string | null;
 }): Promise<AdapterEnvironmentTestResult> {
   const payload = {
     ...(input.runner ? { runner: input.runner } : {}),
@@ -30,7 +31,8 @@ export async function testAgentSetup(input: {
   );
   if (
     input.aiConnection?.mode === "router" ||
-    runtime.checks.some(check => check.code.startsWith("environment_agent_")) ||
+    input.environmentDriver === "plugin" ||
+    runtime.checks.some(check => check.code.startsWith("environment_")) ||
     runtime.status === "fail" ||
     runtime.checks.some(
       (check) => check.code === ADAPTER_AUTH_MISSING_CHECK_CODE,

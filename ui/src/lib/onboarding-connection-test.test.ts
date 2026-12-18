@@ -1,5 +1,38 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ONBOARDING_CONNECTION_TEST_TIMEOUT_MS, runOnboardingConnectionTest } from "./onboarding-connection-test";
+import {
+  ONBOARDING_CONNECTION_TEST_TIMEOUT_MS,
+  resolveOnboardingTestRunner,
+  runOnboardingConnectionTest,
+} from "./onboarding-connection-test";
+
+describe("resolveOnboardingTestRunner", () => {
+  it("omits legacy runner inheritance when testing a saved Claude agent on a plugin environment", () => {
+    expect(resolveOnboardingTestRunner({
+      runner: "auto",
+      existingAgent: { adapterType: "claude_local", adapterConfig: {} },
+      adapterType: "claude_local",
+      environmentDriver: "plugin",
+    })).toBe("auto");
+  });
+
+  it("preserves legacy runner inheritance for a saved Claude agent on sandbox/local environments", () => {
+    expect(resolveOnboardingTestRunner({
+      runner: "auto",
+      existingAgent: { adapterType: "claude_local", adapterConfig: {} },
+      adapterType: "claude_local",
+      environmentDriver: "sandbox",
+    })).toBe("legacy");
+  });
+
+  it("preserves an explicit runner override regardless of environment driver", () => {
+    expect(resolveOnboardingTestRunner({
+      runner: "legacy",
+      existingAgent: { adapterType: "claude_local", adapterConfig: {} },
+      adapterType: "claude_local",
+      environmentDriver: "plugin",
+    })).toBe("legacy");
+  });
+});
 
 describe("onboarding connection test deadline", () => {
   afterEach(() => vi.useRealTimers());
