@@ -49,6 +49,8 @@ import * as productTelemetry from "../services/product-telemetry.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { presentReviewQuestion } from "../services/question-interaction-answers.js";
 import { agentService } from "../services/agents.js";
+import { documentService } from "../services/documents.js";
+import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_INTERACTIONS_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -399,6 +401,41 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         questionCreateInput(committed.runId), { agentId: committed.agentId });
       unsubscribeCommitted();
       expect(adoptionEvents(delivered)).toHaveLength(1);
+    });
+
+    it("still publishes the adoption event when the same create reuses a pending quality review", async () => {
+      const fixture = await ownerless({});
+      const saved = await documentService(db).upsertIssueDocument({
+        issueId: fixture.issueId, key: "copy", title: "Copy", body: "Draft", format: "markdown",
+        baseRevisionId: null, createdByUserId: "local-board",
+      });
+      await db.update(issues).set({
+        executionPolicy: { ...normalizeIssueExecutionPolicy({ requiredQualityReview: { version: 1, deliverables: [{ key: "copy", label: "Copy" }] } }) },
+      }).where(eq(issues.id, fixture.issueId));
+      const issue = { id: fixture.issueId, companyId: fixture.companyId };
+      const request = {
+        kind: "request_confirmation" as const,
+        sourceRunId: fixture.runId,
+        continuationPolicy: "wake_assignee" as const,
+        payload: {
+          version: 1 as const,
+          prompt: "Approve copy?",
+          target: { type: "issue_document" as const, key: "copy", revisionId: saved.document.latestRevisionId! },
+          qualityReview: { key: "copy" },
+        },
+      };
+      const first = await interactionsSvc.create(issue, { ...request, idempotencyKey: randomUUID() }, { agentId: fixture.agentId });
+      await db.update(issues).set({ assigneeAgentId: null, assigneeUserId: null }).where(eq(issues.id, fixture.issueId));
+
+      const delivered: Array<{ payload: Record<string, unknown> }> = [];
+      const unsubscribe = subscribeCompanyLiveEvents(fixture.companyId, (event) => delivered.push(event as never));
+      const reused = await interactionsSvc.create(issue, { ...request, idempotencyKey: randomUUID() }, { agentId: fixture.agentId });
+      unsubscribe();
+
+      expect(reused.id).toBe(first.id);
+      expect(await assigneeOf(fixture.issueId)).toEqual({ a: fixture.agentId, u: null });
+      expect(delivered.filter((event) =>
+        (event.payload.details as Record<string, unknown> | undefined)?.source === "wake_assignee_interaction_adoption")).toHaveLength(1);
     });
 
     it("lets the caller deny the adoption, persisting no assignee and no interaction", async () => {

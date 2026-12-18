@@ -6105,7 +6105,11 @@ export function issueThreadInteractionService(
           );
           return { row, supersededRows };
         });
-        if ("reused" in result && result.reused) return hydrateInteraction(result.row);
+        if ("reused" in result && result.reused) {
+          // A reuse can follow the wake-target adoption in the same transaction, which already committed its event.
+          for (const publication of postCommitActivityPublications) publishActivity(publication);
+          return hydrateInteraction(result.row);
+        }
         created = result.row;
         superseded = result.supersededRows;
       } catch (error) {
