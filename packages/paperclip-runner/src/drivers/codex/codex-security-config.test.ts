@@ -1,7 +1,7 @@
 import { CERTIFICATE_ENVIRONMENT_KEYS } from "../../configured-environment.js";
 import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { resolvePinnedCodexCommand } from "./codex-command.js";
@@ -474,6 +474,39 @@ describe("Codex security configuration", () => {
     expect(serialized).not.toContain("must-remain-in-process-environment");
     expect(serialized).not.toContain("must-not-cross");
     expect(serialized).not.toContain("!trusted-helper");
+  });
+
+  const cltRoot = "/Library/Developer/CommandLineTools/usr";
+  const macOSCltGit = process.platform === "darwin" && existsSync(`${cltRoot}/bin/git`);
+
+  it.runIf(macOSCltGit)("grants only read access to the managed macOS Git resources", () => {
+    const args = createIsolatedCodexAppServerArgs({
+      PAPERCLIP_GITHUB_AUTH_MODE: "managed",
+      PAPERCLIP_GITHUB_LAUNCHER_DIR: "/runtime/github",
+    }).join("\n");
+    expect(args).toContain('"PAPERCLIP_RUNNER_MACOS_CLT_GIT"');
+    for (const file of ["bin/git", "share/git-core/gitconfig", "libexec/git-core"]) {
+      if (existsSync(`${cltRoot}/${file}`)) {
+        expect(args).toContain(`"${cltRoot}/${file}"="read"`);
+      }
+    }
+    expect(args).not.toContain(`"${cltRoot}"="read"`);
+    expect(args).not.toContain(`"${cltRoot}/bin"="read"`);
+    expect(args).not.toContain(`"${cltRoot}/bin/git"="write"`);
+  });
+
+  it.each([
+    { PAPERCLIP_GITHUB_AUTH_MODE: "managed" },
+    { PAPERCLIP_GITHUB_AUTH_MODE: "host", PAPERCLIP_GITHUB_LAUNCHER_DIR: "/runtime/github" },
+    {
+      PAPERCLIP_GITHUB_AUTH_MODE: "managed",
+      PAPERCLIP_GITHUB_LAUNCHER_DIR: "/runtime/github",
+      PAPERCLIP_RUNNER_EXTERNAL_SANDBOX: "1",
+    },
+  ])("leaves macOS Git authority unchanged for unrelated launch modes", source => {
+    const args = createIsolatedCodexAppServerArgs(source).join("\n");
+    expect(args).not.toContain(cltRoot);
+    expect(args).not.toContain('"PAPERCLIP_RUNNER_MACOS_CLT_GIT"');
   });
 
   it("isolates managed launcher profiles and never serializes broker capabilities or host API credentials", () => {

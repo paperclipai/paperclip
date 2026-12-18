@@ -1,7 +1,7 @@
 import { usesPreconfiguredHome } from "../preconfigured-home.js";
 import { CERTIFICATE_ENVIRONMENT_KEYS, configuredEnvironmentKeys } from "../../configured-environment.js";
 import { resolve, isAbsolute, join, dirname, delimiter, relative, sep } from "node:path";
-import { closeSync, constants, existsSync, fstatSync, openSync, realpathSync, readFileSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, realpathSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { QUALIFIED_ACPX_PROFILES } from "../acpx/qualified-profiles.js";
 
@@ -258,6 +258,40 @@ function tomlString(value: string): string {
 
 export const CODEX_UPDATE_PLAN_TOOL_CONFIG = "tools.update_plan.enabled=true";
 
+const MACOS_CLT_ROOT = "/Library/Developer/CommandLineTools/usr";
+
+function isTrustedSystemGitResource(resource: string, kind: "file" | "directory"): boolean {
+  try {
+    if (realpathSync(resource) !== resource) return false;
+    for (let parent = dirname(resource); parent !== "/"; parent = dirname(parent)) {
+      const metadata = lstatSync(parent);
+      if (!metadata.isDirectory() || metadata.uid !== 0 || (metadata.mode & 0o022) !== 0) return false;
+    }
+    const metadata = lstatSync(resource);
+    return (kind === "directory" ? metadata.isDirectory() : metadata.isFile())
+      && metadata.uid === 0 && (metadata.mode & 0o022) === 0;
+  } catch {
+    return false;
+  }
+}
+
+function codexMacOSManagedGitReadOnlyRoots(source: NodeJS.ProcessEnv): string[] {
+  if (process.platform !== "darwin"
+    || source.PAPERCLIP_GITHUB_AUTH_MODE !== "managed"
+    || !source.PAPERCLIP_GITHUB_LAUNCHER_DIR
+    || usesExternalRunnerSandbox(source)) return [];
+
+  const git = join(MACOS_CLT_ROOT, "bin/git");
+  if (!isTrustedSystemGitResource(git, "file")) return [];
+
+  const roots = [git];
+  const helpers = join(MACOS_CLT_ROOT, "libexec/git-core");
+  const config = join(MACOS_CLT_ROOT, "share/git-core/gitconfig");
+  if (isTrustedSystemGitResource(helpers, "directory")) roots.push(helpers);
+  if (isTrustedSystemGitResource(config, "file")) roots.push(config);
+  return roots;
+}
+
 export function createIsolatedCodexAppServerArgs(
   source: NodeJS.ProcessEnv | undefined = undefined,
   readOnlyRoots: string[] = [],
@@ -269,7 +303,8 @@ export function createIsolatedCodexAppServerArgs(
   const explicitSource = source;
   source ??= process.env;
   const gitRoots = gitFilesystemRoots(source);
-  readOnlyRoots = [...new Set([...readOnlyRoots, ...codexNetworkReadOnlyRoots(source)])];
+  const macOSGitRoots = codexMacOSManagedGitReadOnlyRoots(source);
+  readOnlyRoots = [...new Set([...readOnlyRoots, ...codexNetworkReadOnlyRoots(source), ...macOSGitRoots])];
   const networkAccess = codexNetworkAccess(source);
   const externalRunnerSandbox = usesExternalRunnerSandbox(source);
   const inheritedEnvironmentKeys = [
@@ -285,6 +320,7 @@ export function createIsolatedCodexAppServerArgs(
   const commandEnvironment = codexCommandEnvironment(source);
   // Selected task values are inherited, never serialized into configuration argv.
   for (const key of configuredEnvironmentKeys(explicitSource)) delete commandEnvironment[key];
+  if (macOSGitRoots.length > 0) commandEnvironment.PAPERCLIP_RUNNER_MACOS_CLT_GIT = "1";
   if (instructionWorkingCopyRoot && source.AGENT_HOME === instructionWorkingCopyRoot) commandEnvironment.AGENT_HOME = instructionWorkingCopyRoot;
   const shellEnvironmentKeys = [...new Set([...inheritedEnvironmentKeys, ...Object.keys(commandEnvironment)])].sort();
   if (source.PAPERCLIP_GITHUB_LAUNCHER_DIR) readOnlyRoots = [...readOnlyRoots, source.PAPERCLIP_GITHUB_LAUNCHER_DIR];
