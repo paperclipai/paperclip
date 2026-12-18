@@ -492,6 +492,21 @@ describe("runner API request boundary", () => {
     expect(result).toMatchObject({ ok: true, status: 200, data: [{ id: "fixture-project" }] });
     expect(order).toEqual(["authority", "fetch", "authority"]);
   });
+  it("checks authority before a large response spills to disk", async () => {
+    const order: string[] = [];
+    const request = vi.fn<typeof fetch>(async () => {
+      order.push("fetch");
+      return Response.json([{ id: "x".repeat(40_000) }]);
+    });
+    const result = await executeRunnerApi({ operationId: projects }, context, {
+      ...io(request),
+      beforeDispatch: async () => { order.push("authority"); },
+      reserveResponseCapture: async () => { order.push("reserve"); return async () => {}; },
+    });
+    expect(result).toMatchObject({ ok: true, status: 200, artifact: { artifactId: "artifact-a" } });
+    expect(order.slice(0, 4)).toEqual(["authority", "fetch", "authority", "reserve"]);
+    expect(order.at(-1)).toBe("authority");
+  });
   it("withholds a read response when the run is revoked during HTTP", async () => {
     let authorized = true;
     const request = vi.fn<typeof fetch>(async () => {
