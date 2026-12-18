@@ -10214,6 +10214,10 @@ export function issueRoutes(
 
     const countFilters = {
       readCondition: await issueReadSqlCondition(db, req.actor),
+      channelIds: req.query.channel !== undefined
+        ? await resolveCanonicalChannelListFilter(db, req, companyId, req.query.channel)
+        : undefined,
+      kvLabelFilters: req.query.kvLabel !== undefined ? parseCanonicalKvLabelFilters(req.query.kvLabel) : undefined,
       attention: attention as "blocked" | undefined,
       includeAgentCreatedTasks,
       creationVisibilityUserId: includeParticipatedTasks === true && req.actor.type === "board" ? req.actor.userId : undefined,

@@ -57,3 +57,23 @@ it("does not present a server total as exact while the Updated filter narrows ca
   expect(result.columnCounts).toEqual({});
   expect(result.cappedStatuses).toEqual(["done"]);
 });
+
+it.each([true, false])("uses supplied pagination instead of disabled column queries (incomplete: %s)", async (incomplete) => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 0 } } });
+  let result!: ReturnType<typeof useBoardColumnCounts>;
+  function Harness() {
+    result = useBoardColumnCounts({
+      companyId: "company-1", enabled: true, filters: {},
+      viewState: { ...defaultIssueFilterState, statuses: ["done"], updatedWithin: "24h" },
+      statuses: ["done"], columnPageLengths: [incomplete ? undefined : 200], cardLimit: 200,
+      suppliedPageIncomplete: incomplete,
+    });
+    return null;
+  }
+  root = createRoot(document.createElement("div"));
+  await act(async () => root!.render(<QueryClientProvider client={queryClient}><Harness /></QueryClientProvider>));
+  expect(count).not.toHaveBeenCalled();
+  expect(result.columnCounts.done).toBeUndefined();
+  expect(result.cappedStatuses).toEqual(incomplete ? ["done"] : []);
+});

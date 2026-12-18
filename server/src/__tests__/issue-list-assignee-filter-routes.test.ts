@@ -155,6 +155,8 @@ describeEmbeddedPostgres("issue list routes assigneeAgentId filter", () => {
       { status: "done,todo" },
       { status: "done", parentId: randomUUID() },
       { status: "done", labelId: randomUUID() },
+      { status: "done", channel: randomUUID() },
+      { status: "done", kvLabel: "stage=triage" },
       { status: "done", includeAgentCreatedTasks: "false" },
       { status: "done", touchedByUserId: "me" },
       { status: "done", unreadForUserId: "me" },

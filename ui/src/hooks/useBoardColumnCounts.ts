@@ -9,7 +9,7 @@ import { queryKeys } from "../lib/queryKeys";
  * `columnPageLengths[i]` is the card page loaded for `statuses[i]`.
  */
 export function useBoardColumnCounts({
-  companyId, enabled, filters, viewState, statuses, columnPageLengths, cardLimit,
+  companyId, enabled, filters, viewState, statuses, columnPageLengths, suppliedPageIncomplete, cardLimit,
 }: {
   companyId: string | null | undefined;
   enabled: boolean;
@@ -17,6 +17,7 @@ export function useBoardColumnCounts({
   viewState: IssueFilterState;
   statuses: readonly IssueDisplayStatus[];
   columnPageLengths: (number | undefined)[];
+  suppliedPageIncomplete?: boolean;
   cardLimit: number;
 }) {
   const hasClientOnlyFilters = viewState.priorities.length > 0 || viewState.assignees.length > 0
@@ -40,7 +41,8 @@ export function useBoardColumnCounts({
   })) as Partial<Record<IssueDisplayStatus, number>>;
   return {
     columnCounts,
-    cappedStatuses: statuses.filter((status, index) => enabled && includesStatus(status) && columnPageLengths[index] === cardLimit),
+    cappedStatuses: statuses.filter((status, index) =>
+      enabled && includesStatus(status) && (suppliedPageIncomplete ?? (columnPageLengths[index] === cardLimit))),
     hasError: canCount && queries.some((query, index) => includesStatus(statuses[index]!) && query.isError),
   };
 }

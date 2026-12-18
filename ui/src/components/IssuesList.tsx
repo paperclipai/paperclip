@@ -1015,7 +1015,7 @@ function StreamlinedIssuesList({
   });
   const { columnCounts: boardColumnCounts, cappedStatuses: cappedBoardStatuses, hasError: boardCountError } = useBoardColumnCounts({
     companyId: selectedCompanyId,
-    enabled: viewState.viewMode === "board" && !searchWithinLoadedIssues && !pagedIssuesProvided,
+    enabled: viewState.viewMode === "board" && !searchWithinLoadedIssues,
     filters: {
       ...searchFilters,
       ...(normalizedIssueSearch.length > 0 ? { q: normalizedIssueSearch } : {}),
@@ -1025,6 +1025,9 @@ function StreamlinedIssuesList({
     viewState,
     statuses: boardIssueStatuses,
     columnPageLengths: boardIssueQueries.map((query) => query.data?.length),
+    suppliedPageIncomplete: pagedIssuesProvided
+      ? hasMoreIssues || isLoadingMoreIssues || Boolean(loadMoreIssuesError)
+      : undefined,
     cardLimit: ISSUE_BOARD_COLUMN_RESULT_LIMIT,
   });
   const boardColumnsSnapshotRef = useRef<{

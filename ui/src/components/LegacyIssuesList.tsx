@@ -920,6 +920,9 @@ export function IssuesList({
     viewState,
     statuses: boardIssueStatuses,
     columnPageLengths: boardIssueQueries.map((query) => query.data?.length),
+    suppliedPageIncomplete: pagedIssuesProvided
+      ? hasMoreIssues || isLoadingMoreIssues || Boolean(loadMoreIssuesError)
+      : undefined,
     cardLimit: ISSUE_BOARD_COLUMN_RESULT_LIMIT,
   });
   const { data: executionWorkspaces = [] } = useQuery({
