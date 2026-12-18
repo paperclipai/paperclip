@@ -14009,10 +14009,10 @@ async function executePaperclipNativeSessionAttempt(
           await emitStartupReuse(input.onEvent, "provider_session", { state: "reused", reason: "verified_reuse" });
           trace.setBudgetStart("warm");
         }
-        if (
-          event.eventType === "turn.submitted" &&
-          turnSubmittedAtMs === null
-        ) {
+        const dotAssignmentOffered = input.execution.provider.kind === "openai_dot"
+          && event.eventType === "external_provider.dispatch_requested"
+          && event.payload.kind !== "authority_revoked";
+        if ((event.eventType === "turn.submitted" || dotAssignmentOffered) && turnSubmittedAtMs === null) {
           turnSubmittedAtMs = milestoneAtMs;
           // A recovered provider session does not emit session.started again. In
           // that case the first durable turn.submitted event is the earliest

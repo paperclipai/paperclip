@@ -1897,12 +1897,14 @@ function buildActivityToast(
   }
 
   const commentId = readString(details?.commentId);
+  const isFastResponse = readString(details?.origin) === "fast_response";
   const snippet = markdownToPlainText(readString(details?.bodySnippet) ?? "");
   const change = changeDesc ? changeDesc.charAt(0).toUpperCase() + changeDesc.slice(1) : null;
   const taskTitle = issue.title?.trim() ? title : null;
   const fallback = change ?? (taskTitle ? `Commented on ${taskTitle}` : "Added a comment");
   return {
     actor: toastActor,
+    ...(isFastResponse && toastActor ? { actorPosition: "top-right" as const } : {}),
     title: truncate(actor.replace(/\s+/g, " "), 120),
     body: truncate(snippet ? (change ? `${change}: ${snippet}` : snippet) : fallback, 240),
     tone: "info",

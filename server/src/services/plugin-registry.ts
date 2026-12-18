@@ -649,49 +649,31 @@ export function pluginRegistryService(db: Db) {
       pluginId: string,
       input: Omit<typeof pluginEntities.$inferInsert, "id" | "pluginId" | "createdAt" | "updatedAt">,
     ) => {
-      // Drizzle doesn't support pg-specific onConflictDoUpdate easily in the insert() call
-      // with complex where clauses, so we do it manually.
-      // Match the per-tenant uniqueness of `plugin_entities_external_idx`
+      // Atomic upsert against `plugin_entities_external_idx`
       // (companyId, pluginId, entityType, externalId) with NULLS NOT DISTINCT
-      // semantics: two companies (and instance-scope NULLs across each other)
-      // may share the same (pluginId, entityType, externalId) tuple, so the
-      // lookup MUST scope by companyId — `isNull` for instance-scope, `eq`
-      // otherwise — to avoid returning and overwriting another tenant's row.
-      const companyIdPredicate =
-        input.companyId == null
-          ? isNull(pluginEntities.companyId)
-          : eq(pluginEntities.companyId, input.companyId);
-      const existing = await db
-        .select()
-        .from(pluginEntities)
-        .where(
-          and(
-            companyIdPredicate,
-            eq(pluginEntities.pluginId, pluginId),
-            eq(pluginEntities.entityType, input.entityType),
-            eq(pluginEntities.externalId, input.externalId ?? ""),
-          ),
-        )
-        .then((rows) => rows[0] ?? null);
-
-      if (existing) {
-        return db
-          .update(pluginEntities)
-          .set({
-            ...input,
-            updatedAt: new Date(),
-          })
-          .where(eq(pluginEntities.id, existing.id))
-          .returning()
-          .then((rows) => rows[0]);
-      }
-
+      // semantics. Two companies (and instance-scope NULLs) remain isolated by
+      // companyId, while concurrent upserts for the same key never race on
+      // SELECT-then-INSERT and fail with 23505.
+      const now = new Date();
       return db
         .insert(pluginEntities)
         .values({
           ...input,
           pluginId,
-        } as any)
+          updatedAt: now,
+        } as typeof pluginEntities.$inferInsert)
+        .onConflictDoUpdate({
+          target: [
+            pluginEntities.companyId,
+            pluginEntities.pluginId,
+            pluginEntities.entityType,
+            pluginEntities.externalId,
+          ],
+          set: {
+            ...input,
+            updatedAt: now,
+          },
+        })
         .returning()
         .then((rows) => rows[0]);
     },
@@ -753,27 +735,6 @@ export function pluginRegistryService(db: Db) {
       input: { schedule: string; status?: PluginJobStatus },
     ) => {
       return writePluginJobChange(db, async db => {
-        const existing = await db
-          .select()
-          .from(pluginJobs)
-          .where(and(eq(pluginJobs.pluginId, pluginId), eq(pluginJobs.jobKey, jobKey)))
-          .for("update")
-          .then((rows) => rows[0] ?? null);
-
-        if (existing) {
-          return db
-            .update(pluginJobs)
-            .set({
-              schedule: input.schedule,
-              nextRunAt: existing.schedule === input.schedule ? existing.nextRunAt : null,
-              status: input.status ?? existing.status,
-              updatedAt: new Date(),
-            })
-            .where(eq(pluginJobs.id, existing.id))
-            .returning()
-            .then((rows) => rows[0]);
-        }
-
         return db
           .insert(pluginJobs)
           .values({
@@ -781,6 +742,15 @@ export function pluginRegistryService(db: Db) {
             jobKey,
             schedule: input.schedule,
             status: input.status ?? "active",
+          })
+          .onConflictDoUpdate({
+            target: [pluginJobs.pluginId, pluginJobs.jobKey],
+            set: {
+              schedule: input.schedule,
+              nextRunAt: sql`case when ${pluginJobs.schedule} = ${input.schedule} then ${pluginJobs.nextRunAt} else null end`,
+              status: input.status ? input.status : sql`${pluginJobs.status}`,
+              updatedAt: new Date(),
+            },
           })
           .returning()
           .then((rows) => rows[0]);

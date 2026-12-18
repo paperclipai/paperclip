@@ -71,7 +71,7 @@ index 0214a50..a68121d 100644
 +                                const progressTask = session.liveBackgroundTasks.get(message.task_id);
 +                                if (progressTask?.isSubagent &&
 +                                    progressTask.parentToolUseId &&
-+                                    (message.summary || message.description)) {
++                                    (message.summary || message.description || message.last_tool_name)) {
 +                                    await sendUpdate({
 +                                        sessionId: message.session_id,
 +                                        update: {

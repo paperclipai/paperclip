@@ -147,4 +147,60 @@ describe("subagent timeline rows", () => {
     const group = timeline[0] as TaskChatSubagentGroupItem;
     expect(group.subagents[0]).toMatchObject({ status: "completed", result: "Look for tests\nDuration: 1200 ms" });
   });
+
+  it("preserves prior non-null child role, model, summary, prompt, and result when later delegation snapshots omit them", () => {
+    const timeline = rows([
+      delegation(1, "toolu_keep", "running", {
+        role: "Explore",
+        model: "claude-haiku-5-5",
+        summary: "Trace retry path",
+        prompt: "Find every retry.",
+      }),
+      delegation(2, "toolu_keep", "completed", {
+        role: null,
+        model: null,
+        summary: null,
+        prompt: null,
+        result: "Retries create a new row.",
+      }),
+    ], false);
+    const group = timeline[0] as TaskChatSubagentGroupItem;
+    expect(group.subagents[0]).toMatchObject({
+      agentType: "Explore",
+      model: "claude-haiku-5-5",
+      description: "Trace retry path",
+      prompt: "Find every retry.",
+      status: "completed",
+      result: "Retries create a new row.",
+    });
+
+    // Also preserves fields across a single-child delegation even if childId changes on completion.
+    const singleFallback = rows([
+      delegation(1, "cursor_task_1", "running", {
+        childId: "cursor_task_1",
+        role: "research",
+        model: "composer-2",
+        summary: "Read alpha.txt",
+        prompt: "Read alpha.txt and report the code.",
+      }),
+      delegation(2, "cursor_task_1", "completed", {
+        childId: "cursor_agent_alt_id",
+        role: null,
+        model: null,
+        summary: "Read alpha.txt",
+        prompt: null,
+        activitySummary: "Duration: 1200 ms",
+        result: null,
+      }),
+    ], false);
+    const singleGroup = singleFallback[0] as TaskChatSubagentGroupItem;
+    expect(singleGroup.subagents[0]).toMatchObject({
+      agentType: "research",
+      model: "composer-2",
+      description: "Read alpha.txt",
+      prompt: "Read alpha.txt and report the code.",
+      status: "completed",
+      result: "Duration: 1200 ms",
+    });
+  });
 });

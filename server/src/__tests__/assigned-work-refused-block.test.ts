@@ -3,7 +3,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, companies, createDb, environments, heartbeatRuns,
-  issueRecoveryActions, issues,
+  issueComments, issueRecoveryActions, issues,
 } from "@paperclipai/db";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION } from "../services/recovery/assigned-work-sweep.js";
 import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, createAutomaticFollowUpPacing } from "../services/recovery/automatic-follow-up-pacing.js";
@@ -211,4 +211,146 @@ describePostgres("assigned-work sweep refused continuations and block reverts", 
     expect(await sweep.checkIssue({ companyId: f.companyId, issueId })).toMatchObject({ outcome: "deferred_cap" });
     expect(enqueueWakeup).not.toHaveBeenCalled();
   }, 60_000);
+
+  it("repairs a stranded in_progress chat_channel task behind Run A -> workspace_busy Run B -> execution_reconciliation_required Run C", async () => {
+    const f = await seedCompany();
+    const now = new Date();
+    const runATime = new Date(now.getTime() - 20 * 60_000);
+    const issueId = await f.issue({ status: "in_progress", originKind: "chat_channel", updatedAt: runATime });
+    const runA = await f.run(issueId, {
+      runtimeMode: "native",
+      status: "failed",
+      errorCode: "native_restart_recovery_blocked",
+      error: "native_retry_source_superseded",
+      createdAt: runATime,
+      startedAt: new Date(runATime.getTime() + 1_000),
+      finishedAt: new Date(runATime.getTime() + 60_000),
+    });
+    await db.insert(issueRecoveryActions).values({
+      companyId: f.companyId,
+      sourceIssueId: issueId,
+      kind: "active_run_watchdog",
+      status: "active",
+      ownerType: "board",
+      returnOwnerAgentId: f.agentId,
+      cause: "native_restart_recovery_blocked",
+      fingerprint: `native-restart:${runA.id}`,
+      nextAction: "This run stopped before it finished. Your saved work is kept.",
+      evidence: { runId: runA.id, reason: "native_retry_source_superseded", trigger: "same_run_retry" },
+      updatedAt: runA.finishedAt!,
+    });
+    const runBTime = new Date(runATime.getTime() + 70_000);
+    const runB = await f.run(issueId, {
+      runtimeMode: "legacy",
+      status: "cancelled",
+      errorCode: "workspace_busy",
+      error: "Workspace is busy",
+      createdAt: runBTime,
+      startedAt: new Date(runBTime.getTime() + 1_000),
+      finishedAt: new Date(runBTime.getTime() + 2_000),
+      resultJson: {
+        executionRecovery: { kind: "workspace_wait", providerWorkStarted: false },
+        cancellation: { source: "control_plane", expected: true, initiator: { type: "system" }, reason: "Waiting", recordedAt: runBTime.toISOString() },
+      },
+    });
+    const runCTime = new Date(runBTime.getTime() + 5_000);
+    await f.run(issueId, {
+      runtimeMode: "legacy",
+      status: "cancelled",
+      errorCode: "execution_reconciliation_required",
+      error: "Saved work recovered. Retry continues from it.",
+      retryOfRunId: runB.id,
+      scheduledRetryReason: "workspace_busy",
+      createdAt: runCTime,
+      startedAt: null,
+      finishedAt: new Date(runCTime.getTime() + 1_000),
+      resultJson: { stopReason: "execution_reconciliation_required", timeoutSource: "stale_queued_run_gate" },
+    });
+
+    const enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }) as never);
+    const sweep = assignedWorkSweep(db, { enqueueWakeup, now: () => now });
+    const suspects = (await sweep.listSuspects({ companyId: f.companyId }, null, 100)).map(row => row.id);
+    expect(suspects).toContain(issueId);
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId })).toMatchObject({ outcome: "repaired" });
+    const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    expect(actions[0]).toMatchObject({ status: "resolved", outcome: "restored" });
+    expect(actions[0]?.evidence).toMatchObject({
+      freshContinuation: { sourceRunId: runA.id, trigger: "assigned_work" },
+      continuationDelivery: "pending",
+    });
+  }, 60_000);
+
+  it.each(["user_stop", "person_owned_failure", "reassigned_agent"] as const)(
+    "keeps a chat_channel task waiting on conversation when execution_reconciliation_required is behind %s",
+    async mode => {
+      const f = await seedCompany();
+      const now = new Date();
+      const runATime = new Date(now.getTime() - 20 * 60_000);
+      const issueId = await f.issue({ status: "in_progress", originKind: "chat_channel", updatedAt: runATime });
+      const runA = await f.run(issueId, {
+        runtimeMode: "native",
+        status: mode === "user_stop" ? "cancelled" : "failed",
+        errorCode: mode === "user_stop" ? "cancelled"
+          : mode === "person_owned_failure" ? "provider_auth_failed"
+            : "native_restart_recovery_blocked",
+        error: mode === "user_stop" ? "Stopped"
+          : mode === "person_owned_failure" ? "Auth failed"
+            : "native_retry_source_superseded",
+        createdAt: runATime,
+        startedAt: new Date(runATime.getTime() + 1_000),
+        finishedAt: new Date(runATime.getTime() + 60_000),
+        resultJson: mode === "user_stop" ? {
+          cancellation: { source: "operator", expected: true, initiator: { type: "user", id: "owner" }, reason: "Stopped", recordedAt: runATime.toISOString() },
+        } : null,
+      });
+      await db.insert(issueRecoveryActions).values({
+        companyId: f.companyId,
+        sourceIssueId: issueId,
+        kind: "active_run_watchdog",
+        status: "active",
+        ownerType: mode === "reassigned_agent" ? "system" : "board",
+        cause: "native_continuation_requires_reconciliation",
+        fingerprint: `native:${runA.id}`,
+        nextAction: "Send a message to continue.",
+        evidence: { runId: runA.id },
+        updatedAt: runA.finishedAt!,
+      });
+      const runBTime = new Date(runATime.getTime() + 70_000);
+      await f.run(issueId, {
+        runtimeMode: "legacy",
+        status: "cancelled",
+        errorCode: "execution_reconciliation_required",
+        error: "Saved work recovered.",
+        createdAt: runBTime,
+        startedAt: null,
+        finishedAt: new Date(runBTime.getTime() + 1_000),
+        resultJson: { stopReason: "execution_reconciliation_required", timeoutSource: "stale_queued_run_gate" },
+      });
+      if (mode === "reassigned_agent") {
+        const [newAgent] = await db.insert(agents).values({
+          companyId: f.companyId,
+          name: "New Engineer",
+          role: "engineer",
+          status: "idle",
+          adapterType: "process",
+          adapterConfig: {},
+          runtimeConfig: {},
+          permissions: {},
+        }).returning();
+        await db.update(issues).set({ assigneeAgentId: newAgent!.id }).where(eq(issues.id, issueId));
+      }
+
+      const enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }) as never);
+      const sweep = assignedWorkSweep(db, { enqueueWakeup, now: () => now });
+      if (mode === "reassigned_agent") {
+        expect((await sweep.listSuspects({ companyId: f.companyId }, null, 100)).map(row => row.id)).not.toContain(issueId);
+      }
+      expect(await sweep.checkIssue({ companyId: f.companyId, issueId })).toMatchObject({
+        outcome: "ok",
+        verdict: { clause: "waiting", reason: "conversation" },
+      });
+      expect(enqueueWakeup).not.toHaveBeenCalled();
+    },
+    60_000,
+  );
 });

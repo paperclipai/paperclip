@@ -43,6 +43,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
   const memberships = useResourceMemberships(companyId);
   const { isMobile, setSidebarOpen } = useSidebar();
   const { pathname } = useLocation();
+  const isChatsRoute = /(?:^|\/)chats(?:\/|$)/.test(pathname);
   const activeRef = pathname.split("/chats/")[1]?.split("/")[0];
   const roster = agents.data ?? EMPTY_AGENTS;
   const missingIds = useMemo(() => {
@@ -108,7 +109,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     return agentChatPins.orderedKeys.filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
   }, [companyId, agentChatPins.orderedKeys]);
   const preloadTargets = useMemo(() => {
-    if (!chats.data?.length) return [];
+    if (!isChatsRoute || !chats.data?.length) return [];
     const chatsData: Issue[] = chats.data;
     function* orderedConversationChats(): Iterable<Issue> {
       const seenChatIds = new Set<string>();
@@ -131,11 +132,11 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       }
     }
     return topTaskTargets(orderedConversationChats(), (chat) => ({ id: chat.id, identifier: chat.identifier ?? null }));
-  }, [chats.data, chatByAgentId, orderedAgents, pinnedAgentIds]);
+  }, [isChatsRoute, chats.data, chatByAgentId, orderedAgents, pinnedAgentIds]);
   usePreloadTaskChats(
     companyId,
     preloadTargets,
-    Boolean(companyId && chats.isSuccess && preloadTargets.length > 0),
+    Boolean(isChatsRoute && companyId && chats.isSuccess && preloadTargets.length > 0),
     { cooldownScope: "agent-conversations" },
   );
 

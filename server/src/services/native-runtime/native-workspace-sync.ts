@@ -82,6 +82,7 @@ interface NativeWorkspaceSyncDescriptor {
   finalizedAt: string | null;
   finalHostSha256: string | null;
   resourceDisposition: NativeWorkspaceResourceDisposition | null;
+  controllerOnly?: true;
 }
 
 export interface NativeWorkspaceSyncReference {
@@ -95,6 +96,7 @@ export interface NativeWorkspaceSyncReference {
   providerLeaseId: string;
   remoteCwd: string;
   resourceDisposition: NativeWorkspaceResourceDisposition | null;
+  controllerOnly?: true;
 }
 
 export interface PreparedNativeWorkspaceSync {
@@ -302,6 +304,7 @@ async function writeDescriptor(
     providerLeaseId: descriptor.binding.providerLeaseId,
     remoteCwd: descriptor.binding.remoteCwd,
     resourceDisposition: descriptor.resourceDisposition,
+    ...(descriptor.controllerOnly ? { controllerOnly: true } : {}),
   };
 }
 
@@ -351,6 +354,7 @@ export function readNativeWorkspaceSyncReference(
       candidate.resourceDisposition === "destroy"
         ? candidate.resourceDisposition
         : null,
+    ...(candidate.controllerOnly === true ? { controllerOnly: true } : {}),
   };
 }
 
@@ -573,6 +577,7 @@ async function readDescriptor(input: {
     finalHostSha256 !== input.reference.finalHostSha256 ||
     resourceDisposition === undefined ||
     resourceDisposition !== input.reference.resourceDisposition ||
+    (candidate.controllerOnly === true) !== (input.reference.controllerOnly === true) ||
     (candidate.state === "prepared" &&
       (candidate.finalizedAt !== null || finalHostSha256 !== null)) ||
     (candidate.state === "finalized" &&
@@ -607,6 +612,7 @@ async function readDescriptor(input: {
           : null,
       finalHostSha256,
       resourceDisposition,
+      ...(candidate.controllerOnly === true ? { controllerOnly: true } : {}),
     },
     baseline,
   };
@@ -908,6 +914,7 @@ export async function prepareNativeWorkspaceSync(input: {
   sameRunRecovery?: boolean;
   resourceDisposition?: NativeWorkspaceResourceDisposition;
   workspaceGitIndexRefresh?: boolean;
+  dotControllerOnly?: boolean;
   onPhase?: RuntimeSpanRunner;
   onCheckpoint?: (metrics: WorkspaceCheckpointMetrics) => Promise<void>;
   onEvent?: (event: AdapterRuntimeEvent) => Promise<void>;
@@ -953,6 +960,38 @@ export async function prepareNativeWorkspaceSync(input: {
     if (existingReference.remoteCwd !== target.remoteCwd) throw remoteRecoveryLeaseMismatch("workspace_sync", "remote_cwd");
     // The saved reference identifies the sandbox. The Runner still verifies the original process
     // and checkpoint before reattaching. There are no task files to recover from the old server.
+    return null;
+  }
+
+  if ((existingReference?.controllerOnly || (!existingReference && input.dotControllerOnly))
+    && run.driverKind === "openai_dot_mcp" && nativeRunHasNoWorkspaceAccess(run)) {
+    if (input.workspaceId !== run.id || run.companyId !== input.companyId
+      || input.lease.companyId !== run.companyId || input.lease.heartbeatRunId !== run.id
+      || input.lease.issueId !== (run.nativeIssueId ?? run.issueId)
+      || (target.leaseId && target.leaseId !== input.lease.id)
+      || (input.lease.providerLeaseId && input.lease.providerLeaseId !== providerLeaseId)) {
+      throw remoteRecoveryLeaseMismatch("workspace_sync", "lease_scope");
+    }
+    if (existingReference && !input.restartRecovery && !input.sameRunRecovery) {
+      throw new Error("native_workspace_sync_unexpected_existing_descriptor");
+    }
+    const baseline: DirectorySnapshot = { exclude: [], entries: new Map() };
+    const baselineSha256 = directorySnapshotSha256(baseline);
+    const now = new Date().toISOString();
+    const reference = await writeDescriptor({
+      schema: DESCRIPTOR_SCHEMA,
+      binding: {
+        runId: run.id, companyId: run.companyId, workspaceId: run.id,
+        leaseId: input.lease.id, providerLeaseId, remoteCwd: target.remoteCwd,
+        localCwd: path.resolve(input.workspaceLocalDir),
+      },
+      controllerOnly: true,
+      state: "prepared",
+      baselineSha256, baseline: serializeDirectorySnapshot(baseline),
+      gitSnapshot: null, seed: null, createdAt: now, finalizedAt: null, finalHostSha256: null,
+      resourceDisposition: input.resourceDisposition ?? null,
+    });
+    await persistRunReference(input.db, run.id, reference);
     return null;
   }
 
@@ -1234,6 +1273,7 @@ export async function resumeNativeWorkspaceSync(input: {
     throw new Error("workspace_sync_out_unrecoverable");
   }
   await input.assertOwnership?.();
+  if (existing.descriptor.controllerOnly) return true;
   if (
     existing.descriptor.state === "finalized" &&
     existing.descriptor.finalHostSha256

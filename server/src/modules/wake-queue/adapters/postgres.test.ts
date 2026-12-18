@@ -31,6 +31,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "../../../__tests__/helpers/embedded-postgres.js";
 import {
+  createFreshIssueRunStore,
   createPostgresIssueWakeAdmission,
   createPostgresWakeQueueAdapter,
   createWakeAdmissionReader,
@@ -2053,6 +2054,111 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
 
       const rows = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
       expect(rows).toHaveLength(0);
+    });
+
+    it("emits commit-bound queuedRunDispatch work signals from insertQueuedRun, finalizePromotedWake, and recovery run helpers", async () => {
+      const companyId = await seedCompany();
+      const agentId = await seedAgent({ companyId });
+      const freshIssueId = await seedIssue({ companyId, assigneeAgentId: agentId });
+      const promotedIssueId = await seedIssue({ companyId, assigneeAgentId: agentId });
+      const recoveryIssueId = await seedIssue({ companyId, assigneeAgentId: agentId });
+      const reviewIssueId = await seedIssue({ companyId, assigneeAgentId: agentId });
+      const freshWakeId = await seedDeferredWake({ companyId, agentId, issueId: freshIssueId });
+      const promotedWakeId = await seedDeferredWake({ companyId, agentId, issueId: promotedIssueId });
+      const promotedFinishingRunId = await seedRun({ companyId, agentId, contextSnapshot: { issueId: promotedIssueId }, status: "succeeded" });
+      const recoveryFinishingRunId = await seedRun({ companyId, agentId, contextSnapshot: { issueId: recoveryIssueId }, status: "succeeded" });
+      const reviewFinishingRunId = await seedRun({ companyId, agentId, contextSnapshot: { issueId: reviewIssueId }, status: "succeeded" });
+
+      const hints: Array<Record<string, unknown>> = [];
+      const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.queuedRunDispatch, (event, values) => {
+        if (event === "settled") for (const value of values ?? []) hints.push(JSON.parse(value));
+      });
+      try {
+        await db.transaction(async (tx) => {
+          await createFreshIssueRunStore(tx, companyId).insertQueuedRun({
+            agentId,
+            scopeKind: "issue",
+            issueId: freshIssueId,
+            invocationSource: "assignment",
+            triggerDetail: "system",
+            wakeupRequestId: freshWakeId,
+            contextSnapshot: { issueId: freshIssueId },
+            responsibleUserId: "responsible-user",
+            sessionIdBefore: null,
+            retryOfRunId: null,
+            continuationAttempt: 0,
+          });
+          expect(hints).toEqual([]);
+        });
+        expect(hints).toEqual([{ companyId }]);
+
+        hints.length = 0;
+        let called = false;
+        const adapter = createPostgresWakeQueueAdapter(db, stubDeps);
+        await adapter.withIssueExecutionLock({ companyId, runId: promotedFinishingRunId, now: new Date() }, async (locked, ports) => {
+          called = true;
+          await ports.transaction.finalizePromotedWake({
+            companyId,
+            wakeId: promotedWakeId,
+            deferredAgent: { id: agentId, companyId, name: "CodexCoder", invokable: true },
+            issue: locked.primaryIssue,
+            finishingRun: locked.run,
+            contextSnapshot: { issueId: promotedIssueId },
+            reason: "issue_execution_promoted",
+            source: "automation",
+            triggerDetail: null,
+            payload: {},
+            responsibleUserId: "responsible-user",
+            sessionBefore: null,
+            now: new Date(),
+          });
+          expect(hints).toEqual([]);
+          return { outcome: { kind: "released" as const }, postCommitEffects: [] };
+        });
+        expect(called).toBe(true);
+        expect(hints).toEqual([{ companyId }]);
+
+        hints.length = 0;
+        called = false;
+        await adapter.withIssueExecutionLock({ companyId, runId: recoveryFinishingRunId, now: new Date() }, async (locked, ports) => {
+          called = true;
+          await ports.transaction.queueImmediateRecoveryRun({
+            companyId,
+            issue: locked.primaryIssue,
+            finishingRun: locked.run,
+            recoveryAgent: { id: agentId, companyId, name: "CodexCoder", invokable: true },
+            reason: "immediate_recovery",
+            contextSnapshot: { issueId: recoveryIssueId },
+            responsibleUserId: "responsible-user",
+            sessionBefore: null,
+            now: new Date(),
+          });
+          expect(hints).toEqual([]);
+          return { outcome: { kind: "released" as const }, postCommitEffects: [] };
+        });
+        expect(called).toBe(true);
+        expect(hints).toEqual([{ companyId }]);
+
+        hints.length = 0;
+        called = false;
+        await adapter.withIssueExecutionLock({ companyId, runId: reviewFinishingRunId, now: new Date() }, async (locked, ports) => {
+          called = true;
+          await ports.transaction.queueReviewParticipantRecoveryRun({
+            companyId,
+            issue: locked.primaryIssue,
+            finishingRun: locked.run,
+            recoveryAgent: { id: agentId, companyId, name: "CodexCoder", invokable: true },
+            sessionBefore: null,
+            now: new Date(),
+          });
+          expect(hints).toEqual([]);
+          return { outcome: { kind: "released" as const }, postCommitEffects: [] };
+        });
+        expect(called).toBe(true);
+        expect(hints).toEqual([{ companyId }]);
+      } finally {
+        unsubscribe();
+      }
     });
   });
 });

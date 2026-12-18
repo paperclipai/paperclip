@@ -334,7 +334,11 @@ export function taskSearchCtes(
   const phraseMatch = (field: SQL) => sql`coalesce(${field} ILIKE ${search.containsPattern}, false)`;
   const identExact = taskSearchIdentExact(search);
   const identStarts = taskSearchIdentStarts(search);
-  const issueBitmask = taskSearchIssueBitmask(search);
+  const hasShortToken = search.tokens.some((token) => /^[\p{L}]{1,3}$/u.test(token));
+  const singleDirectIdentToken = n === 1 && !hasShortToken && search.identifierQuery === search.tokens[0];
+  const issueBitmask = singleDirectIdentToken
+    ? sql`(CASE WHEN (${identExact} OR ${identStarts}) THEN 3 ELSE 1 END)::int`
+    : taskSearchIssueBitmask(search);
   const { allowed: fuzzyAllowed, predicate: fuzzy } = taskSearchFuzzyCondition(search);
 
   // Carry flags, not potentially large bodies, through materialized stages.
@@ -345,8 +349,28 @@ export function taskSearchCtes(
     issueMaskExpr: SQL;
     commentMaskExpr: SQL;
     documentMaskExpr: SQL;
+    guardByIssueMask?: boolean;
   }) => {
     const combinedMask = sql`(${input.issueMaskExpr} | ${input.commentMaskExpr} | ${input.documentMaskExpr})`;
+    const hasIssueMatch = input.guardByIssueMask ? sql`${input.issueMaskExpr} <> 0` : null;
+    const hasIdentMatch = input.guardByIssueMask ? sql`((${input.issueMaskExpr} & ${identBit}) <> 0)` : null;
+    const identExactExpr = hasIdentMatch ? sql`(${hasIdentMatch} AND ${identExact})` : identExact;
+    const identStartsExpr = hasIdentMatch ?? identStarts;
+    const titleExactExpr = hasIssueMatch
+      ? sql`(${hasIssueMatch} AND lower(issues.title) = ${search.phrase})`
+      : sql`lower(issues.title) = ${search.phrase}`;
+    const titleStartsExpr = hasIssueMatch
+      ? sql`(${hasIssueMatch} AND issues.title ILIKE ${search.startsWithPattern})`
+      : sql`issues.title ILIKE ${search.startsWithPattern}`;
+    const titlePhraseExpr = hasIssueMatch && !hasShortToken
+      ? sql`(${hasIssueMatch} AND ${phraseMatch(sql`issues.title`)})`
+      : phraseMatch(sql`issues.title`);
+    const titleCoverageExpr = hasIssueMatch
+      ? sql`CASE WHEN ${hasIssueMatch} THEN ${coverage(titleTerms)} ELSE 0 END`
+      : coverage(titleTerms);
+    const titleWordCoverageExpr = hasIssueMatch
+      ? sql`CASE WHEN ${hasIssueMatch} THEN ${coverage(wordTerms)} ELSE 0 END`
+      : coverage(wordTerms);
     const fieldFlags = includeFieldMatchFlags
       ? sql`
         ${phraseMatch(sql`issues.identifier`)} AS ident_phrase,
@@ -364,13 +388,13 @@ export function taskSearchCtes(
       SELECT issues.id, issues.identifier, issues.title,
         issues.status, ${inlineDisplayStatusColumn}issues.priority, issues.assignee_agent_id, issues.assignee_user_id,
         issues.project_id, issues.created_at, issues.updated_at,
-        ${identExact} AS ident_exact, ${identStarts} AS ident_starts,
-        lower(issues.title) = ${search.phrase} AS title_exact,
-        issues.title ILIKE ${search.startsWithPattern} AS title_starts,
-        ${phraseMatch(sql`issues.title`)} AS title_phrase,
+        ${identExactExpr} AS ident_exact, ${identStartsExpr} AS ident_starts,
+        ${titleExactExpr} AS title_exact,
+        ${titleStartsExpr} AS title_starts,
+        ${titlePhraseExpr} AS title_phrase,
         ${fieldFlags}
-        ${coverage(titleTerms)} AS title_coverage,
-        ${coverage(wordTerms)} AS title_word_coverage,
+        ${titleCoverageExpr} AS title_coverage,
+        ${titleWordCoverageExpr} AS title_word_coverage,
         ${popcountMask(input.issueMaskExpr, n)} AS issue_coverage,
         ${popcountMask(input.commentMaskExpr, n)} AS comment_coverage,
         ${popcountMask(input.documentMaskExpr, n)} AS document_coverage,
@@ -387,12 +411,15 @@ export function taskSearchCtes(
       issueMaskExpr: sql`lc.issue_mask`,
       commentMaskExpr: sql`lc.comment_mask`,
       documentMaskExpr: sql`lc.document_mask`,
+      guardByIssueMask: true,
     })}
     FROM literal_candidates lc
     JOIN issues ON issues.id = lc.id
     WHERE issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND ${readCondition ?? sql`true`}
       ${scopeFilter ? sql`AND ${scopeFilter}` : sql``}
   `;
+
+  const matchedBaseMaterialization = includeDisplayStatus ? sql`NOT MATERIALIZED` : sql`MATERIALIZED`;
 
   const matchedCtes = fuzzyAllowed
     ? sql`
@@ -409,7 +436,7 @@ export function taskSearchCtes(
         ${scopeFilter ? sql`AND ${scopeFilter}` : sql``}
         AND ${fuzzy}
     ),
-    ${matchedBaseName} AS MATERIALIZED (
+    ${matchedBaseName} AS ${matchedBaseMaterialization} (
       SELECT * FROM literal_matches
       UNION ALL
       ${projectFlags({
@@ -445,7 +472,7 @@ export function taskSearchCtes(
           ${taskSearchAny(sql`issues.title`, search)}
           OR ${taskSearchAny(sql`issues.identifier`, search)}
           OR ${taskSearchAny(sql`issues.description`, search)}
-          OR ${identStarts}
+          ${singleDirectIdentToken ? sql`` : sql`OR ${identStarts}`}
         )
     ),
     literal_candidates AS MATERIALIZED (

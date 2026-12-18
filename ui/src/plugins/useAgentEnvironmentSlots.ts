@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Agent } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
-import { environmentsApi } from "@/api/environments";
+import { companyEnvironmentsQuery } from "@/lib/company-environments-query";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { queryViewKind } from "@/components/QueryView";
 import {
@@ -116,11 +116,9 @@ export function useAgentEnvironmentSlots(slots: ResolvedPluginSlot[], agentId: s
   });
   const environmentId = config?.defaultEnvironmentId
     ?? (inherits && queryViewKind(instance) !== "error" ? instance.data?.defaultEnvironmentId : null);
-  const environments = useQuery({
-    queryKey: queryKeys.environments.list(companyId ?? "pending"),
-    queryFn: () => environmentsApi.list(companyId!),
-    enabled: Boolean(environmentId),
-  });
+  const environments = useQuery(
+    companyEnvironmentsQuery(companyId, { enabled: Boolean(environmentId) }),
+  );
   const environment = environmentId && queryViewKind(environments) !== "error"
     ? environments.data?.find(environment => environment.id === environmentId) : undefined;
   const filtered = useMemo(() => slots.filter(slot => !slot.agentEnvironmentDriver
