@@ -575,9 +575,10 @@ export function toolResultErrorDetails(result: Record<string, unknown>): {
     .find(Boolean)
     ?? [...text.matchAll(/"error_category"\s*:\s*"([^"]+)"/g)]
       .map((match) => explicitErrorCategory(match[1])).find(Boolean);
-  const retryable = explicitRetryable === true
-    || sources.some((source) => source.retryable === true || source.retryability === "later")
-    || RETRYABLE_TOOL_TEXT.test(text);
+  const retryable = explicitRetryable === undefined
+    ? sources.some((source) => source.retryable === true || source.retryability === "later")
+      || RETRYABLE_TOOL_TEXT.test(text)
+    : explicitRetryable;
   return {
     ...(toolCode ? { toolCode } : {}),
     ...(retryable ? { retryable: true as const } : {}),

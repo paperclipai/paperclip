@@ -868,6 +868,12 @@ describe("assigned MCP runner tools", () => {
     expect(toolResultErrorDetails({ isError: true, code: "rate_limited" })).toEqual({ toolCode: "rate_limited" });
     expect(toolResultErrorDetails({ isError: true, structuredContent: { error_category: "VALIDATION", is_retryable: false } }))
       .toEqual({ errorCategory: "VALIDATION", isRetryable: false });
+    expect(toolResultErrorDetails({
+      structuredContent: { is_retryable: false },
+      content: "Busy now (code: busy, retryable)",
+    })).toEqual({ toolCode: "busy", isRetryable: false });
+    expect(toolResultErrorDetails({ structuredContent: { is_retryable: true }, content: "The tool returned an error." }))
+      .toEqual({ retryable: true, isRetryable: true });
     expect(toolResultErrorDetails({ content: '{"code":"quota_exceeded","error_category":"RATE_LIMIT","is_retryable":true}' }))
       .toEqual({ toolCode: "quota_exceeded", retryable: true, errorCategory: "RATE_LIMIT", isRetryable: true });
   });
