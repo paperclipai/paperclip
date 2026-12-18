@@ -272,11 +272,14 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
         .where(and(eq(dotAgentBindings.id, bindingId), eq(dotAgentBindings.companyId, s.companyId))).for("update");
       const offer = binding && await readOpenDotOffer(tx, s, itemId, now());
       if (offer) {
-        const [item] = await tx.insert(dotMailboxItems).values({ companyId: s.companyId, bindingId: offer.bindingId,
-          bindingGeneration: offer.bindingGeneration, assignmentId: offer.assignmentId, kind: "assignment",
-          sourceEventId: dotPickupSourcePrefix + offer.assignmentId, references: offer.references }).onConflictDoNothing().returning();
-        if (item) {
-          await tx.insert(deliveries).values({ subscriptionId: s.id, mailboxItemId: item.id, nextAttemptAt: new Date(now()), event: dotMailboxEvent(s, item, true) }).onConflictDoNothing();
+        const sourceEventId = dotPickupSourcePrefix + offer.assignmentId;
+        const [existing] = await tx.select({ id: dotMailboxItems.id }).from(dotMailboxItems).where(and(eq(dotMailboxItems.companyId, s.companyId),
+          eq(dotMailboxItems.bindingId, offer.bindingId), eq(dotMailboxItems.bindingGeneration, offer.bindingGeneration), eq(dotMailboxItems.sourceEventId, sourceEventId)));
+        if (!existing) {
+          await notifyDeliveryWork(tx, queue, `binding:${offer.bindingId}`);
+          await tx.insert(dotMailboxItems).values({ companyId: s.companyId, bindingId: offer.bindingId,
+            bindingGeneration: offer.bindingGeneration, assignmentId: offer.assignmentId, kind: "assignment",
+            sourceEventId, references: offer.references }).onConflictDoNothing();
         }
       }
       await tx.update(deliveries).set({ finishedAt: new Date(now()), outcome: "delivered" })
