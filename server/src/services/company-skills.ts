@@ -8,7 +8,7 @@ import { notifySkillVersionRetention } from "./skill-version-retention-notificat
 import { managedSkillContent, type SkillContentPublication } from "./managed-skill-content.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { verifyFileManifest } from "./file-manifest-cache.js";
-import { skillPackageStorageEnabled, skillPackageStore, skillVersionFileMap, skillVersionUsesWholePackage, skillVersionMetadataColumns, withSkillPackageReadScope, type StoredSkillVersion } from "./skill-package-store.js";
+import { descriptorColumns, skillPackageStorageEnabled, skillPackageStore, skillVersionFileMap, skillVersionUsesWholePackage, skillVersionMetadataColumns, withSkillPackageReadScope, type StoredSkillVersion } from "./skill-package-store.js";
 import { skillPackageRuntime } from "./skill-package-runtime.js";
 import type { SkillPackageFileMapping } from "@paperclipai/db";
 import { ensureSkillCacheDirectory, protectedVersions, withSkillVersionCacheLock } from "./skill-version-cache.js";
@@ -421,9 +421,26 @@ export type RuntimeSkillVersionSelection = {
   runtimeName: string;
   versionId: string | null;
   currentVersionId: string | null;
+  followsLocalFolder: boolean;
+};
+
+export const runtimeSkillColumns = {
+  skill: companySkills, version: skillVersionMetadataColumns, receipt: descriptorColumns,
+};
+export const currentSkillVersion = and(eq(companySkillVersions.companyId, companySkills.companyId),
+  eq(companySkillVersions.companySkillId, companySkills.id), eq(companySkillVersions.id, companySkills.currentVersionId));
+export const currentSkillPackage = and(eq(companySkillRepositorySnapshots.companyId, companySkills.companyId),
+  eq(companySkillRepositorySnapshots.id, sql`coalesce(${companySkillVersions.repositorySnapshotId}, ${companySkillVersions.packageSnapshotId})`));
+
+export type InstalledRuntimeSkill = {
+  skill: CompanySkillRow;
+  version: StoredSkillVersion | null;
+  receipt: Awaited<ReturnType<ReturnType<typeof skillPackageStore>["descriptor"]>> | null;
 };
 
 type RuntimeSkillEntryOptions = {
+  environmentRows?: InstalledRuntimeSkill[];
+  publishVersion?: (db: Db, version: StoredSkillVersion, markdown: string) => Promise<{ source: string }>;
   selectVersions?: (entries: RuntimeSkillVersionSelection[]) => Promise<Set<string>>;
   materializeMissing?: boolean;
   versionSelections?: Map<string, string | null>;
@@ -478,7 +495,7 @@ type PlannedSkillReassignment = {
 };
 
 type RuntimeSkillSourceResolution =
-  | { status: "available"; source: string }
+  | { status: "available"; source: string; detail?: never }
   | { status: "missing"; source: string; detail: string };
 
 type BundledSkillReleaseSnapshot = {
@@ -7002,6 +7019,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
               detail: "The selected skill version will be materialized on the next run." };
           }
         }
+        if (options.publishVersion) {
+          const published = await measureRunPhase("skills.version.materialize", () => options.publishVersion!(packageDb, version, skill.markdown));
+          return { status: "available", ...published };
+        }
         const versionSource = await measureRunPhase("skills.version.materialize", () => materializeVersionSnapshot(companyId, skill, version));
         if (versionSource) return { status: "available", source: versionSource };
         return { status: "missing", source: versionPath, detail: "The selected skill version produced no files." };
@@ -7114,12 +7135,30 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       await options.selectVersions?.([]);
       return consume([]);
     }
-    // Probe only the selected metadata. Public selections avoid scanning
-    // unrelated source permissions; restricted selections still authorize now.
     const requested = options.onlyKeys ?? (options.selectionConfig && !options.includeLegacy
       ? new Set(readPaperclipSkillSyncPreference(options.selectionConfig).desiredSkills) : null);
-    const columns = { key: companySkills.key, slug: companySkills.slug, sourceLocator: companySkills.sourceLocator,
-      sourceKind: sql<string>`${companySkills.metadata}->>'sourceKind'`, accessSourceId: companySkills.accessSourceId };
+    const prepare = async (selected: RuntimeSkillEntryOptions, unrestrictedOnly: boolean, rows?: CompanySkill[]) => {
+      const entries = await resolveRuntimeSkillEntries(companyId, selected, unrestrictedOnly, rows);
+      return measureRunPhase("skills.consume", () => consume(entries));
+    };
+    // A native reader can consume public rows from the same statement that
+    // resolved the driver bindings. Directory adapters must read their version
+    // under the lease below. Restricted sources always use the full ACL path.
+    if (options.publishVersion && !options.admittedVersionsOnly && requested?.size && visibility().canReadCompany(companyId)) {
+      const environment = options.environmentRows?.filter(({ skill }) =>
+        skill.companyId === companyId && skill.accessSourceId === null && requested.has(skill.key));
+      const rows = environment?.length === requested.size ? environment
+        : await measureRunPhase("skills.rows", () => db.select(runtimeSkillColumns).from(companySkills)
+          .leftJoin(companySkillVersions, currentSkillVersion)
+          .leftJoin(companySkillRepositorySnapshots, currentSkillPackage)
+          .where(and(eq(companySkills.companyId, companyId), inArray(companySkills.key, [...requested]), isNull(companySkills.accessSourceId)))
+          .orderBy(asc(companySkills.name), asc(companySkills.key)));
+      if (rows.length === requested.size) return withSkillPackageReadScope(db, () => {
+        for (const { version, receipt } of rows) if (version) packageReader.remember(version, receipt);
+        return prepare({ ...options, onlyKeys: requested }, true, rows.map(row => toCompanySkill(row.skill)));
+      });
+    }
+    const columns = { accessSourceId: companySkills.accessSourceId };
     let installed = requested?.size && visibility().canReadCompany(companyId) ? await db.select(columns)
       .from(companySkills).where(and(eq(companySkills.companyId, companyId), inArray(companySkills.key, [...requested]))) : [];
     if (requested && installed.some(skill => skill.accessSourceId !== null)) {
@@ -7130,50 +7169,58 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     if (!preparedSelection) {
       await measureRunPhase("skills.inventory", () => ensureSkillInventoryCurrent(companyId, { force: true }));
     }
-    const resolve = async (selected: RuntimeSkillEntryOptions) => {
-      // Recheck scope on the full row read: a public-to-project change between
-      // the probe and consumption must fail closed.
-      const runtimeOptions = preparedSelection ? { ...selected, onlyKeys: requested } : selected;
-      const entries = await listRuntimeSkillEntriesLocked(companyId, runtimeOptions,
-        Boolean(preparedSelection && installed.every(skill => skill.accessSourceId === null)));
-      return measureRunPhase("skills.consume", () => consume(entries));
-    };
-    // Saved versions only: nothing is published to or pinned in the cache, so
-    // a reattaching turn does not queue behind other runs' materialization.
-    if (options.admittedVersionsOnly) {
-      return withSkillPackageReadScope(db, () => resolve({ ...options, snapshotLatest: false }));
-    }
-    return withSkillPackageReadScope(db, () => withSkillVersionCacheLock(db, companyId, () => resolve(options), false, "shared"));
+    const resolve = async (selected: RuntimeSkillEntryOptions) => prepare(
+      preparedSelection ? { ...selected, onlyKeys: requested } : selected,
+      Boolean(preparedSelection && installed.every(skill => skill.accessSourceId === null)),
+    );
+    // Runtime assets use their own per-digest publication and retention.
+    // Only directory consumers need the version-cache lease through consume.
+    return withSkillPackageReadScope(db, () => {
+      if (options.admittedVersionsOnly) return resolve({ ...options, snapshotLatest: false });
+      if (options.publishVersion) return resolve(options);
+      return withSkillVersionCacheLock(db, companyId, () => resolve(options), false, "shared");
+    });
   }
 
-  async function listRuntimeSkillEntriesLocked(
+  async function resolveRuntimeSkillEntries(
     companyId: string,
     options: RuntimeSkillEntryOptions,
     unrestrictedOnly = false,
+    installed?: CompanySkill[],
   ): Promise<PaperclipSkillEntry[]> {
     const references = !options.onlyKeys && options.selectionConfig ? await listReferenceTargets(companyId) : [];
     const selectedKeys = options.onlyKeys ?? (options.selectionConfig ? new Set(
       (options.includeLegacy ? resolveLegacyPaperclipDesiredSkillNames : resolvePaperclipDesiredSkillNames)(
         options.selectionConfig, references.map(skill => ({ key: skill.key, runtimeName: buildSkillRuntimeName(skill.key, skill.slug) }))),
     ) : undefined);
-    let skills = await measureRunPhase("skills.rows", () => readFullSkillRows(companyId, selectedKeys, unrestrictedOnly));
-    for (const [key, versionId] of options.versionSelections ?? []) {
-      if (!versionId || (selectedKeys && !selectedKeys.has(key))) continue;
-      const [version] = await db.select({ skillId: companySkillVersions.companySkillId }).from(companySkillVersions)
-        .where(and(eq(companySkillVersions.companyId, companyId), eq(companySkillVersions.id, versionId)));
-      // A saved JSONB selection map has a different key order from the fresh
-      // name/key query. Replace existing rows in place so pinning versions does
-      // not reorder the server-produced preference (and its session fingerprint).
-      const index = skills.findIndex(skill => skill.key === key);
-      if (index !== -1) skills.splice(index, 1);
-      const owner = version ? await getById(companyId, version.skillId) : null;
-      if (owner) skills.splice(index === -1 ? skills.length : index, 0,
-        { ...owner, key, slug: owner.key === key ? owner.slug : key.split("/").at(-1)! });
+    const skills = installed ?? await measureRunPhase("skills.rows", () => readFullSkillRows(companyId, selectedKeys, unrestrictedOnly));
+    // A pin follows its original owner across renames. Reuse the authorized
+    // rows in the common case and batch any missing owners under the same ACL.
+    const pins = [...options.versionSelections ?? []].filter((pair): pair is [string, string] =>
+      Boolean(pair[1]) && (!selectedKeys || selectedKeys.has(pair[0])));
+    const ids = installed ? [] : skills.flatMap(skill => !options.versionSelections?.get(skill.key) && skill.currentVersionId ? [skill.currentVersionId] : []);
+    const versions = await packageReader.prefetch(companyId, [...ids, ...pins.map(([, id]) => id)]);
+    if (pins.length) {
+      const owners = new Map(skills.map(skill => [skill.id, skill]));
+      const byVersion = new Map(versions.map(version => [version.id, version.companySkillId]));
+      const missing = [...new Set(pins.flatMap(([, id]) => {
+        const owner = byVersion.get(id);
+        return owner && !owners.has(owner) ? [owner] : [];
+      }))];
+      if (missing.length) {
+        const rows = await db.select(selectCompanySkillColumns()).from(companySkills).where(and(
+          eq(companySkills.companyId, companyId), inArray(companySkills.id, missing), await visibility().condition(companyId)));
+        for (const row of rows) owners.set(row.id, toCompanySkill(row));
+      }
+      // Preserve selection order even when the saved JSONB map orders keys differently.
+      for (const [key, id] of pins) {
+        const index = skills.findIndex(skill => skill.key === key);
+        if (index !== -1) skills.splice(index, 1);
+        const owner = owners.get(byVersion.get(id)!);
+        if (owner) skills.splice(index === -1 ? skills.length : index, 0,
+          { ...owner, key, slug: owner.key === key ? owner.slug : key.split("/").at(-1)! });
+      }
     }
-    await packages.prefetch(companyId, skills.flatMap(skill => {
-      const id = options.versionSelections?.get(skill.key) ?? skill.currentVersionId;
-      return id ? [id] : [];
-    }));
 
     const roots = projectRootsOnce(companyId, db);
     const selected: Array<{ skill: CompanySkill; selection: RuntimeSkillVersionSelection; installedResolution: RuntimeSkillSourceResolution | null }> = [];
@@ -7181,9 +7228,9 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       if (selectedKeys && !selectedKeys.has(skill.key)) continue;
       let installedResolution: RuntimeSkillSourceResolution | null = null;
       const unpinned = !options.versionSelections?.get(skill.key);
-      const installedFolder = options.snapshotLatest && unpinned && skill.sourceType === "local_path"
-        && skill.metadata?.sourceKind !== "paperclip_bundled"
-        ? await skillFolder(skill, roots) : null;
+      const followsLocalFolder = Boolean(options.snapshotLatest && unpinned && skill.sourceType === "local_path"
+        && skill.metadata?.sourceKind !== "paperclip_bundled");
+      const installedFolder = followsLocalFolder ? await skillFolder(skill, roots) : null;
       const installedDirectory = installedFolder && await isUsableSkillFolder(installedFolder) ? installedFolder.directory : null;
       if (installedDirectory) await keepRealDirectory(skill, installedFolder!, db);
       const isFolderOutside = installedFolder !== null && !installedDirectory && await isSkillPathOutside(installedFolder);
@@ -7196,8 +7243,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         && skillVersionUsesWholePackage(installedVersion, installedManifest)
         ? await verifyFileManifest(installedDirectory, installedManifest.files)
         : false;
-      if (skill.sourceType === "local_path" && skill.metadata?.sourceKind !== "paperclip_bundled"
-        && !installedUnchanged && options.snapshotLatest && unpinned && (!skill.currentVersionId || installedDirectory)) {
+      if (followsLocalFolder && !installedUnchanged && (!skill.currentVersionId || installedDirectory)) {
         // Capture installed bytes only. Older remote imports can have no
         // version yet; execution must not fetch their missing files upstream.
         const installed: RuntimeSkillSourceResolution | null = installedDirectory ? { status: "available", source: installedDirectory }
@@ -7229,7 +7275,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       if (skill.sourceType === "managed" && !versionId) throw unprocessable("Managed skill has no committed version.");
       selected.push({ skill, installedResolution, selection: {
         companyId, skillId: skill.id, key: skill.key, runtimeName: buildSkillRuntimeName(skill.key, skill.slug),
-        versionId, currentVersionId: skill.currentVersionId,
+        versionId, currentVersionId: skill.currentVersionId, followsLocalFolder,
       } });
     }
     const admitted = await options.selectVersions?.(selected.map(item => item.selection));
@@ -7241,14 +7287,15 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
           versionSelections: new Map([[selection.key, selection.versionId]]),
         }, roots);
         if (!sourceResolution) return null;
+        const { status, detail, ...source } = sourceResolution;
         return {
           key: selection.key,
           runtimeName: selection.runtimeName,
           versionId: selection.versionId,
           currentVersionId: selection.currentVersionId,
-          source: sourceResolution.source,
-          sourceStatus: sourceResolution.status,
-          missingDetail: sourceResolution.status === "missing" ? sourceResolution.detail : null,
+          ...source,
+          sourceStatus: status,
+          missingDetail: detail ?? null,
         };
       }),
     );

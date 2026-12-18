@@ -21512,6 +21512,7 @@ async function createRunnerdBackendWithinSessionClaim(
         if (remoteTarget && remoteCommandRunner) {
           await stageRemoteLaunchAssets({
             scope: launchScope,
+            retainedSession: sandboxLeaseAcquisition?.outcome === "resumed" || remoteTarget.transport === "ssh",
             root,
             transport: remoteTarget.transport,
             runner: remoteCommandRunner,
