@@ -9902,4 +9902,108 @@ describe("ACPX issue #26122 regressions", () => {
       details: expect.stringContaining("API Error: Connection dropped (ECONNRESET)"),
     });
   });
+
+  it("bounds stalled findSession and prepareFreshSession calls under the handshake timeout and ignores late completions", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const staleHandle = {
+      sessionKey: "stale-key",
+      backend: "acpx",
+      runtimeSessionName: "stale-name",
+      backendSessionId: "stale-session-id",
+    };
+
+    try {
+      vi.useFakeTimers();
+
+      // Case 1: findSession stalls past ACPX_HANDSHAKE_TIMEOUT_MS
+      {
+        let resolveFind!: (handle: typeof staleHandle | undefined) => void;
+        let findStarted!: () => void;
+        const findStartedPromise = new Promise<void>((resolve) => { findStarted = resolve; });
+        const prepareSpy = vi.fn(async () => {});
+        const ensureSpy = vi.fn(async () => staleHandle);
+        const execute = createAcpxEngineExecutor({
+          createRuntime: () => ({
+            ...buildRuntime(),
+            findSession: () => {
+              findStarted();
+              return new Promise<typeof staleHandle | undefined>((resolve) => {
+                resolveFind = resolve;
+              });
+            },
+            prepareFreshSession: prepareSpy,
+            ensureSession: ensureSpy,
+          }) as never,
+        });
+
+        const resultPromise = execute({
+          runId: "stalled-find-session",
+          agent: { id: "agent-1", companyId: "company-1" },
+          runtime: { sessionParams: null },
+          config: { agent: "custom", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+          context: {},
+          onMeta: async () => {},
+          onLog: async () => {},
+        } as never);
+
+        await findStartedPromise;
+        await vi.advanceTimersByTimeAsync(ACPX_HANDSHAKE_TIMEOUT_MS + 1);
+        const result = await resultPromise;
+        expect(result.errorCode).toBe("acpx_handshake_timeout");
+
+        // Late resolution must not invoke prepareFreshSession or ensureSession.
+        resolveFind(staleHandle);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(prepareSpy).not.toHaveBeenCalled();
+        expect(ensureSpy).not.toHaveBeenCalled();
+      }
+
+      // Case 2: prepareFreshSession stalls past ACPX_HANDSHAKE_TIMEOUT_MS
+      {
+        let resolvePrepare!: () => void;
+        let prepareStarted!: () => void;
+        const prepareStartedPromise = new Promise<void>((resolve) => { prepareStarted = resolve; });
+        const ensureSpy = vi.fn(async () => staleHandle);
+        const execute = createAcpxEngineExecutor({
+          createRuntime: () => ({
+            ...buildRuntime(),
+            findSession: async () => staleHandle,
+            prepareFreshSession: () => {
+              prepareStarted();
+              return new Promise<void>((resolve) => {
+                resolvePrepare = resolve;
+              });
+            },
+            ensureSession: ensureSpy,
+          }) as never,
+        });
+
+        const resultPromise = execute({
+          runId: "stalled-prepare-fresh-session",
+          agent: { id: "agent-1", companyId: "company-1" },
+          runtime: { sessionParams: null },
+          config: { agent: "custom", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+          context: {},
+          onMeta: async () => {},
+          onLog: async () => {},
+        } as never);
+
+        await prepareStartedPromise;
+        await vi.advanceTimersByTimeAsync(ACPX_HANDSHAKE_TIMEOUT_MS + 1);
+        const result = await resultPromise;
+        expect(result.errorCode).toBe("acpx_handshake_timeout");
+
+        // Late resolution must not invoke ensureSession.
+        resolvePrepare();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(ensureSpy).not.toHaveBeenCalled();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

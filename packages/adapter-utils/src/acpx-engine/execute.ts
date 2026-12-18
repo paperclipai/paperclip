@@ -3104,21 +3104,25 @@ class HandshakeAbandonmentFence {
  * this call started polling is still caught on the first tick.
  */
 function guardEnsureSession(params: {
+  prepare?: (isAbandoned: () => boolean) => Promise<void>;
   call: () => Promise<AcpRuntimeHandle>;
   fence: HandshakeAbandonmentFence;
   isTransportLost: () => boolean;
   onLateHandleAfterSeal: (handle: AcpRuntimeHandle) => void;
   onLateRejection: () => void;
 }): Promise<AcpRuntimeHandle> {
-  const sessionPromise = params.call();
   let outcome: "pending" | "session" | "guard" = "pending";
+  const isAbandoned = () => outcome === "guard";
+  const sessionPromise: Promise<AcpRuntimeHandle | null> = params.prepare
+    ? params.prepare(isAbandoned).then(() => (isAbandoned() ? null : params.call()))
+    : params.call();
 
   // Attached the moment the promise exists. A guard-won race still leaves
   // this promise observed for as long as it takes to settle, so it can never
   // raise an unhandled rejection.
   sessionPromise.then(
     (handle) => {
-      if (outcome !== "guard") return;
+      if (outcome !== "guard" || !handle) return;
       if (params.fence.isSealed) {
         params.onLateHandleAfterSeal(handle);
       } else {
@@ -3151,7 +3155,7 @@ function guardEnsureSession(params: {
     }, ACPX_HANDSHAKE_TRANSPORT_POLL_MS);
     sessionPromise.then(
       (handle) => {
-        if (settled) return;
+        if (settled || !handle) return;
         settled = true;
         outcome = "session";
         clearTimeout(timer);
@@ -4849,17 +4853,19 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             .catch(() => {});
         };
 
-        const prepareFreshPersistentSessionIfNeeded = async (): Promise<void> => {
-          if (prepared.mode !== "persistent") return;
-          if (typeof runtime.findSession !== "function" || typeof runtime.prepareFreshSession !== "function") return;
-          const existing = await runtime.findSession({
-            sessionKey: prepared.sessionKey,
-            agent: prepared.acpxAgent,
-          });
-          if (existing) {
-            await runtime.prepareFreshSession({ handle: existing });
-          }
-        };
+        const prepareFreshPersistentSession =
+          prepared.mode === "persistent" &&
+          typeof runtime.findSession === "function" &&
+          typeof runtime.prepareFreshSession === "function"
+            ? async (isAbandoned: () => boolean): Promise<void> => {
+                const existing = await runtime.findSession!({
+                  sessionKey: prepared.sessionKey,
+                  agent: prepared.acpxAgent,
+                });
+                if (!existing || isAbandoned()) return;
+                await runtime.prepareFreshSession!({ handle: existing });
+              }
+            : undefined;
 
         try {
           if (!handle) {
@@ -4871,10 +4877,8 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               let ensureSessionMs: number | undefined;
               handle = await measureStartupStep(ctx, now, "acp.handshake", async () => {
                 const ensureSessionStart = now();
-                if (!resumeSessionId) {
-                  await prepareFreshPersistentSessionIfNeeded();
-                }
                 const established = await guardEnsureSession({
+                  ...(resumeSessionId ? {} : { prepare: prepareFreshPersistentSession }),
                   call: () =>
                     runtime.ensureSession({
                       sessionKey: prepared.sessionKey,
@@ -4913,8 +4917,8 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               let retryEnsureSessionMs: number | undefined;
               handle = await measureStartupStep(ctx, now, "acp.handshake", async () => {
                 const ensureSessionStart = now();
-                await prepareFreshPersistentSessionIfNeeded();
                 const established = await guardEnsureSession({
+                  prepare: prepareFreshPersistentSession,
                   call: () =>
                     runtime.ensureSession({
                       sessionKey: prepared.sessionKey,
