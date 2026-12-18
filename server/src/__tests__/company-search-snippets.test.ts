@@ -681,7 +681,7 @@ describeEmbeddedPostgres("enrichIssueSnippets optimization and parity", () => {
 
     const leading = `Intro\u00a0text\u202fwith\u3000spaces `.repeat(150);
     const trailing = `\u00a0trailing\u202fwords\u3000here `.repeat(150);
-    const longDocBody = `\u00a0${leading}Lead\u00a0##\u00a0unicode_ws_needle\u202f**\u3000tail${trailing}\u00a0`;
+    const longDocBody = `![alt](\u00a0https://example.com/nbsp-img.png\u00a0)\u00a0${leading}Lead\u00a0##\u00a0unicode_ws_needle\u202f**\u3000tail${trailing}\u00a0`;
     const docId = randomUUID();
     await db.insert(documents).values({
       id: docId,
@@ -717,6 +717,7 @@ describeEmbeddedPostgres("enrichIssueSnippets optimization and parity", () => {
 
     expect(result.snippet).toBe(expectedSnippet?.text ?? null);
     expect(result.snippets[0]).toEqual(expectedSnippet);
+    expect(result.previewImageUrl).toBe("https://example.com/nbsp-img.png");
     expect(result.snippet).not.toContain("##");
     expect(result.snippet).not.toContain("\u00a0");
   });
