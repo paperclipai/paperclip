@@ -7521,7 +7521,7 @@ rl.on("line", (line) => {
   describe.each([undefined, "on_demand"] as const)("assigned plugin tools for the native Runner (%s)", (delivery) => {
     it.each([
       { result: { data: { ok: true } }, errorMessage: undefined },
-      { result: { error: "plugin refused the call" }, errorMessage: "assigned_tool_error: The connected tool reported an error." },
+      { result: { error: "plugin refused the call" }, errorMessage: "assigned_tool_error: plugin refused the call" },
       { result: { error: "", content: "ignored on failure" }, errorMessage: "assigned_tool_error: The connected tool reported an error." },
     ])("delivers plugin results through the assigned gateway: $result", async ({ result, errorMessage }) => {
       const company = await createCompany(db);
