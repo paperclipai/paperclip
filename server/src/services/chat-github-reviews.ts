@@ -1032,9 +1032,9 @@ export function githubChatReviewService(
       const unanchoredFindingIndexes = assessment.findings.flatMap((finding, index) =>
         githubReviewLineIsInPatch(byPath.get(finding.path)?.patch, finding.line, finding.side) ? [] : [index],
       );
-      const summaryFindings = unanchoredFindingIndexes
-        .map(index => assessment.findings[index])
-        .filter(finding => githubReviewFindingIsEnabled(finding, source.policy));
+      const summaryFindingIndexes = unanchoredFindingIndexes
+        .filter(index => githubReviewFindingIsEnabled(assessment.findings[index], source.policy));
+      const summaryFindings = summaryFindingIndexes.map(index => assessment.findings[index]);
       if (summaryFindings.length && !source.policy.publishSummary)
         throw conflict(
           "Summary publication is disabled. Use a line and side from GitHub's current diff for each inline finding.",
@@ -1044,6 +1044,7 @@ export function githubChatReviewService(
       const publication = {
         reviewedCommit: pull.head.sha,
         ...(unanchoredFindingIndexes.length ? { unanchoredFindingIndexes } : {}),
+        ...(summaryFindingIndexes.length ? { summaryFindingIndexes } : {}),
       };
       // Commit the immutable assessment and its publication together. A restart
       // must never leave a stored result with no durable publication intent.
@@ -1563,12 +1564,17 @@ export function githubChatReviewService(
                 ],
               },
             );
-            const savedIndexes = z.array(z.number().int().nonnegative().lt(assessment.findings.length)).safeParse(
+            const findingIndexes = z.array(z.number().int().nonnegative().lt(assessment.findings.length));
+            const savedSummaryIndexes = findingIndexes.safeParse(action.payload.summaryFindingIndexes ?? []);
+            const savedUnanchoredIndexes = findingIndexes.safeParse(
               action.payload.unanchoredFindingIndexes ?? action.payload.summaryFindingIndexes ?? [],
             );
-            if (!savedIndexes.success) throw conflict("Review finding locations are unavailable");
-            const unanchoredFindingIndexes = new Set(savedIndexes.data);
-            const summaryFindings = [...unanchoredFindingIndexes]
+            if (!savedSummaryIndexes.success || !savedUnanchoredIndexes.success)
+              throw conflict("Review finding locations are unavailable");
+            const unanchoredFindingIndexes = new Set(savedUnanchoredIndexes.data);
+            // Live policy may narrow the set whose combined summary was validated at submission.
+            const summaryFindings = [...new Set(savedSummaryIndexes.data)]
+              .filter(index => unanchoredFindingIndexes.has(index))
               .map(index => assessment.findings[index])
               .filter(finding => githubReviewFindingIsEnabled(finding, source.policy));
             const assertSummaryFindingPolicy = (policy: GitHubReviewPolicy) => {

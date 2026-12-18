@@ -131,6 +131,63 @@ describeEmbeddedPostgres("chat channels: GitHub review summary fallback", () => 
     },
   );
 
+  it.each([
+    { initial: "error", retry: "warning", summaryLength: 100 },
+    { initial: "error", retry: "warning", summaryLength: 23800 },
+    { initial: "warning", retry: "error", summaryLength: 100 },
+  ] as const)("keeps fallback findings within both publication policies on retry (%j)", async ({
+    initial, retry, summaryLength,
+  }) => {
+    const f = await publicationRetryFixture();
+    const config = await f.management.configuration(f.endpoint.id, "owner-user");
+    const configure = (expectedRevision: number, minimumCommentSeverity: "error" | "warning") =>
+      f.management.saveConfiguration(f.endpoint.id, {
+        expectedRevision,
+        configuration: {
+          ...config.configuration,
+          defaults: { ...config.configuration.defaults, minimumCommentSeverity },
+        },
+      }, "owner-user");
+    const configured = await configure(config.revision, initial);
+    let summaryAttempts = 0;
+    const checkSummaries: string[] = [];
+    f.setSupplementalProviderFetch(async (input, init) => {
+      const url = String(input);
+      if (init?.method === "POST" && url.endsWith("/issues/418/comments") && ++summaryAttempts === 1) {
+        await configure(configured.revision, retry);
+        return new Response("Temporary provider failure", { status: 503, headers: { "retry-after": "1" } });
+      }
+      if (url.includes("/check-runs") && (init?.method === "POST" || init?.method === "PATCH")) {
+        const payload = JSON.parse(String(init.body));
+        if (payload.status === "completed") checkSummaries.push(payload.output.summary);
+      }
+      return f.provider(input, init);
+    });
+    const error = {
+      key: "error", path: "src/math.ts", line: 99, side: "RIGHT",
+      severity: "error", category: "correctness", body: "A publishable error.",
+    };
+    const warning = {
+      ...error, key: "warning", severity: "warning", line: 100,
+      body: "A warning that must be suppressed. ".repeat(12).trim(),
+    };
+    const findings = [error, warning];
+    const assessment = { ...f.assessment, summary: "x".repeat(summaryLength), findings };
+
+    await expect(f.service.execute(f.session, "submit_review", assessment, "retry-policy"))
+      .resolves.toMatchObject({ status: "processed" });
+    expect(summaryAttempts).toBe(2);
+    expect((await f.action()).status).toBe("processed");
+    expect((await readChatGitHubReviewsByEndpointId(f.endpoint.id))[0].assessment?.findings).toEqual(findings);
+    expect(f.inline).toEqual([]);
+    expect(f.responseComments.size).toBe(1);
+    expect(checkSummaries).toHaveLength(1);
+    for (const body of [[...f.responseComments.values()][0].body, ...checkSummaries]) {
+      expect(body).toContain(error.body);
+      expect(body).not.toContain(warning.body);
+    }
+  }, 25_000);
+
   it("stops a stored publication retry when summary permission is removed", async () => {
     const f = await publicationRetryFixture();
     const config = await f.management.configuration(f.endpoint.id, "owner-user");
