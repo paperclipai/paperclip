@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
   createDb,
   heartbeatRunEvents,
   heartbeatRuns,
+  type Db,
 } from "@paperclipai/db";
 import { listAttentionExhaustedRuns } from "../services/attention-exhausted-runs.js";
 import {
@@ -29,57 +31,60 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
     const nativeRunId = randomUUID();
     const closedBoundRunId = randomUUID();
 
-    await db.insert(heartbeatRuns).values([
-      {
-        id: boundRunId,
-        companyId,
-        agentId: workerId,
-        scopeKind: "issue",
-        issueId: openIssueId,
-        status: "failed",
-        errorCode: "adapter_failed",
-        contextSnapshot: { issueId: openIssueId, blob: incompressibleBlob },
-        createdAt: at,
-        updatedAt: at,
-        finishedAt: at,
-      },
-      {
-        id: nativeRunId,
-        companyId,
-        agentId: workerId,
-        scopeKind: "issue",
-        nativeIssueId: nativeOpenIssueId,
-        status: "failed",
-        errorCode: "adapter_failed",
-        contextSnapshot: { blob: incompressibleBlob },
-        createdAt: at,
-        updatedAt: at,
-        finishedAt: at,
-      },
-      {
-        id: closedBoundRunId,
-        companyId,
-        agentId: workerId,
-        scopeKind: "issue",
-        issueId: closedIssueId,
-        status: "failed",
-        errorCode: "adapter_failed",
-        contextSnapshot: { issueId: closedIssueId, blob: incompressibleBlob },
-        createdAt: at,
-        updatedAt: at,
-        finishedAt: at,
-      },
-    ]);
-    await db.insert(heartbeatRunEvents).values(
-      [boundRunId, nativeRunId, closedBoundRunId].map((runId) => ({
-        companyId,
-        agentId: workerId,
-        runId,
-        seq: 1,
-        eventType: "lifecycle",
-        message: "Bounded retry exhausted after 4 scheduled attempts",
-      })),
-    );
+    await db.transaction(async (tx) => {
+      await tx.insert(heartbeatRuns).values([
+        {
+          id: boundRunId,
+          companyId,
+          agentId: workerId,
+          scopeKind: "issue",
+          issueId: openIssueId,
+          status: "failed",
+          errorCode: "adapter_failed",
+          contextSnapshot: { issueId: openIssueId, blob: incompressibleBlob },
+          createdAt: at,
+          updatedAt: at,
+          finishedAt: at,
+        },
+        {
+          id: nativeRunId,
+          companyId,
+          agentId: workerId,
+          scopeKind: "issue",
+          nativeIssueId: nativeOpenIssueId,
+          status: "failed",
+          errorCode: "adapter_failed",
+          contextSnapshot: { blob: incompressibleBlob },
+          createdAt: at,
+          updatedAt: at,
+          finishedAt: at,
+        },
+        {
+          id: closedBoundRunId,
+          companyId,
+          agentId: workerId,
+          scopeKind: "issue",
+          issueId: closedIssueId,
+          status: "failed",
+          errorCode: "adapter_failed",
+          contextSnapshot: { issueId: closedIssueId, blob: incompressibleBlob },
+          createdAt: at,
+          updatedAt: at,
+          finishedAt: at,
+        },
+      ]);
+      await tx.insert(heartbeatRunEvents).values(
+        [boundRunId, nativeRunId, closedBoundRunId].map((runId) => ({
+          companyId,
+          agentId: workerId,
+          runId,
+          seq: 1,
+          eventType: "lifecycle",
+          message: "Bounded retry exhausted after 4 scheduled attempts",
+        })),
+      );
+      await tx.execute(sql`select pg_stat_force_next_flush()`);
+    });
 
     const compactSql = listAttentionExhaustedRuns(db, companyId, {
       excludeClosedIssues: true,
@@ -92,23 +97,37 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
       /"heartbeat_runs"\."issue_id" is null\s+and "heartbeat_runs"\."native_issue_id" is null\s+and case/i,
     );
 
-    const readToastBlocks = async () => {
-      const rows = await db.$client.unsafe(
-        `select coalesce(toast_blks_read, 0) + coalesce(toast_blks_hit, 0) as total from pg_statio_user_tables where relname = 'heartbeat_runs'`,
-      );
-      return Number(rows[0]?.total ?? 0);
-    };
+    const readToastBlocks = async () =>
+      db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_stat_clear_snapshot()`);
+        const rows = await tx.execute<{ total: string | number }>(
+          sql`select coalesce(toast_blks_read, 0) + coalesce(toast_blks_hit, 0) as total from pg_statio_user_tables where relname = 'heartbeat_runs'`,
+        );
+        return Number(rows[0]?.total ?? 0);
+      });
 
     const toastBefore = await readToastBlocks();
-    const boundOnlyRows = await listAttentionExhaustedRuns(db, companyId, {
-      excludeClosedIssues: true,
-      compact: true,
+    const boundOnlyRows = await db.transaction(async (tx) => {
+      const rows = await listAttentionExhaustedRuns(tx as unknown as Db, companyId, {
+        excludeClosedIssues: true,
+        compact: true,
+      });
+      await tx.execute(sql`select pg_stat_force_next_flush()`);
+      return rows;
     });
-    await db.$client.unsafe("select pg_stat_clear_snapshot()");
-    const toastAfter = await readToastBlocks();
+    const toastAfterGuarded = await readToastBlocks();
 
     expect(boundOnlyRows.map((row) => row.id).sort()).toEqual([boundRunId, nativeRunId].sort());
-    expect(toastAfter - toastBefore).toBe(0);
+    expect(toastAfterGuarded - toastBefore).toBe(0);
+
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select count(*) from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${companyId} and ${heartbeatRuns.contextSnapshot} ->> 'blob' is not null`,
+      );
+      await tx.execute(sql`select pg_stat_force_next_flush()`);
+    });
+    const toastAfterUnguarded = await readToastBlocks();
+    expect(toastAfterUnguarded - toastAfterGuarded).toBeGreaterThan(0);
 
     const legacyOpenIssueId = await insertIssue({ companyId, identifier: "TST-4", title: "Legacy open", status: "in_progress" });
     const legacyTaskIssueId = await insertIssue({ companyId, identifier: "TST-5", title: "Legacy task", status: "in_progress" });
