@@ -35,14 +35,24 @@ class SupersededChangeError extends Error {}
  * still the latest one for its task: a newer visit or removal replaces it, and
  * an old write must never undo the newer one.
  */
-async function withRetry<T>(request: () => Promise<T>, isCurrent: () => boolean): Promise<T> {
+async function withRetry<T>(
+  request: () => Promise<T>,
+  isCurrent: () => boolean,
+  onAttemptError?: () => void,
+): Promise<T> {
   try {
     return await request();
   } catch (error) {
+    onAttemptError?.();
     if (!isCurrent()) throw error;
     await new Promise((resolve) => setTimeout(resolve, SAVE_RETRY_DELAY_MS));
     if (!isCurrent()) throw new SupersededChangeError();
-    return request();
+    try {
+      return await request();
+    } catch (retryError) {
+      onAttemptError?.();
+      throw retryError;
+    }
   }
 }
 /**
@@ -126,59 +136,62 @@ interface RecentTasksScope {
 const scopes = new Map<string, RecentTasksScope>();
 const importedScopes = new Set<string>();
 const OWN_MUTATION_ECHO_TTL_MS = 10_000;
-const ownMutationEchoes = new Map<string, number[]>();
+const ownMutationEchoes = new Map<string, number>();
 
 type RecentTasksMutationAction =
   | "recent_tasks.recorded"
   | "recent_tasks.removed"
   | "recent_tasks.imported";
 
-function ownMutationEchoKey(companyId: string, action: string) {
-  return `${companyId}:${action}`;
+function createClientMutationId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
-function pruneExpiredEchoes(timestamps: number[], now: number): number[] {
-  let firstValid = 0;
-  while (firstValid < timestamps.length && timestamps[firstValid]! <= now) firstValid += 1;
-  return firstValid === 0 ? timestamps : timestamps.slice(firstValid);
+function ownMutationEchoKey(companyId: string, action: string, clientMutationId: string) {
+  return `${companyId}:${action}:${clientMutationId}`;
+}
+
+function pruneExpiredEchoes(now: number) {
+  for (const [key, expiresAt] of ownMutationEchoes) {
+    if (expiresAt <= now) ownMutationEchoes.delete(key);
+  }
 }
 
 function registerOwnRecentTaskMutationEcho(
   companyId: string,
   action: RecentTasksMutationAction,
-  now = Date.now(),
-): () => void {
-  const key = ownMutationEchoKey(companyId, action);
-  const expiresAt = now + OWN_MUTATION_ECHO_TTL_MS;
-  const active = pruneExpiredEchoes(ownMutationEchoes.get(key) ?? [], now);
-  active.push(expiresAt);
-  ownMutationEchoes.set(key, active);
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    const current = ownMutationEchoes.get(key);
-    if (!current) return;
-    const index = current.indexOf(expiresAt);
-    if (index !== -1) current.splice(index, 1);
-    if (current.length === 0) ownMutationEchoes.delete(key);
+): { clientMutationId: string; release: () => void } {
+  const now = Date.now();
+  pruneExpiredEchoes(now);
+  const clientMutationId = createClientMutationId();
+  const key = ownMutationEchoKey(companyId, action, clientMutationId);
+  ownMutationEchoes.set(key, now + OWN_MUTATION_ECHO_TTL_MS);
+  return {
+    clientMutationId,
+    release: () => {
+      ownMutationEchoes.delete(key);
+    },
   };
 }
 
 export function consumeOwnRecentTaskMutationEcho(
   companyId: string,
   action: string,
+  clientMutationId: string | null | undefined,
   now = Date.now(),
 ): boolean {
-  const key = ownMutationEchoKey(companyId, action);
-  const active = pruneExpiredEchoes(ownMutationEchoes.get(key) ?? [], now);
-  if (active.length === 0) {
+  if (!clientMutationId) return false;
+  pruneExpiredEchoes(now);
+  const key = ownMutationEchoKey(companyId, action, clientMutationId);
+  const expiresAt = ownMutationEchoes.get(key);
+  if (expiresAt === undefined || expiresAt <= now) {
     ownMutationEchoes.delete(key);
     return false;
   }
-  active.shift();
-  if (active.length === 0) ownMutationEchoes.delete(key);
-  else ownMutationEchoes.set(key, active);
+  ownMutationEchoes.delete(key);
   return true;
 }
 
@@ -312,20 +325,21 @@ function trackRecord(storageKey: string, companyId: string, issueId: string, rec
   let releaseEcho: (() => void) | null = null;
   void withRetry(
     () => {
-      releaseEcho?.();
-      releaseEcho = registerOwnRecentTaskMutationEcho(companyId, "recent_tasks.recorded");
-      return recentTasksApi.record(companyId, { issueId, touch });
+      const token = registerOwnRecentTaskMutationEcho(companyId, "recent_tasks.recorded");
+      releaseEcho = token.release;
+      return recentTasksApi.record(companyId, { issueId, touch }, { clientMutationId: token.clientMutationId });
     },
     () => scope.pendingRecords.get(issueId) === change,
+    () => {
+      releaseEcho?.();
+      releaseEcho = null;
+    },
   ).then(
     (response) => {
       if (!response?.entry) releaseEcho?.();
       settle(response?.entry ?? null, false);
     },
-    () => {
-      releaseEcho?.();
-      settle(null, true);
-    },
+    () => settle(null, true),
   );
 }
 
@@ -455,15 +469,18 @@ export function removeRecentTask(companyId: string, issueId: string, userId: str
   let releaseEcho: (() => void) | null = null;
   void withRetry(
     () => {
-      releaseEcho?.();
-      releaseEcho = registerOwnRecentTaskMutationEcho(companyId, "recent_tasks.removed");
-      return recentTasksApi.remove(companyId, issueId);
+      const token = registerOwnRecentTaskMutationEcho(companyId, "recent_tasks.removed");
+      releaseEcho = token.release;
+      return recentTasksApi.remove(companyId, issueId, { clientMutationId: token.clientMutationId });
     },
     () => scope.pendingRemovals.get(issueId) === change,
+    () => {
+      releaseEcho?.();
+      releaseEcho = null;
+    },
   ).then(
     () => { if (scope.pendingRemovals.get(issueId) === change) change.acknowledgedAfterFetch = scope.fetchCount; },
     () => {
-      releaseEcho?.();
       if (scope.pendingRemovals.get(issueId) !== change) return;
       scope.pendingRemovals.delete(issueId);
       requestResync(storageKey);
@@ -546,8 +563,9 @@ export async function importLegacyRecentTasks(companyId: string, userId: string 
   try {
     let result = null;
     if (valid.length) {
-      releaseEcho = registerOwnRecentTaskMutationEcho(companyId, "recent_tasks.imported");
-      result = await recentTasksApi.importEntries(companyId, { entries: valid });
+      const token = registerOwnRecentTaskMutationEcho(companyId, "recent_tasks.imported");
+      releaseEcho = token.release;
+      result = await recentTasksApi.importEntries(companyId, { entries: valid }, { clientMutationId: token.clientMutationId });
       if (result.entries.length === 0) releaseEcho();
     }
     for (const key of present) window.localStorage.removeItem(key);

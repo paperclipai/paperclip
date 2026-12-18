@@ -51,8 +51,8 @@ describe("recent task client mirror", () => {
     recordRecentTask(issue("2"), "user-1");
     recordRecentTask({ ...issue("3"), conversationAgentId: "agent-1" } as never, "user-1", 20);
     expect(api.record.mock.calls).toEqual([
-      ["company-1", { issueId: "1", touch: true }],
-      ["company-1", { issueId: "2", touch: false }],
+      ["company-1", { issueId: "1", touch: true }, { clientMutationId: expect.any(String) }],
+      ["company-1", { issueId: "2", touch: false }, { clientMutationId: expect.any(String) }],
     ]);
   });
 
@@ -135,7 +135,7 @@ describe("recent task client mirror", () => {
       recordRecentTask(issue("1"), "user-1", 20);
       await vi.advanceTimersByTimeAsync(2_000);
       expect(api.remove).toHaveBeenCalledTimes(1);
-      expect(api.record).toHaveBeenLastCalledWith("company-1", { issueId: "1", touch: true });
+      expect(api.record).toHaveBeenLastCalledWith("company-1", { issueId: "1", touch: true }, { clientMutationId: expect.any(String) });
       expect(readRecentTasks(getRecentTasksStorageKey("company-1", "user-1"), "company-1").map(entry => entry.id)).toEqual(["1"]);
     } finally {
       vi.useRealTimers();
@@ -151,7 +151,11 @@ describe("recent task client mirror", () => {
     localStorage.setItem(keys[2]!, JSON.stringify([{ ...issue(id(1)), recordedAt: 999 }]));
     api.importEntries.mockReset().mockResolvedValue({ entries: [] });
     await importLegacyRecentTasks("company-1", "user-1");
-    expect(api.importEntries).toHaveBeenCalledWith("company-1", { entries: [{ issueId: id(1), recordedAt: new Date(100).toISOString() }] });
+    expect(api.importEntries).toHaveBeenCalledWith(
+      "company-1",
+      { entries: [{ issueId: id(1), recordedAt: new Date(100).toISOString() }] },
+      { clientMutationId: expect.any(String) },
+    );
     expect(keys.map(key => localStorage.getItem(key))).toEqual([null, null, null]);
   });
 
@@ -160,7 +164,7 @@ describe("recent task client mirror", () => {
     api.remove.mockReturnValue(new Promise(() => {}));
     recordRecentTask(issue("1"), "user-1", 10);
     removeRecentTask("company-1", "1", "user-1");
-    expect(api.remove).toHaveBeenCalledWith("company-1", "1");
+    expect(api.remove).toHaveBeenCalledWith("company-1", "1", { clientMutationId: expect.any(String) });
     applyServerRecentTasks(storageKey, "company-1", [{ issueId: "1", recordedAt: new Date(10).toISOString() }]);
     expect(readRecentTasks(storageKey, "company-1")).toEqual([]);
   });
@@ -370,27 +374,45 @@ describe("recent task client mirror", () => {
     expect(readRecentTasks(storageKey, "company-1").map((entry) => entry.id)).toEqual(["visible"]);
   });
 
-  it("consumes exactly one self-echo per local recent-tasks mutation and releases on failure or no-op", async () => {
+  it("matches only this tab's exact clientMutationId and never swallows cross-tab, no-op, or retried events", async () => {
     vi.useFakeTimers();
     try {
       api.record.mockResolvedValueOnce({ entry: { issueId: "1", recordedAt: new Date(100).toISOString() } });
       recordRecentTask(issue("1"), "user-1", 100);
-      expect(consumeOwnRecentTaskMutationEcho("company-1", "recent_tasks.recorded")).toBe(true);
-      expect(consumeOwnRecentTaskMutationEcho("company-1", "recent_tasks.recorded")).toBe(false);
+      const firstId = api.record.mock.calls.at(-1)?.[2]?.clientMutationId as string;
+      expect(typeof firstId).toBe("string");
+      expect(consumeOwnRecentTaskMutationEcho("company-1", "recent_tasks.recorded", "other-tab-mutation-id")).toBe(false);
+      expect(consumeOwnRecentTaskMutationEcho("company-1", "recent_tasks.recorded", undefined)).toBe(false);
+      expect(consumeOwnRecentTaskMutationEcho("company-1", "recent_tasks.recorded", firstId)).toBe(true);
+      expect(consumeOwnRecentTaskMutationEcho("company-1", "recent_tasks.recorded", firstId)).toBe(false);
 
       api.record.mockResolvedValueOnce({ entry: null });
       recordRecentTask(issue("2"), "user-1", 200);
+      const noopId = api.record.mock.calls.at(-1)?.[2]?.clientMutationId as string;
       await vi.runAllTimersAsync();
-      expect(consumeOwnRecentTaskMutationEcho("company-1", "recent_tasks.recorded")).toBe(false);
+      expect(consumeOwnRecentTaskMutationEcho("company-1", "recent_tasks.recorded", noopId)).toBe(false);
 
-      api.remove.mockRejectedValue(new Error("offline"));
+      api.remove.mockResolvedValueOnce(undefined);
       removeRecentTask("company-1", "1", "user-1");
-      await vi.runAllTimersAsync();
-      expect(consumeOwnRecentTaskMutationEcho("company-1", "recent_tasks.removed")).toBe(false);
+      expect(consumeOwnRecentTaskMutationEcho("company-1", "recent_tasks.removed", "remote-delete-id")).toBe(false);
+      expect(consumeOwnRecentTaskMutationEcho("company-1", "recent_tasks.removed", undefined)).toBe(false);
+
+      api.record
+        .mockRejectedValueOnce(new Error("transient"))
+        .mockResolvedValueOnce({ entry: { issueId: "4", recordedAt: new Date(400).toISOString() } });
+      recordRecentTask(issue("4"), "user-1", 400);
+      const failedAttemptId = api.record.mock.calls.at(-1)?.[2]?.clientMutationId as string;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(consumeOwnRecentTaskMutationEcho("company-1", "recent_tasks.recorded", failedAttemptId)).toBe(false);
+      await vi.advanceTimersByTimeAsync(2_000);
+      const retryAttemptId = api.record.mock.calls.at(-1)?.[2]?.clientMutationId as string;
+      expect(retryAttemptId).not.toBe(failedAttemptId);
+      expect(consumeOwnRecentTaskMutationEcho("company-1", "recent_tasks.recorded", retryAttemptId)).toBe(true);
 
       api.record.mockResolvedValueOnce({ entry: { issueId: "3", recordedAt: new Date(300).toISOString() } });
       recordRecentTask(issue("3"), "user-1", 300);
-      expect(consumeOwnRecentTaskMutationEcho("company-1", "recent_tasks.recorded", Date.now() + 15_000)).toBe(false);
+      const expiredId = api.record.mock.calls.at(-1)?.[2]?.clientMutationId as string;
+      expect(consumeOwnRecentTaskMutationEcho("company-1", "recent_tasks.recorded", expiredId, Date.now() + 15_000)).toBe(false);
     } finally {
       vi.useRealTimers();
     }

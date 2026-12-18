@@ -340,7 +340,7 @@ describe("IssueProperties lazy query gating", () => {
     expect(issuesApi.listLabels).not.toHaveBeenCalled();
   });
 
-  it("forwards AbortSignal and reuses warm cache when opening the Parent picker", async () => {
+  it("forwards AbortSignal when opening the Parent picker", async () => {
     vi.mocked(issuesApi.list).mockResolvedValue([
       makeIssue({ id: "issue-uuid-2", identifier: "ABC-2", title: "Parent candidate", displayStatus: "in_review" }),
     ]);
@@ -356,13 +356,13 @@ describe("IssueProperties lazy query gating", () => {
     });
     await flush();
 
-    const parentRow = Array.from(container.querySelectorAll("button")).find((button) =>
-      button.textContent?.includes("None") && button.closest("div")?.previousElementSibling?.textContent?.includes("Parent"),
-    ) ?? Array.from(container.querySelectorAll("div")).find((div) => div.textContent?.trim() === "Parent")?.nextElementSibling?.querySelector("button");
-    expect(parentRow).toBeTruthy();
+    const parentTrigger = Array.from(container.querySelectorAll("span, div"))
+      .find((el) => el.textContent?.trim() === "Parent")
+      ?.nextElementSibling?.querySelector<HTMLButtonElement>("button");
+    expect(parentTrigger).toBeTruthy();
 
     await act(async () => {
-      parentRow!.click();
+      parentTrigger!.click();
     });
     await flush();
 
@@ -372,5 +372,92 @@ describe("IssueProperties lazy query gating", () => {
       undefined,
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
+  });
+
+  it("reuses warm cache across close and reopen for Parent, searched Parent, and Blocked-by pickers", async () => {
+    vi.mocked(issuesApi.list).mockResolvedValue([
+      makeIssue({ id: "issue-uuid-2", identifier: "ABC-2", title: "Alpha candidate", displayStatus: "in_review" }),
+      makeIssue({ id: "issue-uuid-3", identifier: "ABC-3", title: "Blocker candidate", displayStatus: "blocked" }),
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <IssueProperties issue={makeIssue()} onUpdate={vi.fn()} sidePanelContentOnly />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    const findRowTrigger = (label: string) =>
+      Array.from(container.querySelectorAll("span, div"))
+        .find((el) => el.textContent?.trim() === label)
+        ?.nextElementSibling?.querySelector<HTMLButtonElement>("button");
+
+    const setSearchInput = async (value: string) => {
+      const input = document.body.querySelector<HTMLInputElement>('input[placeholder="Search tasks..."]');
+      expect(input).toBeTruthy();
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      await act(async () => {
+        setter?.call(input, value);
+        input!.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await flush();
+    };
+
+    const parentTrigger = findRowTrigger("Parent")!;
+    expect(parentTrigger).toBeTruthy();
+
+    await act(async () => {
+      parentTrigger.click();
+    });
+    await flush();
+    expect(vi.mocked(issuesApi.list).mock.calls.filter((call) => call[1] === undefined)).toHaveLength(1);
+
+    await setSearchInput("alpha");
+    expect(vi.mocked(issuesApi.list).mock.calls.filter((call) => call[1]?.q === "alpha")).toHaveLength(1);
+
+    await act(async () => {
+      parentTrigger.click();
+    });
+    await flush();
+    await act(async () => {
+      parentTrigger.click();
+    });
+    await flush();
+    expect(vi.mocked(issuesApi.list).mock.calls.filter((call) => call[1] === undefined)).toHaveLength(1);
+
+    await setSearchInput("alpha");
+    expect(vi.mocked(issuesApi.list).mock.calls.filter((call) => call[1]?.q === "alpha")).toHaveLength(1);
+
+    await act(async () => {
+      parentTrigger.click();
+    });
+    await flush();
+
+    const blockedByTrigger = findRowTrigger("Blocked by")!;
+    expect(blockedByTrigger).toBeTruthy();
+
+    await act(async () => {
+      blockedByTrigger.click();
+    });
+    await flush();
+    expect(vi.mocked(issuesApi.list).mock.calls.filter((call) => call[1] === undefined)).toHaveLength(1);
+
+    await setSearchInput("blocker");
+    expect(vi.mocked(issuesApi.list).mock.calls.filter((call) => call[1]?.q === "blocker")).toHaveLength(1);
+
+    await act(async () => {
+      blockedByTrigger.click();
+    });
+    await flush();
+    await act(async () => {
+      blockedByTrigger.click();
+    });
+    await flush();
+    await setSearchInput("blocker");
+    expect(vi.mocked(issuesApi.list).mock.calls.filter((call) => call[1]?.q === "blocker")).toHaveLength(1);
   });
 });

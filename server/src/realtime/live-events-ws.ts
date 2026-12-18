@@ -451,6 +451,7 @@ export function setupLiveEventsWebSocketServer(
         if (!viewerId || details.userId !== viewerId) return null;
         return { ...event, payload: {
           action: event.payload.action, entityType: event.payload.entityType, entityId: event.payload.entityId,
+          ...(typeof details.clientMutationId === "string" ? { clientMutationId: details.clientMutationId } : {}),
         } };
       }
       if (context!.actor.source === "local_implicit") {

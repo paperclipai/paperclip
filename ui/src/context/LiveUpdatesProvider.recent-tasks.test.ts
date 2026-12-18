@@ -3,7 +3,7 @@
 import { QueryClient } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { queryKeys } from "@/lib/queryKeys";
-import { recordRecentTask, resetRecentTasksForTests } from "@/lib/recent-tasks";
+import { recordRecentTask, removeRecentTask, resetRecentTasksForTests } from "@/lib/recent-tasks";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
 
 const recentTasksApiMock = vi.hoisted(() => ({
@@ -19,12 +19,14 @@ describe("LiveUpdatesProvider recent_tasks self-echo suppression", () => {
   beforeEach(() => {
     resetRecentTasksForTests();
     recentTasksApiMock.record.mockReset();
+    recentTasksApiMock.remove.mockReset();
     recentTasksApiMock.record.mockResolvedValue({
       entry: { issueId: "issue-1", recordedAt: new Date(1_000).toISOString() },
     });
+    recentTasksApiMock.remove.mockResolvedValue(undefined);
   });
 
-  it("skips redundant recent-tasks invalidation for this tab's own recorded echo while keeping cross-tab invalidations", () => {
+  it("suppresses only the exact matching clientMutationId while preserving cross-tab and remote-after-noop invalidations", () => {
     const client = new QueryClient();
     const recentsKey = queryKeys.recentTasks.list("company-1", "user-1");
     client.setQueryData(recentsKey, { entries: [] });
@@ -43,26 +45,47 @@ describe("LiveUpdatesProvider recent_tasks self-echo suppression", () => {
       "user-1",
       1_000,
     );
+    const ownMutationId = recentTasksApiMock.record.mock.calls[0]?.[2]?.clientMutationId as string;
 
-    const payload = {
-      entityType: "company",
-      entityId: "company-1",
-      action: "recent_tasks.recorded",
-      actorType: "user",
-      actorId: "user-1",
-      details: { userId: "user-1", issueId: "issue-1" },
-    };
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      "company-1",
+      {
+        entityType: "company",
+        entityId: "company-1",
+        action: "recent_tasks.recorded",
+        clientMutationId: "cross-tab-mutation-id",
+      },
+      { userId: "user-1", agentId: null },
+    );
+    expect(client.getQueryState(recentsKey)?.isInvalidated).toBe(true);
 
-    __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", payload, {
-      userId: "user-1",
-      agentId: null,
-    });
+    client.setQueryData(recentsKey, { entries: [] });
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      "company-1",
+      {
+        entityType: "company",
+        entityId: "company-1",
+        action: "recent_tasks.recorded",
+        clientMutationId: ownMutationId,
+      },
+      { userId: "user-1", agentId: null },
+    );
     expect(client.getQueryState(recentsKey)?.isInvalidated).toBe(false);
 
-    __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", payload, {
-      userId: "user-1",
-      agentId: null,
-    });
+    removeRecentTask("company-1", "issue-1", "user-1");
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      "company-1",
+      {
+        entityType: "company",
+        entityId: "company-1",
+        action: "recent_tasks.removed",
+        clientMutationId: "remote-device-delete-id",
+      },
+      { userId: "user-1", agentId: null },
+    );
     expect(client.getQueryState(recentsKey)?.isInvalidated).toBe(true);
     client.clear();
   });
