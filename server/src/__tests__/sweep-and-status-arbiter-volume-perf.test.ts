@@ -122,7 +122,7 @@ describeEmbeddedPostgres("sweep and status arbiter query volume regressions", ()
       `explain (analyze, format json) ${entry.query}`,
       entry.parameters as never[],
     );
-    const plan = (result[0] as { "QUERY PLAN": Array<{ Plan: ExplainPlanNode }> })["QUERY PLAN"][0]!.Plan;
+    const plan = (result[0] as unknown as { "QUERY PLAN": Array<{ Plan: ExplainPlanNode }> })["QUERY PLAN"][0]!.Plan;
     return plan;
   }
 
