@@ -1,4 +1,5 @@
 import { runsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutRecoveryTextForSupportSession } from "./cloud-support-session.js";
+import { comparePriorityItems, decisionPrioritizationService } from "./decision-prioritization.js";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
 import { shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert, shouldInvalidateAttentionSummaryForLiveEvent } from "./attention-live-invalidation.js";
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
@@ -2510,8 +2511,17 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         return { ...summary, nextCursor: null, items: visibleItems };
       }
 
-      const sort = options.sort ?? "activity";
-      if (sort !== "activity" && sort !== "decide") throw badRequest("sort must be 'activity' or 'decide'");
+      const requestedSort = options.sort;
+      if (requestedSort !== undefined && requestedSort !== "activity" && requestedSort !== "decide" && requestedSort !== "priority") {
+        throw badRequest("sort must be 'activity', 'decide', or 'priority'");
+      }
+      const prioritization = options.userId && (requestedSort === "priority" || options.view === "mine")
+        ? await timing.time("prioritization", () =>
+            decisionPrioritizationService(db).attachAndEnqueueForRead(companyId, options.userId!, visibleItems),
+          )
+        : undefined;
+      const sort: AttentionSortMode = requestedSort
+        ?? (options.view === "mine" && prioritization?.active ? "priority" : "activity");
       let effectiveLimit = ATTENTION_PAGE_DEFAULT_LIMIT;
       if (options.all) {
         if (options.cursor || options.limit !== undefined) {
@@ -2585,7 +2595,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
       const selectedComparator = sort === "decide"
         ? (left: AttentionItem, right: AttentionItem) => compareDecideItems(left, right, now)
-        : compareAttentionItems;
+        : sort === "priority"
+          ? (left: AttentionItem, right: AttentionItem) => comparePriorityItems(left, right, now, compareAttentionItems)
+          : compareAttentionItems;
       const rankedItems = keepObligationsTogether(orderBlockedAttentionByWeight(
         visibleItems.sort(selectedComparator),
         selectedComparator,
@@ -2647,6 +2659,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         nextCursor,
         countsBySourceKind,
         items,
+        ...(prioritization ? { prioritization } : {}),
       };
         },
       );

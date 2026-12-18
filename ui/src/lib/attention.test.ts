@@ -12,9 +12,11 @@ import {
   attentionTaskRef,
   buildAttentionFilterOptions,
   buildDeskShelves,
+  buildPriorityShelves,
   countActiveAttentionFilters,
   defaultAttentionFilterState,
   filterAttentionItems,
+  getAttentionSortOptions,
   groupAttentionItems,
   isInlineResolvable,
   loadAttentionGroupBy,
@@ -694,5 +696,33 @@ describe("planAttentionRenderRows (PAP-13784 incremental rendering)", () => {
     expect(plan.snoozedRows).toHaveLength(2);
     expect(plan.dismissedRows).toHaveLength(0);
     expect(plan.hasMoreRows).toBe(true);
+  });
+});
+
+describe("personalized prioritization sort & shelves", () => {
+  it("exposes Priority first only when prioritization is active", () => {
+    expect(getAttentionSortOptions(false).map(([k]) => k)).toEqual(["newest", "oldest"]);
+    expect(getAttentionSortOptions(true).map(([k]) => k)).toEqual(["priority", "newest", "oldest"]);
+  });
+
+  it("sortAttentionItems('priority') preserves server rank order regardless of activity timestamp", () => {
+    const olderHighPriority = buildItem({ id: "high", rank: 1, activityAt: "2026-07-01T00:00:00Z" });
+    const newerLowPriority = buildItem({ id: "low", rank: 2, activityAt: "2026-07-09T12:00:00Z" });
+    expect(sortAttentionItems([newerLowPriority, olderHighPriority], "priority").map((i) => i.id)).toEqual([
+      "high",
+      "low",
+    ]);
+  });
+
+  it("buildPriorityShelves pins Decide now above Prioritized in server rank order", () => {
+    const now = Date.parse("2026-07-09T12:00:00Z");
+    const dueToday = buildItem({ id: "due", rank: 3, decideBy: "today" });
+    const topRanked = buildItem({ id: "top", rank: 1 });
+    const secondRanked = buildItem({ id: "second", rank: 2 });
+    const shelves = buildPriorityShelves([secondRanked, dueToday, topRanked], now);
+    expect(shelves.map((s) => [s.key, s.items.map((i) => i.id)])).toEqual([
+      ["desk:decide-now", ["due"]],
+      ["desk:prioritized", ["top", "second"]],
+    ]);
   });
 });
