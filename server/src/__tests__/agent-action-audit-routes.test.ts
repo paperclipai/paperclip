@@ -848,21 +848,19 @@ describePostgres("agent action audit routes", () => {
       expect(firstQuery!.query.toLowerCase()).toContain("union all");
       expect(firstQuery!.query.toLowerCase()).not.toContain('left join "heartbeat_runs"');
       const planTree = await explainGenericPlanTree(planDb, firstQuery!);
-      const rawNodes = flattenRawPlan(planTree);
-      const appendNode = rawNodes.find(
-        (node) =>
-          (node["Node Type"] === "Append" || node["Node Type"] === "Merge Append") &&
-          Array.isArray(node.Plans) &&
-          (node.Plans as Record<string, unknown>[]).some((child) =>
-            flattenRawPlan(child).some((n) => n["Node Type"] === "Limit"),
-          ),
-      );
-      expect(appendNode, JSON.stringify(rawNodes)).toBeDefined();
-      const appendArms = Array.isArray(appendNode?.Plans)
-        ? (appendNode.Plans as Record<string, unknown>[])
+      expect(planTree["Node Type"], JSON.stringify(planTree)).toBe("Limit");
+      const outerChildren = Array.isArray(planTree.Plans)
+        ? (planTree.Plans as Record<string, unknown>[])
+        : [];
+      expect(outerChildren).toHaveLength(1);
+      const mergeAppendNode = outerChildren[0]!;
+      expect(mergeAppendNode["Node Type"], JSON.stringify(planTree)).toBe("Merge Append");
+      const appendArms = Array.isArray(mergeAppendNode.Plans)
+        ? (mergeAppendNode.Plans as Record<string, unknown>[])
         : [];
       expect(appendArms).toHaveLength(2);
       const directArmNodes = flattenRawPlan(appendArms[0]!);
+      const legacyArmNodes = flattenRawPlan(appendArms[1]!);
       expect(
         directArmNodes.some((node) => node["Node Type"] === "Limit"),
         JSON.stringify(directArmNodes),
@@ -880,6 +878,22 @@ describePostgres("agent action audit routes", () => {
         directArmNodes.some((node) => node["Node Type"] === "Sort"),
         JSON.stringify(directArmNodes),
       ).toBe(false);
+      expect(
+        legacyArmNodes.some((node) => node["Node Type"] === "Limit"),
+        JSON.stringify(legacyArmNodes),
+      ).toBe(true);
+      expect(
+        legacyArmNodes.some((node) => node["Relation Name"] === "heartbeat_runs"),
+        JSON.stringify(legacyArmNodes),
+      ).toBe(true);
+      expect(
+        legacyArmNodes.some(
+          (node) =>
+            (node["Node Type"] === "Index Scan" || node["Node Type"] === "Index Only Scan") &&
+            node["Relation Name"] === "activity_log",
+        ),
+        JSON.stringify(legacyArmNodes),
+      ).toBe(true);
     } finally {
       await planDb.$client.end();
     }
