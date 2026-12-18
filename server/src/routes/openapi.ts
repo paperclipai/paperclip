@@ -7087,9 +7087,13 @@ registry.registerPath({
   tags: ["inbox"],
   summary: "Close an attention card: withdraw, archive or snooze",
   description:
-    "Requires a user with company write access. mode=withdraw closes the request for everyone because it is out of date; it is never an approval. It runs the source's own withdraw (interactions, including on a closed task) or cancel (decisions, approvals except hire requests), which writes its own activity entry and tells the agent. mode=archive and mode=snooze hide the card for the caller only, until its content changes or until `until`; the source stays open. Cards without a request to withdraw (budget, review, blocker, recovery, failed run, agent error, join request) return 422 for withdraw with the control to use instead. 404 when the caller cannot see the card; 409 with code attention_already_closed and the resolver when someone else answered first. Writes one attention.closed activity entry.",
+    "Requires a user with company write access. mode=withdraw closes the request for everyone because it is out of date; it is never an approval. It runs the source's own withdraw (interactions, including on a closed task) or cancel (decisions, approvals except hire requests), which writes its own activity entry and tells the agent. mode=archive and mode=snooze hide the card for the caller only, until its content changes or until `until`; the source stays open. Cards without a request to withdraw (budget, review, blocker, recovery, failed run, agent error, join request) return 422 for withdraw with the control to use instead. 404 when the caller cannot see the card; 409 with code attention_already_closed and the resolver when someone else answered first. Writes one attention.closed activity entry. For sourceKind=mention the sourceId is the composite `<commentId>:<recipientUserId>` value from the attention feed, not a UUID.",
   request: {
-    params: z.object({ companyId: z.string(), sourceKind: z.string(), sourceId: z.string().uuid() }),
+    params: z.object({
+      companyId: z.string(),
+      sourceKind: z.string(),
+      sourceId: z.string().describe("UUID of the source, or `<commentId>:<recipientUserId>` when sourceKind is mention"),
+    }),
     body: jsonBody(attentionCloseSchema),
   },
   responses: {
