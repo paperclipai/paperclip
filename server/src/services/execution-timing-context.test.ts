@@ -212,6 +212,47 @@ it.each(["staged", "preinstalled", "uploaded", "failed"] as const)("records prov
   expect(JSON.stringify({ attributes: span.attributes, events: span.events })).not.toContain(failure.message);
 });
 
+it("samples each waiting tree once and transfers a failed file slot to the next tree", async () => {
+  const { createSkillFileIoBudget } = await import("./file-manifest-cache.js");
+  const slots = createSkillFileIoBudget(1);
+  const first = slots(), second = slots();
+  const order: number[] = [];
+  await withRunExecutionTiming("file-queue", async () => {
+    const results = await Promise.allSettled([
+      first(async () => { throw new Error("failed file"); }),
+      first(async () => order.push(1)),
+      first(async () => order.push(2)),
+      second(async () => order.push(3)),
+    ]);
+    expect(results.map(result => result.status)).toEqual(["rejected", "fulfilled", "fulfilled", "fulfilled"]);
+  });
+  expect(order).toEqual([1, 3, 2]);
+  expect(exporter.getFinishedSpans().filter(span => span.name === "skills.file.queue")).toHaveLength(2);
+});
+
+it("ends queued skill I/O timing on admission or cancellation without exporting private data", async () => {
+  const { createPackageIoQueue, withPackageIo } = await import("./skill-package-store.js");
+  const queue = createPackageIoQueue(1);
+  const cancellation = new AbortController();
+  const failure = new Error("private storage key");
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await withRunExecutionTiming("queue", async () => {
+    const owner = withPackageIo(() => held, undefined, queue);
+    const cancelled = withPackageIo(async () => 0, cancellation.signal, queue);
+    const admitted = withPackageIo(async () => 1, undefined, queue);
+    cancellation.abort(failure);
+    release();
+    await expect(cancelled).rejects.toBe(failure);
+    expect(await admitted).toBe(1);
+    await owner;
+  });
+  const spans = exporter.getFinishedSpans().filter(span => span.name === "skills.package.queue");
+  expect(spans.map(span => span.status.code)).toEqual([2, 0]);
+  expect(spans.every(span => Object.keys(span.attributes).length === 1)).toBe(true);
+  expect(JSON.stringify(spans.map(span => span.status))).not.toContain(failure.message);
+});
+
 it("exports only the declared count attributes and rejects unsafe numbers or extra fields", async () => {
   await withRunExecutionTiming("counts", async () => {
     await measureRunPhase("runtime_context.asset_materialize", () => undefined,

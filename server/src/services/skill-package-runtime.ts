@@ -5,7 +5,7 @@ import path from "node:path";
 import type { Db } from "@paperclipai/db";
 import type { CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
 import { skillPackageStore, skillVersionUsesWholePackage, type StoredSkillVersion } from "./skill-package-store.js";
-import { extractSkillPackageArchive, assertSkillPackageFileSize, packageSha256, skillPackageManifest, verifySkillPackageDirectory, relocateSkillPackageVerification, type SkillPackageFile, type SkillPackageManifest } from "./skill-package-files.js";
+import { skillFileWriter, extractSkillPackageArchive, assertSkillPackageFileSize, packageSha256, skillPackageManifest, verifySkillPackageDirectory, relocateSkillPackageVerification, type SkillPackageFile, type SkillPackageManifest } from "./skill-package-files.js";
 import { REPOSITORY_CONTENT_DIR, repositorySkillProjection } from "./skill-repository-package.js";
 import { assertSkillSnapshotPath, skillFileBytes } from "./skill-snapshot.js";
 import { ensureSkillCacheDirectory, publishSkillDirectoryAtomically } from "./skill-version-cache.js";
@@ -120,16 +120,17 @@ export function skillPackageRuntime(db: Db) {
     });
     async function populate(staging: string) {
       async function write(root?: string) {
+        const writer = skillFileWriter(staging);
         for (const file of files) {
-          const target = path.join(staging, file.path);
-          await fs.mkdir(path.dirname(target), { recursive: true });
-          if (file.generated) await fs.writeFile(target, file.generated);
-          else await fs.copyFile(path.join(root!, file.sourcePath!), target);
-          await fs.chmod(target, file.executable ? 0o555 : 0o444);
+          await writer.add(file, file.generated ?? path.join(root!, file.sourcePath!));
         }
+        await writer.flush();
       }
       if (!packageId || files.every(file => file.generated)) return write();
-      if (direct) return extractSkillPackageArchive(direct.archive, staging, direct.manifest);
+      const publication = direct;
+      if (publication) return measureRunPhase("skills.package.extract",
+        () => extractSkillPackageArchive(publication.archive, staging, publication.manifest),
+        { fileCount: files.length, bytes: publication.manifest.totalBytes });
       return store.withPackage(version.companyId, packageId, write);
     }
     return { files, populate };

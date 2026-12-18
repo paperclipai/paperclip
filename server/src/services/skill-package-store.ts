@@ -1,3 +1,4 @@
+import { beginRunPhase, measureRunPhase } from "./execution-preparation-timing.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { recoverSkillPackage, skillPackageRecoveryReader } from "./skill-package-recovery.js";
 import { isSkillPackageActive, touchSkillPackage, trimSkillPackageCache, withActiveSkillPackage } from "./skill-package-cache.js";
@@ -50,12 +51,19 @@ const readScope = new AsyncLocalStorage<ReadScope>();
 export function withSkillPackageReadScope<T>(db: Db, action: () => Promise<T>): Promise<T> {
   return readScope.getStore()?.db === db ? action() : readScope.run({ db, descriptors: new Map(), durable: new Map(), versions: new Map() }, action);
 }
+// A follower can spend most of its preparation waiting for a different
+// run. Observe the existing promise without delaying cancellation setup.
+function observeJoin<T>(work: Promise<T>): Promise<T> {
+  const done = beginRunPhase("skills.package.join");
+  void work.then(() => done(), () => done(true));
+  return work;
+}
 const flights = new WeakMap<Db, Map<string, Promise<unknown>>>();
 function flight<T>(db: Db, key: string, action: () => Promise<T>): Promise<T> {
   let pending = flights.get(db);
   if (!pending) { pending = new Map(); flights.set(db, pending); }
   const existing = pending.get(key);
-  if (existing) return existing as Promise<T>;
+  if (existing) return observeJoin(existing as Promise<T>);
   const work = action().finally(() => pending!.delete(key));
   pending.set(key, work);
   return work;
@@ -123,7 +131,7 @@ function sharedFlight<T>(db: Db, key: string, cancellation: AbortSignal | undefi
   }
   const current = entry;
   current.waiters++;
-  return new Promise<T>((resolve, reject) => {
+  const result = new Promise<T>((resolve, reject) => {
     let settled = false;
     const release = () => {
       if (settled) return false;
@@ -143,6 +151,7 @@ function sharedFlight<T>(db: Db, key: string, cancellation: AbortSignal | undefi
     cancellation?.addEventListener("abort", aborted, { once: true });
     current.work.then(value => { if (release()) resolve(value as T); }, error => { if (release()) reject(error); });
   });
+  return current.waiters > 1 ? observeJoin(result) : result;
 }
 export const SKILL_PACKAGE_STORAGE_IO_CONCURRENCY = 8;
 export const SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY = 8;
@@ -229,8 +238,10 @@ export async function withPackageIo<T>(action: (signal: AbortSignal) => Promise<
     queue.activeBytes += bytes;
   } else {
     if (queue.waiting.length >= 32) throw conflict("Skill package storage is busy; retry shortly.");
+    const admitted = beginRunPhase(queue === inventoryIo ? "skills.package.inventory_queue"
+      : queue === coldResponses ? "skills.package.response_queue" : "skills.package.queue");
     await new Promise<void>((resolve, reject) => {
-      const ready = () => { cancellation?.removeEventListener("abort", aborted); resolve(); };
+      const ready = () => { cancellation?.removeEventListener("abort", aborted); admitted(); resolve(); };
       const waiter: PackageIoWaiter = { wake: ready, bytes };
       const aborted = () => {
         const index = queue.waiting.indexOf(waiter);
@@ -238,6 +249,7 @@ export async function withPackageIo<T>(action: (signal: AbortSignal) => Promise<
           queue.waiting.splice(index, 1);
           drainPackageIoWaiters(queue);
         }
+        admitted(true);
         reject(cancellation!.reason);
       };
       queue.waiting.push(waiter);
@@ -523,6 +535,10 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     rememberManifest(key, manifest, bytes.length);
     return manifest;
   }
+  function download(companyId: string, key: string, bytes: number, hash: string, signal: AbortSignal) {
+    return withPackageIo(io => measureRunPhase("skills.package.download",
+      () => readBoundedObject(storage(), companyId, key, bytes, hash, io), { bytes }), signal, storageIo, PACKAGE_IO_DEADLINE_MS);
+  }
   async function manifestFor(row: Descriptor, cancellation?: AbortSignal): Promise<SkillPackageManifest> {
     cancellation?.throwIfAborted();
     const paths = skillPackagePaths(row.companyId, row.id);
@@ -556,8 +572,8 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         }
         try {
           if (row.storage.provider !== storage().provider) throw new Error("Skill package storage provider changed");
-          bytes = await withPackageIo(io => readBoundedObject(storage(), row.companyId, row.storage!.manifestKey,
-            row.storage!.manifestBytes, row.storage!.manifestSha256, io), signal, storageIo, PACKAGE_IO_DEADLINE_MS);
+          const receipt = row.storage;
+          bytes = await download(row.companyId, receipt.manifestKey, receipt.manifestBytes, receipt.manifestSha256, signal);
         } catch (error) {
           signal.throwIfAborted();
           const saved = await withPackageIo(() => withDedicatedDbConnection(cacheOwner, async database => {
@@ -588,12 +604,16 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     try {
       if (row.storage) {
         if (row.storage.provider !== storage().provider) throw new Error("Skill package storage provider changed");
-        const object = await storage().getObject(row.companyId, row.storage.archiveKey, { signal });
-        const digest = boundedHashStream(row.storage.archiveBytes);
-        await pipeline(object.stream, digest.stream, createWriteStream(archivePath, { flags: "wx", mode: 0o600 }), { signal });
-        const actual = digest.result();
-        if (actual.bytes !== row.storage.archiveBytes || actual.sha256 !== row.storage.archiveSha256) throw new Error("Skill package archive checksum mismatch");
-        await extractSkillPackageArchive(archivePath, staging, manifest, signal);
+        const receipt = row.storage;
+        await measureRunPhase("skills.package.download", async () => {
+          const object = await storage().getObject(row.companyId, receipt.archiveKey, { signal });
+          const digest = boundedHashStream(receipt.archiveBytes);
+          await pipeline(object.stream, digest.stream, createWriteStream(archivePath, { flags: "wx", mode: 0o600 }), { signal });
+          const actual = digest.result();
+          if (actual.bytes !== receipt.archiveBytes || actual.sha256 !== receipt.archiveSha256) throw new Error("Skill package archive checksum mismatch");
+        }, { bytes: receipt.archiveBytes });
+        await measureRunPhase("skills.package.extract", () => extractSkillPackageArchive(archivePath, staging, manifest, signal),
+          { fileCount: manifest.files.length, bytes: manifest.totalBytes });
       }
     } catch (error) {
       signal.throwIfAborted();
@@ -618,7 +638,9 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         await fs.writeFile(target, skillFileBytes(file), { flag: "wx", mode: file.executable ? 0o555 : 0o444 });
       }
     }
-    if (!await verifySkillPackageDirectory(staging, manifest.files)) throw new Error("Restored skill package does not match its manifest");
+    const verified = await measureRunPhase("skills.package.verify", () => verifySkillPackageDirectory(staging, manifest.files),
+      { fileCount: manifest.files.length, bytes: manifest.totalBytes });
+    if (!verified) throw new Error("Restored skill package does not match its manifest");
   }
   // A small, complete package can go from storage straight to the runtime
   // publisher. Read both objects concurrently, retaining only the
@@ -641,11 +663,9 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     })) return null;
     if (receipt.provider !== storage().provider) return null;
     return sharedFlight(db, `publication:${key}`, undefined, async signal => {
-      const read = (object: string, length: number, hash: string) =>
-        withPackageIo(io => readBoundedObject(storage(), row.companyId, object, length, hash, io), signal, storageIo, PACKAGE_IO_DEADLINE_MS);
       const [index, body] = await Promise.allSettled([
-        read(receipt.manifestKey, receipt.manifestBytes, receipt.manifestSha256),
-        read(receipt.archiveKey, receipt.archiveBytes, receipt.archiveSha256),
+        download(row.companyId, receipt.manifestKey, receipt.manifestBytes, receipt.manifestSha256, signal),
+        download(row.companyId, receipt.archiveKey, receipt.archiveBytes, receipt.archiveSha256, signal),
       ]);
       if (index.status === "rejected" || body.status === "rejected") return null;
       const manifest = await publishManifest(row, paths, key, index.value, signal);
@@ -1211,7 +1231,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     };
 
     try {
-      const outcome = await awaitWithCancellation(current.outcome, cancellation, () => {
+      const outcome = await observeJoin(awaitWithCancellation(current.outcome, cancellation, () => {
         releaseStagingWaiter();
         releaseSubscriber();
         if (current.subscribers === 0 && !current.published) {
@@ -1219,7 +1239,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
           current.controller.abort(cancellation!.reason);
           return current.work.then(() => undefined, () => undefined);
         }
-      });
+      }));
       if (outcome.published) {
         releaseStagingWaiter();
         const publishedRead = await withActiveSkillPackage(

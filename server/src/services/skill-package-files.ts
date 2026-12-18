@@ -6,6 +6,7 @@ import { pipeline } from "node:stream/promises";
 import { createGzip, createGunzip } from "node:zlib";
 import { extract, pack } from "tar-stream";
 import type { CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
+import { manifestFileSlots } from "./file-manifest-cache.js";
 import { REPOSITORY_CONTENT_DIR } from "./skill-repository-package.js";
 import { assertSkillSnapshotPath, skillFileBytes, skillSnapshotHash, MAX_SKILL_SNAPSHOT_BYTES, MAX_SKILL_SNAPSHOT_FILES } from "./skill-snapshot.js";
 
@@ -118,8 +119,61 @@ export async function writeSkillPackageArchive(filename: string, files: CompanyS
   }
 }
 
+// A private staging tree belongs to one publisher. Only queue small entries:
+// at most 16 x 64 KiB per archive. Larger entries keep stream backpressure.
+const WRITE_BATCH = 16;
+const BUFFERED_ENTRY_BYTES = 64 * 1024;
+
+export function skillFileWriter(directory: string, signal?: AbortSignal) {
+  const withManifestFileIo = manifestFileSlots();
+  const directories = new Map<string, Promise<unknown>>();
+  async function targetPath(file: SkillPackageFile) {
+    signal?.throwIfAborted();
+    const target = path.join(directory, assertSkillSnapshotPath(file.path));
+    const parent = path.dirname(target);
+    if (parent !== directory) {
+      if (!directories.has(parent)) directories.set(parent, fs.mkdir(parent, { recursive: true, mode: 0o700 }));
+      await directories.get(parent);
+    }
+    return target;
+  }
+  async function create(file: SkillPackageFile) {
+    const target = await targetPath(file);
+    const mode = file.executable ? 0o555 : 0o444;
+    const output = await fs.open(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, mode);
+    if (mode & process.umask()) {
+      try { await output.chmod(mode); }
+      catch (error) { await output.close(); throw error; }
+    }
+    return output;
+  }
+
+  const pending: Array<() => Promise<void>> = [];
+  async function flush() {
+    // Cleanup may remove the staging tree as soon as we reject.
+    const results = await Promise.allSettled(pending.splice(0).map(write => withManifestFileIo(write)));
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+  }
+  async function add(file: SkillPackageFile, source: Buffer | string) {
+    pending.push(async () => {
+      if (typeof source === "string") {
+        const target = await targetPath(file);
+        await fs.copyFile(source, target, constants.COPYFILE_EXCL);
+        await fs.chmod(target, file.executable ? 0o555 : 0o444);
+      } else {
+        const output = await create(file);
+        try { await output.writeFile(source, { signal }); }
+        finally { await output.close(); }
+      }
+    });
+    if (pending.length === WRITE_BATCH) await flush();
+  }
+  return { add, create, flush, withManifestFileIo };
+}
+
 export async function extractSkillPackageArchive(filename: string | Buffer, directory: string, manifest: SkillPackageManifest, signal?: AbortSignal) {
   const archive = extract();
+  const writer = skillFileWriter(directory, signal);
   const expected = new Map(manifest.files.map(file => [`files/${file.path}`, file]));
   const expanded = boundedHashStream(MAX_SKILL_PACKAGE_BYTES + MAX_SKILL_PACKAGE_FILES * 8192);
   const reading = pipeline(typeof filename === "string" ? createReadStream(filename) : Readable.from([filename]), createGunzip(), expanded.stream, archive, { signal });
@@ -131,22 +185,30 @@ export async function extractSkillPackageArchive(filename: string | Buffer, dire
       if (!file || entry.header.type !== "file" || entry.header.size !== file.size
         || entry.header.mode !== (file.executable ? 0o555 : 0o444)) throw new Error("Unexpected skill package archive entry");
       expected.delete(entry.header.name);
-      const target = path.join(directory, file.path);
-      await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-      const digest = boundedHashStream(file.size);
-      const mode = file.executable ? 0o555 : 0o444;
-      const output = await fs.open(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, mode);
-      // Direct publication has no later copy step to restore umask-filtered bits.
-      if (mode & process.umask()) {
-        try { await output.chmod(mode); }
-        catch (error) { await output.close(); throw error; }
+      if (file.size <= BUFFERED_ENTRY_BYTES) {
+        const bytes = Buffer.alloc(file.size);
+        let offset = 0;
+        for await (const chunk of entry) {
+          if (offset + chunk.length > bytes.length) throw new Error("Skill package file exceeds its byte bound");
+          bytes.set(chunk, offset);
+          offset += chunk.length;
+        }
+        if (offset !== file.size || packageSha256(bytes) !== file.sha256) throw new Error("Skill package file checksum mismatch");
+        await writer.add(file, bytes);
+        continue;
       }
-      await pipeline(entry, digest.stream, output.createWriteStream(), { signal });
+      await writer.flush();
+      const digest = boundedHashStream(file.size);
+      await writer.withManifestFileIo(async () => {
+        const output = await writer.create(file);
+        await pipeline(entry, digest.stream, output.createWriteStream(), { signal });
+      });
       const actual = digest.result();
       if (actual.bytes !== file.size || actual.sha256 !== file.sha256) throw new Error("Skill package file checksum mismatch");
     }
     await reading;
     if (expected.size) throw new Error("Skill package archive is incomplete");
+    await writer.flush();
   } catch (error) {
     archive.destroy(error as Error);
     await reading.catch(() => {});

@@ -52,8 +52,10 @@ export async function withSkillVersionCacheLock<T>(
   // Preparation uses the ordinary pool for version/pin writes. Borrowing a pool
   // connection for this lock would deadlock installations with a one-slot pool.
   const acquired = beginRunPhase("skills.cache.acquire");
+  let advisory: ReturnType<typeof beginRunPhase> | undefined;
   const frame: LockFrame = { db, companyId, mode, deferred: [] };
   const result = await withDedicatedDbConnection(db, connection => connection.transaction(async tx => {
+    advisory = beginRunPhase("skills.cache.advisory");
     const key = `skill_version_cache:${companyId}`;
     if (mode === "shared") {
       if (tryOnly) {
@@ -64,6 +66,7 @@ export async function withSkillVersionCacheLock<T>(
       const rows = await tx.execute<{ acquired: boolean }>(sql`select pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) as acquired`);
       if (!rows[0]?.acquired) throw new SkillCacheBusy();
     } else await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+    advisory();
     acquired();
     // Preparation can outlast idle_in_transaction_session_timeout while this
     // lock-only transaction waits; losing the session would release the lock.
@@ -73,6 +76,7 @@ export async function withSkillVersionCacheLock<T>(
     return withWorkspaceLockKeepalive(tx, Number(settings[0]?.idle_timeout_ms),
       () => locks.run([...held, frame], action));
   })).catch(error => {
+    advisory?.(true);
     acquired(true);
     throw error;
   });

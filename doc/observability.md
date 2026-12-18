@@ -149,6 +149,48 @@ for `fs`, `dns`, and `net` are disabled by default because they are too chatty
 for this workload; everything else from
 `@opentelemetry/auto-instrumentations-node` is on (HTTP, Express, PG, etc.).
 
+### Skill preparation
+
+Measure `heartbeat.prepare.configuration_skills` on the execution attempt.
+Filter for spans with `paperclip.task.run.run_id` to exclude native history
+copies. Group by service version and instance. Compare the fraction under
+the target with the median and high percentiles. A run can have several
+attempts. Compare sibling durations on the timeline because they overlap.
+
+- `skills.package.join` measures a follower waiting for work already in
+  progress for the same package or file. A follower can inherit the owner's
+  failure without making a storage request of its own.
+- `skills.cache.advisory` covers the PostgreSQL advisory lock query within
+  `skills.cache.acquire`. The outer span also includes getting a dedicated
+  connection and starting the transaction. Query duration includes round trip
+  time and does not prove blocking.
+- `skills.file.queue` samples the first wait for a file slot per tree and
+  resource. The process limits are shared. Waiting trees take turns as
+  slots free up, so a large tree cannot queue all its files ahead of another.
+- `skills.package.queue` measures waiting for storage I/O. The separate
+  `skills.package.inventory_queue` and `skills.package.response_queue`
+  spans cover local reads and cold response capacity respectively. The
+  storage deadline starts after admission. `skills.package.download` includes
+  reading and checking the object and any archive spool write.
+  `skills.package.extract` and `skills.package.verify` separate extraction
+  from checking the restored tree. Direct publication verifies the runtime
+  tree instead.
+- `runtime_context.asset_refresh_wait` waits for another local caller.
+  `runtime_context.asset_directory` prepares the shared parent directory.
+  `runtime_context.asset_lock_acquire` includes path checks, lock setup and
+  any lock wait. Only a busy lock or legacy owner starts the overlapping
+  `runtime_context.asset_lock_wait` interval. It ends at entry to the
+  protected operation or acquisition failure.
+  `runtime_context.asset_release` covers lease maintenance and unlocking.
+- Inside `runtime_context.asset_materialize`, `runtime_context.asset_write`
+  stages files. `runtime_context.asset_index` publishes and checks the manifest
+  in parallel with sealing and verifying the tree. `runtime_context.asset_read`
+  also covers rechecking a tree found on disk after process restart.
+
+These timings include scheduling delays. They are bounded by the existing
+per-phase detail limit. No skill names, paths, content, or object keys are
+required to compare them.
+
 ## Other diagnostic switches
 
 - **OpenCode company traces.** When output capture is enabled, the Runner

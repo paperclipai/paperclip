@@ -1,10 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { materializePaperclipSkillCopy } from '@paperclipai/adapter-utils/server-utils';
 import { repositorySkillProjection } from '../services/skill-repository-package.js';
-import { skillPackageManifest } from '../services/skill-package-files.js';
+import { extractSkillPackageArchive, skillFileWriter, skillPackageManifest, writeSkillPackageArchive, verifySkillPackageDirectory } from '../services/skill-package-files.js';
 import { snapshotFile, skillFileBytes } from '../services/skill-snapshot.js';
 
 const md = '---\nname: main\ndescription: Work\ndisable-model-invocation: true\n---\nRead [runtime](../runtime/SKILL.md) and ../../agents/worker.md.\n';
@@ -51,4 +51,93 @@ describe('repository skill delivery', () => {
     expect(() => repositorySkillProjection([], '../SKILL.md')).toThrow(/Invalid/);
     expect(() => repositorySkillProjection([], 'missing/SKILL.md')).toThrow(/missing/);
   });
+});
+
+describe("skill package extraction", () => {
+  const files = Array.from({ length: 40 }, (_, i) =>
+    snapshotFile(`refs/${String(i).padStart(2, "0")}.bin`, "asset", Buffer.alloc(i === 39 ? 128 * 1024 : i, i), i === 1));
+
+  async function fixture(test: (archive: Buffer, root: string) => Promise<void>) {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "skill-archive-"));
+    try {
+      const filename = path.join(root, "package.tar.gz");
+      await writeSkillPackageArchive(filename, files);
+      await test(await fs.readFile(filename), root);
+    } finally {
+      vi.restoreAllMocks();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }
+
+  it("creates each parent once and overlaps small writes within a bounded window", () => fixture(async (archive, root) => {
+    const open = fs.open.bind(fs);
+    const mkdir = vi.spyOn(fs, "mkdir");
+    let active = 0, peak = 0;
+    vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+      peak = Math.max(peak, ++active);
+      try { return await open(...args); } finally { active--; }
+    });
+    const manifest = skillPackageManifest(files);
+    await extractSkillPackageArchive(archive, root, manifest);
+    expect(mkdir.mock.calls.filter(([dir]) => dir === path.join(root, "refs"))).toHaveLength(1);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(16);
+    await fs.unlink(path.join(root, "package.tar.gz"));
+    expect(await verifySkillPackageDirectory(root, manifest.files)).toBe(true);
+  }));
+
+  it("shares the file budget across simultaneous publishers and drains admitted writes on cancellation", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "skill-budget-"));
+    const controller = new AbortController();
+    const failure = new Error("cancel staging");
+    const open = fs.open.bind(fs);
+    let active = 0, peak = 0;
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const spy = vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+      peak = Math.max(peak, ++active);
+      if (active === 24) {
+        controller.abort(failure);
+        release();
+      }
+      try { await blocked; return await open(...args); }
+      finally { active--; }
+    });
+    try {
+      const manifest = skillPackageManifest(files);
+      const results = await Promise.allSettled(["a", "b", "c"].map(async prefix => {
+        const writer = skillFileWriter(root, controller.signal);
+        for (const file of manifest.files) {
+          await writer.add({ ...file, path: prefix + path.basename(file.path) }, Buffer.alloc(file.size));
+        }
+        await writer.flush();
+      }));
+      expect(peak).toBe(24);
+      expect(active).toBe(0);
+      for (const result of results) expect(result.status).toBe("rejected");
+    } finally {
+      release();
+      spy.mockRestore();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("stops at a failed batch and leaves an existing target untouched", () => fixture(async (archive, root) => {
+    await fs.mkdir(path.join(root, "refs"));
+    const target = path.join(root, files[1]!.path);
+    await fs.writeFile(target, "keep");
+    await expect(extractSkillPackageArchive(archive, root, skillPackageManifest(files))).rejects.toMatchObject({ code: "EEXIST" });
+    expect(await fs.readFile(target, "utf8")).toBe("keep");
+    expect(await fs.readdir(path.join(root, "refs"))).not.toContain("39.bin");
+  }));
+
+  it("rejects changed content in both buffered and streamed entries", () => fixture(async (archive, root) => {
+    for (const index of [1, 39]) {
+      const dest = path.join(root, String(index));
+      await fs.mkdir(dest);
+      const manifest = skillPackageManifest(files);
+      manifest.files[index]!.sha256 = "0".repeat(64);
+      await expect(extractSkillPackageArchive(archive, dest, manifest)).rejects.toThrow("checksum mismatch");
+    }
+  }));
 });

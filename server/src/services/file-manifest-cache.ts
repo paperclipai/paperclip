@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
+import { beginRunPhase } from "./execution-preparation-timing.js";
 
 export type FileManifestEntry = { path: string; size: number; sha256: string; executable: boolean; mode?: number };
 
@@ -9,14 +10,42 @@ export type FileManifestEntry = { path: string; size: number; sha256: string; ex
 // paths, file types, count and mode; changed files are hashed again.
 const verifiedFiles = new Map<string, { signature: string; digest: string }>();
 const MAX_VERIFIED_FILES = 128_000;
-let activeFileIo = 0;
-const waitingFileIo: Array<() => void> = [];
-async function withFileIo<T>(action: () => Promise<T>): Promise<T> {
-  if (activeFileIo >= 24) await new Promise<void>(resolve => waitingFileIo.push(resolve));
-  else activeFileIo++;
-  try { return await action(); }
-  finally { const next = waitingFileIo.shift(); if (next) next(); else activeFileIo--; }
+// One process budget per resource. A large tree can use every idle slot,
+// but it gets only one turn per round once other trees are waiting. A slot
+// covers one operation and must never be held across recursive traversal.
+export function createSkillFileIoBudget(limit: number) {
+  let active = 0;
+  const waiting: Array<Array<() => void>> = [];
+  return function forTree() {
+    const tree: Array<() => void> = [];
+    let measured = false;
+    return async function withSlot<T>(work: () => Promise<T>): Promise<T> {
+      if (active < limit) active++;
+      else await new Promise<void>(resolve => {
+        if (!tree.length) waiting.push(tree);
+        if (measured) tree.push(resolve);
+        else {
+          measured = true;
+          const admitted = beginRunPhase("skills.file.queue");
+          tree.push(() => { admitted(); resolve(); });
+        }
+      });
+      try { return await work(); }
+      finally {
+        const next = waiting.shift();
+        if (!next) active--;
+        else {
+          const wake = next.shift()!;
+          if (next.length) waiting.push(next);
+          wake();
+        }
+      }
+    };
+  };
 }
+
+export const manifestFileSlots = createSkillFileIoBudget(24);
+
 /** Rename preserves file identities; carry verification forward to avoid
  * re-reading every byte on the first warm turn after a cold materialization. */
 export function relocateFileManifestVerification(from: string, to: string, files: readonly FileManifestEntry[]) {
@@ -34,6 +63,7 @@ export async function verifyFileManifest(directory: string, files: readonly File
 /** Like verifyFileManifest, and says why it failed: "missing" when the
  * directory or a listed file is gone, "changed" for any other difference. */
 export async function inspectFileManifest(directory: string, files: readonly FileManifestEntry[]): Promise<"verified" | "missing" | "changed"> {
+  const withManifestFileIo = manifestFileSlots();
   const expected = new Map(files.map(file => [file.path, file]));
   const seen = new Set<string>();
   async function walk(relative: string): Promise<boolean> {
@@ -48,7 +78,7 @@ export async function inspectFileManifest(directory: string, files: readonly Fil
         const file = expected.get(name);
         if (!file || !entry.isFile()) return false;
         seen.add(name);
-        return withFileIo(async () => {
+        return withManifestFileIo(async () => {
           const target = path.join(directory, name);
           const stat = await fs.lstat(target, { bigint: true });
           if (!stat.isFile() || stat.size !== BigInt(file.size) || Boolean(stat.mode & 0o111n) !== file.executable

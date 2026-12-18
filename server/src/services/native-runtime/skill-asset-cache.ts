@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import type { NativeRuntimeAssetReference } from "../../vendor/paperclip-runner/index.js";
-import type { FileManifestEntry } from "../file-manifest-cache.js";
+import { createSkillFileIoBudget, type FileManifestEntry } from "../file-manifest-cache.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 
 // A server-only receipt accompanies the directory through this preparation.
@@ -53,43 +53,8 @@ let publishedFileCount = 0;
 const MAX_PUBLISHED_FILES = 64_000;
 const MAX_PUBLISHED_ENTRIES = 512;
 
-const MAX_CONCURRENT_STATS = 64;
-let activeStats = 0;
-const waitingStats: Array<() => void> = [];
-
-const MAX_CONCURRENT_READS = 16;
-let activeReads = 0;
-const waitingReads: Array<() => void> = [];
-
-async function withStatSlot<T>(action: () => Promise<T>): Promise<T> {
-  if (activeStats >= MAX_CONCURRENT_STATS) {
-    await new Promise<void>((resolve) => waitingStats.push(resolve));
-  } else {
-    activeStats++;
-  }
-  try {
-    return await action();
-  } finally {
-    const next = waitingStats.shift();
-    if (next) next();
-    else activeStats--;
-  }
-}
-
-async function withReadSlot<T>(action: () => Promise<T>): Promise<T> {
-  if (activeReads >= MAX_CONCURRENT_READS) {
-    await new Promise<void>((resolve) => waitingReads.push(resolve));
-  } else {
-    activeReads++;
-  }
-  try {
-    return await action();
-  } finally {
-    const next = waitingReads.shift();
-    if (next) next();
-    else activeReads--;
-  }
-}
+const statSlots = createSkillFileIoBudget(64);
+const readSlots = createSkillFileIoBudget(16);
 
 const cacheKey = (source: string) => `${resolvePaperclipInstanceRoot()}:${source}`;
 const publishedKey = (digest: string, manifestDigest: string) =>
@@ -104,6 +69,7 @@ export function dirStatSignature(stat: BigIntStats): string {
 }
 
 export async function verifyFileSignature(filePath: string, expectedSignature: string): Promise<boolean> {
+  const withStatSlot = statSlots();
   const stat = await withStatSlot(() => fs.lstat(filePath, { bigint: true }).catch(() => null));
   if (!stat || !stat.isFile() || stat.isSymbolicLink()) return false;
   return fileStatSignature(stat) === expectedSignature;
@@ -113,6 +79,7 @@ export async function verifyAndCaptureManifestSignature(
   manifestPath: string,
   expectedDigest: string,
 ): Promise<string | null> {
+  const withReadSlot = readSlots();
   return withReadSlot(async () => {
     const handle = await fs.open(manifestPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW).catch(() => null);
     if (!handle) return null;
@@ -137,6 +104,8 @@ export async function verifyAndCaptureTreeSnapshot(
   root: string,
   manifest: readonly FileManifestEntry[],
 ): Promise<TreeSnapshot | null> {
+  const withStatSlot = statSlots();
+  const withReadSlot = readSlots();
   const expectedFiles = new Map(manifest.map((entry) => [entry.path, entry]));
   const directories: TreeSnapshotEntry[] = [];
   const files: TreeSnapshotEntry[] = [];
@@ -203,6 +172,7 @@ export async function verifyAndCaptureTreeSnapshot(
 }
 
 export async function verifyTreeSnapshot(root: string, snapshot: TreeSnapshot): Promise<boolean> {
+  const withStatSlot = statSlots();
   const dirChecks = snapshot.directories.map((entry) =>
     withStatSlot(async () => {
       const target = entry.path ? path.join(root, entry.path) : root;

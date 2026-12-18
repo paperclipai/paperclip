@@ -3,6 +3,7 @@ import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { withDirectoryPublicationLock } from "@paperclipai/adapter-utils/workspace-restore-merge";
+import { beginRunPhase, measureRunPhase } from "../execution-preparation-timing.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { ensureSkillCacheDirectory, skillRunNeedsFilesSql } from "../skill-version-cache.js";
@@ -29,7 +30,7 @@ export async function withRuntimeAssetUse<T>(digest: string, consume: (locked: b
     if (leaseFresh(target.manifest)) return consume(false);
     const inflight = refreshing.get(target.manifest);
     if (inflight) {
-      await inflight.catch(() => undefined);
+      await measureRunPhase("runtime_context.asset_refresh_wait", () => inflight.catch(() => undefined));
       if (leaseFresh(target.manifest)) return consume(false);
     } else {
       const refresh = useLocked(target, consume, false);
@@ -46,21 +47,42 @@ function leaseFresh(manifest: string) {
 }
 
 async function useLocked<T>(target: ReturnType<typeof paths>, consume: (locked: boolean) => Promise<T>, fresh: boolean): Promise<T> {
-  await ensureSkillCacheDirectory(path.dirname(target.bundle), true);
-  return withDirectoryPublicationLock(target.bundle, async () => {
-    const result = await consume(true);
-    const manifest = !fresh ? await fs.lstat(target.manifest).catch(() => null) : null;
-    if (manifest?.isFile()) {
-      // A freshly published manifest already has a full lease.
-      const now = Date.now();
-      const recent = manifest.mtimeMs <= now && now - manifest.mtimeMs < TOUCH_MS;
-      if (!recent) await fs.utimes(target.manifest, new Date(now), new Date(now));
-      if (touched.size >= 4096) touched.delete(touched.keys().next().value!);
-      touched.set(target.manifest, recent ? manifest.mtimeMs : now);
-      for (const wake of observers) wake();
-    }
+  await measureRunPhase("runtime_context.asset_directory", () => ensureSkillCacheDirectory(path.dirname(target.bundle), true));
+  // Measure entry and exit separately. Lock acquisition includes safe-path
+  // checks and opening the lock file, so it is not a contention counter.
+  const acquired = beginRunPhase("runtime_context.asset_lock_acquire");
+  let contended: ReturnType<typeof beginRunPhase> | undefined;
+  let released: ReturnType<typeof beginRunPhase> | undefined;
+  try {
+    const result = await withDirectoryPublicationLock(target.bundle, async () => {
+      contended?.();
+      acquired();
+      const value = await consume(true);
+      released = beginRunPhase("runtime_context.asset_release");
+      if (!fresh) await refreshLease(target.manifest);
+      return value;
+    }, process.env, () => { contended = beginRunPhase("runtime_context.asset_lock_wait"); });
+    released?.();
     return result;
-  });
+  } catch (error) {
+    contended?.(true);
+    acquired(true);
+    released?.(true);
+    throw error;
+  }
+}
+
+async function refreshLease(filename: string) {
+  const manifest = await fs.lstat(filename).catch(() => null);
+  if (manifest?.isFile()) {
+    // A freshly published manifest already has a full lease.
+    const now = Date.now();
+    const recent = manifest.mtimeMs <= now && now - manifest.mtimeMs < TOUCH_MS;
+    if (!recent) await fs.utimes(filename, new Date(now), new Date(now));
+    if (touched.size >= 4096) touched.delete(touched.keys().next().value!);
+    touched.set(filename, recent ? manifest.mtimeMs : now);
+    for (const wake of observers) wake();
+  }
 }
 
 async function protectedAssets(db: Db): Promise<Set<string> | null> {

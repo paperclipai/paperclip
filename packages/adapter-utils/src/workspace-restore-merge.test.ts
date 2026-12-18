@@ -54,6 +54,25 @@ describe("workspace restore merge", () => {
     await withDirectoryMergeLock(first, async canonical => expect(canonical).toBe(await realpath(first)), env);
   });
 
+  it("reports publication contention only when a peer holds the target", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-publication-wait-"));
+    cleanupDirs.push(root);
+    const env = { PAPERCLIP_HOME: path.join(root, "home"), PAPERCLIP_INSTANCE_ID: "publication" };
+    const target = path.join(root, "target");
+    const uncontended = vi.fn();
+    let signal!: () => void;
+    const blocked = new Promise<void>(resolve => { signal = resolve; });
+    const contended = vi.fn(() => { signal(); throw new Error("diagnostic failed"); });
+    let peer!: Promise<string>;
+    await withDirectoryPublicationLock(target, async () => {
+      peer = withDirectoryPublicationLock(target, async () => "acquired", env, contended);
+      await Promise.race([blocked, peer]);
+    }, env, uncontended);
+    expect(await peer).toBe("acquired");
+    expect(uncontended).not.toHaveBeenCalled();
+    expect(contended).toHaveBeenCalledTimes(1);
+  });
+
   it.skipIf(process.platform === "win32")("canonicalizes publication parents and rejects unsafe existing leaves", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-publication-alias-"));
     cleanupDirs.push(root);

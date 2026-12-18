@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { materializeAsset, materializeSelectedSkills } from "./runtime-context.js";
-import { cachedSkillAsset, verifyCachedPublishedAsset } from "./skill-asset-cache.js";
+import { verifyTreeSnapshot, cachedSkillAsset, forgetPublishedAsset, verifyCachedPublishedAsset } from "./skill-asset-cache.js";
 
 const temporaryRoots: string[] = [];
 let previousPaperclipHome: string | undefined;
@@ -47,6 +47,23 @@ afterEach(async () => {
 });
 
 describe("skill-asset-cache", () => {
+  it("admits a small verification before a large tree drains the process queue", async () => {
+    const root = temporaryRoots.at(-1)!;
+    const stat = vi.spyOn(fs, "lstat");
+    const check = (prefix: string, count: number) => verifyTreeSnapshot(root, {
+      directories: [],
+      files: Array.from({ length: count }, (_, i) => ({ path: prefix + i, signature: "missing" })),
+    });
+    // Count admissions rather than racing a timer. The first tree synchronously
+    // fills all 64 slots. Each waiting tree then gets one turn per round.
+    expect(await Promise.all([check("big", 1_350), check("small", 1), check("later", 1)]))
+      .toEqual([false, false, false]);
+    const order = stat.mock.calls.map(([file]) => path.basename(String(file)));
+    expect(order.indexOf("small0")).toBe(65);
+    expect(order.indexOf("later0")).toBe(66);
+    expect(order).toHaveLength(1_352);
+  });
+
   it("verifies 20 warm multi-file skill bundles without readdir, readFile, or open", async () => {
     const skillsRoot = path.join(temporaryRoots.at(-1)!, "skills");
     await mkdir(skillsRoot, { recursive: true });
@@ -122,6 +139,16 @@ describe("skill-asset-cache", () => {
     await symlink(symlinkTarget, path.join(skillDir, "SKILL.md"));
     expect(await cachedSkillAsset(skillDir)).toBeNull();
     await expect(materializeSelectedSkills(config, [entry], true)).rejects.toThrow("symlinks");
+  });
+
+  it("reuses the verified on-disk manifest signature after a process cache miss", async () => {
+    const files = [{ path: "SKILL.md", content: Buffer.from("restored"), mode: 0o444 }];
+    const bundle = await materializeAsset(files);
+    forgetPublishedAsset(bundle.digest, bundle.manifestDigest);
+    const open = vi.spyOn(fs, "open");
+    expect(await materializeAsset(files)).toEqual(bundle);
+    expect(open.mock.calls.filter(([name]) => String(name).endsWith(`${bundle.digest}.json`))).toHaveLength(1);
+    expect(await verifyCachedPublishedAsset(bundle.digest, bundle.manifestDigest)).toBeTruthy();
   });
 
   it("verifies cached published bundles without readdir or readFile and invalidates on disk corruption", async () => {

@@ -485,13 +485,25 @@ it("keeps instructions, selected skills, and MCP concurrent and distinguishes co
     release();
     const cold = await pending;
     expect(cold.skills).toHaveLength(1);
-    expect(exporter.getFinishedSpans().some(span => span.name === "runtime_context.asset_materialize")).toBe(true);
+    const coldSpans = exporter.getFinishedSpans();
+    expect(coldSpans.some(span => span.name === "runtime_context.asset_lock_wait")).toBe(false);
+    const materializations = coldSpans.filter(span => span.name === "runtime_context.asset_materialize");
+    expect(materializations).toHaveLength(2);
+    for (const phase of ["asset_directory", "asset_lock_acquire", "asset_release", "asset_index"]) {
+      expect(coldSpans.filter(span => span.name === `runtime_context.${phase}`)).toHaveLength(2);
+    }
+    for (const materialization of materializations) {
+      const children = coldSpans.filter(span => span.parentSpanContext?.spanId === materialization.spanContext().spanId);
+      expect(children.map(child => child.name)).toEqual(expect.arrayContaining(["runtime_context.asset_write", "runtime_context.asset_index", "runtime_context.asset_verify"]));
+    }
+    expect(JSON.stringify(coldSpans.map(span => span.attributes))).not.toContain("Private");
     exporter.reset();
     const warm = await withRunExecutionTiming(input.runId, () => buildNativeRuntimeContext(input));
     expect(warm.aggregateDigest).toBe(cold.aggregateDigest);
     const spans = exporter.getFinishedSpans();
     expect(spans.some(span => span.name === "runtime_context.asset_verify")).toBe(true);
-    expect(spans.some(span => span.name === "runtime_context.asset_materialize")).toBe(false);
+    expect(spans.some(span => ["runtime_context.asset_materialize", "runtime_context.asset_lock_acquire",
+      "runtime_context.asset_write", "runtime_context.asset_index"].includes(span.name))).toBe(false);
     expect(JSON.stringify(spans.map(span => span.attributes))).not.toContain("Private");
     const siblings = spans.filter(span => ["runtime_context.instructions", "runtime_context.skills", "runtime_context.mcp"].includes(span.name));
     expect(siblings).toHaveLength(3);

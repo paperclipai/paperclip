@@ -17,7 +17,7 @@ import {
   type TreeSnapshot,
   type TreeSnapshotEntry,
 } from "./skill-asset-cache.js";
-import type { FileManifestEntry } from "../file-manifest-cache.js";
+import { createSkillFileIoBudget, type FileManifestEntry } from "../file-manifest-cache.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
 import { githubBotConnectionIdsForRun } from "../chat-github-tools.js";
@@ -58,34 +58,9 @@ const MAX_ASSET_BYTES = 64 * 1024 * 1024;
 const MAX_ASSET_IO_CONCURRENCY = 16;
 type RuntimeAgent = { id: string; companyId: string; name: string; adapterType?: string | null; adapterConfig: unknown };
 type AssetFile = { path: string; content: Buffer; mode: number };
-type MaterializedAssetResult = {
-  bundle: NativeRuntimeAssetReference;
-  bundleSnapshot: TreeSnapshot | null;
-  manifestSignature: string | null;
-};
-
 const inflightSkillAssets = new Map<string, Promise<NativeRuntimeAssetReference>>();
 
-function createConcurrencyLimiter(limit: number) {
-  let active = 0;
-  const waiting: Array<() => void> = [];
-  return async function withSlot<T>(action: () => Promise<T>): Promise<T> {
-    if (active >= limit) {
-      await new Promise<void>((resolve) => waiting.push(resolve));
-    } else {
-      active++;
-    }
-    try {
-      return await action();
-    } finally {
-      const next = waiting.shift();
-      if (next) next();
-      else active--;
-    }
-  };
-}
-
-const withAssetIoSlot = createConcurrencyLimiter(MAX_ASSET_IO_CONCURRENCY);
+const assetSlots = createSkillFileIoBudget(MAX_ASSET_IO_CONCURRENCY);
 
 const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const safeRelativePath = (value: string, label: string) => {
@@ -99,6 +74,7 @@ const safeRelativePath = (value: string, label: string) => {
 async function collectDirectoryFilesWithSnapshot(
   sourceRoot: string,
 ): Promise<{ files: AssetFile[]; sourceSnapshot: TreeSnapshot | null }> {
+  const withAssetIoSlot = assetSlots();
   const root = path.resolve(sourceRoot);
   const rootStat = await fs.lstat(root, { bigint: true }).catch(() => null);
   if (!rootStat?.isDirectory() || rootStat.isSymbolicLink()) {
@@ -234,7 +210,7 @@ function matchLegacyUmask<T extends { mode: number }>(files: T[], digest: string
   throw new Error("Recovered skill projection does not match its admitted digest");
 }
 
-async function materializeAssetInternal(files: AssetFile[] | SkillProjection, admitted?: NativeRuntimeAssetReference): Promise<MaterializedAssetResult> {
+async function materializeAssetInternal(files: AssetFile[] | SkillProjection, admitted?: NativeRuntimeAssetReference): Promise<NativeRuntimeAssetReference> {
   const { manifestFiles, expectedManifest, totalBytes, assetDigest, manifestText, manifestDigest, legacyModes } = await measureRunPhase("runtime_context.asset_manifest", () => {
     // A package already has verified sizes, executable bits and file digests.
     // Preserve the exact v1 field order for existing run and Runner receipts.
@@ -257,35 +233,26 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection, ad
     }
     return { manifestFiles, expectedManifest, totalBytes, assetDigest, manifestText, manifestDigest, legacyModes };
   });
-  const result = await withRuntimeAssetUse(assetDigest, async function publishOrReuse(locked): Promise<MaterializedAssetResult> {
+  return withRuntimeAssetUse(assetDigest, async function publishOrReuse(locked): Promise<NativeRuntimeAssetReference> {
     const cached = await verifyCachedPublishedAsset(assetDigest, manifestDigest);
-    if (cached) {
-      return {
-        bundle: cached.bundle,
-        bundleSnapshot: cached.bundleSnapshot,
-        manifestSignature: cached.manifestSignature,
-      };
-    }
+    if (cached) return cached.bundle;
     const assetsRoot = path.join(resolvePaperclipInstanceRoot(), "runtime-context-assets");
     const rootPath = path.join(assetsRoot, "bundles", assetDigest);
     const manifestPath = path.join(assetsRoot, "manifests", `${assetDigest}.json`);
-    const [existingManifestSignature, rootStat] = await Promise.all([
-      measureRunPhase("runtime_context.asset_cache", () => verifyAndCaptureManifestSignature(manifestPath, manifestDigest)),
+    const bundle: NativeRuntimeAssetReference = {
+      schema: NATIVE_RUNTIME_ASSET_SCHEMA, digest: assetDigest, manifestDigest, rootPath,
+      fileCount: manifestFiles.length, totalBytes,
+    };
+    const [signature, rootStat] = await measureRunPhase("runtime_context.asset_cache", () => Promise.all([
+      verifyAndCaptureManifestSignature(manifestPath, manifestDigest),
       fs.stat(rootPath).catch(() => null),
-    ]);
+    ]));
     const rootExists = rootStat?.isDirectory();
-    if (existingManifestSignature !== null && rootExists) {
-      const bundleSnapshot = await verifyAndCaptureTreeSnapshot(rootPath, expectedManifest);
-      if (bundleSnapshot) {
-        const bundle: NativeRuntimeAssetReference = {
-          schema: NATIVE_RUNTIME_ASSET_SCHEMA,
-          digest: assetDigest,
-          manifestDigest,
-          rootPath,
-          fileCount: manifestFiles.length,
-          totalBytes,
-        };
-        return { bundle, bundleSnapshot, manifestSignature: null };
+    if (signature !== null && rootExists) {
+      const snapshot = await measureRunPhase("runtime_context.asset_read", () => verifyAndCaptureTreeSnapshot(rootPath, expectedManifest));
+      if (snapshot) {
+        rememberPublishedAsset(bundle, snapshot, signature);
+        return bundle;
       }
     }
     if (!locked) return withRuntimeAssetUse(assetDigest, publishOrReuse, true);
@@ -293,36 +260,38 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection, ad
     // The caller supplied the exact authoritative bytes for this digest. A missing
     // or damaged disposable copy can be rebuilt under the publication/GC lock.
     if (rootExists) await removeRuntimeAssetTree(rootPath);
-    let bundleSnapshot: TreeSnapshot | null = null;
     await measureRunPhase("runtime_context.asset_materialize", async () => {
       const stagingRoot = path.join(assetsRoot, ".staging", randomUUID());
       try {
-        const setup = await Promise.allSettled([
-          fs.mkdir(stagingRoot, { recursive: true, mode: 0o700 }),
-          fs.mkdir(path.dirname(manifestPath), { recursive: true, mode: 0o700 }),
-          fs.rm(manifestPath, { force: true }),
-        ]);
-        for (const step of setup) if (step.status === "rejected") throw step.reason;
-        if (Array.isArray(files)) {
-          const parentDirs = new Set<string>();
-          for (const file of files) {
-            const dir = path.dirname(path.join(stagingRoot, file.path));
-            if (dir !== stagingRoot) parentDirs.add(dir);
+        await measureRunPhase("runtime_context.asset_write", async () => {
+          const setup = await Promise.allSettled([
+            fs.mkdir(stagingRoot, { recursive: true, mode: 0o700 }),
+            fs.mkdir(path.dirname(manifestPath), { recursive: true, mode: 0o700 }),
+            fs.rm(manifestPath, { force: true }),
+          ]);
+          for (const step of setup) if (step.status === "rejected") throw step.reason;
+          if (Array.isArray(files)) {
+            const withAssetIoSlot = assetSlots();
+            const parentDirs = new Set<string>();
+            for (const file of files) {
+              const dir = path.dirname(path.join(stagingRoot, file.path));
+              if (dir !== stagingRoot) parentDirs.add(dir);
+            }
+            await Promise.all([...parentDirs].map((dir) => fs.mkdir(dir, { recursive: true, mode: 0o700 })));
+            await Promise.all(files.map((file) =>
+              withAssetIoSlot(async () => {
+                const target = path.join(stagingRoot, file.path);
+                await fs.writeFile(target, file.content, { mode: file.mode & 0o555 });
+                await fs.chmod(target, file.mode & 0o555);
+              }),
+            ));
+          } else {
+            await files.populate(stagingRoot);
+            if (legacyModes) {
+              for (const file of manifestFiles) await fs.chmod(path.join(stagingRoot, file.path), file.mode);
+            }
           }
-          await Promise.all([...parentDirs].map((dir) => fs.mkdir(dir, { recursive: true, mode: 0o700 })));
-          await Promise.all(files.map((file) =>
-            withAssetIoSlot(async () => {
-              const target = path.join(stagingRoot, file.path);
-              await fs.writeFile(target, file.content, { mode: file.mode & 0o555 });
-              await fs.chmod(target, file.mode & 0o555);
-            }),
-          ));
-        } else {
-          await files.populate(stagingRoot);
-          if (legacyModes) {
-            for (const file of manifestFiles) await fs.chmod(path.join(stagingRoot, file.path), file.mode);
-          }
-        }
+        });
         let publishedRoot = false;
         await fs.rename(stagingRoot, rootPath).then(() => {
           publishedRoot = true;
@@ -345,47 +314,36 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection, ad
             return measureRunPhase("runtime_context.asset_verify", () => verifyMaterializedAsset(rootPath, expectedManifest),
               { fileCount: manifestFiles.length, bytes: totalBytes });
           })(),
-          fs.writeFile(manifestPath, manifestText, { flag: "wx", mode: 0o400 }),
+          measureRunPhase("runtime_context.asset_index", async () => {
+            await fs.writeFile(manifestPath, manifestText, { flag: "wx", mode: 0o400 }).catch((error: NodeJS.ErrnoException) => {
+              if (error.code !== "EEXIST") throw error;
+            });
+            // Verify the winning manifest alongside the tree, before releasing
+            // the lock. Retain only the signature of the bytes we checked.
+            const written = await verifyAndCaptureManifestSignature(manifestPath, manifestDigest);
+            if (!written) throw new Error(`runtime context manifest race mismatch: ${assetDigest}`);
+            return written;
+          }),
         ]);
         if (tree.status === "rejected") throw tree.reason;
-        if (index.status === "rejected" && (index.reason as NodeJS.ErrnoException).code !== "EEXIST") throw index.reason;
-        if (index.status === "rejected" && !await verifyAndCaptureManifestSignature(manifestPath, manifestDigest)) {
-          throw new Error(`runtime context manifest race mismatch: ${assetDigest}`);
-        }
-        bundleSnapshot = tree.value;
+        if (index.status === "rejected") throw index.reason;
+        rememberPublishedAsset(bundle, tree.value, index.value);
       } catch (error) {
         await fs.rm(stagingRoot, { recursive: true, force: true }).catch(() => undefined);
         throw error;
       }
     }, { fileCount: manifestFiles.length, bytes: totalBytes });
-    const bundle: NativeRuntimeAssetReference = {
-      schema: NATIVE_RUNTIME_ASSET_SCHEMA,
-      digest: assetDigest,
-      manifestDigest,
-      rootPath,
-      fileCount: manifestFiles.length,
-      totalBytes,
-    };
-    return { bundle, bundleSnapshot, manifestSignature: null };
+    return bundle;
   });
-  if (result.bundleSnapshot && !result.manifestSignature) {
-    const manifestPath = path.join(resolvePaperclipInstanceRoot(), "runtime-context-assets", "manifests", `${assetDigest}.json`);
-    const manifestSignature = await verifyAndCaptureManifestSignature(manifestPath, manifestDigest);
-    if (manifestSignature) {
-      rememberPublishedAsset(result.bundle, result.bundleSnapshot, manifestSignature);
-      return { ...result, manifestSignature };
-    }
-  }
-  return result;
 }
 
 export async function materializeAsset(files: AssetFile[]): Promise<NativeRuntimeAssetReference> {
-  return (await materializeAssetInternal(files)).bundle;
+  return materializeAssetInternal(files);
 }
 
 async function materializeSkillVersion(db: Db, version: StoredSkillVersion, markdown?: string, admitted?: NativeRuntimeAssetReference) {
   const projection = await skillPackageRuntime(db).prepare(version, markdown);
-  return (await materializeAssetInternal(projection, admitted)).bundle;
+  return materializeAssetInternal(projection, admitted);
 }
 
 export async function publishSkillVersion(db: Db, version: StoredSkillVersion, markdown?: string): Promise<{ source: string }> {

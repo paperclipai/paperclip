@@ -385,12 +385,21 @@ export function describeWorkspaceRestoreFailure(code: WorkspaceRestoreFailureCod
   }
 }
 
-async function acquireDirectoryMergeLock(lockDir: string, operation?: DirectoryMergeLockOperation, waitMs: number = LOCK_WAIT_MS): Promise<() => Promise<void>> {
+async function acquireDirectoryMergeLock(
+  lockDir: string,
+  operation?: DirectoryMergeLockOperation,
+  waitMs: number = LOCK_WAIT_MS,
+  onContention?: () => void,
+): Promise<() => Promise<void>> {
   const startedAt = performance.now();
   const deadline = Date.now() + waitMs;
   const databasePath = `${lockDir}.sqlite`;
   const ownerPath = `${lockDir}.owner.json`;
   async function waitForLock(diagnosticOwnerPath: string) {
+    if (onContention) {
+      try { onContention(); } catch { /* Diagnostics cannot change ownership. */ }
+      onContention = undefined;
+    }
     if (Date.now() >= deadline) {
       const timeoutError: NodeJS.ErrnoException & { workspaceRestoreLock?: Record<string, string | number | boolean> } = new Error(
         `Timed out waiting for workspace restore lock at ${lockDir}`,
@@ -555,6 +564,8 @@ export async function withDirectoryPublicationLock<T>(
   targetDir: string,
   fn: (canonicalTargetDir: string) => Promise<T>,
   env: NodeJS.ProcessEnv = process.env,
+  // Called once at the first SQLite busy response or legacy owner.
+  onContention?: () => void,
 ): Promise<T> {
   const absoluteTarget = path.resolve(targetDir);
   const parent = await fs.realpath(path.dirname(absoluteTarget));
@@ -572,7 +583,7 @@ export async function withDirectoryPublicationLock<T>(
   return withCanonicalDirectoryMergeLock(canonicalTargetDir, async () => {
     await assertSafeLeaf();
     return fn(canonicalTargetDir);
-  }, env);
+  }, env, undefined, LOCK_WAIT_MS, onContention);
 }
 
 export async function tryWithDirectoryMergeLock<T>(targetDir: string, fn: () => Promise<T>): Promise<T | undefined> {
@@ -591,10 +602,11 @@ async function withCanonicalDirectoryMergeLock<T>(
   env: NodeJS.ProcessEnv,
   diagnosticOperation?: DirectoryMergeLockOperation,
   waitMs: number = LOCK_WAIT_MS,
+  onContention?: () => void,
 ): Promise<T> {
   const lockRoot = await resolveDirectoryMergeLockRoot(env);
   const lockKey = createHash("sha256").update(canonicalTargetDir).digest("hex");
-  const releaseLock = await acquireDirectoryMergeLock(path.join(lockRoot, `${lockKey}.lock`), diagnosticOperation, waitMs);
+  const releaseLock = await acquireDirectoryMergeLock(path.join(lockRoot, `${lockKey}.lock`), diagnosticOperation, waitMs, onContention);
   try {
     return await fn(canonicalTargetDir);
   } finally {
