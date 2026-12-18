@@ -4,7 +4,8 @@ import { useEffect, useState } from "react";
 import { useNavigate, useLocation } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { approvalsApi } from "../api/approvals";
-import { agentsApi } from "../api/agents";
+import { companyAgentsQuery } from "../lib/company-agents-query";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -14,7 +15,7 @@ import { Tabs } from "@/components/ui/tabs";
 import { ShieldCheck } from "lucide-react";
 import { ApprovalCard } from "../components/ApprovalCard";
 import { PageSkeleton } from "../components/PageSkeleton";
-import { QueryErrorState, useQueryView } from "../components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "../components/QueryView";
 import { Badge } from "@/components/ui/badge";
 
 type StatusFilter = "pending" | "all";
@@ -38,14 +39,15 @@ export function Approvals() {
     queryFn: () => approvalsApi.list(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
-  const { data, isLoading } = approvalsQuery;
+  const { data } = approvalsQuery;
   const approvalsView = useQueryView(approvalsQuery);
 
   const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId ?? ""),
     enabled: !!selectedCompanyId,
   });
+
+  usePageContentReady(!selectedCompanyId || isQueryViewSettled(approvalsView.kind));
 
   const approveMutation = useMutation({
     mutationFn: (id: string) => approvalsApi.approve(id),
@@ -86,7 +88,7 @@ export function Approvals() {
 
   // Keep loaded approvals on screen through a failed refetch; only a real
   // failure, or an outage before the first load, replaces the page.
-  if (isLoading || approvalsView.kind === "reconnecting") {
+  if (!isQueryViewSettled(approvalsView.kind)) {
     return <PageSkeleton variant="approvals" />;
   }
   if (approvalsView.kind === "error") {

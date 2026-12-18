@@ -1,36 +1,24 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { AgentAvatar } from "@/components/AgentAvatar";
-import {
-  useEffect,
-  useLayoutEffect,
-  useState,
-  useRef,
-  useCallback,
-  useMemo,
-} from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useDialogState } from "../context/DialogContext";
-import { agentsApi } from "../api/agents";
+import { companyAgentsQuery } from "../lib/company-agents-query";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { issuesApi } from "../api/issues";
 import { goalsApi } from "../api/goals";
 import { queryKeys } from "../lib/queryKeys";
 import { MarkdownBody } from "../components/MarkdownBody";
 import { Button } from "@/components/ui/button";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Activity, ArrowDown, History, MessageSquarePlus, X } from "lucide-react";
 import { ActivityFeed } from "../components/ActivityFeed";
 import { ChatComposer, type ChatComposerHandle } from "../components/ChatComposer";
-import {
-  AgentBubbleActionRow,
-  agentBubbleDateLabel,
-} from "../components/AgentBubbleActionRow";
+import { AgentBubbleActionRow, agentBubbleDateLabel } from "../components/AgentBubbleActionRow";
+import { QueryErrorState, isQueryViewSettled, useQueryView } from "../components/QueryView";
 import { cn, formatDateTime } from "../lib/utils";
 import type { FeedbackVoteValue } from "@paperclipai/shared";
 import { Sheet, SheetContent, SheetTrigger } from "@/components/ui/sheet";
@@ -125,13 +113,7 @@ export function BoardChat() {
     innerWidth > 0
       ? splitUpperPx < splitLowerPx
         ? Math.max(0, Math.round(innerWidth / 2))
-        : Math.round(
-            innerWidth *
-              Math.min(
-                maxChatFraction,
-                Math.max(minChatFraction, chatPaneFraction),
-              ),
-          )
+        : Math.round(innerWidth * Math.min(maxChatFraction, Math.max(minChatFraction, chatPaneFraction)))
       : 0;
 
   const handleSplitDragStart = useCallback(
@@ -261,11 +243,9 @@ export function BoardChat() {
     } catch { /* sessionStorage unavailable */ }
   }, [input, selectedCompanyId]);
 
-  const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
-  });
+  const agentsQuery = useQuery({ ...companyAgentsQuery(selectedCompanyId ?? ""), enabled: !!selectedCompanyId });
+  const agents = agentsQuery.data;
+  const agentsView = useQueryView(agentsQuery);
 
   const ceoAgent = useMemo(
     () => agents?.find((a) => a.role === "ceo" && a.status !== "terminated"),
@@ -278,6 +258,7 @@ export function BoardChat() {
     queryKey: queryKeys.goals.list(selectedCompanyId!),
     queryFn: () => goalsApi.list(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: 60_000,
   });
 
   const missionText = useMemo(() => {
@@ -286,30 +267,38 @@ export function BoardChat() {
   }, [goals]);
 
   // Find or detect the board operations issue
-  const { data: issues } = useQuery({
+  const issuesQuery = useQuery({
     queryKey: queryKeys.issues.listIndex(selectedCompanyId!),
     queryFn: ({ signal }) => issuesApi.listCompact(selectedCompanyId!, { projection: "index" }, { signal }),
     enabled: !!selectedCompanyId,
   });
+  const issues = issuesQuery.data;
+  const issuesView = useQueryView(issuesQuery);
 
-  useEffect(() => {
-    if (!issues) {
-      setBoardIssueId(null);
-      return;
-    }
-    const boardIssue = issues.find(
-      (i) => (i.title === "Conference Room Operations" || i.title === "Board Operations") && i.status !== "done" && i.status !== "cancelled",
-    );
-    setBoardIssueId(boardIssue?.id ?? null);
-  }, [issues]);
-
-  // Fetch comments for the board issue
-  const { data: comments } = useQuery({
+  const matchingBoardIssueId = useMemo(
+    () => issues?.find((i) => (i.title === "Conference Room Operations" || i.title === "Board Operations") && i.status !== "done" && i.status !== "cancelled")?.id ?? null,
+    [issues],
+  );
+  useEffect(() => { setBoardIssueId(matchingBoardIssueId); }, [matchingBoardIssueId]);
+  const commentsQuery = useQuery({
     queryKey: queryKeys.issues.comments(boardIssueId ?? ""),
     queryFn: () => issuesApi.listComments(boardIssueId!),
     enabled: !!boardIssueId,
     refetchInterval: 3000,
   });
+  const comments = commentsQuery.data;
+  const commentsView = useQueryView(commentsQuery);
+  const resolvedBoardIssueId = boardIssueId ?? matchingBoardIssueId;
+  usePageContentReady(
+    !selectedCompanyId || (isQueryViewSettled(agentsView.kind) && isQueryViewSettled(issuesView.kind) && (!resolvedBoardIssueId || (Boolean(boardIssueId) && isQueryViewSettled(commentsView.kind)))),
+  );
+  const primaryErrorView = issuesView.kind === "error"
+    ? { view: issuesView, action: "load Conference Room" }
+    : boardIssueId && commentsView.kind === "error"
+      ? { view: commentsView, action: "load Conference Room messages" }
+      : agentsView.kind === "error"
+        ? { view: agentsView, action: "load agents" }
+        : null;
 
   const sortedComments = (comments ?? [])
     .slice()
@@ -726,6 +715,9 @@ export function BoardChat() {
               {/* Typing bubble — shown unconditionally until the reveal
                    timer fires, so the animation is guaranteed to be
                    visible even while agent/goal data is still loading. */}
+              {primaryErrorView && (
+                <QueryErrorState size="inline" error={primaryErrorView.view.error} action={primaryErrorView.action} onRetry={primaryErrorView.view.retry} retrying={primaryErrorView.view.isFetching} />
+              )}
               {!welcomeRevealed && <TypingBubble />}
 
               {welcomeRevealed && ceoAgent && selectedCompany && (() => {
@@ -818,7 +810,6 @@ export function BoardChat() {
                   ? agentMap.get(comment.authorAgentId) ?? null
                   : ceoAgent ?? null;
                 const agentName = agent?.name ?? "Assistant";
-                const agentIconValue = agent?.icon ?? null;
                 return (
                   <div key={comment.id} className="flex flex-col items-start">
                     <AgentBubbleHeader agent={agent ?? { id: comment.authorAgentId ?? undefined, name: agentName }} />

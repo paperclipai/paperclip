@@ -1,4 +1,5 @@
 import { uiRefresh } from "@/lib/ui-refresh";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -23,8 +24,8 @@ import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useDialogActions } from "../context/DialogContext";
 import { searchApi } from "../api/search";
 import { describeError } from "../api/errors";
-import { useQueryView } from "../components/QueryView";
-import { agentsApi } from "../api/agents";
+import { isQueryViewSettled, useQueryView } from "../components/QueryView";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { authApi } from "../api/auth";
 import { issuesApi } from "../api/issues";
 import { queryKeys } from "../lib/queryKeys";
@@ -182,11 +183,8 @@ export function Search() {
   }, [selectedCompanyId]);
 
   const { data: agents = [] } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId ?? ""),
     enabled: !!selectedCompanyId,
-    staleTime: SEARCH_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
   });
 
   const { data: projects = [] } = useQuery({
@@ -562,7 +560,8 @@ export function Search() {
   const searchView = useQueryView(searchQuery);
   // Loaded results stay on screen through a failed refetch (`stale`); an
   // outage before the first result shows the search skeleton (`reconnecting`).
-  const isLoading = queryEnabled && (searchView.kind === "loading" || searchView.kind === "reconnecting");
+  const isLoading = queryEnabled && !isQueryViewSettled(searchView.kind);
+  usePageContentReady(!isLoading);
   const hasResults = !!data && totalResults > 0;
   const isEmpty = !!data && !isFetching && totalResults === 0;
   const hasError = queryEnabled && searchView.kind === "error";
