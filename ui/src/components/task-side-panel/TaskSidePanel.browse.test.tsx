@@ -1,0 +1,137 @@
+// @vitest-environment jsdom
+import { act, type ComponentProps, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { Issue } from "@paperclipai/shared";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { api } from "@/api/client";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ThemeProvider } from "@/context/ThemeContext";
+import { useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
+import { carryTasksTabTo, resetTaskPanelBrowseForTests } from "@/lib/task-panel-browse";
+import { readTaskSidePanelState, taskPanelPropertiesTab, writeTaskSidePanelState } from "@/lib/task-side-panel-state";
+import { TaskSidePanel, type TaskSidePanelProps } from "./TaskSidePanel";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+vi.mock("@/lib/router", () => ({
+  useLocation: () => ({ pathname: "/task", search: "", hash: "", state: null }),
+  useNavigate: () => vi.fn(),
+  Link: ({ to, children, disableIssueQuicklook: _quicklook, issuePrefetch: _prefetch, state: _state, ...props }: ComponentProps<"a"> & {
+    to: string; children?: ReactNode; disableIssueQuicklook?: boolean; issuePrefetch?: unknown; state?: unknown;
+  }) => <a href={to} {...props}>{children}</a>,
+}));
+vi.mock("@/plugins/slots", () => ({ PluginSlotMount: () => null }));
+vi.mock("@/hooks/useAgentChatEnabled", () => ({ useAgentChatEnabled: () => ({ enabled: false }) }));
+vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({ useCoordinatorWorkspaceEnabled: () => ({ enabled: false }) }));
+vi.mock("@/hooks/useTaskBrowsers", () => ({ useTaskBrowsers: () => ({ data: [] }) }));
+vi.mock("@/hooks/useIssueDocuments", () => ({ useIssueDocuments: () => ({ data: [] }) }));
+vi.mock("@/hooks/useIssuePlanDocument", () => ({ useIssuePlanDocument: () => ({ data: null }) }));
+vi.mock("@/components/IssueProperties", () => ({ IssueProperties: () => <div data-testid="properties" /> }));
+
+const issue = { id: "task", companyId: "company", identifier: "TASK-1", title: "Task", status: "todo", priority: "medium" } as Issue;
+const other = {
+  id: "other", companyId: "company", identifier: "TASK-2", title: "Other task", status: "in_progress", priority: "medium",
+  description: "Write the launch post.", parentId: null, assigneeAgentId: null, assigneeUserId: null,
+  createdAt: new Date("2026-12-01T10:00:00Z"), updatedAt: new Date("2026-12-02T10:00:00Z"),
+} as Issue;
+let root: Root, container: HTMLDivElement, client: QueryClient;
+
+function PeekProbe() {
+  const peek = useTaskPanelPeek();
+  return <button type="button" onClick={() => peek?.open({ taskRef: "TASK-2", title: "Other task" })}>{peek ? "probe" : "no peek"}</button>;
+}
+
+async function render(props: Partial<TaskSidePanelProps> = {}) {
+  await act(async () => root.render(<QueryClientProvider client={client}><ThemeProvider><TooltipProvider>
+    <TaskSidePanel
+      issue={issue}
+      accountScope="account"
+      fileTabsEnabled={false}
+      streamlinedTabs
+      showSubtasksTab
+      taskPeekEnabled
+      tasksTab={{ count: 0, browsable: true, content: <div data-testid="tasks-index"><PeekProbe /></div> }}
+      onUpdate={() => undefined}
+      {...props}
+    />
+  </TooltipProvider></ThemeProvider></QueryClientProvider>));
+  for (let pass = 0; pass < 3; pass += 1) {
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  }
+}
+function tabs() {
+  return [...container.querySelectorAll('[role="tab"]')].map((tab) => `${tab.textContent}${tab.getAttribute("aria-selected") === "true" ? "*" : ""}`);
+}
+function seed(tabsToSeed = [taskPanelPropertiesTab()]) {
+  writeTaskSidePanelState("account", issue.companyId, issue.id, {
+    state: { tabs: tabsToSeed, activeTabId: tabsToSeed[0]?.id ?? null }, launcherOpen: false, userInteracted: true, autoPlanHandled: true, updatedAt: Date.now(),
+  });
+}
+
+beforeEach(() => {
+  window.localStorage.clear();
+  resetTaskPanelBrowseForTests();
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  Element.prototype.scrollTo = () => undefined;
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  container = document.createElement("div"); document.body.append(container); root = createRoot(container);
+  vi.spyOn(api, "get").mockImplementation(async (path: string) => {
+    if (path.startsWith("/issues/TASK-2/comments") || path.startsWith("/issues/other/comments")) {
+      return [{ id: "c1", companyId: "company", issueId: "other", authorAgentId: null, authorUserId: null, body: "Draft is ready for review.", createdAt: new Date("2026-12-02T09:00:00Z") }];
+    }
+    if (path.startsWith("/issues/TASK-2")) return other;
+    if (path.includes("/user-directory")) return { users: [] };
+    return [];
+  });
+});
+afterEach(async () => {
+  await act(async () => root.unmount()); client.clear(); container.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals();
+});
+
+it("opens a requested task in its own tab and reads it without a composer", async () => {
+  seed();
+  const onTaskOpened = vi.fn();
+  await render({ openTask: { taskRef: "TASK-2", title: "Other task", requestId: 1 }, onTaskOpened });
+  expect(tabs()).toEqual(["Properties", "TASK-2*"]);
+  expect(onTaskOpened).toHaveBeenCalledTimes(1);
+  expect(container.querySelector("h2")?.textContent).toBe("Other task");
+  expect(container.textContent).toContain("Draft is ready for review.");
+  expect(container.textContent).toContain("Write the launch post.");
+  expect(container.textContent).toContain("2 updates, newest first");
+  expect(container.querySelector("textarea")).toBeNull();
+  const open = [...container.querySelectorAll("a")].find((link) => link.textContent === "Open task");
+  expect(open?.getAttribute("href")).toBe("/issues/TASK-2");
+  expect(readTaskSidePanelState("account", "company", "task", false)?.state.activeTabId).toBe("task:TASK-2");
+});
+
+it("lets the panel's own task lists open a task beside them, once per task", async () => {
+  seed();
+  await render();
+  await act(async () => [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => tab.textContent === "Properties")!.click());
+  expect(tabs()).toEqual(["Properties*"]);
+  await act(async () => [...container.querySelectorAll<HTMLButtonElement>("button")].find((element) => element.getAttribute("aria-label") === "Open a new tab")!.click());
+  const launcherTasks = [...document.querySelectorAll('[cmdk-item], [role="option"]')].find((item) => item.textContent?.includes("Browse all tasks"));
+  expect(launcherTasks).toBeTruthy();
+  await act(async () => (launcherTasks as HTMLElement).click());
+  expect(tabs()).toEqual(["Properties", "Tasks*"]);
+  const probe = () => [...container.querySelectorAll<HTMLButtonElement>("button")].find((element) => element.textContent === "probe")!;
+  await act(async () => probe().click());
+  expect(tabs()).toEqual(["Properties", "Tasks", "TASK-2*"]);
+  await act(async () => [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => tab.textContent === "Tasks")!.click());
+  await act(async () => probe().click());
+  expect(tabs()).toEqual(["Properties", "Tasks", "TASK-2*"]);
+});
+
+it("arrives on the Tasks tab when the task was opened from the panel's list", async () => {
+  seed();
+  carryTasksTabTo("TASK-1");
+  await render();
+  expect(tabs()).toEqual(["Properties", "Tasks*"]);
+  expect(container.querySelector("[data-testid=tasks-index]")).not.toBeNull();
+});
+
+it("keeps today's tabs when the Tasks tab does not browse and nothing was carried", async () => {
+  seed();
+  await render({ tasksTab: { count: 0, content: <div data-testid="tasks-index" /> }, taskPeekEnabled: false });
+  expect(tabs()).toEqual(["Properties*"]);
+});

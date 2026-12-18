@@ -9,6 +9,7 @@ import {
   taskPanelPropertiesTab,
   taskPanelSkillTab,
   taskPanelSubtasksTab,
+  taskPanelTaskTab,
   writeTaskSidePanelState,
   shouldSuppressTaskPanelUntilPlan,
   openSkillPanelState,
@@ -25,6 +26,20 @@ describe("task side-panel persistence", () => {
       state: { tabs: [remote, local], activeTabId: remote.id }, launcherOpen: false, userInteracted: true, autoPlanHandled: true, updatedAt: 1,
     });
     expect(readTaskSidePanelState("user-1", "company-1", "task-a", true)?.state.tabs[0]?.payload).toEqual({ kind: "issue-document", documentKey: "plan", revisionId: "v1", documentIssueId: "task-b" });
+  });
+  it("round-trips a task read in the panel and keys it by its path id", () => {
+    const tab = taskPanelTaskTab("PAP-12", "Ship the billing page");
+    expect(tab).toMatchObject({ id: "task:PAP-12", label: "PAP-12", ariaLabel: "PAP-12: Ship the billing page", contentMode: "padded" });
+    const byId = taskPanelTaskTab("33333333-3333-4333-8333-333333333333", "Untracked task");
+    expect(byId.label).toBe("Untracked task");
+    writeTaskSidePanelState("user-1", "company-1", "task-1", {
+      state: { tabs: [tab, { ...tab, id: "task:bad", payload: { kind: "task", taskRef: "" } }], activeTabId: tab.id },
+      launcherOpen: false, userInteracted: true, autoPlanHandled: true, updatedAt: 1,
+    });
+    expect(readTaskSidePanelState("user-1", "company-1", "task-1", true)?.state).toMatchObject({
+      tabs: [{ id: "task:PAP-12", payload: { kind: "task", taskRef: "PAP-12" } }], activeTabId: "task:PAP-12",
+    });
+    expect(readTaskSidePanelState("user-1", "company-1", "task-1", true)?.state.tabs).toHaveLength(1);
   });
   it("round-trips a plugin panel identity", () => {
     const entityId = "33333333-3333-4333-8333-333333333333";

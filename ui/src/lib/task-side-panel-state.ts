@@ -38,6 +38,8 @@ export type TaskSidePanelTabPayload =
   | { kind: "agent-tasks" }
   | { kind: "attachment"; attachmentId: string }
   | { kind: "skill"; skillId: string }
+  /** Another task's thread, read beside the task on the page. `taskRef` is the task's path id. */
+  | { kind: "task"; taskRef: string }
   | { kind: "issue-document"; documentKey: string; revisionId?: string; documentIssueId?: string }
   | {
       kind: "files-browser";
@@ -104,6 +106,9 @@ function parsePayload(value: unknown): TaskSidePanelTabPayload | null {
   }
   if (kind === "skill") {
     return typeof input.skillId === "string" && input.skillId.length > 0 ? { kind, skillId: input.skillId } : null;
+  }
+  if (kind === "task") {
+    return typeof input.taskRef === "string" && input.taskRef.length > 0 ? { kind, taskRef: input.taskRef } : null;
   }
   if (kind === "issue-document") {
     return typeof input.documentKey === "string" && input.documentKey.length > 0
@@ -241,6 +246,22 @@ export function taskPanelArtifactsTab(): SidePanelTabRecord<TaskSidePanelTabPayl
 
 export function taskPanelSkillTab(skillId: string, label = "Skill"): SidePanelTabRecord<TaskSidePanelTabPayload> {
   return { id: `skill:${skillId}`, type: "skill", label, closable: true, contentMode: "prose", payload: { kind: "skill", skillId } };
+}
+
+const TASK_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** A task read in the panel. Keyed by its path id, so a row and a link to the same task share one tab. */
+export function taskPanelTaskTab(taskRef: string, title?: string | null): SidePanelTabRecord<TaskSidePanelTabPayload> {
+  const label = TASK_UUID_PATTERN.test(taskRef) ? title?.trim() || "Task" : taskRef;
+  return {
+    id: `task:${taskRef}`,
+    type: "task",
+    label,
+    ariaLabel: title?.trim() && label !== title.trim() ? `${label}: ${title.trim()}` : undefined,
+    closable: true,
+    contentMode: "padded",
+    payload: { kind: "task", taskRef },
+  };
 }
 
 export function taskPanelDocumentTab(documentKey: string, label: string, revisionId?: string, documentIssueId?: string): SidePanelTabRecord<TaskSidePanelTabPayload> {
