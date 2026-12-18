@@ -127,16 +127,16 @@ const textAttachment = {
 const textViewerSlot = { ...viewerSlot, attachmentMatch: { extensions: [".txt"] } } as ResolvedPluginSlot;
 const contentCalls = () => fetchMock.mock.calls.filter(([url]) => url === "/api/attachments/att-2/content");
 
-it("does not fetch a text file for the core preview when a ready viewer shows it", async () => {
+it("keeps the core text preview when a ready viewer also matches a text file", async () => {
   state.slots = [textViewerSlot];
+  fetchMock.mockResolvedValue(new Response("hello", { status: 200 }));
   await render(textAttachment);
-  expect(container.querySelector("[data-testid=plugin-viewer]")?.textContent).toBe("Word viewer: notes.txt");
-  expect(contentCalls()).toHaveLength(0);
-  await state.received!.readContent();
+  expect(container.querySelector("[data-testid=plugin-viewer]")).toBeNull();
+  expect(container.querySelector("[aria-label='notes.txt raw text']")?.textContent).toBe("hello");
   expect(contentCalls()).toHaveLength(1);
 });
 
-it("fetches a text file for the core preview while the matching viewer loads", async () => {
+it("keeps the core text preview while a viewer that matches a text file loads", async () => {
   state.slots = [textViewerSlot];
   state.isLoading = true;
   fetchMock.mockResolvedValue(new Response("hello", { status: 200 }));
@@ -144,4 +144,14 @@ it("fetches a text file for the core preview while the matching viewer loads", a
   expect(container.querySelector("[data-testid=plugin-viewer]")).toBeNull();
   expect(container.querySelector("[aria-label='notes.txt raw text']")?.textContent).toBe("hello");
   expect(contentCalls()).toHaveLength(1);
+});
+
+it("mounts the first matching viewer by order", async () => {
+  state.slots = [
+    { ...viewerSlot, attachmentMatch: { extensions: [".pdf"] }, id: "pdf", displayName: "PDF viewer", pluginId: "plugin-3" },
+    { ...viewerSlot, id: "first", displayName: "First viewer" },
+    { ...viewerSlot, id: "late", displayName: "Late viewer", pluginId: "plugin-2" },
+  ];
+  await render();
+  expect(container.querySelector("[data-testid=plugin-viewer]")?.textContent).toBe("First viewer: plan.docx");
 });

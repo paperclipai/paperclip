@@ -1,5 +1,5 @@
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
-import { isTextAttachment } from "@/lib/issue-attachments";
+import { useOpensInTaskPanel } from "@/plugins/attachment-viewer";
 import { getAttachmentArtifactWorkProductMetadata } from "@paperclipai/shared";
 import { useContext, useState, type CSSProperties } from "react";
 import { IssueGalleryContext } from "@/context/IssueGalleryContext";
@@ -191,8 +191,9 @@ export function RichWorkProductCard({ workProduct, href, variant = "card" }: Ric
   }
 
   const openText = useContext(TextAttachmentContext);
+  const opensInPanel = useOpensInTaskPanel(Boolean(openText));
   const textMetadata = getAttachmentArtifactWorkProductMetadata(workProduct);
-  const canOpenText = Boolean(openText && textMetadata && isTextAttachment(textMetadata));
+  const canOpenText = Boolean(openText && textMetadata && opensInPanel(textMetadata));
   const additions = numberMeta(metadata, "additions");
   const deletions = numberMeta(metadata, "deletions");
   const files = numberMeta(metadata, "files", "changedFiles");
