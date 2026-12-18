@@ -2830,4 +2830,122 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         .where(eq(heartbeatRuns.retryOfRunId, fCreateErr.run.id))).toEqual([]);
     }
   });
+
+  it("keeps prior livenessRun and completes run if post-presentation liveness re-classification and onLog fail", async () => {
+    const f = await fixture();
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Post-presentation liveness failure boundary",
+      status: "in_progress",
+      assigneeAgentId: f.agent.id,
+    }).returning();
+    await db.update(heartbeatRuns).set({
+      contextSnapshot: { issueId: issue.id },
+    }).where(eq(heartbeatRuns.id, f.run.id));
+    f.input.issueId = issue.id;
+    f.input.issueRef = issue;
+    f.input.adapterResult = {
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      summary: "Fixed the failing tests and updated the implementation.",
+    };
+    f.deps.issuesSvc.addComment.mockImplementation(async (targetIssueId, body) => {
+      const [comment] = await db.insert(issueComments).values({
+        companyId: f.run.companyId,
+        issueId: targetIssueId,
+        authorAgentId: f.agent.id,
+        authorType: "agent",
+        createdByRunId: f.run.id,
+        body,
+      }).returning();
+      return { ...comment, authorType: "agent" as const };
+    });
+    f.deps.classifyAndPersistRunLiveness
+      .mockImplementationOnce(async (run) => ({ ...run, livenessState: "needs_followup" }))
+      .mockRejectedValueOnce(new Error("liveness refresh unavailable"));
+    vi.mocked(f.input.onLog).mockRejectedValueOnce(new Error("log stream closed"));
+
+    await expect(f.completion.completeRun(f.input)).resolves.toBeUndefined();
+
+    expect(f.deps.classifyAndPersistRunLiveness).toHaveBeenCalledTimes(2);
+    expect(f.deps.finalizeIssueCommentPolicy).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id, livenessState: "needs_followup" }),
+      f.agent,
+      expect.objectContaining({ commentAction: "create" }),
+    );
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id, livenessState: "needs_followup" }),
+      expect.any(Object),
+    );
+    expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, "succeeded", null, expect.any(Object));
+    expect(f.input.onLog).toHaveBeenCalledWith(
+      "stderr",
+      expect.stringContaining("Failed to re-classify run liveness after presentation: liveness refresh unavailable"),
+    );
+  });
+
+  it("re-classifies liveness after addComment even if saving the presentation event fails", async () => {
+    const f = await fixture();
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Post-comment presentation event failure",
+      status: "in_progress",
+      assigneeAgentId: f.agent.id,
+    }).returning();
+    await db.update(heartbeatRuns).set({
+      contextSnapshot: { issueId: issue.id },
+    }).where(eq(heartbeatRuns.id, f.run.id));
+    f.input.issueId = issue.id;
+    f.input.issueRef = issue;
+    f.input.adapterResult = {
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      summary: "Fixed the failing tests and updated the implementation.",
+    };
+    f.deps.issuesSvc.addComment.mockImplementation(async (targetIssueId, body) => {
+      const [comment] = await db.insert(issueComments).values({
+        companyId: f.run.companyId,
+        issueId: targetIssueId,
+        authorAgentId: f.agent.id,
+        authorType: "agent",
+        createdByRunId: f.run.id,
+        body,
+      }).returning();
+      return { ...comment, authorType: "agent" as const };
+    });
+    const baseAppendRunEvent = f.deps.appendRunEvent;
+    const appendRunEventSpy = vi.fn<typeof baseAppendRunEvent>(async (run, event) => {
+      if (event.eventType === "run.presentation.resolved") {
+        throw new Error("presentation event append failed");
+      }
+      return baseAppendRunEvent(run, event);
+    });
+    const completion = createHeartbeatRunCompletion(db, {
+      ...f.deps,
+      appendRunEvent: appendRunEventSpy,
+    });
+    f.deps.classifyAndPersistRunLiveness
+      .mockImplementationOnce(async (run) => ({ ...run, livenessState: "needs_followup" }))
+      .mockImplementationOnce(async (run) => ({ ...run, livenessState: "advanced" }));
+
+    await expect(completion.completeRun(f.input)).resolves.toBeUndefined();
+
+    expect(f.deps.classifyAndPersistRunLiveness).toHaveBeenCalledTimes(2);
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id, livenessState: "advanced" }),
+      expect.any(Object),
+    );
+    expect(f.input.onLog).toHaveBeenCalledWith(
+      "stderr",
+      expect.stringContaining("Failed to resolve run presentation: presentation event append failed"),
+    );
+  });
+
+  it("skips post-presentation liveness re-classification when no comment is materialized", async () => {
+    const f = await fixture();
+    await f.completion.completeRun(f.input);
+    expect(f.deps.classifyAndPersistRunLiveness).toHaveBeenCalledOnce();
+  });
 });

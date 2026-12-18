@@ -913,12 +913,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           `[paperclip] Failed to complete skill test run: ${err instanceof Error ? err.message : String(err)}\n`,
         );
       }
-      const livenessRun = finalizedRun;
+      let livenessRun = finalizedRun;
       await measureRunPhase("completion.summary", () => refreshContinuationSummaryForRun(livenessRun, agent));
       const skipRunIssueComment =
         parseObject(livenessRun.contextSnapshot).skipIssueComment === true;
       let resolvedPresentationDecision: RunPresentationDecision | null =
         null;
+      let issueCommentPersisted = false;
       try {
         const existingRunComment = issueId
           ? await measureRunPhase("response.resolve", () => findRunIssueComment(
@@ -1004,6 +1005,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             { agentId: agent.id, runId: livenessRun.id },
             { authorizationReason: presentationAuthorizationReason, completionReply: true },
           ));
+          issueCommentPersisted = true;
           await persistValidFencedSchemaBlocksOnComment(
             db,
             livenessRun.companyId,
@@ -1066,6 +1068,26 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           "stderr",
           `[paperclip] Failed to resolve run presentation: ${err instanceof Error ? err.message : String(err)}\n`,
         );
+      }
+      if (issueCommentPersisted) {
+        try {
+          livenessRun =
+            (await measureRunPhase("completion.liveness", () =>
+              classifyAndPersistRunLiveness(
+                livenessRun,
+                persistedResultJson,
+              ),
+            )) ?? livenessRun;
+        } catch (err) {
+          logger.warn(
+            { err, runId: livenessRun.id },
+            "failed to re-classify run liveness after presentation",
+          );
+          await onLog(
+            "stderr",
+            `[paperclip] Failed to re-classify run liveness after presentation: ${err instanceof Error ? err.message : String(err)}\n`,
+          ).catch(() => undefined);
+        }
       }
       if (outcome === "failed" && isMaxTurnExhaustionRun(livenessRun)) {
         const policy = parseMaxTurnContinuationPolicy(agent);
