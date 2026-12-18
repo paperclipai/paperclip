@@ -13436,12 +13436,16 @@ export function createToolGatewayService(
       heartbeatRunId?: string | null;
       issueId?: string | null;
       projectId?: string | null;
+      signal?: AbortSignal;
     }) {
+      input.signal?.throwIfAborted();
       await assertAgentInCompany(input.companyId, input.agentId);
+      input.signal?.throwIfAborted();
       const tools = await connectedMcpToolsForConnection(
         input.companyId,
         input.connectionId,
       );
+      input.signal?.throwIfAborted();
       const decisions = (
         await decideToolsForListing(tools, (tool) =>
           policyInputForAgentTool({
@@ -13452,6 +13456,8 @@ export function createToolGatewayService(
             projectId: input.projectId,
             tool,
           }),
+          undefined,
+          input.signal,
         )
       ).map(({ tool, decision }) => {
         const testDecision =
