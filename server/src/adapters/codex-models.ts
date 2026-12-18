@@ -185,6 +185,13 @@ async function fetchOpenAiModels(apiKey: string): Promise<AdapterModel[]> {
   }
 }
 
+export function listCodexCliModels(options?: { forceRefresh?: boolean }): AdapterModel[] {
+  return dedupeModels([
+    ...readCodexModelsCache(options),
+    ...codexFallbackModels,
+  ]);
+}
+
 async function loadCodexModels(options?: { forceRefresh?: boolean }): Promise<AdapterModel[]> {
   const forceRefresh = options?.forceRefresh === true;
   const apiKey = resolveOpenAiApiKey();
@@ -194,10 +201,7 @@ async function loadCodexModels(options?: { forceRefresh?: boolean }): Promise<Ad
     // so no id that shipped in a release disappears. Keep the fallback's
     // original order (no sort) so a missing cache degrades to exactly the
     // pre-change result.
-    return dedupeModels([
-      ...readCodexModelsCache({ forceRefresh }),
-      ...codexFallbackModels,
-    ]);
+    return listCodexCliModels({ forceRefresh });
   }
   const fallback = dedupeModels(codexFallbackModels);
 

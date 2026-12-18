@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { models as claudeFallbackModels } from "@paperclipai/adapter-claude-local";
 import { resetClaudeModelsCacheForTests } from "@paperclipai/adapter-claude-local/server";
@@ -16,8 +19,29 @@ vi.mock("acpx/runtime", () => ({
   isAcpRuntimeError: vi.fn(() => false),
 }));
 
+function writeManagedCodexCache(root: string, slugs: string[]): void {
+  const dir = path.join(
+    root, "paperclip", "instances", "default", "companies", "company-1",
+    "codex-home", "skill-runtimes", "agent-1", "digest-1",
+  );
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "models_cache.json"),
+    JSON.stringify({ models: slugs.map((slug) => ({ slug, display_name: slug, visibility: "list" })) }),
+  );
+}
+
 describe("adapter model listing", () => {
+  let codexEnvRoot: string;
+  const originalCodexHome = process.env.CODEX_HOME;
+  const originalPaperclipHome = process.env.PAPERCLIP_HOME;
+  const originalPaperclipInstanceId = process.env.PAPERCLIP_INSTANCE_ID;
+
   beforeEach(() => {
+    codexEnvRoot = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-adapter-models-"));
+    process.env.CODEX_HOME = path.join(codexEnvRoot, "codex");
+    process.env.PAPERCLIP_HOME = path.join(codexEnvRoot, "paperclip");
+    delete process.env.PAPERCLIP_INSTANCE_ID;
     delete process.env.OPENAI_API_KEY;
     delete process.env.ANTHROPIC_API_KEY;
     delete process.env.ANTHROPIC_BASE_URL;
@@ -30,6 +54,16 @@ describe("adapter model listing", () => {
     setCursorModelsRunnerForTests(null);
     resetOpenCodeModelsCacheForTests();
     vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    fs.rmSync(codexEnvRoot, { recursive: true, force: true });
+    if (originalCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = originalCodexHome;
+    if (originalPaperclipHome === undefined) delete process.env.PAPERCLIP_HOME;
+    else process.env.PAPERCLIP_HOME = originalPaperclipHome;
+    if (originalPaperclipInstanceId === undefined) delete process.env.PAPERCLIP_INSTANCE_ID;
+    else process.env.PAPERCLIP_INSTANCE_ID = originalPaperclipInstanceId;
   });
 
   it("returns an empty list for unknown adapters", async () => {
@@ -261,6 +295,29 @@ describe("adapter model listing", () => {
     const models = await listAdapterModels("codex_local");
     expect(models).toEqual(codexFallbackModels);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("lists the Codex CLI catalog from a Paperclip-managed home without OpenAI discovery", async () => {
+    process.env.OPENAI_API_KEY = "sk-test";
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    writeManagedCodexCache(codexEnvRoot, ["gpt-cli-only"]);
+
+    const models = await listAdapterModels("codex_local");
+
+    expect(models.map((model) => model.id)).toEqual([
+      "gpt-cli-only",
+      ...codexFallbackModels.map((model) => model.id),
+    ]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("re-reads the Codex CLI catalog when refreshing", async () => {
+    writeManagedCodexCache(codexEnvRoot, ["gpt-cli-first"]);
+    expect((await listAdapterModels("codex_local")).map((model) => model.id)).toContain("gpt-cli-first");
+
+    writeManagedCodexCache(codexEnvRoot, ["gpt-cli-second"]);
+    expect((await listAdapterModels("codex_local")).map((model) => model.id)).not.toContain("gpt-cli-second");
+    expect((await refreshAdapterModels("codex_local")).map((model) => model.id)).toContain("gpt-cli-second");
   });
 
   it("uses a custom Codex adapter's model and refresh hooks", async () => {

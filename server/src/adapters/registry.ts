@@ -129,7 +129,7 @@ import {
   models as openclawGatewayModels,
 } from "@paperclipai/adapter-openclaw-gateway";
 import { gatewayAdapterNetwork } from "./gateway-network.js";
-import { listCodexModels, refreshCodexModels } from "./codex-models.js";
+import { listCodexCliModels, listCodexModels, refreshCodexModels } from "./codex-models.js";
 import { listCursorModels } from "./cursor-models.js";
 import {
   execute as piExecute,
@@ -1290,9 +1290,10 @@ export async function listAdapterModels(type: string): Promise<{ id: string; lab
   const adapter = findActiveServerAdapter(type);
   if (!adapter) return [];
   // The built-in Codex adapter's OpenAI discovery includes image, audio, and
-  // embedding models that Codex cannot run. Use its curated list; declared
-  // models above and custom adapter discovery remain authoritative.
-  if (adapter === codexLocalAdapter) return adapter.models ?? [];
+  // embedding models that Codex cannot run. Use its curated list and the
+  // Codex CLI's own catalog; declared models above and custom adapter
+  // discovery remain authoritative.
+  if (adapter === codexLocalAdapter) return listCodexCliModels();
   if (adapter.listModels) {
     const discovered = await adapter.listModels();
     if (discovered.length > 0) return discovered;
@@ -1303,7 +1304,7 @@ export async function listAdapterModels(type: string): Promise<{ id: string; lab
 export async function refreshAdapterModels(type: string): Promise<{ id: string; label: string }[]> {
   const declaredModels = declaredModelsForAdapter(type);
   if (declaredModels) return declaredModels;
-  if (findActiveServerAdapter(type) === codexLocalAdapter) return listAdapterModels(type);
+  if (findActiveServerAdapter(type) === codexLocalAdapter) return listCodexCliModels({ forceRefresh: true });
   const adapter = findActiveServerAdapter(type);
   if (!adapter) return [];
   if (adapter.refreshModels) {
