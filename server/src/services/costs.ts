@@ -870,17 +870,15 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             AND we.legacy_run_id IS NOT NULL
         ),
         run_issue_links AS MATERIALIZED (
-          SELECT
+          SELECT DISTINCT
             lr.legacy_run_id AS run_id,
-            CASE
-              WHEN al.entity_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-              THEN al.entity_id::uuid
-            END AS issue_id
+            al.entity_id::uuid AS issue_id
           FROM legacy_run_ids AS lr
           INNER JOIN ${activityLog} AS al
             ON al.company_id = ${companyId}
             AND al.entity_type = 'issue'
             AND al.run_id = lr.legacy_run_id
+            AND al.entity_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
           WHERE EXISTS (SELECT 1 FROM legacy_run_ids)
         ),
         run_project_links AS (
@@ -892,8 +890,6 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             ON iss.id = ril.issue_id
             AND iss.company_id = ${companyId}
             AND iss.project_id IS NOT NULL
-          WHERE ril.issue_id IS NOT NULL
-            AND EXISTS (SELECT 1 FROM legacy_run_ids)
           GROUP BY ril.run_id
           HAVING count(distinct iss.project_id) = 1
         ),

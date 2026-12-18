@@ -400,7 +400,7 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
       expect(rplDescendants.some((n) => n["Node Type"] === "Limit")).toBe(false);
       expect(rplDescendants.some((n) => n["Node Type"] === "Subquery Scan")).toBe(false);
       expect(
-        rplDescendants.some((n) => n["Node Type"] === "Result" && typeof n["One-Time Filter"] === "string"),
+        nodes.some((n) => n["Node Type"] === "Result" && typeof n["One-Time Filter"] === "string"),
       ).toBe(true);
       expect(
         rplDescendants.some(
