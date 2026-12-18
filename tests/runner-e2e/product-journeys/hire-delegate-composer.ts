@@ -60,10 +60,12 @@ export async function sendHireHandoffMessage(page: Page, text: string, reference
       offset = token.at + token.markdown.length;
     }
     operation = "complete-draft";
-    const charactersPerAction = 16;
-    const suffix = Array.from(text.slice(offset));
-    for (let start = 0; start < suffix.length; start += charactersPerAction) {
-      await editable.pressSequentially(suffix.slice(start, start + charactersPerAction).join(""), { timeout: timeout() });
+    const [firstCharacter, ...rest] = Array.from(text.slice(offset));
+    if (firstCharacter) {
+      // Deleting the space after the chip leaves no text node at the caret.
+      // Type the first character to establish one before inserting the rest.
+      await editable.pressSequentially(firstCharacter, { timeout: timeout() });
+      if (rest.length) await page.keyboard.insertText(rest.join(""));
     }
     const hrefs = await editable.locator("a[data-mention-kind]").evaluateAll(nodes => nodes.map(node => node.getAttribute("href")));
     if (JSON.stringify(hrefs) !== JSON.stringify(tokens.map(token => token.href))) throw new JourneyError("failed", "hire_handoff_mention_mismatch");
