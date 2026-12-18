@@ -1,8 +1,6 @@
 import { and, eq, ne, or } from "drizzle-orm";
 import {
-  authUsers,
   companies,
-  connectionGrantMembers,
   connectionGrants,
   plugins,
   toolApplications,
@@ -14,11 +12,9 @@ import {
   AI_PROVIDER_RESTRICTED_REASON,
   aiConnectionMetadataSchema,
   aiProviderPluginAppDefinition,
-  aiProviderPluginDescriptorSchema,
   aiProviderPluginSlug,
   aiProviderRoutingSchema,
   aiProviderRuntimeResultSchema,
-  isEmailAllowedForDomains,
   managedAiHarnessLabel,
   type AiProviderCatalogResult,
   type AiProviderPluginDescriptor,
@@ -29,7 +25,6 @@ import {
 } from "@paperclipai/shared";
 import { forbidden, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
-import { isLoopbackHost } from "../url-utils.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import {
   createAiProviderCatalogReader,
@@ -42,66 +37,28 @@ import {
   verifyCachedManagedConnection,
   type AiProviderCatalogCacheOptions,
 } from "./ai-provider-catalog-cache.js";
+import {
+  canUserAccessOrganizationGrant,
+  hasUsableConnectionInstall,
+  isUserEligibleForAiProviderCatalog,
+  managedPluginConnectionUid,
+  managedProviderForProtocol,
+  parseAiProviderManifestDescriptor,
+  validatePluginAiBaseUrl,
+  withTimeout,
+} from "./ai-provider-plugin-eligibility.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 export {
   invalidateAiProviderCatalogCache,
   invalidateManagedConnectionCache,
   resetAiProviderPluginCachesForTest,
+  validatePluginAiBaseUrl,
 };
 
 const PREPARE_RPC_TIMEOUT_MS = 15_000;
 const REVOKE_RPC_TIMEOUT_MS = 5_000;
 const inFlightManagedEnsure = new WeakMap<Db, Map<string, Promise<AiProviderPluginManagedConnection | null>>>();
-
-function managedPluginConnectionUid(pluginKey: string): string {
-  return `ai-plugin-managed:${aiProviderPluginSlug(pluginKey)}`;
-}
-
-function managedProviderForProtocol(protocol: AiProviderPluginDescriptor["protocol"]): "openai" | "anthropic" {
-  return protocol === "messages" ? "anthropic" : "openai";
-}
-
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(message)), timeoutMs);
-    }),
-  ]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
-}
-
-export function validatePluginAiBaseUrl(rawUrl: string): string {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw unprocessable("The AI provider plugin returned an invalid endpoint URL.");
-  }
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
-    throw unprocessable("The AI provider plugin endpoint URL must not contain credentials, query parameters, or fragments.");
-  }
-  const isHttps = parsed.protocol === "https:";
-  const isLoopbackHttp = parsed.protocol === "http:" && isLoopbackHost(parsed.hostname);
-  if (!isHttps && !isLoopbackHttp) {
-    throw unprocessable("The AI provider plugin endpoint URL must use HTTPS (or loopback HTTP for local development).");
-  }
-  return parsed.toString().replace(/\/+$/, "");
-}
-
-function parseManifestDescriptor(manifest: {
-  capabilities?: readonly string[];
-  aiProvider?: unknown;
-} | null | undefined): AiProviderPluginDescriptor | null {
-  if (!manifest?.capabilities?.includes("ai.providers.provide") || !manifest.aiProvider) {
-    return null;
-  }
-  const parsed = aiProviderPluginDescriptorSchema.safeParse(manifest.aiProvider);
-  return parsed.success ? parsed.data : null;
-}
 
 export function aiProviderPluginService(
   db: Db,
@@ -115,7 +72,7 @@ export function aiProviderPluginService(
   const fetchCatalog = createAiProviderCatalogReader(workerManager, options?.catalogCache);
   async function requireReadyPlugin(pluginKey: string) {
     const [plugin] = await db.select().from(plugins).where(eq(plugins.pluginKey, pluginKey));
-    const descriptor = parseManifestDescriptor(plugin?.manifestJson);
+    const descriptor = parseAiProviderManifestDescriptor(plugin?.manifestJson);
     if (!plugin || plugin.status !== "ready" || !descriptor) {
       throw unprocessable("This AI provider plugin is not installed or enabled.");
     }
@@ -125,81 +82,11 @@ export function aiProviderPluginService(
     return { plugin, descriptor };
   }
 
-  async function isUserEligibleForCatalog(
+  function isUserEligibleForCatalog(
     userId: string | null | undefined,
     catalogState: AiProviderCatalogResult,
   ): Promise<boolean> {
-    const allowedDomains = catalogState.allowedUserEmailDomains;
-    if (!allowedDomains || allowedDomains.length === 0) return true;
-    if (!userId) return false;
-    const [user] = await db
-      .select({
-        email: authUsers.email,
-        emailVerified: authUsers.emailVerified,
-      })
-      .from(authUsers)
-      .where(eq(authUsers.id, userId))
-      .limit(1);
-    return Boolean(user && user.emailVerified && isEmailAllowedForDomains(user.email, allowedDomains));
-  }
-
-  async function canUserAccessOrganizationGrant(
-    executor: Pick<Db, "select">,
-    companyId: string,
-    grantId: string,
-    userId?: string | null,
-  ): Promise<boolean> {
-    if (!userId) return true;
-    const audience = await executor
-      .select({
-        subjectType: connectionGrantMembers.subjectType,
-        subjectId: connectionGrantMembers.subjectId,
-      })
-      .from(connectionGrantMembers)
-      .where(
-        and(
-          eq(connectionGrantMembers.companyId, companyId),
-          eq(connectionGrantMembers.grantId, grantId),
-        ),
-      );
-    return (
-      audience.length === 0
-      || audience.some((member) => member.subjectType === "user" && member.subjectId === userId)
-    );
-  }
-
-  async function hasUsableConnectionInstall(
-    executor: Pick<Db, "select">,
-    companyId: string,
-    connectionId: string,
-    agentId?: string,
-  ): Promise<boolean> {
-    const installs = await executor
-      .select({ id: toolConnectionInstalls.id })
-      .from(toolConnectionInstalls)
-      .where(
-        and(
-          eq(toolConnectionInstalls.companyId, companyId),
-          eq(toolConnectionInstalls.connectionId, connectionId),
-          agentId
-            ? or(
-                and(
-                  eq(toolConnectionInstalls.targetType, "company"),
-                  eq(toolConnectionInstalls.targetId, companyId),
-                ),
-                and(
-                  eq(toolConnectionInstalls.targetType, "agent"),
-                  eq(toolConnectionInstalls.targetId, agentId),
-                ),
-              )
-            : and(
-                eq(toolConnectionInstalls.targetType, "company"),
-                eq(toolConnectionInstalls.targetId, companyId),
-              ),
-        ),
-      )
-      .limit(1);
-    return installs.length > 0;
+    return isUserEligibleForAiProviderCatalog(db, userId, catalogState);
   }
 
   async function findExistingManagedConnection(
@@ -589,7 +476,7 @@ export function aiProviderPluginService(
     if (!workerManager) return;
     const installed = await db.select().from(plugins).where(eq(plugins.status, "ready"));
     for (const plugin of installed) {
-      const descriptor = parseManifestDescriptor(plugin.manifestJson);
+      const descriptor = parseAiProviderManifestDescriptor(plugin.manifestJson);
       if (!descriptor?.managedHarness || descriptor.managedHarness.autoEnable === false) continue;
       if (!workerManager.isRunning(plugin.id)) continue;
       try {
@@ -608,7 +495,7 @@ export function aiProviderPluginService(
   async function ensureManagedConnectionsForPlugin(pluginKey: string): Promise<void> {
     if (!workerManager) return;
     const [plugin] = await db.select().from(plugins).where(eq(plugins.pluginKey, pluginKey));
-    const descriptor = parseManifestDescriptor(plugin?.manifestJson);
+    const descriptor = parseAiProviderManifestDescriptor(plugin?.manifestJson);
     if (!plugin || plugin.status !== "ready" || !descriptor?.managedHarness || descriptor.managedHarness.autoEnable === false) {
       return;
     }
@@ -636,7 +523,7 @@ export function aiProviderPluginService(
     if (!workerManager) return;
     const installed = await db.select().from(plugins).where(eq(plugins.status, "ready"));
     const managedPlugins = installed
-      .map((plugin) => ({ plugin, descriptor: parseManifestDescriptor(plugin.manifestJson) }))
+      .map((plugin) => ({ plugin, descriptor: parseAiProviderManifestDescriptor(plugin.manifestJson) }))
       .filter(
         (entry): entry is { plugin: typeof installed[number]; descriptor: AiProviderPluginDescriptor } =>
           Boolean(entry.descriptor?.managedHarness && entry.descriptor.managedHarness.autoEnable !== false),
@@ -651,7 +538,7 @@ export function aiProviderPluginService(
     const installed = await db.select().from(plugins).where(ne(plugins.status, "uninstalled"));
     const hidden = new Set<string>();
     for (const plugin of installed) {
-      const descriptor = parseManifestDescriptor(plugin.manifestJson);
+      const descriptor = parseAiProviderManifestDescriptor(plugin.manifestJson);
       if (descriptor?.managedHarness?.hideFromPlugins !== false && descriptor?.managedHarness) {
         hidden.add(plugin.pluginKey);
       }
@@ -671,7 +558,7 @@ export function aiProviderPluginService(
   }): Promise<AiProviderPluginSummary[]> {
     const installed = await db.select().from(plugins).where(ne(plugins.status, "uninstalled"));
     const matching = installed
-      .map((plugin) => ({ plugin, descriptor: parseManifestDescriptor(plugin.manifestJson) }))
+      .map((plugin) => ({ plugin, descriptor: parseAiProviderManifestDescriptor(plugin.manifestJson) }))
       .filter((entry): entry is { plugin: typeof installed[number]; descriptor: AiProviderPluginDescriptor } => entry.descriptor !== null);
 
     const results = await Promise.all(
@@ -756,7 +643,7 @@ export function aiProviderPluginService(
   async function catalog(userId?: string | null) {
     const installed = await db.select().from(plugins).where(ne(plugins.status, "uninstalled"));
     const matching = installed
-      .map((plugin) => ({ plugin, descriptor: parseManifestDescriptor(plugin.manifestJson) }))
+      .map((plugin) => ({ plugin, descriptor: parseAiProviderManifestDescriptor(plugin.manifestJson) }))
       .filter(
         (entry): entry is { plugin: typeof installed[number]; descriptor: AiProviderPluginDescriptor } =>
           entry.descriptor !== null && !(entry.descriptor.managedHarness && entry.descriptor.managedHarness.hideFromPlugins !== false),
@@ -821,7 +708,7 @@ export function aiProviderPluginService(
     if (!workerManager) return;
     try {
       const [plugin] = await db.select().from(plugins).where(eq(plugins.pluginKey, pluginKey));
-      if (!plugin || plugin.status !== "ready" || !parseManifestDescriptor(plugin.manifestJson)) return;
+      if (!plugin || plugin.status !== "ready" || !parseAiProviderManifestDescriptor(plugin.manifestJson)) return;
       if (!workerManager.isRunning(plugin.id)) return;
       await withTimeout(
         workerManager.call(plugin.id, "revokeAiProviderRuntime", request),
@@ -953,7 +840,7 @@ export function aiProviderPluginService(
     if (plugin) {
       invalidateAiProviderCatalogCache(workerManager, plugin.id);
     }
-    if (!plugin || !parseManifestDescriptor(plugin.manifestJson)) return;
+    if (!plugin || !parseAiProviderManifestDescriptor(plugin.manifestJson)) return;
     if (!workerManager.isRunning(plugin.id)) return;
     const rows = await db
       .select({
@@ -1034,7 +921,7 @@ export function aiProviderPluginService(
 
   async function isPluginReady(pluginKey: string): Promise<boolean> {
     const [plugin] = await db.select().from(plugins).where(eq(plugins.pluginKey, pluginKey));
-    return Boolean(plugin && plugin.status === "ready" && parseManifestDescriptor(plugin.manifestJson));
+    return Boolean(plugin && plugin.status === "ready" && parseAiProviderManifestDescriptor(plugin.manifestJson));
   }
 
   return {

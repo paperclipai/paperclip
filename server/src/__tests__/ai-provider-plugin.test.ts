@@ -1234,6 +1234,14 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
     expect(externalAfterRes.status).toBe(200);
     expect(externalAfterRes.body.connections.some((c: { id: string }) => c.id === connectionId)).toBe(false);
 
+    // During a catalog outage where email eligibility cannot be verified, discovery fails closed too
+    resetAiProviderPluginCachesForTest(db, workerManager);
+    catalogHandler.mockRejectedValueOnce(new Error("gateway timeout"));
+    const outageRes = await request(makeUserApp(externalUserId)).get(`/api/companies/${gatedCompanyId}/ai-connections`);
+    expect(outageRes.status).toBe(200);
+    expect(outageRes.body.connections.some((c: { id: string }) => c.id === connectionId)).toBe(false);
+    resetAiProviderPluginCachesForTest(db, workerManager);
+
     // Ineligible users receive 403 on manual creation, agent binding validation, and user-verified probes
     const createDenied = await request(makeUserApp(externalUserId))
       .post(`/api/companies/${gatedCompanyId}/ai-connections`)

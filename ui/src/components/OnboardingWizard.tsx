@@ -2237,6 +2237,8 @@ function OnboardingWizardInner({
     const managedBinding = managedAiHarnessBinding(managed);
     try {
       if (createdAgentId) {
+        const existingAgent = await agentsApi.get(createdAgentId, companyId);
+        if (!isCurrent()) return;
         await agentsApi.update(
           createdAgentId,
           {
@@ -2247,7 +2249,7 @@ function OnboardingWizardInner({
             ...(restoredSetup?.companyId === companyId && restoredSetup.defaultEnvironmentId
               ? { defaultEnvironmentId: resolvedLoginEnvironmentId }
               : {}),
-            runtimeConfig: buildSetupRuntimeConfig(undefined, managedBinding),
+            runtimeConfig: buildSetupRuntimeConfig(existingAgent, managedBinding),
           },
           companyId,
         );

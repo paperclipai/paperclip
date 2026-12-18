@@ -4848,6 +4848,34 @@ function inlineAgentFileMimeType(filename: string): string | null {
       );
     }
 
+    const rollbackRuntimeConfig = asRecord(rollbackConfig.runtimeConfig);
+    const rollbackAiBinding = aiRuntimeConnectionBindingSchema.safeParse(rollbackRuntimeConfig?.aiConnection);
+    if (rollbackAiBinding.success) {
+      const binding = rollbackAiBinding.data;
+      const rollbackUserId = responsibleUserForAiRequest(req);
+      const pluginSvc = aiProviderPluginService(db, options.pluginWorkerManager);
+      const candidateConnectionIds = new Set<string>();
+      if (binding.mode === "router") {
+        const poolId = binding.connectionId;
+        const pool = (await aiConnectionRouterService(db).list(existing.companyId)).find(
+          (entry) => entry.id === poolId,
+        );
+        for (const member of pool?.members ?? []) {
+          if ("connectionId" in member.binding && member.binding.connectionId) {
+            candidateConnectionIds.add(member.binding.connectionId);
+          }
+        }
+      } else if ("connectionId" in binding && binding.connectionId) {
+        candidateConnectionIds.add(binding.connectionId);
+      }
+      for (const candidateConnectionId of candidateConnectionIds) {
+        const pluginKey = await pluginSvc.readConnectionPluginKey(existing.companyId, candidateConnectionId);
+        if (pluginKey) {
+          await pluginSvc.assertUserEligibleForPlugin(pluginKey, rollbackUserId);
+        }
+      }
+    }
+
     const rollbackEnvironmentId = typeof rollbackConfig.defaultEnvironmentId === "string" ? rollbackConfig.defaultEnvironmentId : null;
     await assertRunnerTaskEnvironmentSupportsHarness(db, existing.companyId, {
       adapterType: rollbackAdapterType, adapterConfig: rollbackAdapterConfig,
