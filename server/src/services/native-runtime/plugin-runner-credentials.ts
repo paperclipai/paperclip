@@ -25,6 +25,23 @@ interface PreparedPluginRunnerCredentials {
   onCredentials?: (snapshot: PluginEnvironmentTaskCredential) => Promise<void>;
 }
 
+export async function readPluginRunnerCodexAuthFile(home: string | undefined): Promise<{ hostAuthPath: string; authJson: string }> {
+  if (!home) throw new Error("Plugin Runner selected credential home unavailable");
+  try {
+    const hostAuthPath = join(await realpath(home), "auth.json");
+    const authJson = await readLocalAiCredentialFile(hostAuthPath);
+    return { hostAuthPath, authJson };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+      throw unprocessable(
+        "The selected AI connection does not provide Codex credentials (auth.json is missing). Connect an OpenAI or Codex account, then retry.",
+        { code: "codex_auth_required" },
+      );
+    }
+    throw error;
+  }
+}
+
 /** Transfer only the selected account. Provider configuration stays at the dedicated provider boundary. */
 export async function preparePluginRunnerCredentials(input: {
   provider: string;
@@ -44,21 +61,7 @@ export async function preparePluginRunnerCredentials(input: {
   if (!input.identity && !hasCloudTrialOpenRouterProxy) return github;
   const accountIdentity = input.accountIdentity ?? input.identity ?? "cloud-trial";
   if (input.provider === "codex") {
-    if (!input.home) throw new Error("Plugin Runner selected credential home unavailable");
-    let hostAuthPath: string;
-    let authJson: string;
-    try {
-      hostAuthPath = join(await realpath(input.home), "auth.json");
-      authJson = await readLocalAiCredentialFile(hostAuthPath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
-        throw unprocessable(
-          "The selected AI connection does not provide Codex credentials (auth.json is missing). Connect an OpenAI or Codex account, then retry.",
-          { code: "codex_auth_required" },
-        );
-      }
-      throw error;
-    }
+    const { hostAuthPath, authJson } = await readPluginRunnerCodexAuthFile(input.home);
     const parsed = JSON.parse(authJson);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Plugin Runner selected credential invalid");
     const credential = environmentTaskCredentialSchema.parse({ type: "auth-file", provider: "codex", content: authJson });

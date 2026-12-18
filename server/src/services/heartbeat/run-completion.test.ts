@@ -2702,6 +2702,30 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     });
   });
 
+  it("classifies workspace_realization_failed EnvironmentRunError wrapping HTTP 502 JsonRpcCallError as environment_provider_unavailable", async () => {
+    const f = await fixture();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null });
+    const rpc502 = new JsonRpcCallError({
+      code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+      message: "Request failed with status code 502",
+    });
+    const wrapped = new EnvironmentRunError("workspace_realization_failed", "Failed to realize workspace", { cause: rpc502 });
+    await f.completion.failRunSetup(f.setup(wrapped));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "environment_provider_unavailable",
+      resultJson: {
+        providerFailure: {
+          phase: "startup",
+          category: "overloaded",
+          httpStatus: 502,
+          retryability: "transient",
+        },
+      },
+    });
+  });
+
   it("does not classify non-transient HTTP 400 JsonRpcCallError in failRunSetup as environment_provider_unavailable", async () => {
     const f = await fixture();
     const rpc400 = new JsonRpcCallError({

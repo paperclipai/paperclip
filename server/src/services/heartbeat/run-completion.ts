@@ -1950,7 +1950,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const environmentProviderUnavailable = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null ? findEnvironmentProviderUnavailableError(outerErr) : null;
     const transientEnvironmentRpcUnavailable = !providerDispatchStarted && !environmentProviderUnavailable
-      && !(outerErr instanceof EnvironmentRunError)
+      && !(outerErr instanceof EnvironmentRunError && outerErr.code === "lease_acquire_failed")
       ? findTransientEnvironmentRpcUnavailableError(outerErr)
       : null;
     const resolvedEnvironmentProviderUnavailable = environmentProviderUnavailable ?? transientEnvironmentRpcUnavailable;
