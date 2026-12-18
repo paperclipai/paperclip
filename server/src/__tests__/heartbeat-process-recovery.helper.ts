@@ -15675,15 +15675,26 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(followupRuns).toHaveLength(1);
   });
 
+  // The chat and disposition checks run concurrently. The pending confirmation
+  // must be committed before either check starts reading the issue.
+  async function seedPendingRepairConfirmation(f: { companyId: string; issueId: string }) {
+    await db.insert(issueThreadInteractions).values({
+      companyId: f.companyId,
+      issueId: f.issueId,
+      kind: "request_confirmation",
+      status: "pending",
+      payload: { version: 1, prompt: "Wait for the existing technical response" },
+    });
+  }
+
   it.each([false, true])("fences intentional disposition suppression before provider dispatch (stale controller: %s)", async staleController => {
     const f = await seedStrandedIssueFixture({ status: "in_progress", runStatus: "succeeded", livenessState: "blocked" });
+    await seedPendingRepairConfirmation(f);
     let gated = false;
     const heartbeat = heartbeatService(db, {
       beforeChatControlRecoveryCheck: async ({ runId, stage }) => {
         if (stage !== "dispatch" || gated) return;
         gated = true;
-        await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
-          kind: "request_confirmation", status: "pending", payload: { version: 1, prompt: "Wait for the existing technical response" } });
         if (staleController) await db.update(heartbeatRuns).set({ controllerBootId: randomUUID() }).where(eq(heartbeatRuns.id, runId));
       },
     });
@@ -15727,6 +15738,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       await db.update(agents).set({ adapterType: "paperclip_runner",
         adapterConfig: { provider: "codex", model: "gpt-5.6-luna" },
       }).where(eq(agents.id, f.agentId));
+      await seedPendingRepairConfirmation(f);
       let gated = false;
       const factory = vi.fn(() => { throw new Error("provider must not start"); });
       const heartbeat = heartbeatService(db, {
@@ -15735,8 +15747,6 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
           if (stage !== "dispatch" || gated) return;
           gated = true;
           expect((await heartbeat.getRun(runId))?.runtimeMode).toBe("native");
-          await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
-            kind: "request_confirmation", status: "pending", payload: { version: 1, prompt: "Wait for the existing technical response" } });
         },
       });
       const repair = await heartbeat.wakeup(f.agentId, {
