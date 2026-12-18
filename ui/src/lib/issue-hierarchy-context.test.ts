@@ -146,4 +146,147 @@ describe("bounded hierarchy reads", () => {
     expect(wave).toBe(1);
     expect(seenSignals).toEqual([midFlight.signal]);
   });
+
+  it("dispatches 250-ID frontier chunks concurrently in one wave with deterministic order and bounded concurrency", async () => {
+    const parents = Array.from({ length: 250 }, (_, index) => task(`p-${index}`));
+    const pending: Array<{
+      ids: string[];
+      resolve: (rows: Issue[]) => void;
+    }> = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    const promise = loadIssueHierarchyChildren("company", parents, [], 500, (ids) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      return new Promise<Issue[]>((resolve) => {
+        pending.push({
+          ids,
+          resolve: (rows) => {
+            inFlight -= 1;
+            resolve(rows);
+          },
+        });
+      });
+    });
+
+    await Promise.resolve();
+    expect(pending).toHaveLength(3);
+    expect(maxInFlight).toBe(3);
+    expect(pending.map((entry) => entry.ids.length)).toEqual([100, 100, 50]);
+
+    pending[2]!.resolve([task("child-2", "p-200")]);
+    pending[0]!.resolve([task("child-0", "p-0")]);
+    pending[1]!.resolve([task("child-1", "p-100")]);
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(pending).toHaveLength(4);
+    expect(pending[3]!.ids).toEqual(["child-0", "child-1", "child-2"]);
+    pending[3]!.resolve([]);
+
+    const result = await promise;
+    expect(result.issues.map((row) => row.id)).toEqual(["child-0", "child-1", "child-2"]);
+    expect(result.hasMore).toBe(false);
+
+    const fourHundredParents = Array.from({ length: 400 }, (_, index) => task(`q-${index}`));
+    let boundedInFlight = 0;
+    let boundedMaxInFlight = 0;
+    const boundedCalls: number[] = [];
+    const boundedResult = await loadIssueHierarchyChildren("company", fourHundredParents, [], 500, async (ids) => {
+      boundedCalls.push(ids.length);
+      boundedInFlight += 1;
+      boundedMaxInFlight = Math.max(boundedMaxInFlight, boundedInFlight);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      boundedInFlight -= 1;
+      return [];
+    });
+    expect(boundedMaxInFlight).toBe(3);
+    expect(boundedCalls).toEqual([100, 100, 100, 100]);
+    expect(boundedResult).toEqual({ issues: [], hasMore: false });
+  });
+
+  it("dispatches 250-ID collapsed parent probes concurrently in one wave with deterministic order", async () => {
+    const parents = Array.from({ length: 250 }, (_, index) => task(`c-${index}`));
+    const pending: Array<{ ids: string[]; resolve: (rows: Issue[]) => void }> = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    const promise = loadIssueHierarchyChildren(
+      "company",
+      parents,
+      parents.map((row) => row.id),
+      500,
+      (ids) => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        return new Promise<Issue[]>((resolve) => {
+          pending.push({
+            ids,
+            resolve: (rows) => {
+              inFlight -= 1;
+              resolve(rows);
+            },
+          });
+        });
+      },
+    );
+
+    await Promise.resolve();
+    expect(pending).toHaveLength(3);
+    expect(maxInFlight).toBe(3);
+    pending[2]!.resolve([task("marker-2", "c-200")]);
+    pending[1]!.resolve([task("marker-1", "c-100")]);
+    pending[0]!.resolve([task("marker-0", "c-0")]);
+
+    const result = await promise;
+    expect(result.issues.map((row) => row.id)).toEqual(["marker-0", "marker-1", "marker-2"]);
+    expect(result.hasMore).toBe(false);
+  });
+
+  it("truncates deterministically at rowBudget across concurrent chunks and skips further waves", async () => {
+    const parents = Array.from({ length: 400 }, (_, index) => task(`b-${index}`));
+    const dispatchedChunks: string[][] = [];
+    const result = await loadIssueHierarchyChildren("company", parents, [], 5, async (ids) => {
+      dispatchedChunks.push(ids);
+      if (ids[0] === "b-0") {
+        return [task("c0-0", "b-0"), task("c0-1", "b-1"), task("c0-2", "b-2")];
+      }
+      if (ids[0] === "b-100") {
+        return [task("c1-0", "b-100"), task("c1-1", "b-101"), task("c1-2", "b-102"), task("c1-3", "b-103")];
+      }
+      if (ids[0] === "b-200") {
+        return [task("c2-0", "b-200"), task("c2-1", "b-201")];
+      }
+      return [task("c3-0", "b-300")];
+    });
+
+    expect(dispatchedChunks).toHaveLength(3);
+    expect(result.issues.map((row) => row.id)).toEqual(["c0-0", "c0-1", "c0-2", "c1-0", "c1-1"]);
+    expect(result.hasMore).toBe(true);
+  });
+
+  it("aborts cleanly mid-wave without dispatching subsequent chunk waves", async () => {
+    const parents = Array.from({ length: 400 }, (_, index) => task(`a-${index}`));
+    const controller = new AbortController();
+    let calls = 0;
+
+    await expect(
+      loadIssueHierarchyChildren(
+        "company",
+        parents,
+        [],
+        500,
+        async (ids) => {
+          calls += 1;
+          if (ids[0] === "a-100") {
+            controller.abort();
+          }
+          return [task(`child-${ids[0]}`, ids[0])];
+        },
+        { signal: controller.signal },
+      ),
+    ).rejects.toThrow();
+
+    expect(calls).toBe(3);
+  });
 });

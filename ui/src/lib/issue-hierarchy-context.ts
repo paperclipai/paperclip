@@ -36,6 +36,9 @@ function throwIfAborted(signal?: AbortSignal): void {
   throw new DOMException("The operation was aborted.", "AbortError");
 }
 
+const HIERARCHY_CHUNK_SIZE = 100;
+const HIERARCHY_CHUNK_CONCURRENCY = 3;
+
 /** Load ancestor chains breadth-first in bounded batches, halting immediately if aborted. */
 export async function loadIssueHierarchyAncestors(
   companyId: string,
@@ -103,43 +106,101 @@ export async function loadIssueHierarchyChildren(
     collapsedFrontier.forEach((id) => visited.add(id));
     // One child is enough to keep a collapsed parent's expand affordance. These
     // markers must not spend the budget reserved for expanded, readable rows.
-    for (let start = 0; start < collapsedIds.length; start += 100) {
+    const collapsedChunks: string[][] = [];
+    for (let start = 0; start < collapsedIds.length; start += HIERARCHY_CHUNK_SIZE) {
+      collapsedChunks.push(collapsedIds.slice(start, start + HIERARCHY_CHUNK_SIZE));
+    }
+    for (let waveStart = 0; waveStart < collapsedChunks.length; waveStart += HIERARCHY_CHUNK_CONCURRENCY) {
       throwIfAborted(signal);
-      const batch = collapsedIds.slice(start, start + 100);
-      const markers = await readChildren(batch, batch.length, 0, true, options);
+      const wave = collapsedChunks.slice(waveStart, waveStart + HIERARCHY_CHUNK_CONCURRENCY);
+      const waveMarkers = await Promise.all(
+        wave.map((batch) => readChildren(batch, batch.length, 0, true, options)),
+      );
       throwIfAborted(signal);
-      probes += batch.length;
-      for (const child of markers) {
-        if (child.companyId !== companyId || fetched.has(child.id)) continue;
-        fetched.add(child.id);
-        context.push(child);
+      for (let index = 0; index < wave.length; index += 1) {
+        probes += wave[index]!.length;
+        for (const child of waveMarkers[index]!) {
+          if (child.companyId !== companyId || fetched.has(child.id)) continue;
+          fetched.add(child.id);
+          context.push(child);
+        }
       }
     }
-    for (let start = 0; start < frontier.length; start += 100) {
+    const expandedChunks: string[][] = [];
+    for (let start = 0; start < frontier.length; start += HIERARCHY_CHUNK_SIZE) {
+      const parentIds = frontier.slice(start, start + HIERARCHY_CHUNK_SIZE).filter((id) => !visited.has(id));
+      if (parentIds.length > 0) expandedChunks.push(parentIds);
+    }
+    let chunkIndex = 0;
+    while (chunkIndex < expandedChunks.length && loadedRows < rowBudget) {
       throwIfAborted(signal);
-      const parentIds = frontier.slice(start, start + 100).filter((id) => !visited.has(id));
-      if (parentIds.length === 0) continue;
-      parentIds.forEach((id) => visited.add(id));
-      let offset = 0;
-      while (loadedRows < rowBudget) {
-        throwIfAborted(signal);
-        if (requests >= rowBudget) return { issues: context, hasMore: true };
-        requests += 1;
-        const limit = Math.min(100, rowBudget - loadedRows);
-        const rows = await readChildren(parentIds, limit, offset, undefined, options);
-        throwIfAborted(signal);
+      const remainingRequests = rowBudget - requests;
+      if (remainingRequests <= 0) return { issues: context, hasMore: true };
+      const waveSize = Math.min(
+        HIERARCHY_CHUNK_CONCURRENCY,
+        expandedChunks.length - chunkIndex,
+        remainingRequests,
+      );
+      const wave = expandedChunks.slice(chunkIndex, chunkIndex + waveSize);
+      for (const parentIds of wave) {
+        parentIds.forEach((id) => visited.add(id));
+      }
+      const initialLimit = Math.min(HIERARCHY_CHUNK_SIZE, rowBudget - loadedRows);
+      requests += wave.length;
+      const waveRows = await Promise.all(
+        wave.map((parentIds) => readChildren(parentIds, initialLimit, 0, undefined, options)),
+      );
+      throwIfAborted(signal);
+      for (let index = 0; index < wave.length; index += 1) {
+        const parentIds = wave[index]!;
+        const rows = waveRows[index]!;
+        const hasSubsequentChunks = chunkIndex + index + 1 < expandedChunks.length;
+        let truncatedByBudget = false;
         for (const child of rows) {
           if (child.companyId !== companyId || fetched.has(child.id)) continue;
+          if (loadedRows >= rowBudget) {
+            truncatedByBudget = true;
+            break;
+          }
           fetched.add(child.id);
           context.push(child);
           loadedRows += 1;
           if (!visited.has(child.id)) next.push(child.id);
         }
-        if (rows.length < limit) break;
-        offset += rows.length;
-        if (loadedRows >= rowBudget) return { issues: context, hasMore: true };
+        if (truncatedByBudget) return { issues: context, hasMore: true };
+        if (loadedRows >= rowBudget) {
+          if (rows.length >= initialLimit || hasSubsequentChunks || next.length > 0) {
+            return { issues: context, hasMore: true };
+          }
+          break;
+        }
+        if (rows.length >= initialLimit) {
+          let offset = rows.length;
+          while (loadedRows < rowBudget) {
+            throwIfAborted(signal);
+            if (requests >= rowBudget) return { issues: context, hasMore: true };
+            requests += 1;
+            const limit = Math.min(HIERARCHY_CHUNK_SIZE, rowBudget - loadedRows);
+            const moreRows = await readChildren(parentIds, limit, offset, undefined, options);
+            throwIfAborted(signal);
+            for (const child of moreRows) {
+              if (child.companyId !== companyId || fetched.has(child.id)) continue;
+              if (loadedRows >= rowBudget) return { issues: context, hasMore: true };
+              fetched.add(child.id);
+              context.push(child);
+              loadedRows += 1;
+              if (!visited.has(child.id)) next.push(child.id);
+            }
+            if (moreRows.length < limit) break;
+            offset += moreRows.length;
+            if (loadedRows >= rowBudget) return { issues: context, hasMore: true };
+          }
+          if (loadedRows >= rowBudget && (hasSubsequentChunks || next.length > 0)) {
+            return { issues: context, hasMore: true };
+          }
+        }
       }
-      if (loadedRows >= rowBudget && (start + 100 < frontier.length || next.length > 0)) return { issues: context, hasMore: true };
+      chunkIndex += wave.length;
     }
     frontier = [...new Set(next)].filter((id) => !visited.has(id));
   }

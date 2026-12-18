@@ -70,7 +70,10 @@ export function CompanySettingsSidebar() {
       }
     },
     enabled: !!selectedCompanyId,
+    staleTime: 15_000,
     refetchInterval: 15_000,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: false,
   });
   const { data: plugins } = useQuery({
     queryKey: queryKeys.plugins.all,
@@ -78,6 +81,8 @@ export function CompanySettingsSidebar() {
     // The listing only feeds the per-plugin subtree below; skip it when the
     // operator hides the Plugins surface.
     enabled: showPlugins,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const sidebarPlugins = (plugins ?? []).filter((plugin) => !isSandboxProviderOnly(plugin));
 

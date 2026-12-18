@@ -3,11 +3,12 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CompanySettingsSidebar } from "./CompanySettingsSidebar";
 import { CompanySettingsSidebar as ProductionCompanySettingsSidebar } from "./CompanySettingsSidebar.production";
-import { sidebarBadgesApi } from "@/api/sidebarBadges";
+import { sidebarBadgesApi, sidebarBadgesJoinsQueryKey } from "@/api/sidebarBadges";
+import { pluginsApi } from "@/api/plugins";
 import { api } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
 
@@ -131,5 +132,83 @@ describe("CompanySettingsSidebar joins-scoped badge query", () => {
       await queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges("company-1") });
     });
     expect(apiGetSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("configures staleTime, focus-refetch suppression, and non-background polling on settings queries", async () => {
+    const apiGetSpy = vi.spyOn(api, "get").mockResolvedValue({
+      inbox: 0,
+      approvals: 0,
+      failedRuns: 0,
+      joinRequests: 1,
+      unreadIssueIds: [],
+    });
+    const pluginsListMock = vi.mocked(pluginsApi.list);
+    pluginsListMock.mockClear();
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+      },
+    });
+
+    const renderSidebar = async () => {
+      root = createRoot(container);
+      await act(async () => {
+        root!.render(
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter initialEntries={["/ACME/company/settings"]}>
+              <CompanySettingsSidebar />
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+      });
+    };
+
+    await renderSidebar();
+
+    await vi.waitFor(() => {
+      expect(apiGetSpy).toHaveBeenCalledTimes(1);
+      expect(pluginsListMock).toHaveBeenCalledTimes(1);
+    });
+
+    const badgesQuery = queryClient.getQueryCache().find({
+      queryKey: sidebarBadgesJoinsQueryKey("company-1"),
+    });
+    const pluginsQuery = queryClient.getQueryCache().find({
+      queryKey: queryKeys.plugins.all,
+    });
+
+    expect(badgesQuery?.observers[0]?.options).toMatchObject({
+      staleTime: 15_000,
+      refetchInterval: 15_000,
+      refetchIntervalInBackground: false,
+      refetchOnWindowFocus: false,
+    });
+    expect(pluginsQuery?.observers[0]?.options).toMatchObject({
+      staleTime: 60_000,
+      refetchOnWindowFocus: false,
+    });
+
+    await act(async () => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+      await Promise.resolve();
+    });
+
+    expect(apiGetSpy).toHaveBeenCalledTimes(1);
+    expect(pluginsListMock).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root?.unmount();
+    });
+    root = null;
+
+    await renderSidebar();
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(apiGetSpy).toHaveBeenCalledTimes(1);
+    expect(pluginsListMock).toHaveBeenCalledTimes(1);
   });
 });
