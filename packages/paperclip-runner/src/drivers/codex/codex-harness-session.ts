@@ -949,6 +949,9 @@ export class CodexHarnessSession
       goal:
         this.currentGoal === null ? null : structuredClone(this.currentGoal),
       lineage: this.lineage(),
+      ...(this.descendantOwnerTurnByThread.size > 0
+        ? { descendantOwnerTurns: Object.fromEntries(this.descendantOwnerTurnByThread) }
+        : {}),
       lastSourceSequence: this.sourceSequence,
       ...(this.awaitingProviderTurn ? { awaitingProviderTurn: true } : {}),
     };

@@ -1276,85 +1276,152 @@ describe("Codex app-server Codex driver", () => {
     await session.close({ reason: "fixture complete" });
   });
 
-  it("forwards child activity under the adopted live turn when recovering a resumed session with saved lineage", async () => {
+  it("preserves per-child turn ownership across recovery when earlier turns settled before a live turn", async () => {
     const childA = "01a28640-cd7f-7762-82b1-0092c1a26169";
+    const childB = "01a28640-d5a3-7e11-8755-25b9f0bfa083";
     const first = new FakeCodexTransport();
     const second = new FakeCodexTransport();
-    const driver = makeDriver([first, second]);
+    const driver = makeDriver([first, second], { conversationMode: "direct" });
     const original = await driver.openSession({
       runId: "run-codex-subagent-recovery",
       normalizedSessionId: "normalized-codex-subagent-recovery",
       workingDirectory: WORKSPACE,
     });
-    const turn = await original.startTurn({
-      message: { role: "user", text: "Delegate helper work." },
+    const turnA = await original.startTurn({
+      message: { role: "user", text: "Delegate turn A helper." },
     });
     first.push("turn/started", {
       threadId: "thread-1",
-      turn: { id: turn.turnId, status: "inProgress" },
+      turn: { id: turnA.turnId, status: "inProgress" },
     });
-    const baseSnapshot = await original.snapshot();
-    const snapshot = {
-      ...baseSnapshot,
-      lineage: [
-        ...(baseSnapshot.lineage ?? []),
-        {
-          threadId: childA,
-          parentThreadId: "thread-1",
-          role: "read_alpha",
-          nickname: null,
-          status: "active",
-        },
-      ],
-    };
+    first.push("item/started", {
+      threadId: "thread-1",
+      turnId: turnA.turnId,
+      item: {
+        type: "subAgentActivity",
+        model: "gpt-5.6-sol",
+        id: "call_alpha",
+        kind: "started",
+        agentThreadId: childA,
+        agentPath: "/root/read_alpha",
+      },
+    });
+    first.push("turn/completed", {
+      threadId: "thread-1",
+      turn: { id: turnA.turnId, status: "completed", items: [] },
+    });
+    await collectUntilTerminal(original.events());
+
+    first.turnStartResponse = Promise.resolve({
+      turn: { id: "turn-2", status: "inProgress", items: [] },
+    });
+    const turnB = await original.startTurn({
+      message: { role: "user", text: "Delegate turn B helper." },
+    });
+    first.push("turn/started", {
+      threadId: "thread-1",
+      turn: { id: turnB.turnId, status: "inProgress" },
+    });
+    first.push("item/started", {
+      threadId: "thread-1",
+      turnId: turnB.turnId,
+      item: {
+        type: "subAgentActivity",
+        model: "gpt-5.6-sol",
+        id: "call_beta",
+        kind: "started",
+        agentThreadId: childB,
+        agentPath: "/root/read_beta",
+      },
+    });
+    // Drain until turn B's delegation.started is recorded before taking snapshot
+    const iter = original.events()[Symbol.asyncIterator]();
+    while (true) {
+      const next = await iter.next();
+      if (next.done) break;
+      if (next.value.eventType === "delegation.started" && next.value.payload.delegationId === childB) {
+        break;
+      }
+    }
+    const snapshot = await original.snapshot();
+    expect(snapshot.descendantOwnerTurns).toEqual({
+      [childA]: turnA.turnId,
+      [childB]: turnB.turnId,
+    });
     await original.close({ reason: "controller disconnected" });
 
+    second.readResponse = {
+      thread: {
+        id: "thread-1",
+        sessionId: "provider-session-1",
+        cwd: WORKSPACE,
+        turns: [
+          { id: turnA.turnId, status: "completed", items: [] },
+          { id: turnB.turnId, status: "inProgress", items: [] },
+        ],
+      },
+    };
     const recovery = await driver.recoverSession(snapshot);
     expect(recovery.recovered).toBe(true);
     const resumed = recovery.session!;
 
-    second.push("item/started", {
-      threadId: childA,
-      turnId: "child-turn-live",
-      item: { id: "cmd-recovered-1", type: "commandExecution", command: "cat alpha.txt", status: "inProgress" },
-    });
+    // Delayed childA completion from settled turn A must stay on turn A, NOT turn B
     second.push("item/completed", {
       threadId: childA,
-      turnId: "child-turn-live",
+      turnId: "child-turn-a",
       item: {
-        id: "msg-recovered-1",
+        id: "msg-delayed-a",
         type: "agentMessage",
         phase: "final_answer",
-        text: "recovered child result",
+        text: "delayed childA result",
       },
     });
-    second.push("paperclip/runResult", {
-      threadId: "thread-1",
-      turnId: turn.turnId,
-      result,
+    // Live childB tool + final_answer must land on adopted live turn B
+    second.push("item/started", {
+      threadId: childB,
+      turnId: "child-turn-b",
+      item: { id: "cmd-recovered-b", type: "commandExecution", command: "cat beta.txt", status: "inProgress" },
+    });
+    second.push("item/completed", {
+      threadId: childB,
+      turnId: "child-turn-b",
+      item: {
+        id: "msg-recovered-b",
+        type: "agentMessage",
+        phase: "final_answer",
+        text: "recovered childB result",
+      },
     });
     second.push("turn/completed", {
       threadId: "thread-1",
-      turn: { id: turn.turnId, status: "completed", items: [] },
+      turn: { id: turnB.turnId, status: "completed", items: [] },
     });
 
     const events = await collectUntilTerminal(resumed.events());
     expect(
       events.some(
         (event) =>
+          event.eventType === "delegation.completed" &&
+          event.payload.delegationId === childA &&
+          event.turnId === turnA.turnId,
+      ),
+    ).toBe(true);
+    expect(
+      events.some(
+        (event) =>
           event.eventType === "tool.execution.started" &&
-          event.payload.executionId === "cmd-recovered-1" &&
-          event.payload.parentItemId === childA &&
-          event.turnId === turn.turnId,
+          event.payload.executionId === "cmd-recovered-b" &&
+          event.payload.parentItemId === childB &&
+          event.turnId === turnB.turnId,
       ),
     ).toBe(true);
     expect(
       events.some(
         (event) =>
           event.eventType === "delegation.completed" &&
-          event.payload.delegationId === childA &&
-          (event.payload.children as Array<Record<string, unknown>>)?.[0]?.result === "recovered child result" &&
-          event.turnId === turn.turnId,
+          event.payload.delegationId === childB &&
+          (event.payload.children as Array<Record<string, unknown>>)?.[0]?.result === "recovered childB result" &&
+          event.turnId === turnB.turnId,
       ),
     ).toBe(true);
     await resumed.close({ reason: "fixture complete" });
