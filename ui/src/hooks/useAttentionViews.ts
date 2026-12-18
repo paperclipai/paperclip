@@ -159,6 +159,7 @@ export function useAttentionViewFeed(
 ) {
   const queryClient = useQueryClient();
   const { userId } = useCoordinatorWorkspaceEnabled();
+  const enabled = !!companyId && !!userId && (options.enabled ?? true);
   const query = useQuery({
     queryKey: coordinatorAttentionQueryKey(companyId ?? "", userId, view),
     queryFn: async ({ signal }) => {
@@ -168,7 +169,7 @@ export function useAttentionViewFeed(
       }
       return feed;
     },
-    enabled: !!companyId && !!userId && (options.enabled ?? true),
+    enabled,
     placeholderData: (previousData, previousQuery) => {
       if (!previousData || !previousQuery || !companyId || !userId) return undefined;
       if (previousData.companyId !== companyId) return undefined;
@@ -185,10 +186,10 @@ export function useAttentionViewFeed(
     refetchIntervalInBackground: false,
   });
   useEffect(() => {
-    if (companyId && userId && query.data && !query.isPlaceholderData) {
+    if (enabled && companyId && userId && query.data && !query.isPlaceholderData) {
       seedSummaryCacheFromFeed(queryClient, companyId, userId, query.data, view, query.dataUpdatedAt || Date.now());
     }
-  }, [companyId, userId, view, query.data, query.isPlaceholderData, query.dataUpdatedAt, queryClient]);
+  }, [enabled, companyId, userId, view, query.data, query.isPlaceholderData, query.dataUpdatedAt, queryClient]);
   return query;
 }
 
