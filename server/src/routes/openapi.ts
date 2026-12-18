@@ -203,6 +203,7 @@ import {
   // Announcements
   announcementIdSchema,
   announcementSchema,
+  currentAnnouncementQuerySchema,
   dismissAnnouncementSchema,
   // Execution workspaces
   reconcileExecutionWorkspaceBranchSchema,
@@ -7842,9 +7843,11 @@ registry.registerPath({
   path: "/api/announcements/current",
   tags: ["announcements"],
   summary: "Get the current user's eligible announcement",
-  description: "Returns null for dismissed, disabled, unavailable, expired or incompatible content. Dismissals follow the user across companies within this instance; no-login installations use local-board.",
+  description: "Returns null for dismissed, disabled, unavailable, expired, incompatible or ineligible content. Apps promotions require a company where the caller has created a real task. Dismissals follow the user across companies within this instance; no-login installations use local-board.",
+  request: { query: currentAnnouncementQuerySchema },
   responses: {
     200: { ...r.ok(announcementSchema.nullable()), headers: announcementResponseHeaders },
+    400: r.badRequest,
     401: r.unauthorized,
     403: r.forbidden,
     500: r.serverError,

@@ -239,7 +239,7 @@ const TRANSPORT_FAILURE_LABELS: Array<[RegExp, string]> = [
   // The provider was still stopping, archiving, or starting the sandbox.
   [/state change in progress|\bis still [a-z_]+ at its start deadline\b/i, "sandbox_state_transition"],
   [/\b(?:EACCES|EPERM|permission denied)\b/i, "permission_denied"],
-  [/\b(?:not (?:started|running)|is stopped|state[^A-Za-z]{1,4}stopped|stopped sandbox)\b/i, "sandbox_not_running"],
+  [/\b(?:not (?:started|running)|is stopped|state[^A-Za-z]{1,4}stopped|stopped sandbox|failed to resolve container ip|is the sandbox started)\b/i, "sandbox_not_running"],
   [/\b(?:timed? ?out|timeout|ETIMEDOUT)\b/i, "transport_timeout"],
   [/\b(?:ECONNRESET|ECONNREFUSED|EPIPE|ENOTFOUND|EAI_AGAIN|socket hang up|fetch failed|channel lost|transport_closed|websocket)\b/i, "transport_closed"],
   [/\b(?:401|403|unauthori[sz]ed|forbidden)\b/i, "provider_access_denied"],
@@ -650,6 +650,8 @@ function isReadOnlyCaptureStageTimeoutError(error: unknown): boolean {
   return false;
 }
 
+const READONLY_VERIFY_MAX_ATTEMPTS = 3;
+
 /** Captures a sandbox directory without writing to the sandbox. The copy is
  * verified against an inventory taken before and after the transfer. */
 export async function captureReadOnlyWorkspaceArchive(input: {
@@ -671,6 +673,17 @@ export async function captureReadOnlyWorkspaceArchive(input: {
   try {
     const before = await inspect();
     const stageTimeoutMs = readonlyCaptureStageTimeoutMs(before);
+    const inspectForVerify = async () => {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return await inspect(stageTimeoutMs);
+        } catch (error) {
+          const retryableTimeout = isReadOnlyCaptureStageTimeoutError(error)
+            || sandboxProviderFailureLabel(error).label === "transport_timeout";
+          if (!retryableTimeout || attempt >= READONLY_VERIFY_MAX_ATTEMPTS) throw error;
+        }
+      }
+    };
     root = await mkdtemp(path.join(os.tmpdir(), "paperclip-workspace-readonly-"));
     root = await realpath(root);
     const copy = path.join(root, "source"), archivePath = path.join(root, "workspace.pcws");
@@ -683,13 +696,13 @@ export async function captureReadOnlyWorkspaceArchive(input: {
     const received = await readWorkspaceInventory(copy, true, copyVerificationSignal);
     const same = (observed: typeof before) => observed.sha256 === before.sha256
       && observed.byteSize === before.byteSize && observed.entries === before.entries;
-    if (!same(received) || !same(await inspect(stageTimeoutMs))) throw new Error("remote_workspace_readonly_capture_changed");
+    if (!same(received) || !same(await inspectForVerify())) throw new Error("remote_workspace_readonly_capture_changed");
     stage = "archive";
     const captureSignal = AbortSignal.timeout(stageTimeoutMs);
     const receipt = await captureRemoteWorkspaceDirectory({ cwd: copy, archivePath, exclude: before.exclude, signal: captureSignal });
     captureSignal.throwIfAborted();
     stage = "verify";
-    if (!same(await inspect(stageTimeoutMs))) throw new Error("remote_workspace_readonly_capture_changed");
+    if (!same(await inspectForVerify())) throw new Error("remote_workspace_readonly_capture_changed");
     // Only the sealed portable archive remains a candidate for durable upload.
     await removeTaskDirectoryTree(copy);
     const savedRoot = root;

@@ -9,6 +9,7 @@ import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.
 
 // The authority binds the run with one joined heartbeat_runs/issues/agents read.
 const RUN_BIND = /from "heartbeat_runs" inner join "issues"/;
+const isAuthorityBind = (query: string) => RUN_BIND.test(query) && !/ for update/.test(query);
 
 describe("runner tool query budget", () => {
   let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
@@ -132,13 +133,29 @@ describe("runner tool query budget", () => {
     }
   }, 30_000);
 
-  it("does not re-bind a read API call before its pre-dispatch authority check", async () => {
+  it("binds a read API call once before dispatch and once after the response", async () => {
     const { f, execute } = await measuredAuthority();
     const { result, queries } = await execute("call_api", { operationId: "GET /api/issues/{id}", pathParams: { id: f.blockerId } });
     expect(result).toMatchObject({ ok: true, status: 200 });
-    // Dispatch bind, pre-dispatch recheck, and the response-capture rechecks.
-    // The removed binds were back-to-back repeats with no I/O between them.
-    expect(queries.filter(query => RUN_BIND.test(query)).length).toBeLessThanOrEqual(4);
+    expect(queries.filter(query => isAuthorityBind(query))).toHaveLength(2);
+
+    const document = await execute("read_task_document", { taskId: f.issueId, key: "notes" });
+    expect(document.result).toMatchObject({ ok: true, status: 200, data: { key: "notes" } });
+    expect(document.queries.filter(query => isAuthorityBind(query))).toHaveLength(2);
+  });
+
+  it("does not re-bind a saved API read before its immediately granted capture slot", async () => {
+    const { f, execute } = await measuredAuthority();
+    const { result, queries } = await execute("save_api_response", { operationId: "GET /api/issues/{id}", pathParams: { id: f.blockerId } });
+    expect(result).toMatchObject({ ok: true, status: 200, artifact: { artifactId: expect.any(String) } });
+    expect(queries.filter(query => isAuthorityBind(query))).toHaveLength(2);
+  });
+
+  it("binds a task comment before its receipt, before dispatch, and after the response", async () => {
+    const { f, execute } = await measuredAuthority();
+    const { result, queries } = await execute("comment_on_task", { taskId: f.blockerId, body: "Budget fixture comment." });
+    expect(result).toMatchObject({ ok: true, status: 201 });
+    expect(queries.filter(query => isAuthorityBind(query))).toHaveLength(3);
   });
 
   it("scopes active-task document reads to the run's company", async () => {

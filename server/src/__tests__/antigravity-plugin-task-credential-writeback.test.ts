@@ -12,6 +12,7 @@ import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
 import { classifyPluginTaskCredentialWritebackError, registerPluginTaskCredentialHandoff, syncPluginTaskCredentialHandoff } from "../services/plugin-task-credential-writeback.js";
 import { settleDispatchedEnvironmentTask } from "../services/environment-task-runtime.js";
+import { PluginRunnerTaskCleanupPendingError } from "../services/plugin-runner-task-cleanup-pending-error.js";
 import { secretService } from "../services/secrets.js";
 import { retainGoogleCredentialCleanup } from "../services/retained-google-credential-cleanup.js";
 import { unprocessable } from "../errors.js";
@@ -257,6 +258,7 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
     f.exportCredential(snapshot);
     const failed = await f.settle().catch((error: Error) => error);
     expect(failed).toBeInstanceOf(Error);
+    expect(failed).not.toBeInstanceOf(PluginRunnerTaskCleanupPendingError);
     expect(leaked(String(failed))).toEqual([]);
     expect(await f.credential()).toBe(signIn("fixture-original", { project_id: "fixture-project" }));
     const saved = await f.lease();
@@ -273,7 +275,7 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
     const f = await fixture(undefined, true);
     f.failExport(true);
     const failed = await f.settle().catch((error: Error) => error);
-    expect(failed).toBeInstanceOf(Error);
+    expect(failed).toBeInstanceOf(PluginRunnerTaskCleanupPendingError);
     expect(leaked(String(failed))).toEqual([]);
     const pending = await f.lease();
     expect(pending.metadata?.runnerTaskExecutionStopped).toBe(true);
