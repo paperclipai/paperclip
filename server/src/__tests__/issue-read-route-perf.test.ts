@@ -118,13 +118,11 @@ describeEmbeddedPostgres("POST /api/issues/:id/read narrow lookup", () => {
     expect(getByIdentifierSpy).not.toHaveBeenCalled();
 
     const identIssueSelects = queries.filter((q) => /select\b/i.test(q) && /\bfrom\s+"issues"/i.test(q));
-    expect(identIssueSelects.length).toBeGreaterThanOrEqual(1);
-    for (const selectSql of identIssueSelects) {
-      expect(selectSql).not.toContain('"description"');
-      expect(selectSql).not.toContain("issue_labels");
-      expect(selectSql).not.toContain("chat_message_links");
-      expect(selectSql).not.toContain("issue_thread_interactions");
-    }
+    expect(identIssueSelects).toHaveLength(1);
+    expect(identIssueSelects[0]).not.toContain('"description"');
+    expect(identIssueSelects[0]).not.toContain("issue_labels");
+    expect(identIssueSelects[0]).not.toContain("chat_message_links");
+    expect(identIssueSelects[0]).not.toContain("issue_thread_interactions");
 
     const activities = await ctx.db
       .select()

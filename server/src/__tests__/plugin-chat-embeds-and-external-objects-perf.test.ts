@@ -534,21 +534,24 @@ describe("plugin-chat-embeds and external-objects performance regressions", () =
     }
 
     const largeIssueId = randomUUID();
-    await db.insert(issues).values({ id: largeIssueId, companyId, title: "Over 512 settled runs" });
-    await db.insert(heartbeatRuns).values(
-      Array.from({ length: 520 }, () => ({
-        companyId,
-        agentId: agent.id,
-        scopeKind: "issue" as const,
-        issueId: largeIssueId,
-        status: "succeeded",
-        finishedAt: new Date("2026-01-01T00:00:00.000Z"),
-      })),
-    );
+    await db.insert(issues).values({ id: largeIssueId, companyId, title: "Over 1500 settled runs" });
+    for (let batchStart = 0; batchStart < 1500; batchStart += 500) {
+      await db.insert(heartbeatRuns).values(
+        Array.from({ length: 500 }, () => ({
+          companyId,
+          agentId: agent.id,
+          scopeKind: "issue" as const,
+          issueId: largeIssueId,
+          status: "succeeded",
+          finishedAt: new Date("2026-01-01T00:00:00.000Z"),
+        })),
+      );
+    }
     clearDeclaredAgentSlotActivationsCache(observed);
     queries.length = 0;
     expect(await readIssuePluginChatEmbeds(observed, companyId, largeIssueId, { cacheTtlMs })).toEqual([]);
-    expect(queries.filter((q) => q.includes('"heartbeat_run_events"')).length).toBeGreaterThanOrEqual(2);
+    expect(queries.filter((q) => q.includes('"heartbeat_run_events"'))).toHaveLength(1);
+    expect(queries.filter((q) => q.includes('"heartbeat_runs"') || q.includes('"heartbeat_run_events"'))).toHaveLength(2);
 
     queries.length = 0;
     expect(await readIssuePluginChatEmbeds(observed, companyId, largeIssueId, { cacheTtlMs })).toEqual([]);
