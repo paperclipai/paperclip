@@ -368,8 +368,24 @@ describe("routine routes", () => {
     const res = await request(app).get(`/api/routines/${routineId}/revisions`);
 
     expect(res.status).toBe(200);
-    expect(mockRoutineService.listRevisions).toHaveBeenCalledWith(routineId);
+    expect(mockRoutineService.listRevisions).toHaveBeenCalledWith(routineId, { companyId });
     expect(res.body[0]).toMatchObject({ id: revisionId, revisionNumber: 1 });
+  });
+
+  it("forwards routine companyId when listing routine runs", async () => {
+    mockRoutineService.listRuns.mockResolvedValue([]);
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    });
+
+    const res = await request(app).get(`/api/routines/${routineId}/runs?limit=15`);
+
+    expect(res.status).toBe(200);
+    expect(mockRoutineService.listRuns).toHaveBeenCalledWith(routineId, 15, { companyId });
   });
 
   it("creates, replies to, and resolves routine description annotation threads", async () => {
