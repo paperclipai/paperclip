@@ -63,39 +63,147 @@ export function normalizeProjectRepositoryUrl(value: string): { fullName: string
   return { fullName: path.slice(1), url: `https://github.com${path}` };
 }
 
+const PUBLIC_REPO_DISCOVERY_TTL_MS = 5 * 60_000;
+const PUBLIC_REPO_DISCOVERY_MAX_ENTRIES = 256;
+const REPOSITORY_VISIBILITY_UNAVAILABLE =
+  "Repository visibility is unavailable; retry discovery or refresh the GitHub repository selection before provisioning.";
+
+type PublicRepoDiscoveryEntry = {
+  kind: "public" | "unavailable";
+  expiresAt: number;
+};
+
+const publicRepoDiscoveryCache = new Map<string, PublicRepoDiscoveryEntry>();
+const publicRepoDiscoveryInFlight = new Map<string, Promise<boolean>>();
+
+export function resetPublicRepositoryDiscoveryCacheForTest(): void {
+  publicRepoDiscoveryCache.clear();
+  publicRepoDiscoveryInFlight.clear();
+}
+
+function setPublicRepoDiscoveryCacheEntry(key: string, kind: PublicRepoDiscoveryEntry["kind"]): void {
+  const now = Date.now();
+  publicRepoDiscoveryCache.delete(key);
+  if (publicRepoDiscoveryCache.size >= PUBLIC_REPO_DISCOVERY_MAX_ENTRIES) {
+    for (const [entryKey, entry] of publicRepoDiscoveryCache) {
+      if (entry.expiresAt <= now) publicRepoDiscoveryCache.delete(entryKey);
+    }
+  }
+  while (publicRepoDiscoveryCache.size >= PUBLIC_REPO_DISCOVERY_MAX_ENTRIES) {
+    const oldestKey = publicRepoDiscoveryCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    publicRepoDiscoveryCache.delete(oldestKey);
+  }
+  publicRepoDiscoveryCache.set(key, { kind, expiresAt: now + PUBLIC_REPO_DISCOVERY_TTL_MS });
+}
+
 /** Use the freshest active catalog visibility (the UI lock), then retained selections. Legacy URL-only
  * sources need anonymous discovery; unknown visibility must never start a private clone. */
+export async function loadProjectRepositoryVisibility(
+  db: import("@paperclipai/db").Db,
+  companyId: string,
+  options?: { bypassDiscoveryCache?: boolean },
+) {
+  const catalogs = await db.select({
+    github: sql<NonNullable<typeof connectionGrants.$inferSelect.providerTenant>["github"]>`${connectionGrants.providerTenant}->'github'`,
+  })
+    .from(connectionGrants).innerJoin(toolConnections, and(
+      eq(toolConnections.id, connectionGrants.connectionId), eq(toolConnections.companyId, companyId),
+    )).where(and(eq(connectionGrants.companyId, companyId), eq(connectionGrants.status, "active"),
+      eq(toolConnections.status, "active"), eq(toolConnections.enabled, true)));
+  const visibility = new Map<string, { current?: { private: boolean; refreshedAt: number }; legacy: boolean; conflicting: boolean }>();
+  for (const { github } of catalogs) {
+    const refreshedAt = Date.parse(github?.lastAccessRefreshAt ?? "");
+    const catalog = new Map<string, boolean>();
+    for (const repo of github?.repositories ?? []) {
+      if (typeof repo.private === "boolean") {
+        const name = repo.fullName.toLowerCase();
+        catalog.set(name, catalog.get(name) === true || repo.private);
+      }
+    }
+    for (const [name, isPrivate] of catalog) {
+      const entry = visibility.get(name) ?? { legacy: isPrivate, conflicting: false };
+      entry.conflicting ||= entry.legacy !== isPrivate;
+      if (Number.isFinite(refreshedAt) && (!entry.current || refreshedAt > entry.current.refreshedAt)) {
+        entry.current = { private: isPrivate, refreshedAt };
+      }
+      visibility.set(name, entry);
+    }
+  }
+  const bypassDiscoveryCache = options?.bypassDiscoveryCache === true;
+  const discoveries = new Map<string, Promise<boolean>>();
+  return async (workspace: Pick<ProjectWorkspace, "repoUrl" | "metadata">): Promise<boolean> => {
+    const repo = normalizeProjectRepositoryUrl(workspace.repoUrl!);
+    const name = repo.fullName.toLowerCase();
+    const entry = visibility.get(name);
+    if (entry?.current) return entry.current.private;
+    if (workspace.metadata?.githubRepositoryUrl === repo.url && typeof workspace.metadata.githubRepositoryPrivate === "boolean") {
+      return workspace.metadata.githubRepositoryPrivate;
+    }
+    if (entry && !entry.conflicting) return entry.legacy;
+    let discovery = discoveries.get(name);
+    if (!discovery) {
+      discovery = discoverPublicProjectRepository(repo.fullName, { bypassCache: bypassDiscoveryCache });
+      discoveries.set(name, discovery);
+    }
+    return discovery;
+  };
+}
+
 export async function projectRepositoryIsPrivate(
   db: import("@paperclipai/db").Db,
   companyId: string,
   workspace: Pick<ProjectWorkspace, "repoUrl" | "metadata">,
 ): Promise<boolean> {
-  const repo = normalizeProjectRepositoryUrl(workspace.repoUrl!);
-  const visibility = await db.select({
-    refreshedAt: sql<string | null>`${connectionGrants.providerTenant}->'github'->>'lastAccessRefreshAt'`,
-    private: sql<boolean | null>`(
-    select bool_or((repository->>'private')::boolean)
-    from jsonb_array_elements(coalesce(${connectionGrants.providerTenant}->'github'->'repositories', '[]'::jsonb)) repository
-    where lower(repository->>'fullName') = ${repo.fullName.toLowerCase()}
-  )` }).from(connectionGrants).innerJoin(toolConnections, and(
-    eq(toolConnections.id, connectionGrants.connectionId), eq(toolConnections.companyId, companyId),
-  )).where(and(eq(connectionGrants.companyId, companyId), eq(connectionGrants.status, "active"),
-    eq(toolConnections.status, "active"), eq(toolConnections.enabled, true)));
-  // OAuth refreshes change updatedAt without observing repository visibility.
-  const current = visibility.filter(row => typeof row.private === "boolean" && Number.isFinite(Date.parse(row.refreshedAt ?? "")))
-    .sort((a, b) => Date.parse(b.refreshedAt!) - Date.parse(a.refreshedAt!))[0];
-  if (current) return current.private!;
-  if (workspace.metadata?.githubRepositoryUrl === repo.url && typeof workspace.metadata.githubRepositoryPrivate === "boolean") {
-    return workspace.metadata.githubRepositoryPrivate;
-  }
-  const legacy = visibility.filter(row => typeof row.private === "boolean");
-  if (legacy.length && legacy.every(row => row.private === legacy[0]!.private)) return legacy[0]!.private!;
-  const response = await ghFetch(`https://api.github.com/repos/${repo.fullName}`, {
+  return (await loadProjectRepositoryVisibility(db, companyId, { bypassDiscoveryCache: true }))(workspace);
+}
+
+async function fetchPublicProjectRepository(fullName: string, key: string): Promise<boolean> {
+  const response = await ghFetch(`https://api.github.com/repos/${fullName}`, {
     headers: { Accept: "application/vnd.github+json" }, redirect: "error", signal: AbortSignal.timeout(10_000),
   });
   if (response.ok) {
     const result = await response.json() as { full_name?: string; private?: boolean };
-    if (result.full_name?.toLowerCase() === repo.fullName.toLowerCase() && result.private === false) return false;
+    if (result.full_name?.toLowerCase() === key && result.private === false) {
+      setPublicRepoDiscoveryCacheEntry(key, "public");
+      return false;
+    }
+    setPublicRepoDiscoveryCacheEntry(key, "unavailable");
+    throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE);
   }
-  throw unprocessable("Repository visibility is unavailable; retry discovery or refresh the GitHub repository selection before provisioning.");
+  await response.body?.cancel().catch(() => {});
+  if (response.status === 404) {
+    setPublicRepoDiscoveryCacheEntry(key, "unavailable");
+  }
+  throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE);
+}
+
+async function discoverPublicProjectRepository(
+  fullName: string,
+  options?: { bypassCache?: boolean },
+): Promise<boolean> {
+  const key = fullName.toLowerCase();
+  if (!options?.bypassCache) {
+    const cached = publicRepoDiscoveryCache.get(key);
+    if (cached) {
+      if (cached.expiresAt > Date.now()) {
+        // Refresh insertion order for LRU eviction.
+        publicRepoDiscoveryCache.delete(key);
+        publicRepoDiscoveryCache.set(key, cached);
+        if (cached.kind === "public") return false;
+        throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE);
+      }
+      publicRepoDiscoveryCache.delete(key);
+    }
+    const existing = publicRepoDiscoveryInFlight.get(key);
+    if (existing) return existing;
+    const request = fetchPublicProjectRepository(fullName, key).finally(() => {
+      if (publicRepoDiscoveryInFlight.get(key) === request) {
+        publicRepoDiscoveryInFlight.delete(key);
+      }
+    });
+    publicRepoDiscoveryInFlight.set(key, request);
+    return request;
+  }
+  return fetchPublicProjectRepository(fullName, key);
 }

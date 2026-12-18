@@ -1,17 +1,18 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { errorCodes, isTransientError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
-import { topTaskRefs, usePreloadTaskChats } from "../hooks/usePreloadTaskChats";
+import { topTaskTargets, usePreloadTaskChats } from "../hooks/usePreloadTaskChats";
 import { describeError } from "../api/errors";
 import { useIssueRowDetails } from "../hooks/useIssueRowDetails";
 import { IssueRowDetailsNotice } from "../components/IssueRowDetailsNotice";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { deriveOriginatingActor, INBOX_MINE_ISSUE_STATUS_FILTER, isHeartbeatRunVisibleInMine } from "@paperclipai/shared";
+import { deriveOriginatingActor, isHeartbeatRunVisibleInMine } from "@paperclipai/shared";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSharedPolling";
 import { approvalsApi } from "../api/approvals";
 import { accessApi } from "../api/access";
@@ -25,7 +26,8 @@ import { taskRetryNotStartedReason } from "../hooks/useTaskRetry";
 import { agentsApi } from "../api/agents";
 import { heartbeatsApi } from "../api/heartbeats";
 import { instanceSettingsApi } from "../api/instanceSettings";
-import { projectsApi } from "../api/projects";
+import { companyAgentsQuery } from "../lib/company-agents-query";
+import { companyProjectsQuery } from "../lib/company-projects-query";
 import {
   BLOCKED_GROUP_OPTIONS,
   BLOCKED_SORT_OPTIONS,
@@ -37,10 +39,19 @@ import { useToastActions } from "../context/ToastContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useSidebar } from "../context/SidebarContext";
 import { queryKeys } from "../lib/queryKeys";
-import { buildMineRevealSources, mineRevealSourcesQueryKey, readMineRevealSources, type MineRevealSources } from "../lib/inbox-mine-reveal-sources";
+import {
+  buildMineRevealSources,
+  mineRevealSourcesQueryKey,
+  readMineRevealSources,
+  resolveInboxOptionalRevealBlockers,
+  type MineRevealSources,
+} from "../lib/inbox-mine-reveal-sources";
+import { readHeartbeatRunIssueId } from "../lib/live-invalidation-policy";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { useDialogActions } from "../context/DialogContext";
 import { useIssueExternalObjectSummaries } from "../hooks/useIssueExternalObjects";
 import { useIssueUpdatedFilterNow } from "../hooks/useIssueUpdatedFilterNow";
+import { useFilteredInboxWorkItems } from "../hooks/useFilteredInboxWorkItems";
 import {
   applyIssueFilters,
   countActiveIssueFilters,
@@ -99,12 +110,19 @@ import {
 } from "../components/IssueColumns";
 import { IssueFiltersPopover } from "../components/IssueFiltersPopover";
 import { InboxArchiveButton, IssueRow } from "../components/IssueRow";
-import { BlockedInboxView } from "../components/BlockedInboxView";
 import { SwipeToArchive } from "../components/SwipeToArchive";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
-import { Inbox as LegacyInbox } from "./LegacyInbox";
+import { useInboxTouchedIssues } from "../hooks/useInboxTouchedIssues";
+import { useInboxMineIssues } from "../hooks/useInboxMineIssues";
+import { TaskListPagination } from "../components/TaskListPagination";
+
+const BlockedInboxView = lazy(() =>
+  import("../components/BlockedInboxView").then((module) => ({ default: module.BlockedInboxView })),
+);
+const LegacyInbox = lazy(() => import("./LegacyInbox").then((module) => ({ default: module.Inbox })));
 
 import { StatusIcon } from "../components/StatusIcon";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "../lib/utils";
 import { StatusBadge } from "../components/StatusBadge";
 import { approvalLabel, defaultTypeIcon, typeIcon } from "../components/ApprovalPayload";
@@ -138,7 +156,7 @@ import {
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { PageTabBar } from "../components/PageTabBar";
-import type { Approval, HeartbeatRun, InboxMineSnapshot, Issue, JoinRequest } from "@paperclipai/shared";
+import type { Approval, HeartbeatRun, Issue, JoinRequest } from "@paperclipai/shared";
 import {
   ACTIONABLE_APPROVAL_STATUSES,
   DEFAULT_INBOX_ISSUE_COLUMNS,
@@ -163,6 +181,7 @@ import {
   loadInboxNesting,
   loadInboxWorkItemGroupBy,
   normalizeInboxIssueColumns,
+  normalizeInboxApprovalFilter,
   resolveInboxNestingEnabled,
   shouldResetInboxWorkspaceGrouping,
   resolveIssueWorkspaceName,
@@ -189,7 +208,7 @@ import {
   inboxNavEntryTask,
 } from "../lib/inbox";
 import { useDismissedInboxAlerts, useInboxDismissals, useReadInboxItems } from "../hooks/useInboxBadge";
-import { useInboxSortAttention } from "../hooks/useInboxSortAttention";
+import { useInboxSortAttention, type InboxSortCommitReason } from "../hooks/useInboxSortAttention";
 import {
   captureInboxOrderPin,
   reconcileInboxOrderPin,
@@ -208,7 +227,6 @@ import {
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
 const INBOX_HEARTBEAT_RUN_LIMIT = 200;
-const INBOX_ISSUE_LIST_LIMIT = 100;
 const INBOX_HOT_PATH_STALE_MS = 30_000;
 // Stable fallback so memos over unloaded or disabled issue reads do not rerun on every render.
 const NO_ISSUES: Issue[] = [];
@@ -223,7 +241,7 @@ type StreamlinedInboxViewState = InboxFilterPreferences & {
 
 const DEFAULT_INBOX_FILTER_PREFERENCES: StreamlinedInboxViewState = {
   allCategoryFilter: "everything",
-  allApprovalFilter: "all",
+  allApprovalFilter: "actionable",
   issueFilters: { ...defaultIssueFilterState },
   showDateGroupSeparators: true,
 };
@@ -243,7 +261,7 @@ function normalizeInboxCollectionViewState(value: unknown): StreamlinedInboxView
       || category === "alerts"
         ? category
         : "everything",
-    allApprovalFilter: approval === "actionable" || approval === "resolved" ? approval : "all",
+    allApprovalFilter: normalizeInboxApprovalFilter(approval),
     issueFilters: {
       ...normalizeIssueFilterState(candidate.issueFilters),
       // The filter menu no longer offers Workspace. Drop a saved selection so
@@ -321,17 +339,7 @@ function approvalStatusLabel(status: Approval["status"]): string {
 }
 
 function readIssueIdFromRun(run: HeartbeatRun): string | null {
-  if (run.issueId) return run.issueId;
-  const context = run.contextSnapshot;
-  if (!context) return null;
-
-  const issueId = context["issueId"];
-  if (typeof issueId === "string" && issueId.length > 0) return issueId;
-
-  const taskId = context["taskId"];
-  if (typeof taskId === "string" && taskId.length > 0) return taskId;
-
-  return null;
+  return readHeartbeatRunIssueId(run);
 }
 
 function nonEmptyLabel(value: string | null | undefined): string | null {
@@ -416,7 +424,7 @@ export function FailedRunInboxRow({
     : interruption?.state === "retry_scheduled" ? `Trying again in ${retrySeconds}s…`
       : interruption?.state === "failed" ? "Couldn’t finish this attempt. Your message is saved."
         : interruption?.state === "waiting_for_user" ? ({
-          approval: "Approval required", question: "Respond to the pending question", reconnect: "Reconnect account", provider_billing: "Review provider billing and usage", assign_agent: "Assign an agent", choose_model: "Choose a supported model",
+          approval: "Approval required", question: "Respond to the pending question", reconnect: "Sign in to AI account", provider_billing: "Review provider billing and usage", assign_agent: "Assign an agent", choose_model: "Choose a supported model",
           resume: "Work is paused", budget: "Budget limit reached",
           project_access: "Agent needs project access",
           confirm_owner_stop: "Confirm the previous server stopped",
@@ -441,13 +449,13 @@ export function FailedRunInboxRow({
                 onClick={onMarkRead}
                 className={cn(
                   "inline-flex h-4 w-4 items-center justify-center rounded-full transition-colors",
-                  "hover:bg-blue-500/20",
+                  uiStyle("hover:bg-blue-500/20", "hover:bg-selected"),
                 )}
                 aria-label="Mark as read"
               >
                 <span className={cn(
                   "block h-2 w-2 rounded-full transition-opacity duration-300",
-                  "bg-blue-600 dark:bg-blue-400",
+                  uiStyle("bg-blue-600 dark:bg-blue-400", "bg-interactive"),
                   unreadState === "fading" ? "opacity-0" : "opacity-100",
                 )} />
               </button>
@@ -465,8 +473,8 @@ export function FailedRunInboxRow({
         >
           {!showUnreadSlot && <span className="hidden h-2 w-2 shrink-0 sm:inline-flex" aria-hidden="true" />}
           <span className="hidden h-3.5 w-3.5 shrink-0 sm:inline-flex" aria-hidden="true" />
-          <span className="mt-0.5 shrink-0 rounded-md bg-red-500/20 p-1.5 sm:mt-0">
-            <XCircle className="h-4 w-4 text-red-600 dark:text-red-400" />
+          <span className={`mt-0.5 shrink-0 rounded-md ${uiStyle("bg-red-500/20", "bg-danger-surface")} p-1.5 sm:mt-0`}>
+            <XCircle className={uiStyle("h-4 w-4 text-red-600 dark:text-red-400", "h-4 w-4 text-destructive")} />
           </span>
           <span className="min-w-0 flex-1">
             <span className="line-clamp-2 text-sm font-medium sm:truncate sm:line-clamp-none">
@@ -475,7 +483,7 @@ export function FailedRunInboxRow({
                   <span className="font-mono text-muted-foreground mr-1.5">
                     {issue.identifier ?? issue.id.slice(0, 8)}
                   </span>
-                  {issue.title}
+                  <span className={ANALYTICS_WORK_CONTENT_CLASS}>{issue.title}</span>
                 </>
               ) : (
                 <>Failed run{linkedAgentName ? ` — ${linkedAgentName}` : ""}</>
@@ -590,13 +598,13 @@ function ApprovalInboxRow({
                 onClick={onMarkRead}
                 className={cn(
                   "inline-flex h-4 w-4 items-center justify-center rounded-full transition-colors",
-                  "hover:bg-blue-500/20",
+                  uiStyle("hover:bg-blue-500/20", "hover:bg-selected"),
                 )}
                 aria-label="Mark as read"
               >
                 <span className={cn(
                   "block h-2 w-2 rounded-full transition-opacity duration-300",
-                  "bg-blue-600 dark:bg-blue-400",
+                  uiStyle("bg-blue-600 dark:bg-blue-400", "bg-interactive"),
                   unreadState === "fading" ? "opacity-0" : "opacity-100",
                 )} />
               </button>
@@ -637,7 +645,7 @@ function ApprovalInboxRow({
               <>
                 <Button
                   size="sm"
-                  className="h-8 min-w-(--sz-64px) justify-center bg-green-700 px-3 text-white hover:bg-green-600"
+                  className={`h-8 min-w-(--sz-64px) justify-center ${uiStyle("bg-green-700 px-3 text-white hover:bg-green-600", "px-3")}`}
                   onClick={onApprove}
                   disabled={isPending}
                 >
@@ -661,7 +669,7 @@ function ApprovalInboxRow({
         <div className="mt-3 flex gap-2 sm:hidden">
           <Button
             size="sm"
-            className="h-8 min-w-(--sz-64px) justify-center bg-green-700 px-3 text-white hover:bg-green-600"
+            className={`h-8 min-w-(--sz-64px) justify-center ${uiStyle("bg-green-700 px-3 text-white hover:bg-green-600", "px-3")}`}
             onClick={onApprove}
             disabled={isPending}
           >
@@ -723,13 +731,13 @@ function JoinRequestInboxRow({
                 onClick={onMarkRead}
                 className={cn(
                   "inline-flex h-4 w-4 items-center justify-center rounded-full transition-colors",
-                  "hover:bg-blue-500/20",
+                  uiStyle("hover:bg-blue-500/20", "hover:bg-selected"),
                 )}
                 aria-label="Mark as read"
               >
                 <span className={cn(
                   "block h-2 w-2 rounded-full transition-opacity duration-300",
-                  "bg-blue-600 dark:bg-blue-400",
+                  uiStyle("bg-blue-600 dark:bg-blue-400", "bg-interactive"),
                   unreadState === "fading" ? "opacity-0" : "opacity-100",
                 )} />
               </button>
@@ -760,7 +768,7 @@ function JoinRequestInboxRow({
           ) : null}
           <Button
             size="sm"
-            className="h-8 bg-green-700 px-3 text-white hover:bg-green-600"
+            className={uiStyle("h-8 bg-green-700 px-3 text-white hover:bg-green-600", "h-8 px-3")}
             onClick={onApprove}
             disabled={isPending}
           >
@@ -780,7 +788,7 @@ function JoinRequestInboxRow({
       <div className="mt-3 flex gap-2 sm:hidden">
         <Button
           size="sm"
-          className="h-8 bg-green-700 px-3 text-white hover:bg-green-600"
+          className={uiStyle("h-8 bg-green-700 px-3 text-white hover:bg-green-600", "h-8 px-3")}
           onClick={onApprove}
           disabled={isPending}
         >
@@ -858,7 +866,13 @@ export interface InboxSurfaceProps {
 export function Inbox(props: InboxSurfaceProps = {}) {
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
   const coordinator = useCoordinatorPresentation();
-  return streamlinedUiEnabled || coordinator ? <StreamlinedInbox {...props} /> : <LegacyInbox />;
+  return streamlinedUiEnabled || coordinator ? (
+    <StreamlinedInbox {...props} />
+  ) : (
+    <Suspense fallback={<PageSkeleton variant="inbox" />}>
+      <LegacyInbox />
+    </Suspense>
+  );
 }
 
 function StreamlinedInbox({
@@ -879,7 +893,7 @@ function StreamlinedInbox({
   const { data: experimentalSettings, isLoading: isSettingsLoading } = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
-    });
+  });
   const experimentalSettingsLoaded = experimentalSettings !== undefined;
   const [searchQuery, setSearchQuery] = useState("");
   const normalizedSearchQuery = searchQuery.trim();
@@ -924,8 +938,8 @@ function StreamlinedInbox({
   });
   const currentUserId = session?.user.id ?? session?.session.userId ?? null;
   const canArchiveTaskFromTab = canArchiveFromTab || (isTasksUnread && !!currentUserId);
-  const mineContextQueryKey = [...queryKeys.issues.list(selectedCompanyId!), "mine-context", currentUserId] as const;
-  const { data: mineSnapshot } = useQuery<InboxMineSnapshot>({ queryKey: mineContextQueryKey, enabled: false });
+  const minePages = useInboxMineIssues({ companyId: selectedCompanyId, userId: currentUserId, enabled: tab === "mine" });
+  const { snapshot: mineSnapshot } = minePages;
   // On a returning visit the saved query cache restores Mine's snapshot and the
   // approvals, join requests and dismissals it showed. Those stand in until the
   // reads answer, so rows show without waiting on the network.
@@ -944,20 +958,20 @@ function StreamlinedInbox({
 
 
   const { data: agents, isLoading: isAgentsLoading } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
 
   const { data: projects, isLoading: isProjectsLoading } = useQuery({
-    queryKey: queryKeys.projects.list(selectedCompanyId!, { includeArchived: true }),
-    queryFn: () => projectsApi.list(selectedCompanyId!, { includeArchived: true }),
+    ...companyProjectsQuery(selectedCompanyId!, { includeArchived: true }),
     enabled: !!selectedCompanyId,
   });
   const { data: labels } = useQuery({
     queryKey: queryKeys.issues.labels(selectedCompanyId!),
     queryFn: () => issuesApi.listLabels(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const isolatedWorkspacesEnabled = experimentalSettings?.enableIsolatedWorkspaces === true;
   const externalObjectsEnabled = experimentalSettings?.enableExternalObjects === true;
@@ -1017,7 +1031,7 @@ function StreamlinedInbox({
       }
     },
     enabled: !!selectedCompanyId,
-    });
+  });
 
   // Saved values stand in while a read is pending or after a transient failure;
   // a refusal (403/404) or a server answer replaces them.
@@ -1067,79 +1081,33 @@ function StreamlinedInbox({
   });
   usePublishSharedQueryData(sharedDashboard, dashboard, dashboardUpdatedAt);
 
-  const mineIssuesQuery = useQuery({
-    queryKey: [...queryKeys.issues.listMineByMe(selectedCompanyId!), "index", "with-routine-executions", "live-descendant-summary", INBOX_ISSUE_LIST_LIMIT, currentUserId] as const,
-    queryFn: async ({ signal }) => {
-      const snapshot = await issuesApi.inboxMine(selectedCompanyId!, { signal });
-      if (snapshot.userId !== currentUserId) {
-        void queryClient.invalidateQueries({ queryKey: queryKeys.auth.session });
-        throw new ApiError("Your account changed. Refresh the inbox.", 409, { error: "account_changed" });
-      }
-      queryClient.setQueryData(mineContextQueryKey, snapshot);
-      return snapshot.issues as Issue[];
-    },
-    enabled: !!selectedCompanyId && !!currentUserId && tab === "mine",
-    refetchOnMount: mineSnapshot ? undefined : "always",
-    refetchOnWindowFocus: false,
-    staleTime: mineSnapshot ? INBOX_HOT_PATH_STALE_MS : 0,
-    // A successful aggregate can still omit a failed source. React Query's
-    // error retries do not run for that 200 response, so retry those sources.
-    refetchInterval: () => {
-      const snapshot = queryClient.getQueryData<InboxMineSnapshot>(mineContextQueryKey);
-      return [snapshot?.failureError, snapshot?.contextError].some(error =>
-        error && isTransientError(new ApiError(error.message, error.status, null))) ? 5_000 : false;
-    },
-  });
-  const { data: mineIssuesRaw = NO_ISSUES, isLoading: isMineIssuesLoading, error: mineIssuesError } = mineIssuesQuery;
+  const { issues: mineIssuesRaw, query: mineIssuesQuery, queryKey: mineIssuesQueryKey } = minePages;
+  const { isLoading: isMineIssuesLoading, error: mineIssuesError } = mineIssuesQuery;
   const mineIssuesView = useQueryView(mineIssuesQuery);
-  const mineIssuesQueryKey = [...queryKeys.issues.listMineByMe(selectedCompanyId!), "index", "with-routine-executions", "live-descendant-summary", INBOX_ISSUE_LIST_LIMIT, currentUserId] as const;
-  // Mine owns one coherent response: broadcasting only its task array would
-  // refresh that array while another tab retained stale parent/failure context.
-  // Each tab uses the authenticated aggregate read; the server coalesces it.
 
-  const touchedIssuesQueryKey = [
-    ...(isTasksUnread ? queryKeys.issues.listUnreadTouchedByMe(selectedCompanyId!) : queryKeys.issues.listTouchedByMe(selectedCompanyId!)),
-    "index", "with-routine-executions", "live-descendant-summary", INBOX_ISSUE_LIST_LIMIT, currentUserId,
-  ] as const;
-  const touchedIssuesQuery = useQuery({
-    queryKey: touchedIssuesQueryKey,
-    queryFn: () =>
-      issuesApi.listCompact(selectedCompanyId!, {
-        touchedByUserId: "me",
-        inboxArchivedByUserId: isTasksUnread ? "me" : undefined,
-        status: INBOX_MINE_ISSUE_STATUS_FILTER,
-        projection: "index",
-        sortField: "updated",
-        sortDir: "desc",
-        includeRoutineExecutions: true,
-        includeLiveDescendantSummary: true,
-        limit: INBOX_ISSUE_LIST_LIMIT,
-      }).then((rows) => rows as Issue[]),
-    enabled: !!selectedCompanyId && (tab !== "mine" && tab !== "blocked" || normalizedSearchQuery.length > 0),
-    refetchOnWindowFocus: false,
-    staleTime: INBOX_HOT_PATH_STALE_MS,
-  });
-  const { data: touchedIssuesRaw = NO_ISSUES, isLoading: isTouchedIssuesLoading, error: touchedIssuesError, dataUpdatedAt: touchedIssuesUpdatedAt } = touchedIssuesQuery;
-  const touchedIssuesView = useQueryView(touchedIssuesQuery);
-  const sharedTouchedIssues = useSharedPollingQuery<Issue[]>({
+  const touchedPages = useInboxTouchedIssues({
     companyId: selectedCompanyId,
-    resourceKey: isTasksUnread ? "inbox:unread-touched-issues" : "inbox:touched-issues",
-    queryKey: touchedIssuesQueryKey,
+    userId: currentUserId,
+    hideArchived: isTasksUnread,
     enabled: !!selectedCompanyId && (tab !== "mine" && tab !== "blocked" || normalizedSearchQuery.length > 0),
+    unreadOnly: tab === "unread",
   });
-  usePublishSharedQueryData(sharedTouchedIssues, touchedIssuesRaw, touchedIssuesUpdatedAt);
+  const taskPages = tab === "mine" ? minePages : touchedPages;
+  const { issues: touchedIssuesRaw } = touchedPages;
+  const { isLoading: isTouchedIssuesLoading, error: touchedIssuesError } = touchedPages.query;
+  const touchedIssuesView = useQueryView(touchedPages.query);
 
   const { data: otherHeartbeatRuns, isLoading: isOtherRunsLoading, error: otherRunsError } = useQuery({
     queryKey: [...queryKeys.heartbeats(selectedCompanyId!), "inbox-failures", INBOX_HEARTBEAT_RUN_LIMIT],
     queryFn: () => heartbeatsApi.list(selectedCompanyId!, undefined, INBOX_HEARTBEAT_RUN_LIMIT, { summary: true, latestFailuresOnly: true }),
-    enabled: !!selectedCompanyId && tab !== "mine",
+    enabled: !!selectedCompanyId && tab !== "mine" && tab !== "blocked",
     refetchOnWindowFocus: false,
     staleTime: INBOX_HOT_PATH_STALE_MS,
   });
   const heartbeatRuns = tab === "mine" ? mineSnapshot?.failureRuns : otherHeartbeatRuns;
   const isRunsLoading = tab === "mine" ? !!currentUserId && !mineSnapshot && !mineIssuesError : isOtherRunsLoading;
   const runsError = tab === "mine" && mineSnapshot?.failureError
-    ? new ApiError(mineSnapshot.failureError.message, mineSnapshot.failureError.status, null) : tab === "mine" ? null : otherRunsError;
+    ? new ApiError(mineSnapshot.failureError.message, mineSnapshot.failureError.status, null) : tab === "mine" || tab === "blocked" ? null : otherRunsError;
   const bundledContextIds = useMemo(() => new Set(tab === "mine" && mineSnapshot ? [
     ...mineSnapshot.issues.map((issue) => issue.parentId).filter((id): id is string => Boolean(id)),
     ...mineSnapshot.failureRuns.map(readIssueIdFromRun).filter((id): id is string => Boolean(id)),
@@ -1205,9 +1173,10 @@ function StreamlinedInbox({
     if (tab !== "mine" || !mineSnapshot) return issueContext?.issues ?? [];
     const sourceIds = new Set(mineIssuesRaw.map((issue) => issue.id));
     const parentIds = new Set(mineIssuesRaw.map((issue) => issue.parentId));
+    const failureIds = new Set(mineSnapshot.failureIssueIds);
     return [
       ...mineSnapshot.issues.filter((issue) => !sourceIds.has(issue.id) && parentIds.has(issue.id)),
-      ...mineSnapshot.contextIssues.filter((issue) => parentIds.has(issue.id) || mineSnapshot.failureIssueIds.includes(issue.id)),
+      ...mineSnapshot.contextIssues.filter((issue) => parentIds.has(issue.id) || failureIds.has(issue.id)),
       ...(issueContext?.issues ?? []),
     ] as Issue[];
   }, [tab, mineSnapshot, mineIssuesRaw, issueContext]);
@@ -1359,10 +1328,15 @@ function StreamlinedInbox({
     selectedCompanyId,
     inboxIssueIdsForExternalObjectSummaries,
   );
+  const labelCatalogById = useMemo(
+    () => new Map((labels ?? []).map((label) => [label.id, label])),
+    [labels],
+  );
   const issueFilterContext = useMemo(() => ({
     externalObjectSummaryByIssueId,
     externalObjectSummariesReady: externalObjectSummariesReady && !externalObjectSummariesLoading,
-  }), [externalObjectSummariesLoading, externalObjectSummariesReady, externalObjectSummaryByIssueId]);
+    labelCatalogById,
+  }), [externalObjectSummariesLoading, externalObjectSummariesReady, externalObjectSummaryByIssueId, labelCatalogById]);
   const mineUpdatedNow = useIssueUpdatedFilterNow(mineIssues, issueFilters.updatedWithin);
   const touchedUpdatedNow = useIssueUpdatedFilterNow(touchedIssues, issueFilters.updatedWithin);
   const visibleMineIssues = useMemo(
@@ -1384,9 +1358,9 @@ function StreamlinedInbox({
     if (currentUserId) {
       options.set(`user:${currentUserId}`, {
         id: `user:${currentUserId}`,
-        label: currentUserId === "local-board" ? "Board" : "Me",
+        label: currentUserId === "local-board" ? "Local user" : "Me",
         kind: "user",
-        searchText: currentUserId === "local-board" ? "board me human local-board" : `me board human ${currentUserId}`,
+        searchText: currentUserId === "local-board" ? "board me human local-board" : `me user human ${currentUserId}`,
       });
     }
 
@@ -1398,7 +1372,7 @@ function StreamlinedInbox({
             id,
             label: formatAssigneeUserLabel(issue.createdByUserId, currentUserId) ?? issue.createdByUserId.slice(0, 5),
             kind: "user",
-            searchText: `${issue.createdByUserId} board user human`,
+            searchText: `${issue.createdByUserId} user human`,
           });
         }
       }
@@ -1451,6 +1425,11 @@ function StreamlinedInbox({
     for (const agent of agents ?? []) map.set(agent.id, agent.name);
     return map;
   }, [agents]);
+  const agentRecordById = useMemo(() => {
+    const map = new Map<string, NonNullable<typeof agents>[number]>();
+    for (const agent of agents ?? []) map.set(agent.id, agent);
+    return map;
+  }, [agents]);
 
   const issueById = useMemo(() => {
     const map = new Map<string, Issue>();
@@ -1477,8 +1456,7 @@ function StreamlinedInbox({
     const map = new Map<string, string>();
     for (const project of projects ?? []) {
       const defaultWorkspaceId =
-        project.executionWorkspacePolicy?.defaultProjectWorkspaceId
-        ?? project.primaryWorkspace?.id
+        project.primaryWorkspace?.id
         ?? null;
       if (defaultWorkspaceId) map.set(project.id, defaultWorkspaceId);
     }
@@ -1540,25 +1518,31 @@ function StreamlinedInbox({
   );
   const showTaskTimestamp = visibleIssueColumnSet.has("updated") && availableIssueColumnSet.has("updated");
 
-  const failedRuns = useMemo(
+  const candidateFailedRuns = useMemo(
     () =>
       getLatestFailedRunsByAgent(heartbeatRuns ?? []).filter((run) => {
         const issueId = readIssueIdFromRun(run);
-        return !isInboxEntityDismissed(dismissedAtByKey, `run:${run.id}`, run.createdAt)
-          && (!issueId || knownFailureContextIds.has(issueId) || !!contextIssuesError)
+        return (!issueId || knownFailureContextIds.has(issueId) || !!contextIssuesError)
           && issueById.get(issueId ?? "")?.interruption?.state !== "resolved";
       }),
-    [heartbeatRuns, dismissedAtByKey, issueById, knownFailureContextIds, contextIssuesError],
+    [heartbeatRuns, issueById, knownFailureContextIds, contextIssuesError],
+  );
+  const failedRuns = useMemo(
+    () =>
+      candidateFailedRuns.filter((run) =>
+        !isInboxEntityDismissed(dismissedAtByKey, `run:${run.id}`, run.createdAt)),
+    [candidateFailedRuns, dismissedAtByKey],
+  );
+  const candidateApprovals = useMemo(
+    () => getApprovalsForTab(approvals ?? [], tab, allApprovalFilter, currentUserId),
+    [approvals, tab, allApprovalFilter, currentUserId],
   );
   const approvalsToRender = useMemo(() => {
-    let filtered = getApprovalsForTab(approvals ?? [], tab, allApprovalFilter, currentUserId);
-    if (tab === "mine") {
-      filtered = filtered.filter(
-        (a) => !isInboxEntityDismissed(dismissedAtByKey, `approval:${a.id}`, a.updatedAt),
-      );
-    }
-    return filtered;
-  }, [approvals, tab, allApprovalFilter, currentUserId, dismissedAtByKey]);
+    if (tab !== "mine") return candidateApprovals;
+    return candidateApprovals.filter(
+      (a) => !isInboxEntityDismissed(dismissedAtByKey, `approval:${a.id}`, a.updatedAt),
+    );
+  }, [candidateApprovals, tab, dismissedAtByKey]);
   const showJoinRequestsCategory =
     allCategoryFilter === "everything" || allCategoryFilter === "join_requests";
   const showTouchedCategory =
@@ -1568,6 +1552,15 @@ function StreamlinedInbox({
   const showFailedRunsCategory =
     allCategoryFilter === "everything" || allCategoryFilter === "failed_runs";
   const showAlertsCategory = allCategoryFilter === "everything" || allCategoryFilter === "alerts";
+  const candidateFailedRunsForTabCount = useMemo(() => {
+    if (tab === "all" && !showFailedRunsCategory) return 0;
+    if (tab === "mine") {
+      return candidateFailedRuns.filter((run) => isHeartbeatRunVisibleInMine(run, currentUserId)).length;
+    }
+    return candidateFailedRuns.length;
+  }, [candidateFailedRuns, tab, showFailedRunsCategory, currentUserId]);
+  const candidateApprovalsForTabCount = tab === "all" && !showApprovalsCategory ? 0 : candidateApprovals.length;
+  const candidateJoinRequestsForTabCount = tab === "all" && !showJoinRequestsCategory ? 0 : joinRequests.length;
   const failedRunsForTab = useMemo(() => {
     if (tab === "all" && !showFailedRunsCategory) return [];
     if (tab === "mine") return failedRuns.filter((run) => isHeartbeatRunVisibleInMine(run, currentUserId));
@@ -1595,10 +1588,14 @@ function StreamlinedInbox({
     [approvalsToRender, issuesToRender, showApprovalsCategory, showTouchedCategory, tab, failedRunsForTab, joinRequestsForTab],
   );
 
+  const matchingWorkItems = useFilteredInboxWorkItems(
+    workItemsToRender, issueFilters, dismissedAtByKey, tab === "all" && allApprovalFilter === "resolved",
+  );
+
   const filteredWorkItems = useMemo(() => {
     const q = normalizedSearchQuery.toLowerCase();
-    if (!q) return workItemsToRender;
-    return workItemsToRender.filter((item) => {
+    if (!q) return matchingWorkItems;
+    return matchingWorkItems.filter((item) => {
       if (item.kind === "issue") {
         return matchesInboxIssueSearch(item.issue, q, {
           matchedIssueIds: sourceSearchMatchIds,
@@ -1638,7 +1635,7 @@ function StreamlinedInbox({
       return false;
     });
   }, [
-    workItemsToRender,
+    matchingWorkItems,
     agentById,
     defaultProjectWorkspaceIdByProjectId,
     executionWorkspaceById,
@@ -1778,8 +1775,11 @@ function StreamlinedInbox({
   const orderPinRef = useRef<InboxOrderPin>({ sections: [] });
   // Bumped by an attention commit to force `groupedSections` to adopt the fresh order.
   const [orderCommitToken, setOrderCommitToken] = useState(0);
-  const orderCommitRequestedRef = useRef(false);
-  const commitInboxOrder = useCallback(() => {
+  const orderCommitRequestedRef = useRef(true);
+  const commitInboxOrder = useCallback((reason: InboxSortCommitReason) => {
+    // Mount and view-identity changes already adopt `freshGroupedSections`
+    // synchronously during render above; skip the redundant passive re-render.
+    if (reason === "mount" || reason === "view-identity-change") return;
     orderCommitRequestedRef.current = true;
     setOrderCommitToken((token) => token + 1);
   }, []);
@@ -2195,25 +2195,8 @@ function StreamlinedInbox({
         if (presence !== "unknown") confirmLocalInboxArchive(context.companyId, id);
       }
     },
-    onSuccess: (_data, id, context) => {
+    onSuccess: (_data, id) => {
       setUndoableArchiveIssueIds((prev) => [...prev.filter((issueId) => issueId !== id), id]);
-      if (surfaceLabel === "Tasks" && context?.account) {
-        const { account } = context;
-        pushToast({
-          id: `archive:${context.companyId}:${id}`,
-          dedupe: false,
-          title: "Task archived",
-          body: issueById.get(id)?.identifier ?? id,
-          tone: "success",
-          ttlMs: 8000,
-          action: {
-            label: "Undo",
-            onClick: () => {
-              if (account.isCurrentAccount()) unarchiveIssueMutation.mutate(id);
-            },
-          },
-        });
-      }
     },
   });
 
@@ -2378,14 +2361,16 @@ function StreamlinedInbox({
   }, [flatNavItems, selectedIndex]);
 
   useEffect(() => {
-    setUndoableArchiveIssueIds((prev) =>
-      prev.filter((issueId) => guardedArchiveIssueIds.has(issueId) || unarchivingIssueIds.has(issueId)),
-    );
+    setUndoableArchiveIssueIds((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.filter((issueId) => guardedArchiveIssueIds.has(issueId) || unarchivingIssueIds.has(issueId));
+      return next.length === prev.length ? prev : next;
+    });
   }, [guardedArchiveIssueIds, unarchivingIssueIds]);
 
   useEffect(() => {
-    setUndoableArchiveIssueIds([]);
-    setUnarchivingIssueIds(new Set());
+    setUndoableArchiveIssueIds((prev) => (prev.length === 0 ? prev : []));
+    setUnarchivingIssueIds((prev) => (prev.size === 0 ? prev : new Set()));
   }, [selectedCompanyId]);
 
   // Use refs for keyboard handler to avoid stale closures
@@ -2645,7 +2630,8 @@ function StreamlinedInbox({
   }, [selectedIndex]);
 
   const hasRunFailures = failedRuns.length > 0;
-  const showCompanyAlerts = shouldShowCompanyAlerts(tab) && showAlertsCategory;
+  const showCompanyAlerts = shouldShowCompanyAlerts(tab) && showAlertsCategory
+    && countActiveIssueFilters(issueFilters) === 0;
   const showAggregateAgentError =
     showCompanyAlerts &&
     !!dashboard &&
@@ -2674,11 +2660,23 @@ function StreamlinedInbox({
     showWorkItemsSection ? "work_items" : null,
   ].filter((key): key is SectionKey => key !== null);
 
-  // Workspace names change what rows show (grouping, the Workspace column) or which rows match a
-  // search, so wait for them only then; otherwise rows reveal without the workspace read.
-  const workspaceDataAffectsRows = groupBy === "workspace"
-    || (visibleIssueColumnSet.has("workspace") && availableIssueColumnSet.has("workspace"))
-    || normalizedSearchQuery.length > 0;
+  const {
+    settingsAffectRows,
+    workspaceDataAffectsRows,
+    projectsAffectRows,
+    agentsAffectRows,
+    dismissalsAffectRows,
+  } = resolveInboxOptionalRevealBlockers({
+    tab,
+    groupBy,
+    visibleColumns: visibleIssueColumnSet,
+    availableColumns: availableIssueColumnSet,
+    hasSearchQuery: normalizedSearchQuery.length > 0,
+    hasExternalObjectFilter: issueFilters.externalObjectStatuses.length > 0,
+    approvalCount: candidateApprovalsForTabCount,
+    joinRequestCount: candidateJoinRequestsForTabCount,
+    failedRunCount: candidateFailedRunsForTabCount,
+  });
   // Approvals and join requests sort in among task rows by time, so a late arrival would push
   // rows down. Wait for their first bounded attempt only; a failure or timeout reveals rows.
   const approvalsAffectRows = tab !== "blocked" && (tab !== "all" || showApprovalsCategory);
@@ -2691,7 +2689,11 @@ function StreamlinedInbox({
   const isMembersFirstAttemptPending = isMembersLoading && membersFailureCount === 0;
   const initialSourcesSettled =
     ![sourceSearchView, mineIssuesView, touchedIssuesView].some(view => view.kind === "reconnecting") &&
-    !isSourceSearchLoading && !isSessionLoading && !isSettingsLoading && !isDismissalsLoading && !isAgentsLoading && !isProjectsLoading &&
+    !isSourceSearchLoading && !isSessionLoading &&
+    !(settingsAffectRows && isSettingsLoading) &&
+    !(dismissalsAffectRows && isDismissalsLoading) &&
+    !(agentsAffectRows && isAgentsLoading) &&
+    !(projectsAffectRows && isProjectsLoading) &&
     !(userLabelsAffectRows && isMembersFirstAttemptPending) &&
     // Previous summaries stand in while a new id set loads; they may lack the new view's workspaces.
     !(workspaceDataAffectsRows && workspaceLookupEnabled && (isWorkspacesLoading || isWorkspacesPlaceholder)) &&
@@ -2728,23 +2730,41 @@ function StreamlinedInbox({
   };
 
   const revealScope = JSON.stringify([currentUserId, selectedCompanyId, tab, normalizedSearchQuery, issueFilters]);
-  const [revealedScope, setRevealedScope] = useState<string | null>(null);
+  const [revealedScope, setRevealedScope] = useState<string | null>(() =>
+    initialSourcesSettled && !listError ? revealScope : null,
+  );
   useEffect(() => {
-    if (initialSourcesSettled && !listError) setRevealedScope(revealScope);
+    if (initialSourcesSettled && !listError) {
+      setRevealedScope((current) => (current === revealScope ? current : revealScope));
+    }
   }, [initialSourcesSettled, listError, revealScope]);
   const allLoaded = initialSourcesSettled || revealedScope === revealScope;
+  // Primary task/inbox content is loaded once rows (or empty/error state) render;
+  // do not hold page.load open on sidebar attention/summary, row-detail enrichment,
+  // or background warmups. BlockedInboxView declares its own content gate.
+  usePageContentReady(!selectedCompanyId || allLoaded || Boolean(listError), null, { enabled: tab !== "blocked" });
   useWarmTaskDetailCode(allLoaded && !listError && tab !== "blocked" && showWorkItemsSection);
   // Preload the chat of the top visible tasks, in display order, so opening
   // one renders its latest messages and composer from cache.
   // The walk stops at the preload limit, whatever the size of the Inbox.
-  const preloadTaskRefs = useMemo(() => topTaskRefs(flatNavItems, inboxNavEntryTask), [flatNavItems]);
-  usePreloadTaskChats(selectedCompanyId, preloadTaskRefs, allLoaded && !listError && showWorkItemsSection);
+  const preloadTaskTargets = useMemo(() => topTaskTargets(flatNavItems, inboxNavEntryTask), [flatNavItems]);
+  usePreloadTaskChats(selectedCompanyId, preloadTaskTargets, allLoaded && !listError && showWorkItemsSection);
 
   const showSeparatorBefore = (key: SectionKey) => visibleSections.indexOf(key) > 0;
+  const rowDetailsSignature = useMemo(
+    () =>
+      groupedSections
+        .map(
+          (group) =>
+            `${group.key}:${group.displayItems.map(getInboxWorkItemKey).join(",")}:${[...group.childrenByIssueId.values()].flat().map((issue) => issue.id).join(",")}`,
+        )
+        .join("|")
+      + `:${[...collapsedInboxParents].join(",")}:${[...collapsedGroupKeys].join(",")}`,
+    [groupedSections, collapsedInboxParents, collapsedGroupKeys],
+  );
   const { enrichIssueRow, error: rowDetailsError, retry: retryRowDetails } = useIssueRowDetails(
     selectedCompanyId, listRef,
-    groupedSections.map((group) => group.key + ":" + group.displayItems.map(getInboxWorkItemKey).join(",") + ":" + [...group.childrenByIssueId.values()].flat().map((issue) => issue.id).join(",")).join("|")
-      + ":" + [...collapsedInboxParents].join(",") + ":" + [...collapsedGroupKeys].join(","),
+    rowDetailsSignature,
     allLoaded && !listError && tab !== "blocked",
     issues,
   );
@@ -2761,7 +2781,7 @@ function StreamlinedInbox({
   const activeIssueFilterCount = countActiveIssueFilters(issueFilters, true);
   const activeInboxScopeFilterCount = tab === "all"
     ? Number(allCategoryFilter !== "everything")
-      + Number(showApprovalsCategory && allApprovalFilter !== "all")
+      + Number(showApprovalsCategory && allApprovalFilter !== "actionable")
     : 0;
   const activeFilterCount = activeIssueFilterCount + activeInboxScopeFilterCount;
   const showGeneralIssueToolbarControls = tab !== "blocked";
@@ -2789,6 +2809,8 @@ function StreamlinedInbox({
         context={toolbarContext ?? (
           <Tabs value={tab} onValueChange={(value) => navigate(`/inbox/${value}`)}>
             <PageTabBar
+              value={tab}
+              onValueChange={(value) => navigate(`/inbox/${value}`)}
               items={[
                 { value: "mine", label: "Mine" },
                 { value: "recent", label: "Recent" },
@@ -2840,7 +2862,7 @@ function StreamlinedInbox({
                 agents={agents}
                 creators={creatorOptions}
                 projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
-                labels={labels?.map((label) => ({ id: label.id, name: label.name, color: label.color }))}
+                labels={labels}
                 currentUserId={currentUserId}
                 enableExternalObjectFilters={externalObjectsEnabled}
                 enableAgentCreatedVisibilityFilter
@@ -2932,7 +2954,7 @@ function StreamlinedInbox({
                 type="button"
                 variant="outline"
                 size="icon"
-                className={cn("hidden h-8 w-8 shrink-0 sm:inline-flex", nestingEnabled && "bg-accent")}
+                className={cn("inline-flex h-8 w-8 shrink-0", nestingEnabled && "bg-accent")}
                 onClick={toggleNesting}
                 title={nestingEnabled ? "Disable parent-child nesting" : "Enable parent-child nesting"}
               >
@@ -2945,7 +2967,7 @@ function StreamlinedInbox({
                 agents={agents}
                 creators={creatorOptions}
                 projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
-                labels={labels?.map((label) => ({ id: label.id, name: label.name, color: label.color }))}
+                labels={labels}
                 currentUserId={currentUserId}
                 enableExternalObjectFilters={externalObjectsEnabled}
                 enableAgentCreatedVisibilityFilter
@@ -2962,7 +2984,7 @@ function StreamlinedInbox({
                     updateFilterPreferences((previous) => ({
                       ...previous,
                       allCategoryFilter: "everything",
-                      allApprovalFilter: "all",
+                      allApprovalFilter: "actionable",
                     }));
                   },
                 } : undefined}
@@ -3078,6 +3100,7 @@ function StreamlinedInbox({
 
       {tab === "blocked" ? (
         <div className="-mx-2 sm:mx-0">
+        <Suspense fallback={<PageSkeleton variant="inbox" />}>
         <BlockedInboxView
           companyId={selectedCompanyId!}
           searchQuery={searchQuery}
@@ -3096,6 +3119,7 @@ function StreamlinedInbox({
           showUpdatedColumn={visibleIssueColumnSet.has("updated") && availableIssueColumnSet.has("updated")}
           presentation={streamlinedUiEnabled ? "task" : "legacy"}
         />
+        </Suspense>
         </div>
       ) : null}
 
@@ -3232,7 +3256,8 @@ function StreamlinedInbox({
                               <button
                                 type="button"
                                 data-slot="icon-button"
-                                className="hidden w-4 shrink-0 items-center justify-center sm:inline-flex"
+                                className="inline-flex w-4 shrink-0 items-center justify-center"
+                                aria-label={isExpanded ? "Collapse sub-tasks" : "Expand sub-tasks"}
                                 onClick={(event) => {
                                   event.preventDefault();
                                   event.stopPropagation();
@@ -3242,7 +3267,7 @@ function StreamlinedInbox({
                                 <ChevronRight className={cn("h-3.5 w-3.5 transition-transform", isExpanded && "rotate-90")} />
                               </button>
                             ) : (
-                              <span className="hidden w-4 shrink-0 sm:block" />
+                              <span className="block w-4 shrink-0" />
                             )
                           ) : null}
                           <InboxIssueMetaLeading
@@ -3299,8 +3324,8 @@ function StreamlinedInbox({
                               defaultProjectWorkspaceIdByProjectId,
                             })}
                             assigneeName={agentName(issue.assigneeAgentId)}
-                            assigneeAgent={agents?.find((agent) => agent.id === issue.assigneeAgentId)}
-                            creatorAgent={agents?.find((agent) => agent.id === issue.createdByAgentId)}
+                            assigneeAgent={issue.assigneeAgentId ? agentRecordById.get(issue.assigneeAgentId) : undefined}
+                            creatorAgent={issue.createdByAgentId ? agentRecordById.get(issue.createdByAgentId) : undefined}
                             assigneeUserName={
                               formatAssigneeUserLabel(issue.assigneeUserId, currentUserId, companyUserLabelMap)
                               ?? assigneeUserProfile?.label
@@ -3431,7 +3456,7 @@ function StreamlinedInbox({
                         >
                           <span className="h-px min-w-0 flex-1 bg-border/80" aria-hidden="true" data-date-group-rule="" />
                           <span
-                            className="shrink-0 text-(length:--text-nano) font-medium uppercase tracking-wider text-muted-foreground/70"
+                            className={`shrink-0 text-(length:--text-nano) font-medium uppercase tracking-wider ${uiStyle("text-muted-foreground/70", "text-muted-foreground")}`}
                             data-date-group-label=""
                           >
                             {dateGroupLabel}
@@ -3444,7 +3469,7 @@ function StreamlinedInbox({
                         <div key={`earlier-divider-${group.key}-${index}`} className="my-2 flex items-center gap-3 px-4">
                           <div className="flex-1 border-t border-border" />
                           <span
-                            className="shrink-0 text-(length:--text-micro) font-medium uppercase tracking-wider text-muted-foreground/70"
+                            className={`shrink-0 text-(length:--text-micro) font-medium uppercase tracking-wider ${uiStyle("text-muted-foreground/70", "text-muted-foreground")}`}
                             data-date-group-label=""
                           >
                             Earlier
@@ -3657,6 +3682,12 @@ function StreamlinedInbox({
         </>
       )}
 
+      {tab !== "blocked" && allLoaded && !listError && (tab !== "all" || showTouchedCategory) && (
+        <TaskListPagination hasMore={taskPages.hasMore} isLoadingMore={taskPages.isLoadingMore}
+          error={taskPages.loadMoreError} loadMore={taskPages.loadMore}
+          autoLoad={!normalizedSearchQuery && activeIssueFilterCount === 0} />
+      )}
+
       {allLoaded && !listError && showAlertsSection && (
         <>
           {showSeparatorBefore("alerts") && <Separator />}
@@ -3671,7 +3702,7 @@ function StreamlinedInbox({
                     to="/agents"
                     className="flex flex-1 cursor-pointer items-center gap-3 no-underline text-inherit"
                   >
-                    <AlertTriangle className="h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
+                    <AlertTriangle className={uiStyle("h-4 w-4 shrink-0 text-red-600 dark:text-red-400", "h-4 w-4 shrink-0 text-destructive")} />
                     <span className="text-sm">
                       <span className="font-medium">{dashboard!.agents.error}</span>{" "}
                       {dashboard!.agents.error === 1 ? "agent has" : "agents have"} errors
@@ -3693,7 +3724,7 @@ function StreamlinedInbox({
                     to="/costs"
                     className="flex flex-1 cursor-pointer items-center gap-3 no-underline text-inherit"
                   >
-                    <AlertTriangle className="h-4 w-4 shrink-0 text-yellow-400" />
+                    <AlertTriangle className={uiStyle("h-4 w-4 shrink-0 text-yellow-400", "h-4 w-4 shrink-0 text-warning")} />
                     <span className="text-sm">
                       Budget at{" "}
                       <span className="font-medium">{dashboard!.costs.monthUtilizationPercent}%</span>{" "}

@@ -38,14 +38,14 @@ export function failureOwnsBlock(holds: BlockFacts["holds"], issue: BlockFacts["
 
 /** Holds the disposition pass (unresolvedExecutionDispositions) handles itself, whatever their age. */
 export function liveDispositionHoldSql() {
-  return and(inArray(issueRecoveryActions.status, ["active", "escalated"]), eq(issueRecoveryActions.kind, "active_run_watchdog"))!;
+  return and(sql`${issueRecoveryActions.status} in ('active', 'escalated')`, eq(issueRecoveryActions.kind, "active_run_watchdog"))!;
 }
 
-const cancelledAtDispatch = (alias: "newer" | "held") => sql.raw(`coalesce(${alias}.status = 'cancelled' and ${alias}.started_at is null
+export const cancelledAtDispatch = (alias: "newer" | "held") => sql.raw(`coalesce(${alias}.status = 'cancelled' and ${alias}.started_at is null
   and ${alias}.error_code = 'execution_reconciliation_required', false)`);
 // The issue id is a uuid (a column or a task's id), so each link is compared on
 // its own indexed column; a cast of the column would scan every run's context.
-const runOfTask = (alias: "newer" | "held", issueId: SQL) => sql`(${sql.raw(alias)}.native_issue_id = ${issueId}::uuid
+export const runOfTask = (alias: "newer" | "held", issueId: SQL) => sql`(${sql.raw(alias)}.native_issue_id = ${issueId}::uuid
   or ${sql.raw(alias)}.issue_id = ${issueId}::uuid or ${sql.raw(alias)}.context_snapshot->>'issueId' = ${issueId}::text)`;
 
 const sqlList = (values: readonly string[]) => sql.join(values.map(value => sql`${value}`), sql`, `);
@@ -144,9 +144,9 @@ export function heldExecutionWhere(options: { includeActive?: boolean } = {}) {
       sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId') is not null`,
       or(
         sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
-        and(inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        and(sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
           sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('complete', 'exhausted')`),
-        options.includeActive ? and(inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        options.includeActive ? and(sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
           eq(issueRecoveryActions.kind, "active_run_watchdog")) : undefined,
         // Saved-work recovery still under way: checked so its bound is reached
         // (exact recovery keeps its first chance inside the fallback).

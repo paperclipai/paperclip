@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useState, type ReactNode } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Loader2, RotateCcw, Undo2 } from "lucide-react";
@@ -117,7 +118,7 @@ export function StalledReviewActions({
       type="button"
       variant="outline"
       size="sm"
-      className={card ? undefined : "w-full border-amber-400/70 text-amber-900 hover:bg-amber-100 dark:border-amber-500/50 dark:text-amber-100 dark:hover:bg-amber-500/15 sm:w-auto sm:flex-1 @xl:flex-none"}
+      className={card ? undefined : `w-full ${uiStyle("border-amber-400/70 text-amber-900 hover:bg-amber-100 dark:border-amber-500/50 dark:text-amber-100 dark:hover:bg-amber-500/15", "border-warning/50 text-warning hover:bg-warning/15")} sm:w-auto sm:flex-1 @xl:flex-none`}
       disabled={pending || noteEmpty}
       title={noteEmpty ? "Add a note to request changes" : undefined}
       onClick={() => decide.mutate("request_changes")}

@@ -1,3 +1,4 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { SkillsPageNavigation } from "@/components/skill-studio/SkillsNavigationTabs";
 import { interactionReadinessRefetchInterval } from "@/lib/issue-thread-interactions";
 import { SkillBinaryFile } from "../components/SkillBinaryFile";
@@ -52,6 +53,7 @@ import {
 } from "@/components/SearchableSelect";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
+import { trackSkillsSurfaceViewed } from "../lib/analytics/skills-analytics";
 import { useOptionalToastActions } from "../context/ToastContext";
 import { classifySkillDenial } from "@/lib/skill-policy-denial";
 import { agentsApi } from "@/api/agents";
@@ -89,6 +91,7 @@ import {
   ResizablePanelGroup,
 } from "@/components/ui/resizable-panels";
 import { Button } from "@/components/ui/button";
+import { ColorSwatch } from "@/components/ui/color-swatch";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -180,8 +183,9 @@ import {
   type SavedInputDraftState,
 } from "@/lib/skill-studio";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
-const PANE_STORAGE_KEY = "skillStudio.paneSizes";
+const PANE_STORAGE_KEY = DEVICE_STORAGE_KEYS.skillStudioPaneSizes;
 const RUN_TEMPLATE_STORAGE_KEY_PREFIX = "skillStudio.runTemplate";
 const MOBILE_BREAKPOINT = 900;
 const POLL_MS = 2000;
@@ -215,7 +219,7 @@ function useMutationErrorToast() {
 }
 
 // ---------------------------------------------------------------------------
-// Pane-size persistence (contract: persist per user `skillStudio.paneSizes`)
+// Pane-size persistence (contract: persist per user under DEVICE_STORAGE_KEYS.skillStudioPaneSizes)
 // ---------------------------------------------------------------------------
 
 type PaneLayout = { skill: number; input: number; runs: number };
@@ -284,6 +288,9 @@ export function SkillStudio() {
   const navigate = useNavigate();
   const companyId = selectedCompanyId ?? "";
   const isCreateMode = location.pathname.replace(/\/+$/, "").endsWith("/skills/studio/new");
+  useEffect(() => {
+    trackSkillsSurfaceViewed({ surface: "studio" });
+  }, [isCreateMode, Boolean(skillId)]);
   const forkFromSkillId = isCreateMode ? searchParams.get("forkFrom")?.trim() || null : null;
   // New skills created from a folder context (e.g. My Skills) carry their
   // destination folder through this query param; without it the created skill
@@ -632,16 +639,13 @@ function StudioNewSkillPanel({
           <Label>Color</Label>
           <div className="flex flex-wrap items-center gap-2">
             {SKILL_CREATE_ACCENTS.map((color) => (
-              <button
+              <ColorSwatch
+                variant="skill"
                 key={color}
-                type="button"
-                onClick={() => patchDraft({ color })}
-                className={cn(
-                  "h-7 w-7 rounded-md border",
-                  draft.color === color ? "border-foreground" : "border-border",
-                )}
-                style={{ backgroundColor: color }}
-                aria-label={`Use ${color}`}
+                color={color}
+                selected={draft.color === color}
+                label={`Use ${color}`}
+                onSelect={() => patchDraft({ color })}
               />
             ))}
             <Input
@@ -1249,13 +1253,14 @@ function SkillSwitcher({
       loading={loading}
       loadingMessage="Loading skills..."
       placeholder={emptyLabel}
+      triggerAriaLabel={uiRefresh ? (skill?.name ?? emptyLabel) : undefined}
       searchPlaceholder="Search skills..."
       emptyMessage="No matching skills."
       onValueChange={(value) => {
         if (value !== skill?.id) onSelectSkill(value);
       }}
-      triggerClassName="h-8 w-64 border-0 bg-transparent px-0 text-base font-semibold shadow-none hover:bg-accent md:w-80"
-      contentClassName="w-80"
+      triggerClassName="h-8 w-64 max-w-full border-0 bg-transparent px-0 text-base font-semibold shadow-none hover:bg-accent md:w-80"
+      contentClassName="w-80 max-w-(--sz-calc-4)"
       contentWidth="auto"
       renderValue={(option) => option?.label ?? skill?.name ?? emptyLabel}
       renderOption={(option, { selected }) => (
@@ -1521,7 +1526,7 @@ function SkillPane({
         ) : null}
         {dirty && !readOnly ? (
           <div className="flex items-start gap-2 border-b border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+            <AlertTriangle className={uiStyle("mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500", "mt-0.5 h-3.5 w-3.5 shrink-0 text-warning")} />
             <span>Unsaved edits live only in this Studio session. Save to create the next version before running tests or switching files.</span>
           </div>
         ) : null}
@@ -1546,7 +1551,7 @@ function SkillPane({
         <SkillSourceProvenance skill={skill} />
         {readOnly && (
           <div className="flex items-start gap-3 border-b border-border bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
-            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+            <AlertTriangle className={uiStyle("mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500", "mt-0.5 h-3.5 w-3.5 shrink-0 text-warning")} />
             <div className="min-w-0 flex-1">
               <p>
                 {skill.metadata?.skillSourceId ? "This skill is synced from GitHub and is read-only." : skill.editableReason ?? "This skill is read-only because it comes from an external source."}
@@ -3058,7 +3063,7 @@ function AgentPicker({
                     <span
                       className={cn(
                         "h-2 w-2 rounded-full",
-                        selectable ? "bg-green-500" : "bg-orange-400",
+                        selectable ? uiStyle("bg-green-500", "bg-success") : uiStyle("bg-orange-400", "bg-warning"),
                       )}
                       aria-hidden
                     />
@@ -3362,7 +3367,7 @@ function RunDocumentsSection({ documents }: { documents: IssueDocument[] }) {
       <div className="flex items-center gap-2">
         <FileText className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
         <h3 className="text-sm font-medium text-muted-foreground">Documents</h3>
-        <span className="text-xs text-muted-foreground">{documents.length}</span>
+        <span className="count-badge text-xs text-muted-foreground">{documents.length}</span>
       </div>
       <div className="space-y-2">
         {documents.map((document) => (
@@ -3617,8 +3622,8 @@ function VersionHistorySheet({
                     key={i}
                     className={cn(
                       "whitespace-pre-wrap",
-                      row.kind === "added" && "bg-green-500/10 text-green-700 dark:text-green-300",
-                      row.kind === "removed" && "bg-red-500/10 text-red-700 dark:text-red-300",
+                      row.kind === "added" && uiStyle("bg-green-500/10 text-green-700 dark:text-green-300", "bg-success-surface text-success"),
+                      row.kind === "removed" && uiStyle("bg-red-500/10 text-red-700 dark:text-red-300", "bg-danger-surface text-destructive"),
                     )}
                   >
                     {row.kind === "added" ? "+" : row.kind === "removed" ? "-" : " "}

@@ -3,12 +3,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BrowserAnalyticsConfig } from "@paperclipai/shared";
 import {
+  areFeatureFlagsLoaded,
   buildPostHogInitOptions,
   cancelPendingProductAnalytics,
+  captureProductAnalyticsEvent,
+  getFeatureFlag,
+  getFeatureFlagPayload,
+  REFRESH_SESSION_REPLAY_EVENT,
+  refreshSessionReplay,
   resetProductAnalyticsForTest,
   scrubCapturedEvent,
   setProductAnalyticsUser,
   startProductAnalytics,
+  type FeatureFlagValue,
   type ProductAnalyticsClient,
 } from "./product-analytics";
 
@@ -119,6 +126,42 @@ describe("product analytics", () => {
     expect(client.identify).toHaveBeenLastCalledWith("user-2", {});
   });
 
+  it("binds queued first displays to the original identity and honors consent and reload receipts", async () => {
+    const capture = vi.fn();
+    const optedOut = vi.fn(() => false);
+    Object.assign(client, { capture, has_opted_out_capturing: optedOut });
+    const scope = { userId: "owner", onceKey: "fixture:first-display" };
+    const send = () => captureProductAnalyticsEvent("display", {}, scope);
+    const start = async (userId: string) => {
+      setProductAnalyticsUser({ id: userId, email: null, name: null });
+      startProductAnalytics(config, { load, schedule });
+      scheduled!();
+      await flush();
+    };
+    try {
+      send();
+      await start("other");
+      expect(capture).not.toHaveBeenCalled();
+      setProductAnalyticsUser({ id: "owner", email: null, name: null });
+      localStorage.setItem("paperclip.analyticsConsent", "denied");
+      send();
+      localStorage.removeItem("paperclip.analyticsConsent");
+      optedOut.mockReturnValue(true);
+      send();
+      expect(capture).not.toHaveBeenCalled();
+      optedOut.mockReturnValue(false);
+      send();
+      send();
+      resetProductAnalyticsForTest();
+      await start("owner");
+      send();
+      expect(capture).toHaveBeenCalledTimes(1);
+    } finally {
+      localStorage.removeItem(scope.onceKey);
+      localStorage.removeItem("paperclip.analyticsConsent");
+    }
+  });
+
   it("does not reset an anonymous visitor", async () => {
     startProductAnalytics(config, { load, schedule });
     scheduled!();
@@ -132,6 +175,9 @@ describe("product analytics", () => {
     expect(options).toMatchObject({
       api_host: "/_ph",
       ui_host: "https://us.posthog.com",
+      persistence: "localStorage",
+      cross_subdomain_cookie: false,
+      secure_cookie: true,
       person_profiles: "identified_only",
       capture_pageview: "history_change",
       capture_pageleave: true,
@@ -144,9 +190,10 @@ describe("product analytics", () => {
       tracing_headers: ["acme.paperclip.app"],
       session_recording: { maskAllInputs: true, blockClass: "ph-no-capture" },
     });
-    // Replay masks text only inside customer content, secrets and editable content.
-    expect(options.session_recording?.maskTextSelector).toBe(".ph-mask, .ph-sensitive, .ph-no-capture, [contenteditable]:not([contenteditable=\"false\"])");
-    expect(options.session_recording).not.toHaveProperty("maskTextFn");
+    // Replay masks text only inside customer content, secrets, editable content
+    // and work content; maskTextFn shows work content when the page allows it.
+    expect(options.session_recording?.maskTextSelector).toBe(".ph-mask, .ph-sensitive, .ph-no-capture, [contenteditable]:not([contenteditable=\"false\"]), .ph-work-content");
+    expect(options.session_recording?.maskTextFn).toBeTypeOf("function");
     expect(options.session_recording?.maskAttributeFn).toBeTypeOf("function");
     expect(options).toMatchObject({ disable_surveys: true, disable_product_tours: true, disable_web_experiments: true, disable_conversations: true });
     expect(buildPostHogInitOptions({ ...config, replayEnabled: false }, "x").disable_session_recording).toBe(true);
@@ -216,5 +263,102 @@ describe("product analytics", () => {
       { email: "alex@example.com", name: "Alex" },
       { cloud_trial_inference_cohort: "treatment" },
     );
+  });
+
+  it("registers multi-variant onboarding-flow super properties and initial_onboarding_variant on identify", async () => {
+    const variantConfig = {
+      ...config,
+      cloudTrialInferenceEnabled: true,
+      onboardingVariant: "free_inference_1",
+    } as BrowserAnalyticsConfig;
+    setProductAnalyticsUser({ id: "user-10", email: "sam@example.com", name: "Sam" });
+    startProductAnalytics(variantConfig, { load, schedule });
+    scheduled!();
+    await flush();
+
+    expect(client.register).toHaveBeenCalledWith({
+      deployment_source: "cloud",
+      environment: "staging",
+      cloud_trial_inference_enabled: true,
+      "$feature/cloud-trial-inference": "treatment",
+      onboarding_variant: "free_inference_1",
+      "$feature/onboarding-flow": "free_inference_1",
+    });
+    expect(client.identify).toHaveBeenCalledWith(
+      "user-10",
+      { email: "sam@example.com", name: "Sam" },
+      {
+        cloud_trial_inference_cohort: "treatment",
+        initial_onboarding_variant: "free_inference_1",
+      },
+    );
+  });
+
+  it("reads feature flags and payloads once onFeatureFlags fires and returns undefined when uninitialized", async () => {
+    let onFlags: ((keys: string[], variants: Record<string, FeatureFlagValue>) => void) | null = null;
+    const getFlag = vi.fn((key: string) => (key === "board-exp" ? "v2" : undefined));
+    const getPayload = vi.fn((key: string) => (key === "board-exp" ? { label: "New" } : undefined));
+    Object.assign(client, {
+      onFeatureFlags: (cb: (keys: string[], variants: Record<string, FeatureFlagValue>) => void) => {
+        onFlags = cb;
+      },
+      getFeatureFlag: getFlag,
+      getFeatureFlagPayload: getPayload,
+    });
+
+    expect(areFeatureFlagsLoaded()).toBe(false);
+    expect(getFeatureFlag("board-exp")).toBeUndefined();
+
+    startProductAnalytics(config, { load, schedule });
+    scheduled!();
+    await flush();
+    expect(areFeatureFlagsLoaded()).toBe(false);
+
+    onFlags!(["board-exp"], { "board-exp": "v2" });
+    expect(areFeatureFlagsLoaded()).toBe(true);
+    expect(getFeatureFlag("board-exp", { sendEvent: false })).toBe("v2");
+    expect(getFlag).toHaveBeenCalledWith("board-exp", { send_event: false });
+    expect(getFeatureFlagPayload("board-exp")).toEqual({ label: "New" });
+  });
+
+  it("restarts active session recording and notifies plugin-analytics on refreshSessionReplay", async () => {
+    const events: string[] = [];
+    const onRefresh = (event: Event) => events.push(event.type);
+    window.addEventListener(REFRESH_SESSION_REPLAY_EVENT, onRefresh);
+    try {
+      // Dispatches the refresh custom event even when Core analytics is inactive
+      // (Cloud Phase 2/3 plugin-analytics owns the PostHog client).
+      refreshSessionReplay();
+      expect(events).toEqual(["paperclip:refresh-session-replay"]);
+
+      const stopSessionRecording = vi.fn();
+      const startSessionRecording = vi.fn();
+      Object.assign(client, { stopSessionRecording, startSessionRecording });
+      startProductAnalytics(config, { load, schedule });
+      scheduled!();
+      await flush();
+
+      refreshSessionReplay();
+      expect(stopSessionRecording).toHaveBeenCalledTimes(1);
+      expect(startSessionRecording).toHaveBeenCalledTimes(1);
+      expect(events).toEqual([
+        "paperclip:refresh-session-replay",
+        "paperclip:refresh-session-replay",
+      ]);
+
+      // A throwing window listener on the refresh event is isolated so Core recording still restarts.
+      const faultyWindowListener = () => {
+        throw new Error("plugin window listener boom");
+      };
+      vi.spyOn(window, "dispatchEvent").mockImplementationOnce(() => {
+        faultyWindowListener();
+        return true;
+      });
+      expect(() => refreshSessionReplay()).not.toThrow();
+      expect(stopSessionRecording).toHaveBeenCalledTimes(2);
+      expect(startSessionRecording).toHaveBeenCalledTimes(2);
+    } finally {
+      window.removeEventListener(REFRESH_SESSION_REPLAY_EVENT, onRefresh);
+    }
   });
 });

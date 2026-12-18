@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import {
   useEffect,
@@ -51,7 +52,7 @@ const BOARD_CHAT_MARKDOWN_CLASS =
   "max-w-full overflow-visible [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto";
 
 const boardChatBubbleShell =
-  "min-w-0 max-w-(--pct-85) break-words px-3 py-2 text-sm overflow-x-auto overflow-y-visible";
+  `min-w-0 max-w-(--pct-85) break-words ${uiStyle("px-3 py-2 text-sm", "px-3.5 py-2 text-copy")} overflow-x-auto overflow-y-visible`;
 
 /** First-letter(s) fallback for an agent with no icon. */
 function agentInitials(name: string): string {
@@ -74,7 +75,7 @@ function TypingBubble() {
       <div
         className={cn(
           boardChatBubbleShell,
-          "bg-card border border-border text-foreground [border-radius:14px_14px_14px_4px]",
+          `bg-card border border-border text-foreground ${uiStyle("[border-radius:14px_14px_14px_4px]", "rounded-2xl rounded-bl-tail")}`,
         )}
       >
         <span className="typing-dots" aria-label="typing">
@@ -297,7 +298,7 @@ export function BoardChat() {
       return;
     }
     const boardIssue = issues.find(
-      (i) => i.title === "Board Operations" && i.status !== "done" && i.status !== "cancelled",
+      (i) => (i.title === "Conference Room Operations" || i.title === "Board Operations") && i.status !== "done" && i.status !== "cancelled",
     );
     setBoardIssueId(boardIssue?.id ?? null);
   }, [issues]);
@@ -560,7 +561,7 @@ export function BoardChat() {
         clearTimeout(fetchTimeout);
 
         if (!res.ok || !res.body) {
-          throw new Error("Board chat stream not available");
+          throw new Error("Conference Room stream not available");
         }
 
         setStatusText("Thinking...");
@@ -593,7 +594,7 @@ export function BoardChat() {
               } else if (event.type === "error") {
                 setErrorText(
                   event.message ||
-                    "The board assistant couldn't respond. Please try again.",
+                    "The Conference Room assistant couldn't respond. Please try again.",
                 );
                 setStatusText("");
               } else if (event.type === "done") {
@@ -618,10 +619,10 @@ export function BoardChat() {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(boardIssueId) });
         }
       } catch (err) {
-        console.error("Board chat error:", err);
+        console.error("Conference Room error:", err);
         setStatusText("");
         setErrorText(
-          "The board assistant is unavailable right now. Please try again in a moment.",
+          "The Conference Room assistant is unavailable right now. Please try again in a moment.",
         );
       } finally {
         setSending(false);
@@ -647,7 +648,7 @@ export function BoardChat() {
         <div className="text-center max-w-sm">
           <h2 className="text-lg font-semibold">No organization selected</h2>
           <p className="text-sm text-muted-foreground mt-2">
-            Select an organization to start chatting with your board concierge.
+            Select an organization to start chatting with the Conference Room assistant.
           </p>
         </div>
       </div>
@@ -767,7 +768,7 @@ export function BoardChat() {
                       <div
                         className={cn(
                           boardChatBubbleShell,
-                          "bg-card border border-border text-foreground [border-radius:14px_14px_14px_4px]",
+                          `bg-card border border-border text-foreground ${uiStyle("[border-radius:14px_14px_14px_4px]", "rounded-2xl rounded-bl-tail")}`,
                         )}
                       >
                         <MarkdownBody className={BOARD_CHAT_MARKDOWN_CLASS}>{welcomeBody}</MarkdownBody>
@@ -803,7 +804,7 @@ export function BoardChat() {
                       <div
                         className={cn(
                           boardChatBubbleShell,
-                          "bg-blue-600 text-white [border-radius:14px_14px_4px_14px]",
+                          uiStyle("bg-blue-600 text-white [border-radius:14px_14px_4px_14px]", "bg-(--liveness-blue) text-white rounded-2xl rounded-br-tail"),
                         )}
                       >
                         {comment.body ?? ""}
@@ -824,7 +825,7 @@ export function BoardChat() {
                     <div
                       className={cn(
                         boardChatBubbleShell,
-                        "bg-card border border-border text-foreground [border-radius:14px_14px_14px_4px]",
+                        `bg-card border border-border text-foreground ${uiStyle("[border-radius:14px_14px_14px_4px]", "rounded-2xl rounded-bl-tail")}`,
                       )}
                     >
                       <MarkdownBody className={BOARD_CHAT_MARKDOWN_CLASS}>
@@ -858,7 +859,7 @@ export function BoardChat() {
                   <div
                     className={cn(
                       boardChatBubbleShell,
-                      "bg-blue-600 text-white [border-radius:14px_14px_4px_14px]",
+                      uiStyle("bg-blue-600 text-white [border-radius:14px_14px_4px_14px]", "bg-(--liveness-blue) text-white rounded-2xl rounded-br-tail"),
                     )}
                   >
                     {optimisticMessage}
@@ -875,7 +876,7 @@ export function BoardChat() {
                   <div
                     className={cn(
                       boardChatBubbleShell,
-                      "bg-card border border-border text-foreground [border-radius:14px_14px_14px_4px]",
+                      `bg-card border border-border text-foreground ${uiStyle("[border-radius:14px_14px_14px_4px]", "rounded-2xl rounded-bl-tail")}`,
                     )}
                   >
                     <MarkdownBody className={BOARD_CHAT_MARKDOWN_CLASS}>{streamingText}</MarkdownBody>
@@ -910,7 +911,7 @@ export function BoardChat() {
                   <div
                     className={cn(
                       boardChatBubbleShell,
-                      "bg-destructive/10 border border-destructive/30 text-destructive [border-radius:14px_14px_14px_4px]",
+                      `bg-destructive/10 border border-destructive/30 text-destructive ${uiStyle("[border-radius:14px_14px_14px_4px]", "rounded-2xl rounded-bl-tail")}`,
                     )}
                   >
                     {errorText}
@@ -969,7 +970,7 @@ export function BoardChat() {
         <div
           role="separator"
           aria-orientation="vertical"
-          aria-label="Resize board chat and agent feed"
+          aria-label="Resize Conference Room chat and agent feed"
           className="group relative hidden w-3 shrink-0 cursor-col-resize bg-background md:flex"
           onMouseDown={handleSplitDragStart}
         >

@@ -43,8 +43,11 @@ test("Docker Hub mirrors apply to both image builders without widening publicati
     assert.deepEqual(JSON.parse(mirrors), ["mirror.gcr.io"]);
     assert.doesNotMatch(config, /^\s*(?:http|insecure|ca|keypair)\s*=/m,
       "keep verified HTTPS and anonymous public-image pulls");
-    assert.doesNotMatch(builder, /driver-opts:|buildkitd-flags:|secrets\./,
-      "do not change bootstrap images, entitlements, or credentials");
+    const driverOpts = builder.match(/driver-opts: \|\n((?: {12,}[^\n]*(?:\n|$))+)/)?.[1]?.trim();
+    assert.equal(driverOpts, "image=mirror.gcr.io/moby/buildkit:buildx-stable-1",
+      "bootstrap BuildKit from mirror.gcr.io rather than hitting Docker Hub directly");
+    assert.doesNotMatch(builder, /buildkitd-flags:|secrets\./,
+      "do not change entitlements or credentials");
   }
 
   assert.match(docker, /platform: linux\/amd64/);
@@ -60,8 +63,23 @@ test("Docker Hub mirrors apply to both image builders without widening publicati
   assert.match(preview, /outputs: type=docker,dest=\$\{\{ runner\.temp \}\}\/preview-image\.tar/);
   assert.doesNotMatch(preview, /docker\/login-action|secrets\.|packages: write|id-token: write/);
   assert.match(releaseWorkflow, /publish_image_preview:\n[\s\S]*?needs: \[plan_preview, image_preview\]/);
-  assert.doesNotMatch(dockerWorkflow.split("  merge-and-push:\n")[1], /buildkitd-config-inline/,
-    "the registry-only manifest merge does not need a Docker Hub mirror");
+  const mergeAndPush = dockerWorkflow.split("  merge-and-push:\n")[1];
+  assert.doesNotMatch(mergeAndPush, /buildkitd-config-inline|docker\/setup-buildx-action/,
+    "the registry-only manifest merge does not need a BuildKit container or Docker Hub mirror");
+
+  const runnerImageWorkflow = readWorkflow("runner-image.yml");
+  const runnerImagePublish = runnerImageWorkflow.split("  publish:\n")[1].split("\n  cache:")[0];
+  assert.doesNotMatch(runnerImagePublish, /docker\/setup-buildx-action/,
+    "the registry-only Runner manifest publisher does not need a BuildKit container");
+  for (const wfName of ["docker.yml", "runner-image.yml", "docker-merge-group.yml", "docker-app-check.yml", "docker-runner-check.yml", "release.yml"]) {
+    const wf = readWorkflow(wfName);
+    const setupBuildxBlocks = [...wf.matchAll(/uses: docker\/setup-buildx-action@[^\n]+(?:\n {8,}[^\n]+)*/g)];
+    assert.ok(setupBuildxBlocks.length > 0, `${wfName} should keep mirror-backed BuildKit bootstrap on build jobs`);
+    for (const [block] of setupBuildxBlocks) {
+      assert.match(block, /image=mirror\.gcr\.io\/moby\/buildkit:buildx-stable-1/,
+        `${wfName} setup-buildx-action must bootstrap from mirror.gcr.io`);
+    }
+  }
 });
 
 test("source proof gates publication without occupying a publication runner", () => {
@@ -274,8 +292,9 @@ test("source proof requires every source check and does not wait on image public
   const readiness = readWorkflow("cloud-readiness.yml");
   const proof = readiness.split("  source_verified:\n")[1];
   assert.match(proof, /name: Cloud source verified v1/);
-  assert.match(proof, /needs: \[verify\]/);
+  assert.match(proof, /needs: \[admission, verify\]/);
   assert.match(proof, /node --test scripts\/cloud-source-verification.test.mjs/);
+  assert.match(proof, /packages\/paperclip-runner\/scripts\/render-runner-workflow-evalbook\.test\.mjs/);
   assert.match(proof, /SOURCE_SHA: \$\{\{ github\.sha \}\}/);
   assert.doesNotMatch(proof, /always\(\)|continue-on-error|needs:.*(?:image|artifacts)/);
   assert.doesNotMatch(readiness, /^  (?:image|artifacts|ready):/m);
@@ -379,7 +398,7 @@ test("published canaries are confirmed, tagged and onboarding-smoked outside the
   assert.match(smoke, /name: Smoke exact published canary through onboarding\n\s+env:\n\s+PAPERCLIP_CANARY_SMOKE_SERVER_LOG: \$\{\{ runner\.temp \}\}\/canary-onboarding-server\.log/);
   assert.match(smoke, /uses: actions\/upload-artifact@[0-9a-f]{40} # v7/);
   assert.match(smoke, /tests\/canary-onboarding\/playwright-report/);
-  assert.match(finalize, /NPM_PUBLISH_VERIFY_ATTEMPTS: "180"\n  NPM_PUBLISH_VERIFY_DELAY_SECONDS: "10"/);
+  assert.match(finalize, /NPM_PUBLISH_VERIFY_ATTEMPTS: "450"\n  NPM_PUBLISH_VERIFY_DELAY_SECONDS: "10"/);
 });
 
 test("canary smoke consumes its publisher's source-bound lockfile before frozen installation", () => {
@@ -539,18 +558,31 @@ test("release verify workflow covers the same split test surface as stable PR ve
   );
   assert.match(
     verifyWorkflow,
-    /runner_workflow_evals:[\s\S]*?Install dependencies\n\s+run: pnpm install --no-frozen-lockfile[\s\S]*?Run deterministic Runner workflow scorer tests/,
+    /runner_workflow_evals:[\s\S]*?uses: \.\/\.github\/actions\/setup-ci-dependencies[\s\S]*?Install dependencies\n\s+if: hashFiles\('\.github\/actions\/setup-ci-dependencies\/action\.yml'\) == ''\n\s+run: pnpm install --no-frozen-lockfile[\s\S]*?Run deterministic Runner workflow scorer tests/,
   );
   assert.match(verifyWorkflow, /pnpm test:runner-workflow-evals/);
 
   const buildJob = verifyWorkflow.match(/  build:\n[\s\S]*?(?=\n  [A-Za-z0-9_-]+:|$)/)?.[0] ?? "";
   assert.match(buildJob, /persist-credentials: false/);
   assert.doesNotMatch(buildJob, /cache: pnpm/);
+  assert.match(buildJob, /uses: \.\/\.github\/actions\/setup-ci-dependencies/);
+  assert.match(buildJob, /shared-key: release-runner-v2-/);
+  assert.match(buildJob, /save-if: false/);
+  assert.match(buildJob, /Restore the Runner release crate \(read only\)/);
+  assert.match(buildJob, /node scripts\/runner-release-crate-cache\.mjs mark-current/);
+  assert.ok(buildJob.indexOf("Restore the Runner release crate (read only)") < buildJob.indexOf("run: pnpm build"));
+
+  for (const jobName of ["general_tests", "serialized_tests", "runner_workflow_evals", "verify_paperclip_runner", "build"]) {
+    const jobBody = verifyWorkflow.match(new RegExp(`  ${jobName}:\\n[\\s\\S]*?(?=\\n  [A-Za-z0-9_-]+:|$)`))?.[0] ?? "";
+    assert.match(jobBody, /package-manager-cache: false/, `${jobName} should disable setup-node pnpm cache when using setup-ci-dependencies`);
+    assert.match(jobBody, /uses: \.\/\.github\/actions\/setup-ci-dependencies/, `${jobName} should restore materialized CI dependencies`);
+    assert.doesNotMatch(jobBody, /save-cache: true/, `${jobName} should stay read-only on the dependency cache (typecheck writes it)`);
+  }
 
   for (const group of ["general-server-without-chat-or-native-runner", "general-chat", "general-workspaces-a", "general-workspaces-b", "general-workspaces-c"]) {
     assert.match(verifyWorkflow, new RegExp(`group: ${group}`));
   }
-  for (const [group, count] of [["general-server-without-chat-or-native-runner", 10], ["general-chat", 3]]) {
+  for (const [group, count] of [["general-server-without-chat-or-native-runner", 24], ["general-chat", 3]]) {
     const rows = [...verifyWorkflow.matchAll(new RegExp(`group: ${group}\\n\\s+group_label: [^\\n]+\\n\\s+shard_index: (\\d+)\\n\\s+shard_count: (\\d+)`, "g"))];
     assert.deepEqual(rows.map((row) => [Number(row[1]), Number(row[2])]),
       Array.from({ length: count }, (_, index) => [index, count]));
@@ -563,7 +595,7 @@ test("release verify workflow covers the same split test surface as stable PR ve
   ];
   assert.deepEqual(
     serializedRows.map((row) => [Number(row[1]), Number(row[2]), row[3].trim()]),
-    Array.from({ length: 9 }, (_, index) => [index, 9, `${index + 1}/9`]),
+    Array.from({ length: 20 }, (_, index) => [index, 20, `${index + 1}/20`]),
   );
 
   // workspaces-a splits with Vitest native --shard in pr.yml; release
@@ -584,16 +616,28 @@ test("release verify workflow covers the same split test surface as stable PR ve
 test("release verification builds native test binaries in a required Rust-cached lane", () => {
   const workflow = readWorkflow("release-verify.yml");
   const runnerJob = workflow.match(/  verify_paperclip_runner:\n[\s\S]*?(?=\n  [A-Za-z0-9_-]+:|$)/)?.[0] ?? "";
-  assert.equal((runnerJob.match(/- lane: server-integration/g) ?? []).length, 1);
+  const integrationRows = [
+    ...runnerJob.matchAll(
+      /- lane: server-integration \((\d+)\/(\d+)\)\n\s+server_integration_shard_index: (\d+)\n\s+server_integration_shard_count: (\d+)/g,
+    ),
+  ];
+  assert.deepEqual(
+    integrationRows.map((row) => row.slice(1).map(Number)),
+    Array.from({ length: 8 }, (_, index) => [index + 1, 8, index, 8]),
+  );
   assert.doesNotMatch(runnerJob, /continue-on-error/);
   assert.match(runnerJob, /timeout-minutes: 20/);
   assert.match(runnerJob, /shared-key: release-runner-v2/);
   assert.match(runnerJob, /cache-workspace-crates: false/);
   assert.match(runnerJob, /cache-bin: false/);
   assert.match(runnerJob, /save-if: \$\{\{ matrix\.lane == 'rust'/);
-  assert.match(runnerJob, /Build native server test binaries\n\s+if: \$\{\{ matrix\.lane == 'server-integration' \}\}\n\s+timeout-minutes: 10/);
+  assert.match(runnerJob, /Restore the Runner debug crate for server integration \(read only\)/);
+  assert.match(runnerJob, /Restore the Runner release crate for server integration \(read only\)/);
+  assert.ok(runnerJob.indexOf("Restore the Runner debug crate for server integration (read only)") < runnerJob.indexOf("Build native server test binaries"));
+  assert.ok(runnerJob.indexOf("Restore the Runner release crate for server integration (read only)") < runnerJob.indexOf("Build native server test binaries"));
+  assert.match(runnerJob, /Build native server test binaries\n\s+if: \$\{\{ startsWith\(matrix\.lane, 'server-integration'\) \}\}\n\s+timeout-minutes: 10/);
   assert.match(runnerJob, /pnpm build:rust\n\s+cargo build --release --manifest-path runner\/Cargo\.toml --locked -p paperclip-runner-core --bin paperclip-runnerd --bin fake-codex-app-server/);
-  assert.match(runnerJob, /Run native server integration suites\n\s+if: \$\{\{ matrix\.lane == 'server-integration' \}\}\n\s+run: pnpm test:run:general -- --group general-server-native-runner/);
+  assert.match(runnerJob, /Run native server integration suites\n\s+if: \$\{\{ startsWith\(matrix\.lane, 'server-integration'\) \}\}\n\s+run: pnpm test:run:general -- --group general-server-native-runner --shard-index \$\{\{ matrix\.server_integration_shard_index \}\} --shard-count \$\{\{ matrix\.server_integration_shard_count \}\}/);
   assert.ok(runnerJob.indexOf("Cache Runner Rust dependencies") < runnerJob.indexOf("Build native server test binaries"));
   assert.ok(runnerJob.indexOf("Build native server test binaries") < runnerJob.indexOf("Run native server integration suites"));
 
@@ -601,7 +645,7 @@ test("release verification builds native test binaries in a required Rust-cached
   // await that result without an override that can certify a failed native lane.
   const cloud = readWorkflow("cloud-readiness.yml");
   assert.match(cloud, /verify:[\s\S]*?uses: \.\/\.github\/workflows\/release-verify\.yml/);
-  assert.match(cloud, /source_verified:[\s\S]*?needs: \[verify\]/);
+  assert.match(cloud, /source_verified:[\s\S]*?needs: \[admission, verify\]/);
   assert.doesNotMatch(cloud, /continue-on-error|always\(\)/);
 });
 
@@ -1810,4 +1854,39 @@ test("cancellation reaps a config process and its descendant that ignore SIGTERM
     assert.throws(() => process.kill(child.pid, 0), { code: "ESRCH" });
   }
   assert.match(result.output, /stopped by SIGTERM/);
+});
+
+test("release verification workflows mint read-only GitHub App tokens on canonical master with github.token fallback", () => {
+  const pinnedAction = "uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0";
+  const cases = [
+    { file: "cloud-readiness.yml", job: "admission", next: "verify", splitWrite: false, checksRead: false },
+    { file: "cloud-readiness.yml", job: "source_verified", next: null, splitWrite: false, checksRead: false },
+    { file: "cloud-migrator-artifacts.yml", job: "admission", next: "build", splitWrite: false, checksRead: false },
+    { file: "docker.yml", job: "source_verification", next: "reuse_canary_image", splitWrite: true, checksRead: true },
+    { file: "docker.yml", job: "publication_verification", next: "merge-and-push", splitWrite: true, checksRead: true },
+    { file: "docker.yml", job: "merge-and-push", next: "promote_canary_channel", splitWrite: false, checksRead: false },
+    { file: "release.yml", job: "verify_canary", next: "release_runner_source", splitWrite: true, checksRead: true },
+  ];
+
+  for (const { file, job, next, splitWrite, checksRead } of cases) {
+    const workflow = readWorkflow(file);
+    assert.doesNotMatch(workflow, /^\s+if:.*secrets\./m, `${file} must not reference secrets directly in if: conditionals`);
+    const afterJob = workflow.split(`  ${job}:\n`)[1];
+    assert.ok(afterJob, `missing job ${job} in ${file}`);
+    const block = next ? afterJob.split(`\n  ${next}:\n`)[0] : afterJob;
+    assert.ok(block.includes(pinnedAction), `${file}/${job} must use pinned create-github-app-token`);
+    assert.match(block, /id: release_reader_config\n\s+if: .*github\.repository == 'paperclipai\/paperclip' && github\.repository_id == '1170821064' && github\.ref == 'refs\/heads\/master'/);
+    assert.match(block, /app-id: \$\{\{ secrets\.RELEASE_CI_READER_APP_ID \}\}/);
+    assert.match(block, /private-key: \$\{\{ secrets\.RELEASE_CI_READER_APP_PRIVATE_KEY \}\}/);
+    assert.match(block, /permission-actions: read/);
+    assert.match(block, /permission-metadata: read/);
+    if (checksRead) assert.match(block, /permission-checks: read/);
+    assert.doesNotMatch(block, /permission-[a-z-]+: write/);
+    assert.match(block, /GITHUB_TOKEN_SOURCE: \$\{\{ steps\.release_reader_token\.outputs\.token != '' && 'release-ci-reader' \|\| 'github\.token' \}\}/);
+    if (splitWrite) {
+      assert.match(block, /GITHUB_TOKEN: \$\{\{ github\.token \}\}\n\s+GITHUB_READ_TOKEN: \$\{\{ steps\.release_reader_token\.outputs\.token \|\| github\.token \}\}/);
+    } else {
+      assert.match(block, /GITHUB_TOKEN: \$\{\{ steps\.release_reader_token\.outputs\.token \|\| github\.token \}\}/);
+    }
+  }
 });

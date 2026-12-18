@@ -11,6 +11,7 @@ import { agents, authUsers, companies, companyMemberships, createDb, executionWo
 import { executionWorkspaceRepositoryService } from "../services/execution-workspace-repositories.js";
 import { runRetainsIssueIdentity } from "../services/task-repository-acquisition.js";
 import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
+import { clearMembershipReadCacheForDb } from "../services/membership-read-cache.js";
 import { mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -62,6 +63,7 @@ it("does no historical reader work and keeps query/path counts constant as peer 
     await service.assertPublicationAllowed(input());
     const smallQueries = queries.length, smallPaths = paths.mock.calls.length;
     queries.length = 0; paths.mockClear();
+    clearMembershipReadCacheForDb(recorded);
     const sourceIds = Array.from({ length: 1200 }, () => randomUUID());
     await db.insert(executionWorkspaces).values(sourceIds.map(id => ({ id, companyId, projectId, cwd,
       sourceIssueId: issueId, name: "Historical source", mode: "shared_workspace", strategyType: "operator_directory" })));

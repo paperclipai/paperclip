@@ -477,7 +477,7 @@ impl CommandExecutor for NativeProviderCommandExecutor {
                 | "turn.stop"
                 | "run.cancel"
         ) {
-            self.credentials.poll(true)?;
+            let _ = self.credentials.poll(true);
         }
         let mut result = self
             .selected

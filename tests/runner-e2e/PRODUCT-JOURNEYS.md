@@ -49,6 +49,11 @@ never start a server or depend on a tenant filesystem.
 | `agent-settings-persistence` | Fresh dedicated native agent with the campaign ID in its name; `agent-settings-write`; no previous runs/proof block; sole paid journey; one work run | Save and reload an instruction edit through the browser, verify a task uses the instruction-only reference, reopen its run-authored document, then restore the original bytes. See [AGENT-SETTINGS.md](product-journeys/AGENT-SETTINGS.md) |
 | `cloud-onboarding` | Signed-in admitted Cloud account; fresh workspace; qualified bounded provider route | Create workspace in the portal, connect API key and native Codex agent in the wizard, complete a task, download and independently check its artifact |
 
+The `task-create` journey waits for the task heading after the reloaded
+document is ready. Unrelated assets can continue to load during readback.
+If the reload or heading check fails, the result records
+`created_task_reload_failed`.
+
 The deployment-targeted Stop journey asks the revision to finish one harmless
 `printf` readiness command, then run `sleep 90` once in a separate shell call
 before changing files. The readiness call lets a provider report its first
@@ -417,8 +422,27 @@ The shared Plan story additionally retains draft and revised task screenshots pr
 retained only after tenant setup; authentication pages are excluded. Browser state, login codes, raw
 errors, credentials, request headers, and auth screenshots are excluded. All
 Cloud evidence is private; the public history publisher rejects these bundles.
+After the product region appears, element capture has up to five seconds per
+attempt within the campaign deadline. On a capture timeout, the browser checks
+the product region again and retries once if time remains. If capture still
+times out, the journey reports `product_screenshot_timeout`.
 The private provider uses conditional S3 identity/stack leases and intent/receipt
 ownership manifests. An expired lease permits cleanup recovery, not reuse.
+
+The question/resume journey binds durable native questions to their creation
+receipts. The board shows the review form, which can add an Other option to a
+choice. The grader accepts the saved form or the exact server projection and
+still verifies that the board user's answer and the question remain unchanged
+across the continuation.
+
+If the question/resume journey finds a failed agent run before a stable question
+checkpoint, it saves `private-stories/question-answer-resume/clarification-run-failure.json`.
+This private receipt contains only the bound task/run IDs, run status and a
+bounded machine error code. It excludes raw errors and provider state. All run
+bindings are checked before capture. The failed verdict and missing checkpoints
+stay unchanged. A receipt write error keeps the original run failure and adds
+`clarification_failure_evidence_write_failed` as its cause. This receipt does not
+establish the cause of the agent failure or qualify a live run.
 
 Managed self-hosted instances are removed after every attempt. Existing Cloud
 stacks retain the QA account and declared baseline while removing verified
@@ -541,6 +565,9 @@ Labels use `Journey QA label ${campaignId}`, retaining the complete campaign
 identity within the production 48-character limit for ordinary generated
 campaigns. The production schema rejects an overlong name before any browser
 mutation or ownership intent; names are never truncated or hashed.
+The journey enters the name in the unified picker and selects Apply tag.
+The picker saves the tag on the task and creates its catalog entry with
+the default color.
 The target must journal `label` resources by campaign name before browser label
 creation and by exact ID after its 201 response. Before title editing, the owned
 issue receipt retains its original name and ID and declares
@@ -574,12 +601,47 @@ outlives the original campaign deadline fails without making a decision.
 
 The hire-delegate-reuse observer applies the same exact-session retry wait to
 lead and hired-agent runs. Its idle check still requires every run to succeed.
+The first turn saves the fresh-chat and hire intents after the editor contains
+the request and Send is ready. Both writes must finish before the click. Chat
+navigation uses the campaign deadline and reports `hire_chat_navigation_failed`
+if the browser cannot open the chat.
+After navigation, each handoff allows up to 30 seconds for the rich editor to
+become visible while chat history loads, bounded by the campaign deadline.
+For each draft text segment and mention query, the harness types the first
+character and inserts the remaining text in one browser input action. It selects
+both mentions from the composer menu.
+For each delegated task, the journey saves its creation intent after the exact
+mention chips are ready and Send is actionable. Navigation or editor failures
+before that boundary do not leave an intent for an unsubmitted request. A failed
+intent save stops the send. Once submission can occur, the intent remains subject
+to the existing creation-receipt and uncertain-outcome cleanup checks.
+An unexpected browser failure during delegation writes
+`private-stories/hire-delegate-reuse/hire-handoff-failure.json` with the operation
+and a fixed failure category. The receipt excludes browser errors, selectors, and draft text.
 A journey failure from a hosted API call keeps its fixed code, such as
 `api_status_500` or `api_request_failed`; other errors stay
 `journey_operation_failed`.
+For `hire-delegate-reuse`, a terminal `ConnectionApi` transport failure during
+fixture setup or the journey writes
+`private-stories/hire-delegate-reuse/api-request-failure.json`. It contains
+the HTTP method, a fixed route template, the failure category, and the attempt
+number. Unknown routes and categories are recorded as `unknown`. The diagnostic
+excludes request URLs, identifiers, headers, payloads, and raw exception text.
+To identify a new route in this evidence, add its fixed template to
+`diagnosticOperations` in `connection-target.ts`. Use `:id` for UUID segments
+and leave other dynamic path segments out of the allowlist.
 
 `ConnectionApi` repeats a JSON read up to three times after a dropped connection
 or a 408, 429, 502, 503 or 504 response, inside the caller's original timeout. It
 honors a `Retry-After` of up to five seconds. It never repeats a write or a binary
 download (`bytes`). The observed reader opts out, so its own retry loop records
 every transient failure in `observation-read-failures.json`.
+
+
+The shared Skill Studio edit story reports a closed `skill_studio_<step>_failed`
+code when a browser or saved-file read step fails. The code identifies opening
+the card, reading its preview, opening Studio, loading or editing the file,
+saving, saved-content verification, reload, returning to the task, or reopening
+the card. Raw browser errors, URLs and skill contents are excluded. Both classic
+and Cloud callers use this helper. These codes locate a failed step; they do
+not establish a product cause or change the failed grade.

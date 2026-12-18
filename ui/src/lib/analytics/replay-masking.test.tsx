@@ -6,6 +6,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
 import type { ConnectionGrant, DocumentRevision } from "@paperclipai/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AccountQuotaPanels } from "@/components/AccountQuotaPanels";
@@ -20,9 +21,22 @@ import { RunInvocationCard } from "@/components/run-log/RunDetails";
 import { ChatConversationList } from "@/pages/apps/chat/ChatConversationList";
 import { VoiceTranscript } from "@/components/voice/VoiceTranscript";
 import { RunTranscriptView } from "@/components/transcript/RunTranscriptView";
+import { IssueQuicklookCard } from "@/components/IssueLinkQuicklook";
+import { ArtifactPreview } from "@/components/artifacts/ArtifactCard";
+import { DocumentCard } from "@/components/artifacts/RichArtifactCards";
+import * as CompanyContext from "@/context/CompanyContext";
+import * as MarkdownPlainText from "@/lib/markdown-plain-text";
 import { buildPostHogInitOptions } from "./product-analytics";
-import { ANALYTICS_MASK_CLASS, ANALYTICS_MASK_TEXT_SELECTOR, ANALYTICS_NO_CAPTURE_CLASS } from "./privacy";
-import { isBlockedFromReplay, replayLeaks } from "./replay-recording.test-utils";
+import {
+  ANALYTICS_MASK_CLASS,
+  ANALYTICS_MASK_TEXT_SELECTOR,
+  ANALYTICS_NO_CAPTURE_CLASS,
+  ANALYTICS_WORK_CONTENT_CLASS,
+  REPLAY_WORK_CONTENT_ATTRIBUTE,
+  maskReplayText,
+  workContentClassForCompany,
+} from "./privacy";
+import { isBlockedFromReplay, recordedTextOf as recordedTextOfWith, replayLeaks, stars } from "./replay-recording.test-utils";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
@@ -36,23 +50,58 @@ const options = buildPostHogInitOptions(
 function recordedText(node: Text): string {
   const parent = node.parentElement;
   const masked = parent?.closest(options.session_recording.maskTextSelector) != null;
-  return masked ? node.data.replace(/\S/g, "*") : node.data;
+  // Like rrweb: text inside the selector goes through `maskTextFn`.
+  return masked ? options.session_recording.maskTextFn(node.data, parent) : node.data;
 }
 
-function recordedTextOf(html: string, text: string): string {
-  document.body.innerHTML = html;
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  while (walker.nextNode()) {
-    const node = walker.currentNode as Text;
-    if (node.data.includes(text)) return recordedText(node);
-  }
-  throw new Error(`text not rendered: ${text}`);
+// Through the options PostHog gets, so these cases also cover that wiring.
+const recordedTextOf = (html: string, text: string) => recordedTextOfWith(html, text, recordedText);
+
+function renderTaskPreview(description: string): string {
+  return renderToStaticMarkup(
+    <MemoryRouter>
+      <IssueQuicklookCard
+        issue={{
+          id: "task-1", companyId: "co-1", title: "Review access", status: "todo",
+          priority: "medium", updatedAt: new Date(0), description,
+        }}
+        linkTo="/ACME/issues/ACME-1"
+      />
+    </MemoryRouter>,
+  );
 }
+
+/**
+ * Work content: masked unless the company holds no Google or Slack data
+ * (`ANALYTICS_WORK_CONTENT_CLASS`). Task descriptions, document bodies and
+ * artifact contents.
+ */
+const WORK_CONTENT_SURFACES: Array<{ file: string; content: string }> = [
+  { file: "components/IssueLinkQuicklook.tsx", content: "data-slot=\"task-preview-description\"" },
+  { file: "components/task-side-panel/TaskAttachmentPanel.tsx", content: "File is empty." },
+  { file: "components/artifacts/RichArtifactCards.tsx", content: "<PatchLines text={body} />" },
+  { file: "components/artifacts/RichArtifactCards.tsx", content: "<ReactMarkdown" },
+  { file: "components/artifacts/RichArtifactCards.tsx", content: "{columns.map(" },
+  { file: "components/FileViewerSheet.tsx", content: "{lines.map(" },
+  { file: "components/CommandPalette.tsx", content: "{issue.title}</span>" },
+  { file: "components/CloudTrialExhaustedModal.tsx", content: "{issue.title}</span>" },
+  { file: "components/ExecutionWorkspaceCloseDialog.tsx", content: "{issue.title}</span>" },
+  { file: "components/coordinator/CoordinatorAttentionTasks.tsx", content: "{task.title}</span>" },
+  { file: "components/coordination/ResponsibilityCoordinationView.tsx", content: "{task.title}</span>" },
+  { file: "pages/ApprovalDetail.tsx", content: "{issue.title}</span>" },
+  { file: "pages/AgentDetail.tsx", content: "ANALYTICS_WORK_CONTENT_CLASS)}>{issue.title}</span>" },
+  { file: "pages/UserProfile.tsx", content: "{issue.title}</span>" },
+  { file: "pages/OrgChart.tsx", content: "{task.title}</span>" },
+  { file: "pages/audit/AgentCommentary.tsx", content: "{entry.task.title}</span>" },
+];
 
 const MASKED_SURFACES: Array<{ file: string; content: string }> = [
+  // The server strips hyphens and underscores from this text and cuts it at
+  // 280 characters, so the board cannot find a credential in it.
+  { file: "components/artifacts/ArtifactCard.tsx", content: "{preview}" },
+  { file: "pages/audit/AgentCommentary.tsx", content: "{entry.preview.trim()}" },
   { file: "components/LinkPreview.tsx", content: "{preview.title}" },
   { file: "components/LinkPreview.tsx", content: "{target.canonicalUrl}" },
-  { file: "components/IssueLinkQuicklook.tsx", content: "data-slot=\"task-preview-description\"" },
   { file: "components/ExternalObjectPill.tsx", content: "{valueLabel}" },
   { file: "components/ExternalObjectPill.tsx", content: "{labelText}" },
   { file: "components/issue-properties/external-object-rows.tsx", content: "{displayKey}</span>" },
@@ -144,14 +193,6 @@ const MASKED_SURFACES: Array<{ file: string; content: string }> = [
   { file: "pages/apps/chat/ChatEndpointDetail.tsx", content: "Confirm {confirmationFor" },
   { file: "components/ai-connections/AiConnectionSelect.tsx", content: "{label ?? aiConnectionDisplayLabel(connection)}" },
   { file: "components/voice/SpekoCallHistory.tsx", content: "{report.transcript.map(" },
-  { file: "pages/CaseDetail.tsx", content: "{caseData.summary}" },
-  { file: "pages/CaseDetail.tsx", content: "{files.map(" },
-  { file: "components/CaseFieldsPanel.tsx", content: "aria-label=\"Case fields\"" },
-  { file: "components/task-side-panel/TaskAttachmentPanel.tsx", content: "File is empty." },
-  { file: "components/artifacts/ArtifactCard.tsx", content: "{preview}" },
-  { file: "components/artifacts/RichArtifactCards.tsx", content: "<PatchLines text={body} />" },
-  { file: "components/artifacts/RichArtifactCards.tsx", content: "<ReactMarkdown" },
-  { file: "components/artifacts/RichArtifactCards.tsx", content: "{columns.map(" },
   { file: "components/AttentionQueueRow.tsx", content: "{detailLine}" },
   { file: "components/AttentionObligationEvidence.tsx", content: "{attentionEvidenceLabel(item, entry)}" },
   { file: "components/coordinator/NeedsYouCardKit.tsx", content: "{children}</p>" },
@@ -186,7 +227,6 @@ const MASKED_SURFACES: Array<{ file: string; content: string }> = [
   { file: "components/run-log/RunDetails.tsx", content: "redactPathValue(payload.context" },
   { file: "components/run-log/RunDetails.tsx", content: "formatEnvForDisplay(payload.env" },
   { file: "components/DocumentDiffModal.tsx", content: "{row.text.length > 0" },
-  { file: "components/CaseRevisionRail.tsx", content: "{row.text.length > 0" },
   { file: "pages/apps/app-detail/ActionTestDialog.tsx", content: "<RawResponseDisclosure value={value}" },
   { file: "pages/apps/app-detail/ActionTestDialog.tsx", content: "<RawResponseDisclosure value={outcome.result.result}" },
   { file: "components/search/SearchResultRow.tsx", content: "<HighlightedText\n        text={text}" },
@@ -234,34 +274,47 @@ function openElementsAt(source: string, index: number): string[] {
 }
 
 const CONNECTION_SURFACE_DIRS = ["pages/apps", "features/connections", "components/ai-connections"];
+const DECISION_VIEW_SURFACE_DIRS = ["components/decision-view"];
+const RECORD_SURFACE_DIRS = ["components/records"];
+const RECORD_SURFACE_FILES = ["pages/RecordDatabases.tsx", "pages/RecordDatabaseDetail.tsx"];
 const PORTAL_TAG = /<(DialogContent|AlertDialogContent|SelectContent|SelectTrigger|PopoverContent|DropdownMenuContent|SheetContent|TooltipContent)\b/g;
 
-function connectionSurfaceFiles(dir: string): string[] {
+function surfaceFilesInDir(dir: string): string[] {
   return readdirSync(join(UI_SRC, dir)).flatMap((name) => {
     const path = join(dir, name);
-    if (statSync(join(UI_SRC, path)).isDirectory()) return connectionSurfaceFiles(path);
+    if (statSync(join(UI_SRC, path)).isDirectory()) return surfaceFilesInDir(path);
     return /\.tsx$/.test(name) && !/\.(test|stories)\.tsx$/.test(name) ? [path] : [];
   });
 }
 
-const CONNECTION_PORTALS = CONNECTION_SURFACE_DIRS.flatMap(connectionSurfaceFiles).flatMap((file) => {
-  const source = readFileSync(join(UI_SRC, file), "utf8");
-  return [...source.matchAll(PORTAL_TAG)].map((match) => ({
-    file,
-    line: source.slice(0, match.index).split("\n").length,
-    tag: source.slice(match.index, tagEnd(source, match.index! + 1) + 1),
-  }));
-});
+function collectPortals(files: readonly string[]) {
+  return files.flatMap((file) => {
+    const source = readFileSync(join(UI_SRC, file), "utf8");
+    return [...source.matchAll(PORTAL_TAG)].map((match) => ({
+      file,
+      line: source.slice(0, match.index).split("\n").length,
+      tag: source.slice(match.index, tagEnd(source, match.index! + 1) + 1),
+    }));
+  });
+}
+
+const CONNECTION_PORTALS = collectPortals(CONNECTION_SURFACE_DIRS.flatMap(surfaceFilesInDir));
+const DECISION_VIEW_PORTALS = collectPortals(DECISION_VIEW_SURFACE_DIRS.flatMap(surfaceFilesInDir));
+const RECORD_PORTALS = collectPortals([
+  ...RECORD_SURFACE_DIRS.flatMap(surfaceFilesInDir),
+  ...RECORD_SURFACE_FILES,
+]);
 
 describe("session replay text masking", () => {
   afterEach(() => {
     document.body.innerHTML = "";
   });
 
-  it("records unmarked chrome text as it is", () => {
-    const html = `<nav><a>Tasks</a><a>Inbox</a></nav><h1>Q3 launch plan</h1><button>New task</button>`;
+  it("records unmarked chrome text as it is while masking work-content task titles by default", () => {
+    const html = `<nav><a>Tasks</a><a>Inbox</a></nav><h1>All tasks</h1><h2 class="${ANALYTICS_WORK_CONTENT_CLASS}">Re: Globex Q3 launch plan</h2><button>New task</button>`;
     expect(recordedTextOf(html, "Tasks")).toBe("Tasks");
-    expect(recordedTextOf(html, "Q3 launch plan")).toBe("Q3 launch plan");
+    expect(recordedTextOf(html, "All tasks")).toBe("All tasks");
+    expect(recordedTextOf(html, "Re: Globex Q3 launch plan")).toBe("*** ****** ** ****** ****");
     expect(recordedTextOf(html, "New task")).toBe("New task");
   });
 
@@ -272,9 +325,158 @@ describe("session replay text masking", () => {
     expect(recordedTextOf(`<div contenteditable="false"><p>Read only</p></div>`, "Read only")).toBe("Read only");
   });
 
-  it("sends only the marker selector to session replay", () => {
+  it("masks work content unless the page allows it", () => {
+    const html = `<div class="${ANALYTICS_WORK_CONTENT_CLASS}"><p>Ship the Q3 plan</p></div>`;
+    expect(recordedTextOf(html, "Ship the Q3 plan")).toBe("**** *** ** ****");
+    document.documentElement.setAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE, "visible");
+    try {
+      expect(recordedTextOf(html, "Ship the Q3 plan")).toBe("Ship the Q3 plan");
+      document.documentElement.setAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE, "pending");
+      expect(recordedTextOf(html, "Ship the Q3 plan")).toBe("**** *** ** ****");
+    } finally {
+      document.documentElement.removeAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE);
+    }
+  });
+
+  it("keeps strict markers inside visible work content masked", () => {
+    document.documentElement.setAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE, "visible");
+    try {
+      const work = (inner: string) => `<div class="${ANALYTICS_WORK_CONTENT_CLASS}"><p>Plan <span>${inner}</span></p></div>`;
+      expect(recordedTextOf(work(`</span><span class="${ANALYTICS_MASK_CLASS}">ana@acme.com`), "ana@acme.com")).toBe("************");
+      expect(recordedTextOf(work(`</span><span contenteditable="true">Draft`), "Draft")).toBe("*****");
+      expect(recordedTextOf(`<div class="${ANALYTICS_WORK_CONTENT_CLASS} ${ANALYTICS_MASK_CLASS}"><p>Both markers</p></div>`, "Both markers")).toBe("**** *******");
+      // A work row inside a masked container shows (the task chat description).
+      expect(recordedTextOf(`<div class="${ANALYTICS_MASK_CLASS}"><div class="${ANALYTICS_WORK_CONTENT_CLASS}"><p>Brief</p></div><p>Reply</p></div>`, "Brief")).toBe("Brief");
+      expect(recordedTextOf(`<div class="${ANALYTICS_MASK_CLASS}"><div class="${ANALYTICS_WORK_CONTENT_CLASS}"><p>Brief</p></div><p>Reply</p></div>`, "Reply")).toBe("*****");
+    } finally {
+      document.documentElement.removeAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE);
+    }
+  });
+
+  it("shows a task preview as work content only for the selected company's own task", () => {
+    // A preview loads a task by id, so it can belong to another company than
+    // the one whose source check set the page's visible flag.
+    expect(workContentClassForCompany("co-1", "co-1")).toBe(ANALYTICS_WORK_CONTENT_CLASS);
+    expect(workContentClassForCompany("co-2", "co-1")).toBe(ANALYTICS_MASK_CLASS);
+    expect(workContentClassForCompany(undefined, "co-1")).toBe(ANALYTICS_MASK_CLASS);
+    expect(workContentClassForCompany("co-1", null)).toBe(ANALYTICS_MASK_CLASS);
+    expect(workContentClassForCompany(null, null)).toBe(ANALYTICS_MASK_CLASS);
+    const quicklook = readFileSync(join(UI_SRC, "components/IssueLinkQuicklook.tsx"), "utf8");
+    expect(quicklook).toContain("workContentClassForCompany(issue.companyId, selectedCompanyId)");
+  });
+
+  it.each([
+    ["glpat", "-", "AbCdEfGhIjKlMnOpQr12"],
+    ["ghp", "_", "AbCdEfGhIjKlMnOpQr12"],
+    ["sk-proj", "-", "AbCdEfGhIjKlMnOpQr12"],
+  ])("masks a %s credential in the rendered task preview", (prefix, separator, value) => {
+    const token = [prefix, value].join(separator);
+    const company = vi.spyOn(CompanyContext, "useOptionalCompany").mockReturnValue({
+      selectedCompanyId: "co-1",
+    } as ReturnType<typeof CompanyContext.useOptionalCompany>);
+    document.documentElement.setAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE, "visible");
+    try {
+      const html = renderTaskPreview(`Use **${token}** for the review.`);
+      expect(recordedTextOf(html, value)).toBe(`Use ${stars(token)} for the review.`);
+      expect(document.querySelector('[data-slot="task-preview-description"]')?.textContent)
+        .toBe(`Use ${token} for the review.`);
+    } finally {
+      company.mockRestore();
+      document.documentElement.removeAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE);
+    }
+  });
+
+  it("always masks the text preview on an artifact card", () => {
+    // `normalizePreviewText` on the server turns `glpat-AbC...` into
+    // `glpat AbC...` and cuts the text, so no token format matches it.
+    document.documentElement.setAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE, "visible");
+    try {
+      for (const previewText of ["Use glpat AbCdEfGhIjKlMnOpQr12 for the review.", "Ship the Q3 launch plan by Friday"]) {
+        const html = renderToStaticMarkup(
+          <ArtifactPreview artifact={{ mediaKind: "document", contentPath: null, title: "Notes", source: "document", previewText }} />,
+        );
+        expect(recordedTextOf(html, previewText.slice(0, 8))).toBe(stars(previewText));
+      }
+    } finally {
+      document.documentElement.removeAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE);
+    }
+  });
+
+  it("masks a document card preview when its 4,000-character cut crosses a credential", () => {
+    const card = (body: string) => renderToStaticMarkup(
+      <DocumentCard title="Runbook" summary="Deploy steps" author="Ana" updatedAt="2026-11-30" filename="runbook.md" body={body} />,
+    );
+    const prose = "Deploy the staging cluster step by step. ";
+    const lead = prose.repeat(97).slice(0, 3_990);
+    document.documentElement.setAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE, "visible");
+    try {
+      // The preview ends inside the token: `ghp_abcdef` would record in clear.
+      expect(recordedTextOf(card(`${lead}ghp_abcdefghijklmnopqrstuvwxyz0123 and confirm.`), "Deploy the staging"))
+        .not.toMatch(/[A-Za-z]/);
+      // A long document with no credential at the cut still shows.
+      expect(recordedTextOf(card(prose.repeat(200)), "Deploy the staging")).toContain("Deploy the staging cluster");
+    } finally {
+      document.documentElement.removeAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE);
+    }
+  });
+
+  it("masks a cut task preview whose text holds a credential", () => {
+    // The preview shows 177 characters. A credential that crosses that cut is
+    // too short to match its format, so its first characters would record.
+    const lead = "Please rotate the deploy credential for the staging cluster before the Friday release and tell the team in the channel when it is done so nobody is blocked on it. ";
+    const company = vi.spyOn(CompanyContext, "useOptionalCompany").mockReturnValue({
+      selectedCompanyId: "co-1",
+    } as ReturnType<typeof CompanyContext.useOptionalCompany>);
+    document.documentElement.setAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE, "visible");
+    try {
+      for (const token of ["ghp_abcdefghijklmnopqrstuvwxyz0123", "sk-proj-AbCdEfGhIjKlMnOpQrStUvWx1234", "Xk9pQ2mZ7rT4vB8nL3wY6sD1fH5jK0aCXk9pQ2mZ7rT4"]) {
+        const html = renderTaskPreview(`${lead}${token} and confirm.`);
+        const rendered = document.createElement("div");
+        rendered.innerHTML = html;
+        const shown = rendered.querySelector('[data-slot="task-preview-description"]')?.textContent ?? "";
+        // The person sees the cut text, with the start of the credential.
+        expect(shown.endsWith("...")).toBe(true);
+        expect(shown).toContain(token.slice(0, 8));
+        // The replay records none of it.
+        expect(recordedTextOf(html, "Please rotate")).toBe(stars(shown));
+      }
+      // A cut preview with no credential still shows.
+      const plain = renderTaskPreview(`${lead}${lead}`);
+      expect(recordedTextOf(plain, "Please rotate")).toContain("Please rotate the deploy credential");
+    } finally {
+      company.mockRestore();
+      document.documentElement.removeAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE);
+    }
+  });
+
+  it.each(["`", "*", "_", "["])("bounds %s runs before converting a task preview", (marker) => {
+    const convert = MarkdownPlainText.markdownToPlainText;
+    const conversion = vi.spyOn(MarkdownPlainText, "markdownToPlainText").mockImplementation((markdown) => {
+      expect(markdown.length).toBeLessThanOrEqual(2_048);
+      return convert(markdown);
+    });
+    const company = vi.spyOn(CompanyContext, "useOptionalCompany").mockReturnValue({
+      selectedCompanyId: "co-1",
+    } as ReturnType<typeof CompanyContext.useOptionalCompany>);
+    document.documentElement.setAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE, "visible");
+    try {
+      const html = renderTaskPreview(`Use ${marker.repeat(128_000)}x`);
+      const recorded = recordedTextOf(html, "Use");
+      const rendered = document.querySelector('[data-slot="task-preview-description"]')?.textContent ?? "";
+      expect(conversion).toHaveBeenCalledTimes(1);
+      expect(rendered.length).toBeLessThanOrEqual(180);
+      expect(rendered).toContain("Use");
+      expect(recorded).toBe(stars(rendered));
+    } finally {
+      company.mockRestore();
+      conversion.mockRestore();
+      document.documentElement.removeAttribute(REPLAY_WORK_CONTENT_ATTRIBUTE);
+    }
+  });
+
+  it("sends the marker selector and the work content mask function to session replay", () => {
     expect(options.session_recording.maskTextSelector).toBe(ANALYTICS_MASK_TEXT_SELECTOR);
-    expect(options.session_recording).not.toHaveProperty("maskTextFn");
+    expect(options.session_recording.maskTextFn).toBe(maskReplayText);
     expect(options.session_recording.maskAllInputs).toBe(true);
     expect(options.session_recording.blockClass).toBe(ANALYTICS_NO_CAPTURE_CLASS);
   });
@@ -385,12 +587,47 @@ describe("session replay text masking", () => {
     expect(elements.some((tag) => tag.includes("ANALYTICS_MASK_CLASS"))).toBe(true);
   });
 
+  it.each([
+    { file: "components/FileViewerSheet.tsx", content: "<WorkspaceFileMarkdownBody" },
+    { file: "components/records/RecordDocumentSection.tsx", content: "<MarkdownBody" },
+  ])("renders Markdown work content with the work marker at $content in $file", ({ file, content }) => {
+    // An inner MarkdownBody without replayContent="work" carries the strict
+    // mask, which wins over a work marker on its wrapper.
+    const source = readFileSync(join(UI_SRC, file), "utf8");
+    const index = source.indexOf(content);
+    expect(index, `content not found in ${file}`).toBeGreaterThanOrEqual(0);
+    expect(source.slice(index, tagEnd(source, index + 1) + 1)).toContain("replayContent=\"work\"");
+  });
+
+  it.each(WORK_CONTENT_SURFACES)("keeps the work content mask on $content in $file", ({ file, content }) => {
+    const source = readFileSync(join(UI_SRC, file), "utf8");
+    const index = source.indexOf(content);
+    expect(index, `content not found in ${file}`).toBeGreaterThanOrEqual(0);
+    const contentTag = source.startsWith("<", index) ? source.slice(index, tagEnd(source, index + 1) + 1) : "";
+    const elements = [...openElementsAt(source, index), contentTag];
+    // `workContentClassForCompany` picks the work marker for the selected company's own content.
+    expect(elements.some((tag) => tag.includes("ANALYTICS_WORK_CONTENT_CLASS") || tag.includes("workContentClassForCompany("))).toBe(true);
+  });
+
   it("finds the portaled content of connection and account surfaces", () => {
     expect(CONNECTION_PORTALS.length).toBeGreaterThan(40);
   });
 
   it.each(CONNECTION_PORTALS)("masks the portal at $file:$line", ({ tag }) => {
     expect(tag).toMatch(/ANALYTICS_MASK_CLASS|ANALYTICS_NO_CAPTURE_CLASS/);
+  });
+
+  it("finds the portaled content of decision-view and record surfaces", () => {
+    expect(DECISION_VIEW_PORTALS.length).toBeGreaterThanOrEqual(2);
+    expect(RECORD_PORTALS.length).toBeGreaterThanOrEqual(15);
+  });
+
+  it.each(DECISION_VIEW_PORTALS)("masks the decision-view portal at $file:$line", ({ tag }) => {
+    expect(tag).toMatch(/ANALYTICS_MASK_CLASS|ANALYTICS_NO_CAPTURE_CLASS/);
+  });
+
+  it.each(RECORD_PORTALS)("masks the record portal at $file:$line", ({ tag }) => {
+    expect(tag).toMatch(/ANALYTICS_WORK_CONTENT_CLASS|ANALYTICS_MASK_CLASS|ANALYTICS_NO_CAPTURE_CLASS/);
   });
 
   it("masks the subscription account label in AccountQuotaPanels", () => {

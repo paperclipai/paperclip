@@ -24,8 +24,7 @@ import { safeChatTaskUrl } from "./chat-task-url.js";
 import { hasChatRunOwnedProviderInteraction } from "./chat-interaction-arbitration.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON } from "./heartbeat-run-summary.js";
 import { resolveChatOriginPublicationBindings } from "./issues.js";
-import { boundRunIssueIdSql } from "./run-task-binding.js";
-import { chatRunMilestoneSource } from "./chat-run-milestone-candidates.js";
+import { chatRunMilestoneBoundIssueId, chatRunMilestoneSource } from "./chat-run-milestone-candidates.js";
 import { authorizeNativeChatReviewPresentation } from "./native-runtime/native-chat-review-presentation.js";
 
 type SafeRunMilestone =
@@ -131,10 +130,12 @@ export async function githubLatestTaskResponseUrl(
   )).where(and(
     eq(chatActions.companyId, input.companyId),
     eq(chatActions.endpointId, input.endpointId),
-    eq(chatActions.kind, "github_review_publication"),
-    eq(chatActions.status, "processed"),
+    sql`${chatActions.kind} = 'github_review_publication'`,
+    sql`${chatActions.status} = 'processed'`,
     sql`${chatActions.payload}->'session'->>'companyId' = ${input.companyId}`,
     sql`${chatActions.payload}->'session'->>'issueId' = ${input.issueId}`,
+    sql`${chatActions.payload}->'session'->>'agentId' = (select ${chatEndpoints.assignedAgentId}::text from ${chatEndpoints}
+      where ${chatEndpoints.id} = ${input.endpointId}::uuid and ${chatEndpoints.companyId} = ${input.companyId}::uuid)`,
     sql`${chatActions.payload}->>'operation' in ('comment', 'formal_review', 'assessment')`,
     sql`${url} like 'https://github.com/%'`,
     sql`${chatActions.updatedAt} > ${input.since.toISOString()}::timestamptz`,
@@ -174,7 +175,7 @@ export async function githubRunReplyState(
     .where(and(
       eq(chatActions.companyId, input.companyId),
       eq(chatActions.endpointId, input.endpointId),
-      eq(chatActions.kind, "github_review_publication"),
+      sql`${chatActions.kind} = 'github_review_publication'`,
       sql`${chatActions.payload}->'session'->>'companyId' = ${input.companyId}`,
       sql`${chatActions.payload}->'session'->>'issueId' = ${input.issueId}`,
       sql`${chatActions.payload}->'session'->>'runId' = ${input.runId}`,
@@ -303,7 +304,7 @@ const explicitlyAuthoredCommentReason = sql<boolean>`(
   )`;
 
 function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneScope) {
-  const issueIdFromContext = boundRunIssueIdSql();
+  const issueIdFromContext = sql<string>`${chatRunMilestoneBoundIssueId}::text`;
   const milestoneFromStatus = sql<string>`case
     when ${heartbeatRuns.status} = 'queued' then 'queued'
     when ${heartbeatRuns.status} = 'running'
@@ -430,13 +431,13 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
         conversationId: chatConversations.id,
         agentName: agents.name,
       })
-      .from(chatRunMilestoneSource(since))
+      .from(chatRunMilestoneSource(since, scope))
       .innerJoin(
         chatConversations,
         and(
           eq(chatConversations.companyId, heartbeatRuns.companyId),
-          sql`${issueIdFromContext} = ${chatConversations.issueId}::text`,
-          inArray(chatConversations.state, ["active", "waiting"]),
+          sql`${chatConversations.issueId} = ${chatRunMilestoneBoundIssueId}`,
+          sql`${chatConversations.state} in ('active', 'waiting')`,
         ),
       )
       .innerJoin(

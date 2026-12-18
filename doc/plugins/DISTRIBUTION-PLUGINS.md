@@ -111,6 +111,36 @@ not give access for background worker calls. Those still need a saved company
 configuration. Core reads the list from the document on each use and does not save
 it, so a database restore cannot bring back access that the document removed.
 
+Removing a key from `autoInstall` does not uninstall the plugin. Its record
+stays, and startup qualification reports it as `unsupported_plugin_registration`
+because the current image no longer selects it. To remove a plugin, name its
+catalog key in `plugins.uninstall`:
+
+```json
+{ "plugins": {
+  "autoInstall": ["example-extension"],
+  "uninstall": ["example-provider"]
+} }
+```
+
+A key in both lists fails startup. A key the catalog does not know is logged and
+skipped. Before plugins load, the instance uninstalls each listed plugin the way
+an operator uninstall does: the record is marked `uninstalled` and its data is
+kept. It then archives every environment the plugin served, unless another
+installed plugin serves the same sandbox provider. If the instance default was
+one of those environments and the document declares an `instanceDefault`
+environment, agents that follow the default are set to that environment and the
+default moves to it. Agents that had chosen an archived environment then follow
+the default. Each move goes through the agent's normal environment change, so it
+may pause the agent while the new environment sets it up, and it is recorded in
+the activity log as `agent.environment_moved`. Without an `instanceDefault`
+environment, the default and its agents are left as they are. Each step skips
+work an earlier boot finished. Putting the key back in `autoInstall` reinstalls
+the plugin.
+
+A build accepts `plugins.uninstall` only when
+`server/src/services/managed-config-capabilities.json` lists `pluginUninstall`.
+
 The catalog alone does not auto-enable plugins on self-hosted instances.
 Operators can explicitly install catalog entries through the normal plugin
 CLI. The package's manifest ID and version must match the catalog.

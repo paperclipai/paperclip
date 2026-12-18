@@ -30,9 +30,12 @@ export type UpdateFastResponse = z.infer<typeof updateFastResponseSchema>;
 export interface FastResponseSettings extends UpdateFastResponse {
   companyId: string;
   provider: AiProvider | null;
+  usingCloudTrialDefault?: boolean;
+  managedByCloud?: boolean;
 }
 export interface FastResponseSettingsResponse {
   canManage: boolean;
+  managedByCloud?: boolean;
   settings: FastResponseSettings | null;
   choices: AiManagedConnectionSummary[];
 }

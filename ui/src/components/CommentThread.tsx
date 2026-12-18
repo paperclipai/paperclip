@@ -1,5 +1,6 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { AgentIdentity } from "./AgentIdentity";
-import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { memo, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { Link, useLocation } from "react-router-dom";
@@ -21,6 +22,12 @@ import { MarkdownBody, type MarkdownExternalReferenceMap } from "./MarkdownBody"
 import { MarkdownEditor, type MarkdownEditorRef, type MentionOption } from "./MarkdownEditor";
 import { OutputFeedbackButtons } from "./OutputFeedbackButtons";
 import { ApprovalCard } from "./ApprovalCard";
+import {
+  ActorProfileIdentity,
+  CommentKvLabelsBar,
+  resolveActorProfileAttribution,
+} from "./CommentStructuredMeta";
+import { StandaloneSchemaBlockList } from "./SchemaBlockCard";
 import { formatAssigneeUserLabel } from "../lib/assignees";
 import { formatTimelineWorkspaceLabel, type IssueTimelineAssignee, type IssueTimelineEvent } from "../lib/issue-timeline-events";
 import { timeAgo } from "../lib/timeAgo";
@@ -95,6 +102,7 @@ interface CommentThreadProps {
   onAdd: (body: string, reopen?: boolean, reassignment?: CommentReassignment) => Promise<void>;
   issueStatus?: string;
   agentMap?: Map<string, Agent>;
+  userLabelMap?: ReadonlyMap<string, string> | null;
   currentUserId?: string | null;
   imageUploadHandler?: (file: File) => Promise<string>;
   /** Callback to attach an image file to the parent issue (not inline in a comment). */
@@ -186,7 +194,7 @@ function formatTimelineAssigneeLabel(
     return agentMap?.get(assignee.agentId)?.name ?? assignee.agentId.slice(0, 8);
   }
   if (assignee.userId) {
-    return formatAssigneeUserLabel(assignee.userId, currentUserId) ?? "Board";
+    return formatAssigneeUserLabel(assignee.userId, currentUserId) ?? "User";
   }
   return "Unassigned";
 }
@@ -203,7 +211,7 @@ function formatTimelineActorName(
   if (actorType === "system") {
     return "System";
   }
-  return formatAssigneeUserLabel(actorId, currentUserId) ?? "Board";
+  return formatAssigneeUserLabel(actorId, currentUserId) ?? "User";
 }
 
 function initialsForName(name: string) {
@@ -230,17 +238,17 @@ function runTimestamp(run: LinkedRunItem) {
 function runStatusClass(status: string) {
   switch (status) {
     case "succeeded":
-      return "text-green-700 dark:text-green-300";
+      return uiStyle("text-green-700 dark:text-green-300", "text-success");
     case "failed":
     case "error":
-      return "text-red-700 dark:text-red-300";
+      return uiStyle("text-red-700 dark:text-red-300", "text-destructive");
     case "timed_out":
-      return "text-orange-700 dark:text-orange-300";
+      return uiStyle("text-orange-700 dark:text-orange-300", "text-warning");
     case "running":
-      return "text-blue-700 dark:text-blue-300";
+      return uiStyle("text-blue-700 dark:text-blue-300", "text-info");
     case "queued":
     case "pending":
-      return "text-amber-700 dark:text-amber-300";
+      return uiStyle("text-amber-700 dark:text-amber-300", "text-warning");
     case "cancelled":
       return "text-muted-foreground";
     default:
@@ -266,7 +274,7 @@ function CopyMarkdownButton({ text }: { text: string }) {
       className={cn(
         "inline-flex min-h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors",
         status === "copied"
-          ? "bg-green-100 text-green-700 dark:bg-green-500/15 dark:text-green-300"
+          ? uiStyle("bg-green-100 text-green-700 dark:bg-green-500/15 dark:text-green-300", "bg-success-surface text-success")
           : status === "failed"
             ? "bg-destructive/10 text-destructive"
             : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
@@ -299,6 +307,8 @@ function CopyMarkdownButton({ text }: { text: string }) {
 function CommentCard({
   comment,
   agentMap,
+  userLabelMap,
+  currentUserId,
   companyId,
   projectId,
   feedbackVote = null,
@@ -312,6 +322,8 @@ function CommentCard({
 }: {
   comment: CommentWithRunMeta;
   agentMap?: Map<string, Agent>;
+  userLabelMap?: ReadonlyMap<string, string> | null;
+  currentUserId?: string | null;
   companyId?: string | null;
   projectId?: string | null;
   feedbackVote?: FeedbackVoteValue | null;
@@ -331,6 +343,16 @@ function CommentCard({
   const isQueued = queued || comment.queueState === "queued" || comment.clientStatus === "queued";
   const isDeleted = Boolean(comment.deletedAt);
   const followUpRequested = comment.followUpRequested === true;
+  const profileAttribution = !comment.authorAgentId
+    ? resolveActorProfileAttribution({
+        actorProfile: comment.actorProfile,
+        authorUserId: comment.authorUserId,
+        userLabelMap,
+      })
+    : null;
+  const humanLabel = !comment.authorAgentId && !profileAttribution
+    ? formatAssigneeUserLabel(comment.authorUserId, currentUserId, userLabelMap) ?? "You"
+    : "You";
 
   return (
     <div
@@ -338,7 +360,7 @@ function CommentCard({
       id={`comment-${comment.id}`}
       className={`border p-3 overflow-hidden min-w-0 rounded-sm transition-colors duration-1000 ${
         isQueued
-          ? "border-amber-300/70 bg-amber-50/70 dark:border-amber-500/40 dark:bg-amber-500/10"
+          ? uiStyle("border-amber-300/70 bg-amber-50/70 dark:border-amber-500/40 dark:bg-amber-500/10", "border-warning/50 bg-warning-surface")
           : isHighlighted && !isDeleted
             ? "border-primary/50 bg-primary/5"
             : "border-border"
@@ -352,12 +374,14 @@ function CommentCard({
               size="sm"
             />
           </Link>
+        ) : profileAttribution ? (
+          <ActorProfileIdentity attribution={profileAttribution} />
         ) : (
-          <Identity name="You" size="sm" />
+          <Identity name={humanLabel} size="sm" />
         )}
         <span className="flex items-center gap-1.5">
           {isQueued ? (
-            <Badge variant="outline" className="border-amber-400/60 bg-amber-100/70 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-amber-800 dark:border-amber-400/40 dark:bg-amber-500/20 dark:text-amber-200">
+            <Badge variant="outline" className={uiStyle("border-amber-400/60 bg-amber-100/70 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-amber-800 dark:border-amber-400/40 dark:bg-amber-500/20 dark:text-amber-200", "border-warning/30 bg-warning-surface text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-warning")}>
               Queued
             </Badge>
           ) : null}
@@ -398,7 +422,12 @@ function CommentCard({
       {isDeleted ? (
         <div className="text-sm italic text-muted-foreground">Comment deleted</div>
       ) : (
-        <MarkdownBody className="text-sm" softBreaks externalReferences={externalReferences}>{comment.body}</MarkdownBody>
+        <>
+          <MarkdownBody className="text-sm" softBreaks externalReferences={externalReferences}
+            replayContent={chatReplayContent({ sourceChannel: comment.metadata?.sourceChannel })}>{comment.body}</MarkdownBody>
+          <StandaloneSchemaBlockList markdown={comment.body} schemaBlocks={comment.schemaBlocks} />
+          <CommentKvLabelsBar kvLabels={comment.kvLabels} />
+        </>
       )}
       {companyId && !isPending && !isDeleted ? (
         <div className="mt-2 space-y-2">
@@ -549,6 +578,7 @@ function TimelineEventCard({
 const TimelineList = memo(function TimelineList({
   timeline,
   agentMap,
+  userLabelMap,
   currentUserId,
   companyId,
   projectId,
@@ -565,6 +595,7 @@ const TimelineList = memo(function TimelineList({
 }: {
   timeline: TimelineItem[];
   agentMap?: Map<string, Agent>;
+  userLabelMap?: ReadonlyMap<string, string> | null;
   currentUserId?: string | null;
   companyId?: string | null;
   projectId?: string | null;
@@ -701,6 +732,8 @@ const TimelineList = memo(function TimelineList({
             key={comment.id}
             comment={comment}
             agentMap={agentMap}
+            userLabelMap={userLabelMap}
+            currentUserId={currentUserId}
             companyId={companyId}
             projectId={projectId}
             feedbackVote={feedbackVoteByTargetId?.get(comment.id) ?? null}
@@ -735,6 +768,7 @@ export function CommentThread({
   onAdd,
   issueStatus,
   agentMap,
+  userLabelMap,
   currentUserId,
   imageUploadHandler,
   onAttachImage,
@@ -968,6 +1002,7 @@ export function CommentThread({
       <TimelineList
         timeline={timeline}
         agentMap={agentMap}
+        userLabelMap={userLabelMap}
         currentUserId={currentUserId}
         companyId={companyId}
         projectId={projectId}
@@ -988,14 +1023,14 @@ export function CommentThread({
       {queuedComments.length > 0 && (
         <div className="space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <h4 className="text-xs font-semibold uppercase tracking-(--tracking-eyebrow) text-amber-700 dark:text-amber-300">
+            <h4 className={`text-xs font-semibold uppercase tracking-(--tracking-eyebrow) ${uiStyle("text-amber-700 dark:text-amber-300", "text-warning")}`}>
               Queued Comments ({queuedComments.length})
             </h4>
             {onInterruptQueued && queuedComments[0]?.queueTargetRunId ? (
               <Button
                 size="sm"
                 variant="outline"
-                className="border-red-300 text-red-700 hover:bg-red-50 hover:text-red-800 dark:border-red-500/40 dark:text-red-300 dark:hover:bg-red-500/10"
+                className={uiStyle("border-red-300 text-red-700 hover:bg-red-50 hover:text-red-800 dark:border-red-500/40 dark:text-red-300 dark:hover:bg-red-500/10", "border-destructive/30 text-destructive hover:bg-destructive/15 hover:text-foreground")}
                 disabled={interruptingQueuedRunId === queuedComments[0].queueTargetRunId}
                 onClick={() => void onInterruptQueued(queuedComments[0]!.queueTargetRunId!)}
               >
@@ -1009,6 +1044,8 @@ export function CommentThread({
                 key={comment.id}
                 comment={comment}
                 agentMap={agentMap}
+                userLabelMap={userLabelMap}
+                currentUserId={currentUserId}
                 companyId={companyId}
                 projectId={projectId}
                 highlightCommentId={highlightCommentId}
@@ -1021,7 +1058,7 @@ export function CommentThread({
       )}
 
       {composerDisabledReason ? (
-        <div className="rounded-md border border-amber-300/70 bg-amber-50/80 px-3 py-2 text-sm text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100">
+        <div className={uiStyle("rounded-md border border-amber-300/70 bg-amber-50/80 px-3 py-2 text-sm text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100", "rounded-md border border-warning/50 bg-warning-surface px-3 py-2 text-sm text-warning")}>
           {composerDisabledReason}
         </div>
       ) : (

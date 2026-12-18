@@ -23,6 +23,7 @@ concurrency:
 
 jobs:
   macos_runner_runtime:
+    if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event.merge_group.base_ref == 'refs/heads/master'
     uses: ./.github/workflows/macos-runner-runtime.yml
     permissions:
       contents: read
@@ -59,12 +60,14 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
-          node-version: 24
+          node-version-file: .nvmrc
           package-manager-cache: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
         with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit:buildx-stable-1
           buildkitd-config-inline: |
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
@@ -128,7 +131,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           # Same history as docker.yml, for `git describe` below.
@@ -164,7 +167,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version-file: .nvmrc
 
       - name: Refresh lockfile for Docker build context
         if: needs.runner_image.outputs.mode != 'published'
@@ -208,12 +211,47 @@ jobs:
           done
           df -h
 
+      - name: Enable containerd image store for OCI archive loading
+        run: |
+          set -euo pipefail
+          if docker info --format '{{json .DriverStatus}}' | grep -q 'containerd.snapshotter'; then
+            echo "Docker containerd image store already enabled."
+            exit 0
+          fi
+          sudo python3 - <<'PYTHON'
+          import json
+          from pathlib import Path
+          config = Path("/etc/docker/daemon.json")
+          settings = json.loads(config.read_text()) if config.exists() else {}
+          settings.setdefault("features", {})["containerd-snapshotter"] = True
+          config.write_text(json.dumps(settings))
+          PYTHON
+          sudo systemctl restart docker
+          status="$(docker info --format '{{json .DriverStatus}}')"
+          echo "$status"
+          echo "$status" | grep -q 'containerd.snapshotter' || {
+            echo "Docker containerd image store failed to activate." >&2
+            exit 1
+          }
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
         with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit:buildx-stable-1
           buildkitd-config-inline: |
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
+
+      - name: Package the cross-arch Linux SSH runtime
+        if: needs.runner_image.outputs.mode == 'published'
+        timeout-minutes: 10
+        env:
+          ARCH: ${{ matrix.arch }}
+          RUNNER_BUILD_CONTEXTS: ${{ needs.runner_image.outputs.build_contexts }}
+          RUNNER_INPUTS_DIGEST: ${{ needs.runner_image.outputs.inputs_digest }}
+          RUNTIME_INPUTS_DIGEST: ${{ needs.macos_runner_runtime.outputs.inputs_digest }}
+        run: node scripts/macos-runner-runtime.mjs package-cross-linux "$ARCH" "$RUNNER_BUILD_CONTEXTS" "$RUNNER_INPUTS_DIGEST" "$RUNTIME_INPUTS_DIGEST" docker/remote-runtimes
 
       - name: Compute schema migration labels
         id: schema

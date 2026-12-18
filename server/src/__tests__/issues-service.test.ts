@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { sql } from "drizzle-orm";
 import {
@@ -46,7 +46,9 @@ import {
   MAX_CHILD_ISSUES_CREATED_BY_HELPER,
   ISSUE_LIST_MAX_LIMIT,
   issueService,
+  listUnfinalizedExecutionWorkspaceIds,
   readIssueCommentRunLogText,
+  runWorkspaceIsFinalized,
 } from "../services/issues.ts";
 import { getRunLogStore } from "../services/run-log-store.js";
 import * as nativeRunLogRecovery from "../services/native-runtime/native-run-log-recovery.js";
@@ -662,6 +664,94 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
     expect(rejected?.status === "rejected" && rejected.reason)
       .toMatchObject({ status: 409, details: { code: "issue_status_version_changed" } });
     expect(await svc.getById(issueId)).toMatchObject({ status: "todo", statusVersion: original.statusVersion + 1 });
+  });
+
+  it("serializes fenced execution stage decisions under the task lock", async () => {
+    const companyId = randomUUID();
+    await seedIssueCompany(db, companyId);
+    await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: "approver-1", status: "active", membershipRole: "member" },
+      { companyId, principalType: "user", principalId: "approver-2", status: "active", membershipRole: "member" },
+    ]);
+    const issueId = randomUUID();
+    const stage1Id = randomUUID();
+    const stage2Id = randomUUID();
+    const attempt1Id = randomUUID();
+    const attempt2Id = randomUUID();
+    const pendingStage1 = {
+      status: "pending" as const,
+      currentStageId: stage1Id,
+      currentStageAttemptId: attempt1Id,
+      currentStageIndex: 0,
+      currentStageType: "approval" as const,
+      currentParticipant: { type: "user" as const, agentId: null, userId: "approver-1" },
+      returnAssignee: null,
+      reviewRequest: null,
+      completedStageIds: [],
+      lastDecisionId: null,
+      lastDecisionOutcome: null,
+    };
+    const pendingStage2 = {
+      ...pendingStage1,
+      currentStageId: stage2Id,
+      currentStageAttemptId: attempt2Id,
+      currentStageIndex: 1,
+      currentParticipant: { type: "user" as const, agentId: null, userId: "approver-2" },
+      completedStageIds: [stage1Id],
+    };
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Human approval stage lock test",
+      status: "in_review",
+      assigneeUserId: "approver-1",
+      executionState: pendingStage1,
+    });
+
+    await expect(
+      svc.update(issueId, {
+        status: "done",
+        executionState: null,
+        expectedExecutionStageId: stage1Id,
+        expectedExecutionStageAttemptId: attempt1Id,
+        actorUserId: "wrong-user",
+      }),
+    ).rejects.toMatchObject({ status: 409, details: { code: "execution_stage_participant_mismatch" } });
+
+    await expect(
+      svc.update(issueId, {
+        status: "done",
+        executionState: null,
+        expectedExecutionStageId: stage1Id,
+        expectedExecutionStageAttemptId: attempt2Id,
+        actorUserId: "approver-1",
+      }),
+    ).rejects.toMatchObject({ status: 409, details: { code: "execution_stage_changed" } });
+
+    const results = await Promise.allSettled([
+      svc.update(issueId, {
+        status: "in_review",
+        assigneeUserId: "approver-2",
+        executionState: pendingStage2,
+        expectedExecutionStageId: stage1Id,
+        expectedExecutionStageAttemptId: attempt1Id,
+        actorUserId: "approver-1",
+      }),
+      svc.update(issueId, {
+        status: "done",
+        executionState: null,
+        expectedExecutionStageId: stage1Id,
+        expectedExecutionStageAttemptId: attempt1Id,
+        actorUserId: "approver-1",
+      }),
+    ]);
+
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    const rejected = results.find((result) => result.status === "rejected");
+    expect(rejected?.status === "rejected" && rejected.reason).toMatchObject({
+      status: 409,
+      details: { code: "execution_stage_changed" },
+    });
   });
 
   it("rejects guarded writes outside backlog promotion without changing the task", async () => {
@@ -3434,6 +3524,235 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
     expect(issue.responsibleUserId).toBe(actorResponsibleUserId);
   });
 
+  it("transfers responsibleUserId to the assigning user when assigning an unassigned task to an agent", async () => {
+    const companyId = randomUUID();
+    const creatorUserId = randomUUID();
+    const assignerUserId = randomUUID();
+    const agentId = randomUUID();
+    const secondAgentId = randomUUID();
+    await seedIssueCompany(db, companyId);
+    await db.insert(agents).values([
+      {
+        id: agentId,
+        companyId,
+        name: "Worker One",
+        role: "engineer",
+        status: "idle",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+      {
+        id: secondAgentId,
+        companyId,
+        name: "Worker Two",
+        role: "engineer",
+        status: "idle",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+    ]);
+
+    const unassigned = await svc.create(companyId, {
+      title: "Unassigned todo task",
+      status: "todo",
+      createdByUserId: creatorUserId,
+    });
+    expect(unassigned.responsibleUserId).toBe(creatorUserId);
+
+    const assigned = await svc.update(unassigned.id, {
+      assigneeAgentId: agentId,
+      actorUserId: assignerUserId,
+    });
+    expect(assigned?.responsibleUserId).toBe(assignerUserId);
+    expect(assigned?.createdByUserId).toBe(creatorUserId);
+    expect(assigned?.changes).toMatchObject({
+      assigneeAgentId: { from: null, to: agentId },
+      responsibleUserId: { from: creatorUserId, to: assignerUserId },
+    });
+
+    const thirdUserId = randomUUID();
+    const reassigned = await svc.update(unassigned.id, {
+      assigneeAgentId: secondAgentId,
+      actorUserId: thirdUserId,
+    });
+    expect(reassigned?.responsibleUserId).toBe(assignerUserId);
+    expect(reassigned?.changes?.responsibleUserId).toBeUndefined();
+
+    const backlogUnassigned = await svc.create(companyId, {
+      title: "Unassigned backlog task",
+      status: "backlog",
+      createdByUserId: creatorUserId,
+    });
+    const backlogAssigned = await svc.update(backlogUnassigned.id, {
+      assigneeAgentId: agentId,
+      actorUserId: assignerUserId,
+    });
+    expect(backlogAssigned?.responsibleUserId).toBe(assignerUserId);
+
+    const doneUnassigned = await svc.create(companyId, {
+      title: "Unassigned done task",
+      status: "done",
+      createdByUserId: creatorUserId,
+    });
+    const doneAssigned = await svc.update(doneUnassigned.id, {
+      assigneeAgentId: agentId,
+      actorUserId: assignerUserId,
+    });
+    expect(doneAssigned?.responsibleUserId).toBe(creatorUserId);
+
+    const agentAssignedTarget = await svc.create(companyId, {
+      title: "Agent assigned task",
+      status: "todo",
+      createdByUserId: creatorUserId,
+    });
+    const agentAssigned = await svc.update(agentAssignedTarget.id, {
+      assigneeAgentId: secondAgentId,
+      actorAgentId: agentId,
+    });
+    expect(agentAssigned?.responsibleUserId).toBe(creatorUserId);
+
+    const privateAgentCreated = await svc.create(companyId, {
+      title: "Private agent-created unassigned task",
+      visibility: "private",
+      status: "todo",
+      createdByAgentId: agentId,
+      actorResponsibleUserId: creatorUserId,
+    });
+    expect(privateAgentCreated.createdByUserId).toBeNull();
+    expect(privateAgentCreated.responsibleUserId).toBe(creatorUserId);
+    const privateClaimed = await svc.update(privateAgentCreated.id, {
+      assigneeAgentId: secondAgentId,
+      actorUserId: assignerUserId,
+    });
+    expect(privateClaimed?.responsibleUserId).toBe(assignerUserId);
+    const preservedGrant = await db
+      .select()
+      .from(issueAccessGrants)
+      .where(
+        and(
+          eq(issueAccessGrants.issueId, privateAgentCreated.id),
+          eq(issueAccessGrants.subjectType, "user"),
+          eq(issueAccessGrants.subjectId, creatorUserId),
+        ),
+      );
+    expect(preservedGrant).toHaveLength(1);
+  });
+
+  it("transfers responsibleUserId when a user checks out an unassigned task for an agent", async () => {
+    const companyId = randomUUID();
+    const creatorUserId = randomUUID();
+    const assignerUserId = randomUUID();
+    const secondAssignerUserId = randomUUID();
+    const agentId = randomUUID();
+    await seedIssueCompany(db, companyId);
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Worker One",
+      role: "engineer",
+      status: "idle",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+
+    const unassigned = await svc.create(companyId, {
+      title: "Unassigned checkout task",
+      status: "todo",
+      createdByUserId: creatorUserId,
+    });
+    const checkedOut = await svc.checkout(unassigned.id, agentId, ["todo"], null, {
+      actorUserId: assignerUserId,
+    });
+    expect(checkedOut?.responsibleUserId).toBe(assignerUserId);
+    expect(checkedOut?.assigneeAgentId).toBe(agentId);
+    expect(checkedOut && "checkoutChanges" in checkedOut ? checkedOut.checkoutChanges : undefined).toEqual({
+      responsibleUserId: { from: creatorUserId, to: assignerUserId },
+    });
+
+    const repeatCheckout = await svc.checkout(unassigned.id, agentId, ["todo", "in_progress"], null, {
+      actorUserId: secondAssignerUserId,
+    });
+    expect(repeatCheckout?.responsibleUserId).toBe(assignerUserId);
+    expect(
+      repeatCheckout && "checkoutChanges" in repeatCheckout
+        ? repeatCheckout.checkoutChanges
+        : undefined,
+    ).toBeUndefined();
+  });
+
+  it("rejects personal private project assignment when a concurrent assignment changed responsibility", async () => {
+    const companyId = randomUUID();
+    const creatorUserId = randomUUID();
+    const firstAssignerUserId = randomUUID();
+    const secondAssignerUserId = randomUUID();
+    const firstAgentId = randomUUID();
+    const secondAgentId = randomUUID();
+    await seedIssueCompany(db, companyId);
+    await db.insert(agents).values([
+      {
+        id: firstAgentId,
+        companyId,
+        name: "Worker One",
+        role: "engineer",
+        status: "idle",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+      {
+        id: secondAgentId,
+        companyId,
+        name: "Worker Two",
+        role: "engineer",
+        status: "idle",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+    ]);
+    const [personalProject] = await db
+      .insert(projects)
+      .values({
+        companyId,
+        name: "Private Personal Project",
+        visibility: "private",
+      })
+      .returning();
+
+    const unassigned = await svc.create(companyId, {
+      title: "Concurrent private assignment task",
+      status: "todo",
+      createdByUserId: creatorUserId,
+    });
+
+    await svc.update(unassigned.id, {
+      assigneeAgentId: firstAgentId,
+      actorUserId: firstAssignerUserId,
+    });
+
+    await expect(
+      svc.update(unassigned.id, {
+        projectId: personalProject!.id,
+        assigneeAgentId: secondAgentId,
+        actorUserId: secondAssignerUserId,
+        expectedPersonalProjectResponsibleUserId: secondAssignerUserId,
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+
+    const latest = await svc.getById(unassigned.id);
+    expect(latest?.projectId).toBeNull();
+    expect(latest?.responsibleUserId).toBe(firstAssignerUserId);
+    expect(latest?.assigneeAgentId).toBe(firstAgentId);
+  });
+
   it("does not stamp the assignee default environment onto new issues", async () => {
     const companyId = randomUUID();
     const projectId = randomUUID();
@@ -3476,7 +3795,6 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
         enabled: true,
         defaultMode: "shared_workspace",
         allowIssueOverride: true,
-        defaultProjectWorkspaceId: projectWorkspaceId,
       },
     });
 
@@ -3551,7 +3869,6 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
         enabled: true,
         defaultMode: "shared_workspace",
         allowIssueOverride: true,
-        defaultProjectWorkspaceId: projectWorkspaceId,
         environmentId: projectEnvironmentId,
       },
     });
@@ -3640,7 +3957,6 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
         enabled: true,
         defaultMode: "shared_workspace",
         allowIssueOverride: true,
-        defaultProjectWorkspaceId: projectWorkspaceId,
       },
     });
 
@@ -3712,7 +4028,6 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
         enabled: true,
         defaultMode: "shared_workspace",
         allowIssueOverride: true,
-        defaultProjectWorkspaceId: projectWorkspaceId,
       },
     });
 
@@ -3835,64 +4150,68 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
     });
   });
 
-  it("inherits project and strategy, not the realized workspace, from an explicit source issue without creating a parent-child relationship", async () => {
-    const companyId = randomUUID();
-    const projectId = randomUUID();
-    const sourceIssueId = randomUUID();
-    const projectWorkspaceId = randomUUID();
-    const executionWorkspaceId = randomUUID();
+  it.each([true, false])(
+    "inherits project and strategy, not the realized workspace, from an explicit source issue without creating a parent-child relationship (explicit projectId=%s)",
+    async (explicitProjectId) => {
+      const companyId = randomUUID();
+      const projectId = randomUUID();
+      const sourceIssueId = randomUUID();
+      const projectWorkspaceId = randomUUID();
+      const executionWorkspaceId = randomUUID();
 
-    await seedIssueCompany(db, companyId);
-    await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+      await seedIssueCompany(db, companyId);
+      await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
 
-    await seedWorkspaceProject(db, companyId, projectId);
+      await seedWorkspaceProject(db, companyId, projectId);
 
-    await db.insert(projectWorkspaces).values({
-      id: projectWorkspaceId,
-      companyId,
-      projectId,
-      name: "Primary workspace",
-    });
+      await db.insert(projectWorkspaces).values({
+        id: projectWorkspaceId,
+        companyId,
+        projectId,
+        name: "Primary workspace",
+      });
 
-    await db.insert(executionWorkspaces).values({
-      id: executionWorkspaceId,
-      companyId,
-      projectId,
-      projectWorkspaceId,
-      mode: "operator_branch",
-      strategyType: "git_worktree",
-      name: "Operator branch",
-      status: "active",
-      providerType: "git_worktree",
-    });
-
-    await db.insert(issues).values({
-      id: sourceIssueId,
-      companyId,
-      projectId,
-      projectWorkspaceId,
-      title: "Source issue",
-      status: "todo",
-      priority: "medium",
-      executionWorkspaceId,
-      executionWorkspacePreference: "reuse_existing",
-      executionWorkspaceSettings: {
+      await db.insert(executionWorkspaces).values({
+        id: executionWorkspaceId,
+        companyId,
+        projectId,
+        projectWorkspaceId,
         mode: "operator_branch",
-      },
-    });
+        strategyType: "git_worktree",
+        name: "Operator branch",
+        status: "active",
+        providerType: "git_worktree",
+      });
 
-    const followUp = await svc.create(companyId, {
-      projectId,
-      title: "Follow-up issue",
-      inheritExecutionWorkspaceFromIssueId: sourceIssueId,
-    });
+      await db.insert(issues).values({
+        id: sourceIssueId,
+        companyId,
+        projectId,
+        projectWorkspaceId,
+        title: "Source issue",
+        status: "todo",
+        priority: "medium",
+        executionWorkspaceId,
+        executionWorkspacePreference: "reuse_existing",
+        executionWorkspaceSettings: {
+          mode: "operator_branch",
+        },
+      });
 
-    expect(followUp.parentId).toBeNull();
-    expect(followUp.projectWorkspaceId).toBe(projectWorkspaceId);
-    expect(followUp.executionWorkspaceId).toBeNull();
-    expect(followUp.executionWorkspacePreference).toBeNull();
-    expect(JSON.stringify(followUp.executionWorkspaceSettings ?? {})).not.toContain("operator_branch");
-  });
+      const followUp = await svc.create(companyId, {
+        ...(explicitProjectId ? { projectId } : {}),
+        title: "Follow-up issue",
+        inheritExecutionWorkspaceFromIssueId: sourceIssueId,
+      });
+
+      expect(followUp.parentId).toBeNull();
+      expect(followUp.projectId).toBe(projectId);
+      expect(followUp.projectWorkspaceId).toBe(projectWorkspaceId);
+      expect(followUp.executionWorkspaceId).toBeNull();
+      expect(followUp.executionWorkspacePreference).toBeNull();
+      expect(JSON.stringify(followUp.executionWorkspaceSettings ?? {})).not.toContain("operator_branch");
+    },
+  );
 
   it("createChild applies parent defaults, acceptance criteria, an independent workspace, and optional parent blocker chaining", async () => {
     const companyId = randomUUID();
@@ -4071,6 +4390,7 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
         companyId,
         projectId: parentProjectId,
         name: "paperclip",
+        cwd: "/workspaces/paperclip",
         isPrimary: true,
       },
       {
@@ -4078,6 +4398,7 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
         companyId,
         projectId: targetProjectId,
         name: "paperclip-id",
+        cwd: "/workspaces/paperclip-id",
         isPrimary: true,
       },
     ]);
@@ -4883,6 +5204,71 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
     },
   );
 
+  it("orders blocker operations with equal start times by creation", async () => {
+    const f = await seedSharedWorkspaceDependency();
+    const startedAt = new Date("2026-05-23T22:00:00.000Z");
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.blockerId, phase: "workspace_finalize", status: "succeeded", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.002Z") });
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.blockerId, phase: "worktree_prepare", status: "succeeded", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.001Z") });
+    await expect(svc.getDependencyReadiness(f.dependentId)).resolves.toMatchObject({
+      isDependencyReady: true,
+      pendingFinalizeBlockerIssueIds: [],
+    });
+
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.blockerId, phase: "worktree_prepare", status: "succeeded", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.003Z") });
+    await expect(svc.getDependencyReadiness(f.dependentId)).resolves.toMatchObject({
+      isDependencyReady: false,
+      pendingFinalizeBlockerIssueIds: [f.blockerId],
+    });
+  });
+
+  it("clears a blocker operation with a foreign finalize created later at the same start time", async () => {
+    const f = await seedSharedWorkspaceDependency();
+    const startedAt = new Date("2026-05-23T22:00:00.000Z");
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.blockerId, phase: "worktree_prepare", status: "succeeded", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.001Z") });
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.foreignIssueId, phase: "workspace_finalize", status: "succeeded", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.002Z") });
+    await expect(svc.getDependencyReadiness(f.dependentId)).resolves.toMatchObject({
+      isDependencyReady: true,
+      pendingFinalizeBlockerIssueIds: [],
+    });
+  });
+
+  it("lists a workspace as unfinalized when an operation is created after its finalize at the same start time", async () => {
+    const f = await seedSharedWorkspaceDependency();
+    const startedAt = new Date("2026-05-23T22:00:00.000Z");
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.blockerId, phase: "workspace_finalize", status: "succeeded", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.001Z") });
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.blockerId, phase: "worktree_prepare", status: "running", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.002Z") });
+    expect([...await listUnfinalizedExecutionWorkspaceIds(db, f.companyId, [f.executionWorkspaceId])])
+      .toEqual([f.executionWorkspaceId]);
+  });
+
+  it("uses the last created finalize of a run when finalize start times are equal", async () => {
+    const f = await seedSharedWorkspaceDependency();
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.assigneeAgentId, status: "running" });
+    const startedAt = new Date("2026-05-23T22:00:00.000Z");
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      heartbeatRunId: runId, phase: "workspace_finalize", status: "failed", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.001Z") });
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      heartbeatRunId: runId, phase: "workspace_finalize", status: "running", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.002Z") });
+    await expect(runWorkspaceIsFinalized(db, f.companyId, f.executionWorkspaceId, runId)).resolves.toBe(false);
+  });
+
   it("reports dependency readiness for blocked issue chains", async () => {
     const companyId = randomUUID();
     await seedIssueCompany(db, companyId);
@@ -5170,6 +5556,7 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
         companyId,
         projectId: parentProjectId,
         name: "paperclip",
+        cwd: "/workspaces/paperclip",
         isPrimary: true,
       },
       {
@@ -5177,6 +5564,7 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
         companyId,
         projectId: targetProjectId,
         name: "paperclip-id",
+        cwd: "/workspaces/paperclip-id",
         isPrimary: true,
       },
     ]);
@@ -5262,65 +5650,6 @@ describeEmbeddedPostgres("issueService.create workspace inheritance", () => {
       mode: "inherit",
       workspaceStrategy: { type: "git_worktree" },
     });
-  });
-
-  it("inherits project and strategy, not the realized workspace, from an explicit source issue without creating a parent-child relationship", async () => {
-    const companyId = randomUUID();
-    const projectId = randomUUID();
-    const sourceIssueId = randomUUID();
-    const projectWorkspaceId = randomUUID();
-    const executionWorkspaceId = randomUUID();
-
-    await seedIssueCompany(db, companyId);
-    await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
-
-    await seedWorkspaceProject(db, companyId, projectId);
-
-    await db.insert(projectWorkspaces).values({
-      id: projectWorkspaceId,
-      companyId,
-      projectId,
-      name: "Primary workspace",
-    });
-
-    await db.insert(executionWorkspaces).values({
-      id: executionWorkspaceId,
-      companyId,
-      projectId,
-      projectWorkspaceId,
-      mode: "operator_branch",
-      strategyType: "git_worktree",
-      name: "Operator branch",
-      status: "active",
-      providerType: "git_worktree",
-    });
-
-    await db.insert(issues).values({
-      id: sourceIssueId,
-      companyId,
-      projectId,
-      projectWorkspaceId,
-      title: "Source issue",
-      status: "todo",
-      priority: "medium",
-      executionWorkspaceId,
-      executionWorkspacePreference: "reuse_existing",
-      executionWorkspaceSettings: {
-        mode: "operator_branch",
-      },
-    });
-
-    const followUp = await svc.create(companyId, {
-      title: "Follow-up issue",
-      inheritExecutionWorkspaceFromIssueId: sourceIssueId,
-    });
-
-    expect(followUp.parentId).toBeNull();
-    expect(followUp.projectId).toBe(projectId);
-    expect(followUp.projectWorkspaceId).toBe(projectWorkspaceId);
-    expect(followUp.executionWorkspaceId).toBeNull();
-    expect(followUp.executionWorkspacePreference).toBeNull();
-    expect(JSON.stringify(followUp.executionWorkspaceSettings ?? {})).not.toContain("operator_branch");
   });
 
   it("preserves projectless organization when an update adds workspace linkage", async () => {
