@@ -626,9 +626,30 @@ describeEmbeddedPostgres("work timeline truncation discovery and straddling pari
       };
     });
 
+    const distractorUnfinishedRuns = Array.from({ length: 120 }, (_, idx) => {
+      const distId = distractorIssueIds[idx % distractorIssueIds.length]!;
+      const isLegacy = idx % 3 === 0;
+      return {
+        id: randomUUID(),
+        companyId,
+        agentId,
+        scopeKind: isLegacy ? ("company" as const) : ("issue" as const),
+        nativeIssueId: isLegacy ? null : distId,
+        issueId: isLegacy ? null : distId,
+        status: idx % 2 === 0 ? "running" : "failed",
+        invocationSource: "issue_assigned",
+        startedAt: new Date(Date.parse("2026-03-04T06:00:00Z") + idx * 10_000),
+        finishedAt: null,
+        createdAt: new Date(Date.parse("2026-03-04T06:00:00Z") + idx * 10_000),
+        updatedAt: new Date(Date.parse("2026-03-04T06:00:00Z") + idx * 10_000),
+        contextSnapshot: isLegacy ? { issueId: distId } : largeContext,
+      };
+    });
+
     await db.transaction(async (tx) => {
       await tx.insert(heartbeatRuns).values([
         ...distractorRuns,
+        ...distractorUnfinishedRuns,
         {
           id: targetNativeRunId,
           companyId,
@@ -689,6 +710,7 @@ describeEmbeddedPostgres("work timeline truncation discovery and straddling pari
 
     await db.execute(sql`analyze heartbeat_runs`);
     await db.execute(sql`analyze activity_log`);
+    await db.execute(sql`select pg_stat_force_next_flush()`);
 
     const toastSizeRows = await db.$client.unsafe(
       `select pg_relation_size(reltoastrelid)::bigint as toast_bytes from pg_class where oid = 'heartbeat_runs'::regclass`,
@@ -775,8 +797,26 @@ describeEmbeddedPostgres("work timeline truncation discovery and straddling pari
         scopedIndexes.has("heartbeat_runs_company_ctx_issue_created_idx")
         || scopedIndexes.has("heartbeat_runs_company_issue_created_idx"),
       ).toBe(true);
-      expect(scopedIndexes.has("heartbeat_runs_company_finished_idx")).toBe(false);
+      expect(scopedIndexes.has("heartbeat_runs_company_live_ctx_issue_idx")).toBe(false);
       expect(scopedPlan.some((node) => node.type === "Seq Scan")).toBe(false);
+      await planDb.$client.unsafe("SET enable_seqscan = off");
+      let actualScopedRemoved = 0;
+      try {
+        const actualExplain = await planDb.$client.unsafe(
+          `explain (analyze, format json) ${scopedRunsQuery!.query}`,
+          scopedRunsQuery!.parameters as any[],
+        );
+        const collectNodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(collectNodes)];
+        actualScopedRemoved = collectNodes(actualExplain[0]!["QUERY PLAN"][0].Plan)
+          .filter((node) => node["Relation Name"] === "heartbeat_runs")
+          .reduce(
+            (sum, node) => sum + Number(node["Rows Removed by Filter"] ?? 0) * Number(node["Actual Loops"] ?? 1),
+            0,
+          );
+      } finally {
+        await planDb.$client.unsafe("RESET enable_seqscan").catch(() => {});
+      }
+      expect(actualScopedRemoved).toBeLessThan(20);
 
       const straddlingPlan = await explainGenericPlan(
         planDb,

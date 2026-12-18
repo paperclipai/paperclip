@@ -422,17 +422,18 @@ export async function loadScopedStraddlingActivityPairs(
   return rows.map((row) => ({ runId: row.run_id, issueId: row.entity_id }));
 }
 
-function runMatchesIssueIdsGuarded(issueIds: string[]) {
-  return sql<boolean>`case
-    when ${heartbeatRuns.nativeIssueId} is not null then ${heartbeatRuns.nativeIssueId} = any(${sql.param(issueIds)}::uuid[])
-    when ${heartbeatRuns.issueId} is not null then ${heartbeatRuns.issueId} = any(${sql.param(issueIds)}::uuid[])
-    else (${heartbeatRuns.contextSnapshot} ->> 'issueId') = any(${sql.param(issueIds)}::text[])
-  end`;
-}
-
 export function loadOverlappingRuns(db: Db, companyId: string, from: Date, to: Date, issueIds: string[]) {
   if (issueIds.length === 0) return Promise.resolve([] as OverlappingRunRow[]);
-  const [finishedRunArm, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(companyId, from, to);
+  const [finishedRunArm] = overlappingRunArmConditions(companyId, from, to);
+  const unfinishedRunArm = and(
+    eq(heartbeatRuns.companyId, companyId),
+    isNull(heartbeatRuns.finishedAt),
+    runOverlapsWindow(from, to),
+    or(
+      sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')`,
+      and(gte(heartbeatRuns.createdAt, from), lte(heartbeatRuns.createdAt, to)),
+    ),
+  )!;
   const usage = runUsageProjection();
   const selectRunArm = (issueIdExpr: SQL<string | null>, condition: SQL) =>
     db
@@ -454,39 +455,38 @@ export function loadOverlappingRuns(db: Db, companyId: string, from: Date, to: D
       .from(heartbeatRuns)
       .where(condition);
 
-  const guardedIssueFilter = runMatchesIssueIdsGuarded(issueIds);
-  const runIssueId = runIssueIdExpr();
-
-  return unionAll(
-    selectRunArm(
+  const issueArms: Array<[SQL<string | null>, SQL]> = [
+    [
       sql<string | null>`${heartbeatRuns.nativeIssueId}::text`,
       and(
-        finishedRunArm,
         isNotNull(heartbeatRuns.nativeIssueId),
         sql`${heartbeatRuns.nativeIssueId} = any(${sql.param(issueIds)}::uuid[])`,
       )!,
-    ),
-    selectRunArm(
+    ],
+    [
       sql<string | null>`${heartbeatRuns.issueId}::text`,
       and(
-        finishedRunArm,
         isNull(heartbeatRuns.nativeIssueId),
         isNotNull(heartbeatRuns.issueId),
         sql`${heartbeatRuns.issueId} = any(${sql.param(issueIds)}::uuid[])`,
       )!,
-    ),
-    selectRunArm(
+    ],
+    [
       sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
       and(
-        finishedRunArm,
         isNull(heartbeatRuns.nativeIssueId),
         isNull(heartbeatRuns.issueId),
         sql`(${heartbeatRuns.contextSnapshot} ->> 'issueId') = any(${sql.param(issueIds)}::text[])`,
       )!,
+    ],
+  ];
+
+  const [arm0, arm1, arm2, arm3, arm4, arm5] = [finishedRunArm, unfinishedRunArm].flatMap((windowArm) =>
+    issueArms.map(([issueIdExpr, issueCondition]) =>
+      selectRunArm(issueIdExpr, and(windowArm, issueCondition)!),
     ),
-    selectRunArm(runIssueId, and(liveRunArm, guardedIssueFilter)!),
-    selectRunArm(runIssueId, and(otherUnfinishedRunArm, guardedIssueFilter)!),
   );
+  return unionAll(arm0!, arm1!, arm2!, arm3!, arm4!, arm5!);
 }
 
 export function loadRunUsageByIds(db: Db, companyId: string, runIds: string[]) {
