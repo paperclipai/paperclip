@@ -42,9 +42,6 @@ function publishStatus(agent: typeof agents.$inferSelect, outcome: string) {
 }
 
 export function settledAgentWorkCondition(liveRunIds: ReadonlySet<string>, now: Date) {
-  // Live-run registries also hold adapter-side process ids such as
-  // `opencode-models-…`; only well-formed UUIDs can match a run's primary key,
-  // so they are the only ones the `::uuid` cast may see.
   const localRunIds = [...liveRunIds].filter(id => RUN_ID_UUID_RE.test(id));
   const localRuns = localRunIds.length > 0
     ? sql`AND NOT EXISTS (SELECT 1 FROM heartbeat_runs r

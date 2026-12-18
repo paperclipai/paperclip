@@ -231,9 +231,6 @@ describePostgres("heartbeat recovery module ownership", () => {
     await db.update(agents).set({ status: "running", updatedAt: stale })
       .where(eq(agents.id, run.agentId));
     const statuses = createHeartbeatAgentStatus(db);
-    // Adapter-side process ids such as `opencode-models-…` share the live-run
-    // registries; they can never match a run's primary key and must neither
-    // reach the ::uuid cast nor shield a still-live run from exclusion.
     const adapterProcessId = "opencode-models-1797357001757-826a1e23a3fa98";
     expect(await statuses.reconcileStrandedAgentStatuses(() => new Set([adapterProcessId, run.id])))
       .not.toContain(run.agentId);
