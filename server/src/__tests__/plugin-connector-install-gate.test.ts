@@ -7,7 +7,7 @@ import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, companies, companyMemberships, createDb, heartbeatRuns, issues, plugins, principalPermissionGrants, toolConnectionInstalls,
+  agents, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, plugins, principalPermissionGrants, toolConnectionInstalls, toolConnections, toolGatewaySessions, toolPolicies, toolActionRequests, issueThreadInteractions,
 } from "@paperclipai/db";
 import { pluginAppSlug, pluginManifestV1Schema, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { toolAccessRoutes } from "../routes/tool-access.js";
@@ -128,10 +128,164 @@ const support = await getEmbeddedPostgresTestSupport();
       const assigned = await createAssignedMcpTools({ gateway, companyId: company!.id, gatewayPublicId, bearerToken: server.token });
       return { listed, assigned, gatewayPublicId, bearerToken: server.token };
     };
-    return { company: company!, agentA: agentA!, agentB: agentB!, routes, gateway, sessions, connect, gatewayTools, runner };
+    return { company: company!, agentA: agentA!, agentB: agentB!, routes, gateway, runs, sessions, connect, gatewayTools, runner };
   }
 
   const executeCalls = () => workerCalls.filter((call) => call.method === "executeTool").length;
+
+  async function liveFixture() {
+    const f = await setup();
+    const runId = f.runs.get(f.agentA.id)!;
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const binding = {
+      companyId: f.company.id, agentId: f.agentA.id, runId, issueId: run!.issueId!,
+      sessionToken: f.sessions.get(f.agentA.id)!,
+    };
+    const resolve = (catalogEntryIds: string[]) => f.gateway.resolveRunTools({ ...binding, catalogEntryIds });
+    return { ...f, binding, resolve };
+  }
+
+  it("uses current installs for the same verified run without broadening named gateways", async () => {
+    const f = await liveFixture();
+    expect(await f.runner(f.agentA.id)).toBeNull();
+    expect(await f.resolve([randomUUID()])).toEqual([]);
+    const first = await f.connect({ galleryKey: SHARED, connectionMethodKey: "none" }, [f.agentA.id]);
+    const pinned = await f.runner(f.agentA.id);
+    const second = await f.connect({ galleryKey: OTHER, connectionMethodKey: "none" }, [f.agentA.id]);
+    const tools = await f.gatewayTools(f.agentA.id);
+    const ids = tools.map(t => t.catalogEntryId!);
+    expect((await f.resolve(ids)).map(t => t.connectionId).sort()).toEqual([first, second].sort());
+    const other = tools.find(t => t.connectionId === second)!;
+    const call = () => f.gateway.executeTool({
+      sessionToken: f.binding.sessionToken, tool: other.name, parameters: {}, idempotencyKey: randomUUID(),
+      runTarget: { ...f.binding, catalogEntryId: other.catalogEntryId! },
+    });
+    expect((await f.gateway.listToolsForNamedGateway(pinned!)).map(t => t.connectionId)).not.toContain(second);
+    const before = executeCalls();
+    await call();
+    expect(executeCalls()).toBe(before + 1);
+    await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, second));
+    expect((await f.resolve(ids)).map(t => t.connectionId)).toEqual([first]);
+    await expect(call()).rejects.toMatchObject({ reasonCode: "run_tool_unavailable" });
+    expect(executeCalls()).toBe(before + 1);
+  });
+
+  it("rejects wrong owners, task changes, invalid sessions and named credentials even on empty reads", async () => {
+    const f = await liveFixture();
+    await f.connect({ galleryKey: SHARED, connectionMethodKey: "none" }, [f.agentA.id]);
+    const pinned = (await f.runner(f.agentA.id))!;
+    for (const mismatch of [
+      { companyId: randomUUID() }, { agentId: f.agentB.id }, { runId: f.runs.get(f.agentB.id)! },
+      { issueId: randomUUID() }, { sessionToken: f.sessions.get(f.agentB.id)! },
+      { sessionToken: pinned.bearerToken }, { sessionToken: randomUUID() },
+    ]) {
+      await expect(f.gateway.resolveRunTools({ ...f.binding, ...mismatch, catalogEntryIds: [] })).rejects.toThrow();
+    }
+    const [other] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runs.get(f.agentB.id)!));
+    await db.update(toolGatewaySessions).set({ issueId: other!.issueId }).where(eq(toolGatewaySessions.runId, f.binding.runId));
+    await expect(f.gateway.resolveRunTools({ ...f.binding, issueId: other!.issueId, catalogEntryIds: [] }))
+      .rejects.toMatchObject({ reasonCode: "run_tool_scope_mismatch" });
+    await db.update(toolGatewaySessions).set({ revokedAt: new Date() }).where(eq(toolGatewaySessions.runId, f.binding.runId));
+    await expect(f.resolve([])).rejects.toMatchObject({ reasonCode: "session_revoked" });
+  });
+
+  it("uses the current task mode and the acting user's own credential before discovery or dispatch", async () => {
+    const f = await liveFixture();
+    const connectionId = await f.connect({ galleryKey: SHARED, connectionMethodKey: "none" }, [f.agentA.id]);
+    const [tool] = await f.gatewayTools(f.agentA.id);
+    const ids = [tool!.catalogEntryId!];
+    const call = () => f.gateway.executeTool({
+      sessionToken: f.binding.sessionToken, tool: tool!.name, parameters: {}, idempotencyKey: randomUUID(),
+      runTarget: { ...f.binding, catalogEntryId: ids[0]! },
+    });
+    const before = executeCalls();
+    await db.update(issues).set({ workMode: "skill_test" }).where(eq(issues.id, f.binding.issueId));
+    expect(await f.resolve(ids)).toEqual([]);
+    await expect(call()).rejects.toThrow();
+    await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, f.binding.issueId));
+    await db.update(toolConnections).set({ credentialPolicy: "per_user" }).where(eq(toolConnections.id, connectionId));
+    await db.insert(connectionGrants).values({ companyId: f.company.id, connectionId, kind: "user", subjectUserId: "board-user", status: "active" });
+    expect(await f.resolve(ids)).toHaveLength(1);
+    await db.update(heartbeatRuns).set({ responsibleUserId: "another-user" }).where(eq(heartbeatRuns.id, f.binding.runId));
+    expect(await f.resolve(ids)).toEqual([]);
+    await expect(call()).rejects.toThrow();
+    expect(executeCalls()).toBe(before);
+  });
+
+  it("checks argument conditions against the invocation after discovery changes", async () => {
+    const f = await liveFixture();
+    const connectionId = await f.connect({ galleryKey: SHARED, connectionMethodKey: "none" }, [f.agentA.id]);
+    const [initial] = await f.gatewayTools(f.agentA.id);
+    const id = initial!.catalogEntryId!;
+    const [tool] = await f.resolve([id]);
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id, name: "Require query", priority: 1, policyType: "block",
+      selectors: { connectionId }, conditions: { arguments: { fieldAbsent: ["query"] } },
+    });
+    expect(await f.resolve([id])).toEqual([]);
+    const call = (parameters: Record<string, unknown>) => f.gateway.executeTool({
+      sessionToken: f.binding.sessionToken, tool: tool!.name, parameters, idempotencyKey: randomUUID(),
+      runTarget: { ...f.binding, catalogEntryId: id },
+    });
+    const before = executeCalls();
+    await expect(call({})).rejects.toThrow();
+    await call({ query: "allowed" });
+    expect(executeCalls()).toBe(before + 1);
+  });
+
+  it.each(["approval", "keyed replay", "last rate slot replay"])("rechecks the governed payload before %s", async path => {
+    const f = await liveFixture();
+    const connectionId = await f.connect({ galleryKey: SHARED, connectionMethodKey: "none" }, [f.agentA.id]);
+    const [tool] = await f.gatewayTools(f.agentA.id);
+    const parameters = path === "approval" ? {} : { query: "q".repeat(600) };
+    const call = {
+      sessionToken: f.binding.sessionToken, tool: tool!.name, parameters, idempotencyKey: randomUUID(),
+      runTarget: { ...f.binding, catalogEntryId: tool!.catalogEntryId! },
+    };
+    const companyId = f.company.id;
+    let approvedActionRequestId: string | undefined;
+    if (path !== "keyed replay") {
+      await db.insert(toolPolicies).values({
+        companyId, name: "One lookup", policyType: "rate_limit", priority: 1, selectors: { connectionId },
+        config: { limit: 1, windowSeconds: 3600, keyBy: ["agent", "tool"] },
+      });
+    }
+    if (path === "approval") {
+      await db.insert(toolPolicies).values({ companyId, name: "Review lookup", priority: 2, policyType: "require_approval", selectors: { connectionId } });
+      await expect(f.gateway.executeTool(call)).rejects.toMatchObject({ reasonCode: "approval_required" });
+      const [request] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, companyId));
+      approvedActionRequestId = request!.id;
+      await db.update(issueThreadInteractions).set({ status: "accepted", resolvedByUserId: "board-user", resolvedAt: new Date() })
+        .where(eq(issueThreadInteractions.id, request!.interactionId!));
+    } else {
+      const before = executeCalls();
+      const first = await f.gateway.executeTool(call);
+      await expect(f.gateway.executeTool(call)).resolves.toMatchObject({ status: "replayed", invocationId: first.invocationId });
+      expect(executeCalls()).toBe(before + 1);
+      if (path === "last rate slot replay") {
+        await expect(f.gateway.executeTool({ ...call, idempotencyKey: randomUUID() }))
+          .rejects.toMatchObject({ reasonCode: "rate_limited" });
+      } else {
+        await expect(f.gateway.executeTool({ ...call, parameters: { query: parameters.query + "!" } }))
+          .rejects.toMatchObject({ reasonCode: "run_tool_idempotency_conflict" });
+      }
+    }
+    const [block] = await db.insert(toolPolicies).values({
+      companyId, name: "Block the reviewed arguments", priority: 0, policyType: "block", selectors: { connectionId },
+      conditions: path === "approval" ? { arguments: { fieldAbsent: ["query"] } } : {},
+    }).returning();
+    const before = executeCalls();
+    await expect(f.gateway.executeTool({
+      ...call, approvedActionRequestId, parameters: approvedActionRequestId ? { query: "not reviewed" } : parameters,
+    })).rejects.toMatchObject({ reasonCode: "deny_policy_block" });
+    expect(executeCalls()).toBe(before);
+    if (approvedActionRequestId) {
+      await db.delete(toolPolicies).where(eq(toolPolicies.id, block!.id));
+      await f.gateway.executeTool({ ...call, approvedActionRequestId });
+      await expect(f.gateway.executeTool(call)).resolves.toMatchObject({ status: "replayed" });
+      expect(executeCalls()).toBe(before + 1);
+    }
+  });
 
   it.each([
     { label: "organization grant", body: { galleryKey: SHARED, connectionMethodKey: "none" }, perAgent: false },
