@@ -392,6 +392,7 @@ import type { Db } from "@paperclipai/db";
 import {
   CHAT_PROVIDERS,
   ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
+  agentHarnessType,
   isEnvironmentDriverSupportedForAdapter,
 } from "@paperclipai/shared";
 import {
@@ -524,7 +525,7 @@ import {
 import {
   applyDefaultIsolatedExecutionWorkspacePolicy,
   buildExecutionWorkspaceAdapterConfig,
-  parseIssueAssigneeAdapterOverrides,
+  parseIssueAssigneeAdapterOverridesForHarness,
   gateProjectExecutionWorkspacePolicy,
   parseIssueExecutionWorkspaceSettings,
   resolveExecutionWorkspaceMode,
@@ -2606,12 +2607,20 @@ export function heartbeatService(
         context[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY] = true;
       }
       const wakeCommentId = deriveCommentId(context, null);
-      let issueAssigneeOverrides =
+      const scopedIssueAssigneeOverrides =
         issueContext && issueContext.assigneeAgentId === agent.id
-          ? parseIssueAssigneeAdapterOverrides(
+          ? parseIssueAssigneeAdapterOverridesForHarness(
               issueContext.assigneeAdapterOverrides,
+              agentHarnessType(agent.adapterType, parseObject(agent.adapterConfig)),
             )
           : null;
+      let issueAssigneeOverrides = scopedIssueAssigneeOverrides?.overrides ?? null;
+      if (scopedIssueAssigneeOverrides?.ignored) {
+        const { writtenForHarness, currentHarness, keys } = scopedIssueAssigneeOverrides.ignored;
+        await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn",
+          message: `Task model settings were chosen for ${writtenForHarness} and are not used with ${currentHarness}; the agent's own settings apply`,
+          payload: { code: "task_overrides_harness_mismatch", writtenForHarness, currentHarness, ignoredKeys: keys } });
+      }
       const isolatedWorkspacesEnabled =
         experimentalInstanceSettings.enableIsolatedWorkspaces;
       // Inert on its own: the operator default only reaches the resolver when

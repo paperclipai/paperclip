@@ -126,7 +126,7 @@ import {
 import { IssueUnifiedLabelsRow } from "../UnifiedLabels";
 import {
   asRecord,
-  compactRecord,
+  buildAssigneeOverrideWithConfig as buildAssigneeOverrideWithConfigFor,
   isMainIssueWorkspace,
   overrideLane,
   sortAdapterModels,
@@ -868,14 +868,8 @@ export function IssueProperties({
   const updateAssigneeAdapterOverrides = (next: Issue["assigneeAdapterOverrides"]) => {
     onUpdate({ assigneeAdapterOverrides: next });
   };
-  const buildAssigneeOverrideWithConfig = (adapterConfig: Record<string, unknown>) => {
-    const nextConfig = compactRecord(adapterConfig);
-    const next = compactRecord({
-      useProjectWorkspace: assigneeAdapterOverrides?.useProjectWorkspace,
-      ...(Object.keys(nextConfig).length > 0 ? { adapterConfig: nextConfig } : {}),
-    });
-    return Object.keys(next).length > 0 ? next : null;
-  };
+  const buildAssigneeOverrideWithConfig = (adapterConfig: Record<string, unknown>) =>
+    buildAssigneeOverrideWithConfigFor(assigneeAdapterOverrides, adapterConfig);
   const updateAssigneeOverrideConfig = (patch: Record<string, unknown>) => {
     updateAssigneeAdapterOverrides(
       buildAssigneeOverrideWithConfig({

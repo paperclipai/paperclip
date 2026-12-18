@@ -860,6 +860,27 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     expect(JSON.stringify(input?.context.paperclipWake)).not.toContain("untrusted wake instructions");
   });
 
+  it("runs with the agent's own model when the task's model settings were saved for another harness", async () => {
+    const f = await seed();
+    const saved = { harnessType: "claude_local", adapterConfig: { model: "claude-opus-4-5", effort: "high", env: { TASK_ONLY: "task" } } };
+    await db.update(issues).set({ assigneeAdapterOverrides: saved }).where(eq(issues.id, f.issueId));
+    const { finished, input } = await execute(f);
+    expect(finished.status, finished.error ?? undefined).toBe("succeeded");
+    expect(input?.config).toMatchObject({ model: "agent-model", env: { TASK_ONLY: "task", AGENT_ONLY: "agent-only" } });
+    expect(input?.config).not.toHaveProperty("effort");
+    const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, finished.id));
+    expect(events).toContainEqual(expect.objectContaining({ level: "warn", payload: {
+      code: "task_overrides_harness_mismatch", writtenForHarness: "claude_local", currentHarness: "codex_local", ignoredKeys: ["model", "effort"],
+    } }));
+    const [stored] = await db.select({ overrides: issues.assigneeAdapterOverrides }).from(issues).where(eq(issues.id, f.issueId));
+    expect(stored?.overrides).toEqual(saved);
+
+    await db.update(issues).set({ status: "todo", assigneeAdapterOverrides: { harnessType: "codex_local", adapterConfig: { model: "issue-model" } } }).where(eq(issues.id, f.issueId));
+    const current = await execute(f);
+    expect(current.finished.status, current.finished.error ?? undefined).toBe("succeeded");
+    expect(current.input?.config).toMatchObject({ model: "issue-model" });
+  });
+
   it("delivers the selected credential in an isolated home and removes it after completion", async () => {
     vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.test");
     const f = await seed(true);

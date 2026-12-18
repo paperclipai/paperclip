@@ -1,14 +1,14 @@
 import { managedSandboxRequired } from "./managed-sandbox-host-floor.js";
 import { agents, environments, executionWorkspaces, issues, projects, projectWorkspaces, type Db } from "@paperclipai/db";
 import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@paperclipai/adapter-claude-local";
-import { envBindingSchema } from "@paperclipai/shared";
+import { agentHarnessType, envBindingSchema, reconcileTaskOverrideHarness } from "@paperclipai/shared";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { parseObject } from "../adapters/utils.js";
 import { mergeExecutionEnv, readRoutineExecutionEnvironments } from "./execution-environment-bindings.js";
 import {
   buildExecutionWorkspaceAdapterConfig,
-  parseIssueAssigneeAdapterOverrides,
+  parseIssueAssigneeAdapterOverridesForHarness,
   parseIssueExecutionWorkspaceSettings,
   resolveExecutionWorkspaceEnvironmentId,
 } from "./execution-workspace-policy.js";
@@ -90,7 +90,7 @@ export async function claudeCodeRetryBlocks(db: Db, companyId: string, candidate
   if (!failed.size) return blocked;
   const sourceProject = alias(projects, "claude_workspace_source_project");
   const rows = await db.select({
-    issueId: issues.id, agentId: agents.id, adapterConfig: agents.adapterConfig, overrides: issues.assigneeAdapterOverrides,
+    issueId: issues.id, agentId: agents.id, adapterType: agents.adapterType, adapterConfig: agents.adapterConfig, overrides: issues.assigneeAdapterOverrides,
     defaultEnvironmentId: agents.defaultEnvironmentId, permissions: agents.permissions, runtimeConfig: agents.runtimeConfig,
     originKind: issues.originKind, originId: issues.originId, originRunId: issues.originRunId,
     executionPolicy: issues.executionPolicy, workspaceSettings: issues.executionWorkspaceSettings,
@@ -149,9 +149,10 @@ export async function claudeCodeRetryBlocks(db: Db, companyId: string, candidate
     if (environmentId && environment?.driver !== "local") return [];
     const config = buildExecutionWorkspaceAdapterConfig({
       agentConfig: parseObject(row.adapterConfig),
-      adapterConfigOverrides: parseIssueAssigneeAdapterOverrides(
-        failure.pendingOverrides === undefined ? row.overrides : failure.pendingOverrides,
-      )?.adapterConfig,
+      adapterConfigOverrides: parseIssueAssigneeAdapterOverridesForHarness(
+        failure.pendingOverrides === undefined ? row.overrides : reconcileTaskOverrideHarness(row.overrides, failure.pendingOverrides),
+        agentHarnessType(row.adapterType, parseObject(row.adapterConfig)),
+      ).overrides?.adapterConfig,
       projectPolicy: null, issueSettings: null, mode: "agent_default", legacyUseProjectWorkspace: null,
     });
     return resolveClaudeExecutionEngine(config).engine === "acp" ? [{ row, config, environment }] : [];

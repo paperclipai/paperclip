@@ -413,6 +413,7 @@ export const issueAssigneeAdapterOverridesSchema = z
       .refine(config => !config.env || typeof config.env !== "object" || !Object.keys(config.env).some(key => ["BASH_ENV", "ZDOTDIR", "GH_CONFIG_DIR", "PAPERCLIP_GITHUB_LAUNCHER_DIR"].includes(key.toUpperCase())), "Managed shell helpers must be provisioned by the execution environment, not on a task")
       .optional(),
     useProjectWorkspace: z.boolean().optional(),
+    harnessType: z.string().trim().min(1).max(100).optional(),
   })
   .strict();
 

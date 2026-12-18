@@ -12,6 +12,7 @@ import {
   issueExecutionWorkspaceModeForPersistedWorkspace,
   parseIssueExecutionWorkspaceSettings,
   parseIssueAssigneeAdapterOverrides,
+  parseIssueAssigneeAdapterOverridesForHarness,
   parseProjectExecutionWorkspacePolicy,
   ManagedSandboxUnavailableError,
   resolveEffectiveWorkspaceStrategyType,
@@ -23,6 +24,26 @@ import {
 } from "../services/execution-workspace-policy.ts";
 
 describe("execution workspace policy helpers", () => {
+  it("keeps task model settings saved for another harness out of the run without discarding other settings", () => {
+    const saved = {
+      harnessType: "claude_local",
+      useProjectWorkspace: false,
+      adapterConfig: { model: "claude-opus-4-5", effort: "high", fastMode: true, workspaceStrategy: { type: "git_worktree" } },
+    };
+    expect(parseIssueAssigneeAdapterOverridesForHarness(saved, "codex_local")).toEqual({
+      overrides: { adapterConfig: { workspaceStrategy: { type: "git_worktree" } }, useProjectWorkspace: false },
+      ignored: { writtenForHarness: "claude_local", currentHarness: "codex_local", keys: ["model", "effort", "fastMode"] },
+    });
+    expect(parseIssueAssigneeAdapterOverridesForHarness({ harnessType: "claude_local", adapterConfig: { model: "claude-opus-4-5" } }, "codex_local"))
+      .toEqual({ overrides: null, ignored: { writtenForHarness: "claude_local", currentHarness: "codex_local", keys: ["model"] } });
+    expect(parseIssueAssigneeAdapterOverridesForHarness(saved, "claude_local")).toEqual({
+      overrides: parseIssueAssigneeAdapterOverrides(saved), ignored: null,
+    });
+    expect(parseIssueAssigneeAdapterOverridesForHarness({ adapterConfig: saved.adapterConfig }, "codex_local")).toEqual({
+      overrides: { adapterConfig: saved.adapterConfig, useProjectWorkspace: null }, ignored: null,
+    });
+    expect(saved.adapterConfig.model).toBe("claude-opus-4-5");
+  });
   it("ignores operator-owned homeMode in stored task overrides while retaining task settings", () => {
     expect(parseIssueAssigneeAdapterOverrides({ adapterConfig: { homeMode: "preconfigured", model: "task-model" } }))
       .toEqual({ adapterConfig: { model: "task-model" }, useProjectWorkspace: null });

@@ -1359,6 +1359,7 @@ function sanitizeImportedIssueAssigneeAdapterOverrides(value: unknown) {
   const next = clonePortableRecord(value);
   if (!next) return null;
   delete next.modelProfile;
+  delete next.harnessType;
   return Object.keys(next).length > 0 ? next : null;
 }
 

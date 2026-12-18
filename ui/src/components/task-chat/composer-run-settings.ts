@@ -3,7 +3,7 @@ import { claudeLocalReasoningEffortsForModel } from "@paperclipai/adapter-claude
 import { PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL, resolvePaperclipRunnerModel } from "@paperclipai/adapter-utils";
 import { DEFAULT_GROK_LOCAL_MODEL, grokLocalReasoningEffortsForModel } from "@paperclipai/adapter-grok-local";
 import { DEFAULT_KIMI_LOCAL_MODEL, modelSupportsEffort, KIMI_SUPPORTED_EFFORTS } from "@paperclipai/adapter-kimi-local";
-import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, agentHarnessType, type Agent, type IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
+import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, agentHarnessType, reconcileTaskOverrideHarness, staleTaskOverrideHarness, type Agent, type IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
 
 export interface ComposerRunSettings {
   model: string | null;
@@ -85,6 +85,10 @@ export function composerFastAvailable(agent: Agent | undefined, model: string): 
   return Boolean(agent && agent.adapterType === "codex_local" && isCodexLocalKnownModel(model) && isCodexLocalFastModeSupported(model));
 }
 
+export function composerStaleOverridesHarness(overrides: IssueAssigneeAdapterOverrides | null | undefined, agent: Agent | undefined): string | null {
+  return agent ? staleTaskOverrideHarness(overrides, agentHarnessType(agent.adapterType, agent.adapterConfig)) : null;
+}
+
 export function readComposerRunSettings(overrides: IssueAssigneeAdapterOverrides | null | undefined, adapterType: string | undefined): ComposerRunSettings {
   const config = overrides?.adapterConfig ?? {};
   const effortKey = composerEffortKey(adapterType);
@@ -113,6 +117,8 @@ export function mergeComposerRunSettings(
   reassigned = false,
 ): IssueAssigneeAdapterOverrides | null {
   const config = { ...(reassigned ? {} : previous?.adapterConfig) };
+  delete config.provider;
+  delete config.acpxAgent;
   delete config.model;
   delete config.modelReasoningEffort;
   delete config.reasoningEffort;
@@ -126,6 +132,7 @@ export function mergeComposerRunSettings(
   if (settings.fast && adapterType === "codex_local") config.fastMode = true;
   const useProjectWorkspace = reassigned ? undefined : previous?.useProjectWorkspace;
   return Object.keys(config).length || useProjectWorkspace !== undefined
-    ? { ...(Object.keys(config).length ? { adapterConfig: config } : {}), ...(useProjectWorkspace !== undefined ? { useProjectWorkspace } : {}) }
+    ? reconcileTaskOverrideHarness(reassigned ? null : previous,
+      { ...(Object.keys(config).length ? { adapterConfig: config } : {}), ...(useProjectWorkspace !== undefined ? { useProjectWorkspace } : {}) })
     : null;
 }

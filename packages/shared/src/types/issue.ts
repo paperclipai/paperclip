@@ -177,6 +177,7 @@ export interface IssueParentAdjustment {
 export interface IssueAssigneeAdapterOverrides {
   adapterConfig?: Record<string, unknown>;
   useProjectWorkspace?: boolean;
+  harnessType?: string;
 }
 
 export type DocumentFormat = "markdown";

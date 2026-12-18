@@ -17,7 +17,7 @@ import type { InlineEntityOption } from "@/components/InlineEntitySelector";
 import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
-  composerCatalogProvider, composerDefaultModel, composerEfforts, composerFastAvailable, DEFAULT_COMPOSER_RUN_SETTINGS,
+  composerCatalogProvider, composerDefaultModel, composerEfforts, composerFastAvailable, composerStaleOverridesHarness, DEFAULT_COMPOSER_RUN_SETTINGS,
   EFFORT_LABELS, readComposerRunSettings, supportsComposerModel,
   type ComposerRunSettings,
 } from "./composer-run-settings";
@@ -158,9 +158,13 @@ export function ComposerRunSettingsPicker({
   const models: readonly (AdapterModel & { detail?: string })[] = modelOptionsOverride
     ?? fetchedModels;
   const catalogPending = modelsPending && !modelOptionsOverride;
-  const base = assigneeValue === currentAssigneeValue
+  const staleHarness = assigneeValue === currentAssigneeValue ? composerStaleOverridesHarness(overrides, agent) : null;
+  const base = assigneeValue === currentAssigneeValue && !staleHarness
     ? readComposerRunSettings(overrides, agent?.adapterType)
     : DEFAULT_COMPOSER_RUN_SETTINGS;
+  const staleNote = staleHarness
+    ? `Saved model settings were chosen for ${HARNESS_LABELS[staleHarness] ?? staleHarness} and are not used with ${harnessLabel(agent)}. Choose a model to replace them.`
+    : null;
   const rememberedModel = remembered?.model ?? null;
   const selected = settings ?? { ...base, model: rememberedModel ?? base.model };
   const configuredModel = composerDefaultModel(agent);
@@ -280,6 +284,7 @@ export function ComposerRunSettingsPicker({
     className="flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-full px-2.5 text-muted-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50">
     <span data-testid="task-chat-composer-model-label" className="min-w-0 truncate text-foreground/70">{open ? "Select model" : modelName || "Default"}</span>
     {!open && effort ? <span className="hidden shrink-0 sm:inline">{effortLabel}</span> : null}
+    {!open && staleNote && !settings ? <span data-testid="task-chat-composer-stale-overrides" title={staleNote} className="shrink-0 text-muted-foreground">Outdated</span> : null}
     <ChevronDown className="size-3 shrink-0" aria-hidden />
   </button>;
   const AssigneeHeader = allowAssigneeChange ? "button" : "div";
@@ -308,6 +313,7 @@ export function ComposerRunSettingsPicker({
       {closeButton}
     </div>
     {modelSupported ? <>
+      {staleNote && !settings ? <div className="mt-3 rounded-md bg-muted/40 px-3 py-2 text-xs text-muted-foreground" data-testid="composer-stale-overrides">{staleNote}</div> : null}
       <button type="button" aria-label="Choose exact model" onClick={() => setView("models")} className="mt-3 flex w-full items-center gap-2 rounded-md px-1 py-1 text-left hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
         <span className="min-w-0 flex-1"><span className="block text-xs text-muted-foreground">Model</span><span className="block truncate text-sm font-medium">{modelName || "Default"}</span></span><ChevronDown className="size-4 shrink-0 text-muted-foreground" aria-hidden />
       </button>
