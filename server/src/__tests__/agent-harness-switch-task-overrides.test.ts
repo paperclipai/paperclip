@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { and, eq, inArray } from "drizzle-orm";
-import { activityLog, agentConfigRevisions, agents, agentRuntimeState, agentTaskSessions, companies, createDb, issues } from "@paperclipai/db";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { activityLog, agentConfigRevisions, agents, agentRuntimeState, agentTaskSessions, companies, createDb, issues, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentService } from "../services/agents.ts";
 import { issueService } from "../services/issues.ts";
+import { assertAgentInteraction } from "../services/agent-interaction-policy.ts";
+import { postgresErrorCode } from "../services/transient-lock-contention.ts";
 import { parseIssueAssigneeAdapterOverridesForHarness } from "../services/execution-workspace-policy.ts";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks } from "../services/claude-code-version-failure.ts";
 
@@ -76,7 +78,7 @@ describeEmbeddedPostgres("task overrides across an agent harness switch", () => 
       ids[key] = randomUUID();
       await db.insert(issues).values({ id: ids[key], companyId, title: key, issueNumber: issueNumber++, ...row });
     }
-    return { agentId, ids, claudeChoice, config };
+    return { companyId, agentId, otherAgentId, ids, claudeChoice, config };
   }
 
   async function overridesOf(issueId: string) {
@@ -159,6 +161,40 @@ describeEmbeddedPostgres("task overrides across an agent harness switch", () => 
       pendingOverrides: { harnessType: "codex_local", adapterConfig: { model: "claude-opus-4-5" } } }]);
     expect(checkedClaudeConfigs.at(-1)?.model).toBe("claude-opus-4-5");
   });
+
+  it("retries a harness switch that deadlocks with an agent's edit of an affected task", async () => {
+    const f = await seed();
+    let editPid = 0;
+    let editHoldsTask!: () => void;
+    let releaseEdit!: () => void;
+    const taskLocked = new Promise<void>((resolve) => { editHoldsTask = resolve; });
+    const editMayContinue = new Promise<void>((resolve) => { releaseEdit = resolve; });
+    const edit = db.transaction(async (tx) => {
+      await tx.execute(sql`set local deadlock_timeout = '30s'`);
+      editPid = Number((await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`))[0]!.pid);
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, f.ids.open)).for("update");
+      editHoldsTask();
+      await editMayContinue;
+      await assertAgentInteraction(tx as unknown as Db, {
+        companyId: f.companyId, actorAgentId: f.otherAgentId, operation: "edit", issueId: f.ids.open, lock: true,
+      });
+    });
+    await taskLocked;
+    const save = agentService(db).update(f.agentId, { adapterType: "codex_local", adapterConfig: { ...f.config, model: "gpt-6.1-sol" } });
+    await vi.waitFor(async () => {
+      const blocked = await db.execute<{ count: number }>(
+        sql`select count(*)::int as count from pg_stat_activity where ${editPid}::int = any(pg_blocking_pids(pid))`);
+      expect(Number(blocked[0]!.count)).toBe(1);
+    }, { timeout: 10_000, interval: 10 });
+    releaseEdit();
+
+    const [saved, edited] = await Promise.allSettled([save, edit]);
+    expect(edited).toMatchObject({ status: "fulfilled" });
+    expect(saved.status === "rejected" ? postgresErrorCode(saved.reason) ?? saved.reason : null).toBeNull();
+    expect((await overridesOf(f.ids.open))?.overrides).toEqual({ ...f.claudeChoice, harnessType: "claude_local" });
+    const [agent] = await db.select({ adapterType: agents.adapterType }).from(agents).where(eq(agents.id, f.agentId));
+    expect(agent?.adapterType).toBe("codex_local");
+  }, 30_000);
 
   it("leaves task overrides untouched when only the model changes or the runner keeps the same harness", async () => {
     const f = await seed();

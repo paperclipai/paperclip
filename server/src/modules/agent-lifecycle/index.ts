@@ -107,6 +107,8 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
   assertRootDatabase(db);
   const records = agentRecords(db, effects);
   const store = createLifecycleStore(db, effects);
+  const retryRolledBack = <T>(transaction: () => Promise<T>) =>
+    effects.retryRolledBackTransaction ? effects.retryRolledBackTransaction(transaction) : transaction();
   async function change(id: string, command: "pause" | "resume" | "terminate" | "retry", reason?: string, responsibleUserId?: string | null) {
     const result = await store.change(id, command, { reason, responsibleUserId });
     if (result) scheduleAgentLifecycle(db, id);
@@ -135,19 +137,19 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
     async updateConfiguration(id: string, data: AgentConfigurationPatch, options?: UpdateAgentOptions) {
       const existing = await records.getById(id);
       if (!existing) return null;
-      const agent = await effects.transaction(db, existing.companyId, (tx, publications) =>
-        updateAgentConfiguration(tx, effects, id, data, options, publications));
+      const agent = await retryRolledBack(() => effects.transaction(db, existing.companyId, (tx, publications) =>
+        updateAgentConfiguration(tx, effects, id, data, options, publications)));
       scheduleAgentLifecycle(db, id);
       return agent;
     },
     async updateAndTransition(id: string, command: "pause" | "resume" | "terminate", data: AgentConfigurationPatch, options?: UpdateAgentOptions) {
       const existing = await records.getById(id);
       if (!existing) return null;
-      const agent = await effects.transaction(db, existing.companyId, async (tx, publications) => {
+      const agent = await retryRolledBack(() => effects.transaction(db, existing.companyId, async (tx, publications) => {
         await updateAgentConfiguration(tx, effects, id, data, options, publications);
         await createLifecycleStore(tx, effects).change(id, command, { reason: command === "resume" ? "user" : "manual" });
         return agentRecords(tx, effects).getById(id);
-      });
+      }));
       scheduleAgentLifecycle(db, id);
       return agent;
     },
