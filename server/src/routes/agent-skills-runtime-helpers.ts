@@ -11,19 +11,6 @@ import {
   resolveConnectorAssignments,
 } from "../services/connector-runtime.js";
 
-const ADAPTER_SKILL_LISTING_ENV_KEYS: Readonly<Record<string, readonly string[]>> = {
-  paperclip_runner: [],
-  codex_local: [],
-  grok_local: [],
-  claude_local: ["HOME"],
-  cursor: ["HOME"],
-  gemini_local: ["HOME"],
-  opencode_local: ["HOME"],
-  pi_local: ["HOME"],
-  kimi_local: ["KIMI_CODE_HOME", "HOME"],
-  hermes_local: ["HERMES_HOME", "HOME"],
-};
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -36,56 +23,24 @@ function isUserSecretRefBinding(value: unknown): boolean {
   return isRecord(value) && value.type === "user_secret_ref";
 }
 
-function isSecretRefBinding(value: unknown): boolean {
-  return isRecord(value) && value.type === "secret_ref";
-}
-
 export function resolveSkillListingAdapterConfig(
-  adapterType: string,
+  skillListingEnvKeys: readonly string[] | undefined,
   rawAdapterConfig: Record<string, unknown>,
 ): { needsSecretResolution: boolean; config: Record<string, unknown> } {
-  const knownEnvKeys = ADAPTER_SKILL_LISTING_ENV_KEYS[adapterType];
-  if (knownEnvKeys !== undefined) {
-    if (knownEnvKeys.length === 0) {
-      return { needsSecretResolution: false, config: { ...rawAdapterConfig } };
-    }
-    const rawEnv = isRecord(rawAdapterConfig.env) ? rawAdapterConfig.env : null;
-    if (!rawEnv) {
-      return { needsSecretResolution: false, config: { ...rawAdapterConfig } };
-    }
-    const normalizedEnv: Record<string, string> = {};
-    for (const key of knownEnvKeys) {
-      if (!Object.prototype.hasOwnProperty.call(rawEnv, key)) continue;
-      const binding = rawEnv[key];
-      if (typeof binding === "string") {
-        normalizedEnv[key] = binding;
-      } else if (isPlainEnvBinding(binding)) {
-        normalizedEnv[key] = binding.value;
-      } else if (isUserSecretRefBinding(binding)) {
-        continue;
-      } else {
-        return { needsSecretResolution: true, config: rawAdapterConfig };
-      }
-    }
-    return {
-      needsSecretResolution: false,
-      config: { ...rawAdapterConfig, env: normalizedEnv },
-    };
+  if (skillListingEnvKeys === undefined) {
+    return { needsSecretResolution: true, config: rawAdapterConfig };
   }
-
-  for (const [key, value] of Object.entries(rawAdapterConfig)) {
-    if (key === "env") continue;
-    if (isSecretRefBinding(value)) {
-      return { needsSecretResolution: true, config: rawAdapterConfig };
-    }
+  if (skillListingEnvKeys.length === 0) {
+    return { needsSecretResolution: false, config: { ...rawAdapterConfig } };
   }
-
   const rawEnv = isRecord(rawAdapterConfig.env) ? rawAdapterConfig.env : null;
   if (!rawEnv) {
     return { needsSecretResolution: false, config: { ...rawAdapterConfig } };
   }
   const normalizedEnv: Record<string, string> = {};
-  for (const [key, binding] of Object.entries(rawEnv)) {
+  for (const key of skillListingEnvKeys) {
+    if (!Object.prototype.hasOwnProperty.call(rawEnv, key)) continue;
+    const binding = rawEnv[key];
     if (typeof binding === "string") {
       normalizedEnv[key] = binding;
     } else if (isPlainEnvBinding(binding)) {
@@ -115,34 +70,11 @@ export interface AgentRuntimeScopeProjection {
   adapterType: string;
 }
 
-export function loadAgentForSkillsRoute(
-  svc: {
-    getSkillConfigById?: (id: string) => Promise<AgentSkillConfigProjection | null>;
-    getById: (id: string) => Promise<AgentSkillConfigProjection | null>;
-  },
-  id: string,
-): Promise<AgentSkillConfigProjection | null> {
-  return typeof svc.getSkillConfigById === "function"
-    ? svc.getSkillConfigById(id)
-    : svc.getById(id);
-}
-
-export function loadAgentForRuntimeStateRoute(
-  svc: {
-    getRuntimeScopeById?: (id: string) => Promise<AgentRuntimeScopeProjection | null>;
-    getById: (id: string) => Promise<AgentRuntimeScopeProjection | null>;
-  },
-  id: string,
-): Promise<AgentRuntimeScopeProjection | null> {
-  return typeof svc.getRuntimeScopeById === "function"
-    ? svc.getRuntimeScopeById(id)
-    : svc.getById(id);
-}
-
 export async function buildAgentSkillSnapshotPayload(input: {
   db: Db;
   agent: AgentSkillConfigProjection;
   adapterListSkills: (ctx: AdapterSkillContext) => Promise<AdapterSkillSnapshot>;
+  skillListingEnvKeys?: readonly string[];
   resolveSecrets: () => Promise<{ config: Record<string, unknown> }>;
   getExperimentalSettings: () => Promise<{ enableBetaSkills?: boolean }>;
   listReadOnlyRuntimeSkillEntries?: (
@@ -164,7 +96,7 @@ export async function buildAgentSkillSnapshotPayload(input: {
     (entry) => entry.versionId !== null,
   );
   const fastConfig = resolveSkillListingAdapterConfig(
-    input.agent.adapterType,
+    input.skillListingEnvKeys,
     rawAdapterConfig,
   );
 

@@ -188,11 +188,7 @@ import { isFixedClaudeOAuthBinding, secretService } from "../services/secrets.js
 import { authorizationDeniedDetails, issueReadSqlCondition } from "../services/authorization.js";
 import { skillAccessService } from "../services/skill-access.js";
 import { agentActivitySummaryQuerySchema, countAgentActivitySince } from "../services/agent-activity-summary.js";
-import {
-  buildAgentSkillSnapshotPayload,
-  loadAgentForRuntimeStateRoute,
-  loadAgentForSkillsRoute,
-} from "./agent-skills-runtime-helpers.js";
+import { buildAgentSkillSnapshotPayload } from "./agent-skills-runtime-helpers.js";
 import { providerTraceStore } from "../services/provider-trace-store.js";
 import { AGENT_TERMINATED_STOP_REASON } from "../services/governance-pause-stop.js";
 import {
@@ -4140,7 +4136,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
   router.get("/agents/:id/skills", async (req, res) => {
     const id = req.params.id as string;
-    const agent = await loadAgentForSkillsRoute(svc, id);
+    const agent = await svc.getSkillConfigById(id);
     if (!agent) {
       res.status(404).json({ error: "Agent not found" });
       return;
@@ -4161,6 +4157,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       db,
       agent,
       adapterListSkills: adapter.listSkills,
+      skillListingEnvKeys: adapter.skillListingEnvKeys,
       resolveSecrets: () =>
         secretsSvc.resolveAdapterConfigForRuntime(
           agent.companyId,
@@ -4856,7 +4853,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
   router.get("/agents/:id/runtime-state", async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
-    const agent = await getAccessibleResource(req, res, loadAgentForRuntimeStateRoute(svc, id), "Agent not found");
+    const agent = await getAccessibleResource(req, res, svc.getRuntimeScopeById(id), "Agent not found");
     if (!agent) return;
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
 

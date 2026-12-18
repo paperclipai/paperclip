@@ -84,17 +84,13 @@ export function resolvePromptsTabPageContentReady(input: {
 
 export function resolveSkillsTabPageContentReady(input: {
   hasCompanyId: boolean;
-  hasSnapshot: boolean;
-  snapshotLoading: boolean;
-  hasSnapshotError: boolean;
-  hasCompanySkills: boolean;
-  companySkillsLoading: boolean;
-  hasCompanySkillsError: boolean;
+  snapshotViewKind: string;
+  companySkillsViewKind: string;
 }): boolean {
   if (!input.hasCompanyId) return true;
   const snapshotSettled =
-    input.hasSnapshot || input.hasSnapshotError || !input.snapshotLoading;
+    input.snapshotViewKind !== "loading" && input.snapshotViewKind !== "reconnecting";
   const companySkillsSettled =
-    input.hasCompanySkills || input.hasCompanySkillsError || !input.companySkillsLoading;
+    input.companySkillsViewKind !== "loading" && input.companySkillsViewKind !== "reconnecting";
   return snapshotSettled && companySkillsSettled;
 }

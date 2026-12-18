@@ -2,7 +2,7 @@
 
 import { act, type AnchorHTMLAttributes, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Agent, AgentSkillSnapshot, CompanySkillListItem } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -194,26 +194,56 @@ describe("AgentSkillsTab readiness and perf", () => {
     expect(
       resolveSkillsTabPageContentReady({
         hasCompanyId: true,
-        hasSnapshot: true,
-        snapshotLoading: false,
-        hasSnapshotError: false,
-        hasCompanySkills: false,
-        companySkillsLoading: true,
-        hasCompanySkillsError: false,
+        snapshotViewKind: "ready",
+        companySkillsViewKind: "loading",
       }),
     ).toBe(false);
 
     expect(
       resolveSkillsTabPageContentReady({
         hasCompanyId: true,
-        hasSnapshot: false,
-        snapshotLoading: false,
-        hasSnapshotError: true,
-        hasCompanySkills: true,
-        companySkillsLoading: false,
-        hasCompanySkillsError: false,
+        snapshotViewKind: "reconnecting",
+        companySkillsViewKind: "ready",
+      }),
+    ).toBe(false);
+
+    expect(
+      resolveSkillsTabPageContentReady({
+        hasCompanyId: true,
+        snapshotViewKind: "error",
+        companySkillsViewKind: "ready",
       }),
     ).toBe(true);
+  });
+
+  it("keeps readiness false while a first fetch is paused offline without data", async () => {
+    mockAgentsApi.skills.mockResolvedValue(makeSnapshot());
+    vi.spyOn(api, "get").mockResolvedValue([]);
+    mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableBetaSkills: false });
+
+    onlineManager.setOnline(false);
+    try {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <TooltipProvider>
+              <AgentSkillsTab agent={makeAgent()} companyId="company-1" />
+            </TooltipProvider>
+          </QueryClientProvider>,
+        );
+      });
+      await flush();
+
+      expect(readPageContentGates().contentCount).toBe(1);
+      expect(readPageContentGates().pendingContentCount).toBe(1);
+      expect(readPageContentGates().lastContentReadyAt).toBeNull();
+    } finally {
+      onlineManager.setOnline(true);
+    }
   });
 
   it("marks skills tab ready once snapshot and company skills resolve without waiting for beta versions", async () => {

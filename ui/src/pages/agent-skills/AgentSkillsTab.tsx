@@ -7,13 +7,8 @@ import { AlertCircle, CheckCircle2, ChevronDown, Loader2, Search, Store, X } fro
 import type { Agent, AgentDesiredSkillEntry } from "@paperclipai/shared";
 import { agentsApi } from "../../api/agents";
 import { describeError, errorCodes } from "../../api/errors";
+import { experimentalSettingsQueryOptions } from "../records/records-queries";
 import { queryKeys } from "../../lib/queryKeys";
-import {
-  agentCompanySkillsListQueryOptions,
-  agentCompanySkillsSearchQueryOptions,
-  agentDetailExperimentalSettingsQueryOptions,
-  agentSkillVersionsQueryOptions,
-} from "../../lib/agent-skills-queries";
 import { usePageContentReady } from "../../hooks/usePageContentReady";
 import { resolveSkillsTabPageContentReady } from "../agent-detail/agent-detail-readiness";
 import { resolveSkillSummaryText } from "../../lib/company-skill-summary";
@@ -37,7 +32,12 @@ import { AgentSkillRow, type AgentSkillRowData } from "./AgentSkillRow";
 import { filterAgentSkills } from "./agent-skill-filter";
 import { buildAgentSkillSourceMeta } from "./agent-skill-source";
 import { AgentSkillReleasePicker, releaseShortLabel } from "./AgentSkillReleasePicker";
-import { agentOverviewSkillsSnapshotQueryOptions } from "../agent-detail/overview-queries";
+import {
+  agentCompanySkillsListQueryOptions,
+  agentCompanySkillsSearchQueryOptions,
+  agentOverviewSkillsSnapshotQueryOptions,
+  agentSkillVersionsQueryOptions,
+} from "../agent-detail/overview-queries";
 
 const MATERIALIZATION_NOTE =
   "Enabled skills are materialized into the stable Paperclip-managed prompt bundle on the agent's next run.";
@@ -128,18 +128,16 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   const companySkillsView = useQueryView(companySkillsQuery);
 
   const isLoading =
-    (skillSnapshotQuery.isLoading && !skillSnapshot)
-    || (companySkillsQuery.isLoading && !companySkills);
+    skillSnapshotView.kind === "loading"
+    || skillSnapshotView.kind === "reconnecting"
+    || companySkillsView.kind === "loading"
+    || companySkillsView.kind === "reconnecting";
 
   usePageContentReady(
     resolveSkillsTabPageContentReady({
       hasCompanyId: Boolean(companyId),
-      hasSnapshot: Boolean(skillSnapshot),
-      snapshotLoading: skillSnapshotQuery.isLoading,
-      hasSnapshotError: Boolean(skillSnapshotQuery.error),
-      hasCompanySkills: Boolean(companySkills),
-      companySkillsLoading: companySkillsQuery.isLoading,
-      hasCompanySkillsError: Boolean(companySkillsQuery.error),
+      snapshotViewKind: skillSnapshotView.kind,
+      companySkillsViewKind: companySkillsView.kind,
     }),
   );
 
@@ -156,7 +154,7 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
     [serverSearchQuery.data],
   );
 
-  const { data: experimentalSettings } = useQuery(agentDetailExperimentalSettingsQueryOptions());
+  const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions());
   const betaSkillsEnabled = experimentalSettings?.enableBetaSkills === true;
 
   const paperclipCoreSkill = useMemo(

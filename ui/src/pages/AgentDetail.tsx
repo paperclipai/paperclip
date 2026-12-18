@@ -179,6 +179,8 @@ import { AgentChip, AgentMetricTile, AgentPanel, AgentSectionHeading } from "../
 import { AgentHistoryDialog } from "./agent-detail/AgentHistoryDialog";
 import {
   OVERVIEW_RECENT_TASKS_LIMIT,
+  agentDetailBoardAccessQueryOptions,
+  agentDetailBuiltInAgentsQueryOptions,
   agentDetailCompanyAgentsQueryOptions,
   agentDetailHeartbeatsQueryOptions,
   agentOverviewActivitySummaryQueryOptions,
@@ -190,6 +192,7 @@ import {
   selectAgentOverviewRecentIssues,
   selectAgentOverviewSkillNames,
 } from "./agent-detail/overview-queries";
+import { experimentalSettingsQueryOptions } from "./records/records-queries";
 import {
   isAgentDetailReadinessGateEnabled,
   resolveAgentDetailPageContentReady,
@@ -198,11 +201,6 @@ import {
 } from "./agent-detail/agent-detail-readiness";
 import { usePageContentReady } from "../hooks/usePageContentReady";
 import { agentRuntimeStateQueryOptions } from "../lib/agent-runtime-state-query";
-import {
-  agentDetailBoardAccessQueryOptions,
-  agentDetailBuiltInAgentsQueryOptions,
-  agentDetailExperimentalSettingsQueryOptions,
-} from "../lib/agent-skills-queries";
 import { countSince, formatWindowCount } from "./agent-detail/overview-counts";
 import { InlineEditor } from "../components/InlineEditor";
 import {
@@ -505,7 +503,7 @@ export function AgentDetail() {
     : "joined";
 
   const { data: experimentalSettings } = useQuery(
-    agentDetailExperimentalSettingsQueryOptions({ enabled: !isRedirectingToDefaultTab && !!resolvedCompanyId }),
+    experimentalSettingsQueryOptions({ enabled: !isRedirectingToDefaultTab && !!resolvedCompanyId }),
   );
   const builtInAgentsEnabled = experimentalSettings?.enableBuiltInAgents === true;
   const { data: builtInStates } = useQuery(
@@ -3592,7 +3590,7 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
   const canUseProviderTrace =
     boardAccess?.source === "local_implicit" ||
     boardAccess?.isInstanceAdmin === true;
-  const { data: experimentalSettings } = useQuery(agentDetailExperimentalSettingsQueryOptions());
+  const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions());
   const paperclipDeveloperMode =
     experimentalSettings?.enablePaperclipDeveloperMode === true;
   const runToolbarSlotsResult = usePluginSlots({

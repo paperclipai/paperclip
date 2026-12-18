@@ -498,47 +498,51 @@ export function agentRecordQueries(db: Db) {
     );
   }
 
-  async function getScopeById(id: string): Promise<{ id: string; companyId: string } | null> {
+  function selectAgentProjectionById<T>(
+    columns: Parameters<typeof db.select>[0],
+    id: string,
+  ): Promise<T | null> {
     return db
-      .select({
-        id: agents.id,
-        companyId: agents.companyId,
-      })
+      .select(columns)
       .from(agents)
       .where(eq(agents.id, id))
       .limit(1)
-      .then((rows) => rows[0] ?? null);
+      .then((rows) => (rows[0] as T | undefined) ?? null);
   }
 
-  async function getRuntimeScopeById(
+  function getScopeById(id: string): Promise<{ id: string; companyId: string } | null> {
+    return selectAgentProjectionById<{ id: string; companyId: string }>(
+      { id: agents.id, companyId: agents.companyId },
+      id,
+    );
+  }
+
+  function getRuntimeScopeById(
     id: string,
   ): Promise<{ id: string; companyId: string; adapterType: string } | null> {
-    return db
-      .select({
-        id: agents.id,
-        companyId: agents.companyId,
-        adapterType: agents.adapterType,
-      })
-      .from(agents)
-      .where(eq(agents.id, id))
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
+    return selectAgentProjectionById<{ id: string; companyId: string; adapterType: string }>(
+      { id: agents.id, companyId: agents.companyId, adapterType: agents.adapterType },
+      id,
+    );
   }
 
-  async function getSkillConfigById(
+  function getSkillConfigById(
     id: string,
   ): Promise<{ id: string; companyId: string; adapterType: string; adapterConfig: Record<string, unknown> } | null> {
-    return db
-      .select({
+    return selectAgentProjectionById<{
+      id: string;
+      companyId: string;
+      adapterType: string;
+      adapterConfig: Record<string, unknown>;
+    }>(
+      {
         id: agents.id,
         companyId: agents.companyId,
         adapterType: agents.adapterType,
         adapterConfig: agents.adapterConfig,
-      })
-      .from(agents)
-      .where(eq(agents.id, id))
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
+      },
+      id,
+    );
   }
 
   async function getIdentityById(id: string) {

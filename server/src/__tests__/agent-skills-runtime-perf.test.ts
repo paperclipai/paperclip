@@ -1,10 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AdapterSkillSnapshot } from "@paperclipai/adapter-utils";
 import type { Db } from "@paperclipai/db";
+import { findServerAdapter } from "../adapters/registry.js";
 import {
   buildAgentSkillSnapshotPayload,
-  loadAgentForRuntimeStateRoute,
-  loadAgentForSkillsRoute,
   resolveSkillListingAdapterConfig,
 } from "../routes/agent-skills-runtime-helpers.js";
 
@@ -21,7 +20,7 @@ vi.mock("../services/connector-runtime.js", () => ({
 }));
 
 describe("resolveSkillListingAdapterConfig", () => {
-  it("skips secret resolution for paperclip_runner, codex_local, and grok_local even with secret refs in env", () => {
+  it("skips secret resolution when adapter declares empty skillListingEnvKeys even with secret refs in env", () => {
     const rawConfig = {
       provider: "codex",
       env: {
@@ -30,42 +29,44 @@ describe("resolveSkillListingAdapterConfig", () => {
       },
     };
     for (const adapterType of ["paperclip_runner", "codex_local", "grok_local"]) {
-      const result = resolveSkillListingAdapterConfig(adapterType, rawConfig);
+      const adapter = findServerAdapter(adapterType);
+      expect(adapter?.skillListingEnvKeys).toEqual([]);
+      const result = resolveSkillListingAdapterConfig(adapter?.skillListingEnvKeys, rawConfig);
       expect(result.needsSecretResolution).toBe(false);
       expect(result.config).toEqual(rawConfig);
     }
   });
 
   it("normalizes plain HOME binding and skips secret resolution for unrelated secret refs on claude_local", () => {
+    const adapter = findServerAdapter("claude_local");
+    expect(adapter?.skillListingEnvKeys).toEqual(["HOME"]);
     const rawConfig = {
       env: {
         HOME: { type: "plain", value: "/tmp/claude-home" },
         ANTHROPIC_API_KEY: { type: "secret_ref", secretId: "sec-2", version: "latest" },
       },
     };
-    const result = resolveSkillListingAdapterConfig("claude_local", rawConfig);
+    const result = resolveSkillListingAdapterConfig(adapter?.skillListingEnvKeys, rawConfig);
     expect(result.needsSecretResolution).toBe(false);
     expect(result.config.env).toEqual({ HOME: "/tmp/claude-home" });
   });
 
-  it("falls back to secret resolution when a skills-home env key is a secret_ref", () => {
-    const claudeResult = resolveSkillListingAdapterConfig("claude_local", {
-      env: {
-        HOME: { type: "secret_ref", secretId: "sec-home", version: "latest" },
+  it("falls back to secret resolution when a declared skills-home env key is a secret_ref", () => {
+    const claudeResult = resolveSkillListingAdapterConfig(
+      findServerAdapter("claude_local")?.skillListingEnvKeys,
+      {
+        env: {
+          HOME: { type: "secret_ref", secretId: "sec-home", version: "latest" },
+        },
       },
-    });
+    );
     expect(claudeResult.needsSecretResolution).toBe(true);
-
-    const hermesResult = resolveSkillListingAdapterConfig("hermes_local", {
-      env: {
-        HERMES_HOME: { type: "secret_ref", secretId: "sec-hermes", version: "latest" },
-      },
-    });
-    expect(hermesResult.needsSecretResolution).toBe(true);
   });
 
   it("normalizes KIMI_CODE_HOME and HOME for kimi_local", () => {
-    const result = resolveSkillListingAdapterConfig("kimi_local", {
+    const adapter = findServerAdapter("kimi_local");
+    expect(adapter?.skillListingEnvKeys).toEqual(["KIMI_CODE_HOME", "HOME"]);
+    const result = resolveSkillListingAdapterConfig(adapter?.skillListingEnvKeys, {
       env: {
         KIMI_CODE_HOME: { type: "plain", value: "/tmp/kimi" },
         HOME: "/tmp/home",
@@ -79,72 +80,11 @@ describe("resolveSkillListingAdapterConfig", () => {
     });
   });
 
-  it("handles unknown external adapters conservatively", () => {
-    const plainOnly = resolveSkillListingAdapterConfig("custom_external", {
-      env: { CUSTOM_HOME: { type: "plain", value: "/tmp/custom" } },
+  it("falls back to secret resolution when skillListingEnvKeys is undefined (external overrides or unknown adapters)", () => {
+    const result = resolveSkillListingAdapterConfig(undefined, {
+      env: { SOME_CUSTOM_KEY: { type: "plain", value: "/tmp/custom" } },
     });
-    expect(plainOnly.needsSecretResolution).toBe(false);
-    expect(plainOnly.config.env).toEqual({ CUSTOM_HOME: "/tmp/custom" });
-
-    const withSecret = resolveSkillListingAdapterConfig("custom_external", {
-      env: { CUSTOM_SECRET: { type: "secret_ref", secretId: "sec-x", version: "latest" } },
-    });
-    expect(withSecret.needsSecretResolution).toBe(true);
-
-    const withTopLevelSecret = resolveSkillListingAdapterConfig("custom_external", {
-      apiKey: { type: "secret_ref", secretId: "sec-y", version: "latest" },
-    });
-    expect(withTopLevelSecret.needsSecretResolution).toBe(true);
-  });
-});
-
-describe("narrow agent route projections", () => {
-  it("prefers narrow getSkillConfigById over full getById when available", async () => {
-    const narrow = {
-      id: "agent-1",
-      companyId: "company-1",
-      adapterType: "paperclip_runner",
-      adapterConfig: {},
-    };
-    const getSkillConfigById = vi.fn().mockResolvedValue(narrow);
-    const getById = vi.fn();
-
-    const loaded = await loadAgentForSkillsRoute({ getSkillConfigById, getById }, "agent-1");
-    expect(loaded).toEqual(narrow);
-    expect(getSkillConfigById).toHaveBeenCalledWith("agent-1");
-    expect(getById).not.toHaveBeenCalled();
-  });
-
-  it("falls back to getById when getSkillConfigById is absent", async () => {
-    const full = {
-      id: "agent-1",
-      companyId: "company-1",
-      adapterType: "claude_local",
-      adapterConfig: {},
-    };
-    const getById = vi.fn().mockResolvedValue(full);
-
-    const loaded = await loadAgentForSkillsRoute({ getById }, "agent-1");
-    expect(loaded).toEqual(full);
-    expect(getById).toHaveBeenCalledWith("agent-1");
-  });
-
-  it("prefers narrow getRuntimeScopeById over full getById when available", async () => {
-    const scope = {
-      id: "agent-1",
-      companyId: "company-1",
-      adapterType: "paperclip_runner",
-    };
-    const getRuntimeScopeById = vi.fn().mockResolvedValue(scope);
-    const getById = vi.fn();
-
-    const loaded = await loadAgentForRuntimeStateRoute(
-      { getRuntimeScopeById, getById },
-      "agent-1",
-    );
-    expect(loaded).toEqual(scope);
-    expect(getRuntimeScopeById).toHaveBeenCalledWith("agent-1");
-    expect(getById).not.toHaveBeenCalled();
+    expect(result.needsSecretResolution).toBe(true);
   });
 });
 
@@ -181,6 +121,7 @@ describe("buildAgentSkillSnapshotPayload", () => {
         },
       },
       adapterListSkills,
+      skillListingEnvKeys: [],
       resolveSecrets,
       getExperimentalSettings,
       listReadOnlyRuntimeSkillEntries,
@@ -196,6 +137,55 @@ describe("buildAgentSkillSnapshotPayload", () => {
     });
     expect(listRuntimeSkillEntries).not.toHaveBeenCalled();
     expect(adapterListSkills).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to resolveSecrets for an external override of a built-in adapter type without skillListingEnvKeys", async () => {
+    const snapshot: AdapterSkillSnapshot = {
+      adapterType: "claude_local",
+      supported: true,
+      mode: "ephemeral",
+      desiredSkills: [],
+      entries: [],
+      warnings: [],
+    };
+    mockConnectorRuntime.resolveConnectorAssignments.mockResolvedValue([]);
+    mockConnectorRuntime.applyConnectorSkills.mockImplementation(async (cfg) => cfg);
+    mockConnectorRuntime.annotateConnectorSkills.mockImplementation((snap) => snap);
+
+    const resolveSecrets = vi.fn().mockResolvedValue({
+      config: { env: { SOME_KEY: "override-value", HOME: "/resolved/claude-home" } },
+    });
+    const adapterListSkills = vi.fn().mockResolvedValue(snapshot);
+
+    await buildAgentSkillSnapshotPayload({
+      db: {} as Db,
+      agent: {
+        id: "agent-override",
+        companyId: "company-1",
+        adapterType: "claude_local",
+        adapterConfig: {
+          env: {
+            SOME_KEY: { type: "plain", value: "override-value" },
+          },
+        },
+      },
+      adapterListSkills,
+      skillListingEnvKeys: undefined,
+      resolveSecrets,
+      getExperimentalSettings: vi.fn().mockResolvedValue({ enableBetaSkills: false }),
+      listReadOnlyRuntimeSkillEntries: vi.fn().mockResolvedValue([]),
+      listRuntimeSkillEntries: vi.fn(),
+      withAssignedSkillVersions: (snap) => snap,
+    });
+
+    expect(resolveSecrets).toHaveBeenCalledTimes(1);
+    expect(adapterListSkills).toHaveBeenCalledWith(
+      expect.objectContaining({
+        config: expect.objectContaining({
+          env: { SOME_KEY: "override-value", HOME: "/resolved/claude-home" },
+        }),
+      }),
+    );
   });
 
   it("invokes resolveSecrets when claude_local HOME is a secret_ref", async () => {
@@ -229,6 +219,7 @@ describe("buildAgentSkillSnapshotPayload", () => {
         },
       },
       adapterListSkills,
+      skillListingEnvKeys: ["HOME"],
       resolveSecrets,
       getExperimentalSettings: vi.fn().mockResolvedValue({ enableBetaSkills: false }),
       listReadOnlyRuntimeSkillEntries: vi.fn().mockResolvedValue([]),
