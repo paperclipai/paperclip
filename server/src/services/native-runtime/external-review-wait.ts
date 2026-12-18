@@ -50,11 +50,11 @@ export type ListExternalReviewWaitsOptions = {
   activeEndpoints?: readonly ExternalWaitActiveEndpointRow[];
 };
 
-export function listActiveChatEndpoints(
+export async function listActiveChatEndpoints(
   db: Db,
   companyId: string,
 ): Promise<ExternalWaitActiveEndpointRow[]> {
-  return db
+  return await db
     .select({
       id: chatEndpoints.id,
       assignedAgentId: chatEndpoints.assignedAgentId,

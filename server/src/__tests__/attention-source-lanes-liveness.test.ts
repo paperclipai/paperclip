@@ -811,23 +811,11 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
     expect(approvalCalls).toBe(1);
 
     idleChatGate.resolve([]);
-    blockedGate.resolve([
-      {
-        id: "00000000-0000-4000-8000-000000000202",
-        companyId: "company-1",
-        identifier: "DEMO-22",
-        title: "Blocked after review",
-        status: "blocked",
-        priority: "medium",
-        parentId: null,
-        reviewPolicy: null,
-        assigneeAgentId: null,
-        assigneeUserId: null,
-        createdByAgentId: null,
-        createdAt: new Date("2026-12-01T00:00:00Z"),
-        updatedAt: new Date("2026-12-01T00:00:00Z"),
-      },
-    ]);
+    blockedGate.resolve([{
+      id: "00000000-0000-4000-8000-000000000202", companyId: "company-1", identifier: "DEMO-22", title: "Blocked after review",
+      status: "blocked", priority: "medium", parentId: null, reviewPolicy: null, assigneeAgentId: null,
+      assigneeUserId: null, createdByAgentId: null, createdAt: new Date("2026-12-01T00:00:00Z"), updatedAt: new Date("2026-12-01T00:00:00Z"),
+    }]);
     const result = await runPromise;
 
     expect(approvalCalls).toBe(1);
@@ -911,19 +899,27 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       assigneeUserId: null, createdByAgentId: null, createdAt: review.createdAt, updatedAt: review.createdAt,
     }]);
     mocks.loadSharedAttentionLivenessFacts.mockReturnValue(sharedGate.promise);
-    mocks.listActiveChatEndpoints.mockResolvedValue([endpoint]);
+    let lazyExecutions = 0;
+    const { listActiveChatEndpoints: realListActiveChatEndpoints } = await vi.importActual<
+      typeof import("../services/native-runtime/external-review-wait.js")
+    >("../services/native-runtime/external-review-wait.js");
+    const lazyDb = {
+      select: () => {
+        const b: Record<string, unknown> = {
+          from: () => b, where: () => b,
+          then: (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) => { lazyExecutions += 1; return Promise.resolve([endpoint]).then(res, rej); },
+        };
+        return b;
+      },
+    } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+    mocks.listActiveChatEndpoints.mockImplementation(() => realListActiveChatEndpoints(lazyDb, companyId));
     mocks.listExternalReviewWaits.mockReturnValue(waitsGate.promise);
 
     const timing = createAttentionReadTiming();
-    const readDb = createSelectReadDb((fields) =>
-      Promise.resolve(
-        fields && "reviewPolicy" in fields
-          ? [review]
-          : fields && "reportsTo" in fields
-            ? [{ id: agentId, companyId, name: "Worker", role: "engineer", reportsTo: null, status: "idle" }]
-            : [],
-      ),
-    );
+    const readDb = createSelectReadDb((fields) => Promise.resolve(
+      fields && "reviewPolicy" in fields ? [review]
+        : fields && "reportsTo" in fields ? [{ id: agentId, companyId, name: "Worker", role: "engineer", reportsTo: null, status: "idle" }] : [],
+    ));
     try {
       const runPromise = loadAttentionSourceLanes({
         readDb, companyId, readCondition: sql`true`, dismissals: new Map(), timing,
@@ -938,6 +934,7 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       idleChatGate.resolve([]);
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(mocks.listActiveChatEndpoints).toHaveBeenCalledTimes(1);
+      expect(lazyExecutions).toBe(1);
       expect(mocks.listExternalReviewWaits).toHaveBeenCalledTimes(1);
       expect(mocks.listExternalReviewWaits).toHaveBeenCalledWith(
         readDb, companyId, [review.id], expect.objectContaining({ traceSubPhase: expect.any(Function), activeEndpoints: [endpoint] }),
@@ -948,6 +945,7 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       sharedGate.resolve(sharedFacts);
       await runPromise;
 
+      expect(lazyExecutions).toBe(1);
       expect(timing.header()).toContain("attention_lane_review_liveness;dur=42.5");
       const callOptions = mocks.listReviewAttention.mock.calls[0]?.[3];
       expect(callOptions?.preloaded?.activeChatEndpoints).toEqual([endpoint]);
