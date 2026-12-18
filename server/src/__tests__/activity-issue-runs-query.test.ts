@@ -1,6 +1,10 @@
 import { PgDialect } from "drizzle-orm/pg-core";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRuns } from "@paperclipai/db";
 import { buildMatchedRunsForIssuesSubquery } from "../services/activity-issue-queries.js";
+import * as executionProjectionModule from "../services/execution-projection.js";
+import { activityService } from "../services/activity.js";
 
 const dialect = new PgDialect();
 
@@ -9,6 +13,10 @@ const ISSUE_ID_A = "20000000-0000-4000-8000-000000000001";
 const ISSUE_ID_B = "20000000-0000-4000-8000-000000000002";
 const RUN_ID_1 = "30000000-0000-4000-8000-000000000001";
 const RUN_ID_2 = "30000000-0000-4000-8000-000000000002";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe("buildMatchedRunsForIssuesSubquery selectedRunIds pushdown", () => {
   it("anchors directly on heartbeat_runs PK with EXISTS activity_log fallback for single-issue selectedRunIds reads", () => {
@@ -69,6 +77,150 @@ describe("buildMatchedRunsForIssuesSubquery selectedRunIds pushdown", () => {
       expect(query.sql).toMatch(/recent_activity_rows\s+as\s*\(/i);
       expect(query.sql).toMatch(/order\s+by\s+al\.created_at\s+desc\s+limit\s+100/i);
       expect(query.sql).toMatch(/al\.created_at\s*>=\s*db\.min_created_at/i);
+    }
+  });
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeOverlapMockDb(primaryDeferred: ReturnType<typeof deferred<unknown[]>>, leaseDeferred: ReturnType<typeof deferred<unknown[]>>) {
+  let leaseStarted = false;
+  let primaryStarted = false;
+  const db = {
+    select: () => ({
+      from: (table: unknown) => {
+        if (table === environmentLeases) {
+          const builder = {
+            innerJoin: () => builder,
+            where: () => builder,
+            orderBy: () => builder,
+            execute: () => {
+              leaseStarted = true;
+              return leaseDeferred.promise;
+            },
+          };
+          return builder;
+        }
+        if (table === heartbeatRuns) {
+          const builder = {
+            innerJoin: () => builder,
+            where: () => builder,
+            orderBy: () => {
+              primaryStarted = true;
+              return primaryDeferred.promise;
+            },
+          };
+          return builder;
+        }
+        throw new Error("Unexpected table select");
+      },
+    }),
+  } as unknown as Db;
+  return {
+    db,
+    isLeaseStarted: () => leaseStarted,
+    isPrimaryStarted: () => primaryStarted,
+  };
+}
+
+describe("runsForIssue selectedRunIds eager overlap and rejection safety", () => {
+  it("eagerly starts environment_leases query while primary heartbeat_runs read is still pending", async () => {
+    const primary = deferred<unknown[]>();
+    const lease = deferred<unknown[]>();
+    const projection = deferred<Map<string, never>>();
+    vi.spyOn(executionProjectionModule, "executionProjectionsForRuns").mockReturnValue(projection.promise);
+    const { db, isLeaseStarted, isPrimaryStarted } = makeOverlapMockDb(primary, lease);
+
+    const pending = activityService(db).runsForIssue(
+      COMPANY_ID,
+      ISSUE_ID_A,
+      null,
+      undefined,
+      [RUN_ID_1],
+      { skipLivenessBackfill: true },
+    );
+
+    expect(isPrimaryStarted()).toBe(true);
+    expect(isLeaseStarted()).toBe(true);
+
+    lease.resolve([]);
+    projection.resolve(new Map<string, never>());
+    primary.resolve([]);
+    expect(await pending).toEqual([]);
+  });
+
+  it("handles projection and lease rejections while primary read is still pending without unhandledRejection", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const primaryEmpty = deferred<unknown[]>();
+      const leaseFail1 = deferred<unknown[]>();
+      const projFail1 = deferred<Map<string, never>>();
+      const spy = vi.spyOn(executionProjectionModule, "executionProjectionsForRuns").mockReturnValueOnce(projFail1.promise);
+      const mock1 = makeOverlapMockDb(primaryEmpty, leaseFail1);
+
+      const pendingEmpty = activityService(mock1.db).runsForIssue(
+        COMPANY_ID,
+        ISSUE_ID_A,
+        null,
+        undefined,
+        [RUN_ID_1],
+        { skipLivenessBackfill: true },
+      );
+
+      projFail1.reject(new Error("projection boom"));
+      leaseFail1.reject(new Error("lease boom"));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(unhandled).toEqual([]);
+
+      primaryEmpty.resolve([]);
+      expect(await pendingEmpty).toEqual([]);
+
+      const primaryRow = deferred<unknown[]>();
+      const leaseOk = deferred<unknown[]>();
+      const projFail2 = deferred<Map<string, never>>();
+      spy.mockReturnValueOnce(projFail2.promise);
+      const mock2 = makeOverlapMockDb(primaryRow, leaseOk);
+
+      const pendingRow = activityService(mock2.db).runsForIssue(
+        COMPANY_ID,
+        ISSUE_ID_A,
+        null,
+        undefined,
+        [RUN_ID_1],
+        { skipLivenessBackfill: true },
+      );
+
+      projFail2.reject(new Error("projection boom 2"));
+      leaseOk.resolve([]);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(unhandled).toEqual([]);
+
+      primaryRow.resolve([{
+        runId: RUN_ID_1,
+        status: "succeeded",
+        resultJson: null,
+        failureCause: null,
+        retryOfRunId: null,
+        taskRetryRequestId: null,
+        wakeupRequestId: null,
+        invocationSource: "on_demand",
+      }]);
+      await expect(pendingRow).rejects.toThrow("projection boom 2");
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
     }
   });
 });

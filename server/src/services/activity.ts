@@ -490,7 +490,8 @@ export function activityService(db: Db) {
     }).from(environmentLeases)
       .innerJoin(environments, eq(environmentLeases.environmentId, environments.id))
       .where(and(eq(environmentLeases.companyId, companyId), inUuidArray(environmentLeases.heartbeatRunId, runIds)))
-      .orderBy(desc(environmentLeases.lastUsedAt), desc(environmentLeases.createdAt), desc(environmentLeases.id));
+      .orderBy(desc(environmentLeases.lastUsedAt), desc(environmentLeases.createdAt), desc(environmentLeases.id))
+      .execute();
   }
 
   type PrecomputedLeaseRows = ReturnType<typeof queryEnvironmentLeasesForRuns>;
@@ -856,10 +857,12 @@ export function activityService(db: Db) {
         !options.precomputedExecutionProjections && uniqueSelectedRunIds
           ? executionProjectionsForRuns(db, companyId, uniqueSelectedRunIds, new Date(), { retryDatabaseReads: true })
           : undefined;
+      if (localExecutionProjections) void localExecutionProjections.catch(() => {});
       const precomputedExecutionProjections = options.precomputedExecutionProjections ?? localExecutionProjections;
       const precomputedLeaseRows = uniqueSelectedRunIds
         ? queryEnvironmentLeasesForRuns(companyId, uniqueSelectedRunIds)
         : undefined;
+      if (precomputedLeaseRows) void precomputedLeaseRows.catch(() => {});
       let runs: ProjectedRunRow[];
       try {
         runs = await db
