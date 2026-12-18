@@ -170,7 +170,11 @@ export function createAgentAvatarService(
   const cachedByGeometry = new Map<string, Map<string, number>>();
   let cachedBytes = 0;
   const pending = new Map<string, Promise<AgentAvatarResult>>();
-  const pendingByGeometry = new Map<string, Map<string, { pixelSize: number; promise: Promise<AgentAvatarResult> }>>();
+  const prewarmInflightKeys = new Set<string>();
+  const pendingByGeometry = new Map<
+    string,
+    Map<string, { key: string; pixelSize: number; promise: Promise<AgentAvatarResult> }>
+  >();
   // Only cold keys consume admission; warm images and single-flight joiners
   // remain available. Leave at least half the pool queue for other clients.
   const activeByClient = new Map<string, number>();
@@ -304,10 +308,10 @@ export function createAgentAvatarService(
   function findInflightSameGeometrySource(
     geometryKey: string,
     targetPixelSize: number,
-  ): { pixelSize: number; promise: Promise<AgentAvatarResult> } | undefined {
+  ): { key: string; pixelSize: number; promise: Promise<AgentAvatarResult> } | undefined {
     const group = pendingByGeometry.get(geometryKey);
     if (!group || group.size === 0) return undefined;
-    let best: { pixelSize: number; promise: Promise<AgentAvatarResult> } | undefined;
+    let best: { key: string; pixelSize: number; promise: Promise<AgentAvatarResult> } | undefined;
     for (const entry of group.values()) {
       if (entry.pixelSize < targetPixelSize) continue;
       if (best && entry.pixelSize >= best.pixelSize) continue;
@@ -361,7 +365,7 @@ export function createAgentAvatarService(
     cacheBudgetBytes?: number,
     priority: AgentAvatarRenderPriority = "high",
   ): Promise<AgentAvatarResult> {
-    const bytes = await (render ? render(request) : pool!.render(request, { priority }));
+    const bytes = await (render ? render(request) : pool!.render(request, { priority, key }));
     return await storeAndCacheAvatar(request, key, bytes, cacheBudgetBytes);
   }
 
@@ -417,20 +421,24 @@ export function createAgentAvatarService(
             const geometryKey = avatarGeometryKey(req);
             const targetPixelSize = avatarPixelSize(req);
             const inflight = renderColdUncached(req, key, prewarmBudgetBytes, "low").finally(() => {
-              pending.delete(key);
+              if (pending.get(key) === inflight) {
+                pending.delete(key);
+                prewarmInflightKeys.delete(key);
+              }
               const group = pendingByGeometry.get(geometryKey);
-              if (group) {
+              if (group && group.get(key)?.promise === inflight) {
                 group.delete(key);
                 if (group.size === 0) pendingByGeometry.delete(geometryKey);
               }
             });
             pending.set(key, inflight);
+            prewarmInflightKeys.add(key);
             let group = pendingByGeometry.get(geometryKey);
             if (!group) {
               group = new Map();
               pendingByGeometry.set(geometryKey, group);
             }
-            group.set(key, { pixelSize: targetPixelSize, promise: inflight });
+            group.set(key, { key, pixelSize: targetPixelSize, promise: inflight });
 
             try {
               await inflight;
@@ -474,12 +482,29 @@ export function createAgentAvatarService(
     prewarmTimer.unref();
   }
 
-  return {
-    async get(request: AgentAvatarRequest, client = "unknown"): Promise<AgentAvatarResult> {
+  async function getAvatar(request: AgentAvatarRequest, client = "unknown"): Promise<AgentAvatarResult> {
       const key = avatarCacheKey(request);
       const hit = readMemoryCache(key);
       if (hit) return hit;
       let inflight = pending.get(key);
+      if (inflight) {
+        const joinedPrewarm = prewarmInflightKeys.has(key);
+        if (joinedPrewarm) {
+          pool?.promote(key);
+        }
+        try {
+          return await inflight;
+        } catch (error) {
+          if (joinedPrewarm && !closed) {
+            if (pending.get(key) === inflight) {
+              pending.delete(key);
+              prewarmInflightKeys.delete(key);
+            }
+            return await getAvatar(request, client);
+          }
+          throw error;
+        }
+      }
       if (!inflight) {
         const geometryKey = avatarGeometryKey(request);
         const targetPixelSize = avatarPixelSize(request);
@@ -494,6 +519,9 @@ export function createAgentAvatarService(
         } else {
           const inflightSource = findInflightSameGeometrySource(geometryKey, targetPixelSize);
           if (inflightSource) {
+            if (prewarmInflightKeys.has(inflightSource.key)) {
+              pool?.promote(inflightSource.key);
+            }
             inflight = withColdAdmission(client, async () => {
               let sourceResult: AgentAvatarResult | undefined;
               try {
@@ -522,12 +550,15 @@ export function createAgentAvatarService(
               group = new Map();
               pendingByGeometry.set(geometryKey, group);
             }
-            group.set(key, { pixelSize: targetPixelSize, promise: inflight });
+            group.set(key, { key, pixelSize: targetPixelSize, promise: inflight });
           }
         }
       }
       return await inflight;
-    },
+  }
+
+  return {
+    get: getAvatar,
     prewarmCommonRest,
     async close() {
       closed = true;

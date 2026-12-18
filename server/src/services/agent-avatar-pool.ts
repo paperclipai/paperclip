@@ -2,12 +2,18 @@ import os from "node:os";
 import { Worker } from "node:worker_threads";
 import type { AgentAvatarRequest } from "./agent-avatars.js";
 
-type Job = { request: AgentAvatarRequest; resolve: (png: Buffer) => void; reject: (error: Error) => void };
+type Job = {
+  key?: string;
+  request: AgentAvatarRequest;
+  resolve: (png: Buffer) => void;
+  reject: (error: Error) => void;
+};
 
 export type AgentAvatarRenderPriority = "high" | "low";
 
 export interface AgentAvatarRenderOptions {
   priority?: AgentAvatarRenderPriority;
+  key?: string;
 }
 
 export const DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS = 15 * 60_000;
@@ -181,11 +187,20 @@ export function createAgentAvatarPool(
         }
       }
       return new Promise((resolve, reject) => {
-        const job: Job = { request, resolve, reject };
+        const job: Job = { key: renderOptions?.key, request, resolve, reject };
         if (priority === "low") lowQueue.push(job);
         else highQueue.push(job);
         drain();
       });
+    },
+    promote(key: string): boolean {
+      if (closed) return false;
+      const index = lowQueue.findIndex((job) => job.key === key);
+      if (index < 0) return false;
+      const [job] = lowQueue.splice(index, 1);
+      highQueue.push(job!);
+      drain();
+      return true;
     },
     prewarm,
     close,

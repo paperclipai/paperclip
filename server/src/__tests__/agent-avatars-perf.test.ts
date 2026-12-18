@@ -826,4 +826,66 @@ describe("agent avatar multi-size downscale, dedup, and sleep-safe pool lifecycl
     expect(render.mock.calls.length).toBe(rendersBefore32x1);
     expect(await sharp(coral32x1.bytes).metadata()).toMatchObject({ width: 32, height: 32, format: "png" });
   });
+
+  it("promotes a queued low-priority job to high priority so it is not evicted under queue pressure and retries if an joined prewarm fails", async () => {
+    const pool = createAgentAvatarPool({
+      concurrency: 1,
+      maxQueue: 2,
+      idleTimeoutMs: 5_000,
+      prewarmOnCreate: false,
+    });
+    cleanups.push(() => pool.close());
+
+    const activeRender = pool.render(
+      makeRequest({ appearance: appearanceForPalette(AGENT_PALETTE_IDS[0]), size: 24, scale: 2 }),
+      { priority: "low", key: "active-low" },
+    );
+    const promotedJob = pool.render(
+      makeRequest({ appearance: appearanceForPalette("coral-current"), size: 16, scale: 2 }),
+      { priority: "low", key: "coral-16" },
+    );
+    const unpromotedLow = pool.render(
+      makeRequest({ appearance: appearanceForPalette(AGENT_PALETTE_IDS[1]), size: 24, scale: 2 }),
+      { priority: "low", key: "evict-me" },
+    );
+    expect(pool.promote("coral-16")).toBe(true);
+    expect(pool.promote("coral-16")).toBe(false);
+
+    const incomingHigh = pool.render(
+      makeRequest({ appearance: appearanceForPalette(AGENT_PALETTE_IDS[2]), size: 16, scale: 2 }),
+    );
+
+    await expect(unpromotedLow).rejects.toThrow("Avatar renderer is busy");
+    const [activeBytes, promotedBytes, highBytes] = await Promise.all([activeRender, promotedJob, incomingHigh]);
+    expect(activeBytes.length).toBeGreaterThan(0);
+    expect(promotedBytes.length).toBeGreaterThan(0);
+    expect(highBytes.length).toBeGreaterThan(0);
+
+    let rejectFirst!: (error: Error) => void;
+    let calls = 0;
+    const render = vi.fn(async (req: AgentAvatarRequest) => {
+      calls++;
+      if (calls === 1) {
+        return await new Promise<Buffer>((_resolve, reject) => {
+          rejectFirst = reject;
+        });
+      }
+      return makeSyntheticPng(req.size * req.scale);
+    });
+    const service = createAgentAvatarService(null, render, { prewarmSizes: [24] });
+    cleanups.push(() => service.close());
+
+    const prewarmPromise = service.prewarmCommonRest();
+    await vi.waitFor(() => expect(render).toHaveBeenCalledTimes(1));
+
+    const liveGet = service.get(
+      makeRequest({ appearance: appearanceForPalette(AGENT_PALETTE_IDS[0]), size: 24, scale: 2 }),
+      "live-browser",
+    );
+    rejectFirst(new Error("Avatar renderer is busy"));
+
+    const liveResult = await liveGet;
+    expect(await sharp(liveResult.bytes).metadata()).toMatchObject({ width: 48, height: 48, format: "png" });
+    await prewarmPromise;
+  }, 20_000);
 });
