@@ -166,14 +166,14 @@ function makeMaskingRedactor(secret: string) {
   return mask;
 }
 
-function createApp(actor: Express.Request["actor"]) {
+function createApp(actor: Express.Request["actor"], db: unknown = { select: vi.fn() }) {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
     req.actor = actor;
     next();
   });
-  app.use("/api", agentRoutes({} as never));
+  app.use("/api", agentRoutes(db as never));
   app.use(errorHandler);
   return app;
 }
@@ -295,7 +295,7 @@ describe("GET /companies/:companyId/heartbeat-runs summary perf", () => {
     expect(res.body[1].error).toBeUndefined();
   });
 
-  it("short-circuits empty run lists without invoking read decisions, support checks, or redaction", async () => {
+  it("short-circuits empty run lists without invoking read decisions, support checks, or redactor preparation", async () => {
     mockHeartbeatService.list.mockResolvedValue([]);
 
     const res = await request(createApp(boardActor))
@@ -306,7 +306,42 @@ describe("GET /companies/:companyId/heartbeat-runs summary perf", () => {
     expect(mockGetHeartbeatRunReadDecisions).not.toHaveBeenCalled();
     expect(mockRunsHiddenFromSupportSession).not.toHaveBeenCalled();
     expect(mockRunSecretRedactionRegistry.prepareRedactorForRuns).not.toHaveBeenCalled();
-    expect(mockRunSecretRedactionRegistry.redactForRuns).not.toHaveBeenCalled();
+    expect(mockRunSecretRedactionRegistry.redactForRuns).toHaveBeenCalledWith(companyId, [], "user-1");
+  });
+
+  it("falls back to getHeartbeatRunReadDecisions when issueReadSqlCondition rejects", async () => {
+    mockIssueReadSqlCondition.mockRejectedValue(new Error("transient db disconnect"));
+    const allowedRun = makeSummaryRun({
+      id: runIdA,
+      issueId: issueIdA,
+      resultJson: { summary: "Allowed fallback summary" },
+    });
+    const deniedRun = makeSummaryRun({
+      id: runIdB,
+      issueId: issueIdB,
+      error: "private fallback error",
+      resultJson: { summary: "Private fallback summary" },
+    });
+    mockHeartbeatService.list.mockResolvedValue([allowedRun, deniedRun]);
+    mockGetHeartbeatRunReadDecisions.mockResolvedValue([true, false]);
+
+    const res = await request(createApp(boardActor))
+      .get(`/api/companies/${companyId}/heartbeat-runs?summary=true&limit=200`)
+      .expect(200);
+
+    expect(mockHeartbeatService.list).toHaveBeenCalledWith(
+      companyId,
+      undefined,
+      200,
+      expect.not.objectContaining({ boardReadCondition: expect.anything() }),
+    );
+    expect(mockGetHeartbeatRunReadDecisions).toHaveBeenCalledTimes(1);
+    expect(res.body).toHaveLength(2);
+    expect(res.body[0].resultJson).toEqual({ summary: "Allowed fallback summary" });
+    expect(res.body[1].id).toBe(runIdB);
+    expect(res.body[1].redacted).toBe(true);
+    expect(res.body[1].error).toBeUndefined();
+    expect(res.body[1].resultJson).toBeUndefined();
   });
 
   it("fails closed on 403 company_scope:read before listing runs or preparing redaction", async () => {

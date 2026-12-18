@@ -75,8 +75,8 @@ import {
   createRunSecretRedactionRegistry,
   type PreloadedRunRedactionRow,
 } from "../run-secret-redaction.js";
+import { buildHeartbeatRunBoardReadSql } from "../heartbeat-run-privacy.js";
 import {
-  buildHeartbeatRunBoardReadSql,
   readPreloadedHeartbeatRunReadDecisions,
   readPreloadedHeartbeatRunRedactions,
   setPreloadedHeartbeatRunReadDecision,

@@ -8,12 +8,12 @@ import {
 } from "@paperclipai/shared";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import {
-  issuePrivacyMode,
   issueReadSqlCondition,
   type authorizationService,
 } from "../services/authorization.js";
 import { runsHiddenFromSupportSession } from "../services/cloud-support-session.js";
 import {
+  canUseBoardSqlPushdownForActor,
   getHeartbeatRunReadDecisions,
   redactHeartbeatRunListRow,
 } from "../services/heartbeat-run-privacy.js";
@@ -69,11 +69,8 @@ export async function handleListCompanyHeartbeatRuns(
 ): Promise<void> {
   const canInlineBoardReadDecision = Boolean(
     deps.access.decideReads
-    && req.actor.type === "board"
-    && req.actor.source !== "mcp_oauth"
-    && !req.actor.ignoreInstanceAdmin
-    && !req.actor.authorizingUserId
-    && issuePrivacyMode() !== "shadow",
+    && typeof (deps.db as { select?: unknown })?.select === "function"
+    && canUseBoardSqlPushdownForActor(req.actor, companyId),
   );
 
   const [allowedResult, boardReadConditionResult] = await Promise.allSettled([
@@ -110,14 +107,14 @@ export async function handleListCompanyHeartbeatRuns(
 
   const recentRuns = await deps.heartbeat.list(companyId, agentId, limit, listOptions);
   const runs = latestFailuresOnly ? latestFailedRunsByAgent(recentRuns) : recentRuns;
+  const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
   if (runs.length === 0) {
-    res.json([]);
+    res.json(await deps.runRedactions.redactForRuns(companyId, [], viewerUserId));
     return;
   }
 
   const preloadedReadDecisions = readPreloadedHeartbeatRunReadDecisions(runs);
   const preloadedRegistries = readPreloadedHeartbeatRunRedactions(runs);
-  const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
   const runIds = runs.map((run) => run.id);
 
   const [readDecisionsResult, googleRunsResult, redactorResult] = await Promise.allSettled([

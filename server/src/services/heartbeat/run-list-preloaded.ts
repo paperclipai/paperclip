@@ -1,5 +1,3 @@
-import { sql, type SQL } from "drizzle-orm";
-import { heartbeatRuns, issues } from "@paperclipai/db";
 import type { PreloadedRunRedactionRow } from "../run-secret-redaction.js";
 
 const preloadedRunRedactionsByRow = new WeakMap<object, PreloadedRunRedactionRow>();
@@ -66,20 +64,3 @@ export type ProjectedListExtras = {
   summarySourceResolvedWatchdogFold?: Record<string, unknown> | null;
   _canRead?: boolean | null;
 };
-
-export function buildHeartbeatRunBoardReadSql(boardReadCondition: SQL<boolean>) {
-  return sql<boolean>`coalesce(
-    ${heartbeatRuns.scopeKind} = 'company'
-    or (
-      ${heartbeatRuns.issueId} is not null
-      and exists (
-        select 1
-        from ${issues}
-        where ${issues.companyId} = ${heartbeatRuns.companyId}
-          and ${issues.id} = ${heartbeatRuns.issueId}
-          and ${boardReadCondition}
-      )
-    ),
-    false
-  )`.as("_canRead");
-}
