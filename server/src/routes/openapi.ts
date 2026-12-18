@@ -7065,6 +7065,14 @@ registry.registerPath({
   },
 });
 
+// The close route validates a UUID for every source kind except mention, whose
+// sourceId is `<commentId>:<recipientUserId>`: the comment UUID plus the
+// mentioned user id. Publish both accepted forms so clients reject bad IDs
+// before the request reaches the route's 400.
+const attentionCloseSourceIdParamSchema = z.string()
+  .regex(/^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)(?::.+)?$/)
+  .describe("UUID of the source, or `<commentId>:<recipientUserId>` when sourceKind is mention");
+
 registry.registerPath({
   method: "post",
   path: "/api/companies/{companyId}/attention/{sourceKind}/{sourceId}/close",
@@ -7076,7 +7084,7 @@ registry.registerPath({
     params: z.object({
       companyId: z.string(),
       sourceKind: z.string(),
-      sourceId: z.string().describe("UUID of the source, or `<commentId>:<recipientUserId>` when sourceKind is mention"),
+      sourceId: attentionCloseSourceIdParamSchema,
     }),
     body: jsonBody(attentionCloseSchema),
   },
