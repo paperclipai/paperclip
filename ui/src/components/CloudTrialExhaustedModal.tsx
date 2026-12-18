@@ -30,6 +30,7 @@ import {
   type CloudTrialInferenceStatusCompat,
 } from "@/lib/cloud-trial-gate";
 import { queryKeys } from "@/lib/queryKeys";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 
 export interface CloudTrialExhaustedModalProps {
@@ -218,7 +219,7 @@ export function CloudTrialExhaustedModal({
                       {issue.identifier ? (
                         <span className="font-mono text-muted-foreground">{issue.identifier}</span>
                       ) : null}
-                      <span className="max-w-52 truncate font-medium">{issue.title}</span>
+                      <span className={cn("max-w-52 truncate font-medium", ANALYTICS_WORK_CONTENT_CLASS)}>{issue.title}</span>
                     </span>
                   ))}
                 </div>

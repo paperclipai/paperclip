@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { removeRuntimeAssetTree } from "../../services/native-runtime/runtime-asset-retention.js";
+import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
@@ -163,7 +164,7 @@ export async function createWarmTurnPrepareTestHarness(prefix: string) {
     await database.cleanup();
     if (oldHome === undefined) delete process.env.PAPERCLIP_HOME;
     else process.env.PAPERCLIP_HOME = oldHome;
-    await rm(home, { recursive: true, force: true });
+    await removeRuntimeAssetTree(home);
   }
 
   return { db, seedFixture, runPrepare, cleanup };

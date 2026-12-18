@@ -19,6 +19,27 @@ type InstallDependencies = {
   assertOptionalAgent(companyId: string, agentId: string | null | undefined, label: string): Promise<void>;
 };
 
+export async function readConnectionInstallRows(
+  db: Db,
+  companyId: string,
+  connectionId: string,
+): Promise<ToolConnectionInstall[]> {
+  const rows = await db
+    .select()
+    .from(toolConnectionInstalls)
+    .where(
+      and(
+        eq(toolConnectionInstalls.companyId, companyId),
+        eq(toolConnectionInstalls.connectionId, connectionId),
+      ),
+    )
+    .orderBy(
+      asc(toolConnectionInstalls.targetType),
+      asc(toolConnectionInstalls.targetId),
+    );
+  return rows.map(toConnectionInstall);
+}
+
 export function createConnectionInstalls(db: Db, { now, getConnectionRow, assertOptionalAgent }: InstallDependencies) {
   async function appProfileForConnection(
     dbClient: Pick<Db, "select" | "insert" | "delete">,
@@ -94,20 +115,7 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
       && (companyId === undefined || existingConnection.companyId === companyId)
         ? existingConnection
         : await getConnectionRow(connectionId, companyId);
-    const rows = await db
-      .select()
-      .from(toolConnectionInstalls)
-      .where(
-        and(
-          eq(toolConnectionInstalls.companyId, connection.companyId),
-          eq(toolConnectionInstalls.connectionId, connection.id),
-        ),
-      )
-      .orderBy(
-        asc(toolConnectionInstalls.targetType),
-        asc(toolConnectionInstalls.targetId),
-      );
-    return rows.map(toConnectionInstall);
+    return readConnectionInstallRows(db, connection.companyId, connection.id);
   }
 
   async function resolveInstalledConnectionsForAgent(

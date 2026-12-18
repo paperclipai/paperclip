@@ -10,6 +10,7 @@ import {
   type RecordDatabaseRow,
 } from "@paperclipai/db";
 import type {
+  BatchHydrateCompanyRecordsInput,
   CompanyRecordDetail,
   CreateCompanyRecordInput,
   CreateRecordColumnInput,
@@ -46,6 +47,7 @@ import {
   evaluateEffectivePermissions,
   getPermissionsForDatabase,
   isUuid,
+  loadDatabasePermissionRows,
   putPermissionsForDatabase,
   RecordGenerationConflictError,
   RecordPropertiesValidationError,
@@ -84,6 +86,7 @@ import {
   unlinkIssueFromRecordInTx,
   upsertRecordDocumentInTx,
 } from "./records/records-hydrate.js";
+import { batchHydrateRecords } from "./records/records-batch-hydrate.js";
 import { listRecords, queryRecords } from "./records/records-query.js";
 import { modifyRecordRelationsInTx } from "./records/records-relations.js";
 import {
@@ -321,20 +324,24 @@ export function recordsService(db: Db) {
       opts?: { includeArchived?: boolean },
     ): Promise<CompanyRecordDetail> => {
       const databaseRow = await resolveDatabaseOrThrow(db, companyId, dbRef);
-      await assertDatabasePermission(db, databaseRow, actor, "read");
-      const recordRow = await findRecordInDatabaseByRefOrThrow(
-        db,
-        companyId,
-        databaseRow,
-        recordRef,
-        opts,
-      );
+      // Load grants and the record concurrently, but always decide permission
+      // first so a denied caller never learns whether the record exists.
+      const [permissionResult, recordResult] = await Promise.allSettled([
+        loadDatabasePermissionRows(db, companyId, databaseRow.id),
+        findRecordInDatabaseByRefOrThrow(db, companyId, databaseRow, recordRef, opts),
+      ]);
+      if (permissionResult.status === "rejected") throw permissionResult.reason;
+      const permissionRows = permissionResult.value;
+      await assertDatabasePermission(db, databaseRow, actor, "read", permissionRows);
+      if (recordResult.status === "rejected") throw recordResult.reason;
+      const recordRow = recordResult.value;
       return hydrateCompanyRecordDetailInTx({
         tx: db,
         companyId,
         database: databaseRow,
         recordRow,
         actor,
+        permissionRows,
       });
     },
 
@@ -350,15 +357,23 @@ export function recordsService(db: Db) {
         recordId,
         opts,
       );
-      await assertDatabasePermission(db, databaseRow, actor, "read");
+      const permissionRows = await loadDatabasePermissionRows(db, companyId, databaseRow.id);
+      await assertDatabasePermission(db, databaseRow, actor, "read", permissionRows);
       return hydrateCompanyRecordDetailInTx({
         tx: db,
         companyId,
         database: databaseRow,
         recordRow,
         actor,
+        permissionRows,
       });
     },
+
+    batchHydrateRecords: (
+      companyId: string,
+      input: BatchHydrateCompanyRecordsInput,
+      actor?: RecordServiceActor,
+    ) => batchHydrateRecords(db, companyId, input, actor),
 
     updateRecord: (
       companyId: string,

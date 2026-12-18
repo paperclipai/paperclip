@@ -14,7 +14,11 @@ import {
 } from "../../vendor/paperclip-runner/index.js";
 import * as runnerCheckpoint from "./native-runner-checkpoint.js";
 import { resolveNativeStagedAttachmentRecovery } from "./native-staged-attachment-recovery.js";
-import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
+import {
+  LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
+  LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+  nativeToolContractFingerprintForTarget,
+} from "./native-session-resume.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
 function runtimeContextFixture(mcpDigest = "a".repeat(64), instructionsDigest?: string): NativeRuntimeContextSnapshot {
@@ -226,6 +230,210 @@ describe("resolveNativeStagedAttachmentRecovery", () => {
         expectedTarget: targetIdentity,
       });
       expect(withChangedInstructions).toBeNull();
+    } finally {
+      headerSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    { label: "on->on", sourceCodeMode: true, currentCodeMode: true, passExplicit: true, expectResolved: true },
+    { label: "on->on via contextSnapshot", sourceCodeMode: true, currentCodeMode: true, passExplicit: false, expectResolved: true },
+    { label: "off->on", sourceCodeMode: false, currentCodeMode: true, passExplicit: true, expectResolved: false },
+    { label: "off->on via contextSnapshot", sourceCodeMode: false, currentCodeMode: true, passExplicit: false, expectResolved: false },
+    { label: "on->off", sourceCodeMode: true, currentCodeMode: false, passExplicit: true, expectResolved: false },
+    { label: "on->off via contextSnapshot", sourceCodeMode: true, currentCodeMode: false, passExplicit: false, expectResolved: false },
+    {
+      label: "v21 remote source -> locked v21 remote current run",
+      sourceCodeMode: false,
+      currentCodeMode: false,
+      passExplicit: true,
+      sourceFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      currentFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      expectResolved: true,
+    },
+    {
+      label: "v21 remote source -> unlocked current run rejects",
+      sourceCodeMode: false,
+      currentCodeMode: false,
+      passExplicit: true,
+      sourceFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      expectResolved: false,
+    },
+    {
+      label: "v21 remote source -> v22 current run rejects",
+      sourceCodeMode: false,
+      currentCodeMode: false,
+      passExplicit: true,
+      sourceFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      currentFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: false }),
+      expectResolved: false,
+    },
+    {
+      label: "v21 remote source -> locked v21 local current run rejects",
+      sourceCodeMode: false,
+      currentCodeMode: false,
+      passExplicit: true,
+      sourceFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      currentFingerprint: LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      expectResolved: false,
+    },
+    {
+      label: "v22(true) source + locked v22(true) current run survives mid-run disable",
+      sourceCodeMode: true,
+      currentCodeMode: false,
+      passExplicit: true,
+      sourceFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: true }),
+      currentFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: true }),
+      expectResolved: true,
+    },
+    {
+      label: "v22(false) source + locked v22(false) current run survives mid-run enable",
+      sourceCodeMode: false,
+      currentCodeMode: true,
+      passExplicit: true,
+      sourceFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: false }),
+      currentFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: false }),
+      expectResolved: true,
+    },
+    {
+      label: "v22(true) source + locked v22(false) current run rejects",
+      sourceCodeMode: true,
+      currentCodeMode: false,
+      passExplicit: true,
+      sourceFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: true }),
+      currentFingerprint: nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: false }),
+      expectResolved: false,
+    },
+  ] as ReadonlyArray<{
+    label: string;
+    sourceCodeMode: boolean;
+    currentCodeMode: boolean;
+    passExplicit: boolean;
+    sourceFingerprint?: string;
+    currentFingerprint?: string;
+    expectResolved: boolean;
+  }>)("enforces Code Mode compatibility on staged attachment rescue: $label", async ({
+    sourceCodeMode,
+    currentCodeMode,
+    passExplicit,
+    sourceFingerprint,
+    currentFingerprint,
+    expectResolved,
+  }) => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const workspaceId = randomUUID();
+    const normalizedSessionId = randomUUID();
+    const runnerInstanceId = randomUUID();
+    const sourceRunId = randomUUID();
+    const targetRunId = randomUUID();
+    const resultId = randomUUID();
+    const sharedRuntimeContext = runtimeContextFixture("3".repeat(64));
+    const sourceExecution = executionFixture({
+      companyId,
+      agentId,
+      issueId,
+      runId: sourceRunId,
+      executionWorkspaceId: workspaceId,
+      normalizedSessionId,
+      cwd: `/home/daytona/paperclip-workspace/.paperclip-workspaces/${workspaceId}-src`,
+      runtimeContext: sharedRuntimeContext,
+    });
+    const currentExecution = parseNativeExecutionInput(
+      executionFixture({
+        companyId,
+        agentId,
+        issueId,
+        runId: targetRunId,
+        executionWorkspaceId: workspaceId,
+        normalizedSessionId,
+        cwd: `/home/daytona/paperclip-workspace/.paperclip-workspaces/${workspaceId}-dst`,
+        runtimeContext: sharedRuntimeContext,
+      }),
+    );
+    const sourceIdentity: DurableRecoveryIdentity = {
+      runnerInstanceId,
+      environmentLeaseId: randomUUID(),
+      runId: sourceRunId,
+      normalizedSessionId,
+      turnId: "source-turn",
+      itemId: "source-item",
+    };
+    const targetIdentity: DurableRecoveryIdentity = {
+      ...sourceIdentity,
+      runId: targetRunId,
+      turnId: "target-turn",
+      itemId: "target-item",
+    };
+    const { sourceHeader, stagedHeader } = await buildHeaders(sourceIdentity, targetIdentity);
+    const headerSpy = vi.spyOn(runnerCheckpoint, "loadNativeRunnerCheckpointHeader").mockResolvedValue(sourceHeader);
+    try {
+      const sourceRow = {
+        run: {
+          id: sourceRunId,
+          companyId,
+          agentId,
+          nativeIssueId: issueId,
+          nativeSessionId: normalizedSessionId,
+          runnerInstanceId,
+          runtimeMode: "native",
+          status: "succeeded",
+          finishedAt: new Date(),
+          runnerProfileJson: {
+            nativeExecutionInput: sourceExecution,
+            nativeToolContractFingerprint:
+              sourceFingerprint ??
+              nativeToolContractFingerprintForTarget("remote", "codex", {
+                codeModeEnabled: sourceCodeMode,
+              }),
+            sessionCheckpoint: {
+              sessionId: "provider-session-code-mode",
+              providerSessionId: "provider-session-code-mode",
+              identity: { companyId, agentId, issueId, runId: sourceRunId, sessionId: normalizedSessionId },
+            },
+          },
+        },
+        coordinator: {
+          companyId,
+          issueId,
+          runId: sourceRunId,
+          phase: "committed",
+          resultId,
+          leaseOwner: null,
+          leaseExpiresAt: null,
+        },
+        resultId,
+        resultStatus: "accepted",
+      };
+      const currentRun = {
+        id: targetRunId,
+        companyId,
+        agentId,
+        nativeIssueId: issueId,
+        nativeSessionId: normalizedSessionId,
+        runnerInstanceId,
+        runtimeMode: "native",
+        status: "running",
+        finishedAt: null,
+        contextSnapshot: passExplicit ? {} : { paperclipCodeModeEnabled: currentCodeMode },
+        runnerProfileJson: {
+          nativeExecutionInput: currentExecution,
+          ...(currentFingerprint ? { nativeToolContractFingerprint: currentFingerprint } : {}),
+        },
+      };
+      const resolved = await resolveNativeStagedAttachmentRecovery({
+        db: mockSourceDb(sourceRow) as never,
+        currentRun,
+        header: stagedHeader,
+        expectedTarget: targetIdentity,
+        ...(passExplicit ? { codeModeEnabled: currentCodeMode } : {}),
+      });
+      if (expectResolved) {
+        expect(resolved?.checkpoint.providerSessionId).toBe("provider-session-code-mode");
+      } else {
+        expect(resolved).toBeNull();
+      }
     } finally {
       headerSpy.mockRestore();
     }

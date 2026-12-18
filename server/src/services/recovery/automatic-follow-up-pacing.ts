@@ -6,26 +6,26 @@ const WINDOW_MS = 60_000;
 export type AutomaticFollowUpPacing = ReturnType<typeof createAutomaticFollowUpPacing>;
 
 export function createAutomaticFollowUpPacing() {
-  const starts: number[] = [];
+  const starts: Array<{ at: number }> = [];
 
   function heldUntil(at: Date): Date | null {
     const windowStart = at.getTime() - WINDOW_MS;
-    while (starts.length && starts[0]! <= windowStart) starts.shift();
+    while (starts.length && starts[0]!.at <= windowStart) starts.shift();
     return starts.length >= AUTOMATIC_FOLLOW_UPS_PER_MINUTE
-      ? new Date(starts[0]! + WINDOW_MS + Math.floor(Math.random() * 5_000)) : null;
+      ? new Date(starts[0]!.at + WINDOW_MS + Math.floor(Math.random() * 5_000)) : null;
   }
 
   function record(at: Date) {
-    starts.push(at.getTime());
+    starts.push({ at: at.getTime() });
   }
 
   function reserve(at: Date): { heldUntil: Date } | { heldUntil: null; release: () => void } {
     const until = heldUntil(at);
     if (until) return { heldUntil: until };
-    const token = at.getTime();
-    starts.push(token);
+    const start = { at: at.getTime() };
+    starts.push(start);
     return { heldUntil: null, release: () => {
-      const index = starts.lastIndexOf(token);
+      const index = starts.indexOf(start);
       if (index >= 0) starts.splice(index, 1);
     } };
   }

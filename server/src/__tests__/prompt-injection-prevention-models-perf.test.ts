@@ -12,6 +12,7 @@ const GRANT_ID = "00000000-0000-4000-8000-000000000004";
 const mocks = vi.hoisted(() => ({
   canManageAiConnections: vi.fn(),
   listOpenRouterModels: vi.fn(),
+  warmOpenRouterModelsCache: vi.fn(),
   aiMembership: vi.fn(),
   aiList: vi.fn(),
   aiSelectPromptInjectionPrevention: vi.fn(),
@@ -24,6 +25,7 @@ vi.mock("../routes/ai-connections.js", () => ({
 
 vi.mock("../services/openrouter-models.js", () => ({
   listOpenRouterModels: mocks.listOpenRouterModels,
+  warmOpenRouterModelsCache: mocks.warmOpenRouterModelsCache,
 }));
 
 vi.mock("../services/ai-connections.js", () => ({

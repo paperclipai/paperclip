@@ -31,6 +31,7 @@ import { formatDuration, TIMELINE_COLORS } from "@/lib/timeline/layout";
 import { cn } from "@/lib/utils";
 import { useLocation } from "@/lib/router";
 import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
+import { useScopedRequestSignal } from "@/lib/useScopedRequestSignal";
 
 type RangePreset = "today" | "7d" | "30d" | "custom";
 const TIMELINE_INITIAL_PAGE_LIMIT = 200;
@@ -327,6 +328,9 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
     return scopedProjectId ? { ...window, projectId: scopedProjectId } : window;
   }, [dateRange, scopedProjectId]);
 
+  const timelineRequestKey = `${selectedCompanyId ?? ""}\0${dateRange.fromDate}\0${dateRange.toDate}\0${scopedProjectId ?? ""}`;
+  const getRequestSignal = useScopedRequestSignal(timelineRequestKey);
+
   const {
     data: timelinePages,
     isLoading,
@@ -343,7 +347,7 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
       scopedProjectId ?? null,
     ],
     initialPageParam: { offset: 0 } as TimelinePageParam,
-    queryFn: ({ pageParam, signal }) =>
+    queryFn: ({ pageParam }) =>
       workTimelineApi.get(
         selectedCompanyId!,
         {
@@ -353,7 +357,7 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
           limit: TIMELINE_INITIAL_PAGE_LIMIT,
           offset: pageParam.offset,
         },
-        { signal },
+        { signal: getRequestSignal(`${pageParam.offset}:${pageParam.from ?? ""}:${pageParam.to ?? ""}`) },
       ),
     getNextPageParam: (lastPage, allPages) => {
       if (!lastPage.pagination.hasMore) return undefined;

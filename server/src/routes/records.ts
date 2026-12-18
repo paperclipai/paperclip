@@ -10,6 +10,7 @@ import { and, eq } from "drizzle-orm";
 import multer from "multer";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import {
+  batchHydrateCompanyRecordsSchema,
   createCompanyRecordSchema,
   createRecordColumnSchema,
   createRecordDatabaseSchema,
@@ -546,6 +547,15 @@ export function recordRoutes(db: Db, storage?: StorageService) {
   // -------------------------------------------------------------------------
   // Direct Record Detail, Update, Document Body, Relations & Task Links
   // -------------------------------------------------------------------------
+
+  // Register BEFORE /:recordId so "batch-hydrate" never matches /:recordId
+  router.post("/companies/:companyId/records/batch-hydrate", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const body = batchHydrateCompanyRecordsSchema.parse(req.body);
+    const actor = await resolveRecordServiceActor(db, req, companyId);
+    res.json(await service.batchHydrateRecords(companyId, body, actor));
+  });
 
   router.get("/companies/:companyId/records/:recordId", async (req, res) => {
     const companyId = req.params.companyId as string;

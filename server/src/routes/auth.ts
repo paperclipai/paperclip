@@ -10,6 +10,7 @@ import {
 } from "@paperclipai/shared";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { unauthorized } from "../errors.js";
+import { boardMutationGuard } from "../middleware/board-mutation-guard.js";
 import { validate } from "../middleware/validate.js";
 import { resolveSentryDsns } from "../sentry-dsn.js";
 import { resolveBrowserTracingConfig, warnOnce } from "../browser-tracing-config.js";
@@ -116,7 +117,7 @@ export function authRoutes(db: Db) {
     res.json(await loadCurrentUserProfile(db, req.actor.userId));
   });
 
-  router.patch("/profile", validate(updateCurrentUserProfileSchema), async (req, res) => {
+  router.patch("/profile", boardMutationGuard(), validate(updateCurrentUserProfileSchema), async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
       throw unauthorized("User authentication required");
     }

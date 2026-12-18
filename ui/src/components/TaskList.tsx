@@ -7,6 +7,7 @@ import { paperclipHumanAvatarUrl } from "../lib/issue-chat-human-author";
 import { defaultTaskListColumns, defaultTaskListSort, isTaskListColumnSort, taskListOrderToIssueSort, type TaskListColumnId, type TaskListSort, type TaskListOrder } from "../lib/task-list";
 import { sortIssues } from "../lib/issue-sort";
 import { timeAgo } from "../lib/timeAgo";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { IssueRow, type IssueRowArchiveAction, type IssueRowDensity } from "./IssueRow";
 import { IssueGroupHeader } from "./IssueGroupHeader";
 import { TaskListColumnHeader, TaskListColumnSettings, TaskListViewport } from "./TaskListColumns";
@@ -169,7 +170,7 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
               </Avatar>
             ) : null,
             project: issue.project?.name,
-            parentTask: parent ? <span><span className="font-mono">{parent.identifier}</span> {parent.title}</span> : undefined,
+            parentTask: parent ? <span><span className="font-mono">{parent.identifier}</span> <span className={ANALYTICS_WORK_CONTENT_CLASS}>{parent.title}</span></span> : undefined,
             tags: <UnifiedRowLabelsCell issue={issue} catalogIndex={companyLabelCatalogIndex} />,
             worktree: branch ? <span className="inline-flex items-center gap-1.5"><GitBranch className="size-3 shrink-0" aria-hidden />{branch}</span> : undefined,
             lastUpdated: timeAgo(issueUpdatedTime(issue)),

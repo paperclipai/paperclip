@@ -115,6 +115,39 @@ async function filesystemFixture() {
   return { ...f, source, remote };
 }
 
+it("transfers only missing or changed skills when a retained Runner proves the full digest", async () => {
+  const { input, root } = await filesystemFixture();
+  input.retainedSession = true;
+  input.isolatedCodexSkills = undefined;
+  const context = input.runtimeContext!;
+  context.filesystemRoot = join(root, "remote");
+  const skill = context.source.skills[0]!;
+  const sha = (value: string) => createHash("sha256").update(value).digest("hex");
+  const digest = sha(JSON.stringify([{ path: "SKILL.md", sha256: sha("body"), mode: 0o444, size: 4 }]));
+  const target = join(context.filesystemRoot, "context", "skills", "0-" + digest.slice(0, 12));
+  skill.bundle = { ...skill.bundle, digest, fileCount: 1, totalBytes: 4 };
+  context.target.skills = [{ ...skill, bundle: { ...skill.bundle, rootPath: target } }];
+  mkdirSync(target, { recursive: true });
+  const file = join(target, "SKILL.md");
+  writeFileSync(file, "body", { mode: 0o444 });
+  const stage = vi.fn(async () => {});
+  input.stageDirectory = stage;
+  input.stageFile = vi.fn(async () => {});
+  await stageRemoteLaunchAssets(input);
+  expect(stage).toHaveBeenCalledTimes(1); // Instructions only.
+  chmodSync(file, 0o555);
+  await stageRemoteLaunchAssets(input);
+  expect(stage).toHaveBeenCalledTimes(3);
+  chmodSync(file, 0o644);
+  writeFileSync(file, "edit");
+  chmodSync(file, 0o444);
+  await stageRemoteLaunchAssets(input);
+  expect(stage).toHaveBeenCalledTimes(5);
+  rmSync(file);
+  await stageRemoteLaunchAssets(input);
+  expect(stage).toHaveBeenCalledTimes(7);
+});
+
 it.each(["ancestor", "home", "auth", "config"] as const)("rejects a retained credential destination link before copying: %s", async link => {
   const f = await filesystemFixture();
   writeFileSync(join(f.root, "codex-home", "auth.json"), "selected credential", { mode: 0o600 });

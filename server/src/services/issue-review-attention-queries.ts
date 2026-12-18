@@ -432,6 +432,26 @@ export async function loadSharedAttentionLivenessFacts(
           on tool_action_requests.id = w."toolActionRequestId"
           and tool_action_requests.company_id = ${companyId}
         where w."toolActionRequestId" is not null
+      ),
+      _shared_undelivered_tool_deliveries as materialized (
+        select
+          tool_action_deliveries.action_request_id as "actionRequestId",
+          tool_action_deliveries.company_id as "companyId",
+          tool_action_deliveries.issue_id as "issueId",
+          tool_action_deliveries.interaction_id as "interactionId",
+          tool_action_deliveries.created_at as "createdAt"
+        from tool_action_deliveries
+        where tool_action_deliveries.company_id = ${companyId}
+          and tool_action_deliveries.delivered_at is null
+      ),
+      _shared_delivered_tool_request_ids as materialized (
+        select w."toolActionRequestId" as "actionRequestId"
+        from _shared_run_linked_tool_wakes w
+        union
+        select ${toolActionRequestIdFromKeyExpr(sql`aw."idempotencyKey"`)} as "actionRequestId"
+        from _shared_active_wakes aw
+        where aw."idempotencyKey" LIKE 'tool-action-response:%'
+          and ${toolActionRequestIdFromKeyExpr(sql`aw."idempotencyKey"`)} is not null
       )`
     : sql``;
 
@@ -440,29 +460,28 @@ export async function loadSharedAttentionLivenessFacts(
         select coalesce(json_agg(t), '[]'::json)
         from (
           select
-            tool_action_deliveries.action_request_id as "id",
-            tool_action_deliveries.company_id as "companyId",
-            tool_action_deliveries.issue_id as "issueId",
+            d."actionRequestId" as "id",
+            d."companyId" as "companyId",
+            d."issueId" as "issueId",
             tool_action_requests.issue_id as "requestIssueId",
             tool_action_requests.requested_by_agent_id as "agentId",
-            tool_action_deliveries.created_at as "createdAt"
-          from tool_action_deliveries
+            d."createdAt" as "createdAt"
+          from _shared_undelivered_tool_deliveries d
           inner join tool_action_requests
-            on tool_action_requests.id = tool_action_deliveries.action_request_id
+            on tool_action_requests.id = d."actionRequestId"
             and tool_action_requests.company_id = ${companyId}
           inner join issue_thread_interactions
-            on issue_thread_interactions.id = tool_action_deliveries.interaction_id
+            on issue_thread_interactions.id = d."interactionId"
             and issue_thread_interactions.company_id = ${companyId}
           inner join issues
-            on issues.id = tool_action_deliveries.issue_id
+            on issues.id = d."issueId"
             and issues.company_id = ${companyId}
             and issues.status = 'in_review'
             and issues.assignee_agent_id = tool_action_requests.requested_by_agent_id
           inner join agents
             on agents.id = tool_action_requests.requested_by_agent_id
             and agents.company_id = ${companyId}
-          where tool_action_deliveries.company_id = ${companyId}
-            and tool_action_deliveries.delivered_at is null
+          where exists (select 1 from _shared_undelivered_tool_deliveries)
             and issue_thread_interactions.status <> 'pending'
             and agents.status NOT IN ('paused', 'terminated', 'pending_approval')
         ) t
@@ -490,7 +509,11 @@ export async function loadSharedAttentionLivenessFacts(
             tool_action_requests.issue_id as "requestIssueId",
             tool_action_requests.requested_by_agent_id as "agentId",
             tool_action_deliveries.created_at as "createdAt"
-          from tool_action_deliveries
+          from _shared_delivered_tool_request_ids req
+          inner join tool_action_deliveries
+            on tool_action_deliveries.action_request_id = req."actionRequestId"
+            and tool_action_deliveries.company_id = ${companyId}
+            and tool_action_deliveries.delivered_at is not null
           inner join tool_action_requests
             on tool_action_requests.id = tool_action_deliveries.action_request_id
             and tool_action_requests.company_id = ${companyId}
@@ -505,17 +528,7 @@ export async function loadSharedAttentionLivenessFacts(
           inner join agents
             on agents.id = tool_action_requests.requested_by_agent_id
             and agents.company_id = ${companyId}
-          where tool_action_deliveries.company_id = ${companyId}
-            and tool_action_deliveries.delivered_at is not null
-            and tool_action_deliveries.action_request_id in (
-              select w."toolActionRequestId"
-              from _shared_run_linked_tool_wakes w
-              union
-              select ${toolActionRequestIdFromKeyExpr(sql`aw."idempotencyKey"`)}
-              from _shared_active_wakes aw
-              where aw."idempotencyKey" LIKE 'tool-action-response:%'
-                and ${toolActionRequestIdFromKeyExpr(sql`aw."idempotencyKey"`)} is not null
-            )
+          where exists (select 1 from _shared_delivered_tool_request_ids)
         ) t
       )`
     : emptyJson;
@@ -853,6 +866,24 @@ export async function loadConsolidatedReviewAttentionFacts(
             and ${agentWakeupRequests.status} NOT IN ('skipped', 'failed', 'cancelled')
         )`);
   }
+  if (loadUndeliveredToolDeliveries) {
+    ctes.push(sql`_undelivered_tool_deliveries as materialized (
+          select
+            tool_action_deliveries.action_request_id as "actionRequestId",
+            tool_action_deliveries.company_id as "companyId",
+            tool_action_deliveries.issue_id as "issueId",
+            tool_action_deliveries.interaction_id as "interactionId",
+            tool_action_deliveries.created_at as "createdAt",
+            tool_action_requests.requested_by_agent_id as "agentId"
+          from tool_action_deliveries
+          inner join tool_action_requests
+            on tool_action_requests.id = tool_action_deliveries.action_request_id
+            and tool_action_requests.company_id = ${companyId}
+            and tool_action_requests.issue_id = any(${sql.param(undeliveredToolDeliveryIssueIds)}::uuid[])
+          where tool_action_deliveries.company_id = ${companyId}
+            and tool_action_deliveries.delivered_at is null
+        )`);
+  }
   const withClause = ctes.length > 0 ? sql`with ${sql.join(ctes, sql`, `)}` : sql``;
 
   const reviewIssuesExpr = loadIssues
@@ -1160,28 +1191,23 @@ export async function loadConsolidatedReviewAttentionFacts(
           select coalesce(json_agg(t), '[]'::json)
           from (
             select
-              tool_action_deliveries.action_request_id as "id",
-              tool_action_deliveries.company_id as "companyId",
-              tool_action_deliveries.issue_id as "issueId",
-              tool_action_requests.requested_by_agent_id as "agentId",
-              tool_action_deliveries.created_at as "createdAt"
-            from tool_action_deliveries
-            inner join tool_action_requests
-              on tool_action_requests.id = tool_action_deliveries.action_request_id
-              and tool_action_requests.company_id = ${companyId}
+              d."actionRequestId" as "id",
+              d."companyId" as "companyId",
+              d."issueId" as "issueId",
+              d."agentId" as "agentId",
+              d."createdAt" as "createdAt"
+            from _undelivered_tool_deliveries d
             inner join issue_thread_interactions
-              on issue_thread_interactions.id = tool_action_deliveries.interaction_id
+              on issue_thread_interactions.id = d."interactionId"
               and issue_thread_interactions.company_id = ${companyId}
             inner join issues
-              on issues.id = tool_action_deliveries.issue_id
+              on issues.id = d."issueId"
               and issues.company_id = ${companyId}
-              and issues.assignee_agent_id = tool_action_requests.requested_by_agent_id
+              and issues.assignee_agent_id = d."agentId"
             inner join agents
-              on agents.id = tool_action_requests.requested_by_agent_id
+              on agents.id = d."agentId"
               and agents.company_id = ${companyId}
-            where tool_action_deliveries.company_id = ${companyId}
-              and tool_action_deliveries.delivered_at is null
-              and tool_action_requests.issue_id = any(${sql.param(undeliveredToolDeliveryIssueIds)}::uuid[])
+            where exists (select 1 from _undelivered_tool_deliveries)
               and issue_thread_interactions.status <> 'pending'
               and agents.status NOT IN ('paused', 'terminated', 'pending_approval')
           ) t

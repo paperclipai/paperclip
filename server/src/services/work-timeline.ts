@@ -1,6 +1,5 @@
 import { withAgentAppearance } from "@paperclipai/shared";
-import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, or, sql, type SQL } from "drizzle-orm";
-import { unionAll } from "drizzle-orm/pg-core";
+import { and, eq, gte, inArray, isNotNull, isNull, lte, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -16,13 +15,17 @@ import {
 import { executionIssueCondition } from "./issue-visibility.js";
 import {
   activeTimelineUser,
-  overlappingRunArmConditions,
+  collectNonRunCandidateIssueIds,
+  extractRunCandidateIssueIds,
+  loadDistinctRunCandidateIssueIds,
+  loadOverlappingRunSummaries,
+  loadOverlappingRuns,
+  loadStraddlingRunIds,
   ownershipActivityActionCondition,
-  runHasIssueIdCondition,
-  runIssueIdExpr,
-  runMatchesIssueIdsCondition,
   runOverlapsWindow,
   timelineOwnershipProjection,
+  type OverlappingRunRow,
+  type OverlappingRunSummaryResult,
 } from "./work-timeline-sql.js";
 
 // DTO types are shared with the UI via @paperclipai/shared so both sides consume
@@ -95,7 +98,7 @@ const MAX_WINDOW_MS = 31 * 24 * 60 * 60 * 1000;
 const DEFAULT_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_SOURCE_ROWS = 5_000;
 const ACL_FILTER_CONCURRENCY = 16;
-const QUERY_CONCURRENCY = 6;
+const QUERY_CONCURRENCY = 4;
 
 async function runBounded<const T extends readonly (() => Promise<unknown>)[]>(
   tasks: T,
@@ -193,7 +196,8 @@ function maybeUuidList(ids: Iterable<string>) {
   return Array.from(new Set(Array.from(ids).filter((id) => id.length > 0)));
 }
 
-export function workTimelineService(db: Db) {
+export function workTimelineService(db: Db, options?: { maxSourceRows?: number }) {
+  const maxSourceRows = options?.maxSourceRows ?? MAX_SOURCE_ROWS;
   async function filterReadableIssues(
     rows: IssueRow[],
     canReadIssue: NonNullable<WorkTimelineQuery["canReadIssue"]> | undefined,
@@ -220,151 +224,6 @@ export function workTimelineService(db: Db) {
       }
     }
     return allowedRows;
-  }
-
-  async function collectIssueIds(input: WorkTimelineQuery, from: Date, to: Date) {
-    if (input.issueId) {
-      return [input.issueId];
-    }
-
-    const ids = new Set<string>();
-    const runIssueId = runIssueIdExpr();
-    const runHasIssueId = runHasIssueIdCondition();
-    const [finishedRunArm, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(input.companyId, from, to);
-
-    const runCandidates = unionAll(
-      db
-        .select({ issueId: runIssueId.as("issue_id"), createdAt: heartbeatRuns.createdAt })
-        .from(heartbeatRuns)
-        .where(and(finishedRunArm, runHasIssueId)),
-      db
-        .select({ issueId: runIssueId.as("issue_id"), createdAt: heartbeatRuns.createdAt })
-        .from(heartbeatRuns)
-        .where(and(liveRunArm, runHasIssueId)),
-      db
-        .select({ issueId: runIssueId.as("issue_id"), createdAt: heartbeatRuns.createdAt })
-        .from(heartbeatRuns)
-        .where(and(otherUnfinishedRunArm, runHasIssueId)),
-    ).as("run_candidates");
-
-    const filterConditions = [
-      eq(issues.companyId, input.companyId),
-      executionIssueCondition(),
-      input.readCondition,
-      input.goalId ? eq(issues.goalId, input.goalId) : undefined,
-      input.projectId ? eq(issues.projectId, input.projectId) : undefined,
-    ].filter(Boolean);
-
-    const allCandidates = unionAll(
-      db
-        .select({
-          issueId: sql<string | null>`${issues.id}::text`.as("issue_id"),
-          createdAt: issues.updatedAt,
-        })
-        .from(issues)
-        .where(
-          and(
-            ...filterConditions,
-            or(
-              and(gte(issues.createdAt, from), lte(issues.createdAt, to)),
-              and(gte(issues.updatedAt, from), lte(issues.updatedAt, to)),
-            ),
-          ),
-        )
-        .orderBy(desc(issues.updatedAt))
-        .limit(MAX_SOURCE_ROWS),
-      db
-        .select({
-          issueId: runCandidates.issueId,
-          createdAt: sql<Date>`max(${runCandidates.createdAt})`.as("created_at"),
-        })
-        .from(runCandidates)
-        .groupBy(runCandidates.issueId)
-        .orderBy(sql`"created_at" desc`)
-        .limit(MAX_SOURCE_ROWS),
-      db
-        .select({
-          issueId: sql<string | null>`${activityLog.entityId}`.as("issue_id"),
-          createdAt: sql<Date>`max(${activityLog.createdAt})`.as("created_at"),
-        })
-        .from(activityLog)
-        .where(
-          and(
-            eq(activityLog.companyId, input.companyId),
-            eq(activityLog.entityType, "issue"),
-            gte(activityLog.createdAt, from),
-            lte(activityLog.createdAt, to),
-          ),
-        )
-        .groupBy(activityLog.entityId)
-        .orderBy(desc(sql`max(${activityLog.createdAt})`))
-        .limit(MAX_SOURCE_ROWS),
-      db
-        .select({
-          issueId: sql<string | null>`${issueComments.issueId}::text`.as("issue_id"),
-          createdAt: sql<Date>`max(${issueComments.createdAt})`.as("created_at"),
-        })
-        .from(issueComments)
-        .where(
-          and(
-            eq(issueComments.companyId, input.companyId),
-            isNull(issueComments.deletedAt),
-            gte(issueComments.createdAt, from),
-            lte(issueComments.createdAt, to),
-          ),
-        )
-        .groupBy(issueComments.issueId)
-        .orderBy(desc(sql`max(${issueComments.createdAt})`))
-        .limit(MAX_SOURCE_ROWS),
-      db
-        .select({
-          issueId: sql<string | null>`${issueThreadInteractions.issueId}::text`.as("issue_id"),
-          createdAt: sql<Date>`max(${issueThreadInteractions.createdAt})`.as("created_at"),
-        })
-        .from(issueThreadInteractions)
-        .where(
-          and(
-            eq(issueThreadInteractions.companyId, input.companyId),
-            or(
-              and(gte(issueThreadInteractions.createdAt, from), lte(issueThreadInteractions.createdAt, to)),
-              and(gte(issueThreadInteractions.resolvedAt, from), lte(issueThreadInteractions.resolvedAt, to)),
-            ),
-          ),
-        )
-        .groupBy(issueThreadInteractions.issueId)
-        .orderBy(desc(sql`max(${issueThreadInteractions.createdAt})`))
-        .limit(MAX_SOURCE_ROWS),
-      db
-        .select({
-          issueId: sql<string | null>`${issueApprovals.issueId}::text`.as("issue_id"),
-          createdAt: sql<Date>`max(${approvals.createdAt})`.as("created_at"),
-        })
-        .from(issueApprovals)
-        .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
-        .where(
-          and(
-            eq(issueApprovals.companyId, input.companyId),
-            or(
-              and(gte(approvals.createdAt, from), lte(approvals.createdAt, to)),
-              and(gte(approvals.decidedAt, from), lte(approvals.decidedAt, to)),
-            ),
-          ),
-        )
-        .groupBy(issueApprovals.issueId)
-        .orderBy(desc(sql`max(${approvals.createdAt})`))
-        .limit(MAX_SOURCE_ROWS),
-    ).as("timeline_issue_candidates");
-
-    const rows = await db
-      .select({ issueId: allCandidates.issueId })
-      .from(allCandidates)
-      .groupBy(allCandidates.issueId);
-
-    for (const row of rows) {
-      if (row.issueId) ids.add(row.issueId);
-    }
-
-    return maybeUuidList(ids);
   }
 
   async function loadIssues(input: WorkTimelineQuery, issueIds: string[]) {
@@ -521,7 +380,22 @@ export function workTimelineService(db: Db) {
     const limit = normalizeLimit(input.limit);
     const offset = normalizeOffset(input.offset);
 
-    const candidateIssueIds = await collectIssueIds(input, from, to);
+    let candidateIssueIds: string[];
+    let prefetchedRuns: OverlappingRunSummaryResult | null = null;
+    if (input.issueId) {
+      candidateIssueIds = [input.issueId];
+    } else {
+      const [nonRunIds, overlappingRuns] = await runBounded([
+        () => collectNonRunCandidateIssueIds(db, input, from, to, maxSourceRows),
+        () => loadOverlappingRunSummaries(db, input.companyId, from, to, maxSourceRows),
+      ] as const);
+      prefetchedRuns = overlappingRuns;
+      const runCandidateIds = overlappingRuns.truncated
+        ? await loadDistinctRunCandidateIssueIds(db, input.companyId, from, to, maxSourceRows)
+        : extractRunCandidateIssueIds(overlappingRuns.rows, maxSourceRows);
+      candidateIssueIds = maybeUuidList([...nonRunIds, ...runCandidateIds]);
+    }
+
     const loadedIssues = await loadIssues(input, candidateIssueIds);
     const userScopedIssues = await applyUserLens(input, loadedIssues, from, to);
     const accessibleIssues = await filterReadableIssues(userScopedIssues, input.canReadIssue);
@@ -557,16 +431,43 @@ export function workTimelineService(db: Db) {
       });
     }
 
-    const [finishedRunArm, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(input.companyId, from, to);
-    const runIssueId = runIssueIdExpr();
-    const runMatchesReadableIssues = runMatchesIssueIdsCondition(readableIssueIds);
+    const queryInWindowPairs = () =>
+      db
+        .select({ runId: activityLog.runId, issueId: activityLog.entityId })
+        .from(activityLog)
+        .where(
+          and(
+            eq(activityLog.companyId, input.companyId),
+            eq(activityLog.entityType, "issue"),
+            isNotNull(activityLog.runId),
+            inArray(activityLog.entityId, readableIssueIds),
+            gte(activityLog.createdAt, from),
+            lte(activityLog.createdAt, to),
+          ),
+        )
+        .groupBy(activityLog.runId, activityLog.entityId);
 
-    const selectContextRunArm = (armCondition: SQL) =>
+    const queryStraddlingPairs = (straddlingRunIds: string[]) =>
+      straddlingRunIds.length > 0
+        ? db
+          .select({ runId: activityLog.runId, issueId: activityLog.entityId })
+          .from(activityLog)
+          .where(
+            and(
+              eq(activityLog.companyId, input.companyId),
+              eq(activityLog.entityType, "issue"),
+              sql`${activityLog.runId} = any(${sql.param(straddlingRunIds)}::uuid[])`,
+              inArray(activityLog.entityId, readableIssueIds),
+            ),
+          )
+          .groupBy(activityLog.runId, activityLog.entityId)
+        : Promise.resolve([]);
+
+    const queryRunsByIds = (runIds: string[]) =>
       db
         .select({
           runId: heartbeatRuns.id,
           agentId: heartbeatRuns.agentId,
-          issueId: runIssueId,
           status: heartbeatRuns.status,
           startedAt: heartbeatRuns.startedAt,
           finishedAt: heartbeatRuns.finishedAt,
@@ -577,176 +478,168 @@ export function workTimelineService(db: Db) {
           usageJson: heartbeatRuns.usageJson,
         })
         .from(heartbeatRuns)
-        .where(and(armCondition, runMatchesReadableIssues));
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, input.companyId),
+            sql`${heartbeatRuns.id} = any(${sql.param(runIds)}::uuid[])`,
+            runOverlapsWindow(from, to),
+          ),
+        );
 
-    const [contextRunRows, activityRunRows, commentRows, approvalRows, interactionRows, logRows] = await runBounded([
-      () =>
-        unionAll(
-          selectContextRunArm(finishedRunArm),
-          selectContextRunArm(liveRunArm),
-          selectContextRunArm(otherUnfinishedRunArm),
-        ),
-      async () => {
-        const fromIso = from.toISOString();
-        const toIso = to.toISOString();
-        const finishedOutsideWindow = sql`(${heartbeatRuns.createdAt} < ${fromIso}::timestamptz or ${heartbeatRuns.startedAt} < ${fromIso}::timestamptz or ${heartbeatRuns.finishedAt} > ${toIso}::timestamptz)`;
-        const [inWindowPairs, straddlingRuns] = await Promise.all([
-          db
-            .select({ runId: activityLog.runId, issueId: activityLog.entityId })
-            .from(activityLog)
-            .where(
-              and(
-                eq(activityLog.companyId, input.companyId),
-                eq(activityLog.entityType, "issue"),
-                isNotNull(activityLog.runId),
-                inArray(activityLog.entityId, readableIssueIds),
-                gte(activityLog.createdAt, from),
-                lte(activityLog.createdAt, to),
-              ),
-            )
-            .groupBy(activityLog.runId, activityLog.entityId),
-          unionAll(
-            db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(finishedRunArm, finishedOutsideWindow)),
-            db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(liveRunArm),
-            db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(otherUnfinishedRunArm),
+    const queryComments = () =>
+      db
+        .select({
+          issueId: issueComments.issueId,
+          authorAgentId: issueComments.authorAgentId,
+          authorUserId: issueComments.authorUserId,
+          createdAt: issueComments.createdAt,
+        })
+        .from(issueComments)
+        .where(
+          and(
+            eq(issueComments.companyId, input.companyId),
+            isNull(issueComments.deletedAt),
+            inArray(issueComments.issueId, readableIssueIds),
+            gte(issueComments.createdAt, from),
+            lte(issueComments.createdAt, to),
           ),
-        ]);
-        const straddlingRunIds = maybeUuidList(straddlingRuns.map((row) => row.runId));
-        const straddlingPairs = straddlingRunIds.length > 0
-          ? await db
-            .select({ runId: activityLog.runId, issueId: activityLog.entityId })
-            .from(activityLog)
-            .where(
-              and(
-                eq(activityLog.companyId, input.companyId),
-                eq(activityLog.entityType, "issue"),
-                sql`${activityLog.runId} = any(${sql.param(straddlingRunIds)}::uuid[])`,
-                inArray(activityLog.entityId, readableIssueIds),
-              ),
-            )
-            .groupBy(activityLog.runId, activityLog.entityId)
-          : [];
-        const pairs = [...inWindowPairs, ...straddlingPairs];
-        const runIds = maybeUuidList(pairs.map((pair) => pair.runId ?? ""));
-        if (runIds.length === 0) return [];
-        const runs = await db
-          .select({
-            runId: heartbeatRuns.id,
-            agentId: heartbeatRuns.agentId,
-            status: heartbeatRuns.status,
-            startedAt: heartbeatRuns.startedAt,
-            finishedAt: heartbeatRuns.finishedAt,
-            createdAt: heartbeatRuns.createdAt,
-            retryOfRunId: heartbeatRuns.retryOfRunId,
-            continuationAttempt: heartbeatRuns.continuationAttempt,
-            invocationSource: heartbeatRuns.invocationSource,
-            usageJson: heartbeatRuns.usageJson,
-          })
-          .from(heartbeatRuns)
-          .where(
-            and(
-              eq(heartbeatRuns.companyId, input.companyId),
-              sql`${heartbeatRuns.id} = any(${sql.param(runIds)}::uuid[])`,
-              runOverlapsWindow(from, to),
-            ),
-          );
-        const runById = new Map(runs.map((run) => [run.runId, run]));
-        return pairs.flatMap((pair) => {
-          const run = pair.runId ? runById.get(pair.runId) : undefined;
-          return run ? [{ ...run, issueId: pair.issueId }] : [];
-        });
-      },
-      () =>
-        db
-          .select({
-            issueId: issueComments.issueId,
-            authorAgentId: issueComments.authorAgentId,
-            authorUserId: issueComments.authorUserId,
-            createdAt: issueComments.createdAt,
-          })
-          .from(issueComments)
-          .where(
-            and(
-              eq(issueComments.companyId, input.companyId),
-              isNull(issueComments.deletedAt),
-              inArray(issueComments.issueId, readableIssueIds),
-              gte(issueComments.createdAt, from),
-              lte(issueComments.createdAt, to),
+        );
+
+    const queryApprovals = () =>
+      db
+        .select({
+          issueId: issueApprovals.issueId,
+          decidedByUserId: approvals.decidedByUserId,
+          decidedAt: approvals.decidedAt,
+          requestedByAgentId: approvals.requestedByAgentId,
+          requestedByUserId: approvals.requestedByUserId,
+          createdAt: approvals.createdAt,
+        })
+        .from(issueApprovals)
+        .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
+        .where(
+          and(
+            eq(issueApprovals.companyId, input.companyId),
+            eq(approvals.companyId, input.companyId),
+            inArray(issueApprovals.issueId, readableIssueIds),
+            or(
+              and(gte(approvals.createdAt, from), lte(approvals.createdAt, to)),
+              and(gte(approvals.decidedAt, from), lte(approvals.decidedAt, to)),
             ),
           ),
-      () =>
-        db
-          .select({
-            issueId: issueApprovals.issueId,
-            decidedByUserId: approvals.decidedByUserId,
-            decidedAt: approvals.decidedAt,
-            requestedByAgentId: approvals.requestedByAgentId,
-            requestedByUserId: approvals.requestedByUserId,
-            createdAt: approvals.createdAt,
-          })
-          .from(issueApprovals)
-          .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
-          .where(
-            and(
-              eq(issueApprovals.companyId, input.companyId),
-              inArray(issueApprovals.issueId, readableIssueIds),
-              or(
-                and(gte(approvals.createdAt, from), lte(approvals.createdAt, to)),
-                and(gte(approvals.decidedAt, from), lte(approvals.decidedAt, to)),
-              ),
+        );
+
+    const queryInteractions = () =>
+      db
+        .select({
+          issueId: issueThreadInteractions.issueId,
+          resolvedByAgentId: issueThreadInteractions.resolvedByAgentId,
+          resolvedByUserId: issueThreadInteractions.resolvedByUserId,
+          resolvedAt: issueThreadInteractions.resolvedAt,
+          createdByAgentId: issueThreadInteractions.createdByAgentId,
+          createdByUserId: issueThreadInteractions.createdByUserId,
+          createdAt: issueThreadInteractions.createdAt,
+        })
+        .from(issueThreadInteractions)
+        .where(
+          and(
+            eq(issueThreadInteractions.companyId, input.companyId),
+            inArray(issueThreadInteractions.issueId, readableIssueIds),
+            or(
+              and(gte(issueThreadInteractions.createdAt, from), lte(issueThreadInteractions.createdAt, to)),
+              and(gte(issueThreadInteractions.resolvedAt, from), lte(issueThreadInteractions.resolvedAt, to)),
             ),
           ),
-      () =>
-        db
-          .select({
-            issueId: issueThreadInteractions.issueId,
-            resolvedByAgentId: issueThreadInteractions.resolvedByAgentId,
-            resolvedByUserId: issueThreadInteractions.resolvedByUserId,
-            resolvedAt: issueThreadInteractions.resolvedAt,
-            createdByAgentId: issueThreadInteractions.createdByAgentId,
-            createdByUserId: issueThreadInteractions.createdByUserId,
-            createdAt: issueThreadInteractions.createdAt,
-          })
-          .from(issueThreadInteractions)
-          .where(
-            and(
-              eq(issueThreadInteractions.companyId, input.companyId),
-              inArray(issueThreadInteractions.issueId, readableIssueIds),
-              or(
-                and(gte(issueThreadInteractions.createdAt, from), lte(issueThreadInteractions.createdAt, to)),
-                and(gte(issueThreadInteractions.resolvedAt, from), lte(issueThreadInteractions.resolvedAt, to)),
-              ),
-            ),
+        );
+
+    const queryOwnershipLogs = () =>
+      db
+        .select({
+          issueId: activityLog.entityId,
+          actorType: activityLog.actorType,
+          actorId: activityLog.actorId,
+          action: activityLog.action,
+          creationRecorded: ownership.creationRecorded,
+          creationParentId: ownership.creationParentId,
+          creationAgentId: ownership.creationAgentId,
+          creationUserId: ownership.creationUserId,
+          assignmentCleared: ownership.cleared,
+          assignmentRecorded: ownership.recorded,
+          assignmentAgentId: ownership.agentId,
+          assignmentUserId: ownership.userId,
+          createdAt: activityLog.createdAt,
+        })
+        .from(activityLog)
+        .where(
+          and(
+            eq(activityLog.companyId, input.companyId),
+            eq(activityLog.entityType, "issue"),
+            inArray(activityLog.entityId, readableIssueIds),
+            gte(activityLog.createdAt, from),
+            lte(activityLog.createdAt, to),
+            ownershipActivityActionCondition(),
           ),
-      () =>
-        db
-          .select({
-            issueId: activityLog.entityId,
-            actorType: activityLog.actorType,
-            actorId: activityLog.actorId,
-            action: activityLog.action,
-            creationRecorded: ownership.creationRecorded,
-            creationParentId: ownership.creationParentId,
-            creationAgentId: ownership.creationAgentId,
-            creationUserId: ownership.creationUserId,
-            assignmentCleared: ownership.cleared,
-            assignmentRecorded: ownership.recorded,
-            assignmentAgentId: ownership.agentId,
-            assignmentUserId: ownership.userId,
-            createdAt: activityLog.createdAt,
-          })
-          .from(activityLog)
-          .where(
-            and(
-              eq(activityLog.companyId, input.companyId),
-              eq(activityLog.entityType, "issue"),
-              inArray(activityLog.entityId, readableIssueIds),
-              gte(activityLog.createdAt, from),
-              lte(activityLog.createdAt, to),
-              ownershipActivityActionCondition(),
-            ),
-          ),
+        );
+
+    const useCompletePrefetch = prefetchedRuns !== null && !prefetchedRuns.truncated;
+    const contextIssueByRunId = new Map<string, string>();
+    const prefetchedStraddlingRunIds: string[] = [];
+    if (prefetchedRuns !== null && !prefetchedRuns.truncated) {
+      const readableIssueIdSet = new Set(readableIssueIds);
+      for (const run of prefetchedRuns.rows) {
+        if (run.issueId !== null && readableIssueIdSet.has(run.issueId)) {
+          contextIssueByRunId.set(run.runId, run.issueId);
+        }
+        if (run.isStraddling) {
+          prefetchedStraddlingRunIds.push(run.runId);
+        }
+      }
+    }
+
+    const [
+      scopedContextRuns,
+      inWindowPairs,
+      prefetchedStraddlingPairs,
+      loadedStraddlingRuns,
+      commentRows,
+      approvalRows,
+      interactionRows,
+      logRows,
+    ] = await runBounded([
+      () => (useCompletePrefetch ? Promise.resolve([] as OverlappingRunRow[]) : loadOverlappingRuns(db, input.companyId, from, to, readableIssueIds)),
+      queryInWindowPairs,
+      () => (useCompletePrefetch ? queryStraddlingPairs(maybeUuidList(prefetchedStraddlingRunIds)) : Promise.resolve([])),
+      () => (useCompletePrefetch ? Promise.resolve([]) : loadStraddlingRunIds(db, input.companyId, from, to)),
+      queryComments,
+      queryApprovals,
+      queryInteractions,
+      queryOwnershipLogs,
     ] as const);
+
+    const straddlingPairs = useCompletePrefetch
+      ? prefetchedStraddlingPairs
+      : await queryStraddlingPairs(maybeUuidList(loadedStraddlingRuns.map((row) => row.runId)));
+
+    const pairs = [...inWindowPairs, ...straddlingPairs];
+    const selectedRunIds = maybeUuidList([
+      ...(useCompletePrefetch ? contextIssueByRunId.keys() : []),
+      ...pairs.map((pair) => pair.runId ?? ""),
+    ]);
+    const loadedRuns = selectedRunIds.length > 0 ? await queryRunsByIds(selectedRunIds) : [];
+    const runById = new Map(loadedRuns.map((run) => [run.runId, run]));
+
+    const contextRunRows: OverlappingRunRow[] = useCompletePrefetch
+      ? Array.from(contextIssueByRunId.entries()).flatMap(([runId, issueId]) => {
+        const run = runById.get(runId);
+        return run ? [{ ...run, issueId }] : [];
+      })
+      : scopedContextRuns;
+
+    const activityRunRows = pairs.flatMap((pair) => {
+      if (!pair.runId) return [];
+      const run = runById.get(pair.runId);
+      return run ? [{ ...run, issueId: pair.issueId }] : [];
+    });
 
     const spanByRunId = new Map<string, WorkTimelineSpan>();
     for (const row of [...contextRunRows, ...activityRunRows]) {

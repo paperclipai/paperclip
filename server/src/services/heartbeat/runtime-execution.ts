@@ -753,6 +753,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             );
             return executePaperclipNativeSession({
               responsibilitiesEnabled: context.paperclipResponsibilitiesEnabled === true,
+              codeModeEnabled: context.paperclipCodeModeEnabled === true,
               db,
               execution: nativeExecution,
               observability,

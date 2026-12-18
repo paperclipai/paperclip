@@ -135,6 +135,12 @@ import {
   connectionOwnerProfile,
   type ConnectionOwnerProfile,
 } from "./connection-owner";
+import {
+  AGGREGATOR_WARM_SYNC_INTERVAL_MS,
+  aggregatorAppsQueryOptions,
+  aggregatorLastCompletedAtMs,
+  isAggregatorSyncFresh,
+} from "./aggregator-apps-query";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 
@@ -172,8 +178,6 @@ function createChatPluginRow(slug: string, definition?: AppGalleryDisplayEntry):
 
 export const CATALOG_PAGE_SIZE = 50;
 const BROWSE_QUERY_STALE_TIME_MS = 30_000;
-const AGGREGATOR_ACCOUNTS_POLL_MS = 60_000;
-const AGGREGATOR_WARM_SYNC_INTERVAL_MS = 5 * 60_000;
 const aggregatorSyncRetry = retryTransientOnly(0);
 
 const AGGREGATOR_PROVIDERS_BY_IDENTITY: Map<string, Set<AppCatalogAggregator>> = (() => {
@@ -238,22 +242,6 @@ function shouldAutoSyncAggregatorForPlugin(pluginKey: string | undefined): boole
   if (pluginKey.startsWith("aggregator:")) return true;
   const gallerySlug = pluginKey.match(/^gallery:(.+)$/)?.[1];
   return gallerySlug !== undefined && isAppAggregator(gallerySlug);
-}
-
-function aggregatorAccountsRefetchInterval(query: { state: { data?: AggregatorAppsResponse } }): number {
-  return query.state.data?.sync?.status === "syncing" ? 1500 : AGGREGATOR_ACCOUNTS_POLL_MS;
-}
-
-function aggregatorLastCompletedAtMs(data: AggregatorAppsResponse | undefined): number | undefined {
-  if (!data?.sync.lastCompletedAt) return undefined;
-  const parsed = Date.parse(data.sync.lastCompletedAt);
-  return Number.isFinite(parsed) ? parsed : undefined;
-}
-
-function isAggregatorSyncFresh(completedAtMs: number | undefined, nowMs = Date.now()): boolean {
-  if (completedAtMs === undefined) return false;
-  const elapsed = nowMs - completedAtMs;
-  return elapsed >= 0 && elapsed < AGGREGATOR_WARM_SYNC_INTERVAL_MS;
 }
 
 /** Hand-picked for the "New and noteworthy" shelf; the catalog has no added-on date to sort by. */
@@ -649,29 +637,11 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     isAppAggregator(appConnectionSourceSlug(connection)) && connection.transport === "mcp_remote" &&
     connection.status !== "archived" && !isRetiredComposioConnection(connection)), [connectionsQuery.data]);
   const aggregatorAccountQueryConfigs = useMemo(() => aggregatorGateways.map(connection => {
-    const accountsKey = queryKeys.tools.aggregatorApps(connection.id, viewingUserId);
-    const syncKey = [...accountsKey, "sync"] as const;
     const relevant = isAggregatorGatewayRelevantToPlugin(connection, pluginKey, openRowSlug, openEntryName);
-    return {
-      queryKey: accountsKey,
-      queryFn: async ({ signal }: { signal: AbortSignal }) => {
-        const data = await toolsApi.listAggregatorApps(connection.id, { signal });
-        const completedAtMs = aggregatorLastCompletedAtMs(data);
-        const nowMs = Date.now();
-        if (completedAtMs !== undefined && isAggregatorSyncFresh(completedAtMs, nowMs)) {
-          const clampedUpdatedAt = Math.min(completedAtMs, nowMs);
-          const existingSyncState = queryClient.getQueryState(syncKey);
-          if (!existingSyncState || existingSyncState.dataUpdatedAt < clampedUpdatedAt) {
-            queryClient.setQueryData(syncKey, data, { updatedAt: clampedUpdatedAt });
-          }
-        }
-        return data;
-      },
+    return aggregatorAppsQueryOptions(connection.id, viewingUserId, {
       enabled: identitySettled && relevant,
-      staleTime: AGGREGATOR_ACCOUNTS_POLL_MS,
-      refetchOnWindowFocus: false as const,
-      refetchInterval: aggregatorAccountsRefetchInterval,
-    };
+      queryClient,
+    });
   }), [aggregatorGateways, viewingUserId, identitySettled, pluginKey, openRowSlug, openEntryName, queryClient]);
   const aggregatorAccountsQueries = useQueries({ queries: aggregatorAccountQueryConfigs });
   const aggregatorSyncReadyMeta = useShallowStableItems(

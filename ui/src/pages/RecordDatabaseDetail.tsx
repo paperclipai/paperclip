@@ -38,7 +38,9 @@ import {
   buildMarkdownMentionOptions,
 } from "@/lib/company-members";
 import { queryKeys } from "@/lib/queryKeys";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { useLocation, useNavigate, useSearchParams } from "@/lib/router";
+import { cn } from "@/lib/utils";
 import { DatabaseShareDialog } from "@/components/records/DatabaseShareDialog";
 import { RecordBoardView } from "@/components/records/RecordBoardView";
 import {
@@ -299,7 +301,9 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     [activeOverrides?.filters, activeSavedView?.filters],
   );
 
-  const urlFilterOverride = searchParams.get(RECORD_URL_FILTER_OVERRIDE_PARAM) === "1";
+  const urlFilterOverride =
+    !isPendingUrlViewForDatabase &&
+    searchParams.get(RECORD_URL_FILTER_OVERRIDE_PARAM) === "1";
 
   const urlFilters = useMemo(
     () =>
@@ -1018,7 +1022,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   );
 
   return (
-    <div className="space-y-2.5 pb-16 md:pb-8">
+    <div className={cn("space-y-2.5 pb-16 md:pb-8", ANALYTICS_WORK_CONTENT_CLASS)}>
       {effectiveViewSettings.showDatabaseTitle ? (
         <div className="space-y-1">
           <h1 className="inline-flex items-center gap-2 text-2xl font-semibold tracking-tight text-foreground">

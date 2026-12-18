@@ -68,10 +68,12 @@ POST   /api/companies/{companyId}/record-databases/{dbRef}/records
 POST   /api/companies/{companyId}/record-databases/{dbRef}/records/upsert
 POST   /api/companies/{companyId}/record-databases/{dbRef}/records/query
 GET    /api/companies/{companyId}/record-databases/{dbRef}/records/{recordRef}
+POST   /api/companies/{companyId}/records/batch-hydrate
 GET    /api/companies/{companyId}/records/{recordId}
 PATCH  /api/companies/{companyId}/records/{recordId}
 ```
 
+- `POST /records/batch-hydrate` hydrates up to 50 `recordIds` and up to 50 `databaseIds` (all UUIDs) in one company-scoped request, with optional `includeArchived` (default `false`). Returns `{ records, redactedRecordIds, missingRecordIds, databases, redactedDatabaseIds, missingDatabaseIds }`: records in databases the caller cannot `read` appear in `redactedRecordIds` without leaking their `databaseId`, while missing, cross-company, or excluded archived records appear in `missingRecordIds`. `databases` includes active (non-archived) readable databases from both explicit `databaseIds` and returned readable `records`, matching `GET /record-databases/{dbRef}` (`archived` databases are omitted and reported in `missingDatabaseIds` when explicitly requested).
 - `POST /records/upsert` matches active records within the target database in priority order: (1) `id` (returns `404` if `id` is supplied and not found in the target database), (2) `recordKey`, (3) `(externalRef.provider, externalRef.objectType, externalRef.externalId)`, (4) `naturalKeyHash`. Returns `201` (`created: true`) or `200` (`created: false`).
 - `PATCH /records/{recordId}` updates `title`, `properties`, `recordKey`, `externalRef`, `body`, `position`, `issueIds`, or `archived` (`true` to archive, `false` to restore). Single-record `GET` endpoints support `?includeArchived=true`.
 - Optimistic concurrency: pass `expectedGeneration` on `PATCH /records/{recordId}`, `POST /records/upsert`, document edits, relation mutations, or attachment changes. Stale generations return `409` (`code: "record_generation_conflict"`).

@@ -375,6 +375,17 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
       : { state: "retry_scheduled", canRetry: false, nextRetryAt: resumeAt.toISOString() }));
   });
 
+  it.each([["git_cache_restoration_failed", true], ["ECONNRESET", false]])("names saved commits that could not be restored on task detail and list reads (%s)", async (failureCause, isNamed) => {
+    const f = await seedInterruptionFixture(db, { selected: 1, history: 1, unrelated: 0, payloadBytes: 0 });
+    await db.update(heartbeatRuns).set({ errorCode: "setup_failed", error: "made-up private text", resultJson: { failureCause } }).where(eq(heartbeatRuns.companyId, f.companyId));
+    const list = await taskInterruptionPresentations(db, f.companyId, f.input);
+    for (const presentation of [list.get(f.input[0]!.id), await taskInterruptionPresentation(db, f.input[0]!)]) {
+      expect(presentation).toMatchObject({ state: "failed" });
+      expect(presentation?.workspaceFailure?.message ?? "").toBe(isNamed ? "Paperclip could not restore the saved commits of this task, so the agent did not start. Paperclip keeps the save." : "");
+      expect(JSON.stringify(presentation)).not.toContain("made-up private text");
+    }
+  });
+
   it("redacts workspace preparation errors on task detail and list reads", async () => {
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "a".repeat(64));
     try {

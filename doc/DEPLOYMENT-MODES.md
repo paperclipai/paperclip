@@ -78,6 +78,10 @@ Paperclip now treats **bind** as a separate concern from auth:
 
 ## 3. Security Policy
 
+### Baseline HTTP Security Headers
+
+In every mode, Paperclip disables `X-Powered-By` and stamps baseline response headers (`server/src/middleware/security-headers.ts`): `X-Paperclip-Response: tenant`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: strict-origin-when-cross-origin`, and a default `Permissions-Policy` (`microphone=(self)` for voice sessions and empty allowlists for other device sensors). When a request arrives over HTTPS (direct TLS, `X-Forwarded-Proto: https` via a configured `TRUST_PROXY`, or `PAPERCLIP_PUBLIC_URL` starting with `https://`), the server also emits `Strict-Transport-Security: max-age=31536000; includeSubDomains`. `/api/*` responses without an explicit `Cache-Control` default to `Cache-Control: private, no-store`, and JSON `/api/*` responses without their own policy carry `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`.
+
 ### Board UI Content-Security-Policy
 
 In every mode, the server sends a `Content-Security-Policy` header with the

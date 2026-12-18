@@ -18,11 +18,11 @@ import {
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Identity } from "@/components/Identity";
 import { cn, relativeTime } from "@/lib/utils";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { queryKeys } from "@/lib/queryKeys";
 import { formatActivityEntityLabel, formatActivityOutcome, formatActivityVerb } from "@/lib/activity-format";
 import { buildCompanyUserProfileMap, type CompanyUserProfile } from "@/lib/company-members";
 import { auditApi, type AuditActionRecord, type AuditActionFilters } from "@/api/audit";
-import { agentsApi } from "@/api/agents";
 import { accessApi, evaluateBoardAccessPermission } from "@/api/access";
 import {
   boardAccessQueryOptions,
@@ -31,9 +31,11 @@ import {
 } from "@/api/board-access-query";
 import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useToastActions } from "@/context/ToastContext";
 import { aiSignInRemovalNotice, googleAccessRemovalNotice } from "@/features/connections/googleAccessRemoval";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 
 const PAGE_SIZE = 50;
 const ALL = "__all";
@@ -178,7 +180,7 @@ function AuditEntityNode({ record }: { record: AuditActionRecord }) {
   if (issueRef) {
     return (
       <Link to={`/issues/${issueRef}`} className="font-medium text-primary hover:underline">
-        {issue?.identifier ? `${issue.identifier}${issue.title ? ` · ${issue.title}` : ""}` : "the task"}
+        {issue?.identifier ? <>{issue.identifier}{issue.title ? <> · <span className={ANALYTICS_WORK_CONTENT_CLASS}>{issue.title}</span></> : null}</> : "the task"}
       </Link>
     );
   }
@@ -382,11 +384,8 @@ export function AuditFeed({
   );
 
   const agents = useQuery({
-    queryKey: queryKeys.agents.list(companyId),
-    queryFn: ({ signal }) => agentsApi.list(companyId, { signal }),
+    ...companyAgentsQuery(companyId),
     enabled: Boolean(companyId) && !skipLockedDirectoryReads,
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
   });
   const userDirectory = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId),
@@ -525,6 +524,12 @@ export function AuditFeed({
       && onModeChange
       && !fallingBackToAllActivity
   );
+  const auditFeedReady =
+    !recoveringFromAccessDowngrade &&
+    !fallingBackToAllActivity &&
+    (permissionDenied ||
+      (!boardAccessPendingForPrivileged && isQueryViewSettled(feedView.kind)));
+  usePageContentReady(auditFeedReady, null, { enabled: Boolean(companyId) });
 
   useEffect(() => {
     if (fallingBackToAllActivity) onModeChange?.("all");
