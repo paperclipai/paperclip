@@ -586,71 +586,16 @@ describe("GET /api/companies/:companyId/ai-connections performance & dedup", () 
     expect(pluginSelectCount).toBe(0);
   });
 
-  it("skips connection_grant_members query in aiConnectionService.list when there are no organization grants", async () => {
+  it("scopes connection_grant_members to AI organization grants in the initial Wave 1 Promise.all with output parity", async () => {
     const actualAiConnections = await vi.importActual<typeof import("../services/ai-connections.js")>(
       "../services/ai-connections.js",
     );
     let grantMembersSelectCount = 0;
-    const personalConnection = {
-      id: connectionId,
-      companyId,
-      name: "Personal OpenAI",
-      enabled: true,
-      status: "active",
-      healthStatus: "ok",
-      config: { ai: { provider: "openai", method: "api_key" } },
-    };
-    const personalGrant = {
-      id: grantId,
-      companyId,
-      connectionId,
-      kind: "user",
-      subjectUserId: userId,
-      status: "active",
-      providerTenant: null,
-    };
-    const db = {
-      select: () => ({
-        from: (table: unknown) => {
-          if (table === toolConnections) {
-            return {
-              innerJoin: () => ({
-                where: async () => [{ connection: personalConnection, grant: personalGrant }],
-              }),
-            };
-          }
-          if (table === aiProviderDefaults) {
-            return { where: async () => [{ grantId }] };
-          }
-          if (table === authUsers) {
-            return {
-              innerJoin: async () => [{ id: userId, name: "Owner" }],
-            };
-          }
-          if (table === connectionGrantMembers) {
-            grantMembersSelectCount += 1;
-            return { where: async () => [] };
-          }
-          throw new Error("Unexpected table queried");
-        },
-      }),
-    } as unknown as Db;
-
-    const listed = await actualAiConnections.aiConnectionService(db).list(companyId, userId);
-
-    expect(grantMembersSelectCount).toBe(0);
-    expect(listed).toHaveLength(1);
-    expect(listed[0]?.id).toBe(connectionId);
-    expect(listed[0]?.isDefault).toBe(true);
-    expect(listed[0]?.ownerName).toBe("Owner");
-  });
-
-  it("scopes connection_grant_members in aiConnectionService.list to organization grants with output parity", async () => {
-    const actualAiConnections = await vi.importActual<typeof import("../services/ai-connections.js")>(
-      "../services/ai-connections.js",
-    );
-    let grantMembersSelectCount = 0;
+    const joinedTables: unknown[] = [];
+    const joinConditions: SQL[] = [];
     let capturedGrantMembersWhere: SQL | undefined;
+    const accountsGate = deferred<Array<{ connection: Record<string, unknown>; grant: Record<string, unknown> }>>();
+    const membersStartedWhileAccountsPending = deferred<void>();
     const orgConnAllowed = randomUUID();
     const orgGrantAllowed = randomUUID();
     const orgConnDenied = randomUUID();
@@ -723,41 +668,58 @@ describe("GET /api/companies/:companyId/ai-connections performance & dedup", () 
       select: () => ({
         from: (table: unknown) => {
           if (table === toolConnections) {
-            return { innerJoin: () => ({ where: async () => rows }) };
+            return { innerJoin: () => ({ where: () => accountsGate.promise }) };
           }
           if (table === aiProviderDefaults) {
-            return { where: async () => [] };
+            return { where: async () => [{ grantId: personalGrantId }] };
           }
           if (table === authUsers) {
-            return { innerJoin: async () => [] };
+            return { innerJoin: async () => [{ id: userId, name: "Owner" }] };
           }
           if (table === connectionGrantMembers) {
             grantMembersSelectCount += 1;
-            return {
+            const chain = {
+              innerJoin: (joinTable: unknown, onExpr: SQL) => {
+                joinedTables.push(joinTable);
+                joinConditions.push(onExpr);
+                return chain;
+              },
               where: async (whereExpr: SQL) => {
                 capturedGrantMembersWhere = whereExpr;
+                membersStartedWhileAccountsPending.resolve();
                 return [
                   { grantId: orgGrantDenied, subjectType: "user", subjectId: "other-user" },
                 ];
               },
             };
+            return chain;
           }
           throw new Error("Unexpected table queried");
         },
       }),
     } as unknown as Db;
 
-    const listed = await actualAiConnections.aiConnectionService(db).list(companyId, userId);
+    const listPromise = actualAiConnections.aiConnectionService(db).list(companyId, userId);
+
+    await membersStartedWhileAccountsPending.promise;
+    accountsGate.resolve(rows);
+
+    const listed = await listPromise;
+    const dialect = new PgDialect();
 
     expect(grantMembersSelectCount).toBe(1);
-    expect(capturedGrantMembersWhere).toBeDefined();
-    const compiled = new PgDialect().sqlToQuery(capturedGrantMembersWhere!);
-    expect(compiled.sql.toLowerCase()).toContain('"grant_id" in');
-    expect(compiled.params).toContain(companyId);
-    expect(compiled.params).toContain(orgGrantAllowed);
-    expect(compiled.params).toContain(orgGrantDenied);
-    expect(compiled.params).not.toContain(personalGrantId);
+    expect(joinedTables).toEqual([connectionGrants, toolConnections]);
+    const grantJoin = dialect.sqlToQuery(joinConditions[0]!);
+    expect(grantJoin.sql.toLowerCase()).toContain('"kind" =');
+    expect(grantJoin.params).toContain("organization");
+    const connectionJoin = dialect.sqlToQuery(joinConditions[1]!);
+    expect(connectionJoin.sql.toLowerCase()).toContain('"connection_purpose" =');
+    expect(connectionJoin.params).toContain("ai");
+    const whereCompiled = dialect.sqlToQuery(capturedGrantMembersWhere!);
+    expect(whereCompiled.params).toContain(companyId);
     expect(listed.map((item) => item.id).sort()).toEqual([orgConnAllowed, personalConnId].sort());
+    expect(listed.find((item) => item.id === personalConnId)?.isDefault).toBe(true);
+    expect(listed.find((item) => item.id === personalConnId)?.ownerName).toBe("Owner");
   });
 
   it("batches connection_grant_members and tool_connection_installs in parallel across managed plugins in listProviders", async () => {

@@ -111,19 +111,18 @@ export function aiConnectionService(db: Db) {
     userId: string,
     _agentId?: string,
   ): Promise<AiManagedConnectionSummary[]> {
-    const [accounts, defaults, owners] = await Promise.all([
+    const [accounts, defaults, members, owners] = await Promise.all([
       rows(companyId),
       db.select({ grantId: aiProviderDefaults.grantId }).from(aiProviderDefaults)
         .where(and(eq(aiProviderDefaults.companyId, companyId), eq(aiProviderDefaults.userId, userId))),
+      db.select({ grantId: connectionGrantMembers.grantId, subjectType: connectionGrantMembers.subjectType, subjectId: connectionGrantMembers.subjectId })
+        .from(connectionGrantMembers)
+        .innerJoin(connectionGrants, and(eq(connectionGrants.companyId, connectionGrantMembers.companyId), eq(connectionGrants.id, connectionGrantMembers.grantId), eq(connectionGrants.kind, "organization")))
+        .innerJoin(toolConnections, and(eq(toolConnections.companyId, connectionGrants.companyId), eq(toolConnections.id, connectionGrants.connectionId), eq(toolConnections.connectionPurpose, "ai")))
+        .where(eq(connectionGrantMembers.companyId, companyId)),
       db.select({ id: authUsers.id, name: authUsers.name }).from(authUsers)
         .innerJoin(companyMemberships, and(eq(companyMemberships.principalId, authUsers.id), eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"))),
     ]);
-    const orgGrantIds = [...new Set(accounts.filter(({ grant }) => grant.kind === "organization").map(({ grant }) => grant.id))];
-    const members = orgGrantIds.length
-      ? await db.select({ grantId: connectionGrantMembers.grantId, subjectType: connectionGrantMembers.subjectType, subjectId: connectionGrantMembers.subjectId })
-          .from(connectionGrantMembers)
-          .where(and(eq(connectionGrantMembers.companyId, companyId), inArray(connectionGrantMembers.grantId, orgGrantIds)))
-      : [];
     const membersByGrantId = new Map<string, Array<{ subjectType: string; subjectId: string }>>();
     for (const member of members) {
       const bucket = membersByGrantId.get(member.grantId);
