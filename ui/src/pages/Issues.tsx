@@ -370,7 +370,7 @@ function OrganizationIssues({
 
   const { data: issuePages, isFetchingNextPage, hasNextPage, fetchNextPage } = issuesQuery;
   const issuesView = useQueryView({ ...issuesQuery, ...(issuesQuery.isFetchNextPageError ? { error: null, status: "success" as const } : {}) });
-  const isFilterUpdating = issuesQuery.isPlaceholderData && issuesQuery.isFetching;
+  const isFilterUpdating = Boolean(issuesQuery.isPlaceholderData);
   usePageContentReady(
     !selectedCompanyId
       || (archiveView === "archived" && identitySettled && !userId)
@@ -408,7 +408,7 @@ function OrganizationIssues({
   if (issuesView.kind === "error") return <QueryErrorState size="page" error={issuesView.error} action="load tasks" onRetry={issuesView.retry} retrying={issuesView.isFetching} />;
 
   return (
-    <div aria-busy={isFilterUpdating || undefined}>
+    <div>
       {isFilterUpdating ? (
         <div
           role="status"
@@ -419,7 +419,8 @@ function OrganizationIssues({
           Updating tasks…
         </div>
       ) : null}
-      <IssuesList
+      <div aria-busy={isFilterUpdating || undefined}>
+        <IssuesList
         key={archiveView === "archived" ? "archived" : undefined}
         issues={issues ?? []}
         getArchiveAction={getArchiveAction}
@@ -457,7 +458,8 @@ function OrganizationIssues({
           participantAgentId, workspaceId: workspaceIdFilter, originKind, inboxArchive, updatedBefore,
           ...(includeBlockedBy ? { includeBlockedBy: true } : {}),
         } : undefined}
-      />
+        />
+      </div>
     </div>
   );
 }

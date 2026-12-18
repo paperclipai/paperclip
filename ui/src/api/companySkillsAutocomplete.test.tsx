@@ -20,11 +20,8 @@ import {
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-function AutocompleteConsumer({ companyId }: { companyId: string | null }) {
-  const query = useQuery({
-    ...companySkillsAutocompleteQueryOptions(companyId),
-    enabled: Boolean(companyId),
-  });
+function AutocompleteConsumer({ companyId }: { companyId: string | null | undefined }) {
+  const query = useQuery(companySkillsAutocompleteQueryOptions(companyId));
   return <div data-testid="skills-count">{query.data?.length ?? 0}</div>;
 }
 
@@ -98,8 +95,26 @@ describe("companySkillsAutocompleteQueryOptions", () => {
     expect(apiGetMock).toHaveBeenCalledTimes(2);
   });
 
-  it("uses an inert placeholder query key when companyId is absent", () => {
-    const options = companySkillsAutocompleteQueryOptions(null);
-    expect(options.queryKey).toEqual(["company-skills", "__none__", "autocomplete"]);
+  it("disables fetching and guards queryFn when companyId is absent even without caller overrides", async () => {
+    const nullOptions = companySkillsAutocompleteQueryOptions(null);
+    const undefinedOptions = companySkillsAutocompleteQueryOptions(undefined);
+    expect(nullOptions.queryKey).toEqual(["company-skills", "__none__", "autocomplete"]);
+    expect(nullOptions.enabled).toBe(false);
+    expect(undefinedOptions.enabled).toBe(false);
+    expect(() => nullOptions.queryFn()).toThrow("companyId required");
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AutocompleteConsumer companyId={null} />
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+
+    expect(apiGetMock).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-testid="skills-count"]')?.textContent).toBe("0");
   });
 });

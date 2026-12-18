@@ -90,9 +90,10 @@ export function EditorAutocompleteProvider({ children }: { children: ReactNode }
       });
     }
   }, [queryClient, selectedCompanyId]);
+  const skillsAutocompleteQuery = companySkillsAutocompleteQueryOptions(selectedCompanyId);
   const { data: companySkills = [] } = useQuery({
-    ...companySkillsAutocompleteQueryOptions(selectedCompanyId),
-    enabled: requested && Boolean(selectedCompanyId),
+    ...skillsAutocompleteQuery,
+    enabled: skillsAutocompleteQuery.enabled && requested,
   });
   const { data: routines = [] } = useQuery({
     queryKey: selectedCompanyId

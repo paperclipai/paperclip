@@ -67,9 +67,10 @@ export function PluginSkills({
     queryFn: () => companySkillsApi.catalogList(),
     enabled: catalogIds.length > 0,
   });
+  const installedAutocompleteQuery = companySkillsAutocompleteQueryOptions(companyId);
   const installedQuery = useQuery({
-    ...companySkillsAutocompleteQueryOptions(companyId),
-    enabled: catalogIds.length > 0,
+    ...installedAutocompleteQuery,
+    enabled: installedAutocompleteQuery.enabled && catalogIds.length > 0,
   });
   const install = useMutation({
     mutationFn: (catalogSkillId: string) => companySkillsApi.installCatalog(companyId, { catalogSkillId }),

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Issues } from "./Issues";
 
@@ -12,6 +12,9 @@ const pageContentReadyMock = vi.hoisted(() => vi.fn());
 const navState = vi.hoisted(() => ({
   selectedCompanyId: "company-1" as string | null,
   search: "",
+  combinedInboxTasksEnabled: false,
+  userId: "user-1" as string | null,
+  identitySettled: true,
 }));
 
 vi.mock("../api/issues", () => ({
@@ -51,10 +54,14 @@ vi.mock("../hooks/useStreamlinedUiEnabled", () => ({
   useStreamlinedUiEnabled: () => ({ enabled: true }),
 }));
 vi.mock("../hooks/useCombinedInboxTasksEnabled", () => ({
-  useCombinedInboxTasksEnabled: () => ({ enabled: false }),
+  useCombinedInboxTasksEnabled: () => ({ enabled: navState.combinedInboxTasksEnabled }),
 }));
 vi.mock("../hooks/useCoordinatorWorkspaceEnabled", () => ({
-  useCoordinatorWorkspaceEnabled: () => ({ enabled: false, userId: "user-1", loaded: true }),
+  useCoordinatorWorkspaceEnabled: () => ({
+    enabled: false,
+    userId: navState.userId,
+    loaded: navState.identitySettled,
+  }),
 }));
 vi.mock("../hooks/useShowAgentCreatedTasks", () => ({
   useShowAgentCreatedTasks: () => true,
@@ -96,8 +103,12 @@ describe("Issues page index query cache reuse", () => {
   let queryClient: QueryClient;
 
   beforeEach(() => {
+    onlineManager.setOnline(true);
     navState.selectedCompanyId = "company-1";
     navState.search = "";
+    navState.combinedInboxTasksEnabled = false;
+    navState.userId = "user-1";
+    navState.identitySettled = true;
     pageContentReadyMock.mockReset();
     issuesListCompactMock.mockReset();
     issuesListCompactMock.mockResolvedValue([
@@ -112,6 +123,7 @@ describe("Issues page index query cache reuse", () => {
   });
 
   afterEach(async () => {
+    onlineManager.setOnline(true);
     await act(async () => root.unmount());
     container.remove();
     queryClient.clear();
@@ -179,10 +191,12 @@ describe("Issues page index query cache reuse", () => {
     });
 
     await vi.waitFor(() => {
+      const updatingStatus = container.querySelector('[data-testid="issues-filter-updating"]');
       expect(container.querySelector('[data-testid="issues-list"]')?.textContent).toBe("All Task");
       expect(container.querySelector('[data-testid="issues-list"]')?.getAttribute("data-loading")).toBe("false");
       expect(container.querySelector('[aria-busy="true"]')).not.toBeNull();
-      expect(container.querySelector('[data-testid="issues-filter-updating"]')).not.toBeNull();
+      expect(updatingStatus).not.toBeNull();
+      expect(updatingStatus?.closest('[aria-busy="true"]')).toBeNull();
       expect(pageContentReadyMock.mock.calls.at(-1)?.[0]).toBe(true);
     });
 
@@ -296,6 +310,112 @@ describe("Issues page index query cache reuse", () => {
 
     await vi.waitFor(() => {
       expect(container.querySelector('[data-query-view="error"]')).not.toBeNull();
+      expect(pageContentReadyMock.mock.calls.at(-1)?.[0]).toBe(true);
+    });
+  });
+
+  it("keeps the updating indicator and aria-busy when an uncached filter switch pauses offline", async () => {
+    issuesListCompactMock.mockImplementation((_companyId: string, params: { originKind?: string }) => {
+      if (params.originKind === "routine_execution") {
+        return Promise.resolve([
+          { id: "issue-2", companyId: "company-1", title: "Routine Task", status: "todo", updatedAt: "2026-10-26T11:00:00Z" },
+        ]);
+      }
+      return Promise.resolve([
+        { id: "issue-1", companyId: "company-1", title: "All Task", status: "in_progress", updatedAt: "2026-10-26T10:00:00Z" },
+      ]);
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Issues />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="issues-list"]')?.textContent).toBe("All Task");
+    });
+
+    await act(async () => {
+      onlineManager.setOnline(false);
+    });
+    navState.search = "?originKind=routine_execution";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Issues />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      const updatingStatus = container.querySelector('[data-testid="issues-filter-updating"]');
+      expect(container.querySelector('[data-testid="issues-list"]')?.textContent).toBe("All Task");
+      expect(container.querySelector('[aria-busy="true"]')).not.toBeNull();
+      expect(updatingStatus).not.toBeNull();
+      expect(updatingStatus?.closest('[aria-busy="true"]')).toBeNull();
+      expect(pageContentReadyMock.mock.calls.at(-1)?.[0]).toBe(true);
+    });
+    expect(issuesListCompactMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("settles archived view readiness for signed-out users and waits for signed-in archived queries", async () => {
+    let resolveArchived!: (rows: Array<Record<string, unknown>>) => void;
+    const archivedPromise = new Promise<Array<Record<string, unknown>>>((resolve) => {
+      resolveArchived = resolve;
+    });
+    issuesListCompactMock.mockReturnValue(archivedPromise);
+
+    navState.combinedInboxTasksEnabled = true;
+    navState.search = "?view=archived";
+    navState.userId = null;
+    navState.identitySettled = false;
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Issues />
+        </QueryClientProvider>,
+      );
+    });
+    expect(container.textContent).toContain("Loading archived tasks");
+    expect(issuesListCompactMock).not.toHaveBeenCalled();
+    expect(pageContentReadyMock.mock.calls.at(-1)?.[0]).toBe(false);
+
+    navState.identitySettled = true;
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Issues />
+        </QueryClientProvider>,
+      );
+    });
+    expect(container.textContent).toContain("Sign in to view archived tasks.");
+    expect(issuesListCompactMock).not.toHaveBeenCalled();
+    expect(pageContentReadyMock.mock.calls.at(-1)?.[0]).toBe(true);
+
+    navState.userId = "user-1";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Issues />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(issuesListCompactMock).toHaveBeenCalledTimes(1);
+    });
+    expect(pageContentReadyMock.mock.calls.at(-1)?.[0]).toBe(false);
+
+    await act(async () => {
+      resolveArchived([
+        { id: "issue-arch", companyId: "company-1", title: "Archived Task", status: "done", updatedAt: "2026-10-26T10:00:00Z" },
+      ]);
+      await archivedPromise;
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="issues-list"]')?.textContent).toBe("Archived Task");
       expect(pageContentReadyMock.mock.calls.at(-1)?.[0]).toBe(true);
     });
   });

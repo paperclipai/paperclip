@@ -297,7 +297,13 @@ export function companySkillsAutocompleteQueryOptions(companyId: string | null |
     queryKey: companyId
       ? ([...queryKeys.companySkills.list(companyId), "autocomplete"] as const)
       : (["company-skills", "__none__", "autocomplete"] as const),
-    queryFn: () => companySkillsApi.listAutocomplete(companyId!),
+    queryFn: () => {
+      if (!companyId) {
+        throw new Error("companyId required");
+      }
+      return companySkillsApi.listAutocomplete(companyId);
+    },
+    enabled: Boolean(companyId),
     staleTime: COMPANY_SKILLS_AUTOCOMPLETE_STALE_TIME_MS,
     refetchOnWindowFocus: false as const,
   };
