@@ -25,6 +25,8 @@ export type ZulipThread =
   | { kind: "stream"; streamId: number; topic: string }
   | { kind: "direct"; userIds: number[] };
 
+// Zulip's default MAX_MESSAGE_LENGTH is 10,000 characters; 9,500 reserves a
+// 500-character margin for formatting and prefixes so chunks avoid HTTP 400.
 const MAX_ZULIP_MESSAGE_CHARS = 9_500;
 
 export function encodeZulipThreadId(thread: ZulipThread): string {
@@ -290,9 +292,12 @@ export class ZulipChatAdapter implements Adapter<ZulipThread, ZulipRawMessage> {
     }
 
     const content = raw.content ?? "";
+    // Zulip sets flags=["mentioned"] on real mentions. Keep a strict fallback
+    // for fixtures that omit flags: match only active @**Name** / @**Name|id**
+    // syntax, never silent @_**Name** mentions or mid-word substrings.
     const mentionByName = this.botFullName
       ? new RegExp(
-          `@_?(?:\\*\\*|\\*)?(?:${escapeRegExp(this.botFullName)}(?:\\|${escapeRegExp(this.botUserId)})?)(?:\\*\\*|\\*)?`,
+          `(?<![@A-Za-z0-9_])@\\*\\*${escapeRegExp(this.botFullName)}(?:\\|${escapeRegExp(this.botUserId)})?\\*\\*(?!\\*)`,
           "i",
         ).test(content)
       : false;
@@ -310,7 +315,10 @@ export class ZulipChatAdapter implements Adapter<ZulipThread, ZulipRawMessage> {
         userId: String(raw.sender_id),
         userName: raw.sender_email,
         fullName: raw.sender_full_name || raw.sender_email,
-        isBot: false,
+        // Zulip message events omit sender_is_bot, while Zulip enforces "-bot@"
+        // addresses for bot accounts. Derive isBot from self-ID or "-bot@" email
+        // instead of hardcoding false so peer-bot messages are identified.
+        isBot: isMe || /-bot@/i.test(raw.sender_email ?? ""),
         isMe,
       },
       metadata: {

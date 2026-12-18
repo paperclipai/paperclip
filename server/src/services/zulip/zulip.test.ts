@@ -78,10 +78,24 @@ describe("normalizeZulipSiteUrl", () => {
     expect(normalizeZulipSiteUrl("http://127.0.0.1:9991/zulip/")).toBe("http://127.0.0.1:9991/zulip");
   });
 
-  it("rejects embedded credentials and non-http schemes", () => {
+  it("rejects embedded credentials, non-http schemes, and non-loopback cleartext http unless opted in", () => {
     expect(() => normalizeZulipSiteUrl("https://user:pass@chat.example.com")).toThrow();
     expect(() => normalizeZulipSiteUrl("ftp://chat.example.com")).toThrow();
     expect(() => normalizeZulipSiteUrl("   ")).toThrow();
+    expect(() => normalizeZulipSiteUrl("http://zulip.example.com")).toThrow();
+    expect(normalizeZulipSiteUrl("http://localhost:9991/")).toBe("http://localhost:9991");
+
+    const prevAllowHttp = process.env.PAPERCLIP_ZULIP_ALLOW_HTTP;
+    process.env.PAPERCLIP_ZULIP_ALLOW_HTTP = "1";
+    try {
+      expect(normalizeZulipSiteUrl("http://zulip.example.com/")).toBe("http://zulip.example.com");
+    } finally {
+      if (prevAllowHttp === undefined) {
+        delete process.env.PAPERCLIP_ZULIP_ALLOW_HTTP;
+      } else {
+        process.env.PAPERCLIP_ZULIP_ALLOW_HTTP = prevAllowHttp;
+      }
+    }
   });
 });
 
@@ -392,5 +406,149 @@ describe("ZulipChatAdapter and ZulipReceiver", () => {
     expect(registerCalls).toBe(2);
     expect(delivered).toEqual([501]);
     expect(fatalErrors[0]).toEqual({ status: 401, message: "Invalid API key" });
+  });
+
+  it("ignores silent or mid-word mentions and detects peer bot senders", () => {
+    const client = new ZulipClient({
+      siteUrl: "https://zulip.local",
+      botEmail: "bot@zulip.local",
+      apiKey: "secret",
+    });
+    const adapter = new ZulipChatAdapter({
+      userName: "bot@zulip.local",
+      botUserId: "9",
+      botFullName: "Lead Bot",
+      client,
+    });
+
+    const baseMsg: ZulipRawMessage = {
+      id: 201,
+      type: "stream",
+      sender_id: 21,
+      sender_email: "alice@zulip.local",
+      sender_full_name: "Alice",
+      timestamp: 1_760_000_000,
+      content: "",
+      stream_id: 5,
+      subject: "ops",
+      display_recipient: "eng",
+    };
+
+    expect(adapter.parseMessageWithFlags({ ...baseMsg, content: "@**Lead Bot** check" }, []).isMention).toBe(true);
+    expect(adapter.parseMessageWithFlags({ ...baseMsg, content: "@**Lead Bot|9** check" }, []).isMention).toBe(true);
+    expect(adapter.parseMessageWithFlags({ ...baseMsg, content: "@_**Lead Bot** silent" }, []).isMention).toBe(false);
+    expect(adapter.parseMessageWithFlags({ ...baseMsg, content: "foo@**Lead Bot** glued" }, []).isMention).toBe(false);
+    expect(adapter.parseMessageWithFlags({ ...baseMsg, content: "Lead Bot plain" }, []).isMention).toBe(false);
+
+    expect(adapter.parseMessage(baseMsg).author.isBot).toBe(false);
+    expect(
+      adapter.parseMessage({ ...baseMsg, sender_email: "helper-bot@zulip.local" }).author.isBot,
+    ).toBe(true);
+  });
+
+  it("advances cursor past poison events and backs off on repeated BAD_EVENT_QUEUE_ID", async () => {
+    let badQueuePolls = 0;
+    let pollStep = 0;
+    const processed: number[] = [];
+    const fatalErrors: number[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/register")) {
+        return jsonResponse({ result: "success", queue_id: "q-poison", last_event_id: 1 });
+      }
+      if (url.includes("/api/v1/events")) {
+        pollStep += 1;
+        if (pollStep <= 2) {
+          badQueuePolls += 1;
+          return jsonResponse({ result: "error", msg: "Expired queue", code: "BAD_EVENT_QUEUE_ID" }, 400);
+        }
+        if (pollStep === 3) {
+          return jsonResponse({
+            result: "success",
+            events: [
+              {
+                id: 2,
+                type: "message",
+                flags: ["mentioned"],
+                message: {
+                  id: 700,
+                  type: "stream",
+                  sender_id: 21,
+                  sender_email: "human@zulip.local",
+                  sender_full_name: "Human",
+                  timestamp: 1_760_000_001,
+                  content: "poison",
+                  stream_id: 5,
+                  subject: "t",
+                  display_recipient: "eng",
+                },
+              },
+            ],
+          });
+        }
+        if (pollStep === 4) {
+          expect(url).toContain("last_event_id=2");
+          return jsonResponse({
+            result: "success",
+            events: [
+              {
+                id: 3,
+                type: "message",
+                flags: ["mentioned"],
+                message: {
+                  id: 701,
+                  type: "stream",
+                  sender_id: 21,
+                  sender_email: "human@zulip.local",
+                  sender_full_name: "Human",
+                  timestamp: 1_760_000_002,
+                  content: "healthy",
+                  stream_id: 5,
+                  subject: "t",
+                  display_recipient: "eng",
+                },
+              },
+            ],
+          });
+        }
+        return jsonResponse({ result: "error", msg: "done" }, 401);
+      }
+      return jsonResponse({ result: "error", msg: "not found" }, 404);
+    });
+
+    const client = new ZulipClient({
+      siteUrl: "https://zulip.local",
+      botEmail: "bot@zulip.local",
+      apiKey: "secret",
+      fetchImpl: fetchMock as typeof fetch,
+    });
+    const receiver = new ZulipReceiver({
+      client,
+      endpointId: "ep-poison",
+      botUserId: "9",
+      assertOwned: async () => true,
+      onMessage: async (msg) => {
+        if (msg.id === 700) {
+          throw new Error("Simulated poison dispatch error");
+        }
+        processed.push(msg.id);
+      },
+      onFatalError: (status) => {
+        fatalErrors.push(status);
+      },
+    });
+
+    const backoffSpy = vi
+      .spyOn(receiver as unknown as { waitBackoff: (ms: number) => Promise<void> }, "waitBackoff")
+      .mockResolvedValue(undefined);
+
+    receiver.start();
+    await vi.waitFor(() => expect(fatalErrors).toHaveLength(1));
+    await receiver.stop();
+
+    expect(badQueuePolls).toBe(2);
+    expect(backoffSpy).toHaveBeenCalledTimes(1);
+    expect(processed).toEqual([701]);
   });
 });

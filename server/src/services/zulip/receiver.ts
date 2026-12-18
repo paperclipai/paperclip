@@ -90,6 +90,7 @@ export class ZulipReceiver {
     let queueId: string | null = null;
     let lastEventId = -1;
     let failureStreak = 0;
+    let badQueueStreak = 0;
 
     while (!signal.aborted) {
       try {
@@ -105,8 +106,8 @@ export class ZulipReceiver {
 
         const events = await this.client.getEvents(queueId, lastEventId, signal);
         if (signal.aborted) return;
+        badQueueStreak = 0;
 
-        failureStreak = 0;
         for (const event of events) {
           if (signal.aborted) return;
           const stillOwned = await this.assertOwned();
@@ -117,17 +118,52 @@ export class ZulipReceiver {
             event.message &&
             String(event.message.sender_id) !== this.botUserId
           ) {
-            await this.onMessage(event.message, event.flags ?? []);
+            try {
+              await this.onMessage(event.message, event.flags ?? []);
+            } catch (dispatchError) {
+              if (signal.aborted) return;
+              const ownedAfterError = await this.assertOwned();
+              if (!ownedAfterError || signal.aborted) return;
+              // Advance past a single unprocessable event after logging it so a
+              // poison payload cannot replay indefinitely at 1s intervals.
+              logger.warn(
+                {
+                  endpointId: this.endpointId,
+                  eventId: event.id,
+                  messageId: event.message.id,
+                  error: redactSensitiveText(
+                    dispatchError instanceof Error
+                      ? dispatchError.message
+                      : String(dispatchError),
+                  ),
+                },
+                "Zulip message dispatch failed; advancing event cursor past poison event",
+              );
+            }
           }
           if (event.id > lastEventId) {
             lastEventId = event.id;
           }
         }
+        // Reset backoff only after the entire event batch has been processed.
+        failureStreak = 0;
       } catch (error) {
         if (signal.aborted) return;
         if (error instanceof ZulipApiError) {
           if (error.code === "BAD_EVENT_QUEUE_ID") {
             queueId = null;
+            badQueueStreak = Math.min(badQueueStreak + 1, 8);
+            if (badQueueStreak > 1) {
+              const delayMs = Math.min(
+                ZULIP_RECEIVER_MAX_BACKOFF_MS,
+                ZULIP_RECEIVER_INITIAL_BACKOFF_MS * 2 ** (badQueueStreak - 2),
+              );
+              logger.warn(
+                { endpointId: this.endpointId, badQueueStreak, delayMs },
+                "Zulip event queue expired repeatedly; backing off",
+              );
+              await this.waitBackoff(delayMs, signal);
+            }
             continue;
           }
           if (error.status === 401 || error.status === 403) {

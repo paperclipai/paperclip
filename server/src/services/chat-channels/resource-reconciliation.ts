@@ -57,8 +57,12 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
         label: item.label,
         providerUrl: item.providerUrl ?? null,
         availability: "available",
-        // Slack inventory contains only channels the bot has joined. Apply the
-        // invitation default on insert; conflict updates preserve operator choices.
+        // Slack inventory contains only channels the bot has joined, and Zulip's
+        // /users/me/subscriptions contains only streams an admin subscribed the
+        // bot to. Apply the enabled default on insert while access stays bounded
+        // by allowUnlinkedPeople=false and requireAtMention=true on new topics;
+        // flipping this to false would require operators to enable every
+        // subscribed stream by hand. Conflict updates preserve operator choices.
         enabled:
           (endpoint.provider === "slack" &&
             item.type === "channel" &&

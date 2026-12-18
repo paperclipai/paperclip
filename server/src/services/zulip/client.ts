@@ -4,6 +4,16 @@
  * container overlays run it directly.
  */
 
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase();
+  return (
+    normalized === "localhost" ||
+    normalized === "127.0.0.1" ||
+    normalized === "::1" ||
+    normalized === "[::1]"
+  );
+}
+
 export function normalizeZulipSiteUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
@@ -17,6 +27,18 @@ export function normalizeZulipSiteUrl(rawUrl: string): string {
   }
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     throw new Error("Zulip site URL must use http or https");
+  }
+  // Zulip sends the bot API key via HTTP Basic Auth on every request. Require
+  // https outside loopback unless PAPERCLIP_ZULIP_ALLOW_HTTP=1 is explicitly
+  // set for private container or test networks.
+  if (
+    parsed.protocol === "http:" &&
+    !isLoopbackHostname(parsed.hostname) &&
+    process.env.PAPERCLIP_ZULIP_ALLOW_HTTP !== "1"
+  ) {
+    throw new Error(
+      "Zulip site URL must use https (http is allowed only for localhost or when PAPERCLIP_ZULIP_ALLOW_HTTP=1)",
+    );
   }
   if (parsed.username || parsed.password) {
     throw new Error("Zulip site URL must not include embedded credentials");
@@ -317,6 +339,9 @@ export class ZulipClient {
     queueId: string,
     lastEventId: number,
     signal?: AbortSignal,
+    // Zulip long-poll /api/v1/events emits heartbeats every ~60s and closes
+    // idle queues around ~90s; 95s avoids premature reconnect churn while still
+    // bounding hung TCP connections.
     timeoutMs = 95_000,
   ): Promise<ZulipRawEvent[]> {
     const data = await this.request<{

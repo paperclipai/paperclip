@@ -649,9 +649,14 @@ function Settings({
               </details>
               </div>
             ))}
-            {(endpoint.provider === "slack" || endpoint.provider === "zulip") && (
+            {endpoint.provider === "slack" && (
               <p className="py-3 text-sm text-muted-foreground">
                 Invite {endpoint.assignedAgentName} to a channel to add it
+              </p>
+            )}
+            {endpoint.provider === "zulip" && (
+              <p className="py-3 text-sm text-muted-foreground">
+                Subscribe {endpoint.assignedAgentName} to a stream in Zulip and reconnect to add it
               </p>
             )}
           </div>
@@ -674,8 +679,16 @@ function Settings({
           />
           {(endpoint.provider === "slack" || endpoint.provider === "zulip") && (
             <SettingToggle
-              label="Require at-mention in channels"
-              detail="In channels, require an @mention to start a conversation with this bot. Replies in existing threads and direct messages do not require an @mention. Direct messages must be allowed above."
+              label={
+                endpoint.provider === "zulip"
+                  ? "Require at-mention"
+                  : "Require at-mention in channels"
+              }
+              detail={
+                endpoint.provider === "zulip"
+                  ? "Require an @mention to start a new stream topic. Direct messages (when allowed above) and replies in topics the bot already joined continue without repeating the mention."
+                  : "In channels, require an @mention to start a conversation with this bot. Replies in existing threads and direct messages do not require an @mention. Direct messages must be allowed above."
+              }
               checked={endpoint.requireAtMention ?? false}
               pending={updateEndpoint.isPending}
               onChange={(requireAtMention) =>
@@ -1521,7 +1534,7 @@ function Activity({
               {` ${providerNames[endpoint.provider]}`}. Existing Paperclip tasks
               remain available.{" "}
               {providerLifecycleGuidance[endpoint.provider].remove}
-              {(endpoint.provider === "slack" || endpoint.provider === "zulip") && (
+              {endpoint.provider === "slack" && (
                 <> <a
                   href={endpoint.setup?.slackRegistration?.managementUrl ?? "https://api.slack.com/apps"}
                   target="_blank"

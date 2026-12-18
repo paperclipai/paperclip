@@ -180,6 +180,10 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
         endpoint.provider === "slack"
           ? slackMessageMentionedBot(currentEndpoint, trigger, message)
           : null;
+      // Zulip DMs are private to the sender, and subscribed stream topics represent
+      // discrete threads the bot already joined after an explicit @mention.
+      // Exempt DMs and subscribed topic replies from repeating @mention while
+      // still gating new stream topics against accidental wakes and bot loops.
       const mentionRequired =
         (endpoint.provider === "slack" &&
           !slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message)) ||
