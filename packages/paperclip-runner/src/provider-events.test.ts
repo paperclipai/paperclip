@@ -1775,4 +1775,68 @@ describe("edit file changes", () => {
     expect(validatePrpEvent(envelope(mapped[0]!)).ok).toBe(true);
     expect(validatePrpEvent(envelope(mapped[1]!)).ok).toBe(true);
   });
+
+  it("decodes Grok Bash UTF-8 byte-array rawOutput into human-readable text", () => {
+    const bytes = Array.from(Buffer.from("   5 files\n", "utf8"));
+    const [event] = canonicalProviderEventsFromAcpxRuntimeEvent(
+      {
+        type: "tool_call",
+        tag: "tool_call_update",
+        toolCallId: "call-bash-1",
+        title: "run_terminal_command",
+        kind: "execute",
+        status: "completed",
+        rawOutput: { type: "Bash", output: bytes },
+      },
+      "fallback",
+      "turn-1",
+    );
+    expect(event).toMatchObject({
+      eventType: "tool.execution.completed",
+      itemId: "call-bash-1",
+      payload: {
+        output: "   5 files\n",
+      },
+    });
+    expect(validatePrpEvent(envelope(event!)).ok).toBe(true);
+  });
+
+  it("suppresses tool.execution events when paperclipSuppressToolExecution is set while preserving settled delegations", () => {
+    const events = canonicalProviderEventsFromAcpxRuntimeEvent(
+      {
+        type: "tool_call",
+        tag: "tool_call_update",
+        toolCallId: "call-wait-1",
+        title: "multi-wait (wait_all)",
+        status: "completed",
+        paperclipSuppressToolExecution: true,
+        paperclipSettledSubagents: [
+          {
+            toolCallId: "call-spawn-1",
+            subagent: {
+              role: "explore",
+              description: "Read alpha",
+              prompt: "Read alpha.txt",
+              model: "grok-4.7",
+              progress: null,
+              state: "completed",
+              result: "ALPHA_SECRET_42",
+              async: true,
+            },
+          },
+        ],
+      },
+      "fallback",
+      "turn-1",
+    );
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: "call-spawn-1",
+      payload: {
+        status: "completed",
+        children: [{ childId: "call-spawn-1", model: "grok-4.7", result: "ALPHA_SECRET_42" }],
+      },
+    });
+  });
 });

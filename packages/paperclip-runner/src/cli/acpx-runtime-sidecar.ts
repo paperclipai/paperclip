@@ -34,7 +34,7 @@ import type {
 
 import { acpxProfileClientCapabilities, bindAcpxExtensionTurn, validateAcpxRichEvent, createAcpxProfileExtensionAdapter, type AcpxExtensionInput } from "../drivers/acpx/profile-extensions.js";
 import type { PaperclipQuestionSet } from "../contracts/question-set.js";
-import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, claudePlanProposalEvent, type AcpRuntimeEventShape, createAcpxToolBoundaryMessageNormalizer, createAcpxToolEventNormalizer, createGrokMessageNormalizer } from "../provider-events.js";
+import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, claudePlanProposalEvent, type AcpRuntimeEventShape, createAcpxToolBoundaryMessageNormalizer, createAcpxToolEventNormalizer, createGrokMessageNormalizer, formatAcpxRawOutput } from "../provider-events.js";
 import { acpxOpaqueToolItemId, createClaudeSubagentLineageTracker } from "../claude-subagent-lineage.js";
 import { createAntigravitySubagentLineageTracker } from "../drivers/acpx/antigravity-subagent-lineage.js";
 import { createGrokSubagentLineageTracker } from "../grok-subagent-lineage.js";
@@ -885,7 +885,9 @@ function createRuntimeEventStep(
         })
       : null;
     if (lineage?.paperclipParentToolCallId) sanitized.parentToolCallId = lineage.paperclipParentToolCallId;
-    emit("runtime.event", sanitized, currentTurnId);
+    if (!lineage?.paperclipSuppressToolExecution) {
+      emit("runtime.event", sanitized, currentTurnId);
+    }
     if (lineage?.paperclipSubagent || lineage?.paperclipSubagents?.length) {
       emitDelegationRichEvents(lineage, String(sanitized.toolCallId));
     }
@@ -1767,7 +1769,7 @@ function safeOutput(value: unknown): Record<string, unknown> {
   }
   let raw: string;
   try {
-    raw = typeof value === "string" ? value : JSON.stringify(value);
+    raw = formatAcpxRawOutput(value);
   } catch {
     return {
       output: null,
