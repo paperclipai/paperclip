@@ -1,4 +1,5 @@
 import type { EndpointRow, DbOrTransaction } from "../runtime-types.js";
+import { chatConversationColumnsWithoutGuidance } from "../conversation-columns.js";
 import { boundRunIssueId } from "../../run-task-binding.js";
 import type { createChatCredentials } from "../credentials.js";
 
@@ -108,12 +109,12 @@ export function createSlackTaskAuthorityRegistration(db: Db, options: SlackTaskA
         if (links.length !== 1) throw forbidden("Link your Slack account to this connection before using it from tasks or routines");
         // A Board message changes who is directing the work, not the privacy
         // of context already present in its linked Slack conversation.
-        const conversations = await tx.select().from(chatConversations).where(and(
+        const conversations = await tx.select(chatConversationColumnsWithoutGuidance).from(chatConversations).where(and(
           eq(chatConversations.companyId, binding.companyId), eq(chatConversations.endpointId, endpoint.id),
           eq(chatConversations.issueId, binding.issueId),
         )).limit(2);
         if (conversations.length > 1) throw forbidden("The task's Slack conversation boundary is ambiguous");
-        return { endpoint, issue, conversation: conversations[0] ?? null, delivery: null, principalId: links[0]!.principal.id, slackUserId: links[0]!.principal.externalId };
+        return { endpoint, issue, conversation: conversations[0] ? { ...conversations[0], communicationGuidance: null } : null, delivery: null, principalId: links[0]!.principal.id, slackUserId: links[0]!.principal.externalId };
       }
       if (action.payload.requestedByActorType !== "user" || action.payload.requestedByActorId !== run.responsibleUserId ||
           (binding.endpointId && action.endpointId !== binding.endpointId))

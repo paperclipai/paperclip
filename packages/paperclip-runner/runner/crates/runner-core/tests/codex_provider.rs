@@ -3831,10 +3831,45 @@ fn codex_rejects_a_tool_call_that_was_not_advertised() {
     provider
         .start_turn("Attempt an unavailable tool.", &config.cwd)
         .expect("start provider turn");
-    let error = (0..32)
-        .find_map(|_| provider.poll().err())
-        .expect("unauthorized provider tool call is rejected");
-    assert!(error.to_string().contains("unauthorized tool"));
+
+    let deadline = event_deadline();
+    let mut saw_warning = false;
+    let mut saw_turn_failed = false;
+    while std::time::Instant::now() < deadline {
+        match provider
+            .poll()
+            .expect("unauthorized provider tool call must not crash CodexProvider")
+        {
+            Some(CodexProviderEvent::ToolCall { .. }) => {
+                panic!("unauthorized provider tool call must not be dispatched");
+            }
+            Some(CodexProviderEvent::Notification { method, params }) if method == "warning" => {
+                if params["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("unauthorized tool"))
+                    && params["operationId"] == "get_task_context"
+                {
+                    saw_warning = true;
+                }
+            }
+            Some(CodexProviderEvent::Notification { method, params })
+                if method == "turn/completed"
+                    && params.pointer("/turn/status") == Some(&json!("failed")) =>
+            {
+                saw_turn_failed = true;
+                break;
+            }
+            _ => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+    }
+    assert!(
+        saw_warning,
+        "expected warning notification for rejected unauthorized tool"
+    );
+    assert!(
+        saw_turn_failed,
+        "expected Codex turn to settle after receiving the courtesy tool error"
+    );
     let _ = provider.shutdown();
     fs::remove_dir_all(directory).expect("remove Codex integration-test directory");
 }
@@ -5586,30 +5621,48 @@ fn durable_backend_rotates_tool_authority_for_fresh_run_attach() {
         ))
         .expect("start the second provider turn");
     let deadline = event_deadline();
-    let rejection = loop {
+    let mut saw_unauthorized_notice = false;
+    let mut saw_turn_failed = false;
+    while std::time::Instant::now() < deadline {
+        let events = executor
+            .poll_events()
+            .expect("rejected replay of a prior run's tool must not crash runnerd");
         assert!(
-            std::time::Instant::now() < deadline,
-            "the prior run's operation must be rejected before the deadline"
+            events
+                .iter()
+                .all(|event| event.event_type != "semantic_tool.input"),
+            "the prior run's operation must not be dispatched under new authority"
         );
-        match executor.poll_events() {
-            Ok(events) => {
-                assert!(
-                    events
-                        .iter()
-                        .all(|event| event.event_type != "semantic_tool.input"),
-                    "the prior run's operation must not be dispatched under new authority"
-                );
-                executor
-                    .acknowledge_events(events.len())
-                    .expect("acknowledge events before the rejected replay");
-                std::thread::sleep(std::time::Duration::from_millis(1));
+        for event in &events {
+            if event.event_type == "provider.notice.recorded"
+                && event.payload["severity"] == "warning"
+                && event.payload["summary"]
+                    .as_str()
+                    .is_some_and(|summary| summary.contains("unauthorized tool"))
+            {
+                saw_unauthorized_notice = true;
             }
-            Err(error) => break error,
+            if event.event_type == "turn.failed" {
+                saw_turn_failed = true;
+            }
         }
-    };
+        if !events.is_empty() {
+            executor
+                .acknowledge_events(events.len())
+                .expect("acknowledge events after the rejected replay");
+        }
+        if saw_unauthorized_notice && saw_turn_failed {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     assert!(
-        rejection.to_string().contains("unauthorized tool"),
-        "unexpected replay rejection: {rejection}"
+        saw_unauthorized_notice,
+        "expected warning notice for rejected prior-run tool replay"
+    );
+    assert!(
+        saw_turn_failed,
+        "expected second turn to settle cleanly after the courtesy tool error"
     );
 
     executor
