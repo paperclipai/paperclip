@@ -383,6 +383,49 @@ describeEmbeddedPostgres("issue-agent-participation-candidates perf & parity", (
       ])
       .returning();
 
+    const [criticalIssue, highIssueA, highIssueB] = await ctx.db
+      .insert(issues)
+      .values([
+        {
+          companyId,
+          title: "Critical higher-bucket issue",
+          status: "in_progress",
+          priority: "critical",
+          assigneeAgentId: largeAgent!.id,
+          createdByAgentId: otherAgent!.id,
+          createdAt: new Date("2026-01-01T00:00:01Z"),
+          updatedAt: new Date("2026-01-01T00:00:01Z"),
+        },
+        {
+          companyId,
+          title: "High higher-bucket issue A",
+          status: "todo",
+          priority: "high",
+          assigneeAgentId: largeAgent!.id,
+          createdByAgentId: otherAgent!.id,
+          createdAt: new Date("2026-01-01T00:00:02Z"),
+          updatedAt: new Date("2026-01-01T00:00:02Z"),
+        },
+        {
+          companyId,
+          title: "High higher-bucket issue B",
+          status: "todo",
+          priority: "high",
+          assigneeAgentId: otherAgent!.id,
+          createdByAgentId: largeAgent!.id,
+          createdAt: new Date("2026-01-01T00:00:03Z"),
+          updatedAt: new Date("2026-01-01T00:00:03Z"),
+        },
+      ])
+      .returning();
+    await ctx.db.insert(issueComments).values({
+      companyId,
+      issueId: highIssueA!.id,
+      authorAgentId: otherAgent!.id,
+      body: "Other actor comment on high issue",
+      createdAt: new Date("2026-06-01T14:00:00Z"),
+    });
+
     await ctx.db.$client.unsafe(
       `insert into issues(id, company_id, title, status, priority, assignee_agent_id, created_by_agent_id, created_at, updated_at)
        select gen_random_uuid(), $1::uuid, 'Mega ' || n, 'done', 'medium', $2::uuid, $3::uuid,
@@ -465,9 +508,10 @@ describeEmbeddedPostgres("issue-agent-participation-candidates perf & parity", (
         limit: undefined,
         offset: 0,
       });
-      expect(fullReference).toHaveLength(3102);
-      expect(fullReference[0]!.id).toBe(olderBoostedByLog!.id);
-      expect(fullReference[1]!.id).toBe(olderBoostedByComment!.id);
+      expect(fullReference).toHaveLength(3105);
+      expect(fullReference[0]!.id).toBe(highIssueA!.id);
+      expect(fullReference[1]!.id).toBe(olderBoostedByLog!.id);
+      expect(fullReference[2]!.id).toBe(olderBoostedByComment!.id);
 
       const { result: top5, queries } = await captureClientQueries(planDb, () =>
         svc.list(companyId, {
@@ -480,6 +524,7 @@ describeEmbeddedPostgres("issue-agent-participation-candidates perf & parity", (
         JSON.parse(JSON.stringify(fullReference.slice(0, 5))),
       );
       expect(queries.some((q) => q.query.includes("matched_recent AS MATERIALIZED"))).toBe(true);
+      expect(queries.some((q) => q.query.includes("recent_comment_scan AS MATERIALIZED"))).toBe(true);
 
       const firstCandidateQuery = queries.find((q) =>
         q.query.includes("agent_participant_ids AS MATERIALIZED"),
@@ -499,19 +544,26 @@ describeEmbeddedPostgres("issue-agent-participation-candidates perf & parity", (
         limit: undefined,
         offset: 0,
       });
-      const { result: priorityTop5, queries: priorityQueries } = await captureClientQueries(planDb, () =>
+      expect(fullPriorityReference[0]!.id).toBe(criticalIssue!.id);
+      expect(fullPriorityReference[1]!.id).toBe(highIssueA!.id);
+      expect(fullPriorityReference[2]!.id).toBe(highIssueB!.id);
+      expect(fullPriorityReference[3]!.id).toBe(olderBoostedByLog!.id);
+      expect(fullPriorityReference[4]!.id).toBe(olderBoostedByComment!.id);
+
+      const { result: priorityTop7, queries: priorityQueries } = await captureClientQueries(planDb, () =>
         svc.list(companyId, {
           ...baseFilters,
           sortField: undefined,
           sortDir: undefined,
-          limit: 5,
+          limit: 7,
           offset: 0,
         }),
       );
-      expect(JSON.parse(JSON.stringify(priorityTop5))).toEqual(
-        JSON.parse(JSON.stringify(fullPriorityReference.slice(0, 5))),
+      expect(JSON.parse(JSON.stringify(priorityTop7))).toEqual(
+        JSON.parse(JSON.stringify(fullPriorityReference.slice(0, 7))),
       );
       expect(priorityQueries.some((q) => q.query.includes("matched_recent AS MATERIALIZED"))).toBe(true);
+      expect(priorityQueries.some((q) => q.query.includes("recent_comment_scan AS MATERIALIZED"))).toBe(true);
 
       const firstPriorityQuery = priorityQueries.find((q) =>
         q.query.includes("agent_participant_ids AS MATERIALIZED"),
@@ -520,18 +572,18 @@ describeEmbeddedPostgres("issue-agent-participation-candidates perf & parity", (
       const firstPriorityPlanNodes = collectPlanNodes(
         await explainGenericPlanTree(planDb, firstPriorityQuery!),
       );
-      expect(sumLoopsForIndex(firstPriorityPlanNodes, "issue_comments_company_issue_created_at_idx")).toBeLessThanOrEqual(15);
-      expect(sumLoopsForIndex(firstPriorityPlanNodes, "activity_log_company_entity_created_idx")).toBeLessThanOrEqual(15);
+      expect(sumLoopsForIndex(firstPriorityPlanNodes, "issue_comments_company_issue_created_at_idx")).toBeLessThanOrEqual(20);
+      expect(sumLoopsForIndex(firstPriorityPlanNodes, "activity_log_company_entity_created_idx")).toBeLessThanOrEqual(20);
 
       const priorityOffsetPage = await svc.list(companyId, {
         ...baseFilters,
         sortField: undefined,
         sortDir: undefined,
         limit: 8,
-        offset: 5,
+        offset: 2,
       });
       expect(JSON.parse(JSON.stringify(priorityOffsetPage))).toEqual(
-        JSON.parse(JSON.stringify(fullPriorityReference.slice(5, 13))),
+        JSON.parse(JSON.stringify(fullPriorityReference.slice(2, 10))),
       );
     } finally {
       await planDb.$client.end();
