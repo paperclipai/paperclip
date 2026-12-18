@@ -44,6 +44,7 @@ export function openCodeProxyDelegationNotification(input: {
         id: p.delegationId,
         type: "subAgentActivity",
         agentThreadId: p.delegationId,
+        displayOnly: true,
         kind: typeof p.status === "string" ? p.status : phase === "completed" ? "completed" : "running",
         ...(typeof child?.role === "string" && child.role ? { agentPath: child.role } : {}),
         ...(typeof child?.model === "string" && child.model ? { model: child.model } : {}),

@@ -262,6 +262,7 @@ describe("OpenCode runnerd proxy event boundary", () => {
           id: "prt_task_1",
           type: "subAgentActivity",
           agentThreadId: "prt_task_1",
+          displayOnly: true,
           kind: "running",
           agentPath: "explore",
           model: "opencode/big-pickle",
