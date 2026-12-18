@@ -114,7 +114,7 @@ describeEmbeddedPostgres("chat channels: GitHub review summary fallback", () => 
       };
       const checkSummaries: string[] = [];
       f.setSupplementalProviderFetch(async (input, init) => {
-        if (init?.method && String(input).includes("/check-runs")) {
+        if ((init?.method === "POST" || init?.method === "PATCH") && String(input).includes("/check-runs")) {
           const payload = JSON.parse(String(init.body));
           if (payload.status === "completed") checkSummaries.push(payload.output.summary);
         }
