@@ -1,8 +1,9 @@
-import { chmod, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  buildSkillListingProbeScript,
   canProbeSkillListing,
   parseSkillListingProbeOutput,
   probeClaudeSkillListing,
@@ -48,6 +49,96 @@ describe("skill listing probe", () => {
 
     expect(found).toBe(listing);
     expect(await readdir(path.join(configDir, "projects", "-work"))).toEqual([]);
+  });
+
+  async function fakeClaudeRoot(script: string[]) {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-skill-probe-"));
+    cleanup.push(root);
+    const fakeClaude = path.join(root, "claude");
+    await writeFile(fakeClaude, ["#!/bin/sh", ...script].join("\n"));
+    await chmod(fakeClaude, 0o755);
+    return { root, fakeClaude, configDir: path.join(root, "config") };
+  }
+
+  it("deletes the session files of a probe that hangs past its timeout", async () => {
+    const { root, fakeClaude, configDir } = await fakeClaudeRoot([
+      'while [ "$#" -gt 0 ]; do [ "$1" = "--session-id" ] && sid="$2"; shift; done',
+      'mkdir -p "$CLAUDE_CONFIG_DIR/projects/-work/$sid"',
+      `printf '%s\\n' '${attachmentLine}' > "$CLAUDE_CONFIG_DIR/projects/-work/$sid.jsonl"`,
+      "sleep 30",
+    ]);
+    const found = await probeClaudeSkillListing({
+      runId: "probe-hang",
+      target: null,
+      command: fakeClaude,
+      args: [],
+      cwd: root,
+      executionCwd: root,
+      env: { PATH: process.env.PATH ?? "", HOME: root, CLAUDE_CONFIG_DIR: configDir },
+      timeoutSec: 1,
+    });
+    expect(found).toBeNull();
+    expect(await readdir(path.join(configDir, "projects", "-work"))).toEqual([]);
+  }, 20_000);
+
+  it("does not start Claude when the shell inherits a provider switch the config never named", async () => {
+    const { root, fakeClaude, configDir } = await fakeClaudeRoot([
+      `touch "${"$"}{CLAUDE_CONFIG_DIR}/started"`,
+    ]);
+    await mkdir(configDir, { recursive: true });
+    const previous = process.env.CLAUDE_CODE_USE_BEDROCK;
+    process.env.CLAUDE_CODE_USE_BEDROCK = " True ";
+    try {
+      const found = await probeClaudeSkillListing({
+        runId: "probe-bedrock",
+        target: null,
+        command: fakeClaude,
+        args: [],
+        cwd: root,
+        executionCwd: root,
+        env: { PATH: process.env.PATH ?? "", HOME: root, CLAUDE_CONFIG_DIR: configDir },
+      });
+      expect(found).toBeNull();
+      expect(await readdir(configDir)).toEqual([]);
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDE_CODE_USE_BEDROCK;
+      else process.env.CLAUDE_CODE_USE_BEDROCK = previous;
+    }
+  });
+
+  it("runs the probe inside the run's local sandbox", async () => {
+    const { root, fakeClaude, configDir } = await fakeClaudeRoot(["exit 0"]);
+    const marker = path.join(root, "sandboxed");
+    const fakeSandbox = path.join(root, "bwrap");
+    await writeFile(fakeSandbox, `#!/bin/sh\ntouch '${marker}'\nexit 0\n`);
+    await chmod(fakeSandbox, 0o755);
+    await probeClaudeSkillListing({
+      runId: "probe-sandbox",
+      target: null,
+      command: fakeClaude,
+      args: [],
+      cwd: root,
+      executionCwd: root,
+      env: { PATH: process.env.PATH ?? "", HOME: root, CLAUDE_CONFIG_DIR: configDir },
+      localProcessSandbox: {
+        workspaceDir: root,
+        filesystemScope: "workspace",
+        managedPaths: [{ path: configDir, access: "rw" }],
+        extraPaths: [],
+        homeDir: root,
+        networkScope: null,
+        networkAllowlist: [],
+        networkTrustedUrls: [],
+        command: fakeSandbox,
+      },
+    });
+    expect(await readdir(root)).toContain("sandboxed");
+  });
+
+  it("starts Claude with no MCP servers", () => {
+    const script = buildSkillListingProbeScript("claude", ["--print"], "sid", "/work");
+    expect(script).toContain("'claude' '--print' '--strict-mcp-config' '--session-id' 'sid'");
+    expect(script).not.toContain("--mcp-config ");
   });
 
   it("returns no listing when Claude Code writes none", async () => {

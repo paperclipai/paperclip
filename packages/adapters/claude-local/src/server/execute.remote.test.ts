@@ -669,6 +669,17 @@ describe("claude remote execution", () => {
       expect(probeArgs).not.toContain("--append-system-prompt");
     });
 
+    it("keeps descriptions hidden after the session is saved and resumed", async () => {
+      probeClaudeSkillListing.mockResolvedValueOnce("- ralph-code: Use when ralph needs an issue implemented.");
+      const first = await runOnce(null);
+      const saved = sessionCodec.deserialize(JSON.parse(JSON.stringify(sessionCodec.serialize(first.result.sessionParams!))))!;
+      expect(saved.skillListingInSystemPrompt).toBe(true);
+      runChildProcess.mockClear();
+      const { args, env } = await runOnce({ skillListingInSystemPrompt: saved.skillListingInSystemPrompt });
+      expect(args).toContain("--resume");
+      expect(env.SLASH_COMMAND_TOOL_CHAR_BUDGET).toBe("1");
+    });
+
     it("starts as before when the probe finds no listing", async () => {
       const { result, args, env } = await runOnce(null);
       expect(args).not.toContain("--append-system-prompt");

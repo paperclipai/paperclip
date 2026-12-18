@@ -991,6 +991,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             cwd,
             executionCwd: effectiveExecutionCwd,
             env,
+            localProcessSandbox,
           });
       const skillListingSection = skillListing ? renderSkillListingSection(skillListing) : null;
       attemptSkillListingInSystemPrompt = resumeSessionId
