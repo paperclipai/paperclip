@@ -56,8 +56,80 @@ export type JsonSchema = {
    * `x-paperclip-advanced` is not true.
    */
   "x-paperclip-group"?: string;
+  /**
+   * Object: ordered sections, `[{ id, title, description?, collapsed? }]`.
+   * A property joins one with `x-paperclip-section`; a `collapsed` section
+   * starts closed (a validation error inside opens it).
+   */
+  "x-paperclip-sections"?: Array<{ id: string; title: string; description?: string; collapsed?: boolean }>;
+  /** The `x-paperclip-sections` id this property renders under. */
+  "x-paperclip-section"?: string;
+  /**
+   * Render the property only when the condition(s) hold:
+   * `{ field, equals? | notEquals? | in? | notEmpty? | empty? }` or an array
+   * (all must hold). A `field` starting with "/" reads the root config
+   * ("/project/number"); otherwise the object holding the property. Hidden
+   * values are kept and not validated by the form.
+   */
+  "x-paperclip-show-when"?: JsonSchemaShowWhen | JsonSchemaShowWhen[];
+  /** Never render the property; its saved value is kept. */
+  "x-paperclip-hidden"?: boolean;
+  /**
+   * A legacy property: never rendered, its saved value kept. With
+   * `{ replacedBy: "<sibling key>" }` the form copies the value into that
+   * sibling on load when the sibling is empty.
+   */
+  "x-paperclip-deprecated"?: boolean | { replacedBy?: string };
+  /**
+   * A searchable picker that shows names and stores the ID:
+   * "agent-picker" (same as `format: "agent-ref"`), "project-picker",
+   * "goal-picker", or "connection-picker".
+   */
+  "x-paperclip-widget"?: "agent-picker" | "project-picker" | "goal-picker" | "connection-picker";
+  /**
+   * Array of objects: the header of each item, with `{path|filter}`
+   * placeholders read from the item, e.g. "{kind} = {match} → {agentId|agent}".
+   * Filters: count, join[:sep], or:<fallback>, agent, project, goal, connection.
+   */
+  "x-paperclip-item-title"?: string;
+  /** Object: "row" lays its fields out on one line, descriptions as tooltips. */
+  "x-paperclip-layout"?: "row";
+  /** Object: render its properties in place, without the collapsible box. */
+  "x-paperclip-flat"?: boolean;
+  /**
+   * String: suggested values. A list, or `{ values?, fromFields?, byField?,
+   * cases? }` where `cases[<value of byField>]` adds more values and
+   * `fromFields` reads other fields (strings or lists).
+   */
+  "x-paperclip-suggestions"?: unknown[] | JsonSchemaSuggestions;
+  /**
+   * Root object: summary shown above the form, one segment per entry
+   * (`string` or `{ text, when? }`); a segment whose placeholder is empty is left out.
+   */
+  "x-paperclip-summary"?: Array<string | { text: string; when?: JsonSchemaShowWhen | JsonSchemaShowWhen[] }>;
+  /** Secret-ref: secrets whose name or key contains this text are listed first. */
+  "x-paperclip-secret-match"?: string;
   [key: string]: unknown;
 };
+
+export interface JsonSchemaShowWhen {
+  field: string;
+  equals?: unknown;
+  notEquals?: unknown;
+  in?: unknown[];
+  notEmpty?: boolean;
+  empty?: boolean;
+}
+
+export interface JsonSchemaSuggestionSource {
+  values?: unknown[];
+  fromFields?: string[];
+}
+
+export interface JsonSchemaSuggestions extends JsonSchemaSuggestionSource {
+  byField?: string;
+  cases?: Record<string, JsonSchemaSuggestionSource>;
+}
 
 export type {
   PluginDatabaseCoreReadTable,

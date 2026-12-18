@@ -61,6 +61,27 @@ function secretRefsAsIds(value: unknown, schema: unknown): unknown {
   return result;
 }
 
+const SCHEMA_MAPS = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]);
+
+/** Every `x-` keyword used anywhere in the schema. */
+export function collectExtensionKeywords(schema: unknown, found: Set<string> = new Set()): Set<string> {
+  if (Array.isArray(schema)) {
+    for (const entry of schema) collectExtensionKeywords(entry, found);
+  } else if (schema && typeof schema === "object") {
+    for (const [key, value] of Object.entries(schema as Record<string, unknown>)) {
+      if (key.startsWith("x-")) {
+        found.add(key);
+      } else if (SCHEMA_MAPS.has(key) && value && typeof value === "object") {
+        // Keys of these maps are property names, not keywords.
+        for (const sub of Object.values(value as Record<string, unknown>)) collectExtensionKeywords(sub, found);
+      } else {
+        collectExtensionKeywords(value, found);
+      }
+    }
+  }
+  return found;
+}
+
 /**
  * Validate a config object against a JSON Schema.
  *
@@ -82,6 +103,13 @@ export function validateInstanceConfig(
   // hold a Paperclip secret UUID rather than a raw value. The format is a UI
   // hint only — UUID validation happens in the secrets handler at resolve time.
   ajv.addFormat("secret-ref", { validate: () => true });
+  // agent-ref marks a field the settings form renders as a select of the
+  // company's agents. The plugin resolves the value (ID, URL key, or name).
+  ajv.addFormat("agent-ref", { validate: () => true });
+  // `x-*` keywords (x-paperclip-section, x-paperclip-show-when, ...) are UI
+  // annotations. Ajv's strict mode rejects unknown keywords, so register each
+  // one the schema uses as a no-op keyword.
+  for (const keyword of collectExtensionKeywords(schema)) ajv.addKeyword({ keyword });
   const validate = ajv.compile(schema);
   const valid = validate(secretRefsAsIds(configJson, schema));
 
