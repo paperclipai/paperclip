@@ -17,6 +17,8 @@ import {
   principalPermissionGrants,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
+import { agentActionAuditService } from "../services/agent-action-audit.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
@@ -591,5 +593,255 @@ describePostgres("agent action audit routes", () => {
     })).get(`/api/companies/${company.id}/audit/agent-actions`);
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     expect(response.body.items).toHaveLength(3);
+  });
+
+  it("scans activity_log_company_created_idx without joining heartbeat_runs on actorScope=all and batches fallback run lookups", async () => {
+    const { company, agent, run } = await seed();
+    await db.delete(activityLog);
+    const base = new Date("2026-07-17T00:00:00.000Z").getTime();
+    const bulkRows = Array.from({ length: 120 }, (_, i) => ({
+      companyId: company.id,
+      actorType: "agent" as const,
+      actorId: agent.id,
+      action: "issue.updated",
+      entityType: "company",
+      entityId: company.id,
+      agentId: agent.id,
+      runId: i === 119 ? run.id : null,
+      responsibleUserId: i === 119 ? null : "direct-user",
+      createdAt: new Date(base + i * 1000),
+    }));
+    await db.insert(activityLog).values(bulkRows);
+    await db.execute(sql`analyze activity_log`);
+    await db.execute(sql`analyze heartbeat_runs`);
+
+    const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    try {
+      const service = agentActionAuditService(planDb);
+      const { result, queries } = await captureClientQueries(planDb, () =>
+        service.list({
+          companyId: company.id,
+          actorScope: "all",
+          limit: 10,
+        }),
+      );
+
+      expect(result.items).toHaveLength(10);
+      expect(result.items[0]!.responsibleUserId).toBe("legacy-user");
+      expect(result.items[1]!.responsibleUserId).toBe("direct-user");
+
+      const primaryQuery = queries.find((q) => q.query.toLowerCase().includes('from "activity_log"'));
+      expect(primaryQuery).toBeDefined();
+      expect(primaryQuery!.query.toLowerCase()).not.toContain("heartbeat_runs");
+
+      const plan = await explainGenericPlan(planDb, primaryQuery!, { disableSeqScan: true });
+      expect(
+        plan.some(
+          (node) =>
+            (node.type === "Index Scan" || node.type === "Index Only Scan") &&
+            node.index === "activity_log_company_created_idx",
+        ),
+      ).toBe(true);
+      expect(plan.some((node) => node.relation === "heartbeat_runs")).toBe(false);
+
+      const { queries: secondPageQueries, result: secondPage } = await captureClientQueries(planDb, () =>
+        service.list({
+          companyId: company.id,
+          actorScope: "all",
+          limit: 10,
+          cursor: result.nextCursor ?? undefined,
+        }),
+      );
+      expect(secondPage.items).toHaveLength(10);
+      expect(secondPageQueries.some((q) => q.query.toLowerCase().includes("heartbeat_runs"))).toBe(false);
+    } finally {
+      await planDb.$client.end();
+    }
+  });
+
+  it("uses union all for responsibleUserId filter with direct, legacy run fallback, and cursor parity", async () => {
+    const { company, agent, otherAgent } = await seed();
+    await db.delete(activityLog);
+    const [targetRun, otherRun] = await db.insert(heartbeatRuns).values([
+      { companyId: company.id, agentId: agent.id, responsibleUserId: "target-user" },
+      { companyId: company.id, agentId: otherAgent.id, responsibleUserId: "other-user" },
+    ]).returning();
+
+    const tiedAt = new Date("2026-07-17T00:00:05.000Z");
+    const directNewestId = randomUUID();
+    const tiedDirectId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+    const tiedLegacyId = "00000000-0000-4000-8000-000000000001";
+    const legacyOlderId = randomUUID();
+    const directOnOtherRunId = randomUUID();
+
+    await db.insert(activityLog).values([
+      {
+        id: directNewestId,
+        companyId: company.id,
+        actorType: "user",
+        actorId: "target-user",
+        action: "company.updated",
+        entityType: "company",
+        entityId: company.id,
+        agentId: null,
+        runId: null,
+        responsibleUserId: "target-user",
+        createdAt: new Date("2026-07-17T00:00:06.000Z"),
+      },
+      {
+        id: tiedDirectId,
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        action: "issue.updated",
+        entityType: "company",
+        entityId: company.id,
+        agentId: agent.id,
+        runId: targetRun!.id,
+        responsibleUserId: "target-user",
+        createdAt: tiedAt,
+      },
+      {
+        id: tiedLegacyId,
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        action: "issue.updated",
+        entityType: "company",
+        entityId: company.id,
+        agentId: agent.id,
+        runId: targetRun!.id,
+        responsibleUserId: null,
+        createdAt: tiedAt,
+      },
+      {
+        id: directOnOtherRunId,
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        action: "issue.updated",
+        entityType: "company",
+        entityId: company.id,
+        agentId: agent.id,
+        runId: otherRun!.id,
+        responsibleUserId: "target-user",
+        createdAt: new Date("2026-07-17T00:00:04.000Z"),
+      },
+      {
+        id: legacyOlderId,
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        action: "issue.updated",
+        entityType: "company",
+        entityId: company.id,
+        agentId: agent.id,
+        runId: targetRun!.id,
+        responsibleUserId: null,
+        createdAt: new Date("2026-07-17T00:00:03.000Z"),
+      },
+      {
+        companyId: company.id,
+        actorType: "agent",
+        actorId: agent.id,
+        action: "issue.updated",
+        entityType: "company",
+        entityId: company.id,
+        agentId: agent.id,
+        runId: targetRun!.id,
+        responsibleUserId: "other-user",
+        createdAt: new Date("2026-07-17T00:00:07.000Z"),
+      },
+      {
+        companyId: company.id,
+        actorType: "agent",
+        actorId: otherAgent.id,
+        action: "issue.updated",
+        entityType: "company",
+        entityId: company.id,
+        agentId: otherAgent.id,
+        runId: otherRun!.id,
+        responsibleUserId: null,
+        createdAt: new Date("2026-07-17T00:00:08.000Z"),
+      },
+      {
+        companyId: company.id,
+        actorType: "system",
+        actorId: "system",
+        action: "company.updated",
+        entityType: "company",
+        entityId: company.id,
+        agentId: null,
+        runId: null,
+        responsibleUserId: null,
+        createdAt: new Date("2026-07-17T00:00:09.000Z"),
+      },
+      ...Array.from({ length: 120 }, (_, i) => ({
+        companyId: company.id,
+        actorType: "user" as const,
+        actorId: `noise-user-${i % 10}`,
+        action: "company.updated",
+        entityType: "company",
+        entityId: company.id,
+        agentId: null,
+        runId: null,
+        responsibleUserId: `noise-user-${i % 10}`,
+        createdAt: new Date(new Date("2026-07-16T00:00:00.000Z").getTime() + i * 1000),
+      })),
+    ]);
+    await db.execute(sql`analyze activity_log`);
+    await db.execute(sql`analyze heartbeat_runs`);
+
+    const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    try {
+      const service = agentActionAuditService(planDb);
+      const collectedIds: string[] = [];
+      let cursor: string | undefined;
+      let firstQuery: { query: string; params: unknown[] } | undefined;
+
+      do {
+        const { result, queries } = await captureClientQueries(planDb, () =>
+          service.list({
+            companyId: company.id,
+            actorScope: "all",
+            responsibleUserId: "target-user",
+            limit: 2,
+            cursor,
+          }),
+        );
+        if (!firstQuery) {
+          firstQuery = queries.find((q) => q.query.toLowerCase().includes("agent_action_audit_candidates"));
+        }
+        for (const item of result.items) {
+          expect(item.responsibleUserId).toBe("target-user");
+          collectedIds.push(item.id);
+        }
+        cursor = result.nextCursor ?? undefined;
+      } while (cursor);
+
+      expect(collectedIds).toEqual([
+        directNewestId,
+        tiedDirectId,
+        tiedLegacyId,
+        directOnOtherRunId,
+        legacyOlderId,
+      ]);
+
+      expect(firstQuery).toBeDefined();
+      expect(firstQuery!.query.toLowerCase()).toContain("union all");
+      expect(firstQuery!.query.toLowerCase()).not.toContain('left join "heartbeat_runs"');
+      const plan = await explainGenericPlan(planDb, firstQuery!, { disableSeqScan: true });
+      expect(plan.some((node) => node.type === "Append")).toBe(true);
+      expect(
+        plan.some(
+          (node) =>
+            (node.type === "Index Scan" || node.type === "Index Only Scan") &&
+            node.index === "activity_log_company_responsible_user_created_idx",
+        ),
+        JSON.stringify(plan),
+      ).toBe(true);
+    } finally {
+      await planDb.$client.end();
+    }
   });
 });
