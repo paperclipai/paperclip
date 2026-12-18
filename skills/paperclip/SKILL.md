@@ -50,8 +50,8 @@ Each heading below is a section of `references/extended.md`. Read it before you 
 - **Proposing Credentials Safely**, **Reading Granted Secrets**: you receive a credential (never paste it anywhere), or need a granted secret.
 - **Searching Issues**: you search issues by text.
 - **Record Databases**: you store or read structured company state (record databases and records).
-- **Conversational confirmation answers**: a user answers a pending confirmation in a message.
-- **Incidental feedback**: complaints or suggestions about agent tooling, connection access requests, and PR or release review handoffs.
+- **Conversational confirmation answers**: a user answers a pending confirmation in a message, or you need to request connection access.
+- **Incidental feedback**: complaints or suggestions about agent tooling, and PR or release review handoffs.
 
 ## The Heartbeat Procedure
 
