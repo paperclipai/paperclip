@@ -384,7 +384,7 @@ export function classifyAntigravityRefusalText(text: string): AntigravityRefusal
   if (/⚠.*Authentication required/i.test(warning)) {
     return { kind: "authentication", message: "The Antigravity CLI on this computer is not signed in to Google." };
   }
-  if (/^⚠\uFE0F?\s*(?:(?:account\s+)?verification\s+required\b|VALIDATION_REQUIRED\b)/i.test(warning)) {
+  if (/^⚠\uFE0F?\s*(?:verification\s+required(?:\s*[.!]?$|\s*[:\-–—]\s*.*\b(?:google|account)\b)|account\s+verification\s+required\b|VALIDATION_REQUIRED\b)/i.test(warning)) {
     return {
       kind: "authentication",
       status: "VALIDATION_REQUIRED",

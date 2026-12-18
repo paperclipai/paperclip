@@ -180,6 +180,8 @@ describe("Antigravity CLI swarm guard (replaces the registry admission receipt)"
     expect(classifyAntigravityRefusalText("⚠ VALIDATION_REQUIRED (code 403): Verify your account to continue."))
       .toMatchObject({ kind: "authentication", status: "VALIDATION_REQUIRED" });
     expect(classifyAntigravityRefusalText("Verification required before merging.")).toBeNull();
+    expect(classifyAntigravityRefusalText("⚠ Verification required before deploying.")).toBeNull();
+    expect(classifyAntigravityRefusalText("⚠ Verification required: run smoke tests before deploying.")).toBeNull();
     expect(classifyAntigravityRefusalText("⚠ Manual verification required before deploy.")).toBeNull();
     expect(classifyAntigravityRefusalText("User saw:\n⚠ Verification Required\n\nI updated the parser.\n"))
       .toBeNull();
