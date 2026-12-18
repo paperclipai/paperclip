@@ -2,8 +2,10 @@ import { JsonRpcCallError, environmentResumeErrorData } from "@paperclipai/plugi
 import { collectRunFailureDiagnostics } from "../services/run-failure-diagnostics.js";
 import { findEnvironmentProviderUnavailableError, readTransientLeaseAcquisitionFailure } from "../services/environment-provider-unavailable-error.js";
 import { PluginWorkerUnavailableError } from "../services/plugin-worker-unavailable-error.js";
-import { findPluginRunnerTaskCleanupPendingError } from "../services/plugin-runner-task-cleanup-pending-error.js";
-import { findPendingPluginTaskLeaseCleanup } from "../services/execution-blocker.js";
+import {
+  findPendingPluginTaskLeaseCleanup,
+  findPluginRunnerTaskCleanupPendingError,
+} from "../services/plugin-runner-task-cleanup-pending-error.js";
 import { createSandboxOrphanCleanupSpool } from "../services/sandbox-orphan-cleanup-spool.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";

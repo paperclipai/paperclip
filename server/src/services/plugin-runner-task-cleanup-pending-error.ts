@@ -1,3 +1,6 @@
+import { and, eq, sql } from "drizzle-orm";
+import { environmentLeases, type Db } from "@paperclipai/db";
+
 /**
  * Setup failure code when a prior plugin Runner lease moved to `pending_cleanup`
  * because stopping, completing, or settling its credential handoff failed
@@ -42,4 +45,34 @@ export function findPluginRunnerTaskCleanupPendingError(error: unknown): PluginR
     if (cause instanceof PluginRunnerTaskCleanupPendingError) return cause;
   }
   return null;
+}
+
+/**
+ * Return an unresolved `pending_cleanup` plugin task lease for the same
+ * company, issue, and agent. Used to hold automatic retries scheduled after
+ * `plugin_runner_task_cleanup_pending` until the prior lease clears, even when
+ * the failed replacement run (`retryOfRunId`) never owned that lease.
+ */
+export async function findPendingPluginTaskLeaseCleanup(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  agentId: string,
+): Promise<{ leaseId: string; heartbeatRunId: string | null } | null> {
+  const [row] = await db
+    .select({
+      leaseId: environmentLeases.id,
+      heartbeatRunId: environmentLeases.heartbeatRunId,
+    })
+    .from(environmentLeases)
+    .where(and(
+      eq(environmentLeases.companyId, companyId),
+      eq(environmentLeases.issueId, issueId),
+      eq(environmentLeases.status, "pending_cleanup"),
+      sql`${environmentLeases.metadata}->>'driver' = 'plugin'`,
+      sql`${environmentLeases.metadata}->>'agentId' = ${agentId}`,
+      sql`${environmentLeases.metadata}->'portableTaskSuccessor' is null`,
+    ))
+    .limit(1);
+  return row ?? null;
 }
