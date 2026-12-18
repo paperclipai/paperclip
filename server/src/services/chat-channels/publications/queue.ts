@@ -54,6 +54,23 @@ export function createChatPublicationQueue(db: Db, options: PublicationQueueOpti
   function publicationEligibility({ now, busyEndpointIds = [], coolingTeamsPublicationIds = [], attemptedIds = [] }: { now?: Date; busyEndpointIds?: string[]; coolingTeamsPublicationIds?: string[]; attemptedIds?: string[] } = {}) {
     const earlierPublication = alias(chatPublications, "earlier_chat_publications");
     return and(
+      // Narrow candidate publications to the union of open queue states and
+      // active Teams file transfer lanes before evaluating correlated filters,
+      // avoiding a full table scan over historical published rows.
+      sql`${chatPublications.id} in (
+        select candidate_pub.id
+        from ${chatPublications} candidate_pub
+        where candidate_pub.state in ('pending', 'retry')
+        union all
+        select candidate_transfer.publication_id
+        from ${chatTeamsFileTransfers} candidate_transfer
+        where candidate_transfer.phase in (
+          'consent_pending',
+          'upload_pending',
+          'file_info_pending',
+          'consent_unknown'
+        )
+      )`,
       sql`not (${unresolvedSlackPublicationCondition()})`,
       // An explicit Board send promises both delivery and work. Keep
       // its text/files pending until the durable wake has been accepted.
@@ -163,6 +180,10 @@ export function createChatPublicationQueue(db: Db, options: PublicationQueueOpti
           .from(earlierPublication)
           .where(
             and(
+              eq(
+                earlierPublication.companyId,
+                chatPublications.companyId,
+              ),
               eq(
                 earlierPublication.conversationId,
                 chatPublications.conversationId,

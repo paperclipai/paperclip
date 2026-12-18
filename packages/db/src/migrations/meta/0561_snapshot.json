@@ -1,6 +1,6 @@
 {
-  "id": "8a39886f-5865-486b-882d-ae44d9eb1e45",
-  "prevId": "cc24ad5f-a660-41ba-a58d-cad5dbcc9e98",
+  "id": "e21a8614-4e7c-419c-bac5-4cde6ac42c7f",
+  "prevId": "9b8bbe3a-27da-4a8d-ad58-fece533b5768",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -11542,6 +11542,34 @@
           "method": "btree",
           "with": {}
         },
+        "chat_actions_inbound_wakeup_work_idx": {
+          "name": "chat_actions_inbound_wakeup_work_idx",
+          "columns": [
+            {
+              "expression": "delivery_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "endpoint_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_actions\".\"kind\" = 'inbound_wakeup' AND \"chat_actions\".\"delivery_id\" IS NOT NULL AND \"chat_actions\".\"status\" IN ('issued', 'processing')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "chat_actions_confirmation_recovery_idx": {
           "name": "chat_actions_confirmation_recovery_idx",
           "columns": [
@@ -11615,6 +11643,78 @@
           ],
           "isUnique": false,
           "where": "\"chat_actions\".\"kind\" IN ('inbound_wakeup', 'failed_run_retry')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_actions_wake_notice_created_idx": {
+          "name": "chat_actions_wake_notice_created_idx",
+          "columns": [
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_actions\".\"kind\" = 'inbound_wakeup' AND \"chat_actions\".\"status\" IN ('processed', 'failed')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_actions_slack_board_comment_idx": {
+          "name": "chat_actions_slack_board_comment_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"payload\"->>'commentId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_actions\".\"kind\" = 'slack_board_message' AND (\"chat_actions\".\"payload\"->>'commentId') IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_actions_slack_form_endpoint_id_idx": {
+          "name": "chat_actions_slack_form_endpoint_id_idx",
+          "columns": [
+            {
+              "expression": "endpoint_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_actions\".\"kind\" IN ('slack_form_owner', 'slack_form_grant', 'slack_form_session', 'question_form_open', 'question_form_submit')",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -14042,6 +14142,61 @@
           "concurrently": true,
           "method": "btree",
           "with": {}
+        },
+        "chat_message_links_company_conversation_direction_idx": {
+          "name": "chat_message_links_company_conversation_direction_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "conversation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "direction",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "comment_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_message_links_company_publication_idx": {
+          "name": "chat_message_links_company_publication_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "publication_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_message_links\".\"publication_id\" is not null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -14336,6 +14491,88 @@
           ],
           "isUnique": false,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_publications_company_conversation_created_idx": {
+          "name": "chat_publications_company_conversation_created_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "conversation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_publications_company_conversation_open_idx": {
+          "name": "chat_publications_company_conversation_open_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "conversation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_publications\".\"state\" IN ('pending', 'streaming', 'retry', 'delivery_unknown', 'failed', 'awaiting_consent')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_publications_company_issue_created_idx": {
+          "name": "chat_publications_company_issue_created_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
           "method": "btree",
           "with": {}
         },
@@ -39865,6 +40102,56 @@
           "concurrently": true,
           "method": "btree",
           "with": {}
+        },
+        "heartbeat_run_events_tool_execute_span_idx": {
+          "name": "heartbeat_run_events_tool_execute_span_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_run_events\".\"event_type\" = 'run.performance.span' and (\"heartbeat_run_events\".\"payload\" ->> 'span') = 'tool.execute'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_run_events_company_run_runtime_activity_idx": {
+          "name": "heartbeat_run_events_company_run_runtime_activity_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "seq",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_run_events\".\"event_type\" = 'runtime.activity.recorded'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -41883,6 +42170,39 @@
               "isExpression": false,
               "asc": false,
               "nulls": "first"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_company_id_agent_responsible_user_idx": {
+          "name": "heartbeat_runs_company_id_agent_responsible_user_idx",
+          "columns": [
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "responsible_user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
             }
           ],
           "isUnique": false,
