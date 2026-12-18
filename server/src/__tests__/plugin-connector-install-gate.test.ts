@@ -233,7 +233,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(executeCalls()).toBe(before + 1);
   });
 
-  it.each(["approval", "keyed replay"])("rechecks the governed payload before %s", async path => {
+  it.each(["approval", "keyed replay", "last rate slot replay"])("rechecks the governed payload before %s", async path => {
     const f = await liveFixture();
     const connectionId = await f.connect({ galleryKey: SHARED, connectionMethodKey: "none" }, [f.agentA.id]);
     const [tool] = await f.gatewayTools(f.agentA.id);
@@ -244,28 +244,47 @@ const support = await getEmbeddedPostgresTestSupport();
     };
     const companyId = f.company.id;
     let approvedActionRequestId: string | undefined;
+    if (path !== "keyed replay") {
+      await db.insert(toolPolicies).values({
+        companyId, name: "One lookup", policyType: "rate_limit", priority: 1, selectors: { connectionId },
+        config: { limit: 1, windowSeconds: 3600, keyBy: ["agent", "tool"] },
+      });
+    }
     if (path === "approval") {
-      await db.insert(toolPolicies).values({ companyId, name: "Review lookup", policyType: "require_approval", selectors: { connectionId } });
+      await db.insert(toolPolicies).values({ companyId, name: "Review lookup", priority: 2, policyType: "require_approval", selectors: { connectionId } });
       await expect(f.gateway.executeTool(call)).rejects.toMatchObject({ reasonCode: "approval_required" });
       const [request] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, companyId));
       approvedActionRequestId = request!.id;
       await db.update(issueThreadInteractions).set({ status: "accepted", resolvedByUserId: "board-user", resolvedAt: new Date() })
         .where(eq(issueThreadInteractions.id, request!.interactionId!));
     } else {
-      await f.gateway.executeTool(call);
-      await expect(f.gateway.executeTool(call)).resolves.toMatchObject({ status: "replayed" });
-      await expect(f.gateway.executeTool({ ...call, parameters: { query: parameters.query + "!" } }))
-        .rejects.toMatchObject({ reasonCode: "run_tool_idempotency_conflict" });
+      const before = executeCalls();
+      const first = await f.gateway.executeTool(call);
+      await expect(f.gateway.executeTool(call)).resolves.toMatchObject({ status: "replayed", invocationId: first.invocationId });
+      expect(executeCalls()).toBe(before + 1);
+      if (path === "last rate slot replay") {
+        await expect(f.gateway.executeTool({ ...call, idempotencyKey: randomUUID() }))
+          .rejects.toMatchObject({ reasonCode: "rate_limited" });
+      } else {
+        await expect(f.gateway.executeTool({ ...call, parameters: { query: parameters.query + "!" } }))
+          .rejects.toMatchObject({ reasonCode: "run_tool_idempotency_conflict" });
+      }
     }
-    await db.insert(toolPolicies).values({
+    const [block] = await db.insert(toolPolicies).values({
       companyId, name: "Block the reviewed arguments", priority: 0, policyType: "block", selectors: { connectionId },
       conditions: path === "approval" ? { arguments: { fieldAbsent: ["query"] } } : {},
-    });
+    }).returning();
     const before = executeCalls();
     await expect(f.gateway.executeTool({
       ...call, approvedActionRequestId, parameters: approvedActionRequestId ? { query: "not reviewed" } : parameters,
     })).rejects.toMatchObject({ reasonCode: "deny_policy_block" });
     expect(executeCalls()).toBe(before);
+    if (approvedActionRequestId) {
+      await db.delete(toolPolicies).where(eq(toolPolicies.id, block!.id));
+      await f.gateway.executeTool({ ...call, approvedActionRequestId });
+      await expect(f.gateway.executeTool(call)).resolves.toMatchObject({ status: "replayed" });
+      expect(executeCalls()).toBe(before + 1);
+    }
   });
 
   it.each([

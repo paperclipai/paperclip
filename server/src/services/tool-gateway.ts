@@ -12261,11 +12261,12 @@ export function createToolGatewayService(
   }
 
   async function assertReviewedToolAccess(
-    session: ToolGatewaySession, tool: ToolGatewayDescriptor, parameters: unknown, invocationId?: string,
+    session: ToolGatewaySession, tool: ToolGatewayDescriptor, parameters: unknown,
+    admission: Parameters<typeof policyService.decide>[1],
   ) {
     const access = await policyService.decide(
       policyInputForTool({ session, tool, parameters, consumeRateLimit: false }),
-      invocationId ? { admittedInvocationId: invocationId } : undefined,
+      admission,
     );
     if (!access.allowed && access.decision !== "require_approval") {
       throw new ToolGatewayHttpError(policyErrorStatus(access), access.explanation, access.reasonCode);
@@ -14490,17 +14491,40 @@ export function createToolGatewayService(
           "recovery_effect_outcome_unresolved", { invocationId: unresolved });
       }
 
+      const decisionInput = policyInputForTool({
+        session,
+        tool,
+        parameters: effectiveParameters,
+        idempotencyKey: input.idempotencyKey,
+        consumeRateLimit: true,
+      });
+      const readKey = input.runTarget && !input.approvedActionRequestId && !decisionInput.request.sideEffecting ? input.idempotencyKey : null;
+      const readHash = readKey ? toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret) : null;
+      const matchesRequest = (prior: typeof toolInvocations.$inferSelect) =>
+        prior.agentId === session.agentId && prior.runId === session.runId && prior.issueId === session.issueId &&
+        prior.actorType === decisionInput.actor.actorType && prior.actorId === decisionInput.actor.actorId &&
+        prior.gatewayId === null && sessionOpenerFromInvocation(prior) === null &&
+        prior.connectionId === tool.connectionId && prior.catalogEntryId === tool.catalogEntryId &&
+        prior.toolName === tool.name && (readHash
+          ? prior.policyExplanation?.runReadRequestHash === readHash
+          : prior.argumentsHash === toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret));
+      const previous = readKey ? await policyService.findInvocationByKey(session.companyId, readKey) : null;
+      const completedRead = previous?.status === "succeeded" && matchesRequest(previous) ? previous : null;
       if (!input.approvedActionRequestId) {
         const replay = await replayMatchingAgentAction({
           session,
           toolName: tool.name,
-          argumentsHash: toolRequestIdentityHash(requestedParameters, options.toolActionSigningSecret),
+          argumentsHash: readHash ?? toolRequestIdentityHash(requestedParameters, options.toolActionSigningSecret),
           parameters: requestedParameters,
         });
         if (replay?.matched) {
           let replayResult: unknown = replay.result;
           const publication = tool.providerType === "paperclip_github_chat" && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "");
-          if (input.runTarget || publication) await assertReviewedToolAccess(session, tool, effectiveParameters);
+          if (input.runTarget || publication) {
+            await assertReviewedToolAccess(session, tool, effectiveParameters, {
+              sharedRateDecision: completedRead?.id === replay.invocationId ? completedRead : undefined,
+            });
+          }
           if (publication) {
             const receipt = await githubChatReviewService(db).readPublicationReceipt(session, tool.upstreamToolName ?? "", effectiveParameters, replay.invocationId);
             if (receipt) {
@@ -14863,7 +14887,7 @@ export function createToolGatewayService(
             toolName: storedInvocation.toolName,
           });
         }
-        if (input.runTarget) await assertReviewedToolAccess(session, tool, storedParameters, storedInvocation.id);
+        if (input.runTarget) await assertReviewedToolAccess(session, tool, storedParameters, { admittedInvocationId: storedInvocation.id });
         const claimedAt = new Date();
         const [claimed] = await writeToolReviewChange(db, actionRequest.companyId, tx => tx
           .update(toolActionRequests)
@@ -14903,20 +14927,15 @@ export function createToolGatewayService(
           })
           .where(eq(toolInvocations.id, invocationId));
       } else {
-        const decisionInput = policyInputForTool({
-          session,
-          tool,
-          parameters: effectiveParameters,
-          idempotencyKey: input.idempotencyKey,
-          consumeRateLimit: true,
-        });
+        const savedRead = completedRead?.policyDecision === "allow" ? completedRead : null;
+        if (savedRead) decisionInput.consumeRateLimit = false;
         const decided = decidedContextFor(decisionInput);
-        let accessDecision = await policyService.decide(decisionInput, { captureContext: decided.captureContext });
-        if (input.runTarget && input.idempotencyKey && !decisionInput.request.sideEffecting) {
-          accessDecision.policyExplanation = {
-            ...accessDecision.policyExplanation,
-            runReadRequestHash: toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret),
-          };
+        let accessDecision = await policyService.decide(decisionInput, {
+          sharedRateDecision: savedRead ?? undefined,
+          captureContext: decided.captureContext,
+        });
+        if (readHash) {
+          accessDecision.policyExplanation = { ...accessDecision.policyExplanation, runReadRequestHash: readHash };
         }
         if (session.createdByUserId) {
           accessDecision = { ...accessDecision, policyExplanation: { ...accessDecision.policyExplanation, sessionOpenedByUserId: session.createdByUserId } };
@@ -14936,7 +14955,7 @@ export function createToolGatewayService(
             explanation: unreachableGitHubTarget.message,
           };
         }
-        const recorded = await recordToolInvocation(
+        const recorded = savedRead ? { invocation: savedRead, replayed: true, actionRequest: null } : await recordToolInvocation(
           decisionInput,
           accessDecision,
           {
@@ -14950,19 +14969,15 @@ export function createToolGatewayService(
           if (!accessDecision.allowed) {
             throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
           }
-          const prior = recorded.invocation;
-          const priorHash = decisionInput.request.sideEffecting ? prior.argumentsHash : prior.policyExplanation?.runReadRequestHash;
-          const hash = toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret);
-          if (prior.agentId !== session.agentId || prior.runId !== session.runId || prior.issueId !== session.issueId ||
-              prior.connectionId !== tool.connectionId || prior.catalogEntryId !== tool.catalogEntryId ||
-              prior.toolName !== tool.name || priorHash !== hash) {
+          if (!matchesRequest(recorded.invocation)) {
             throw new ToolGatewayHttpError(409, "Idempotency key belongs to another request", "run_tool_idempotency_conflict");
           }
         }
-        const retryingSlackRateLimit = recorded.replayed && accessDecision.allowed && tool.providerType === "paperclip_slack_chat" && session.agentId && session.runId && session.issueId
+        const retryCandidate = recorded.replayed && !savedRead;
+        const retryingSlackRateLimit = retryCandidate && accessDecision.allowed && tool.providerType === "paperclip_slack_chat" && session.agentId && session.runId && session.issueId
           ? await claimSlackRateLimitRetry(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId }, invocationId)
           : false;
-        const gitHubPublicationReplay = recorded.replayed &&
+        const gitHubPublicationReplay = retryCandidate &&
           tool.providerType === "paperclip_github_chat" &&
           (tool.upstreamToolName === "begin_review" ||
             (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "")) &&
@@ -14979,7 +14994,7 @@ export function createToolGatewayService(
           recorded.invocation.approvalState === "not_required" && gitHubReplayBindingMatches;
         // A keyed retry of a call whose provider task is still undelivered
         // runs again so it attaches to the task; it never sends tools/call twice.
-        retryingMcpTaskRecordId = recorded.replayed && accessDecision.allowed && !retryingSlackRateLimit && !retryingGitHubPublication
+        retryingMcpTaskRecordId = retryCandidate && accessDecision.allowed && !retryingSlackRateLimit && !retryingGitHubPublication
           && recorded.invocation.agentId === session.agentId && await mcpTasksEnabled()
           ? await mcpTaskForKeyedRetry(session.companyId, recorded.invocation, {
               connectionId: tool.connectionId ?? null, argumentsIdentity: mcpTaskArgumentsIdentity(effectiveParameters),
@@ -14990,7 +15005,7 @@ export function createToolGatewayService(
         // again: it carries the answers back, or waits again without the app.
         // An explicit key may name a different request: only the same tool
         // and arguments as the saved question round run again.
-        const retryingElicitation = recorded.replayed && accessDecision.allowed && !retryingSlackRateLimit && !retryingGitHubPublication
+        const retryingElicitation = retryCandidate && accessDecision.allowed && !retryingSlackRateLimit && !retryingGitHubPublication
           && !retryingMcpTaskRecordId && recorded.invocation.agentId === session.agentId
           // Whatever the last attempt ended with (a failed send records its
           // own error), a matching unsent round means the answer still has
