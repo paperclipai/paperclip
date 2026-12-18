@@ -2561,7 +2561,7 @@ suite("fresh-continuation fallback", () => {
 
     // Human input re-arms and clears the active limit hold so future recovery works normally.
     await db.transaction(tx =>
-      rearmLimitReachedFreshContinuationChecks(tx as unknown as Db, { companyId, issueId: issue!.id }, new Date(now.getTime() + 120_000)));
+      rearmLimitReachedFreshContinuationChecks(tx as unknown as typeof db, { companyId, issueId: issue!.id }, new Date(now.getTime() + 120_000)));
     const activeLimitHolds = await db.select().from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, companyId),
       eq(issueRecoveryActions.sourceIssueId, issue!.id),

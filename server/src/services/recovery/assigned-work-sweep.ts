@@ -800,45 +800,82 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       pace?.release();
       if (claimed.restoredTo) {
         await revertRestoredBlock(issue, claimed);
-      } else {
-        await db.update(issues).set({
-          status: "blocked",
-          executionRunId: null,
-          checkoutRunId: null,
-          blockedTransitionAt: at,
-          updatedAt: at,
-        }).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
       }
-      const fingerprint = `fresh-continuation-limit:${issue.id}:${facts.latestRun?.id ?? "none"}`;
-      const [existingLimitHold] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
-        eq(issueRecoveryActions.companyId, issue.companyId),
-        eq(issueRecoveryActions.sourceIssueId, issue.id),
-        eq(issueRecoveryActions.cause, FRESH_CONTINUATION_LIMIT_REACHED_REASON),
-        inArray(issueRecoveryActions.status, ["active", "escalated"]),
-      )).limit(1);
-      if (!existingLimitHold) {
-        await db.insert(issueRecoveryActions).values({
-          companyId: issue.companyId,
-          sourceIssueId: issue.id,
-          kind: "stranded_assigned_issue",
-          status: "active",
-          ownerType: "board",
-          returnOwnerAgentId: issue.assigneeAgentId,
-          cause: FRESH_CONTINUATION_LIMIT_REACHED_REASON,
-          fingerprint,
-          nextAction: "Automatic recovery stopped after repeated failures without progress. Review the failure and retry when ready.",
-          attemptCount: 1,
-          evidence: {
-            runId: facts.latestRun?.id ?? null,
-            [FRESH_CONTINUATION_CHECK_KEY]: {
-              kind: "person_owned",
-              reason: FRESH_CONTINUATION_LIMIT_REACHED_REASON,
-              checks: 1,
-              checkedAt: at.getTime(),
-              nextCheckAt: null,
+      const settled = await db.transaction(async tx => {
+        const [current] = await tx.select(issueColumns).from(issues)
+          .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
+        if (
+          !current
+          || current.assigneeAgentId !== issue.assigneeAgentId
+          || current.assigneeUserId
+          || current.hiddenAt
+          || (claimed.restoredTo
+            ? current.status !== "blocked"
+            : current.status !== issue.status || current.statusVersion !== issue.statusVersion)
+        ) {
+          return false;
+        }
+        const [newerOrLiveRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, issue.companyId),
+          or(
+            eq(heartbeatRuns.nativeIssueId, issue.id),
+            eq(heartbeatRuns.issueId, issue.id),
+            sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`,
+          ),
+          facts.latestRun ? sql`${heartbeatRuns.id} <> ${facts.latestRun.id}` : undefined,
+          or(
+            inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+            facts.latestRun?.finishedAt
+              ? sql`${heartbeatRuns.createdAt} > ${facts.latestRun.finishedAt.toISOString()}::timestamptz`
+              : undefined,
+          ),
+        )).limit(1);
+        if (newerOrLiveRun) return false;
+        if (!claimed.restoredTo) {
+          await tx.update(issues).set({
+            status: "blocked",
+            executionRunId: null,
+            checkoutRunId: null,
+            blockedTransitionAt: at,
+            updatedAt: at,
+          }).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
+        }
+        const fingerprint = `fresh-continuation-limit:${issue.id}:${facts.latestRun?.id ?? "none"}`;
+        const [existingLimitHold] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+          eq(issueRecoveryActions.companyId, issue.companyId),
+          eq(issueRecoveryActions.sourceIssueId, issue.id),
+          eq(issueRecoveryActions.cause, FRESH_CONTINUATION_LIMIT_REACHED_REASON),
+          inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        )).limit(1);
+        if (!existingLimitHold) {
+          await tx.insert(issueRecoveryActions).values({
+            companyId: issue.companyId,
+            sourceIssueId: issue.id,
+            kind: "stranded_assigned_issue",
+            status: "active",
+            ownerType: "board",
+            returnOwnerAgentId: issue.assigneeAgentId,
+            cause: FRESH_CONTINUATION_LIMIT_REACHED_REASON,
+            fingerprint,
+            nextAction: "Automatic recovery stopped after repeated failures without progress. Review the failure and retry when ready.",
+            attemptCount: 1,
+            evidence: {
+              runId: facts.latestRun?.id ?? null,
+              [FRESH_CONTINUATION_CHECK_KEY]: {
+                kind: "person_owned",
+                reason: FRESH_CONTINUATION_LIMIT_REACHED_REASON,
+                checks: 1,
+                checkedAt: at.getTime(),
+                nextCheckAt: null,
+              },
             },
-          },
-        });
+          });
+        }
+        return true;
+      });
+      if (!settled) {
+        await settleContinuationActivity(claimed, claimed.reason, "not_started", { waitingFor: "task_changed" });
+        return { verdict: claimed.verdict, outcome: "changed", retryAt: null };
       }
       await settleContinuationActivity(claimed, claimed.reason, "not_started", { waitingFor: fresh.reason });
       return { verdict: claimed.verdict, outcome: "left_to_hold_owner", retryAt: null };
