@@ -338,11 +338,13 @@ const support = await getEmbeddedPostgresTestSupport();
     });
     const [tool] = await f.resolve([initial!.catalogEntryId!]);
     expect(tool!.description).toContain("Requires human approval");
+    const [entry] = await db.select().from(toolCatalogEntries).where(eq(toolCatalogEntries.id, initial!.catalogEntryId!));
     const before = executeCalls();
-    await expect(f.gateway.executeTool({
+    const original = {
       sessionToken: f.binding.sessionToken, parameters: {}, idempotencyKey: randomUUID(),
       runTarget: { ...f.binding, ref: tool!.ref },
-    })).rejects.toMatchObject({ reasonCode: "approval_required" });
+    };
+    await expect(f.gateway.executeTool(original)).rejects.toMatchObject({ reasonCode: "approval_required" });
     const [request] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, f.binding.companyId));
     await db.update(toolCatalogEntries).set({ versionHash: "changed" }).where(eq(toolCatalogEntries.id, initial!.catalogEntryId!));
     const [fresh] = await f.resolve([initial!.catalogEntryId!]);
@@ -351,6 +353,18 @@ const support = await getEmbeddedPostgresTestSupport();
     await expect(f.gateway.executeTool({ ...retry, approvedActionRequestId: request!.id }))
       .rejects.toMatchObject({ reasonCode: "action_tool_mismatch" });
     expect(executeCalls()).toBe(before);
+    await db.update(toolCatalogEntries).set({ versionHash: entry!.versionHash }).where(eq(toolCatalogEntries.id, initial!.catalogEntryId!));
+    await db.update(issueThreadInteractions).set({ status: "accepted", resolvedByUserId: "board-user", resolvedAt: new Date() })
+      .where(eq(issueThreadInteractions.id, request!.interactionId!));
+    await f.gateway.executeTool({ ...original, approvedActionRequestId: request!.id });
+    await db.update(toolCatalogEntries).set({ versionHash: "changed" }).where(eq(toolCatalogEntries.id, initial!.catalogEntryId!));
+    await expect(f.gateway.executeTool({ ...retry, idempotencyKey: original.idempotencyKey }))
+      .rejects.toMatchObject({ reasonCode: "tool_definition_changed" });
+    await expect(f.gateway.executeTool({ ...retry, idempotencyKey: randomUUID() }))
+      .rejects.toMatchObject({ reasonCode: "approval_required" });
+    const requests = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, f.binding.companyId));
+    expect(requests.map(row => row.status).sort()).toEqual(["executed", "pending"]);
+    expect(executeCalls()).toBe(before + 1);
   });
 
   it.each([

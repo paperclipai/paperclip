@@ -12309,6 +12309,7 @@ export function createToolGatewayService(
 
   async function replayMatchingAgentAction(input: {
     runDigest?: string;
+    idempotencyKey?: string | null;
     session: ToolGatewaySession;
     toolName: string;
     argumentsHash: string;
@@ -12318,6 +12319,9 @@ export function createToolGatewayService(
     if (!match) return null;
     const { actionRequest, invocation } = match;
     if (input.runDigest && invocation.policyExplanation?.runOperationDigest !== input.runDigest) {
+      const newRequest = input.session.runId !== invocation.runId ||
+        (input.idempotencyKey && input.idempotencyKey !== invocation.idempotencyKey);
+      if (actionRequest.status === "executed" && newRequest) return null;
       throw new ToolGatewayHttpError(409, "This action changed since the previous request", "tool_definition_changed");
     }
     if (actionRequest.status === "failed") {
@@ -14580,6 +14584,7 @@ export function createToolGatewayService(
       if (!input.approvedActionRequestId) {
         const replay = await replayMatchingAgentAction({
           runDigest,
+          idempotencyKey: input.idempotencyKey,
           session,
           toolName: tool.name,
           argumentsHash: readHash ?? toolRequestIdentityHash(requestedParameters, options.toolActionSigningSecret),
