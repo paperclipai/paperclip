@@ -768,13 +768,13 @@ export class CodexHarnessSession
     }
   }
 
-  reconcile(): Promise<Record<string, unknown>> {
-    const reconciled = this.#reconcile();
+  reconcile(options?: { signal?: AbortSignal }): Promise<Record<string, unknown>> {
+    const reconciled = this.#reconcile(options?.signal);
     this.recoveryReconciled = reconciled.then(() => undefined, () => undefined);
     return reconciled;
   }
 
-  async #reconcile(): Promise<Record<string, unknown>> {
+  async #reconcile(signal?: AbortSignal): Promise<Record<string, unknown>> {
     this.assertProtocolIntegrity();
     this.requireCapability("reconciliation");
     const duringRead = watchTurnChanges(this);
@@ -795,6 +795,9 @@ export class CodexHarnessSession
       );
     }
     let turns = await readCodexTurnMetadata(this.transport, this.opened.threadId);
+    const retrySignal = signal
+      ? AbortSignal.any([this.#reconcileRetryAbort.signal, signal])
+      : this.#reconcileRetryAbort.signal;
     for (const delayMs of MISSING_TURN_RECONCILE_RETRY_DELAYS_MS) {
       const pendingTurnId = this.activeTurnId;
       if (
@@ -802,15 +805,17 @@ export class CodexHarnessSession
         duringRead.started(pendingTurnId) ||
         (this.result !== null && this.resultTurnId === pendingTurnId) ||
         turns.some((turn) => text(turn.id) === pendingTurnId) ||
-        this.#reconcileRetryAbort.signal.aborted
+        retrySignal.aborted
       ) {
         break;
       }
       try {
-        await delay(delayMs, undefined, { signal: this.#reconcileRetryAbort.signal });
+        await delay(delayMs, undefined, { signal: retrySignal });
       } catch {
+        if (signal?.aborted) signal.throwIfAborted();
         break;
       }
+      if (signal?.aborted) signal.throwIfAborted();
       this.assertProtocolIntegrity();
       const currentTurnId = this.activeTurnId;
       if (
@@ -821,6 +826,7 @@ export class CodexHarnessSession
         break;
       }
       turns = await readCodexTurnMetadata(this.transport, this.opened.threadId);
+      if (signal?.aborted) signal.throwIfAborted();
       this.assertProtocolIntegrity();
     }
     thread.turns = turns;

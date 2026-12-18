@@ -1943,4 +1943,39 @@ describe("Codex app-server Codex driver", () => {
     expect(turnListCalls).toBe(5);
   });
 
+  it("cancels the missing-turn reconcile retry wait immediately when recovery is aborted", async () => {
+    const first = new FakeCodexTransport();
+    const second = new FakeCodexTransport();
+    const driver = makeDriver([first, second]);
+    const original = await driver.openSession({
+      runId: "run-reconcile-abort-retry",
+      normalizedSessionId: "session-reconcile-abort-retry",
+      workingDirectory: WORKSPACE,
+    });
+    await original.startTurn({ message: { role: "user", text: "Finish the task." } });
+    const checkpoint = await original.snapshot();
+    await original.close({ reason: "controller disconnected before cancel" });
+
+    const abortController = new AbortController();
+    const abortReason = new Error("recovery cancelled during reconcile retry");
+    let turnListCalls = 0;
+    const baseRequest = second.request.bind(second);
+    vi.spyOn(second, "request").mockImplementation(async (method, params) => {
+      if (method === "thread/turns/list") {
+        turnListCalls += 1;
+        if (turnListCalls === 2) {
+          setTimeout(() => abortController.abort(abortReason), 10);
+        }
+        return { data: [], nextCursor: null };
+      }
+      return baseRequest(method, params);
+    });
+
+    await expect(driver.recoverSession!(checkpoint, { signal: abortController.signal }))
+      .rejects.toThrow("recovery cancelled during reconcile retry");
+    // Wait past the first retry backoff (100ms) and verify no stray read ran after abort.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(turnListCalls).toBe(2);
+  });
+
 });

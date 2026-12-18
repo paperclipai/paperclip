@@ -864,7 +864,7 @@ export class CodexAppServerDriver implements HarnessDriver {
         recoveredActiveTurnId !== null ||
         reconcileUncheckpointedDispositionTurn
       ) {
-        await cancellation.wait(session.reconcile?.() ?? Promise.resolve({}));
+        await cancellation.wait(session.reconcile({ signal: options.signal }));
       }
       return {
         recovered: true,
