@@ -1269,6 +1269,91 @@ describe("issue execution policy routes", () => {
     expect(mockIssueService.update).not.toHaveBeenCalled();
   });
 
+  it("keeps a human approval stage pending and sends the follow-up question to the selected agent", async () => {
+    const policy = normalizeIssueExecutionPolicy({
+      stages: [
+        {
+          id: "22222222-2222-4222-8222-222222222222",
+          type: "approval",
+          participants: [{ type: "user", userId: "local-board" }],
+        },
+      ],
+    })!;
+    const issue = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      companyId: "company-1",
+      status: "in_review",
+      assigneeAgentId: null,
+      assigneeUserId: "local-board",
+      createdByUserId: "local-board",
+      identifier: "PAP-1012",
+      title: "Question during approval",
+      executionPolicy: policy,
+      executionState: {
+        status: "pending",
+        currentStageId: "22222222-2222-4222-8222-222222222222",
+        currentStageIndex: 0,
+        currentStageType: "approval",
+        currentParticipant: { type: "user", userId: "local-board" },
+        returnAssignee: { type: "agent", agentId: "44444444-4444-4444-8444-444444444444" },
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    };
+    const comment = {
+      id: "77777777-7777-4777-8777-777777777777",
+      issueId: issue.id,
+      companyId: "company-1",
+      body: "What changed, and what am I approving?",
+      createdAt: new Date(),
+    };
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...issue,
+      ...patch,
+      updatedAt: new Date(),
+    }));
+    mockIssueService.addComment.mockResolvedValue(comment);
+
+    const res = await request(await createApp())
+      .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+      .send({
+        comment: comment.body,
+        assigneeAgentId: "33333333-3333-4333-8333-333333333333",
+        assigneeUserId: null,
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const updatePatch = mockIssueService.update.mock.calls[0]?.[1] as Record<string, unknown>;
+    expect(updatePatch.status).toBe("in_review");
+    expect(updatePatch.assigneeAgentId).toBeNull();
+    expect(updatePatch.assigneeUserId).toBe("local-board");
+    expect(updatePatch.executionState).toMatchObject({
+      status: "pending",
+      currentStageId: "22222222-2222-4222-8222-222222222222",
+      currentStageType: "approval",
+      currentParticipant: { type: "user", userId: "local-board" },
+      returnAssignee: { type: "agent", agentId: "44444444-4444-4444-8444-444444444444" },
+    });
+    expect(mockIssueService.addComment).toHaveBeenCalledWith(
+      issue.id,
+      comment.body,
+      expect.objectContaining({ userId: "local-board" }),
+      expect.anything(),
+      expect.anything(),
+    );
+    await vi.waitFor(() => {
+      expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
+        "33333333-3333-4333-8333-333333333333",
+        expect.objectContaining({
+          reason: "issue_commented",
+          payload: expect.objectContaining({ issueId: issue.id, commentId: comment.id }),
+        }),
+      );
+    });
+  });
+
   it("dissolves the review when a board user reassigns an in_review task to a non-participant", async () => {
     const policy = normalizeIssueExecutionPolicy({
       stages: [
