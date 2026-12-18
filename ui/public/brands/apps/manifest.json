@@ -1743,6 +1743,12 @@
       "localAsset": "/brands/apps/softr.png"
     },
     {
+      "slug": "soldy",
+      "provider": "Soldy",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/soldy.png"
+    },
+    {
       "slug": "speko",
       "provider": "Speko",
       "catalogVisible": true,

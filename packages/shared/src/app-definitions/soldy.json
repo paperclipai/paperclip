@@ -1,0 +1,108 @@
+{
+  "schemaVersion": 1,
+  "slug": "soldy",
+  "name": "Soldy",
+  "description": "Browse product ad templates, estimate generation costs, and create images or videos in your Soldy workspace.",
+  "categories": [
+    "content"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/soldy.png"
+  },
+  "urlPatterns": [
+    "https://mcp.soldy.ai/mcp"
+  ],
+  "docsUrl": "https://soldy.ai/mcp",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Soldy",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Connect a single Soldy workspace through browser sign-in.",
+      "defaults": {
+        "serverUrl": "https://mcp.soldy.ai/mcp",
+        "scopesHint": [
+          "soldy:workspace",
+          "offline_access"
+        ]
+      },
+      "guidanceMd": "Sign in to Soldy and approve the workspace your agents should use. Limit access to the intended agents and verify the workspace with get_workspaces. Reconnect to change workspaces.",
+      "warnings": [
+        "This connection can upload media, save products and avatars, spend workspace credits on generation and delete completed Quick tasks. Set write and destructive actions to Ask first before granting agent access."
+      ],
+      "consoleLinks": {
+        "docs": "https://soldy.ai/mcp"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Browse materials and templates, request quotes, save assets, submit paid jobs and check results."
+      }
+    }
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-17",
+    "sourceUrl": "https://github.com/solgers/soldy-mcp/tree/main/server/tools",
+    "read": [
+      "get_avatars",
+      "get_hook_presets",
+      "get_marketing_quote",
+      "get_marketing_templates",
+      "get_quick_models",
+      "get_quick_quote",
+      "get_quick_tasks",
+      "get_recast_quote",
+      "get_recast_reference",
+      "get_recast_showcase_page",
+      "get_recast_templates",
+      "get_studio_generation_status",
+      "get_studio_materials",
+      "get_workspaces",
+      "load_skill",
+      "open_hook_presets",
+      "open_marketing_presets",
+      "open_marketing_result",
+      "open_marketing_studio",
+      "open_quick_result",
+      "open_recast_result",
+      "open_recast_showcases",
+      "open_recast_studio",
+      "parse_product_url"
+    ],
+    "write": [
+      "create_avatar",
+      "create_product",
+      "upload_complete",
+      "upload_material",
+      "upload_recast_video",
+      "upload_studio_material",
+      "upload_ticket"
+    ],
+    "destructive": [
+      "create_image",
+      "create_marketing_video",
+      "create_recast_video",
+      "create_video",
+      "delete_quick_task",
+      "finalize_quick_draft",
+      "retry_quick_task"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "soldy-default-v1",
+    "version": 1,
+    "text": "Use Soldy for requested product ads, reference video remakes and image or video generation. Start with load_skill and verify the approved workspace with get_workspaces. Use text tools if the client cannot render Studio cards. Show the plan and credit estimate and wait for explicit approval of this configuration before paid generation. Check existing task status before retrying. Ask before uploading files or deleting tasks."
+  }
+}

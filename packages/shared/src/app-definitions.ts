@@ -32,6 +32,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "dreamdata",
   "okara",
   "spreadjam",
+  "soldy",
   "google-sheets",
   "context7",
   "shopify",
@@ -577,7 +578,14 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
   // credits, publish live apps, and execute arbitrary SQL against Lovable Cloud
   // databases. Start write and destructive actions on Ask first on new
   // connections while keeping read actions immediately usable.
-  if (app.slug === "spreadjam" || app.slug === "okara" || app.slug === "kitful" || app.slug === "lovable") {
+  // Soldy generation spends workspace credits and completed Quick tasks can be deleted.
+  if (
+    app.slug === "spreadjam" ||
+    app.slug === "okara" ||
+    app.slug === "kitful" ||
+    app.slug === "lovable" ||
+    app.slug === "soldy"
+  ) {
     return {
       access: "all_agents",
       askFirstRiskLevels: ["write", "destructive"],

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { reviewedToolRisk } from "./plugin-apps.js";
 import { APP_DEFINITIONS } from "./app-definitions.generated.js";
 import { connectionMethodDefSchema } from "./validators/app-definition.js";
 import {
@@ -867,6 +868,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "okara" ||
           app.slug === "kitful" ||
           app.slug === "lovable" ||
+          app.slug === "soldy" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
           expect(recommendedDefaultsForApp(app, method.key)).toEqual({
@@ -970,7 +972,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(317);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(318);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1472,6 +1474,29 @@ describe("AppDefinition catalog", () => {
       access: "all_agents",
       askFirstRiskLevels: ["write", "destructive"],
     });
+  });
+  it("restricts the Soldy connector to one workspace and reviews credit-spending actions", () => {
+    const app = getAppDefinitionForUrl("https://mcp.soldy.ai/mcp")!;
+    expect(app.slug).toBe("soldy");
+    expect(APP_STORE_DEFINITIONS.some(({ slug }) => slug === app.slug)).toBe(true);
+    expect(app.methods).toHaveLength(1);
+    expect(app.methods[0]).toMatchObject({
+      key: "mcp-oauth", auth: "oauth", transport: "mcp_remote", ownershipModes: ["dcr"],
+      grantKinds: ["user"], riskTier: "S4",
+      defaults: { serverUrl: "https://mcp.soldy.ai/mcp", scopesHint: ["soldy:workspace", "offline_access"] },
+    });
+    expect(app.reviewedTools?.read).toContain("get_workspaces");
+    expect(app.reviewedTools?.read).toContain("get_quick_quote");
+    expect(app.reviewedTools?.write).toContain("upload_ticket");
+    expect(app.reviewedTools?.destructive).toEqual([
+      "create_image", "create_marketing_video", "create_recast_video", "create_video", "delete_quick_task",
+      "finalize_quick_draft", "retry_quick_task",
+    ]);
+    expect(app.reviewedTools?.quarantineNewEntries).toBe(true);
+    const review = app.reviewedTools!;
+    expect(reviewedToolRisk(review, { name: "create_image", annotations: { readOnlyHint: true } })).toBe("destructive");
+    expect(reviewedToolRisk(review, { name: "new_action", annotations: { readOnlyHint: true } })).toBe("write");
+    expect(recommendedDefaultsForApp(app, "mcp-oauth").askFirstRiskLevels).toEqual(["write", "destructive"]);
   });
   it("connects Gauge's hosted server with browser sign-in or an organization API key", () => {
     const gauge = APP_DEFINITIONS.find((app) => app.slug === "gauge")!;
