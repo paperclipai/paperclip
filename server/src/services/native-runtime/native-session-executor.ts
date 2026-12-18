@@ -1430,8 +1430,11 @@ function forgetUnretiredOwnerOnOtherSandbox(scope: string, entry: WarmNativeSess
 async function detachReleasedWarmNativeSession(entry: WarmNativeSession) {
   entry.controllerDetachedForRestart = true;
   if (!entry.session.detachControllerForRestart) throw new Error("native_session_released_detach_unavailable");
-  await entry.session.detachControllerForRestart();
-  await entry.githubAccess?.stop({ preserveLaunchers: true });
+  try {
+    await entry.session.detachControllerForRestart();
+  } finally {
+    await entry.githubAccess?.stop({ preserveLaunchers: true });
+  }
 }
 
 async function detachEndedSandboxWarmInBackground(
@@ -1441,8 +1444,11 @@ async function detachEndedSandboxWarmInBackground(
 ): Promise<void> {
   try {
     if (entry.session.detachControllerForRestart) {
-      await detachReleasedWarmNativeSession(entry);
-      await entry.instructionWorkingCopy?.retirementFailed?.().catch(() => undefined);
+      try {
+        await detachReleasedWarmNativeSession(entry);
+      } finally {
+        await entry.instructionWorkingCopy?.retirementFailed?.().catch(() => undefined);
+      }
     } else {
       await closeWarmNativeSession(entry, reason, {
         ...(options?.preserveInstructionsForRunId

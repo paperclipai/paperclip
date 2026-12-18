@@ -10,6 +10,7 @@ import {
 import * as completionFeedback from "./native-completion-feedback.js";
 import * as controllerRecovery from "./native-controller-recovery.js";
 import * as currentWakeComments from "./current-wake-comments.js";
+import * as nativeGitHubAccess from "./native-github-access.js";
 import * as usageDelivery from "./native-usage-delivery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 
@@ -649,6 +650,146 @@ describe("post-claim warm retirement and span attribution", () => {
       expect(arrivedCount).toBe(2);
       expect(recordedSpans).toContain("native.controller.wake_binding");
       expect(recordedSpans).toContain("native.controller.usage_delivery");
+    } finally {
+      await closeWarmNativeSessionsForEnvironment({ environmentId: envId, reason: "test cleanup" }).catch(() => undefined);
+    }
+  });
+
+  it("still stops GitHub broker and records instruction retirementFailed when background detachControllerForRestart rejects", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "paperclip-post-claim-ws-"));
+    tempDirs.push(cwd);
+    const issueId = "00000000-0000-4000-8000-000000000105";
+    const envId = "env-ended-sandbox-detach-reject";
+    const first = makeWarmExecution(cwd, "run-detach-reject-1", issueId);
+    const next = makeWarmExecution(cwd, "run-detach-reject-2", issueId);
+    const controller = await currentNativeControllerIdentity();
+
+    let resolveGithubStop!: () => void;
+    const githubStopped = new Promise<void>((resolve) => {
+      resolveGithubStop = resolve;
+    });
+    const githubStop = vi.fn(async () => {
+      resolveGithubStop();
+    });
+    vi.spyOn(nativeGitHubAccess, "createNativeGitHubAccess").mockResolvedValue({
+      env: {},
+      ready: true,
+      duplexRequested: false,
+      activate: () => () => undefined,
+      stop: githubStop,
+    } as never);
+
+    let resolveRetirementFailed!: () => void;
+    const retirementFailedDone = new Promise<void>((resolve) => {
+      resolveRetirementFailed = resolve;
+    });
+    const retirementFailed = vi.fn(async () => {
+      resolveRetirementFailed();
+    });
+
+    const detachControllerForRestart = vi.fn(async () => {
+      throw new Error("Controller journal drain timed out");
+    });
+    const nextClose = vi.fn(async () => undefined);
+
+    mockState.execute
+      .mockImplementationOnce(async (options) => {
+        await options.onSession?.({ close: vi.fn(async () => undefined), detachControllerForRestart });
+        return makeSuccessResult(first);
+      })
+      .mockImplementationOnce(async (options) => {
+        await options.onSession?.({ close: nextClose });
+        return makeSuccessResult(next);
+      });
+
+    try {
+      await executePaperclipNativeSession({
+        db: makeFakeDb(first),
+        execution: first,
+        runnerInstanceId: "runner-a",
+        useRunnerd: true,
+        managedGitHub: true,
+        backend: { kind: "test-backend" } as never,
+        instructionWorkingCopy: {
+          runId: first.binding.runId,
+          hasChanges: async () => false,
+          collectStopped: vi.fn(async () => undefined),
+          retirementFailed,
+        } as never,
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          environmentId: envId,
+          leaseId: "lease-a",
+          remoteCwd: cwd,
+          runner: { execute: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false })) },
+          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "sandbox-a" },
+        } as never,
+      });
+
+      const result = await executePaperclipNativeSession({
+        db: makeFakeDb(next, {
+          priorLease: {
+            id: "lease-a",
+            companyId: first.binding.companyId,
+            heartbeatRunId: first.binding.runId,
+            status: "released",
+            releasedAt: new Date(),
+            cleanupStatus: "success",
+            provider: "daytona",
+            providerLeaseId: "sandbox-a",
+            metadata: { driver: "daytona" },
+          },
+          committedPrior: {
+            run: {
+              id: first.binding.runId,
+              companyId: first.binding.companyId,
+              agentId: first.binding.agentId,
+              nativeIssueId: first.binding.issueId,
+              runtimeMode: "native",
+              status: "succeeded",
+              resultJson: null,
+              runnerProfileJson: { nativeExecutionInput: first },
+              processPid: null,
+              processGroupId: null,
+              processStartedAt: null,
+            },
+            owner: {
+              runId: first.binding.runId,
+              companyId: first.binding.companyId,
+              issueId: first.binding.issueId,
+              phase: "committed",
+              resultId: "res-1",
+              failureCode: null,
+              leaseOwner: null,
+              recoveryState: null,
+              controllerPid: controller.pid,
+              controllerProcessStartedAt: controller.processStartedAt,
+              controllerBootId: controller.bootId,
+            },
+          },
+          priorRunStatus: "succeeded",
+        }),
+        execution: next,
+        runnerInstanceId: "runner-b",
+        useRunnerd: true,
+        backend: { kind: "test-backend" } as never,
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          environmentId: envId,
+          leaseId: "lease-b",
+          remoteCwd: cwd,
+          runner: { execute: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false })) },
+          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "sandbox-b" },
+        } as never,
+      });
+
+      expect(result.exitCode).toBe(0);
+      await Promise.all([githubStopped, retirementFailedDone]);
+      expect(detachControllerForRestart).toHaveBeenCalledTimes(1);
+      expect(githubStop).toHaveBeenCalledWith({ preserveLaunchers: true });
+      expect(retirementFailed).toHaveBeenCalledTimes(1);
     } finally {
       await closeWarmNativeSessionsForEnvironment({ environmentId: envId, reason: "test cleanup" }).catch(() => undefined);
     }
