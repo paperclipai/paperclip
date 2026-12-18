@@ -811,5 +811,72 @@ describe("task navigation prefetch", () => {
         client.clear();
       }
     });
+
+    it("falls through to fresh getCore when core is invalidated while a joined detail fetch is pending", async () => {
+      vi.clearAllMocks();
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const olderDetail = createIssue({ id: "issue-inv-mid-1", identifier: "TSK-608", title: "Pre-invalidation detail" });
+      const freshCore = createIssue({ id: "issue-inv-mid-1", identifier: "TSK-608", title: "Post-invalidation core" });
+      const coreKey = [...queryKeys.issues.detail(olderDetail.id), "core"] as const;
+      client.setQueryData(coreKey, createIssue({ id: olderDetail.id, identifier: olderDetail.identifier, title: "Old core" }), {
+        updatedAt: 1,
+      });
+      let resolveDetail!: (value: Issue) => void;
+      vi.mocked(issuesApi.get).mockImplementationOnce(
+        () => new Promise((resolve) => {
+          resolveDetail = resolve;
+        }),
+      );
+      vi.mocked(issuesApi.getCore).mockResolvedValueOnce(freshCore);
+
+      try {
+        const detailPromise = fetchIssueDetail(client, olderDetail.id);
+        const corePromise = client.fetchQuery(getIssueCoreQueryOptions(client, olderDetail.id));
+
+        await client.invalidateQueries({ queryKey: coreKey, refetchType: "none" });
+        resolveDetail(olderDetail);
+
+        await detailPromise;
+        const result = await corePromise;
+        expect(issuesApi.getCore).toHaveBeenCalledTimes(1);
+        expect(result).toEqual(freshCore);
+      } finally {
+        client.clear();
+      }
+    });
+
+    it("does not overwrite a mid-flight core update with the fallback alias branch after awaiting in-flight detail", async () => {
+      vi.clearAllMocks();
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const detail = createIssue({ id: "issue-alias-mid-1", identifier: "TSK-609", title: "Older detail" });
+      const aliasCore = createIssue({ id: "issue-alias-mid-1", identifier: "TSK-609", title: "Alias core" });
+      const liveCore = createIssue({ id: "issue-alias-mid-1", identifier: "TSK-609", title: "Live core update" });
+      const freshCore = createIssue({ id: "issue-alias-mid-1", identifier: "TSK-609", title: "Fresh server core" });
+      const idCoreKey = [...queryKeys.issues.detail(detail.id), "core"] as const;
+      const identCoreKey = [...queryKeys.issues.detail(detail.identifier!), "core"] as const;
+      client.setQueryData(identCoreKey, aliasCore, { updatedAt: Date.now() });
+      let resolveDetail!: (value: Issue) => void;
+      vi.mocked(issuesApi.get).mockImplementationOnce(
+        () => new Promise((resolve) => {
+          resolveDetail = resolve;
+        }),
+      );
+      vi.mocked(issuesApi.getCore).mockResolvedValueOnce(freshCore);
+
+      try {
+        const detailPromise = fetchIssueDetail(client, detail.id);
+        const corePromise = client.fetchQuery(getIssueCoreQueryOptions(client, detail.id));
+
+        client.setQueryData(idCoreKey, liveCore, { updatedAt: Date.now() + 5_000 });
+        resolveDetail(detail);
+
+        await detailPromise;
+        const result = await corePromise;
+        expect(issuesApi.getCore).toHaveBeenCalledTimes(1);
+        expect(result).toEqual(freshCore);
+      } finally {
+        client.clear();
+      }
+    });
   });
 });

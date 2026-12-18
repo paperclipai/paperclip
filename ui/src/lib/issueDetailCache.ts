@@ -290,10 +290,10 @@ export function getIssueCoreQueryOptions(queryClient: QueryClient, issueRef: str
         seedIssueDetailProjections(queryClient, freshDetail.issue, issueRef, freshDetail.updatedAt);
         return freshDetail.issue;
       }
-      const coreState = queryClient.getQueryState<Issue>(key);
-      const coreHasLiveSnapshot =
+      let coreState = queryClient.getQueryState<Issue>(key);
+      let coreHasLiveSnapshot =
         coreState?.data !== undefined && !isRestoredSavedRead(queryClient, key);
-      const coreUpdatedAt = coreHasLiveSnapshot ? coreState.dataUpdatedAt : 0;
+      const coreUpdatedAt = coreHasLiveSnapshot ? coreState!.dataUpdatedAt : 0;
       const inFlightDetail = findInFlightIssueDetail(queryClient, issueRef);
       if (
         inFlightDetail &&
@@ -303,18 +303,21 @@ export function getIssueCoreQueryOptions(queryClient: QueryClient, issueRef: str
         try {
           const detail = await awaitWithSignal(inFlightDetail.promise, signal);
           if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
-          const latestCoreState = queryClient.getQueryState<Issue>(key);
-          const latestCoreHasLiveSnapshot =
-            latestCoreState?.data !== undefined && !isRestoredSavedRead(queryClient, key);
+          coreState = queryClient.getQueryState<Issue>(key);
+          coreHasLiveSnapshot =
+            coreState?.data !== undefined && !isRestoredSavedRead(queryClient, key);
           const detailStillCurrent =
-            (!latestCoreState?.isInvalidated || inFlightDetail.startedAt > (latestCoreState?.dataUpdatedAt ?? 0)) &&
-            (!latestCoreHasLiveSnapshot || inFlightDetail.startedAt >= latestCoreState.dataUpdatedAt);
+            !coreState?.isInvalidated &&
+            (!coreHasLiveSnapshot || inFlightDetail.startedAt >= coreState!.dataUpdatedAt);
           if (detailStillCurrent) {
             seedIssueDetailProjections(queryClient, detail, issueRef, inFlightDetail.startedAt);
             return detail;
           }
         } catch (error) {
           if (signal.aborted || !isAbortError(error) || !isQueryOwnerCurrent(queryClient, owner)) throw error;
+          coreState = queryClient.getQueryState<Issue>(key);
+          coreHasLiveSnapshot =
+            coreState?.data !== undefined && !isRestoredSavedRead(queryClient, key);
         }
       }
       if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
