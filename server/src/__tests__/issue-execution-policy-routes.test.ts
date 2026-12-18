@@ -1329,6 +1329,7 @@ describe("issue execution policy routes", () => {
     expect(updatePatch.status).toBe("in_review");
     expect(updatePatch.assigneeAgentId).toBeNull();
     expect(updatePatch.assigneeUserId).toBe("local-board");
+    expect(updatePatch.expectedExecutionStageId).toBe("22222222-2222-4222-8222-222222222222");
     expect(updatePatch.executionState).toMatchObject({
       status: "pending",
       currentStageId: "22222222-2222-4222-8222-222222222222",
@@ -1349,9 +1350,146 @@ describe("issue execution policy routes", () => {
         expect.objectContaining({
           reason: "issue_commented",
           payload: expect.objectContaining({ issueId: issue.id, commentId: comment.id }),
+          contextSnapshot: expect.objectContaining({
+            executionStageFollowUpAgentId: "33333333-3333-4333-8333-333333333333",
+          }),
         }),
       );
     });
+  });
+
+  it("fences a follow-up question to the captured pending stage before the write lock", async () => {
+    const stageId = "22222222-2222-4222-8222-222222222222";
+    const attemptId = "44444444-4444-4444-8444-444444444444";
+    const policy = normalizeIssueExecutionPolicy({
+      stages: [
+        {
+          id: stageId,
+          type: "approval",
+          participants: [{ type: "user", userId: "local-board" }],
+        },
+      ],
+    })!;
+    const issue = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      companyId: "company-1",
+      status: "in_review",
+      assigneeAgentId: null,
+      assigneeUserId: "local-board",
+      createdByUserId: "local-board",
+      identifier: "PAP-1013",
+      title: "Question racing an approval",
+      executionPolicy: policy,
+      executionState: {
+        status: "pending",
+        currentStageId: stageId,
+        currentStageAttemptId: attemptId,
+        currentStageIndex: 0,
+        currentStageType: "approval",
+        currentParticipant: { type: "user", userId: "local-board" },
+        returnAssignee: { type: "agent", agentId: "44444444-4444-4444-8444-444444444444" },
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    };
+    mockIssueService.getById.mockResolvedValue(issue);
+    const { conflict } = await import("../errors.js");
+    mockIssueService.update.mockRejectedValue(
+      conflict("This review or approval stage has changed. Refresh the task to see its current state.", {
+        code: "execution_stage_changed",
+      }),
+    );
+
+    const res = await request(await createApp())
+      .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+      .send({
+        comment: "What changed, and what am I approving?",
+        assigneeAgentId: "33333333-3333-4333-8333-333333333333",
+        assigneeUserId: null,
+      });
+
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe("execution_stage_changed");
+    expect(mockIssueService.update.mock.calls[0]?.[1]).toMatchObject({
+      expectedExecutionStageId: stageId,
+      expectedExecutionStageAttemptId: attemptId,
+    });
+    expect(mockIssueService.addComment).not.toHaveBeenCalled();
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+  });
+
+  it("denies a follow-up wake to an assignment-protected agent without writing or queueing a wake", async () => {
+    const protectedAgentId = "33333333-3333-4333-8333-333333333333";
+    const policy = normalizeIssueExecutionPolicy({
+      stages: [
+        {
+          id: "22222222-2222-4222-8222-222222222222",
+          type: "approval",
+          participants: [{ type: "user", userId: "local-board" }],
+        },
+      ],
+    })!;
+    const issue = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      companyId: "company-1",
+      status: "in_review",
+      assigneeAgentId: null,
+      assigneeUserId: "local-board",
+      createdByUserId: "local-board",
+      identifier: "PAP-1014",
+      title: "Question to protected agent",
+      executionPolicy: policy,
+      executionState: {
+        status: "pending",
+        currentStageId: "22222222-2222-4222-8222-222222222222",
+        currentStageIndex: 0,
+        currentStageType: "approval",
+        currentParticipant: { type: "user", userId: "local-board" },
+        returnAssignee: { type: "agent", agentId: "44444444-4444-4444-8444-444444444444" },
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    };
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockAccessService.decide.mockImplementation(async (input: {
+      action?: string;
+      resource?: { assigneeAgentId?: string | null };
+    }) => {
+      if (input.action === "tasks:assign" && input.resource?.assigneeAgentId === protectedAgentId) {
+        return {
+          allowed: false,
+          action: input.action,
+          reason: "agent_assignment_protected",
+          explanation: "Agent assignment is blocked by protected-agent policy.",
+        };
+      }
+      return {
+        allowed: true,
+        action: input.action,
+        reason: "allow_explicit_grant",
+        explanation: "Allowed by test grant.",
+      };
+    });
+
+    const res = await request(await createApp())
+      .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+      .send({
+        comment: "Can you answer this?",
+        assigneeAgentId: protectedAgentId,
+        assigneeUserId: null,
+      });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toBe("Agent assignment is blocked by protected-agent policy.");
+    expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+      action: "tasks:assign",
+      resource: expect.objectContaining({ assigneeAgentId: protectedAgentId }),
+    }));
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+    expect(mockIssueService.addComment).not.toHaveBeenCalled();
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
   });
 
   it("dissolves the review when a board user reassigns an in_review task to a non-participant", async () => {

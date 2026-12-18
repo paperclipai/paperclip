@@ -75,7 +75,7 @@ import {
 } from "../../../lib/queued-comment-context.js";
 import { CHAT_CONVERSATION_ID_KEY, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { deferredWakeHoldsNoOtherConversation, otherConversationCommentIds, splitOtherConversationMessages } from "./chat-conversation-batch.js";
-import { hasInteractionContinuationWakeContext } from "../domain/context.js";
+import { hasExecutionStageFollowUpWakeContext, hasInteractionContinuationWakeContext } from "../domain/context.js";
 import { decidePreDrain, type PreDrainFacts } from "../domain/policy.js";
 import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
@@ -228,6 +228,7 @@ function toDeferredWakeCandidate(row: typeof agentWakeupRequests.$inferSelect): 
   const preservesIndependentContinuation =
     hasInteractionContinuationWakeContext(deferredContextSeed) ||
     deferredContextSeed.resumeIntent === true ||
+    hasExecutionStageFollowUpWakeContext(deferredContextSeed, row.agentId) ||
     !queuedWakeIsCommentOnly;
 
   return {

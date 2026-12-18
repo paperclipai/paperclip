@@ -310,6 +310,79 @@ describe("releaseIssueExecution", () => {
     expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
   });
 
+  it("promotes a deferred execution-stage follow-up question for a non-assignee while a human remains assigned", async () => {
+    const queuedCommentIds = ["question-comment"];
+    const candidate = wakeCandidate({
+      agentId: AGENT.id,
+      queuedCommentIds,
+      deferredCommentIds: queuedCommentIds,
+      preservesIndependentContinuation: true,
+      deferredContextSeed: {
+        issueId: ISSUE.id,
+        wakeReason: "issue_commented",
+        wakeCommentIds: queuedCommentIds,
+        executionStageFollowUpAgentId: AGENT.id,
+      },
+    });
+    const queue = [candidate];
+    const transaction = createFakeTransaction({
+      findNextDeferredWake: vi.fn(async () => queue.shift() ?? null),
+      getQueuedCommentLiveness: vi.fn(async () => ({ liveNonSelfCommentIds: queuedCommentIds, containedSelfAuthoredComment: false })),
+    });
+    const release = createReleaseIssueExecution({
+      issueLock: createFakeIssueLock(
+        createFakeHost(),
+        transaction,
+        { ...ISSUE, status: "in_review", assigneeAgentId: null, assigneeUserId: "human-approver" },
+        { ...RUN, agentId: "return-agent", status: "succeeded" },
+      ),
+      recovery: createFakeRecovery(),
+    });
+
+    const result = await release({ companyId: RUN.companyId, runId: RUN.id, now: new Date() });
+
+    expect(result.outcome.kind).toBe("promoted");
+    expect(transaction.finalizePromotedWake).toHaveBeenCalledWith(expect.objectContaining({
+      wakeId: candidate.id,
+      deferredAgent: expect.objectContaining({ id: AGENT.id }),
+    }));
+    expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
+  });
+
+  it("does not promote an unmarked non-assignee comment wake while a human remains assigned", async () => {
+    const queuedCommentIds = ["ordinary-comment"];
+    const candidate = wakeCandidate({
+      agentId: AGENT.id,
+      queuedCommentIds,
+      deferredCommentIds: queuedCommentIds,
+      preservesIndependentContinuation: false,
+      deferredContextSeed: {
+        issueId: ISSUE.id,
+        wakeReason: "issue_commented",
+        wakeCommentIds: queuedCommentIds,
+      },
+    });
+    const queue = [candidate];
+    const transaction = createFakeTransaction({
+      findNextDeferredWake: vi.fn(async () => queue.shift() ?? null),
+      getQueuedCommentLiveness: vi.fn(async () => ({ liveNonSelfCommentIds: queuedCommentIds, containedSelfAuthoredComment: false })),
+    });
+    const release = createReleaseIssueExecution({
+      issueLock: createFakeIssueLock(
+        createFakeHost(),
+        transaction,
+        { ...ISSUE, status: "in_review", assigneeAgentId: null, assigneeUserId: "human-approver" },
+        { ...RUN, agentId: "return-agent", status: "succeeded" },
+      ),
+      recovery: createFakeRecovery(),
+    });
+
+    const result = await release({ companyId: RUN.companyId, runId: RUN.id, now: new Date() });
+
+    expect(result.outcome.kind).not.toBe("promoted");
+    expect(transaction.finalizePromotedWake).not.toHaveBeenCalled();
+  });
+
   it.each([true, false])(
     "preserves failed-chat retry input without reopening only with adapter proof: %s",
     async (authorizedFailedChatRetry) => {
