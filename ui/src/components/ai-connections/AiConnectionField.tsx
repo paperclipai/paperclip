@@ -12,6 +12,7 @@ import {
   type AiManagedConnectionSummary,
 } from "@paperclipai/shared";
 import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { describeError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
 import { AiConnectionSelect } from "./AiConnectionSelect";
@@ -140,13 +141,12 @@ export function AiConnectionField({
     else onChange(next);
   };
   const client = useQueryClient();
-  const accounts = useQuery({
-    queryKey: agentId ? ["ai-connections", companyId, agentId] : ["ai-connections", companyId],
-    queryFn: () => aiConnectionsApi.list(companyId, agentId),
-    enabled: Boolean(provider),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
+  const accounts = useQuery(
+    aiConnectionsQueryOptions(companyId, {
+      agentId,
+      enabled: Boolean(provider),
+    }),
+  );
   const accountsView = useQueryView(accounts);
   const personalDefault = accounts.data?.connections.find((account) => account.provider === provider && account.isDefault && account.ownership === "personal" && account.ownerUserId === accounts.data.currentUserId);
   const pendingAccount = pendingAdoption?.mode === "responsible_user"

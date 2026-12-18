@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, ExternalLink, Loader2, MoreHorizontal, Plus, Search, Trash2, X } from "lucide-react";
 import { aiConnectionRouterAppDefinition, type AiConnectionPool, type AiConnectionPoolConfig, type AiConnectionPoolMember, type AiManagedConnectionSummary, type ToolConnection } from "@paperclipai/shared";
 import { PAPERCLIP_RUNNER_DEFAULT_MODELS } from "@paperclipai/adapter-utils";
-import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { aiConnectionPoolsApi, type PoolInspection } from "@/api/ai-connection-pools";
 import { describeError } from "@/api/errors";
 import { toolsApi } from "@/api/tools";
@@ -49,7 +49,7 @@ function PoolConnector({ companyId, pluginKey, connection }: { companyId: string
   const client = useQueryClient();
   const { pushToast } = useToast();
   const { setBreadcrumbs } = useBreadcrumbs();
-  const accountsQuery = useQuery({ queryKey: ["pool-accounts", companyId], queryFn: () => aiConnectionsApi.list(companyId) });
+  const accountsQuery = useQuery(aiConnectionsQueryOptions(companyId));
   const poolsQuery = useQuery({ queryKey: ["ai-connection-pools", companyId], queryFn: () => aiConnectionPoolsApi.list(companyId), enabled: accountsQuery.data?.canManageConnections === true });
   const galleryQuery = useQuery({ queryKey: queryKeys.apps.gallery(companyId), queryFn: () => toolsApi.listGallery(companyId) });
   const accountsView = useQueryView(accountsQuery);
@@ -93,6 +93,7 @@ function PoolConnector({ companyId, pluginKey, connection }: { companyId: string
   }, [companyId, editing, canManage]);
   async function invalidate() {
     await Promise.all([
+      client.invalidateQueries({ queryKey: ["ai-connections", companyId] }),
       client.invalidateQueries({ queryKey: ["ai-connection-pools", companyId] }),
       client.invalidateQueries({ queryKey: queryKeys.tools.connections(companyId) }),
       client.invalidateQueries({ queryKey: queryKeys.tools.applications(companyId) }),
