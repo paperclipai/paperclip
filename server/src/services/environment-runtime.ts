@@ -55,6 +55,7 @@ import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   companySecretBindings,
+  companySecretProviderConfigs,
   companySecrets,
   companySecretVersions,
   environmentCustomImageTemplates,
@@ -63,7 +64,11 @@ import {
   heartbeatRuns,
   plugins,
 } from "@paperclipai/db";
-import { cacheInvalidationBus, installDrizzleTableSettlementHooks } from "./cache-invalidation-bus.js";
+import {
+  cacheInvalidationBus,
+  installDrizzleTableSettlementHooks,
+  publishCacheInvalidation,
+} from "./cache-invalidation-bus.js";
 import type {
   Environment,
   EnvironmentLease,
@@ -3739,6 +3744,7 @@ const PLUGIN_SANDBOX_RUNTIME_CONFIG_MUTATION_TABLES = new Set<unknown>([
   companySecrets,
   companySecretVersions,
   companySecretBindings,
+  companySecretProviderConfigs,
   environments,
   environmentCustomImageTemplates,
   plugins,
@@ -3801,6 +3807,11 @@ function getPluginSandboxRuntimeConfigCache(db: Db): PluginSandboxRuntimeConfigC
       hookedDbs: hookedPluginSandboxRuntimeConfigDbs,
       onSettled: (hint) => {
         invalidatePluginSandboxRuntimeConfigCacheState(cacheRef, hint.companyId);
+        publishCacheInvalidation({
+          scope: "company_secrets",
+          ...(hint.companyId ? { companyId: hint.companyId } : {}),
+          ...(hint.reason ? { reason: hint.reason } : {}),
+        });
       },
     });
   }

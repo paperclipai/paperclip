@@ -4,6 +4,7 @@ import { and, eq } from "drizzle-orm";
 import {
   companies,
   companySecretBindings,
+  companySecretProviderConfigs,
   createDb,
   environmentLeases,
   environments,
@@ -266,6 +267,53 @@ describeDatabase("secret binding cache and plugin sandbox runtime config cache",
     });
     expect(observedApiKeys.at(-1)).toBe("daytona-key-v2");
 
+    // Mutating companySecretProviderConfigs (e.g., disabling a provider vault)
+    // invalidates the cached runtime config and publishes a peer invalidation.
+    const broadcasted: unknown[] = [];
+    const detachPeer = cacheInvalidationBus.attachPeerTransport({
+      localBootId: `local-${randomUUID()}`,
+      broadcast: (envelope) => {
+        broadcasted.push(envelope);
+      },
+    });
+    try {
+      const providerConfigId = randomUUID();
+      await db.insert(companySecretProviderConfigs).values({
+        id: providerConfigId,
+        companyId,
+        provider: "aws_secrets_manager",
+        displayName: `vault-${providerConfigId.slice(0, 8)}`,
+        status: "active",
+        config: { region: "us-east-1" },
+      });
+      await db
+        .update(companySecretProviderConfigs)
+        .set({ status: "disabled" })
+        .where(eq(companySecretProviderConfigs.id, providerConfigId));
+
+      await runtime.execute({
+        environment,
+        lease,
+        command: "echo",
+        args: ["after-vault-disable"],
+      });
+      const auditAfterVaultDisable = await db
+        .select()
+        .from(secretAccessEvents)
+        .where(and(eq(secretAccessEvents.companyId, companyId), eq(secretAccessEvents.secretId, secret.id)));
+      expect(auditAfterVaultDisable).toHaveLength(3);
+      expect(
+        broadcasted.some(
+          (envelope) =>
+            typeof envelope === "object" &&
+            envelope !== null &&
+            (envelope as { scope?: string }).scope === "company_secrets",
+        ),
+      ).toBe(true);
+    } finally {
+      detachPeer();
+    }
+
     // Removing the binding invalidates the cached runtime config and fails closed.
     await db
       .delete(companySecretBindings)
@@ -284,7 +332,7 @@ describeDatabase("secret binding cache and plugin sandbox runtime config cache",
         args: ["after-unbind"],
       }),
     ).rejects.toThrow(/not bound/i);
-    expect(pluginWorkerManager.call).toHaveBeenCalledTimes(6);
+    expect(pluginWorkerManager.call).toHaveBeenCalledTimes(7);
     expect(pluginId).toBeTruthy();
   });
 });

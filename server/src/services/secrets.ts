@@ -1074,6 +1074,7 @@ const SECRET_READ_CACHE_MUTATION_TABLES = new Set<unknown>([
   companySecrets,
   companySecretVersions,
   companySecretBindings,
+  companySecretProviderConfigs,
 ]);
 
 type CachedSecretVersionEntry = {
