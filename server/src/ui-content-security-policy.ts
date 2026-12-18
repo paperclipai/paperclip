@@ -107,6 +107,41 @@ export function inlineScriptHashes(html: string): string[] {
   return [...hashes];
 }
 
+export function inlineStyleHashes(html: string): string[] {
+  const hashes = new Set<string>();
+  const stylePattern = /<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi;
+  for (const match of html.matchAll(stylePattern)) {
+    const body = match[1] ?? "";
+    if (body.length === 0) continue;
+    hashes.add(`'sha256-${createHash("sha256").update(body, "utf8").digest("base64")}'`);
+  }
+  return [...hashes];
+}
+
+export function buildStandaloneHtmlContentSecurityPolicy(
+  html: string,
+  options: {
+    allowInlineStyleAttributes?: boolean;
+    imgSources?: readonly string[];
+  } = {},
+): string {
+  const scriptHashes = inlineScriptHashes(html);
+  const styleHashes = inlineStyleHashes(html);
+  const directives = [
+    "default-src 'none'",
+    `script-src ${scriptHashes.length > 0 ? scriptHashes.join(" ") : "'none'"}`,
+    `style-src ${styleHashes.length > 0 ? styleHashes.join(" ") : "'none'"}`,
+  ];
+  if (options.allowInlineStyleAttributes) {
+    directives.push("style-src-attr 'unsafe-inline'");
+  }
+  if (options.imgSources && options.imgSources.length > 0) {
+    directives.push(`img-src ${options.imgSources.join(" ")}`);
+  }
+  directives.push("base-uri 'none'", "form-action 'none'", "frame-ancestors 'none'");
+  return directives.join("; ");
+}
+
 function originOf(url: string | null | undefined): string | undefined {
   if (!url) return undefined;
   try {

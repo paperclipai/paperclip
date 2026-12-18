@@ -1116,6 +1116,77 @@
           "minLength": 1,
           "type": "string"
         },
+        "output": {
+          "additionalProperties": true,
+          "description": "Optional structured JSON object output for the completed task. When the task defines resultSchemaRef (<name>@<version>), output is validated against that schema and saved on the task's schemaBlocks.",
+          "type": "object"
+        },
+        "schemaBlocks": {
+          "description": "Optional explicit structured <name>@<version> blocks validated against company or built-in JSON schemas.",
+          "items": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "dataJson": {
+                    "description": "JSON-encoded object matching the schema.",
+                    "maxLength": 65536,
+                    "minLength": 2,
+                    "type": "string"
+                  },
+                  "schema": {
+                    "description": "Schema name without @version (for example 'test-report').",
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                    "type": "string"
+                  },
+                  "version": {
+                    "description": "Positive integer schema version (for example 1).",
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "schema",
+                  "version",
+                  "dataJson"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "data": {
+                    "additionalProperties": true,
+                    "description": "Structured JSON object payload matching the schema.",
+                    "type": "object"
+                  },
+                  "schema": {
+                    "description": "Schema name without @version (for example 'test-report').",
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                    "type": "string"
+                  },
+                  "version": {
+                    "description": "Positive integer schema version (for example 1).",
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "schema",
+                  "version",
+                  "data"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
         "summary": {
           "description": "Completion summary.",
           "maxLength": 20000,

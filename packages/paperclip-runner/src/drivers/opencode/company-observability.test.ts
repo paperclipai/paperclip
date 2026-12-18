@@ -302,6 +302,50 @@ it("does not export dispatch spans when tool details are disabled", async () => 
   expect(JSON.stringify(bodies)).not.toContain("private-name");
 });
 
+it("records OpenCode delegation task spans with prompt, result, and failure status", async () => {
+  const { observer, bodies } = setup();
+  observer.observe(event("turn.submitted"));
+  observer.observe(event("delegation.started", {
+    schema: "paperclip.delegation.v1",
+    delegationId: "prt_task_1",
+    action: "spawn",
+    status: "running",
+    children: [{ childId: "prt_task_1", role: "general", status: "running", summary: "Read alpha.txt", prompt: "Inspect alpha.txt", result: null }],
+  }, "run-one", "prt_task_1"));
+  observer.observe(event("delegation.completed", {
+    schema: "paperclip.delegation.v1",
+    delegationId: "prt_task_1",
+    action: "spawn",
+    status: "completed",
+    children: [{ childId: "prt_task_1", role: "general", status: "completed", summary: "Read alpha.txt", prompt: "Inspect alpha.txt", result: "Secret code word: COBALT-FALCON-42" }],
+  }, "run-one", "prt_task_1"));
+  observer.observe(event("delegation.completed", {
+    schema: "paperclip.delegation.v1",
+    delegationId: "prt_task_2",
+    action: "spawn",
+    status: "failed",
+    children: [{ childId: "prt_task_2", role: "explore", status: "failed", summary: "Audit logs", result: "Subagent timed out" }],
+  }, "run-one", "prt_task_2"));
+  observer.observe(event("turn.completed"));
+  await observer.close();
+  const spans = bodies[0].resourceSpans[0].scopeSpans[0].spans;
+  expect(spans).toHaveLength(3);
+  const completedSpan = spans[1]!;
+  expect(completedSpan.name).toBe("tool task");
+  expect(completedSpan.status.code).toBe(1);
+  expect(spanAttributes(completedSpan)).toMatchObject({
+    "gen_ai.operation.name": "execute_tool",
+    "gen_ai.tool.name": "task",
+    "paperclip.tool.source": "provider",
+    "braintrust.input": "Inspect alpha.txt",
+    "braintrust.output": "Secret code word: COBALT-FALCON-42",
+  });
+  const failedSpan = spans[2]!;
+  expect(failedSpan.name).toBe("tool task");
+  expect(failedSpan.status.code).toBe(2);
+  expect(spanAttributes(failedSpan)["braintrust.output"]).toBe("Subagent timed out");
+});
+
 it("retains provider failures for declared tools even before any dispatch", async () => {
   const bodies: any[] = [];
   const observer = createOpenCodeCompanyObservability({ environment, model: "test", sensitiveValues: [], managedToolNames: ["paperclip_call_assigned_tool"],

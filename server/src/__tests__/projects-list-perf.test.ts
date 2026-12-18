@@ -2,6 +2,8 @@ import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  budgetPolicies,
+  issues,
   pluginManagedResources,
   projectGoals,
   projects,
@@ -130,7 +132,7 @@ describe("projects list performance and fail-closed authorization", () => {
     expect(mocks.decideReads).not.toHaveBeenCalled();
   });
 
-  it("falls back to per-project filterProjectsForActor when a non-admin board actor sees a private project", async () => {
+  it("only runs per-project decideReads on private projects when a non-admin board actor has company-wide read", async () => {
     mocks.listProjects.mockResolvedValue([
       { id: projectAId, companyId, name: "Open A", visibility: "open" },
       { id: projectBId, companyId, name: "Private B", visibility: "private" },
@@ -142,7 +144,6 @@ describe("projects list performance and fail-closed authorization", () => {
       explanation: "Allowed",
     });
     mocks.decideReads.mockResolvedValue([
-      { allowed: true },
       { allowed: false },
     ]);
 
@@ -159,6 +160,10 @@ describe("projects list performance and fail-closed authorization", () => {
     expect(res.status).toBe(200);
     expect(res.body.map((p: { id: string }) => p.id)).toEqual([projectAId]);
     expect(mocks.decideReads).toHaveBeenCalledTimes(1);
+    expect(mocks.decideReads).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "board", userId: "user-1" }),
+      [{ type: "project", companyId, projectId: projectBId }],
+    );
   });
 
   it("skips decideReads for instance-admin board actors even when private projects are present", async () => {
@@ -187,7 +192,7 @@ describe("projects list performance and fail-closed authorization", () => {
     expect(mocks.decideReads).not.toHaveBeenCalled();
   });
 
-  it("falls back to per-project filtering when a returned row spans another company", async () => {
+  it("only runs per-project decideReads on foreign-company rows when company-wide read is allowed", async () => {
     mocks.listProjects.mockResolvedValue([
       { id: projectAId, companyId, name: "Open A", visibility: "open" },
       { id: projectBId, companyId: otherCompanyId, name: "Foreign B", visibility: "open" },
@@ -199,7 +204,6 @@ describe("projects list performance and fail-closed authorization", () => {
       explanation: "Instance admin",
     });
     mocks.decideReads.mockResolvedValue([
-      { allowed: true },
       { allowed: false },
     ]);
 
@@ -215,6 +219,10 @@ describe("projects list performance and fail-closed authorization", () => {
     expect(res.status).toBe(200);
     expect(res.body.map((p: { id: string }) => p.id)).toEqual([projectAId]);
     expect(mocks.decideReads).toHaveBeenCalledTimes(1);
+    expect(mocks.decideReads).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "board", userId: "admin-1" }),
+      [{ type: "project", companyId: otherCompanyId, projectId: projectBId }],
+    );
   });
 
   it("falls back to per-project filtering when company-wide project:read is denied even if all projects are open and in-company", async () => {
@@ -357,5 +365,244 @@ describe("projects list performance and fail-closed authorization", () => {
     expect(result[0]?.id).toBe(projectAId);
     expect(result[0]?.goals).toEqual([{ id: "g-1", title: "Ship fast" }]);
     expect(result[0]?.workspaces).toEqual([]);
+  });
+
+  it("overlaps company-scoped project list reads with bounded concurrency <= 4 instead of waiting for projects first", async () => {
+    const projectsDeferred = deferred<Array<Record<string, unknown>>>();
+    const workspacesDeferred = deferred<Array<Record<string, unknown>>>();
+    const taskCountsDeferred = deferred<Array<{ projectId: string | null; count: number }>>();
+    const providersDeferred = deferred<null>();
+    const goalsDeferred = deferred<Array<{ projectId: string; goalId: string; goalTitle: string }>>();
+    const managedDeferred = deferred<Array<Record<string, unknown>>>();
+    const budgetsDeferred = deferred<Array<{ scopeId: string; amount: number; windowKind: string }>>();
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const track = <T,>(promise: Promise<T>): Promise<T> => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      return promise.finally(() => {
+        inFlight -= 1;
+      });
+    };
+
+    let projectsStarted = false;
+    let workspacesStarted = false;
+    let taskCountsStarted = false;
+    let goalsStarted = false;
+    let budgetsStarted = false;
+
+    mocks.listProjectWorkspaceProviders.mockImplementation(() => track(providersDeferred.promise));
+
+    const projectRow = {
+      id: projectAId,
+      companyId,
+      goalId: null,
+      name: "Project Alpha",
+      description: null,
+      status: "in_progress",
+      leadAgentId: null,
+      decisionOwnerUserId: null,
+      targetDate: null,
+      color: null,
+      pauseReason: null,
+      pausedAt: null,
+      executionWorkspacePolicy: null,
+      legacyEnvironmentId: null,
+      visibility: "open",
+      privacyOwnerUserId: null,
+      personalOwnerUserId: null,
+      archivedAt: null,
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+      updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+    };
+
+    const fakeDb = {
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === projects) {
+            return {
+              where: () => {
+                projectsStarted = true;
+                return track(projectsDeferred.promise);
+              },
+            };
+          }
+          if (table === projectWorkspaces) {
+            return {
+              where: () => ({
+                orderBy: () => {
+                  workspacesStarted = true;
+                  return track(workspacesDeferred.promise);
+                },
+              }),
+            };
+          }
+          if (table === issues) {
+            return {
+              where: () => ({
+                groupBy: () => {
+                  taskCountsStarted = true;
+                  return track(taskCountsDeferred.promise);
+                },
+              }),
+            };
+          }
+          if (table === projectGoals) {
+            return {
+              innerJoin: () => ({
+                where: () => {
+                  goalsStarted = true;
+                  return track(goalsDeferred.promise);
+                },
+              }),
+            };
+          }
+          if (table === pluginManagedResources) {
+            return {
+              innerJoin: () => ({
+                where: () => track(managedDeferred.promise),
+              }),
+            };
+          }
+          if (table === budgetPolicies) {
+            return {
+              where: () => {
+                budgetsStarted = true;
+                return track(budgetsDeferred.promise);
+              },
+            };
+          }
+          throw new Error("Unexpected table queried in projectService.list");
+        },
+      }),
+    } as unknown as Db;
+
+    const svc = projectService(fakeDb);
+    const pending = svc.list(companyId, { includeArchived: true });
+
+    await vi.waitFor(() => {
+      expect(projectsStarted).toBe(true);
+      expect(workspacesStarted).toBe(true);
+      expect(taskCountsStarted).toBe(true);
+      expect(mocks.listProjectWorkspaceProviders).toHaveBeenCalledTimes(1);
+    });
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+    expect(goalsStarted).toBe(false);
+    expect(budgetsStarted).toBe(false);
+
+    projectsDeferred.resolve([projectRow]);
+    workspacesDeferred.resolve([]);
+    taskCountsDeferred.resolve([{ projectId: projectAId, count: 7 }]);
+    providersDeferred.resolve(null);
+    goalsDeferred.resolve([{ projectId: projectAId, goalId: "g-1", goalTitle: "Ship fast" }]);
+    managedDeferred.resolve([]);
+    budgetsDeferred.resolve([{ scopeId: projectAId, amount: 50_000, windowKind: "lifetime" }]);
+
+    const result = await pending;
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+    expect(result).toHaveLength(1);
+    expect(result[0]).toMatchObject({
+      id: projectAId,
+      goals: [{ id: "g-1", title: "Ship fast" }],
+      workspaces: [],
+      taskCount: 7,
+      budget: { amountCents: 50_000, windowKind: "lifetime" },
+    });
+  });
+
+  it("scopes active-only (includeArchived: false) hydration reads to active project IDs while overlapping providers", async () => {
+    const projectsDeferred = deferred<Array<Record<string, unknown>>>();
+    const providersDeferred = deferred<null>();
+
+    let workspacesStarted = false;
+    let taskCountsStarted = false;
+    let goalsStarted = false;
+    let managedStarted = false;
+    let budgetsStarted = false;
+
+    mocks.listProjectWorkspaceProviders.mockReturnValue(providersDeferred.promise);
+
+    const fakeDb = {
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === projects) {
+            return { where: () => projectsDeferred.promise };
+          }
+          if (table === projectWorkspaces) {
+            return {
+              where: () => ({
+                orderBy: () => {
+                  workspacesStarted = true;
+                  return Promise.resolve([]);
+                },
+              }),
+            };
+          }
+          if (table === issues) {
+            return {
+              where: () => ({
+                groupBy: () => {
+                  taskCountsStarted = true;
+                  return Promise.resolve([]);
+                },
+              }),
+            };
+          }
+          if (table === projectGoals) {
+            return {
+              innerJoin: () => ({
+                where: () => {
+                  goalsStarted = true;
+                  return Promise.resolve([]);
+                },
+              }),
+            };
+          }
+          if (table === pluginManagedResources) {
+            return {
+              innerJoin: () => ({
+                where: () => {
+                  managedStarted = true;
+                  return Promise.resolve([]);
+                },
+              }),
+            };
+          }
+          if (table === budgetPolicies) {
+            return {
+              where: () => {
+                budgetsStarted = true;
+                return Promise.resolve([]);
+              },
+            };
+          }
+          throw new Error("Unexpected table queried in active-only projectService.list");
+        },
+      }),
+    } as unknown as Db;
+
+    const svc = projectService(fakeDb);
+    const pending = svc.list(companyId, { includeArchived: false });
+
+    await vi.waitFor(() => {
+      expect(mocks.listProjectWorkspaceProviders).toHaveBeenCalledTimes(1);
+    });
+    expect(workspacesStarted).toBe(false);
+    expect(taskCountsStarted).toBe(false);
+    expect(goalsStarted).toBe(false);
+    expect(managedStarted).toBe(false);
+    expect(budgetsStarted).toBe(false);
+
+    projectsDeferred.resolve([]);
+    providersDeferred.resolve(null);
+
+    const result = await pending;
+    expect(result).toEqual([]);
+    expect(workspacesStarted).toBe(false);
+    expect(taskCountsStarted).toBe(false);
+    expect(goalsStarted).toBe(false);
+    expect(managedStarted).toBe(false);
+    expect(budgetsStarted).toBe(false);
   });
 });

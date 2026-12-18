@@ -5,6 +5,7 @@ import { queryViewKind } from "./QueryView";
 import { useAgentChatNavigation, useOpenAgentChat } from "@/hooks/useAgentChatNavigation";
 import { topTaskTargets, usePreloadTaskChats } from "@/hooks/usePreloadTaskChats";
 import { loadIssueChatBootstraps, startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
+import { isColdIssueChat } from "@/lib/issueDetailCache";
 import { useLocation, useNavigate } from "@/lib/router";
 import { useSidebar } from "@/context/SidebarContext";
 import { agentRouteRef } from "@/lib/utils";
@@ -153,6 +154,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       if (!agent || !companyId) return;
       const existing = chatByAgentId.get(agent.id);
       if (!existing?.id) return;
+      if (!isColdIssueChat(queryClient, [existing.id, existing.identifier])) return;
       if (options?.foreground) {
         void startIssueChatBootstrap(queryClient, companyId, existing.id, [existing.id, existing.identifier]);
       } else {

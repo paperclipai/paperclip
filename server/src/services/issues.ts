@@ -1489,6 +1489,7 @@ export async function resolveChatOriginPublicationBindings(
       contextSource !== "issue.interaction.accept" &&
       contextSource !== "issue.interaction.reject" &&
       contextSource !== "issue.interaction.verdicts" &&
+      contextSource !== "issue.interaction.decision" &&
       contextSource !== "issue.interaction.cancel" &&
       contextSource !== "issue.interaction.withdraw" &&
       contextSource !== "external_chat.interaction.resolve"
@@ -1539,11 +1540,16 @@ export async function resolveChatOriginPublicationBindings(
       (interaction.status === "accepted" || interaction.status === "rejected");
     const isCancelledSupportedInteraction =
       interaction.status === "cancelled" &&
-      ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation", "request_item_verdicts", "suggest_tasks"].includes(interaction.kind);
+      ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation", "request_item_verdicts", "request_decision_view", "suggest_tasks"].includes(interaction.kind);
+    const isDecisionViewResponse =
+      interaction.kind === "request_decision_view" &&
+      interaction.status === "answered" &&
+      contextSource === "issue.interaction.decision";
     const isItemVerdictResponse = interaction.kind === "request_item_verdicts" &&
       (interaction.status === "answered" || interaction.status === "pending") &&
       contextSource === "issue.interaction.verdicts";
     if (
+      !isDecisionViewResponse &&
       !isItemVerdictResponse &&
       !isAnsweredQuestion &&
       !isResolvedConfirmation &&
@@ -7876,6 +7882,7 @@ export function issueService(db: Db) {
         responsibleUserId: issues.responsibleUserId,
         executionWorkspaceId: issues.executionWorkspaceId,
         conversationAgentId: issues.conversationAgentId,
+        conversationUserId: issues.conversationUserId,
       })
       .from(issues)
       .where(eq(issues.id, id))
@@ -7898,6 +7905,7 @@ export function issueService(db: Db) {
         responsibleUserId: issues.responsibleUserId,
         executionWorkspaceId: issues.executionWorkspaceId,
         conversationAgentId: issues.conversationAgentId,
+        conversationUserId: issues.conversationUserId,
       })
       .from(issues)
       .where(eq(issues.identifier, identifier.toUpperCase()))

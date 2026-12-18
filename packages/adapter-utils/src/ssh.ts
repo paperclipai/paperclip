@@ -21,6 +21,7 @@ import {
 import type { RunProcessResult } from "./server-utils.js";
 import type { DirectorySnapshot } from "./workspace-restore-merge.js";
 
+import { throwIfRepositoryUnavailable, withRepositoryNotices, withServerGit, withServerRepositoriesHeld } from "./server-git.js";
 import { captureDirectorySnapshot, disposeDirectorySnapshot, mergeDirectoryWithBaseline } from "./workspace-restore-merge.js";
 import {
   createRuntimeProgressReporter,
@@ -248,6 +249,7 @@ async function execFileText(
   options: {
     timeout?: number;
     maxBuffer?: number;
+    env?: NodeJS.ProcessEnv;
   } = {},
 ): Promise<SshCommandResult> {
   return await new Promise<SshCommandResult>((resolve, reject) => {
@@ -257,6 +259,7 @@ async function execFileText(
       {
         timeout: options.timeout ?? 15_000,
         maxBuffer: options.maxBuffer ?? 1024 * 128,
+        env: options.env,
       },
       (error, stdout, stderr) => {
         if (error) {
@@ -391,7 +394,8 @@ async function runLocalGit(
     maxBuffer?: number;
   } = {},
 ): Promise<SshCommandResult> {
-  return await execFileText("git", ["-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit", "-C", localDir, ...args], options);
+  return await withServerGit({ args: ["-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit", "-C", localDir, ...args] },
+    (prepared, env) => execFileText("git", prepared, env ? { ...options, env } : options));
 }
 
 async function commandExists(command: string): Promise<boolean> {
@@ -700,7 +704,8 @@ async function readLocalGitWorkspaceSnapshot(localDir: string): Promise<LocalGit
         .map((entry) => entry.trim())
         .filter(Boolean),
     };
-  } catch {
+  } catch (error) {
+    throwIfRepositoryUnavailable(error);
     return null;
   }
 }
@@ -1334,6 +1339,7 @@ async function integrateImportedGitHead(input: {
       timeout: 10_000,
       maxBuffer: 16 * 1024,
     }).catch((error: unknown) => {
+      throwIfRepositoryUnavailable(error);
       noCommonAncestor = (error as { code?: unknown } | null)?.code === 1;
       return null;
     });
@@ -1385,6 +1391,7 @@ async function integrateImportedGitHead(input: {
         maxBuffer: 256 * 1024,
       });
     } catch (error) {
+      throwIfRepositoryUnavailable(error);
       const reason = error instanceof Error ? error.message : String(error);
       throw new Error(
         `Failed to merge concurrent SSH git histories for ${currentHead.slice(0, 12)} and ${input.importedHead.slice(0, 12)}: ${reason}`,
@@ -1474,7 +1481,8 @@ async function isLocalGitRepositoryRoot(localDir: string): Promise<boolean> {
       fs.realpath(toplevel.stdout.trim()),
     ]);
     return directory === repository;
-  } catch {
+  } catch (error) {
+    throwIfRepositoryUnavailable(error);
     return false;
   }
 }
@@ -2122,6 +2130,15 @@ export async function restoreWorkspaceFromSshExecution(input: {
   ) {
     throw new Error(`Workspace baseline must exclude ${PROJECT_REPOSITORIES_DIR} when project repositories are restored separately`);
   }
+  const folders = [input.localDir, ...repositories.map((repository) => path.join(input.localDir, repository.path))];
+  await withRepositoryNotices((message) => (input.onNotice ?? input.onProgress)?.(message), () => withServerRepositoriesHeld(folders, () => restoreRepositoriesFromSsh(input, repositories, remoteDir)));
+}
+
+async function restoreRepositoriesFromSsh(
+  input: Parameters<typeof restoreWorkspaceFromSshExecution>[0],
+  repositories: NonNullable<Parameters<typeof restoreWorkspaceFromSshExecution>[0]["repositories"]>,
+  remoteDir: string,
+): Promise<void> {
   for (const repository of repositories) {
     await restoreWorkspaceRootFromSsh({
       spec: input.spec,
@@ -2258,13 +2275,47 @@ async function restoreWorkspaceRootFromSsh(input: {
   }
 }
 
+// The workspace probe prints this line and exits with this status only when
+// the configured path itself is unusable for the SSH user. The shell's own
+// message stays on stderr for the owner.
+const SSH_WORKSPACE_PATH_UNAVAILABLE_MARKER = "paperclip:ssh-workspace-path-unavailable";
+const SSH_WORKSPACE_PATH_UNAVAILABLE_EXIT = 73;
+
+/**
+ * The remote script that creates and enters the workspace path. It runs under
+ * LC_ALL=C, so `mkdir` reports its reason in stable English on glibc, musl and
+ * BSD hosts. It marks the failure only when the path itself is unusable for the
+ * SSH user: `mkdir` refuses it for permission (including a protected macOS
+ * folder or an immutable Linux folder), a read-only file system or a file in
+ * its place, or `cd` cannot enter an existing path that is not a
+ * searchable folder (dash's `cd` names no reason). Any other failure, such as
+ * an I/O error, a stale mount or a full disk, exits 1 without the marker and
+ * stays an unexpected setup failure.
+ */
+export function buildSshWorkspaceProbeCommand(remoteWorkspacePath: string): string {
+  const mark = `printf '%s\\n' '${SSH_WORKSPACE_PATH_UNAVAILABLE_MARKER}' >&2; exit ${SSH_WORKSPACE_PATH_UNAVAILABLE_EXIT}`;
+  return [
+    "LC_ALL=C; export LC_ALL",
+    `workspace=${shellQuote(remoteWorkspacePath)}`,
+    'if ! refusal=$(mkdir -p "$workspace" 2>&1); then',
+    '  printf \'%s\\n\' "$refusal" >&2',
+    '  case $refusal in',
+    `    *"Permission denied"*|*"Operation not permitted"*|*"Read-only file system"*|*"Not a directory"*|*"File exists"*) ${mark} ;;`,
+    "  esac",
+    "  exit 1",
+    "fi",
+    'if ! cd "$workspace"; then',
+    `  if [ ! -d "$workspace" ] || [ ! -x "$workspace" ]; then ${mark}; fi`,
+    "  exit 1",
+    "fi",
+    "pwd",
+  ].join("\n");
+}
+
 export async function ensureSshWorkspaceReady(
   config: SshConnectionConfig,
 ): Promise<{ remoteCwd: string }> {
-  const result = await runSshCommand(
-    config,
-    `mkdir -p ${shellQuote(config.remoteWorkspacePath)} && cd ${shellQuote(config.remoteWorkspacePath)} && pwd`,
-  );
+  const result = await runSshCommand(config, buildSshWorkspaceProbeCommand(config.remoteWorkspacePath));
   return {
     remoteCwd: result.stdout.trim(),
   };
@@ -2294,6 +2345,24 @@ export function isSshTransportFailure(error: unknown): boolean {
   const stdout = typeof failure.stdout === "string" ? failure.stdout.trim() : "";
   if (stderr.length === 0) return stdout.length === 0;
   return !SSH_PERMANENT_FAILURE_OUTPUT.test(stderr) && SSH_TRANSPORT_FAILURE_OUTPUT.test(stderr);
+}
+
+/**
+ * The remote shell's refusal when a failed `ensureSshWorkspaceReady` shows
+ * that the SSH user cannot create or enter the configured remote workspace
+ * path; otherwise null. Only the host owner can repair that, by choosing
+ * another path or granting the SSH user access, so a retry repeats it. Only
+ * the probe's own marker counts: transport failures (exit 255), other host
+ * file system errors, and commands stopped at their deadline return null.
+ */
+export function readSshWorkspacePathRefusal(error: unknown): string | null {
+  if (!error || typeof error !== "object") return null;
+  const failure = error as { code?: unknown; killed?: unknown; stderr?: unknown };
+  if (failure.code !== SSH_WORKSPACE_PATH_UNAVAILABLE_EXIT || failure.killed === true) return null;
+  const lines = (typeof failure.stderr === "string" ? failure.stderr : "").split("\n");
+  if (!lines.some((line) => line.trim() === SSH_WORKSPACE_PATH_UNAVAILABLE_MARKER)) return null;
+  const refusal = lines.filter((line) => line.trim() !== SSH_WORKSPACE_PATH_UNAVAILABLE_MARKER).join("\n").trim();
+  return refusal || "The remote shell could not create or enter the folder.";
 }
 
 const SSH_ENV_LAB_FIXTURE_PATH_FIELDS = [

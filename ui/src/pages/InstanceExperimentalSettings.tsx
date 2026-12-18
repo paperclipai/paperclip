@@ -12,8 +12,9 @@ import type {
 } from "@paperclipai/shared";
 import { experimentalSettingKey } from "@paperclipai/shared";
 import { instanceSettingsApi } from "@/api/instanceSettings";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { getWorktreeInstanceId, isWorktreeRuntime } from "../lib/worktree-branding";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -145,6 +146,9 @@ export function InstanceExperimentalSettings() {
     queryFn: () => instanceSettingsApi.getExperimental(),
   });
   const experimentalView = useQueryView(experimentalQuery);
+  const isWaitingForExperimental =
+    experimentalQuery.isLoading || !isQueryViewSettled(experimentalView.kind);
+  usePageContentReady(!isWaitingForExperimental);
 
   const toggleMutation = useMutation<
     InstanceExperimentalSettingsWithManaged,
@@ -186,7 +190,7 @@ export function InstanceExperimentalSettings() {
     },
   });
 
-  if (experimentalQuery.isLoading || experimentalView.kind === "reconnecting") {
+  if (isWaitingForExperimental) {
     return (
       <div className="max-w-6xl space-y-6">
         <UiRefreshSetting key="ui-refresh" />
@@ -250,6 +254,8 @@ export function InstanceExperimentalSettings() {
   const statusCardsBlockedByManagedSummaries = summariesManaged && !enableSummaries;
   const summariesRequiredByManagedStatusCards = statusCardsManaged && enableStatusCards;
   const enableDecisions = experimentalQuery.data?.enableDecisions === true;
+  const enableInteractiveDecisionViews =
+    experimentalQuery.data?.enableInteractiveDecisionViews === true;
   const enableResponsibilities = experimentalQuery.data?.enableResponsibilities === true;
   const enableGoalsSidebarLink = experimentalQuery.data?.enableGoalsSidebarLink === true;
   const enableServerInfoDebugView = experimentalQuery.data?.enableServerInfoDebugView === true;
@@ -261,6 +267,7 @@ export function InstanceExperimentalSettings() {
     experimentalQuery.data?.enableFirstTaskPlanProposal === true;
   const enableCloudTrialInference =
     experimentalQuery.data?.enableCloudTrialInference === true;
+  const enableCodeMode = experimentalQuery.data?.enableCodeMode === true;
   const enableSmokeLab = experimentalQuery.data?.enableSmokeLab === true;
   const autoRestartDevServerWhenIdle = experimentalQuery.data?.autoRestartDevServerWhenIdle === true;
   const isVisible = (key: InstanceFeatureKey) => !hiddenSettings.has(experimentalSettingKey(key));
@@ -378,6 +385,18 @@ export function InstanceExperimentalSettings() {
           settingKey="enableCloudTrialInference"
           managed={managedKeys.enableCloudTrialInference}
           ariaLabel="Toggle Cloud starter inference experimental setting"
+        />
+
+        <ExperimentalToggleCard
+          title="Code Mode"
+          description="Expose the sandboxed run_paperclip_script tool to Paperclip Runner agents so they can compose multiple Paperclip and connector tool calls, filter payloads, and reduce results in a single JavaScript step."
+          footnote="Turning this off hides run_paperclip_script from agent tool definitions and refuses new script executions."
+          checked={enableCodeMode}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableCodeMode: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableCodeMode"
+          managed={managedKeys.enableCodeMode}
+          ariaLabel="Toggle Code Mode experimental setting"
         />
 
         <ExperimentalToggleCard
@@ -521,6 +540,18 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
+          title="Dreamdata connector"
+          description="Show the built-in Dreamdata MCP connector while Dreamdata OAuth client allowlist approval is pending."
+          footnote="Off by default. While off, Dreamdata is hidden from Apps and cannot be set up or run."
+          checked={experimentalQuery.data?.enableDreamdataConnector === true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableDreamdataConnector: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableDreamdataConnector"
+          managed={managedKeys.enableDreamdataConnector}
+          ariaLabel="Toggle Dreamdata connector experimental setting"
+        />
+
+        <ExperimentalToggleCard
           title="Google Workspace connector (Paperclip)"
           description="Show the built-in Google Workspace connector for Gmail, Drive, and Calendar while Google verification is pending."
           footnote="Off by default. While off, Google apps are offered through Composio and Arcade instead, and the built-in connector cannot be set up or run."
@@ -640,6 +671,20 @@ export function InstanceExperimentalSettings() {
           settingKey="enableSimplifiedEnglishInteractions"
           managed={managedKeys.enableSimplifiedEnglishInteractions}
           ariaLabel="Toggle simplified english interactions experimental setting"
+        />
+
+        <ExperimentalToggleCard
+          title="Interactive Decision Views"
+          description="Allow agents to attach sandboxed interactive HTML/JS review and decision surfaces (request_decision_view) to task decisions. Agents only receive the decision view tool when enabled."
+          footnote="Turning this off hides the tool and blocks new decision views while keeping existing cards readable and resolvable."
+          checked={enableInteractiveDecisionViews}
+          onCheckedChange={(checked) =>
+            toggleMutation.mutate({ enableInteractiveDecisionViews: checked })
+          }
+          disabled={toggleMutation.isPending}
+          settingKey="enableInteractiveDecisionViews"
+          managed={managedKeys.enableInteractiveDecisionViews}
+          ariaLabel="Toggle interactive decision views experimental setting"
         />
 
         <ExperimentalToggleCard

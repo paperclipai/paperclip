@@ -10,6 +10,7 @@ import {
   withIssueDetailHeaderSeed,
 } from "../lib/issueDetailBreadcrumb";
 import { cn } from "../lib/utils";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import {
   deriveActiveRecoveryDisplayState,
   RECOVERY_CHIP_DEFAULT_TONE,
@@ -307,7 +308,7 @@ export function IssueRow({
           refreshed && "task-row-link",
         )}
       >
-        <span className="sr-only">Open {identifier}: {issue.title}</span>
+        <span className={cn("sr-only", ANALYTICS_WORK_CONTENT_CLASS)}>Open {identifier}: {issue.title}</span>
       </Link>
     );
     return (
@@ -391,7 +392,7 @@ export function IssueRow({
           <span role={refreshed && columnValues ? "cell" : undefined} data-slot="task-row-content" data-marquee-cell={refreshed ? "task" : undefined} className="flex min-w-0 flex-1 flex-col gap-1 sm:flex-row sm:items-center sm:gap-2">
             <span data-slot="task-row-title-cluster" className="flex min-w-0 flex-1 items-baseline gap-1.5 sm:items-center">
               {refreshed ? (
-                <CellMarquee cell="task" active={titleFocused} slot="task-row-title" contentSlot="task-row-title-text" tabbable={false} className={cn("min-w-0", isUnread && "font-semibold", titleClassName)}>
+                <CellMarquee cell="task" active={titleFocused} slot="task-row-title" contentSlot="task-row-title-text" tabbable={false} className={cn("min-w-0", isUnread && "font-semibold", ANALYTICS_WORK_CONTENT_CLASS, titleClassName)}>
                   {issue.title}{titleSuffix}
                 </CellMarquee>
               ) : <span
@@ -399,6 +400,7 @@ export function IssueRow({
                 className={cn(
                   "min-w-0 line-clamp-2 text-sm sm:truncate sm:line-clamp-none",
                   isUnread && "font-semibold",
+                  ANALYTICS_WORK_CONTENT_CLASS,
                   titleClassName,
                 )}
               >
@@ -513,7 +515,7 @@ export function IssueRow({
           "absolute inset-0 rounded-lg no-underline text-inherit focus-visible:z-10 focus-visible:outline-none focus-visible:ring-(length:--rad-3) focus-visible:ring-ring",
         )}
       >
-        <span className="sr-only">Open {identifier}: {issue.title}</span>
+        <span className={cn("sr-only", ANALYTICS_WORK_CONTENT_CLASS)}>Open {identifier}: {issue.title}</span>
       </Link>
       <span className="flex shrink-0 items-center gap-1 pt-px sm:hidden">
         {mobileLeading ?? <StatusIcon {...taskStatusIconProps(issue)} size="md" className={selectedStatusClass} />}
@@ -523,7 +525,7 @@ export function IssueRow({
         <span data-slot="task-row-title-cluster" className="flex min-w-0 items-start gap-1.5 sm:order-2 sm:flex-1 sm:items-center">
           <span
             data-slot="task-row-title"
-            className={cn("min-w-0 line-clamp-2 text-sm sm:truncate sm:line-clamp-none", isUnread && "font-semibold", titleClassName)}
+            className={cn("min-w-0 line-clamp-2 text-sm sm:truncate sm:line-clamp-none", isUnread && "font-semibold", ANALYTICS_WORK_CONTENT_CLASS, titleClassName)}
           >
             {issue.title}{titleSuffix}
           </span>

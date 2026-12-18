@@ -1,3 +1,4 @@
+import { resolveDefaultPaperclipRunnerIdleTimeoutMs, resolvePaperclipRunnerIdleTimeoutMs } from "@paperclipai/adapter-utils";
 import { ownRemoteCommandEnvironment } from "@paperclipai/adapter-utils/remote-command-environment";
 import { readPluginLoginCredential } from "./plugin-login-credential.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
@@ -80,7 +81,8 @@ import type {
   PluginEnvironmentSyncResult,
   PluginSyncOperation,
 } from "@paperclipai/plugin-sdk";
-import { ensureSshWorkspaceReady, isSshTransportFailure } from "@paperclipai/adapter-utils/ssh";
+import { ensureSshWorkspaceReady, isSshTransportFailure, readSshWorkspacePathRefusal } from "@paperclipai/adapter-utils/ssh";
+import { SshWorkspacePathUnavailableError } from "./ssh-workspace-path-reason.js";
 import {
   getActiveStepContext,
   runWithRuntimeParent,
@@ -1310,6 +1312,10 @@ function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
         // here means the host was unreachable or dropped the session before
         // any agent work. The closed errno lets lease acquisition retry it
         // like any other environment provider outage.
+        // A path that the SSH user cannot create or enter is the owner's
+        // configuration, and every retry repeats the same refusal.
+        const pathRefusal = readSshWorkspacePathRefusal(err);
+        if (pathRefusal !== null) throw new SshWorkspacePathUnavailableError(parsed.config.remoteWorkspacePath, pathRefusal, err);
         if (!isSshTransportFailure(err)) throw err;
         throw Object.assign(
           new Error(`SSH connection to the environment host failed: ${err instanceof Error ? err.message : String(err)}`, { cause: err }),
@@ -3862,7 +3868,9 @@ function createPluginEnvironmentDriver(
       const warm = mayWarmResume && !perTurnHarness &&
         driver.warmTaskVersion === 1 &&
         workerManager.getWorker(plugin.id)?.supportedMethods.includes("environmentResumeLease");
-      const lifecyclePolicy = warm ? { mode: "warm", idleTimeoutMs: parsed.config.runnerIdleTimeoutMs ?? 300_000 } : { mode: "per_turn", idleTimeoutMs: null };
+      const lifecyclePolicy = warm
+        ? { mode: "warm", idleTimeoutMs: resolvePaperclipRunnerIdleTimeoutMs(parsed.config.runnerIdleTimeoutMs, resolveDefaultPaperclipRunnerIdleTimeoutMs()) }
+        : { mode: "per_turn", idleTimeoutMs: null };
       const fingerprint = createHash("sha256").update(JSON.stringify([parsed.config, input.agentId, input.runnerTaskProjectIds ?? [], ...(input.purpose ? [input.purpose, input.loginCommandKey] : [])])).digest("hex");
       const checkActiveReplay = driver.sessionHandoffVersion === 1 && mayCheckActiveReplay;
       const active = checkActiveReplay ? rawActive : [];

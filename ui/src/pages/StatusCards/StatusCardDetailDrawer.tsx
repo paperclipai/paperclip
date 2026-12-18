@@ -42,7 +42,7 @@ import {
 } from "./format";
 import type { StatusCardView } from "./types";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
-import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 
 export function StatusCardDetailDrawer({
   card,
@@ -588,7 +588,7 @@ function WatchedIssueRow({ issue }: { issue: CompanySearchIssueSummary }) {
         {issue.identifier ?? issue.id.slice(0, 8)}
       </Link>
       <IssueStatusBadge {...taskStatusIconProps(issue)} />
-      <span className="min-w-0 flex-1 truncate">{issue.title}</span>
+      <span className={cn("min-w-0 flex-1 truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{issue.title}</span>
       <span className="shrink-0 text-muted-foreground">{relativeTime(issue.updatedAt)}</span>
     </div>
   );

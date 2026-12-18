@@ -226,6 +226,19 @@ fn remember_spawned_descendants(
     params: &Value,
 ) -> Result<(), &'static str> {
     let item = &params["item"];
+    if matches!(method, "item/started" | "item/completed") && item["type"] == "subAgentActivity" {
+        if params["threadId"] != root {
+            return Err("invalid_spawn_lineage");
+        }
+        let agent_thread_id = item["agentThreadId"]
+            .as_str()
+            .ok_or("invalid_spawn_lineage")?;
+        if agent_thread_id.is_empty() || agent_thread_id.len() > 240 || agent_thread_id == root {
+            return Err("invalid_spawn_lineage");
+        }
+        remember_descendant_thread(ids, agent_thread_id)?;
+        return Ok(());
+    }
     if method != "item/completed"
         || item["type"] != "collabAgentToolCall"
         || item["tool"] != "spawnAgent"
@@ -2923,7 +2936,10 @@ impl CodexProvider {
         }
         message.get("id").is_none()
             && normalized_codex_terminal_event_type(method, params).is_none()
-            && params.pointer("/item/type").and_then(Value::as_str) != Some("collabAgentToolCall")
+            && !matches!(
+                params.pointer("/item/type").and_then(Value::as_str),
+                Some("collabAgentToolCall" | "subAgentActivity")
+            )
             && matches!(
                 classify_notification_thread(
                     method,
@@ -7373,6 +7389,83 @@ mod notification_identity_tests {
             Err("provider_descendant_capacity_exhausted")
         );
         assert_eq!(full.len(), MAX_DESCENDANT_THREAD_IDS);
+    }
+
+    #[test]
+    fn sub_agent_activity_registers_descendant_thread_on_start_and_complete() {
+        let started = json!({
+            "threadId": "root",
+            "turnId": "turn-1",
+            "item": {
+                "type": "subAgentActivity",
+                "model": "gpt-5.6-sol",
+                "reasoningEffort": "high",
+                "id": "call_alpha",
+                "kind": "started",
+                "agentThreadId": "child-alpha",
+                "agentPath": "/root/read_alpha"
+            }
+        });
+        let mut ids = BTreeSet::new();
+        remember_spawned_descendants(&mut ids, "root", "item/started", &started).unwrap();
+        assert!(ids.contains("child-alpha"));
+        assert_eq!(
+            classify_notification_thread(
+                "turn/started",
+                "root",
+                &ids,
+                &json!({"threadId": "child-alpha", "turn": {"id": "child-turn"}})
+            )
+            .unwrap(),
+            NotificationThread::Descendant
+        );
+
+        let completed = json!({
+            "threadId": "root",
+            "turnId": "turn-1",
+            "item": {
+                "type": "subAgentActivity",
+                "model": null,
+                "reasoningEffort": null,
+                "id": "subagent-completed-1",
+                "kind": "completed",
+                "agentThreadId": "child-beta",
+                "agentPath": "/root/read_beta"
+            }
+        });
+        remember_spawned_descendants(&mut ids, "root", "item/completed", &completed).unwrap();
+        assert!(ids.contains("child-beta"));
+
+        // Foreign root or invalid agentThreadId fails closed
+        let mut bad_root = started.clone();
+        bad_root["threadId"] = json!("foreign");
+        assert!(remember_spawned_descendants(
+            &mut BTreeSet::new(),
+            "root",
+            "item/started",
+            &bad_root
+        )
+        .is_err());
+
+        for bad_id in [json!(""), json!("root"), json!(42), json!(null)] {
+            let mut bad = started.clone();
+            bad["item"]["agentThreadId"] = bad_id;
+            assert!(remember_spawned_descendants(
+                &mut BTreeSet::new(),
+                "root",
+                "item/started",
+                &bad
+            )
+            .is_err());
+        }
+
+        let mut full: BTreeSet<String> = (0..MAX_DESCENDANT_THREAD_IDS)
+            .map(|n| format!("child-{n}"))
+            .collect();
+        assert_eq!(
+            remember_spawned_descendants(&mut full, "root", "item/started", &started),
+            Err("provider_descendant_capacity_exhausted")
+        );
     }
 
     #[test]

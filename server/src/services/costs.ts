@@ -473,15 +473,11 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             count(distinct hr.id)::int AS "runCount",
             sum(eg.cost_cents_numeric) AS sort_cost
           FROM event_groups AS eg
-          LEFT JOIN LATERAL (
-            SELECT h.id, h.responsible_user_id
-            FROM ${heartbeatRuns} AS h
-            WHERE eg.heartbeat_run_id IS NOT NULL
-              AND h.id = eg.heartbeat_run_id
-              AND h.company_id = ${companyId}
-              AND h.agent_id = eg.agent_id
-            LIMIT 1
-          ) AS hr ON true
+          LEFT JOIN ${heartbeatRuns} AS hr
+            ON eg.heartbeat_run_id IS NOT NULL
+            AND hr.id = eg.heartbeat_run_id
+            AND hr.company_id = ${companyId}
+            AND hr.agent_id = eg.agent_id
           -- Never resolve names through a foreign-company run or membership. Retain
           -- former members' historical spend; missing attribution remains in the total.
           -- The synthetic Board principal is not a person. Any historical charges
@@ -827,6 +823,8 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         ? sql`and ${costEvents.occurredAt} <= ${resolvedRange.to.toISOString()}::timestamptz`
         : sql``;
 
+      const hasLegacyRunsInitPlanGuard = sql`EXISTS (SELECT 1 FROM legacy_run_ids)`;
+
       const rows = await db.execute<{
         projectId: string | null;
         projectName: string | null;
@@ -873,30 +871,30 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           WHERE we.project_id IS NULL
             AND we.legacy_run_id IS NOT NULL
         ),
+        run_issue_links AS MATERIALIZED (
+          SELECT DISTINCT
+            lr.legacy_run_id AS run_id,
+            al.entity_id::uuid AS issue_id
+          FROM legacy_run_ids AS lr
+          INNER JOIN ${activityLog} AS al
+            ON al.company_id = ${companyId}
+            AND al.entity_type = 'issue'
+            AND al.run_id = lr.legacy_run_id
+            AND al.entity_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          WHERE ${hasLegacyRunsInitPlanGuard}
+        ),
         run_project_links AS (
           SELECT
-            lr.legacy_run_id AS run_id,
-            linked.linked_project_id
-          FROM legacy_run_ids AS lr
-          CROSS JOIN LATERAL (
-            SELECT min(i.project_id::text)::uuid AS linked_project_id
-            FROM ${activityLog} AS al
-            INNER JOIN LATERAL (
-              SELECT iss.project_id
-              FROM ${issues} AS iss
-              WHERE iss.id = CASE
-                  WHEN al.entity_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-                  THEN al.entity_id::uuid
-                END
-                AND iss.company_id = ${companyId}
-                AND iss.project_id IS NOT NULL
-              LIMIT 1
-            ) AS i ON true
-            WHERE al.company_id = ${companyId}
-              AND al.entity_type = 'issue'
-              AND al.run_id = lr.legacy_run_id
-            HAVING count(distinct i.project_id) = 1
-          ) AS linked
+            ril.run_id,
+            min(iss.project_id::text)::uuid AS linked_project_id
+          FROM run_issue_links AS ril
+          INNER JOIN ${issues} AS iss
+            ON iss.id = ril.issue_id
+            AND iss.company_id = ${companyId}
+            AND iss.project_id IS NOT NULL
+          WHERE ${hasLegacyRunsInitPlanGuard}
+          GROUP BY ril.run_id
+          HAVING count(distinct iss.project_id) = 1
         ),
         project_rollup AS (
           SELECT

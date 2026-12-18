@@ -1,4 +1,12 @@
 import { CatalogTile } from "@/components/CatalogTile";
+import {
+  DiscoveryLoadMoreFooter,
+  INITIAL_VISIBLE_CARDS,
+  useFolderLookupMap,
+  useProgressiveDiscoveryBatch,
+  useStableCallback,
+  useStableOptionalCallback,
+} from "./company-skills-discovery-batching";
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { SkillsNavigationTabs } from "@/components/skill-studio/SkillsNavigationTabs";
 import { SkillsToolbar, type DiscoverySort } from "@/components/skill-studio/SkillsToolbar";
@@ -7,7 +15,7 @@ import { skillFileLinkHref } from "@/lib/skill-file-links";
 import { SkillSourceProvenance } from "../components/SkillSourceProvenance";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { AgentAvatar } from "@/components/AgentAvatar";
-import { useCallback, useEffect, useMemo, useRef, useState, type SVGProps } from "react";
+import { memo, startTransition, useCallback, useEffect, useMemo, useRef, useState, type SVGProps } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
@@ -51,7 +59,15 @@ import { CopyText } from "../components/CopyText";
 import { Identity } from "../components/Identity";
 import { AgentMultiSelect } from "../components/AgentMultiSelect";
 import { useAdapterCapabilities } from "../adapters/use-adapter-capabilities";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
+import { useScopedRequestSignal } from "@/lib/useScopedRequestSignal";
+import {
+  buildSyntheticSkillMarkdownFile,
+  isCompanySkillsPageContentReady,
+  resolveCompanySkillsSurface,
+  resolveSkillDetailRequestRef,
+} from "./company-skills-readiness";
 import {
   SkillPolicyDenialNotice,
   useSkillPolicyDenial,
@@ -812,9 +828,10 @@ function SkillCategoryChip({ label }: { label: string }) {
   );
 }
 
-function SkillCard({
+const SkillCard = memo(function SkillCard({
   card,
   folders,
+  foldersById,
   selected = false,
   selectMode = false,
   showFolderBadge = false,
@@ -826,6 +843,7 @@ function SkillCard({
 }: {
   card: DiscoveryCard;
   folders?: FolderListItem[];
+  foldersById?: ReadonlyMap<string, FolderListItem>;
   selected?: boolean;
   selectMode?: boolean;
   /** Show the card's folder so search results reveal where an item lives (user story 5). */
@@ -836,12 +854,13 @@ function SkillCard({
   onCreateFolderAndMove?: (card: DiscoveryCard) => void;
   onOpenMove?: (card: DiscoveryCard) => void;
 }) {
+  const [menuOpen, setMenuOpen] = useState(false);
   const source = sourceMeta(card.sourceBadge ?? "catalog", card.sourceLabel ?? null);
   const SourceIcon = source.icon;
-  const badgeFolder = showFolderBadge && card.installed
-    ? (card.folderId ? folders?.find((folder) => folder.id === card.folderId) ?? null : null)
-    : undefined;
-  const cardFolder = card.folderId ? folders?.find((folder) => folder.id === card.folderId) ?? null : null;
+  const cardFolder = card.folderId
+    ? (foldersById ? foldersById.get(card.folderId) ?? null : folders?.find((folder) => folder.id === card.folderId) ?? null)
+    : null;
+  const badgeFolder = showFolderBadge && card.installed ? cardFolder : undefined;
   const canMove = card.installed
     && !card.required
     && !(cardFolder && isBundledFolder(cardFolder));
@@ -856,7 +875,7 @@ function SkillCard({
     />
   ) : null;
   const menu = canMove && folders && onMove && onCreateFolderAndMove ? (
-    <DropdownMenu>
+    <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
       <DropdownMenuTrigger asChild>
         <Button
           variant="ghost"
@@ -868,23 +887,25 @@ function SkillCard({
           <MoreHorizontal className="h-4 w-4" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" onClick={(event) => event.stopPropagation()}>
-        {onOpenMove ? (
-          <>
-            <DropdownMenuItem onSelect={() => onOpenMove(card)}>
-              <FolderInput className="h-3.5 w-3.5" />
-              Move to folder…
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
-          </>
-        ) : null}
-        <MoveToMenu
-          folders={folders}
-          currentFolderId={card.folderId}
-          onMove={(folderId) => onMove(card, folderId)}
-          onCreateAndMove={() => onCreateFolderAndMove(card)}
-        />
-      </DropdownMenuContent>
+      {menuOpen ? (
+        <DropdownMenuContent align="end" onClick={(event) => event.stopPropagation()}>
+          {onOpenMove ? (
+            <>
+              <DropdownMenuItem onSelect={() => onOpenMove(card)}>
+                <FolderInput className="h-3.5 w-3.5" />
+                Move to folder…
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+            </>
+          ) : null}
+          <MoveToMenu
+            folders={folders}
+            currentFolderId={card.folderId}
+            onMove={(folderId) => onMove(card, folderId)}
+            onCreateAndMove={() => onCreateFolderAndMove(card)}
+          />
+        </DropdownMenuContent>
+      ) : null}
     </DropdownMenu>
   ) : null;
   const folder = badgeFolder !== undefined ? (
@@ -893,12 +914,16 @@ function SkillCard({
       <span className="truncate">{badgeFolder ? badgeFolder.name : "Unfiled"}</span>
     </div>
   ) : null;
-  const summary = resolveSkillSummaryText({
-    tagline: card.tagline,
-    description: card.description,
-    key: card.key,
-    name: card.name,
-  }) ?? "";
+  const summary = useMemo(
+    () =>
+      resolveSkillSummaryText({
+        tagline: card.tagline,
+        description: card.description,
+        key: card.key,
+        name: card.name,
+      }) ?? "",
+    [card.tagline, card.description, card.key, card.name],
+  );
   const enablement = card.installed
     ? card.agentCount > 0
       ? `Enabled for ${card.agentCount} ${card.agentCount === 1 ? "agent" : "agents"}`
@@ -961,7 +986,7 @@ function SkillCard({
       className={cn(
         // Quiet interactive-card affordance (DECISION-SHEET: one recipe for
         // clickable cards): pointer cursor, border darkens, slight lift.
-        "group flex h-full min-h-(--sz-11_5rem) flex-col rounded-lg border border-border bg-card p-4 text-left cursor-pointer transition-colors hover:border-foreground/20 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        "group flex h-full min-h-(--sz-11_5rem) flex-col rounded-lg border border-border bg-card p-4 text-left cursor-pointer transition-colors hover:border-foreground/20 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [content-visibility:auto] [contain-intrinsic-size:auto_var(--sz-11_5rem)]",
         card.required && "bg-muted/30",
       )}
     >
@@ -1036,7 +1061,9 @@ function SkillCard({
       </div>
     </div>
   );
-}
+});
+
+export { INITIAL_VISIBLE_CARDS };
 
 export type DiscoveryCategory = { slug: string; count: number };
 
@@ -1237,11 +1264,26 @@ export function DiscoveryGrid({
   const showFolderRail = Boolean(
     showBrowseRails && folderResult && folderResult.folders.length > 0 && onFolderSelect && folderActionsReady,
   );
+  const foldersById = useFolderLookupMap(folderResult?.folders);
+  const selectedSkillIdSet = useMemo(() => new Set(selectedSkillIds), [selectedSkillIds]);
+  const stableOnOpenCard = useStableCallback(onOpenCard);
+  const stableOnSelectCard = useStableOptionalCallback(onSelectCard);
+  const stableOnMoveCard = useStableOptionalCallback(onMoveCard);
+  const stableOnCreateFolderAndMoveCard = useStableOptionalCallback(onCreateFolderAndMoveCard);
+  const stableOnOpenMoveCard = useStableOptionalCallback(onOpenMoveCard);
+  const batchResetKey = `${collectionView ?? ""}\0${tab}\0${sourceBadgeFilter}\0${activeCategory ?? ""}\0${search}\0${sort}\0${folderSelection}`;
+  const {
+    visibleItems: visibleCards,
+    remainingCount,
+    gridRef,
+    setLoadMoreEl,
+    handleManualShowMore,
+  } = useProgressiveDiscoveryBatch(sourceFilteredCards, batchResetKey);
   const activeProjectFolder = useMemo(() => {
     if (!folderResult || folderSelection === "all" || folderSelection === "unfiled") return null;
-    const folder = folderResult.folders.find((candidate) => candidate.id === folderSelection);
+    const folder = foldersById.get(folderSelection);
     return folder?.systemKey?.startsWith("project:") ? folder : null;
-  }, [folderResult, folderSelection]);
+  }, [folderResult, folderSelection, foldersById]);
   const activeProjectId = activeProjectFolder?.systemKey?.slice("project:".length) || null;
 
   return (
@@ -1430,25 +1472,32 @@ export function DiscoveryGrid({
                 {activeCategory ? <span className="capitalize"> · {activeCategory}</span> : null}
               </p>
               <div
+                ref={gridRef}
                 role={uiRefresh ? "list" : undefined}
                 className={uiStyle("grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(19rem,1fr))]", "grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(min(100%,19rem),1fr))]")}
               >
-                {sourceFilteredCards.map((card) => (
+                {visibleCards.map((card) => (
                   <SkillCard
                     key={card.key}
                     card={card}
                     folders={folderResult?.folders}
-                    selected={selectedSkillIds.includes(card.skillId ?? "")}
+                    foldersById={foldersById}
+                    selected={Boolean(card.skillId && selectedSkillIdSet.has(card.skillId))}
                     selectMode={selectMode}
                     showFolderBadge={Boolean(folderResult && search.trim())}
-                    onOpen={onOpenCard}
-                    onSelectChange={onSelectCard}
-                    onMove={onMoveCard}
-                    onCreateFolderAndMove={onCreateFolderAndMoveCard}
-                    onOpenMove={onOpenMoveCard}
+                    onOpen={stableOnOpenCard}
+                    onSelectChange={stableOnSelectCard}
+                    onMove={stableOnMoveCard}
+                    onCreateFolderAndMove={stableOnCreateFolderAndMoveCard}
+                    onOpenMove={stableOnOpenMoveCard}
                   />
                 ))}
               </div>
+              <DiscoveryLoadMoreFooter
+                remainingCount={remainingCount}
+                sentinelRef={setLoadMoreEl}
+                onShowMore={handleManualShowMore}
+              />
             </>
           )}
         </div>
@@ -4185,17 +4234,21 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   }, [effectiveDiscoveryTab, discoverySearch, visibleDiscoveryCategory, sourceFilter, discoverySort]);
 
   function setDiscoveryTab(tab: DiscoveryTab) {
-    setSearchParams((current) => withDiscoveryTab(current, tab));
+    startTransition(() => {
+      setSearchParams((current) => withDiscoveryTab(current, tab));
+    });
   }
 
   function setLegacyDiscoveryTab(tab: "all" | "installed" | "catalog" | "bundled") {
-    setSearchParams((current) => {
-      const params = new URLSearchParams(current);
-      if (tab === "installed") params.delete("tab");
-      else params.set("tab", tab);
-      params.delete("category");
-      if (tab !== "installed") params.delete("folder");
-      return params;
+    startTransition(() => {
+      setSearchParams((current) => {
+        const params = new URLSearchParams(current);
+        if (tab === "installed") params.delete("tab");
+        else params.set("tab", tab);
+        params.delete("category");
+        if (tab !== "installed") params.delete("folder");
+        return params;
+      });
     });
   }
 
@@ -4291,12 +4344,13 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     setSelectedSkillIds([]);
   }, [streamlinedUiEnabled]);
 
+  const getSkillPageSignal = useScopedRequestSignal(selectedCompanyId ?? "");
   const skillsQuery = useQuery({
     queryKey: [...queryKeys.companySkills.list(selectedCompanyId ?? ""), "list"],
-    queryFn: ({ signal }) =>
+    queryFn: () =>
       api.get<CompanySkillListItem[]>(
         `/companies/${encodeURIComponent(selectedCompanyId!)}/skills?view=list`,
-        { signal },
+        { signal: getSkillPageSignal("list") },
       ),
     enabled: Boolean(selectedCompanyId),
     staleTime: 60_000,
@@ -4337,29 +4391,22 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   );
 
   const resolvedRouteSkillId = routeResolution.skill?.id ?? null;
-  const tokenCachedDetail = selectedCompanyId && routeSkillToken
-    ? queryClient.getQueryData<CompanySkillDetail>(queryKeys.companySkills.detail(selectedCompanyId, routeSkillToken))
-    : undefined;
-  const canonicalSkillId = resolvedRouteSkillId
-    ?? (tokenCachedDetail && typeof tokenCachedDetail.id === "string" ? tokenCachedDetail.id : null);
-  const tokenDetailState = selectedCompanyId && routeSkillToken
-    ? queryClient.getQueryState(queryKeys.companySkills.detail(selectedCompanyId, routeSkillToken))
-    : undefined;
-  const canonicalDetailState = selectedCompanyId && canonicalSkillId
-    ? queryClient.getQueryState(queryKeys.companySkills.detail(selectedCompanyId, canonicalSkillId))
-    : undefined;
-  // Unblock detailQuery from skillsQuery on direct /skills/:skillRef navigation while
-  // keeping the in-flight token request intact until it seeds the canonical UUID cache key.
-  const detailRequestRef = !routeSkillToken
-    ? null
-    : canonicalSkillId && (canonicalDetailState?.data !== undefined || tokenDetailState?.fetchStatus !== "fetching")
-      ? canonicalSkillId
-      : routeSkillToken;
+  const { canonicalSkillId, detailRequestRef } = resolveSkillDetailRequestRef(
+    queryClient,
+    selectedCompanyId,
+    routeSkillToken,
+    resolvedRouteSkillId,
+  );
+  const getSkillDetailSignal = useScopedRequestSignal(
+    selectedCompanyId && detailRequestRef ? `${selectedCompanyId}\0${detailRequestRef}` : "",
+  );
 
   const detailQuery = useQuery({
     queryKey: queryKeys.companySkills.detail(selectedCompanyId ?? "", detailRequestRef ?? ""),
-    queryFn: async ({ signal }) => {
-      const detail = await companySkillsApi.detail(selectedCompanyId!, detailRequestRef!, { signal });
+    queryFn: async () => {
+      const detail = await companySkillsApi.detail(selectedCompanyId!, detailRequestRef!, {
+        signal: getSkillDetailSignal("detail"),
+      });
       if (detail && typeof detail.id === "string" && detail.id !== detailRequestRef) {
         queryClient.setQueryData(queryKeys.companySkills.detail(selectedCompanyId!, detail.id), detail);
       }
@@ -4371,8 +4418,6 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   });
   const detailView = useQueryView(detailQuery);
 
-  // At `/skills` root the discovery grid is shown, so we no longer auto-select
-  // the first skill; a skill is only "selected" once it is in the route.
   const selectedSkillId = routeSkillToken
     ? (canonicalSkillId ?? (detailQuery.data && typeof detailQuery.data.id === "string" ? detailQuery.data.id : null))
     : null;
@@ -4381,64 +4426,34 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   const matchingDetail = activeDetail && (!selectedSkillId || activeDetail.id === selectedSkillId)
     ? activeDetail
     : null;
-  const matchingDetailId = matchingDetail?.id ?? null;
-  const matchingDetailVersionId = matchingDetail?.currentVersionId ?? null;
-  const matchingDetailMarkdown = matchingDetail?.markdown;
-  const matchingDetailEditable = matchingDetail?.editable ?? false;
-  const isDiskBackedLocalSkill = Boolean(
-    matchingDetail
-    && (matchingDetail.sourceType === "local_path" || matchingDetail.sourceType === "catalog")
-    && !(
-      matchingDetail.currentVersionId
-      && (
-        matchingDetail.metadata?.skillSourceId
-        || matchingDetail.metadata?.sourceKind === "paperclip_bundled"
-      )
-    ),
+  const syntheticSkillMarkdownFile = useMemo<CompanySkillFileDetail | null>(
+    () => buildSyntheticSkillMarkdownFile(matchingDetail, selectedPath),
+    [matchingDetail, selectedPath],
   );
-  const syntheticSkillMarkdownFile = useMemo<CompanySkillFileDetail | null>(() => {
-    if (
-      selectedPath !== "SKILL.md"
-      || !matchingDetailId
-      || isDiskBackedLocalSkill
-      || typeof matchingDetailMarkdown !== "string"
-    ) {
-      return null;
-    }
-    return {
-      skillId: matchingDetailId,
-      versionId: matchingDetailVersionId,
-      path: "SKILL.md",
-      kind: "skill",
-      content: matchingDetailMarkdown,
-      language: "markdown",
-      markdown: true,
-      editable: matchingDetailEditable,
-    };
-  }, [
-    isDiskBackedLocalSkill,
-    matchingDetailEditable,
-    matchingDetailId,
-    matchingDetailMarkdown,
-    matchingDetailVersionId,
-    selectedPath,
-  ]);
 
   const skipFileQueryForSkillMd = selectedPath === "SKILL.md"
     && (Boolean(syntheticSkillMarkdownFile) || detailQuery.isLoading || !matchingDetail);
 
+  const fileQueryEnabled = Boolean(selectedCompanyId && selectedSkillId && selectedPath && !skipFileQueryForSkillMd);
+  const getSkillFileSignal = useScopedRequestSignal(
+    selectedCompanyId && selectedSkillId ? `${selectedCompanyId}\0${selectedSkillId}\0${selectedPath}` : "",
+  );
   const fileQuery = useQuery({
     queryKey: queryKeys.companySkills.file(selectedCompanyId ?? "", selectedSkillId ?? "", selectedPath),
-    queryFn: ({ signal }) => companySkillsApi.file(selectedCompanyId!, selectedSkillId!, selectedPath, { signal }),
-    enabled: Boolean(selectedCompanyId && selectedSkillId && selectedPath && !skipFileQueryForSkillMd),
+    queryFn: () => companySkillsApi.file(selectedCompanyId!, selectedSkillId!, selectedPath, { signal: getSkillFileSignal("file") }),
+    enabled: fileQueryEnabled,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
+  const fileView = useQueryView(fileQuery);
 
   const shouldLoadVersions = detailTab === "versions" || detailTab === "agents" || attachVersionsRequested;
+  const getSkillVersionsSignal = useScopedRequestSignal(
+    selectedCompanyId && selectedSkillId ? `${selectedCompanyId}\0${selectedSkillId}` : "",
+  );
   const versionsQuery = useQuery({
     queryKey: queryKeys.companySkills.versions(selectedCompanyId ?? "", selectedSkillId ?? ""),
-    queryFn: ({ signal }) => companySkillsApi.versions(selectedCompanyId!, selectedSkillId!, { signal }),
+    queryFn: () => companySkillsApi.versions(selectedCompanyId!, selectedSkillId!, { signal: getSkillVersionsSignal("versions") }),
     enabled: Boolean(selectedCompanyId && selectedSkillId && shouldLoadVersions),
     staleTime: 30_000,
     refetchOnWindowFocus: false,
@@ -4449,6 +4464,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     queryFn: () => companySkillsApi.detail(selectedCompanyId!, studioForkFromId!),
     enabled: Boolean(selectedCompanyId && isStudioNew && studioForkFromId),
   });
+  const studioForkDetailView = useQueryView(studioForkDetailQuery);
 
   const studioDraft = useMemo(() => {
     if (!isStudioNew) return buildBlankSkillDraft();
@@ -4808,13 +4824,42 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     staleTime: 60_000,
   });
   const catalogDetailView = useQueryView(catalogDetailQuery);
-
+  const catalogFileQueryEnabled = Boolean(selectedCompanyId && selectedCatalogRef && catalogSelectedPath);
   const catalogFileQuery = useQuery({
     queryKey: queryKeys.companySkills.catalogFile(selectedCatalogRef ?? "", catalogSelectedPath),
     queryFn: () => companySkillsApi.catalogFile(selectedCatalogRef!, catalogSelectedPath),
-    enabled: Boolean(selectedCompanyId && selectedCatalogRef && catalogSelectedPath),
+    enabled: catalogFileQueryEnabled,
     staleTime: 60_000,
   });
+  const catalogFileView = useQueryView(catalogFileQuery);
+  const discoveryNeedsCatalog = effectiveDiscoveryTab !== "installed";
+  const activeSurface = resolveCompanySkillsSurface({
+    isStudioNew,
+    isDiscovery,
+    activeView,
+    selectedSkillId,
+    selectedCatalogRef,
+  });
+  usePageContentReady(
+    isCompanySkillsPageContentReady({
+      surface: activeSurface,
+      studioForkFromId,
+      studioForkDetailViewKind: studioForkDetailView.kind,
+      detailQueryEnabled: Boolean(selectedCompanyId && detailRequestRef),
+      detailViewKind: detailView.kind,
+      fileQueryEnabled,
+      hasActiveFile: Boolean(syntheticSkillMarkdownFile ?? fileQuery.data ?? (displayedFile && (!selectedSkillId || displayedFile.skillId === selectedSkillId) && displayedFile.path === selectedPath ? displayedFile : null)),
+      fileViewKind: fileView.kind,
+      catalogDetailViewKind: catalogDetailView.kind,
+      catalogFileQueryEnabled,
+      catalogFileViewKind: catalogFileView.kind,
+      discoveryNeedsCatalog,
+      skillsViewKind: skillsView.kind,
+      catalogListViewKind: catalogListView.kind,
+    }),
+    null,
+    { enabled: Boolean(selectedCompanyId) },
+  );
 
   const agentsQuery = useQuery({
     queryKey: queryKeys.agents.list(selectedCompanyId ?? ""),
@@ -5665,7 +5710,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
         onCreateFolder={createFolderInline}
       />
 
-      {isStudioNew ? (
+      {activeSurface.kind === "studio-new" ? (
         <div className="min-h-(--sz-calc-30)">
           <div className="border-b border-border px-4 py-5">
             <Link
@@ -5696,7 +5741,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
             </div>
           </div>
         </div>
-      ) : isDiscovery ? (
+      ) : activeSurface.kind === "discovery" ? (
         <>
         {!streamlinedUiEnabled ? (
           <div className="px-4 pt-4">
@@ -5727,9 +5772,8 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           onOpenCard={openDiscoveryCard}
           loading={
             skillsQuery.isLoading
-            || catalogListQuery.isLoading
             || skillsView.kind === "reconnecting"
-            || catalogListView.kind === "reconnecting"
+            || (discoveryNeedsCatalog && (catalogListQuery.isLoading || catalogListView.kind === "reconnecting"))
             || (activeSearchQueryPending && visibleDiscoveryCards.length === 0)
           }
           error={discoveryFailure?.error}
@@ -5808,7 +5852,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           showBrowseRails={browseRailsEnabled}
         />
         </>
-      ) : activeView === "installed" && selectedSkillId ? (
+      ) : activeSurface.kind === "skill-detail" ? (
         <SkillDetailPage
           detail={activeDetail}
           folderDisplayPath={activeSkillFolderDisplayPath}
@@ -5835,18 +5879,18 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           onSubmitAttach={handleAttachSubmit}
           onAttachPopoverOpen={() => setAttachVersionsRequested(true)}
           attachPending={attachAgentsMutation.isPending}
-          expandedDirs={expandedDirs[selectedSkillId] ?? new Set<string>()}
+          expandedDirs={expandedDirs[activeSurface.skillId] ?? new Set<string>()}
           onToggleDir={(path) => {
             setExpandedDirs((current) => {
-              const next = new Set(current[selectedSkillId] ?? []);
+              const next = new Set(current[activeSurface.skillId] ?? []);
               if (next.has(path)) next.delete(path);
               else next.add(path);
-              return { ...current, [selectedSkillId]: next };
+              return { ...current, [activeSurface.skillId]: next };
             });
           }}
           onSelectPath={(path) => {
             setDetailTab("files");
-            navigate(routeForSkillId(selectedSkillId, path));
+            navigate(routeForSkillId(activeSurface.skillId, path));
           }}
           updateStatus={updateStatusQuery.data}
           updateStatusLoading={updateStatusQuery.isLoading}
@@ -5869,9 +5913,9 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           updateSettingsPending={updateSkillSettings.isPending}
           onDelete={openDeleteDialog}
           deletePending={deleteSkill.isPending}
-          studioHref={skillStudioRoute(selectedSkillId)}
+          studioHref={skillStudioRoute(activeSurface.skillId)}
         />
-      ) : selectedCatalogRef ? (
+      ) : activeSurface.kind === "catalog-detail" ? (
         // Catalog / optional / bundled skills open as a regular full page in the
         // new store — no modal, no legacy split view (PAP-10907).
         <div className="min-h-(--sz-calc-30)">
@@ -5906,7 +5950,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
                     })
                   }
                   onSelectPath={(path) => setCatalogSelectedPath(path)}
-                  fileHref={() => `/skills?catalog=${encodeURIComponent(selectedCatalogRef)}`}
+                  fileHref={() => `/skills?catalog=${encodeURIComponent(activeSurface.catalogRef)}`}
                 />
               </aside>
               <div className="min-w-0">

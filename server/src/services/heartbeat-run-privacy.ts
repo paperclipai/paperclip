@@ -1,6 +1,6 @@
 import type { Db } from "@paperclipai/db";
 import { executionWorkspaces, issues, heartbeatRuns } from "@paperclipai/db";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import {
   canActorReadExecutionWorkspace,
   executionWorkspaceReadSqlCondition,
@@ -31,6 +31,76 @@ type RunIssueBinding = {
   issueId?: string | null;
 };
 
+export type HeartbeatRunReadOptions = {
+  /**
+   * Company ID for which the caller already verified `company_scope:read`
+   * in this request. When set for an eligible board actor, existence and
+   * privacy are evaluated in one SQL query via `issueReadSqlCondition`
+   * instead of separate issue-existence, issue-privacy, and project reads.
+   */
+  verifiedCompanyScopeReadId?: string;
+};
+
+export function canUseBoardSqlPushdownForActor(
+  actor: AuthorizationActor,
+  verifiedCompanyScopeReadId?: string,
+): verifiedCompanyScopeReadId is string {
+  return Boolean(
+    verifiedCompanyScopeReadId
+    && actor.type === "board"
+    && actor.source !== "mcp_oauth"
+    && !actor.ignoreInstanceAdmin
+    && !actor.authorizingUserId
+    && issuePrivacyMode() !== "shadow",
+  );
+}
+
+export function buildHeartbeatRunBoardReadSql(boardReadCondition: SQL<boolean>) {
+  return sql<boolean>`coalesce(
+    ${heartbeatRuns.scopeKind} = 'company'
+    or (
+      ${heartbeatRuns.issueId} is not null
+      and exists (
+        select 1
+        from ${issues}
+        where ${issues.companyId} = ${heartbeatRuns.companyId}
+          and ${issues.id} = ${heartbeatRuns.issueId}
+          and ${boardReadCondition}
+      )
+    ),
+    false
+  )`.as("_canRead");
+}
+
+async function readableIssueIdsForCompany(
+  db: Db,
+  actor: AuthorizationActor,
+  companyId: string,
+  issueIds: readonly string[],
+): Promise<Set<string>> {
+  const allowedIds = new Set<string>();
+  if (issueIds.length === 0) return allowedIds;
+  const readCondition = await retryIdempotentDatabaseOperation(() => issueReadSqlCondition(db, actor));
+  if (issueIds.length === 1) {
+    const [singleIssueId] = issueIds;
+    const readable = await retryIdempotentDatabaseOperation(() => db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(and(eq(issues.id, singleIssueId!), eq(issues.companyId, companyId), readCondition)));
+    for (const { id } of readable) allowedIds.add(id);
+    return allowedIds;
+  }
+  for (let offset = 0; offset < issueIds.length; offset += 500) {
+    const chunk = issueIds.slice(offset, offset + 500);
+    const readable = await retryIdempotentDatabaseOperation(() => db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(and(eq(issues.companyId, companyId), sql`${issues.id} = ANY(${sql.param(chunk)}::uuid[])`, readCondition)));
+    for (const { id } of readable) allowedIds.add(id);
+  }
+  return allowedIds;
+}
+
 export async function canActorReadHeartbeatRun(
   db: Db,
   access: {
@@ -51,10 +121,20 @@ export async function canActorReadHeartbeatRun(
   },
   actor: AuthorizationActor,
   run: RunIssueBinding,
+  options?: HeartbeatRunReadOptions,
 ): Promise<boolean> {
   if (run.scopeKind === "company") return true;
   const issueId = run.issueId;
   if (!issueId) return false;
+
+  const verifiedCompanyId = options?.verifiedCompanyScopeReadId;
+  if (
+    canUseBoardSqlPushdownForActor(actor, verifiedCompanyId)
+    && run.companyId === verifiedCompanyId
+  ) {
+    const allowedIds = await readableIssueIdsForCompany(db, actor, verifiedCompanyId, [issueId]);
+    return allowedIds.has(issueId);
+  }
 
   // Callers pass the pooled Db, not a transaction. The existence check and
   // the issue:read decision only read, so each rebuilds after a transient
@@ -87,15 +167,7 @@ export async function getHeartbeatRunReadDecisions(
   access: Parameters<typeof canActorReadHeartbeatRun>[1],
   actor: AuthorizationActor,
   runs: readonly RunIssueBinding[],
-  options?: {
-    /**
-     * Company ID for which the caller already verified `company_scope:read`
-     * in this request. When set for an eligible board actor, existence and
-     * privacy are evaluated in one SQL query via `issueReadSqlCondition`
-     * instead of separate issue-existence, issue-privacy, and project reads.
-     */
-    verifiedCompanyScopeReadId?: string;
-  },
+  options?: HeartbeatRunReadOptions,
 ): Promise<boolean[]> {
   const decideReads = access.decideReads;
   if (decideReads) {
@@ -109,29 +181,14 @@ export async function getHeartbeatRunReadDecisions(
       ids.add(run.issueId);
     }
     const verifiedCompanyId = options?.verifiedCompanyScopeReadId;
-    const canUseBoardSqlPushdown = Boolean(
-      verifiedCompanyId
-      && actor.type === "board"
-      && actor.source !== "mcp_oauth"
-      && !actor.ignoreInstanceAdmin
-      && !actor.authorizingUserId
-      && issuePrivacyMode() !== "shadow"
+    const verifiedCompanyIssueIds = verifiedCompanyId ? issuesByCompany.get(verifiedCompanyId) : undefined;
+    if (
+      canUseBoardSqlPushdownForActor(actor, verifiedCompanyId)
       && bindings.every((run) => run.companyId === verifiedCompanyId)
       && issuesByCompany.size === 1
-      && issuesByCompany.has(verifiedCompanyId),
-    );
-    if (canUseBoardSqlPushdown) {
-      const readCondition = await retryIdempotentDatabaseOperation(() => issueReadSqlCondition(db, actor));
-      const ids = [...issuesByCompany.get(verifiedCompanyId!)!];
-      const allowedIds = new Set<string>();
-      for (let offset = 0; offset < ids.length; offset += 500) {
-        const chunk = ids.slice(offset, offset + 500);
-        const readable = await retryIdempotentDatabaseOperation(() => db
-          .select({ id: issues.id })
-          .from(issues)
-          .where(and(eq(issues.companyId, verifiedCompanyId!), sql`${issues.id} = ANY(${sql.param(chunk)}::uuid[])`, readCondition)));
-        for (const { id } of readable) allowedIds.add(id);
-      }
+      && verifiedCompanyIssueIds
+    ) {
+      const allowedIds = await readableIssueIdsForCompany(db, actor, verifiedCompanyId, [...verifiedCompanyIssueIds]);
       return bindings.map(run => run.scopeKind === "company" || Boolean(run.issueId && allowedIds.has(run.issueId)));
     }
     const usePrepared = supportsPreparedStatements(db);
@@ -170,7 +227,7 @@ export async function getHeartbeatRunReadDecisions(
     const key = JSON.stringify([binding.companyId, binding.scopeKind === "company", binding.issueId ?? null]);
     let decision = decisions.get(key);
     if (!decision) {
-      decision = canActorReadHeartbeatRun(db, access, actor, binding);
+      decision = canActorReadHeartbeatRun(db, access, actor, binding, options);
       decisions.set(key, decision);
     }
     return decision;

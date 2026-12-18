@@ -7,6 +7,7 @@ import type { AuthorizationActor } from "../services/authorization.js";
 
 const issueReadSqlConditionMock = vi.fn();
 const taskQuestionsMock = vi.fn();
+const decisionHistoryListMock = vi.fn();
 
 vi.mock("../services/authorization.js", async () => {
   const actual = await vi.importActual<typeof import("../services/authorization.js")>(
@@ -26,6 +27,18 @@ vi.mock("../services/attention.js", async () => {
     ...actual,
     attentionService: () => ({
       taskQuestions: (...args: unknown[]) => taskQuestionsMock(...args),
+    }),
+  };
+});
+
+vi.mock("../services/decision-history.js", async () => {
+  const actual = await vi.importActual<typeof import("../services/decision-history.js")>(
+    "../services/decision-history.js",
+  );
+  return {
+    ...actual,
+    decisionHistoryService: () => ({
+      list: (...args: unknown[]) => decisionHistoryListMock(...args),
     }),
   };
 });
@@ -77,6 +90,7 @@ function makeMockDb(results: unknown[][]) {
       return chain;
     };
     chain.innerJoin = pass;
+    chain.unionAll = pass;
     chain.where = (condition?: SQL) => {
       whereConditions.push({ table: tableName, condition });
       return chain;
@@ -109,13 +123,14 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
     issueReadSqlConditionMock.mockResolvedValue(sql`true`);
     taskQuestionsMock.mockReset();
     taskQuestionsMock.mockResolvedValue([]);
+    decisionHistoryListMock.mockReset();
+    decisionHistoryListMock.mockResolvedValue({ items: [], nextCursor: null });
   });
 
-  it("evaluates issueReadSqlCondition once across source() and taskScopes() for list() on empty scope", async () => {
-    const { db } = makeMockDb([
+  it("evaluates issueReadSqlCondition once across source() and single-query taskScopes() for list() and prunes zero-receipt tasks in SQL", async () => {
+    const { db, executedTables, whereConditions } = makeMockDb([
       [makeConversationRow()], // source()
-      [], // handoffTasks
-      [], // directTasks
+      [], // single issues scope query with receipt-pruning EXISTS
     ]);
     const service = conversationDecisionReceiptsService(db);
 
@@ -127,6 +142,87 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
     expect(page).toEqual({ items: [], nextCursor: null });
     expect(issueReadSqlConditionMock).toHaveBeenCalledTimes(1);
     expect(issueReadSqlConditionMock).toHaveBeenCalledWith(db, actor);
+    expect(executedTables).toEqual(["issues", "chat_task_handoffs"]);
+    expect(decisionHistoryListMock).not.toHaveBeenCalled();
+
+    const pgDialect = new PgDialect();
+    const scopeWheres = whereConditions.slice(1);
+    expect(scopeWheres).toHaveLength(2);
+    for (const scopeWhere of scopeWheres) {
+      expect(scopeWhere.condition).toBeDefined();
+      const compiled = pgDialect.sqlToQuery(scopeWhere.condition!);
+      expect(compiled.sql).not.toContain("conversation_issue");
+      expect(compiled.sql).toContain('from "issue_thread_interactions"');
+      expect(compiled.sql).toContain('"resolved_at" is not null');
+      expect(compiled.sql).toContain('from "decisions"');
+      expect(compiled.sql).toContain('from "issue_approvals"');
+      expect(compiled.sql).toContain('join "approvals"');
+    }
+  });
+
+  it("coalesces handoff and direct task scopes into one decisionHistoryService.list() call with precomputedReadCondition", async () => {
+    const handoffTaskId = "55555555-5555-4555-8555-555555555555";
+    const directTaskId = "66666666-6666-4666-8666-666666666666";
+    const resolvedReadCondition = sql<boolean>`"issues"."company_id" = ${COMPANY_ID}`;
+    issueReadSqlConditionMock.mockResolvedValueOnce(resolvedReadCondition);
+    const { db, executedTables } = makeMockDb([
+      [makeConversationRow()],
+      [
+        { id: handoffTaskId, isHandoff: true },
+        { id: directTaskId, isHandoff: false },
+      ],
+    ]);
+    const service = conversationDecisionReceiptsService(db);
+
+    await service.list(COMPANY_ID, CONVERSATION_ID, {
+      actor,
+      userId: USER_ID,
+    });
+
+    expect(issueReadSqlConditionMock).toHaveBeenCalledTimes(1);
+    expect(executedTables).toEqual(["issues", "chat_task_handoffs"]);
+    expect(decisionHistoryListMock).toHaveBeenCalledTimes(1);
+    expect(decisionHistoryListMock).toHaveBeenCalledWith(
+      COMPANY_ID,
+      expect.objectContaining({
+        issueScopes: [
+          { issueIds: [handoffTaskId] },
+          {
+            issueIds: [directTaskId],
+            since: makeConversationRow().createdAt.toISOString(),
+          },
+        ],
+        precomputedReadCondition: resolvedReadCondition,
+        sort: "newest",
+      }),
+    );
+  });
+
+  it("reuses precomputedReadCondition in list() without calling issueReadSqlCondition", async () => {
+    const handoffTaskId = "55555555-5555-4555-8555-555555555555";
+    const precomputed = sql<boolean>`"issues"."company_id" = ${COMPANY_ID}`;
+    const { db } = makeMockDb([
+      [{ id: handoffTaskId, isHandoff: true }],
+    ]);
+    const service = conversationDecisionReceiptsService(db);
+
+    await service.list(COMPANY_ID, CONVERSATION_ID, {
+      actor,
+      userId: USER_ID,
+      conversation: makeConversationRow(),
+      precomputedReadCondition: precomputed,
+    });
+
+    expect(issueReadSqlConditionMock).not.toHaveBeenCalled();
+    expect(decisionHistoryListMock).toHaveBeenCalledTimes(1);
+    expect(decisionHistoryListMock).toHaveBeenCalledWith(
+      COMPANY_ID,
+      expect.objectContaining({
+        issueScopes: [{ issueIds: [handoffTaskId] }],
+        precomputedReadCondition: precomputed,
+        sort: "newest",
+      }),
+    );
   });
 
   it("evaluates issueReadSqlCondition once and short-circuits listPendingQuestions() without scanning task scopes when 0 pending questions exist", async () => {
@@ -194,7 +290,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
       status: 404,
       message: "Conversation not found",
     });
-    expect(queriedTables).toEqual(["issues"]);
+    expect(queriedTables).toEqual(["issues", "issue_thread_interactions"]);
     expect(taskQuestionsMock).not.toHaveBeenCalled();
   });
 
@@ -213,8 +309,10 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
         { issueId: directTaskId },
         { issueId: CONVERSATION_ID },
       ], // pending issue_thread_interactions
-      [{ id: handoffTaskId }], // handoffTasks
-      [{ id: directTaskId }], // directTasks
+      [
+        { id: handoffTaskId, isHandoff: true },
+        { id: directTaskId, isHandoff: false },
+      ], // single taskScopes issues query
     ]);
     const service = conversationDecisionReceiptsService(db);
 
@@ -244,8 +342,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
     }));
     const { db, executedTables, whereConditions, appliedLimits } = makeMockDb([
       unrelatedBacklog, // pending issue_thread_interactions from other chats/tasks
-      [], // handoffTasks (none match this conversation)
-      [], // directTasks (none match this conversation)
+      [], // single unionAll taskScopes query (none match this conversation)
     ]);
     const service = conversationDecisionReceiptsService(db);
 
@@ -260,7 +357,6 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
     expect(executedTables).toEqual([
       "issue_thread_interactions",
       "chat_task_handoffs",
-      "issues",
     ]);
     expect(taskQuestionsMock).not.toHaveBeenCalled();
 
@@ -286,8 +382,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
     }));
     const { db, executedTables, whereConditions, appliedLimits } = makeMockDb([
       overflowRows, // capped at LIMIT 501
-      [], // handoffTasks
-      [], // directTasks
+      [], // single unionAll taskScopes query
     ]);
     const service = conversationDecisionReceiptsService(db);
 
@@ -302,7 +397,6 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
     expect(executedTables).toEqual([
       "issue_thread_interactions",
       "chat_task_handoffs",
-      "issues",
     ]);
     expect(taskQuestionsMock).not.toHaveBeenCalled();
 
@@ -332,8 +426,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
 
     const { db, executedTables } = makeMockDb([
       [{ createdAt: new Date("2026-10-06T12:10:00Z") }], // boundary comment lookup
-      [], // handoffTasks
-      [], // directTasks
+      [], // single unionAll taskScopes query
     ]);
     const service = conversationDecisionReceiptsService(db);
 
@@ -355,7 +448,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
     resolveReadable(sql`true`);
     const page = await listPromise;
     expect(page).toEqual({ items: [], nextCursor: null });
-    expect(executedTables).toEqual(["issue_comments", "chat_task_handoffs", "issues"]);
+    expect(executedTables).toEqual(["issue_comments", "chat_task_handoffs"]);
   });
 
   it("evaluates issueReadSqlCondition once across source() and handoffs query for listCreatedTasks() including non-empty rows", async () => {
@@ -401,5 +494,60 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
       service.list(COMPANY_ID, CONVERSATION_ID, { actor, userId: USER_ID }),
     ).rejects.toThrow("Conversation not found");
     expect(issueReadSqlConditionMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("forwards precomputedReadCondition from listPendingQuestions to attentionService.taskQuestions without re-evaluating ACL SQL", async () => {
+    const handoffTaskId = "55555555-5555-4555-8555-555555555555";
+    const precomputed = sql<boolean>`"issues"."company_id" = ${COMPANY_ID}`;
+    const expectedItems = [{ id: "q-handoff" }] as unknown as AttentionItem[];
+    taskQuestionsMock.mockResolvedValueOnce(expectedItems);
+
+    const { db } = makeMockDb([
+      [{ issueId: handoffTaskId }], // pending issue_thread_interactions
+      [{ id: handoffTaskId, isHandoff: true }], // taskScopes
+    ]);
+    const service = conversationDecisionReceiptsService(db);
+
+    const items = await service.listPendingQuestions(COMPANY_ID, CONVERSATION_ID, {
+      actor,
+      userId: USER_ID,
+      conversation: makeConversationRow(),
+      precomputedReadCondition: precomputed,
+    });
+
+    expect(items).toEqual(expectedItems);
+    expect(issueReadSqlConditionMock).not.toHaveBeenCalled();
+    expect(taskQuestionsMock).toHaveBeenCalledWith(
+      COMPANY_ID,
+      [handoffTaskId],
+      expect.objectContaining({
+        actor,
+        userId: USER_ID,
+        precomputedReadCondition: precomputed,
+      }),
+    );
+  });
+
+  it("loads narrow conversation access context via getConversationAccessContext without querying labels or description", async () => {
+    const row = {
+      ...makeConversationRow(),
+      identifier: "CHAT-1",
+      projectId: null,
+      parentId: null,
+      assigneeAgentId: AGENT_ID,
+      assigneeUserId: null,
+      status: "in_progress",
+      originKind: null,
+      originId: null,
+      responsibleUserId: null,
+      executionWorkspaceId: null,
+    };
+    const { db, queriedTables } = makeMockDb([[row]]);
+    const service = conversationDecisionReceiptsService(db);
+
+    expect(await service.getConversationAccessContext("not-an-id")).toBeNull();
+    const loaded = await service.getConversationAccessContext(CONVERSATION_ID);
+    expect(loaded).toEqual(row);
+    expect(queriedTables).toEqual(["issues"]);
   });
 });

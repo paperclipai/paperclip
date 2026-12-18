@@ -1,3 +1,4 @@
+import { RepositoryBusyError, RepositoryNotWritableError } from "@paperclipai/adapter-utils/repository-lock";
 import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
 import { promises as fs } from "node:fs";
 import { createDurableRunLogStore } from "../run-log-store.js";
@@ -59,11 +60,17 @@ import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { heartbeatService } from "../heartbeat.js";
 import { publishLiveEvent } from "../live-events.js";
 import { reportRunFailure } from "../run-failure-report.js";
+import { captureRunFailure } from "../../sentry.js";
+import { SshWorkspacePathUnavailableError } from "../ssh-workspace-path-reason.js";
 import { RepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { ManagedProjectAuthCheckUnavailableError } from "../managed-project-auth-check-unavailable-error.js";
 import { failedPreparationOwnsBoundedRetry } from "../failed-preparation-retry.js";
 
 vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
+vi.mock("../../sentry.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../../sentry.js")>();
+  return { ...actual, captureRunFailure: vi.fn(actual.captureRunFailure) };
+});
 vi.mock("../run-failure-report.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../run-failure-report.js")>();
   return { ...actual, reportRunFailure: vi.fn(actual.reportRunFailure) };
@@ -1563,6 +1570,46 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     } else expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 
+  // Staging run 4e4e5067: the SSH user could not create
+  // the environment's remote workspace path, and every retry repeats that.
+  it("stops an SSH workspace path the SSH user cannot create as an owner configuration gap", async () => {
+    // The staging run failed while it was still preparing its environment.
+    const f = await fixture({ executionStage: "preparing" });
+    const refusal = Object.assign(new Error("mkdir: cannot create directory '/Users/coder': Permission denied"),
+      { code: 1, stdout: "", stderr: "mkdir: cannot create directory '/Users/coder': Permission denied\n", killed: false });
+    const orchestrator = environmentRunOrchestrator(db, { environmentRuntime: {
+      acquireRunLease: async () => {
+        throw new SshWorkspacePathUnavailableError("/Users/coder/Paperclip", refusal.message, refusal);
+      },
+    } as never });
+    const environmentId = randomUUID();
+    const error = await orchestrator.acquireLease({ companyId: f.run.companyId,
+      environment: { id: environmentId, name: "Operator SSH host", driver: "ssh" } as never,
+      issueId: null, agentId: f.run.agentId, heartbeatRunId: f.run.id, persistedExecutionWorkspace: null,
+      executionWorkspaceSettings: null, adapterType: null }).then(() => { throw new Error("expected a refusal"); }, (err: unknown) => err);
+    await f.completion.failRunSetup(f.setup(error));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({ status: "failed", errorCode: "configuration_incomplete" });
+    expect(failed.error).toContain("/Users/coder/Paperclip");
+    expect(failed.error).toContain("Permission denied");
+    expect(failed.resultJson).toMatchObject({
+      configurationIncomplete: { reason: "ssh_workspace_path_unavailable", environmentId, environmentDriver: "ssh",
+        actionUrl: "/company/settings/instance/environments" },
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    });
+    expect(failed.resultJson).not.toHaveProperty("providerFailure");
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+    // The terminal status write reports the failure with these options;
+    // replay that report under the deployed reporting mode.
+    const write = f.deps.setRunStatusIfRunning.mock.calls.find(call => call[1] === "failed");
+    expect(write?.[3]).toMatchObject({ phase: "setup", error });
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", "unexpected");
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    vi.mocked(captureRunFailure).mockClear();
+    await reportRunFailure(db, failed, write?.[3]);
+    expect(captureRunFailure).not.toHaveBeenCalled();
+  });
+
   // Staging run f41857b6: the Daytona create was still pending at the
   // acquisition deadline, so the worker returned the cleanup envelope with a
   // create-phase diagnostic and no provider status.
@@ -2317,6 +2364,21 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         expect.objectContaining({ id: f.run.id, status: "failed", errorCode: "managed_project_auth_check_unavailable" }),
         expect.objectContaining({ phase: "setup", error, projectAuthCheckRetry: scenario === "scheduled" ? "scheduled" : "not_scheduled" }));
     });
+
+  it.each([
+    ["stays in use", new RepositoryBusyError(20_000), (error: Error) => error],
+    ["stays in use, and another error names that as its cause", new RepositoryBusyError(20_000), (error: Error) => new Error("setup failed", { cause: error })],
+    ["cannot be written", new RepositoryNotWritableError("the disk of the server is full", null), (error: Error) => error],
+  ])("schedules a retry by itself when the task's Git repository %s", async (_name, error, wrap) => {
+    const f = await fixture();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "scheduled" } as never);
+    await f.completion.failRunSetup(f.setup(wrap(error)));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({ status: "failed", errorCode: error.code,
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+    expect(failedPreparationOwnsBoundedRetry(failed)).toBe(true);
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+  });
 
   it.each(["context_changed", "deadline_exceeded"] as const)("keeps a retryable %s provider answer a generic setup failure", async reason => {
     const f = await fixture();

@@ -22,12 +22,10 @@ vi.mock("../services/agent-runner-selection.js", async (importOriginal) => {
   };
 });
 
-const mockAgentService = vi.hoisted(() => ({
-  getById: vi.fn(),
-  update: vi.fn(),
-  create: vi.fn(),
-  resolveByReference: vi.fn(),
-}));
+const mockAgentService = vi.hoisted(() => {
+  const getById = vi.fn();
+  return { getById, getSkillConfigById: getById, getRuntimeScopeById: getById, getScopeById: getById, update: vi.fn(), create: vi.fn(), resolveByReference: vi.fn() };
+});
 
 const mockAccessService = vi.hoisted(() => ({
   canUser: vi.fn(),

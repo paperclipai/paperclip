@@ -23,28 +23,28 @@ export async function requireWorkspaceProviderWorker(
   /** Before a call, a ready provider whose worker is not running is a retryable refusal: no request is sent. */
   beforeCall = false,
 ) {
-  const [plugin] = await db
-    .select()
+  const [row] = await db
+    .select({ plugin: plugins, enabled: pluginCompanySettings.enabled })
     .from(plugins)
-    .where(eq(plugins.id, pluginId));
-  const [settings] = await db
-    .select()
-    .from(pluginCompanySettings)
-    .where(
+    .leftJoin(
+      pluginCompanySettings,
       and(
-        eq(pluginCompanySettings.pluginId, pluginId),
+        eq(pluginCompanySettings.pluginId, plugins.id),
         eq(pluginCompanySettings.companyId, companyId),
       ),
-    );
+    )
+    .where(eq(plugins.id, pluginId));
+  const plugin = row?.plugin;
+  const enabled = row?.enabled;
   const worker = workers?.getWorker(pluginId);
-  const refusal = beforeCall && workers && plugin?.status === "ready" && settings?.enabled !== false &&
+  const refusal = beforeCall && workers && plugin?.status === "ready" && enabled !== false &&
     isWorkspaceProvider(plugin.manifestJson) ? workspaceWorkerRefusal(pluginId, worker) : null;
   if (refusal) throw refusal;
   if (
     !workers ||
     !plugin ||
     plugin.status !== "ready" ||
-    settings?.enabled === false ||
+    enabled === false ||
     !isWorkspaceProvider(plugin.manifestJson) ||
     !worker?.supportedMethods?.includes("workspaceOperation")
   ) {

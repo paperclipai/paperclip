@@ -6,11 +6,18 @@ import {
   heartbeatRunEvents,
   heartbeatRuns,
   issueRecoveryActions,
+  issues,
+  issueThreadInteractions,
+  toolActionDeliveries,
   toolActionRequests,
   toolInvocations,
 } from "@paperclipai/db";
 import { listAttentionExhaustedRuns } from "../services/attention-exhausted-runs.js";
-import { loadConsolidatedReviewAttentionFacts } from "../services/issue-review-attention-queries.js";
+import { listIssueReviewAttentionMap } from "../services/issue-review-attention.js";
+import {
+  loadConsolidatedReviewAttentionFacts,
+  loadSharedAttentionLivenessFacts,
+} from "../services/issue-review-attention-queries.js";
 import {
   createAttentionServiceHarness,
   describeAttentionEmbeddedPostgres,
@@ -370,5 +377,530 @@ describeAttentionEmbeddedPostgres("attention review_liveness and failed_runs que
     });
     expect(JSON.stringify(plans.fresh)).toContain("heartbeat_run_events_retry_exhausted_idx");
     expect(JSON.stringify(plans.generic)).toContain("heartbeat_run_events_retry_exhausted_idx");
+  });
+
+  it("short-circuits loadConsolidatedReviewAttentionFacts and listIssueReviewAttentionMap to 0 DB queries when preloaded", async () => {
+    const { companyId, workerId } = await seedCompany("ZQP");
+    const reviewIssueId = await insertIssue({
+      companyId,
+      identifier: "ZQP-1",
+      title: "Suspect review with user assignee and active company run",
+      status: "in_review",
+      assigneeAgentId: workerId,
+    });
+    const otherIssueId = await insertIssue({
+      companyId,
+      identifier: "ZQP-2",
+      title: "Other active issue",
+      status: "in_progress",
+      assigneeAgentId: workerId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId,
+      agentId: workerId,
+      scopeKind: "issue",
+      issueId: otherIssueId,
+      status: "running",
+    });
+
+    const shared = await loadSharedAttentionLivenessFacts(db, companyId, {
+      loadActiveChatEndpoints: false,
+    });
+    const now = new Date();
+    const preloadedReviewIssue = {
+      id: reviewIssueId,
+      companyId,
+      identifier: "ZQP-1",
+      title: "Suspect review with user assignee and active company run",
+      status: "in_review",
+      assigneeAgentId: workerId,
+      assigneeUserId: "user-1",
+      createdByAgentId: null,
+      conversationAgentId: null,
+      conversationUserId: null,
+      conversationState: null,
+      executionPolicy: null,
+      executionState: null,
+      monitorNextCheckAt: null,
+      monitorAttemptCount: 0,
+      lastStatusDecisionId: null,
+      updatedAt: now,
+      externalConversationState: null,
+    };
+
+    const direct = await captureExecutedSql(() =>
+      loadConsolidatedReviewAttentionFacts(db, companyId, [reviewIssueId], {
+        loadIssues: false,
+        loadAgents: false,
+        loadApprovals: false,
+        loadRecoveryActions: false,
+        loadActiveRuns: false,
+        loadActiveWakes: false,
+        loadRunLinkedToolWakes: false,
+        loadUndeliveredToolDeliveries: false,
+        loadInteractions: false,
+        loadStrandedRecoveryIssues: false,
+        loadLivenessEscalations: false,
+        skipUserNames: true,
+      }),
+    );
+    expect(direct.queries).toHaveLength(0);
+
+    const viaMap = await captureExecutedSql(() =>
+      listIssueReviewAttentionMap(db, companyId, [preloadedReviewIssue], {
+        preloaded: {
+          reviewIssues: [preloadedReviewIssue],
+          agents: [{ id: workerId, companyId, name: "Worker", role: "engineer", status: "idle", reportsTo: null }],
+          activeRecoveryActions: [],
+          pendingOrRevisionApprovals: [],
+          pendingInteractions: [],
+          activeRuns: shared.activeRuns,
+          activeWakes: shared.activeWakes,
+          livenessEscalationIssues: shared.livenessEscalationIssues,
+          strandedRecoveryIssues: shared.strandedRecoveryIssues,
+          undeliveredToolDeliveries: shared.undeliveredToolDeliveries,
+          runLinkedToolWakes: shared.runLinkedToolWakes,
+          deliveredToolContinuationCandidates: shared.deliveredToolContinuationCandidates,
+          skipUserNames: true,
+        },
+      }),
+    );
+    expect(viaMap.queries).toHaveLength(0);
+    expect(viaMap.result.get(reviewIssueId)?.state).toBe("covered");
+  });
+
+  it("keeps 0 DB queries for delivered tool-action continuations on an unbound live run and skips review joins when loadReviewFacts is false", async () => {
+    const { companyId, workerId } = await seedCompany("DTC");
+    const reviewIssueId = await insertIssue({
+      companyId,
+      identifier: "DTC-1",
+      title: "Review with delivered continuation on unbound live run",
+      status: "in_review",
+      assigneeAgentId: workerId,
+    });
+    const unboundRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: unboundRunId,
+      companyId,
+      agentId: workerId,
+      scopeKind: "company",
+      issueId: null,
+      nativeIssueId: null,
+      status: "running",
+      contextSnapshot: {},
+    });
+    const [interaction] = await db
+      .insert(issueThreadInteractions)
+      .values({
+        companyId,
+        issueId: reviewIssueId,
+        kind: "request_confirmation",
+        status: "resolved",
+        title: "Tool review",
+        payload: { version: 1, prompt: "Approve?" },
+      })
+      .returning();
+    const [invocation] = await db
+      .insert(toolInvocations)
+      .values({
+        companyId,
+        agentId: workerId,
+        issueId: reviewIssueId,
+        toolName: "deploy_service",
+        approvalState: "approved",
+        status: "pending",
+      })
+      .returning();
+    const actionRequestId = randomUUID();
+    await db.insert(toolActionRequests).values({
+      id: actionRequestId,
+      companyId,
+      invocationId: invocation!.id,
+      issueId: reviewIssueId,
+      requestedByAgentId: workerId,
+      status: "executing",
+      canonicalArgumentsHash: `hash-${reviewIssueId}`,
+      canonicalArgumentsSummary: { type: "object" } as never,
+    });
+    await db.insert(toolActionDeliveries).values({
+      actionRequestId,
+      companyId,
+      issueId: reviewIssueId,
+      interactionId: interaction!.id,
+      deliveredAt: new Date("2026-07-09T12:00:00.000Z"),
+    });
+    await db.insert(agentWakeupRequests).values({
+      id: randomUUID(),
+      companyId,
+      agentId: workerId,
+      source: "automation",
+      status: "completed",
+      idempotencyKey: `tool-action-response:${actionRequestId}`,
+      runId: unboundRunId,
+      payload: {},
+    });
+
+    const blockedOnly = await captureExecutedSql(() =>
+      loadSharedAttentionLivenessFacts(db, companyId, {
+        loadActiveChatEndpoints: false,
+        loadReviewFacts: false,
+      }),
+    );
+    expect(blockedOnly.result.strandedRecoveryIssues).toBeUndefined();
+    expect(blockedOnly.result.undeliveredToolDeliveries).toBeUndefined();
+    expect(blockedOnly.result.runLinkedToolWakes).toBeUndefined();
+    expect(blockedOnly.result.deliveredToolContinuationCandidates).toBeUndefined();
+    expect(blockedOnly.queries[0] ?? "").not.toContain("tool_action_deliveries");
+    expect(blockedOnly.queries[0] ?? "").not.toContain("stranded_issue_recovery");
+
+    const shared = await loadSharedAttentionLivenessFacts(db, companyId, {
+      loadActiveChatEndpoints: false,
+      loadReviewFacts: true,
+    });
+    expect(shared.runLinkedToolWakes?.map((w) => w.runId)).toContain(unboundRunId);
+    expect(shared.deliveredToolContinuationCandidates?.map((d) => d.id)).toContain(actionRequestId);
+
+    const now = new Date();
+    const reviewRow = {
+      id: reviewIssueId,
+      companyId,
+      identifier: "DTC-1",
+      title: "Review with delivered continuation on unbound live run",
+      status: "in_review",
+      assigneeAgentId: workerId,
+      assigneeUserId: null,
+      createdByAgentId: null,
+      conversationAgentId: null,
+      conversationUserId: null,
+      conversationState: null,
+      executionPolicy: null,
+      executionState: null,
+      monitorNextCheckAt: null,
+      monitorAttemptCount: 0,
+      lastStatusDecisionId: null,
+      updatedAt: now,
+      externalConversationState: null,
+    };
+    const expected = await listIssueReviewAttentionMap(db, companyId, [reviewRow]);
+    const actual = await captureExecutedSql(() =>
+      listIssueReviewAttentionMap(db, companyId, [reviewRow], {
+        preloaded: {
+          reviewIssues: [reviewRow],
+          agents: [{ id: workerId, companyId, name: "Worker", role: "engineer", status: "idle", reportsTo: null }],
+          activeRecoveryActions: [],
+          pendingOrRevisionApprovals: [],
+          pendingInteractions: [],
+          activeRuns: shared.activeRuns,
+          activeWakes: shared.activeWakes,
+          livenessEscalationIssues: shared.livenessEscalationIssues,
+          strandedRecoveryIssues: shared.strandedRecoveryIssues,
+          undeliveredToolDeliveries: shared.undeliveredToolDeliveries,
+          runLinkedToolWakes: shared.runLinkedToolWakes,
+          deliveredToolContinuationCandidates: shared.deliveredToolContinuationCandidates,
+          skipUserNames: true,
+        },
+      }),
+    );
+    expect(actual.queries).toHaveLength(0);
+    expect(actual.result.get(reviewIssueId)?.state).toBe("covered");
+    expect(actual.result.get(reviewIssueId)?.paths.map((p) => ({ kind: p.kind, ref: p.ref }))).toEqual(
+      expected.get(reviewIssueId)?.paths.map((p) => ({ kind: p.kind, ref: p.ref })),
+    );
+  });
+
+  it("produces identical stranded_issue_recovery and undeliveredToolDeliveries classification between preloaded and un-preloaded paths", async () => {
+    const { companyId, workerId } = await seedCompany("PAR");
+    const strandedCoveredId = await insertIssue({
+      companyId,
+      identifier: "PAR-1",
+      title: "Covered by stranded recovery",
+      status: "in_review",
+      assigneeAgentId: workerId,
+    });
+    const undeliveredCoveredId = await insertIssue({
+      companyId,
+      identifier: "PAR-2",
+      title: "Covered by undelivered tool delivery",
+      status: "in_review",
+      assigneeAgentId: workerId,
+    });
+    const doneRecoveryStalledId = await insertIssue({
+      companyId,
+      identifier: "PAR-3",
+      title: "Done recovery does not cover",
+      status: "in_review",
+      assigneeAgentId: workerId,
+    });
+
+    await db.insert(issues).values([
+      {
+        id: randomUUID(),
+        companyId,
+        identifier: "PAR-10",
+        title: "Open stranded recovery",
+        status: "todo",
+        originKind: "stranded_issue_recovery",
+        originId: strandedCoveredId,
+      },
+      {
+        id: randomUUID(),
+        companyId,
+        identifier: "PAR-11",
+        title: "Closed stranded recovery",
+        status: "done",
+        originKind: "stranded_issue_recovery",
+        originId: doneRecoveryStalledId,
+      },
+    ]);
+
+    const [interaction] = await db
+      .insert(issueThreadInteractions)
+      .values({
+        companyId,
+        issueId: undeliveredCoveredId,
+        kind: "request_confirmation",
+        status: "resolved",
+        title: "Tool review",
+        payload: { version: 1, prompt: "Approve?" },
+      })
+      .returning();
+    const [invocation] = await db
+      .insert(toolInvocations)
+      .values({
+        companyId,
+        agentId: workerId,
+        issueId: undeliveredCoveredId,
+        toolName: "deploy_service",
+        approvalState: "approved",
+        status: "pending",
+      })
+      .returning();
+    const actionRequestId = randomUUID();
+    await db.insert(toolActionRequests).values({
+      id: actionRequestId,
+      companyId,
+      invocationId: invocation!.id,
+      issueId: undeliveredCoveredId,
+      requestedByAgentId: workerId,
+      status: "executing",
+      canonicalArgumentsHash: `hash-${undeliveredCoveredId}`,
+      canonicalArgumentsSummary: { type: "object" } as never,
+    });
+    await db.insert(toolActionDeliveries).values({
+      actionRequestId,
+      companyId,
+      issueId: undeliveredCoveredId,
+      interactionId: interaction!.id,
+      deliveredAt: null,
+    });
+
+    const shared = await loadSharedAttentionLivenessFacts(db, companyId, {
+      loadActiveChatEndpoints: false,
+    });
+    expect(shared.strandedRecoveryIssues?.map((r) => r.originId)).toContain(strandedCoveredId);
+    expect(shared.strandedRecoveryIssues?.map((r) => r.originId)).not.toContain(doneRecoveryStalledId);
+    expect(shared.undeliveredToolDeliveries?.map((d) => d.issueId)).toContain(undeliveredCoveredId);
+
+    const now = new Date();
+    const makeRow = (id: string, identifier: string, title: string) => ({
+      id,
+      companyId,
+      identifier,
+      title,
+      status: "in_review",
+      assigneeAgentId: workerId,
+      assigneeUserId: null,
+      createdByAgentId: null,
+      conversationAgentId: null,
+      conversationUserId: null,
+      conversationState: null,
+      executionPolicy: null,
+      executionState: null,
+      monitorNextCheckAt: null,
+      monitorAttemptCount: 0,
+      lastStatusDecisionId: null,
+      updatedAt: now,
+      externalConversationState: null,
+    });
+    const reviewRows = [
+      makeRow(strandedCoveredId, "PAR-1", "Covered by stranded recovery"),
+      makeRow(undeliveredCoveredId, "PAR-2", "Covered by undelivered tool delivery"),
+      makeRow(doneRecoveryStalledId, "PAR-3", "Done recovery does not cover"),
+    ];
+
+    const unpreloaded = await listIssueReviewAttentionMap(db, companyId, reviewRows);
+    const { result: preloadedResult, queries } = await captureExecutedSql(() =>
+      listIssueReviewAttentionMap(db, companyId, reviewRows, {
+        preloaded: {
+          reviewIssues: reviewRows,
+          agents: [{ id: workerId, companyId, name: "Worker", role: "engineer", status: "idle", reportsTo: null }],
+          activeRecoveryActions: [],
+          pendingOrRevisionApprovals: [],
+          pendingInteractions: [],
+          activeRuns: shared.activeRuns,
+          activeWakes: shared.activeWakes,
+          livenessEscalationIssues: shared.livenessEscalationIssues,
+          strandedRecoveryIssues: shared.strandedRecoveryIssues,
+          undeliveredToolDeliveries: shared.undeliveredToolDeliveries,
+          runLinkedToolWakes: shared.runLinkedToolWakes,
+          skipUserNames: true,
+        },
+      }),
+    );
+
+    expect(queries).toHaveLength(0);
+    for (const id of [strandedCoveredId, undeliveredCoveredId, doneRecoveryStalledId]) {
+      const expected = unpreloaded.get(id);
+      const actual = preloadedResult.get(id);
+      expect(actual?.state).toBe(expected?.state);
+      expect(actual?.paths.map((p) => ({ kind: p.kind, ref: p.ref }))).toEqual(
+        expected?.paths.map((p) => ({ kind: p.kind, ref: p.ref })),
+      );
+    }
+    expect(preloadedResult.get(strandedCoveredId)?.state).toBe("covered");
+    expect(preloadedResult.get(undeliveredCoveredId)?.state).toBe("covered");
+    expect(preloadedResult.get(doneRecoveryStalledId)?.state).toBe("stalled");
+  });
+
+  it("materializes empty undelivered tool deliveries and delivered continuation request IDs before 5-table joins", async () => {
+    const { companyId, workerId } = await seedCompany("MAT");
+    const reviewIssueId = await insertIssue({
+      companyId,
+      identifier: "MAT-1",
+      title: "In-review issue with no tool deliveries",
+      status: "in_review",
+      assigneeAgentId: workerId,
+    });
+
+    const capturedParams: unknown[][] = [];
+    const queries: string[] = [];
+    const origUnsafe = db.$client.unsafe;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      if (typeof args[0] === "string") {
+        queries.push(args[0]);
+        capturedParams.push(Array.isArray(args[1]) ? args[1] : []);
+      }
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    let shared: Awaited<ReturnType<typeof loadSharedAttentionLivenessFacts>>;
+    let consolidated: Awaited<ReturnType<typeof loadConsolidatedReviewAttentionFacts>>;
+    try {
+      shared = await loadSharedAttentionLivenessFacts(db, companyId, {
+        loadActiveChatEndpoints: false,
+        loadReviewFacts: true,
+      });
+      consolidated = await loadConsolidatedReviewAttentionFacts(db, companyId, [reviewIssueId], {
+        loadIssues: false,
+        loadAgents: false,
+        loadApprovals: false,
+        loadRecoveryActions: false,
+        loadActiveRuns: false,
+        loadActiveWakes: false,
+        loadRunLinkedToolWakes: false,
+        loadUndeliveredToolDeliveries: true,
+        loadInteractions: false,
+        loadStrandedRecoveryIssues: false,
+        loadLivenessEscalations: false,
+        skipUserNames: true,
+      });
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+
+    expect(shared.undeliveredToolDeliveries).toEqual([]);
+    expect(shared.deliveredToolContinuationCandidates).toEqual([]);
+    expect(consolidated.undeliveredToolDeliveries).toEqual([]);
+
+    const sharedIdx = queries.findIndex((q) => q.includes("_shared_live_runs as materialized"));
+    expect(sharedIdx).toBeGreaterThanOrEqual(0);
+    const sharedSql = queries[sharedIdx]!;
+    expect(sharedSql).toContain("_shared_undelivered_tool_deliveries as materialized");
+    expect(sharedSql).toContain("_shared_delivered_tool_request_ids as materialized");
+
+    const consolidatedIdx = queries.findIndex(
+      (q) => q.includes("_bundle") && q.includes("_undelivered_tool_deliveries as materialized"),
+    );
+    expect(consolidatedIdx).toBeGreaterThanOrEqual(0);
+    const consolidatedSql = queries[consolidatedIdx]!;
+    expect(consolidatedSql).toContain("tool_action_requests.issue_id = any(");
+
+    type PlanNode = {
+      "Node Type"?: string;
+      "CTE Name"?: string;
+      "Relation Name"?: string;
+      "Subplan Name"?: string;
+      "Actual Rows"?: number;
+      "Actual Loops"?: number;
+      Plans?: PlanNode[];
+    };
+    const collectPlanNodes = (root: PlanNode): PlanNode[] => {
+      const nodes: PlanNode[] = [root];
+      for (const child of root.Plans ?? []) nodes.push(...collectPlanNodes(child));
+      return nodes;
+    };
+    const extractRootPlan = (rows: unknown): PlanNode => {
+      const first = (rows as Array<{ "QUERY PLAN": Array<{ Plan: PlanNode }> }>)[0];
+      return first!["QUERY PLAN"][0]!.Plan;
+    };
+
+    const sharedExplain = await db.$client.unsafe(
+      `EXPLAIN (ANALYZE, FORMAT JSON) ${sharedSql}`,
+      capturedParams[sharedIdx] as never[],
+    );
+    const sharedNodes = collectPlanNodes(extractRootPlan(sharedExplain));
+    const sharedUndeliveredScan = sharedNodes.find(
+      (n) => n["Node Type"] === "CTE Scan" && n["CTE Name"] === "_shared_undelivered_tool_deliveries",
+    );
+    const sharedDeliveredScan = sharedNodes.find(
+      (n) => n["Node Type"] === "CTE Scan" && n["CTE Name"] === "_shared_delivered_tool_request_ids",
+    );
+    expect(sharedUndeliveredScan?.["Actual Rows"]).toBe(0);
+    expect(sharedDeliveredScan?.["Actual Rows"]).toBe(0);
+
+    const assertZeroExecutionsInSubplanForCte = (nodes: PlanNode[], cteName: string, relations: string[]) => {
+      const subplan = nodes.find(
+        (n) =>
+          typeof n["Subplan Name"] === "string" &&
+          collectPlanNodes(n).some((c) => c["Node Type"] === "CTE Scan" && c["CTE Name"] === cteName),
+      );
+      expect(subplan).toBeTruthy();
+      const subplanNodes = collectPlanNodes(subplan!);
+      for (const rel of relations) {
+        const relScans = subplanNodes.filter((n) => n["Relation Name"] === rel);
+        for (const scan of relScans) {
+          expect(scan["Actual Loops"] ?? 0).toBe(0);
+        }
+      }
+    };
+
+    assertZeroExecutionsInSubplanForCte(sharedNodes, "_shared_undelivered_tool_deliveries", [
+      "tool_action_requests",
+      "issue_thread_interactions",
+      "issues",
+      "agents",
+    ]);
+    assertZeroExecutionsInSubplanForCte(sharedNodes, "_shared_delivered_tool_request_ids", [
+      "tool_action_deliveries",
+      "tool_action_requests",
+      "issue_thread_interactions",
+      "issues",
+      "agents",
+    ]);
+
+    const consolidatedExplain = await db.$client.unsafe(
+      `EXPLAIN (ANALYZE, FORMAT JSON) ${consolidatedSql}`,
+      capturedParams[consolidatedIdx] as never[],
+    );
+    const consolidatedNodes = collectPlanNodes(extractRootPlan(consolidatedExplain));
+    const consolidatedUndeliveredScan = consolidatedNodes.find(
+      (n) => n["Node Type"] === "CTE Scan" && n["CTE Name"] === "_undelivered_tool_deliveries",
+    );
+    expect(consolidatedUndeliveredScan?.["Actual Rows"]).toBe(0);
+    assertZeroExecutionsInSubplanForCte(consolidatedNodes, "_undelivered_tool_deliveries", [
+      "issue_thread_interactions",
+      "issues",
+      "agents",
+    ]);
   });
 });

@@ -5,7 +5,12 @@ import { normalizeIssueIdentifier } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { activityService, normalizeActivityLimit } from "../services/activity.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
-import { accessService, heartbeatService, issueService } from "../services/index.js";
+import {
+  accessService,
+  heartbeatService,
+  issueService,
+} from "../services/index.js";
+import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
 import { sanitizeRecord } from "../redaction.js";
 import { badRequest, forbidden } from "../errors.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
@@ -152,7 +157,9 @@ export function activityRoutes(db: Db) {
 
   async function listAudit(req: import("express").Request, query: Omit<Parameters<typeof agentAudit.list>[0], "dashboardUserId">) {
     const page = await agentAudit.list({ ...query, dashboardUserId: req.actor.type === "board" ? req.actor.userId : null });
-    return { ...page, items: await withoutGoogleActivityDetailsForSupportSession(db, req.actor, query.companyId, page.items) };
+    const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, query.companyId, page.items);
+    const items = await redactUnauthorizedRecordActivityRows(db, req.actor, query.companyId, withoutGoogle);
+    return { ...page, items };
   }
 
   function hasAttributionFilters(query: z.infer<typeof agentActionAuditQuerySchema>) {
@@ -272,19 +279,14 @@ export function activityRoutes(db: Db) {
       skillCondition,
       dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
     };
-    const listed = await svc.list(filters);
-    const [sanitized, named] = await Promise.all([
-      withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed),
-      svc.withActorNames(listed),
-    ]);
-    res.json(
-      sanitized === listed
-        ? named
-        : sanitized.map((row, index) => ({
-            ...row,
-            actorName: named[index]?.actorName ?? row.actorId,
-          })),
-    );
+    const listed = await svc.listWithActorNames(filters);
+    if (listed.length === 0) {
+      res.json([]);
+      return;
+    }
+    const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed);
+    const sanitized = await redactUnauthorizedRecordActivityRows(db, req.actor, companyId, withoutGoogle);
+    res.json(sanitized);
   });
 
   router.get("/companies/:companyId/audit/agent-actions", async (req, res) => {
@@ -408,14 +410,16 @@ export function activityRoutes(db: Db) {
       res.json([]);
       return;
     }
-    const [sanitized, named] = await Promise.all([
-      withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows),
+    const [redacted, named] = await Promise.all([
+      withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows).then((withoutGoogle) =>
+        redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, withoutGoogle),
+      ),
       svc.withActorNames(rows),
     ]);
     res.json(
-      sanitized === rows
+      redacted === rows
         ? named
-        : sanitized.map((row, index) => ({
+        : redacted.map((row, index) => ({
             ...row,
             actorName: named[index]?.actorName ?? row.actorId,
           })),
@@ -478,11 +482,18 @@ export function activityRoutes(db: Db) {
     }
     assertCompanyAccess(req, run.companyId);
     if (!(await assertCompanyScopeReadAllowed(req, res, run.companyId))) return;
-    if (!(await canActorReadHeartbeatRun(db, access, req.actor, run))) {
+    const [canRead, readCondition] = await Promise.all([
+      canActorReadHeartbeatRun(db, access, req.actor, run, { verifiedCompanyScopeReadId: run.companyId }),
+      issueReadSqlCondition(db, req.actor),
+    ]);
+    if (!canRead) {
       res.json([]);
       return;
     }
-    const result = await svc.issuesForRun(runId, await issueReadSqlCondition(db, req.actor));
+    const result = await svc.issuesForRun(runId, readCondition, {
+      companyId: run.companyId,
+      issueId: run.issueId,
+    });
     res.json(result);
   });
 

@@ -1,4 +1,5 @@
 import type { AcpRuntimeEvent } from "acpx/runtime";
+import type { AntigravitySwarmDelegationMeta } from "./antigravity-subagent-lineage.js";
 import { ANTIGRAVITY_SWARM_UPDATE_TOOL, antigravityToolDetail, isAntigravityInternalRead } from "./antigravity-tool-identity.js";
 
 /**
@@ -89,6 +90,25 @@ function swarmTitle(name: string, args: Json, workspace: string): string | null 
   }
 }
 
+function swarmDelegationMeta(args: Json, workspace: string): AntigravitySwarmDelegationMeta | null {
+  const helper = typeof args.name === "string" ? args.name.replace(/[^a-zA-Z0-9 _.-]/g, "").trim().slice(0, 160) : "";
+  if (args.action === "add") {
+    const brief = typeof args.brief === "string" ? args.brief.trim() : "";
+    const summary = /^monitor$/i.test(helper)
+      ? "Watches for stalls"
+      : brief
+        ? plain(brief, workspace, 240)
+        : helper ? `Helper ${helper}` : "Swarm helper";
+    const prompt = brief ? brief.split(workspace).join("the task folder").slice(0, 4_000) : null;
+    const model = typeof args.model === "string" && args.model.trim() ? args.model.trim().slice(0, 240) : null;
+    return { action: "add", name: helper || "helper", summary, prompt, model };
+  }
+  if (args.action === "kill" || args.action === "remove" || args.action === "stop") {
+    return helper ? { action: "stop", name: helper } : null;
+  }
+  return null;
+}
+
 /** A location inside the task folder as a task-relative path, the way the run record names files. */
 function taskRelative(location: unknown, workspace: string): unknown {
   const value = record(location);
@@ -115,7 +135,9 @@ export function antigravitySwarmEvent(update: unknown, workspace: string): AcpRu
   const status = typeof value.status === "string" ? value.status : undefined;
   if (SWARM_TOOLS.has(name)) {
     const title = swarmTitle(name, args, workspace) ?? "Coordinated the helpers";
-    return antigravitySwarmLine(value.toolCallId, title, kind, status);
+    const line = antigravitySwarmLine(value.toolCallId, title, kind, status);
+    const swarmDelegation = name === "swarm" ? swarmDelegationMeta(args, workspace) : null;
+    return swarmDelegation ? ({ ...line, paperclipAntigravitySwarm: swarmDelegation } as unknown as AcpRuntimeEvent) : line;
   }
   if (isAntigravityInternalRead(value)) return null;
   const title = typeof value.title === "string" ? value.title.split(workspace).join(".") : name || "Tool call";

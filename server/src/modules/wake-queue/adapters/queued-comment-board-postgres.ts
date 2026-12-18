@@ -169,10 +169,16 @@ async function queueCommentsForWake(
   });
 }
 
+type ActiveIssueRunSnapshot = Pick<
+  IssueQueueRun,
+  "id" | "status" | "runtimeMode" | "runtimeModeResolvedAt" | "runnerProfileJson" | "contextSnapshot"
+>;
+
 export async function readBoardQueuedComments(input: {
   executor: IssueQueueDb;
   issue: { id: string; companyId: string; assigneeAgentId: string | null; conversationAgentId?: string | null };
-  activeRun: Pick<IssueQueueRun, "id" | "status" | "runtimeMode" | "runtimeModeResolvedAt" | "runnerProfileJson" | "contextSnapshot"> | null;
+  activeRun?: ActiveIssueRunSnapshot | null;
+  resolveActiveRun?: () => Promise<ActiveIssueRunSnapshot | null>;
   actor: QueuedCommentActor;
   queueState?: IssueQueueState | null;
   steeringDisposition?: IssueQueuedCommentQueue["steeringDisposition"];
@@ -188,19 +194,28 @@ export async function readBoardQueuedComments(input: {
       ? queueState.response
       : await readQueuedInteractionResponse(input.executor as Db, input.issue.companyId, input.issue.id, wake.payload)
     : null;
+  // Only deferred queues ever inspect the active run; resolve it lazily and in
+  // parallel with loading queued comments so empty/queued reads skip it completely.
+  const activeRunPromise =
+    queueState?.state === "deferred"
+      ? input.activeRun !== undefined
+        ? Promise.resolve(input.activeRun)
+        : input.resolveActiveRun
+          ? input.resolveActiveRun()
+          : Promise.resolve(null)
+      : Promise.resolve(input.activeRun ?? null);
+  const [activeRun, rawComments] = await Promise.all([
+    activeRunPromise,
+    queueCommentsForWake(input.executor, input.issue.id, wake, response),
+  ]);
   // Messages the active run took into its first turn are no longer queued.
-  const claimedByFirstTurn = queueState?.state === "deferred" ? firstTurnClaimedCommentIds(input.activeRun) : new Set<string>();
-  const comments = (await queueCommentsForWake(
-    input.executor,
-    input.issue.id,
-    wake,
-    response,
-  )).filter((comment) => !claimedByFirstTurn.has(comment.id));
+  const claimedByFirstTurn = queueState?.state === "deferred" ? firstTurnClaimedCommentIds(activeRun) : new Set<string>();
+  const comments = rawComments.filter((comment) => !claimedByFirstTurn.has(comment.id));
   const hasPersistedRuntimeMode =
     queueState?.state === "queued"
       ? queueState.queueRun?.runtimeMode != null
       : queueState?.state === "deferred"
-        ? input.activeRun?.runtimeMode != null
+        ? activeRun?.runtimeMode != null
         : false;
   // Skip the agents lookup when there is no live queue, the thread is a
   // conversation (steering is always unsupported), or the run already carries
@@ -226,7 +241,7 @@ export async function readBoardQueuedComments(input: {
   const steering = decideQueuedCommentQueueSteering({
     state: queueState?.state ?? null,
     queueRunRuntimeMode: queueState?.state === "queued" ? queueState.queueRun?.runtimeMode ?? null : null,
-    activeRun: input.activeRun,
+    activeRun,
     assignedAgentAdapterType: assignedAgent?.adapterType ?? null,
     queuedCommentCount: comments.length,
   });
@@ -251,7 +266,7 @@ export async function readBoardQueuedComments(input: {
         ? { reason: wait.reason, message: wait.message } : null,
     queueId: wake?.id ?? null,
     state: queueState?.state ?? null,
-    activeRunId: input.activeRun?.id ?? null,
+    activeRunId: activeRun?.id ?? null,
     protocol: steering.protocol,
     steeringDisposition,
     comments,
@@ -262,11 +277,11 @@ export async function readBoardQueuedComments(input: {
     if (response?.source.requiresFreshSession) queue.steeringDisposition = "unsupported";
     const entry = response ? queuedInteractionEntry(response, input.actor) : null;
     queue.entries = entry ? [entry] : [];
-  } else if (wake && queueState?.state === "deferred" && input.activeRun?.status === "running") {
+  } else if (wake && queueState?.state === "deferred" && activeRun?.status === "running") {
     // A starting run (a booting sandbox, say) cannot be steered yet, but its
     // first turn takes these messages. The view shows them as sent.
     const firstTurnCommentIds = await firstTurnQueuedCommentIds(input.executor, {
-      companyId: input.issue.companyId, issueId: input.issue.id, runId: input.activeRun.id, wake,
+      companyId: input.issue.companyId, issueId: input.issue.id, runId: activeRun.id, wake,
     });
     if (firstTurnCommentIds.length > 0) queue.firstTurnCommentIds = firstTurnCommentIds;
   }

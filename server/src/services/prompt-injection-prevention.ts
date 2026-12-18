@@ -1,9 +1,10 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
-import { and, eq, lt, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, lt, sql } from "drizzle-orm";
 import { agents, budgetReservations, companies, companyPromptInjectionPrevention,
-  promptInjectionInvocations, companySecrets, heartbeatRuns, runIdentityContexts, issues, projects, costEvents, type Db } from "@paperclipai/db";
-import { PROMPT_INJECTION_DEFAULT_MODEL, PROMPT_INJECTION_POLICY_VERSION, decisionProviderForConnection,
+  connectionGrantMembers, connectionGrants, promptInjectionInvocations, companySecrets, heartbeatRuns,
+  runIdentityContexts, issues, projects, costEvents, toolConnections, type Db } from "@paperclipai/db";
+import { PROMPT_INJECTION_DEFAULT_MODEL, PROMPT_INJECTION_POLICY_VERSION, aiConnectionMetadataSchema, decisionProviderForConnection,
   updatePromptInjectionPreventionSchema, centsToUnits, unitsToCents,
   type PromptInjectionPreventionSettings, type UpdatePromptInjectionPrevention, type PromptInjectionModelOutcome,
   type PromptInjectionFallbackReason, type PromptInjectionTestResult, type DecisionUsage } from "@paperclipai/shared";
@@ -69,6 +70,67 @@ export function promptInjectionPreventionService(db: Db, options: {
     if (!membershipResult.value) throw forbidden();
     if (rowsResult.status === "rejected") throw rowsResult.reason;
     return rowsResult.value.filter(row => row.ownership === "shared" && decisionProviderForConnection(row) === "openrouter");
+  }
+  async function resolveModelsConnection(companyId: string, userId: string, connectionId: string) {
+    const connections = aiConnectionService(db);
+    const [membershipResult, rowsResult] = await Promise.allSettled([
+      connections.membership(companyId, userId),
+      db
+        .select({ connection: toolConnections, grant: connectionGrants })
+        .from(toolConnections)
+        .innerJoin(
+          connectionGrants,
+          and(
+            eq(connectionGrants.companyId, toolConnections.companyId),
+            eq(connectionGrants.connectionId, toolConnections.id),
+          ),
+        )
+        .where(
+          and(
+            eq(toolConnections.companyId, companyId),
+            eq(toolConnections.id, connectionId),
+            eq(toolConnections.connectionPurpose, "ai"),
+            eq(connectionGrants.kind, "organization"),
+          ),
+        )
+        .orderBy(asc(connectionGrants.id)),
+    ]);
+    if (membershipResult.status === "rejected") throw membershipResult.reason;
+    if (!membershipResult.value) throw forbidden();
+    if (rowsResult.status === "rejected") throw rowsResult.reason;
+    const candidates = rowsResult.value.filter(({ connection }) => {
+      const metadata = aiConnectionMetadataSchema.safeParse(connection.config.ai);
+      return metadata.success && decisionProviderForConnection(metadata.data) === "openrouter";
+    });
+    if (candidates.length === 0) throw forbidden();
+    const grantIds = candidates.map(({ grant }) => grant.id);
+    const audience = await db
+      .select({
+        grantId: connectionGrantMembers.grantId,
+        subjectType: connectionGrantMembers.subjectType,
+        subjectId: connectionGrantMembers.subjectId,
+      })
+      .from(connectionGrantMembers)
+      .where(
+        and(
+          eq(connectionGrantMembers.companyId, companyId),
+          inArray(connectionGrantMembers.grantId, grantIds),
+        ),
+      );
+    const matched = candidates.find(({ grant }) => {
+      const grantAudience = audience.filter((member) => member.grantId === grant.id);
+      return (
+        grantAudience.length === 0 ||
+        grantAudience.some((member) => member.subjectType === "user" && member.subjectId === userId)
+      );
+    });
+    if (!matched) throw forbidden();
+    return connections.selectPromptInjectionPrevention({
+      companyId,
+      userId,
+      connectionId: matched.connection.id,
+      grantId: matched.grant.id,
+    });
   }
   async function configure(companyId: string, userId: string, input: UpdatePromptInjectionPrevention) {
     const data = updatePromptInjectionPreventionSchema.parse(input);
@@ -299,5 +361,5 @@ export function promptInjectionPreventionService(db: Db, options: {
     }
     return { passed: samples.length === 2 && samples.every(s => s.passed), samples };
   }
-  return { settings, choices, configure, classify, test, recoverInterrupted, linkToolInvocation };
+  return { settings, choices, resolveModelsConnection, configure, classify, test, recoverInterrupted, linkToolInvocation };
 }

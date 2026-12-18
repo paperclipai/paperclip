@@ -3,6 +3,7 @@ import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
 import { PluginChatTurnEmbeds } from "@/components/plugin-chat-embed/PluginChatTurnEmbeds";
 import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
 import { TaskChatProjectCreatedCard } from "./TaskChatProjectCreatedCard";
+import { TaskChatRecordActivityCard } from "./TaskChatRecordActivityCard";
 import { TaskChatSkillCreatedCard } from "./TaskChatSkillCreatedCard";
 import { TaskChatTaskCreatedCard } from "./TaskChatTaskCreatedCard";
 import { useLayoutEffect, useMemo, useState, type ReactNode } from "react";
@@ -99,6 +100,54 @@ interface TaskChatThreadViewProps {
   attachments?: IssueAttachment[];
   onOpenSkill?: (skillId: string, name: string) => void;
   onOpenBrowser?: (browserId: string) => void;
+  companyId?: string | null;
+  /** Live or settling run currently rendered in `tail`, which owns its plugin embeds. */
+  activeTailRunId?: string | null;
+}
+
+/**
+ * Maps each visible item id that should mount `<PluginChatTurnEmbeds>` to its
+ * run id. Each run mounts embeds at most once:
+ * - The active live/settling tail owns `activeTailRunId`.
+ * - Otherwise, the latest non-fast-response agent reply bubble for a run owns it.
+ * - When a settled run has no reply bubble (e.g. a yielded, stopped, or
+ *   summary-fallback standalone turn), its latest standalone turn owns it.
+ */
+export function resolvePluginEmbedRunByItemId(
+  items: readonly TaskChatItem[],
+  activeTailRunId?: string | null,
+): Map<string, string> {
+  const messageOwnerByRun = new Map<string, string>();
+  const turnOwnerByRun = new Map<string, string>();
+  for (const item of items) {
+    if (
+      item.kind === "message"
+      && item.author === "agent"
+      && item.origin !== "fast_response"
+      && !item.chatMessage
+    ) {
+      const runId = item.sourceRunId ?? item.attachedTurn?.sourceRunId;
+      if (runId && runId !== activeTailRunId) {
+        messageOwnerByRun.set(runId, item.id);
+      }
+    } else if (
+      item.kind === "turn"
+      && item.sourceRunId
+      && item.sourceRunId !== activeTailRunId
+    ) {
+      turnOwnerByRun.set(item.sourceRunId, item.id);
+    }
+  }
+  const runByItemId = new Map<string, string>();
+  for (const [runId, itemId] of messageOwnerByRun.entries()) {
+    runByItemId.set(itemId, runId);
+  }
+  for (const [runId, itemId] of turnOwnerByRun.entries()) {
+    if (!messageOwnerByRun.has(runId)) {
+      runByItemId.set(itemId, runId);
+    }
+  }
+  return runByItemId;
 }
 
 function TypewrittenWelcome({ item, historyVisible, onComplete }: {
@@ -162,6 +211,8 @@ function renderItem(
   attachments: IssueAttachment[] = [],
   onOpenSkill?: (skillId: string, name: string) => void,
   onOpenBrowser?: (browserId: string) => void,
+  companyId?: string | null,
+  pluginEmbedRunId?: string,
 ) {
   switch (item.kind) {
     case "pending_question": return <CoordinatorChatPendingQuestion item={item.question} />;
@@ -171,6 +222,7 @@ function renderItem(
     case "project_created": return <TaskChatProjectCreatedCard item={item} />;
     case "skill_created": return <TaskChatSkillCreatedCard item={item} onOpen={onOpenSkill} />;
     case "task_created": return <TaskChatTaskCreatedCard item={item} />;
+    case "record_activity": return <TaskChatRecordActivityCard item={item} companyId={companyId} />;
     case "message": {
       // Compute the actions once: the bubble renders them for a runless reply
       // (footer = actions + timestamp), while an attached turn hands them to
@@ -221,8 +273,8 @@ function renderItem(
         ? <McpAppTurnViews runId={item.sourceRunId} notBeforeMs={item.createdAtIso ? Date.parse(item.createdAtIso) : undefined} />
         : null;
       // Plugin chat embeds (e.g. Browser / Desktop) render directly below the agent's reply.
-      const pluginEmbeds = item.author === "agent" && item.sourceRunId
-        ? <PluginChatTurnEmbeds runId={item.sourceRunId} />
+      const pluginEmbeds = pluginEmbedRunId
+        ? <PluginChatTurnEmbeds runId={pluginEmbedRunId} />
         : null;
       const bubble = (
         <TaskChatBubble
@@ -305,32 +357,39 @@ function renderItem(
       return renderBrief ? renderBrief() : null;
     case "subagent_group":
       return <TaskChatSubagentTree subagents={item.subagents} />;
-    case "turn":
+    case "turn": {
+      const pluginEmbeds = pluginEmbedRunId
+        ? <PluginChatTurnEmbeds runId={pluginEmbedRunId} />
+        : null;
       return (
-        <TaskChatTurn
-          item={item}
-          renderChild={(child) =>
-            renderItem(
-              child,
-              onApprovalDecision,
-              undefined,
-              undefined,
-              undefined,
-              undefined,
-              onRuntimeRequestDecision,
-              item.standaloneHeader ? "runner" : "classic",
-              undefined,
-              false,
-              undefined,
-              undefined,
-              undefined,
-              attachments,
-              onOpenSkill,
-              onOpenBrowser,
-            )
-          }
-        />
+        <>
+          <TaskChatTurn
+            item={item}
+            renderChild={(child) =>
+              renderItem(
+                child,
+                onApprovalDecision,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                onRuntimeRequestDecision,
+                item.standaloneHeader ? "runner" : "classic",
+                undefined,
+                false,
+                undefined,
+                undefined,
+                undefined,
+                attachments,
+                onOpenSkill,
+                onOpenBrowser,
+              )
+            }
+          />
+          {pluginEmbeds}
+        </>
       );
+    }
     case "protocol":
       return (
         <TaskChatProtocolCard
@@ -395,10 +454,16 @@ export function TaskChatThreadView({
   attachments = EMPTY_ATTACHMENTS,
   onOpenSkill,
   onOpenBrowser,
+  companyId,
+  activeTailRunId,
 }: TaskChatThreadViewProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const { items: compactedItems, retryMarkers } = useMemo(() => compactAdjacentErrors(items), [items]);
   const visibleItems = useMemo(() => groupImageResources(compactedItems), [compactedItems]);
+  const pluginEmbedRunByItemId = useMemo(
+    () => resolvePluginEmbedRunByItemId(visibleItems, activeTailRunId),
+    [visibleItems, activeTailRunId],
+  );
   const retryableMarkerId =
     onRetryFailedRun || onTryAgainNoLiveExecutionPath
       ? [...visibleItems]
@@ -427,7 +492,8 @@ export function TaskChatThreadView({
         renderQueuedAction, onRuntimeRequestDecision, "classic",
         runRetry ?? onTryAgainNoLiveExecutionPath,
         runRetry ? retryFailedRunId === runId : tryAgainNoLiveExecutionPathPending,
-        retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
+        retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, companyId,
+        pluginEmbedRunByItemId.get(item.id),
       );
     };
     const replayClass = (item: TaskChatItem) => replayMask
@@ -493,7 +559,7 @@ export function TaskChatThreadView({
     renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onboardingWelcomeAnimation, historyVisible,
     onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending,
     retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
-    replayMask,
+    companyId, replayMask, pluginEmbedRunByItemId,
   ]);
   const body = (
     <div
