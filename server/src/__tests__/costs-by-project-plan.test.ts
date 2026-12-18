@@ -709,11 +709,21 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
     const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
     try {
       await planDb.execute(sql`vacuum (freeze, analyze) heartbeat_runs, cost_events, company_memberships, "user"`);
-      const [vmRow] = await planDb.execute<{ relpages: number; relallvisible: number }>(
-        sql`select relpages::int as relpages, relallvisible::int as relallvisible from pg_class where oid = 'heartbeat_runs'::regclass`,
+      const [vmRow] = await planDb.execute<{ relpages: number; relallvisible: number; server_version_num: number }>(
+        sql`select relpages::int as relpages, relallvisible::int as relallvisible, current_setting('server_version_num')::int as server_version_num from pg_class where oid = 'heartbeat_runs'::regclass`,
       );
       const allPagesVisible =
         Number(vmRow?.relpages ?? 0) > 0 && Number(vmRow?.relallvisible ?? 0) >= Number(vmRow?.relpages ?? 0);
+      if (!allPagesVisible && Number(vmRow?.relpages ?? 0) > 0 && Number(vmRow?.server_version_num ?? 0) >= 180000) {
+        await planDb.execute(
+          sql`select pg_restore_relation_stats(
+            'schemaname', current_schema()::text,
+            'relname', 'heartbeat_runs'::text,
+            'version', ${Number(vmRow!.server_version_num)}::int,
+            'relallvisible', ${Number(vmRow!.relpages)}::int
+          )`,
+        );
+      }
 
       const allTimeCapture = await captureClientQueries(planDb, () =>
         costService(planDb).byUser(fixture.companyId, { allTime: true }),
@@ -789,13 +799,11 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
         ),
       ).toBeGreaterThan(0);
       expect(
-        allTimeHrNodes.every((n) =>
-          allPagesVisible
-            ? n["Node Type"] === "Index Only Scan" &&
-              n["Index Name"] === "heartbeat_runs_company_id_agent_responsible_user_idx" &&
-              Number(n["Heap Fetches"] ?? 0) === 0
-            : n["Index Name"] === "heartbeat_runs_company_id_agent_responsible_user_idx" ||
-              n["Node Type"] === "Seq Scan",
+        allTimeHrNodes.every(
+          (n) =>
+            n["Node Type"] === "Index Only Scan" &&
+            n["Index Name"] === "heartbeat_runs_company_id_agent_responsible_user_idx" &&
+            (allPagesVisible ? Number(n["Heap Fetches"] ?? 0) === 0 : Number(n["Heap Fetches"] ?? 0) >= 0),
         ),
         JSON.stringify({ vmRow, allTimeHrNodes }),
       ).toBe(true);
@@ -878,10 +886,9 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
       expect(
         sevenDayHrNodes.every(
           (n) =>
+            n["Node Type"] === "Index Only Scan" &&
             n["Index Name"] === "heartbeat_runs_company_id_agent_responsible_user_idx" &&
-            (allPagesVisible
-              ? n["Node Type"] === "Index Only Scan" && Number(n["Heap Fetches"] ?? 0) === 0
-              : n["Node Type"] === "Index Only Scan" || n["Node Type"] === "Index Scan"),
+            (allPagesVisible ? Number(n["Heap Fetches"] ?? 0) === 0 : Number(n["Heap Fetches"] ?? 0) >= 0),
         ),
         JSON.stringify({ vmRow, sevenDayHrNodes }),
       ).toBe(true);
