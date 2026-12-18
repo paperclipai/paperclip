@@ -62,7 +62,7 @@ describe("aiConnectionsQueryOptions", () => {
     queryClient.clear();
   });
 
-  it("builds canonical keys, disables on missing companyId or enabled:false, and forwards companyId and optional agentId without signal", async () => {
+  it("builds canonical keys, disables on missing companyId or enabled:false, and forwards AbortSignal", async () => {
     expect(AI_CONNECTIONS_STALE_TIME_MS).toBe(60_000);
 
     const companyOpts = aiConnectionsQueryOptions("company-1");
@@ -88,10 +88,18 @@ describe("aiConnectionsQueryOptions", () => {
     expect(aiConnectionsQueryOptions("company-1", { enabled: false }).enabled).toBe(false);
 
     await queryClient.fetchQuery(companyOpts);
-    expect(mocks.list).toHaveBeenLastCalledWith("company-1");
+    expect(mocks.list).toHaveBeenLastCalledWith(
+      "company-1",
+      undefined,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
 
     await queryClient.fetchQuery(agentOpts);
-    expect(mocks.list).toHaveBeenLastCalledWith("company-1", "agent-1");
+    expect(mocks.list).toHaveBeenLastCalledWith(
+      "company-1",
+      "agent-1",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
 
     const customList = vi.fn().mockResolvedValue({
       currentUserId: "user-1",
@@ -102,7 +110,11 @@ describe("aiConnectionsQueryOptions", () => {
       aiConnectionsQueryOptions("company-2", { listConnections: customList }),
     );
     expect(customList).toHaveBeenCalledTimes(1);
-    expect(customList).toHaveBeenCalledWith("company-2");
+    expect(customList).toHaveBeenCalledWith(
+      "company-2",
+      undefined,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
   });
 
   it("reuses warm 60s cache across callers, suppresses window-focus refetch vs a control query, and invalidates company + agent queries via prefix", async () => {
@@ -143,7 +155,11 @@ describe("aiConnectionsQueryOptions", () => {
       });
       await vi.waitFor(() => expect(seen.first).toEqual(["conn-1"]));
       expect(mocks.list).toHaveBeenCalledTimes(1);
-      expect(mocks.list).toHaveBeenCalledWith("company-1");
+      expect(mocks.list).toHaveBeenCalledWith(
+        "company-1",
+        undefined,
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
 
       nowMs += 30_000;
       await act(async () => {
@@ -161,7 +177,11 @@ describe("aiConnectionsQueryOptions", () => {
         expect(mocks.controlFetch).toHaveBeenCalledTimes(1);
       });
       expect(mocks.list).toHaveBeenCalledTimes(2);
-      expect(mocks.list).toHaveBeenLastCalledWith("company-1", "agent-1");
+      expect(mocks.list).toHaveBeenLastCalledWith(
+        "company-1",
+        "agent-1",
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
 
       nowMs += 35_000;
       await act(async () => {
@@ -211,5 +231,91 @@ describe("aiConnectionsQueryOptions", () => {
     } finally {
       dateNowSpy.mockRestore();
     }
+  });
+
+  it("aborts an in-flight background refresh via AbortSignal when invalidated and caches the post-save response", async () => {
+    const signals: AbortSignal[] = [];
+    let releaseBackground: ((value: unknown) => void) | undefined;
+
+    mocks.list.mockImplementation((_companyId: string, _agentId: string | undefined, opts?: { signal?: AbortSignal }) => {
+      if (opts?.signal) signals.push(opts.signal);
+      if (signals.length === 1) {
+        return Promise.resolve({
+          currentUserId: "user-1",
+          canManageConnections: true,
+          connections: [
+            {
+              id: "conn-initial",
+              grantId: "grant-initial",
+              name: "Initial Connection",
+              provider: "openai",
+              method: "api_key",
+              ownership: "shared",
+              status: "connected",
+              isDefault: true,
+              ownerUserId: "user-1",
+            },
+          ],
+        });
+      }
+      if (signals.length === 2) {
+        return new Promise((resolve, reject) => {
+          releaseBackground = resolve;
+          opts?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+        });
+      }
+      return Promise.resolve({
+        currentUserId: "user-1",
+        canManageConnections: true,
+        connections: [
+          {
+            id: "conn-fresh",
+            grantId: "grant-fresh",
+            name: "Fresh Post-Save Connection",
+            provider: "openai",
+            method: "api_key",
+            ownership: "shared",
+            status: "connected",
+            isDefault: true,
+            ownerUserId: "user-1",
+          },
+        ],
+      });
+    });
+
+    let latestIds: string[] | undefined;
+    let triggerRefetch: (() => Promise<unknown>) | undefined;
+    function Consumer() {
+      const query = useQuery(aiConnectionsQueryOptions("company-1"));
+      latestIds = query.data?.connections.map((item) => item.id);
+      triggerRefetch = () => query.refetch();
+      return null;
+    }
+
+    await act(async () => {
+      root.render(
+        React.createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          React.createElement(Consumer),
+        ),
+      );
+    });
+    await vi.waitFor(() => expect(latestIds).toEqual(["conn-initial"]));
+
+    const backgroundRefresh = triggerRefetch?.();
+    await vi.waitFor(() => expect(signals).toHaveLength(2));
+    expect(signals[1]?.aborted).toBe(false);
+
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all("company-1") });
+    });
+
+    expect(signals[1]?.aborted).toBe(true);
+    expect(signals).toHaveLength(3);
+    expect(signals[2]?.aborted).toBe(false);
+    await vi.waitFor(() => expect(latestIds).toEqual(["conn-fresh"]));
+    releaseBackground?.({ currentUserId: "user-1", canManageConnections: true, connections: [] });
+    await backgroundRefresh?.catch(() => undefined);
   });
 });

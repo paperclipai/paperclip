@@ -563,6 +563,6 @@ describe("AgentDetail overview query bounds", () => {
     await queryClient.ensureQueryData(agentAOptions);
     await queryClient.ensureQueryData(agentBOptions);
     expect(listAiConnections).toHaveBeenCalledTimes(1);
-    expect(listAiConnections).toHaveBeenCalledWith("company-1");
+    expect(listAiConnections).toHaveBeenCalledWith("company-1", undefined, { signal: expect.any(AbortSignal) });
   });
 });

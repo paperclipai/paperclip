@@ -18,10 +18,7 @@ export function aiConnectionsQueryOptions(
     queryKey: agentId
       ? queryKeys.aiConnections.forAgent(companyId, agentId)
       : queryKeys.aiConnections.all(companyId),
-    queryFn: () =>
-      agentId !== undefined
-        ? listConnections(companyId!, agentId)
-        : listConnections(companyId!),
+    queryFn: ({ signal }) => listConnections(companyId!, agentId, { signal }),
     staleTime: AI_CONNECTIONS_STALE_TIME_MS,
     refetchOnWindowFocus: false,
     enabled: Boolean(companyId) && (options?.enabled ?? true),
