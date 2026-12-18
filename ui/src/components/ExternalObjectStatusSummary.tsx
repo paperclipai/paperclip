@@ -21,7 +21,18 @@ function dominantCategory(summary: ExternalObjectSummary): string {
   // Prefer the first object that matches the highestSeverity tone, since the
   // server has already ranked them server-side.
   const match = summary.objects.find((object) => object.statusTone === summary.highestSeverity);
-  return match?.statusCategory ?? "unknown";
+  if (match) return match.statusCategory;
+  // When no listed object carries the summary tone (a liveness problem raised
+  // the tone, or the object list is truncated), fall back to the most common
+  // known category rather than the "unknown" placeholder.
+  let category = "unknown";
+  let count = 0;
+  for (const [key, value] of Object.entries(summary.byStatusCategory) as Array<[string, number]>) {
+    if (key === "unknown" || value <= count) continue;
+    category = key;
+    count = value;
+  }
+  return category;
 }
 
 function dominantObject(summary: ExternalObjectSummary) {
