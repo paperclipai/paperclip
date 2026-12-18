@@ -3900,6 +3900,13 @@
       "when": 1797604762861,
       "tag": "0558_flat_night_thrasher",
       "breakpoints": true
+    },
+    {
+      "idx": 559,
+      "version": "7",
+      "when": 1797611718094,
+      "tag": "0559_panoramic_gambit",
+      "breakpoints": true
     }
   ]
 }
