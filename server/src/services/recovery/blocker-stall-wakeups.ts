@@ -108,34 +108,67 @@ type StallFilter = { companyId?: string | null; issueId?: string | null; issueId
 /** The stalled issues matching `filter` and the recovery action each one waits on. */
 async function readStalls(db: Db, filter: StallFilter, limit = MAX_STALLS_PER_PASS) {
   if (filter.issueIds && filter.issueIds.length === 0) return [];
-  return db.select({
+  const selectColumns = {
     actionId: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
     kind: issueRecoveryActions.kind, cause: issueRecoveryActions.cause, status: issueRecoveryActions.status,
     ownerType: issueRecoveryActions.ownerType, nextAction: issueRecoveryActions.nextAction,
     issueId: issues.id, identifier: issues.identifier, title: issues.title, issueStatus: issues.status, parentId: issues.parentId,
     projectId: issues.projectId, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
-  }).from(issueRecoveryActions)
-    .innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId), eq(issues.companyId, issueRecoveryActions.companyId)))
-    .where(and(
-      filter.companyId ? eq(issueRecoveryActions.companyId, filter.companyId) : undefined,
-      filter.issueId ? eq(issueRecoveryActions.sourceIssueId, filter.issueId) : undefined,
-      filter.issueIds ? inArray(issueRecoveryActions.sourceIssueId, [...filter.issueIds]) : undefined,
-      filter.afterActionId ? gt(issueRecoveryActions.id, filter.afterActionId) : undefined,
-      notInArray(issues.status, TERMINAL_ISSUE_STATUSES),
-      or(
-        and(inArray(issueRecoveryActions.status, ["active", "escalated"]),
-          or(eq(issueRecoveryActions.ownerType, "board"), eq(issueRecoveryActions.status, "escalated"))),
-        and(eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "blocked"),
-          eq(issueRecoveryActions.ownerType, "board"), eq(issues.status, "blocked")),
-      ),
-      // Only the issue's latest action describes its current state.
-      sql`not exists (select 1 from ${issueRecoveryActions} newer
-        where newer.company_id = ${issueRecoveryActions.companyId}
-          and newer.source_issue_id = ${issueRecoveryActions.sourceIssueId}
-          and newer.created_at > ${issueRecoveryActions.createdAt})`,
-    ))
-    .orderBy(issueRecoveryActions.id)
-    .limit(limit);
+  };
+  const latestActionCondition = sql`not exists (select 1 from ${issueRecoveryActions} newer
+    where newer.company_id = ${issueRecoveryActions.companyId}
+      and newer.source_issue_id = ${issueRecoveryActions.sourceIssueId}
+      and newer.created_at > ${issueRecoveryActions.createdAt})`;
+
+  // Split the two branches so PostgreSQL can use `issue_recovery_actions_active_source_uq`
+  // for open actions and drive the resolved-blocked branch from `issues` (`status = 'blocked'`)
+  // + `issue_recovery_actions_company_source_status_idx` instead of scanning all historical
+  // resolved `issue_recovery_actions` rows.
+  const [activeStalls, resolvedBlockedStalls] = await Promise.all([
+    db.select(selectColumns)
+      .from(issueRecoveryActions)
+      .innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId), eq(issues.companyId, issueRecoveryActions.companyId)))
+      .where(and(
+        filter.companyId ? eq(issueRecoveryActions.companyId, filter.companyId) : undefined,
+        filter.issueId ? eq(issueRecoveryActions.sourceIssueId, filter.issueId) : undefined,
+        filter.issueIds ? inArray(issueRecoveryActions.sourceIssueId, [...filter.issueIds]) : undefined,
+        filter.afterActionId ? gt(issueRecoveryActions.id, filter.afterActionId) : undefined,
+        notInArray(issues.status, TERMINAL_ISSUE_STATUSES),
+        sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+        or(eq(issueRecoveryActions.ownerType, "board"), eq(issueRecoveryActions.status, "escalated")),
+        latestActionCondition,
+      ))
+      .orderBy(issueRecoveryActions.id)
+      .limit(limit),
+    db.select(selectColumns)
+      .from(issues)
+      .innerJoin(issueRecoveryActions, and(
+        eq(issueRecoveryActions.companyId, issues.companyId),
+        eq(issueRecoveryActions.sourceIssueId, issues.id),
+      ))
+      .where(and(
+        filter.companyId ? eq(issues.companyId, filter.companyId) : undefined,
+        filter.issueId ? eq(issues.id, filter.issueId) : undefined,
+        filter.issueIds ? inArray(issues.id, [...filter.issueIds]) : undefined,
+        filter.afterActionId ? gt(issueRecoveryActions.id, filter.afterActionId) : undefined,
+        eq(issues.status, "blocked"),
+        eq(issueRecoveryActions.status, "resolved"),
+        eq(issueRecoveryActions.outcome, "blocked"),
+        eq(issueRecoveryActions.ownerType, "board"),
+        latestActionCondition,
+      ))
+      .orderBy(issueRecoveryActions.id)
+      .limit(limit),
+  ]);
+
+  if (resolvedBlockedStalls.length === 0) return activeStalls;
+  if (activeStalls.length === 0) return resolvedBlockedStalls;
+  const merged = new Map<string, (typeof activeStalls)[number]>();
+  for (const row of activeStalls) merged.set(row.actionId, row);
+  for (const row of resolvedBlockedStalls) merged.set(row.actionId, row);
+  return [...merged.values()]
+    .sort((a, b) => (a.actionId < b.actionId ? -1 : a.actionId > b.actionId ? 1 : 0))
+    .slice(0, limit);
 }
 
 type StallRow = Awaited<ReturnType<typeof readStalls>>[number];

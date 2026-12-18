@@ -15,7 +15,9 @@ import {
   type McpAppDisplayMode,
 } from "../mcp-app/mcp-app-host";
 
-export { mcpAppNavigationGuardSupported };
+import { DECISION_VIEW_KIT_CSS } from "./decision-view-kit";
+
+export { DECISION_VIEW_KIT_CSS, mcpAppNavigationGuardSupported };
 
 export const DECISION_VIEW_DRAFT_NOTIFICATION = "paperclip/decision-draft";
 
@@ -160,11 +162,9 @@ function safeInlineJson(value: unknown): string {
     .replace(/\u2029/g, "\\u2029");
 }
 
-const DECISION_VIEW_BASE_CSS = `
-*,*::before,*::after{box-sizing:border-box}
-html,body{margin:0;padding:0;background:transparent;color:var(--color-text-primary,inherit);font-family:var(--font-sans,inherit);font-size:var(--font-size-body,inherit);line-height:var(--line-height-body,inherit);-webkit-font-smoothing:antialiased}
-button,input,textarea,select{font:inherit;color:inherit}
-`;
+// Re-exported from ./decision-view-kit.ts so every iframe gets Paperclip's live
+// light/dark tokens and `.pv-*` low-chrome primitives before agent HTML runs.
+const DECISION_VIEW_BASE_CSS = DECISION_VIEW_KIT_CSS;
 
 /**
  * Pre-injected guest bridge script (`window.paperclip`) that runs immediately after
@@ -196,11 +196,14 @@ var themeListeners=[];
 var modeListeners=[];
 var readyListeners=[];
 var isReady=false;
-function applyStyles(theme,vars){
+function applyStyles(theme,vars,mode){
   var root=document.documentElement;
   if(theme){
     root.setAttribute("data-theme",theme);
     root.style.colorScheme=theme;
+  }
+  if(mode){
+    root.setAttribute("data-display-mode",mode);
   }
   if(vars&&typeof vars==="object"){
     var keys=Object.keys(vars);
@@ -210,7 +213,7 @@ function applyStyles(theme,vars){
     }
   }
 }
-applyStyles(boot.theme,boot.styleVariables);
+applyStyles(boot.theme,boot.styleVariables,boot.displayMode||"inline");
 var api={
   data:boot.data||{},
   media:boot.media||{},
@@ -255,7 +258,7 @@ window.addEventListener("message",function(e){
     if(hc){
       if(hc.theme){api.theme=hc.theme;}
       if(hc.displayMode){api.displayMode=hc.displayMode;}
-      applyStyles(hc.theme,hc.styles&&hc.styles.variables);
+      applyStyles(hc.theme,hc.styles&&hc.styles.variables,hc.displayMode);
     }
     parent.postMessage({jsonrpc:"2.0",method:"ui/notifications/initialized",params:{}},"*");
     isReady=true;
@@ -274,6 +277,7 @@ window.addEventListener("message",function(e){
     }
     if(p.displayMode&&p.displayMode!==api.displayMode){
       api.displayMode=p.displayMode;
+      applyStyles(null,null,p.displayMode);
       for(var k=0;k<modeListeners.length;k++){try{modeListeners[k](p.displayMode);}catch(_){}}
     }
   }
@@ -290,30 +294,62 @@ parent.postMessage({
 },"*");
 var lastHeight=0;
 var rafId=0;
+var mo=null;
+function autoGrowProse(rootEl){
+  var list=(rootEl||document).querySelectorAll("textarea.pv-prose");
+  if(!list.length)return;
+  if(mo)mo.disconnect();
+  try{
+    for(var i=0;i<list.length;i++){
+      var ta=list[i];
+      var prev=ta.style.height;
+      ta.style.height="auto";
+      var next=(ta.scrollHeight+2)+"px";
+      ta.style.height=next!==prev?next:prev;
+    }
+  }finally{
+    if(mo&&document.body){
+      mo.takeRecords();
+      mo.observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});
+    }
+  }
+}
 function reportSize(){
   rafId=0;
   var body=document.body;
   var doc=document.documentElement;
   if(!body||!doc)return;
-  var h=Math.ceil(Math.max(body.scrollHeight,body.offsetHeight,doc.scrollHeight));
+  autoGrowProse(body);
+  var rectH=body.getBoundingClientRect?body.getBoundingClientRect().height:0;
+  var h=Math.ceil(Math.max(body.scrollHeight,body.offsetHeight,rectH))+4;
+  doc.setAttribute("data-overflow",h>640?"true":"false");
   if(h>0&&h!==lastHeight){
     lastHeight=h;
     parent.postMessage({jsonrpc:"2.0",method:"ui/notifications/size-changed",params:{height:h}},"*");
   }
 }
 function scheduleSize(){if(!rafId)rafId=requestAnimationFrame(reportSize);}
+document.addEventListener("input",function(e){
+  var t=e.target;
+  if(t&&t.tagName==="TEXTAREA"&&t.classList&&t.classList.contains("pv-prose")){
+    autoGrowProse(t.parentElement||document);
+    scheduleSize();
+  }
+},true);
 window.addEventListener("DOMContentLoaded",function(){
   scheduleSize();
+  if(document.fonts&&document.fonts.ready){document.fonts.ready.then(scheduleSize);}
   if(typeof ResizeObserver!=="undefined"){
     var ro=new ResizeObserver(scheduleSize);
     ro.observe(document.documentElement);
     if(document.body)ro.observe(document.body);
   }
   if(typeof MutationObserver!=="undefined"&&document.body){
-    var mo=new MutationObserver(scheduleSize);
+    mo=new MutationObserver(scheduleSize);
     mo.observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});
   }
 });
+window.addEventListener("resize",scheduleSize);
 window.addEventListener("load",scheduleSize);
 })();`;
 }

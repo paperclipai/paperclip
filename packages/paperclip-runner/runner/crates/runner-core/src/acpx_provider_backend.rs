@@ -69,7 +69,7 @@ fn bounded_turn_timing(response: &Value, elapsed: Duration) -> Value {
     Value::Object(receipt)
 }
 
-fn is_reserved_terminal_operation_id(operation_id: &str) -> bool {
+pub(crate) fn is_reserved_terminal_operation_id(operation_id: &str) -> bool {
     matches!(operation_id, "paperclip_finish" | "paperclip_block")
 }
 use crate::stable_identity::{is_stable_id, DURABLE_STABLE_ID_CHARS};

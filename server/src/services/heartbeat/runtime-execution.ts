@@ -117,6 +117,7 @@ import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { resolvePluginWorkspaceFinalization } from "../plugin-workspaces.js";
 import type { RealizedExecutionWorkspace } from "../workspace-runtime.js";
 import type { reserveWarmNativeInstructionDirectory } from "../native-runtime/index.js";
+import { readPluginRunnerCodexAuthFile } from "../native-runtime/plugin-runner-credentials.js";
 
 const MANAGED_AI_HOME_ENV_KEYS = ["CODEX_HOME", "GROK_HOME", "GEMINI_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME"] as const;
 
@@ -619,9 +620,14 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     runnerd: nativeRuntimeResolution.kind === "native" && agent.adapterType === "paperclip_runner",
     remote: executionTarget?.kind === "remote", provider: nativeExecution?.provider,
   });
-  const usageRecorder = producerOwnsUsage ? undefined : await measureRunPhase("execution.usage_startup", () =>
-    createRunUsageRecorder(db, { companyId: run.companyId, runId: run.id, adapterType: agent.adapterType }));
-  input.effects.onUsageCaptureReady(usageRecorder?.persistFailure ?? (async () => {}));
+  const prepareUsageRecorder = async () => {
+    const recorder = producerOwnsUsage ? undefined : await measureRunPhase("execution.usage_startup", () =>
+      createRunUsageRecorder(db, { companyId: run.companyId, runId: run.id, adapterType: agent.adapterType }));
+    input.effects.onUsageCaptureReady(recorder?.persistFailure ?? (async () => {}));
+    return recorder;
+  };
+  const legacyUsageRecorder = nativeRuntimeResolution.kind === "native" ? undefined : await prepareUsageRecorder();
+  let usageRecorder = legacyUsageRecorder;
   let adapterResult: AdapterExecutionResult;
   const runGoalControlRequestId = readNonEmptyString(
     context.goalControlRequestId,
@@ -648,7 +654,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       }
       const outputSecretStore = createRunOutputSecretStore(db);
       const outputSecretSources = identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0);
-      const [mcpServersResult, completedGoalControlResult, secretValuesResult, stopCleanupResult] = await Promise.allSettled([
+      const [usageRecorderResult, mcpServersResult, completedGoalControlResult, secretValuesResult, stopCleanupResult] = await Promise.allSettled([
+        prepareUsageRecorder(),
         "homeMode" in nativeExecution && nativeExecution.homeMode === "preconfigured"
           ? Promise.resolve([])
           : measureRunPhase("execution.mcp_handoff", () => buildPaperclipRuntimeMcpServers({
@@ -682,6 +689,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           ? readClaimedNativeStopRecovery(db, run, runOptions.nativeLeaseOwner)
           : Promise.resolve(false),
       ]);
+      if (usageRecorderResult.status === "rejected") throw usageRecorderResult.reason;
+      const nativeUsageRecorder = usageRecorderResult.value;
+      usageRecorder = nativeUsageRecorder;
       if (mcpServersResult.status === "rejected") throw mcpServersResult.reason;
       if (completedGoalControlResult.status === "rejected") throw completedGoalControlResult.reason;
       if (secretValuesResult.status === "rejected") throw secretValuesResult.reason;
@@ -734,6 +744,20 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       });
       if (wakeIngressSpan)
         nativeRunnerPreparationSpans.unshift(wakeIngressSpan);
+      const managedAiCredentialHome = resolveManagedAiCredentialHome(managedAiRuntime, nativeExecution.provider);
+      // Validate plugin-task Codex credentials before entering the native
+      // executor so a missing auth.json fails immediately with typed
+      // codex_auth_required instead of being saved as retryable
+      // native_session_interrupted inside the executor.
+      if (
+        executionTarget?.kind === "remote" &&
+        executionTarget.transport === "sandbox" &&
+        executionTarget.runnerTask &&
+        nativeExecution.provider.kind === "codex" &&
+        managedAiRuntime?.identity
+      ) {
+        await readPluginRunnerCodexAuthFile(managedAiCredentialHome);
+      }
       const guardedDispatch =
         await dispatchWithTiming(
           (markDispatchStarted) => {
@@ -812,7 +836,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               onEventBatch: onAdapterEventBatch,
               instructionWorkingCopy: nativeInstructionWorkingCopy(),
 
-              onUsage: usageRecorder ? async receipt => { await usageRecorder.capture(receipt); } : undefined,
+              onUsage: nativeUsageRecorder ? async receipt => { await nativeUsageRecorder.capture(receipt); } : undefined,
               preparationSpans: nativeRunnerPreparationSpans,
               // Bootstrap with executable/home discovery while keeping
               // configured provider values and the server-selected
@@ -824,7 +848,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               ...(managedAiRuntime && "accountEmail" in managedAiRuntime && typeof managedAiRuntime.accountEmail === "string"
                 ? { managedAiAccountEmail: managedAiRuntime.accountEmail } : {}),
               managedAiCredentialWriteback: managedAiRuntime?.credentialWriteback,
-              managedAiCredentialHome: resolveManagedAiCredentialHome(managedAiRuntime, nativeExecution.provider),
+              managedAiCredentialHome,
               outputSecrets: [...identityRedactor.secretSources, ...observabilitySecretValues(observability)],
               dotWorkspaceRoot: nativeExecution.provider.kind === "openai_dot" && resolvedConfig.dotWorkspaceAccess === true
                 && !readNativeWorkspaceSyncReference(run.runnerProfileJson?.nativeWorkspaceSync)?.controllerOnly
@@ -1024,7 +1048,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               onLog,
               onMeta: onAdapterMeta,
               onEvent: onAdapterEvent,
-              onUsage: usageRecorder ? async receipt => { await usageRecorder.capture(receipt); } : undefined,
+              onUsage: legacyUsageRecorder ? async receipt => { await legacyUsageRecorder.capture(receipt); } : undefined,
               onExecutionPhase: executionControl.phases.enter,
               startupTraceContext: getStartupTraceContext(),
               onRuntimeProgress: async (progress) => {
@@ -1106,8 +1130,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     if (instructionSave) adapterResult.resultJson = { ...adapterResult.resultJson, instructionSave };
 
     if (parseObject(adapterResult.executionRecovery).providerWorkStarted !== false) {
-      if (usageRecorder) {
-        const captured = await measureRunPhase("execution.usage", () => usageRecorder.complete(adapterResult));
+      const recorder = usageRecorder;
+      if (recorder) {
+        const captured = await measureRunPhase("execution.usage", () => recorder.complete(adapterResult));
         adapterResult = { ...adapterResult, ...captured, usageComplete: captured.complete };
       } else {
         const accepted = await measureRunPhase("execution.usage", () => readAcceptedRunUsageCheckpoint(db, { companyId: run.companyId, runId: run.id }));

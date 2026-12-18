@@ -48,6 +48,7 @@ import { budgetService } from "./budgets.js";
 import { activeIssueInteractionCondition, deferrableInteractionCondition } from "./issue-question-context.js";
 import { loadSharedAttentionLivenessFacts, type InteractionFact } from "./issue-review-attention-queries.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
+import { listActiveChatEndpoints, listExternalReviewWaits, type ExternalWaitActiveEndpointRow } from "./native-runtime/external-review-wait.js";
 import { BLOCKER_ATTENTION_MAX_NODES, issueService, type PreloadedBlockerAttentionFacts } from "./issues.js";
 
 const EXCLUDED_FEED_INTERACTION_KINDS: ReadonlySet<string> = new Set([
@@ -781,26 +782,31 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
       fastBlockedRootsPromise,
     );
 
+    let activeChatEndpointsPromise: Promise<ExternalWaitActiveEndpointRow[]> | null = null;
+    const getActiveChatEndpointsPromise = () => {
+      if (!activeChatEndpointsPromise) {
+        activeChatEndpointsPromise = listActiveChatEndpoints(readDb, companyId);
+        void activeChatEndpointsPromise.catch(() => undefined);
+      }
+      return activeChatEndpointsPromise;
+    };
     const sharedLivenessFactsPromise = includeAllSources
       ? new Promise<Awaited<ReturnType<typeof loadSharedAttentionLivenessFacts>> | null>((resolve, reject) => {
           let settled = false;
           let remaining = 2;
           let reviewsEmpty = false;
           void reviewsPromise.then((rows) => { if (rows.length === 0) reviewsEmpty = true; }, () => undefined);
-          const start = (loadActiveChatEndpoints: boolean, loadReviewFacts: boolean) => {
+          const start = (loadReviewFacts: boolean) => {
             if (settled) return;
             settled = true;
-            loadSharedAttentionLivenessFacts(readDb, companyId, { loadActiveChatEndpoints, loadReviewFacts }).then(resolve, reject);
+            loadSharedAttentionLivenessFacts(readDb, companyId, { loadActiveChatEndpoints: false, loadReviewFacts }).then(resolve, reject);
           };
           const doneEmpty = () => { if (!settled && --remaining === 0) { settled = true; resolve(null); } };
           const fail = (err: unknown) => { if (!settled) { settled = true; reject(err); } };
-          fastBlockedRootsPromise.then((rows) => rows.length > 0 ? start(true, !reviewsEmpty) : doneEmpty(), fail);
-          reviewAndInteractionPrePromise.then((pre) => pre.suspectReviewRows.length > 0
-            ? start(pre.suspectReviewRows.some((r) => r.lastStatusDecisionId !== null && r.assigneeAgentId !== null), true)
-            : doneEmpty(), fail);
+          fastBlockedRootsPromise.then((rows) => rows.length > 0 ? start(!reviewsEmpty) : doneEmpty(), fail);
+          reviewAndInteractionPrePromise.then((pre) => pre.suspectReviewRows.length > 0 ? start(true) : doneEmpty(), fail);
         })
       : Promise.resolve(null);
-    // Avoid unhandled rejections when another lane fails or no consumer needs the bundle.
     void sharedLivenessFactsPromise.catch(() => undefined);
 
     const blockedLanePromise = reviewAndInteractionPrePromise.then(async (pre) => {
@@ -813,16 +819,23 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
       });
     });
 
-    // Start review liveness as soon as the review pre-lane and shared liveness
-    // facts complete, in parallel with blocker graph traversal and issue hydration.
-    const reviewAttentionLanePromise = reviewAndInteractionPrePromise.then(async (pre) => {
+    const reviewAttentionLanePromise = reviewAndInteractionPrePromise.then((pre) => {
       if (pre.suspectReviewRows.length === 0) return new Map<string, { state: string }>();
-      const shared = await sharedLivenessFactsPromise;
-      const hasExternalWaitSuspects = pre.suspectReviewRows.some((row) => row.lastStatusDecisionId !== null && row.assigneeAgentId !== null);
-      return timing.time("lane_review_liveness", (setAttrs) => {
+      return timing.time("lane_review_liveness", async (setAttrs) => {
         setAttrs({ "attention.read.review_liveness.input_count": pre.suspectReviewRows.length });
+        const externalWaitSuspectIds = pre.suspectReviewRows
+          .filter((row) => row.lastStatusDecisionId !== null && row.assigneeAgentId !== null)
+          .map((row) => row.id);
+        const externalWaitsPromise = externalWaitSuspectIds.length > 0
+          ? getActiveChatEndpointsPromise().then((activeEndpoints) => activeEndpoints.length === 0 ? [] : listExternalReviewWaits(readDb, companyId, externalWaitSuspectIds, { traceSubPhase: timing.traceReviewLiveness, activeEndpoints }))
+          : null;
+        void externalWaitsPromise?.catch(() => undefined);
+        const [shared, externalWaits, activeChatEndpoints] = await Promise.all([
+          sharedLivenessFactsPromise, externalWaitsPromise ?? Promise.resolve(null), activeChatEndpointsPromise ?? Promise.resolve(undefined),
+        ]);
         return issueService(readDb).listReviewAttention(companyId, pre.suspectReviewRows, readDb, {
           traceSubPhase: timing.traceReviewLiveness,
+          ...(externalWaits !== null ? { readExternalReviewWaits: async (ids) => { const set = new Set(ids); return externalWaits.filter((w) => set.has(w.issueId)); } } : {}),
           preloaded: {
             reviewIssues: pre.suspectReviewRows.map((row) => ({
               id: row.id, companyId: row.companyId, identifier: row.identifier, title: row.title,
@@ -832,18 +845,12 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
               monitorNextCheckAt: row.monitorNextCheckAt, monitorAttemptCount: row.monitorAttemptCount,
               lastStatusDecisionId: row.lastStatusDecisionId, updatedAt: row.updatedAt, externalConversationState: null,
             })),
-            agents: pre.preloadedAgents,
-            activeRecoveryActions: pre.activeRecoveryActionFacts,
-            pendingOrRevisionApprovals: pre.pendingOrRevisionApprovalFacts,
-            pendingInteractions: pre.pendingInteractionFacts,
+            agents: pre.preloadedAgents, activeRecoveryActions: pre.activeRecoveryActionFacts,
+            pendingOrRevisionApprovals: pre.pendingOrRevisionApprovalFacts, pendingInteractions: pre.pendingInteractionFacts,
             activeRuns: shared?.activeRuns ?? [], activeWakes: shared?.activeWakes ?? [],
-            livenessEscalationIssues: shared?.livenessEscalationIssues ?? [],
-            strandedRecoveryIssues: shared?.strandedRecoveryIssues,
-            undeliveredToolDeliveries: shared?.undeliveredToolDeliveries,
-            runLinkedToolWakes: shared?.runLinkedToolWakes,
-            deliveredToolContinuationCandidates: shared?.deliveredToolContinuationCandidates,
-            activeChatEndpoints: hasExternalWaitSuspects ? shared?.activeChatEndpoints : undefined,
-            skipUserNames: true,
+            livenessEscalationIssues: shared?.livenessEscalationIssues ?? [], strandedRecoveryIssues: shared?.strandedRecoveryIssues,
+            undeliveredToolDeliveries: shared?.undeliveredToolDeliveries, runLinkedToolWakes: shared?.runLinkedToolWakes,
+            deliveredToolContinuationCandidates: shared?.deliveredToolContinuationCandidates, activeChatEndpoints, skipUserNames: true,
           },
         });
       });
