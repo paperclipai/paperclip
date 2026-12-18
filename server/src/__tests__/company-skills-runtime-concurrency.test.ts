@@ -183,26 +183,27 @@ describeDatabase("concurrent runtime skill preparation", () => {
     const installerReady = Promise.withResolvers<void>();
     const finishTransaction = Promise.withResolvers<void>();
     const publicationAttempt = Promise.withResolvers<void>();
-    const operation = new AsyncLocalStorage<"install" | "read">();
     let publicationAttempted = false;
-    const transaction = observeTransactionStatements(query => {
-      if (operation.getStore() === "read" && query.sql.includes("for update") && query.params.includes(skill.id)) {
-        publicationAttempted = true;
-        publicationAttempt.resolve();
-      }
-    });
-    const installation = operation.run("install", () => db.transaction(async tx => {
+    const debug = db.$client.options.debug;
+    const installation = db.transaction(async tx => {
       await companySkillService(tx as unknown as typeof db).listFull(companyId);
       if (corrupt) await tx.update(companySkillVersions).set({ fileInventory: [{
         path: "SKILL.md", kind: "skill", content: "Corrupted release snapshot",
       }] }).where(and(eq(companySkillVersions.companyId, companyId), eq(companySkillVersions.releaseId, release!.releaseId!)));
       installerReady.resolve();
       await finishTransaction.promise;
-    }));
+    });
     let reading: Promise<{ value?: typeof initial; error?: unknown }> | undefined;
     try {
       await installerReady.promise;
-      reading = operation.run("read", () => companySkillService(db).listFull(companyId))
+      // Observe the SQL at the driver so both query-builder and raw locks count.
+      db.$client.options.debug = (_connection, query, params) => {
+        if (query.includes('from "company_skills"') && query.includes("for update") && params.includes(skill.id)) {
+          publicationAttempted = true;
+          publicationAttempt.resolve();
+        }
+      };
+      reading = companySkillService(db).listFull(companyId)
         .then(value => ({ value }), error => ({ error }));
       await Promise.race([reading, publicationAttempt.promise]);
       finishTransaction.resolve();
@@ -225,7 +226,7 @@ describeDatabase("concurrent runtime skill preparation", () => {
     } finally {
       finishTransaction.resolve();
       await Promise.allSettled([installation, reading]);
-      transaction.mockRestore();
+      db.$client.options.debug = debug;
     }
   }, 30_000);
 

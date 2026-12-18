@@ -1,3 +1,4 @@
+import { OPENCODE_TOOL_CATALOG } from "./tool-catalog.js";
 import { OPENROUTER_ATTRIBUTION_HEADERS } from "../openrouter-attribution.js";
 import { ensurePrivateDirectory, harnessStateSessionDirectoryName, isInside, prepareHarnessStateSessionRoot, resolveHarnessStateDirectory } from "../harness-state-directory.js";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -276,6 +277,7 @@ interface OpenCodeRuntime {
 }
 
 const CAPABILITIES: NativeSessionCapabilities = {
+  toolCatalog: OPENCODE_TOOL_CATALOG,
   resume: true,
   toolRefreshOnResume: true,
   typedEvents: true,

@@ -84,6 +84,7 @@ const PLATFORM_FAILURE_CODES = new Set<string>([
 
 const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   configuration_incomplete: "missing_access",
+  ephemeral_execution_configuration_required: "missing_access",
   slack_configuration_incomplete: "missing_access",
   signing_secret_unconfigured: "missing_access",
   user_secret_missing: "missing_access",
@@ -116,6 +117,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   native_provider_model_rejected: "provider_error",
   provider_tool_definition_invalid: "provider_error",
   provider_transport_failed: "provider_error",
+  environment_provider_unavailable: "provider_error",
   codex_transient_upstream: "provider_error",
   provider_failed: "provider_error",
   issue_waiting_for_response: "waiting_for_person",
@@ -145,6 +147,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   issue_review_participant_changed: "task_changed",
   queued_comment_discarded: "task_changed",
   task_workspace_binding_unavailable: "task_changed",
+  plugin_workspace_lifecycle_changed: "task_changed",
   invalid_output: "agent_error",
   invalid_response: "agent_error",
   tool_error: "agent_error",

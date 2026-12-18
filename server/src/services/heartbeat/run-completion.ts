@@ -34,19 +34,26 @@ import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES, isHeartbeatRunTerminalStatus } f
 import { ChatControlRecoveryUnresolvedError } from "./queue.js";
 import { readTransientRecoveryContractFromRun, readHeartbeatRunErrorFamily, isTransientWorkspacePreparationCode } from "./retries.js";
 import { isInteractionOwnedTransientSetupCode } from "../failed-preparation-retry.js";
-import { RemoteWorkspacePreparationTimeoutError, REMOTE_WORKSPACE_RESTORE_FAILED_CODE, findRemoteWorkspaceRestoreError, isRemoteWorkspaceSandboxDiskFullError } from "../remote-workspace-transport.js";
+import { RemoteWorkspacePreparationTimeoutError, REMOTE_WORKSPACE_RESTORE_FAILED_CODE, findRemoteWorkspaceRestoreError, isRemoteWorkspaceGitAuthFailedError, isRemoteWorkspaceGitNetworkFailedError, isRemoteWorkspaceSandboxDiskFullError } from "../remote-workspace-transport.js";
+import { isPluginWorkspaceLifecycleChangedError, PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "../plugin-workspace-lifecycle-error.js";
 import { escalateRemoteWorkspaceRestoreFailure } from "../remote-workspace-restore-recovery.js";
 import { findReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError, PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { findPluginRunnerTaskCleanupPendingError } from "../plugin-runner-task-cleanup-pending-error.js";
-import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailableError } from "../environment-provider-unavailable-error.js";
+import { EnvironmentRunError } from "../environment-run-orchestrator.js";
+import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailableError, findTransientEnvironmentRpcUnavailableError } from "../environment-provider-unavailable-error.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { ManagedProjectAuthCheckUnavailableError } from "../managed-project-auth-check-unavailable-error.js";
 import { findPermanentWorkspaceProviderFailureCode, findRetryableWorkspaceStorageSetupCode, findWorkspaceProviderFailure,
   findWorkspaceProviderFailureSummary, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY,
   WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
-import { readPluginTaskError } from "../environment-task-runtime.js";
+import {
+  isNonRetryablePluginTaskError,
+  PLUGIN_TASK_OPERATION_FAILED_CODE,
+  PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
+  readPluginTaskError,
+} from "../environment-task-runtime.js";
 import { isStorageUnavailableError, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_RETRY, storageUnavailableHeldMessage, storageUnavailableMessage } from "../../storage/storage-unavailable.js";
 import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType } from "./run-state.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
@@ -225,6 +232,9 @@ function findSecretProviderAccessDenied(error: unknown): boolean {
 }
 
 function findGitAuthenticationFailureCode(error: unknown): string | null {
+  if (isRemoteWorkspaceGitAuthFailedError(error)) {
+    return "github_auth_required";
+  }
   for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth += 1) {
     const failure = readGitConnectionFailure(cause);
     if (failure?.provider === "git" && failure.reason === "authentication_failed") {
@@ -1948,6 +1958,21 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // stays with its creation record and the cleanup reconciler.
     const environmentProviderUnavailable = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null ? findEnvironmentProviderUnavailableError(outerErr) : null;
+    const transientEnvironmentRpcUnavailable = !providerDispatchStarted && !environmentProviderUnavailable
+      && !(outerErr instanceof EnvironmentRunError && outerErr.code === "lease_acquire_failed")
+      ? findTransientEnvironmentRpcUnavailableError(outerErr)
+      : null;
+    const resolvedEnvironmentProviderUnavailable = environmentProviderUnavailable ?? transientEnvironmentRpcUnavailable;
+    const effectiveProviderFailure = providerFailure ?? transientEnvironmentRpcUnavailable?.providerFailure ?? null;
+    const pluginTaskError = readPluginTaskError(outerErr);
+    const pluginTaskFailureCode =
+      pluginTaskError && !pluginTaskError.workspaceFailureReason
+        ? isNonRetryablePluginTaskError(pluginTaskError)
+          ? PLUGIN_TASK_OPERATION_FAILED_CODE
+          : pluginTaskError.rpcErrorCode
+            ? PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE
+            : null
+        : null;
     const repositoryCatalogUnavailable = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null ? findRepositoryCatalogUnavailableError(outerErr) : null;
     const reviewedChatBindingNotReady = !providerDispatchStarted && run.runtimeMode === "legacy"
@@ -1963,6 +1988,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       && run.nativeSessionId === null && run.runnerInstanceId === null ? findTemporaryRepositoryError(outerErr) : null;
     const runnerRevisionMismatch = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null && isRunnerRevisionMismatch(outerErr);
+    const remoteWorkspaceGitNetworkFailure = !providerDispatchStarted && isRemoteWorkspaceGitNetworkFailedError(outerErr);
+    const pluginWorkspaceLifecycleChanged = !providerDispatchStarted && isPluginWorkspaceLifecycleChangedError(outerErr);
     const sandboxDiskFull = !storageUnavailable
       && (isSandboxProviderDiskFullError(outerErr) || isRemoteWorkspaceSandboxDiskFullError(outerErr));
     // A lease lost while AI selection rejected the account does not make the
@@ -1981,7 +2008,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       pluginRunnerTaskCleanupPending?.code ??
       workspaceStorageRetryCode ??
       permanentWorkspaceProviderCode ??
-      environmentProviderUnavailable?.code ??
+      resolvedEnvironmentProviderUnavailable?.code ??
       repositoryCatalogUnavailable?.code ??
       reviewedChatBindingNotReady?.code ??
       projectAuthCheckUnavailable?.code ??
@@ -1997,7 +2024,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       recordedResponsibleUserDenialCode ??
       nonRetryablePreflightCode ??
       (sandboxDiskFull ? NATIVE_SANDBOX_DISK_FULL : null) ??
+      (remoteWorkspaceGitNetworkFailure ? "provider_transport_failed" : null) ??
+      (pluginWorkspaceLifecycleChanged ? PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE : null) ??
       (isRemoteRecoveryLeaseMismatchError(outerErr) ? NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH : null) ??
+      pluginTaskFailureCode ??
       "setup_failed";
     const failureCause = GENERIC_RUN_FAILURE_CODES.has(setupFailureErrorCode) ? thrownFailureCause : null;
     // The bounded retry resumes the same lease once the provider recovers, so
@@ -2057,20 +2087,19 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           )
         : null);
     const connectionFailure = readGitConnectionFailure(outerErr);
-    const pluginTaskError = readPluginTaskError(outerErr);
     const setupFailureResultJson = {
       ...setupFailureDetails,
       ...(failureCause ? { failureCause } : {}),
       ...(repositoryCatalogUnavailable ? { errorFamily: "transient_upstream",
         ...(repositoryCatalogUnavailable.retryAt ? { retryNotBefore: new Date(repositoryCatalogUnavailable.retryAt).toISOString() } : {}),
       } : {}),
-      ...(providerFailure ? { providerFailure: { ...providerFailure,
-        message: redactCurrentUserText(identityRedactor.redact(providerFailure.message), currentUserRedactionOptions) } } : {}),
+      ...(effectiveProviderFailure ? { providerFailure: { ...effectiveProviderFailure,
+        message: redactCurrentUserText(identityRedactor.redact(effectiveProviderFailure.message), currentUserRedactionOptions) } } : {}),
       ...(connectionFailure ? { connectionFailure } : {}),
       ...(pluginTaskError ? { pluginTaskError } : {}),
-      ...(environmentProviderUnavailable?.environmentId ? { environmentProvider: {
-        environmentId: environmentProviderUnavailable.environmentId,
-        environmentName: environmentProviderUnavailable.environmentName } } : {}),
+      ...(resolvedEnvironmentProviderUnavailable?.environmentId ? { environmentProvider: {
+        environmentId: resolvedEnvironmentProviderUnavailable.environmentId,
+        environmentName: resolvedEnvironmentProviderUnavailable.environmentName } } : {}),
       ...(workspaceProviderFailure ? { workspaceProviderFailure } : {}),
       // Names the configured setup command that exited non-zero, for the task page.
       ...setupCommandFailureResultJson(outerErr, readFailureReportSecrets()),

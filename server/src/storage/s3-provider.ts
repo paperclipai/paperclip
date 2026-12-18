@@ -82,6 +82,7 @@ function observeBodyFailures(stream: Readable, response: unknown) {
 }
 
 const BODY_RESUME_ATTEMPTS = 3;
+const RESUMABLE_BODY_HIGH_WATER_MARK = 256 * 1024;
 const TRANSIENT_BODY_ERRORS = new Set(["ECONNRESET", "ETIMEDOUT", "EPIPE", "ECONNABORTED", "ERR_STREAM_PREMATURE_CLOSE", "UND_ERR_SOCKET"]);
 
 function isTransientBodyError(error: unknown) {
@@ -92,37 +93,134 @@ function isTransientBodyError(error: unknown) {
 }
 
 function resumableBody(first: Readable, reopen: (offset: number, signal: AbortSignal) => Promise<Readable>, length: number, signal?: AbortSignal) {
-  let current = first, closed = false;
+  let current = first;
+  let offset = 0;
+  let resumes = 0;
+  let closed = false;
+  let started = false;
+  let reopening = false;
+  let handlingFailure = false;
+  let ended = false;
+  let hasPendingError = false;
+  let pendingError: unknown;
   const reading = new AbortController();
   const resumeSignal = signal ? AbortSignal.any([signal, reading.signal]) : reading.signal;
-  async function* chunks() {
-    let offset = 0, resumes = 0;
-    while (true) {
-      try {
-        for await (const chunk of current) {
-          const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-          offset += bytes.length;
-          yield bytes;
-        }
-        return;
-      } catch (error) {
-        current.destroy();
-        if (offset >= length) return;
-        if (closed || signal?.aborted || resumes >= BODY_RESUME_ATTEMPTS || !isTransientBodyError(error)) throw error;
-        resumes += 1;
-        current = await reopen(offset, resumeSignal);
-        if (closed) { current.destroy(); return; }
-      }
-    }
-  }
-  const stream = Readable.from(chunks(), { objectMode: false });
-  const destroyWrapper = stream._destroy.bind(stream);
-  stream._destroy = (error, callback) => {
-    closed = true;
-    reading.abort(error ?? new Error("download_closed"));
-    current.destroy();
-    destroyWrapper(error, callback);
+
+  const onEarlyError = (error: unknown) => {
+    hasPendingError = true;
+    pendingError = error;
   };
+  first.on("error", onEarlyError);
+
+  const onData = (chunk: unknown) => {
+    if (closed) return;
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+    offset += bytes.length;
+    if (!stream.push(bytes)) current.pause();
+  };
+
+  const onEnd = () => {
+    ended = true;
+    detach(current);
+    if (!closed) stream.push(null);
+  };
+
+  const onError = (error: unknown) => {
+    handleFailure(error);
+  };
+
+  const onClose = () => {
+    if (ended || closed || handlingFailure) return;
+    if (offset >= length) {
+      ended = true;
+      detach(current);
+      stream.push(null);
+      return;
+    }
+    handleFailure(Object.assign(new Error("Premature close"), { code: "ERR_STREAM_PREMATURE_CLOSE" }));
+  };
+
+  function attach(source: Readable) {
+    ended = false;
+    source.on("data", onData);
+    source.on("end", onEnd);
+    source.on("error", onError);
+    source.on("close", onClose);
+    source.resume();
+  }
+
+  function detach(source: Readable) {
+    source.off("data", onData);
+    source.off("end", onEnd);
+    source.off("error", onError);
+    source.off("close", onClose);
+  }
+
+  function handleFailure(error: unknown) {
+    if (handlingFailure || closed) return;
+    handlingFailure = true;
+    detach(current);
+    current.destroy();
+    if (offset >= length) {
+      stream.push(null);
+      return;
+    }
+    if (signal?.aborted || resumes >= BODY_RESUME_ATTEMPTS || !isTransientBodyError(error)) {
+      stream.destroy(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
+    resumes += 1;
+    reopening = true;
+    reopen(offset, resumeSignal).then(
+      (next) => {
+        reopening = false;
+        handlingFailure = false;
+        if (closed) {
+          next.destroy();
+          return;
+        }
+        current = next;
+        attach(current);
+      },
+      (reopenError) => {
+        reopening = false;
+        if (!closed) {
+          stream.destroy(reopenError instanceof Error ? reopenError : new Error(String(reopenError)));
+        }
+      },
+    );
+  }
+
+  const stream = new Readable({
+    highWaterMark: Math.max(16 * 1024, Math.min(length, RESUMABLE_BODY_HIGH_WATER_MARK)),
+    read() {
+      if (closed) return;
+      if (!started) {
+        started = true;
+        first.off("error", onEarlyError);
+        if (hasPendingError) {
+          handleFailure(pendingError);
+          return;
+        }
+        if (first.destroyed) {
+          if (first.readableEnded || offset >= length) stream.push(null);
+          else handleFailure(Object.assign(new Error("Premature close"), { code: "ERR_STREAM_PREMATURE_CLOSE" }));
+          return;
+        }
+        attach(current);
+        return;
+      }
+      if (!reopening && !handlingFailure && !ended) current.resume();
+    },
+    destroy(error, callback) {
+      closed = true;
+      reading.abort(error ?? new Error("download_closed"));
+      first.off("error", onEarlyError);
+      detach(current);
+      current.destroy();
+      callback(error);
+    },
+  });
   return stream;
 }
 

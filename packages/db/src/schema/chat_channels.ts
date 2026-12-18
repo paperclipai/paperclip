@@ -577,6 +577,18 @@ export const chatPublications = pgTable(
       name: "chat_publications_company_comment_fk",
     }),
     index("chat_publications_work_idx").on(table.state, table.nextAttemptAt),
+    index("chat_publications_company_conversation_created_idx")
+      .on(table.companyId, table.conversationId, table.createdAt)
+      .concurrently(),
+    index("chat_publications_company_conversation_open_idx")
+      .on(table.companyId, table.conversationId, table.createdAt)
+      .where(
+        sql`${table.state} IN ('pending', 'streaming', 'retry', 'delivery_unknown', 'failed', 'awaiting_consent')`,
+      )
+      .concurrently(),
+    index("chat_publications_company_issue_created_idx")
+      .on(table.companyId, table.issueId, table.createdAt)
+      .concurrently(),
     index("chat_publications_comment_destination_idx").on(table.companyId, table.commentId, table.endpointId, table.conversationId)
       .where(sql`${table.commentId} is not null`),
     uniqueIndex("chat_publications_idempotency_uq").on(
@@ -661,6 +673,13 @@ export const chatMessageLinks = pgTable(
       .on(table.deliveryId)
       .where(sql`${table.deliveryId} is not null`)
       .concurrently(),
+    index("chat_message_links_company_conversation_direction_idx")
+      .on(table.companyId, table.conversationId, table.direction, table.commentId)
+      .concurrently(),
+    index("chat_message_links_company_publication_idx")
+      .on(table.companyId, table.publicationId)
+      .where(sql`${table.publicationId} is not null`)
+      .concurrently(),
     foreignKey({
       columns: [table.companyId, table.conversationId],
       foreignColumns: [chatConversations.companyId, chatConversations.id],
@@ -701,6 +720,12 @@ export const chatActions = pgTable(
     index("chat_actions_continuation_work_idx")
       .on(table.companyId, table.id)
       .where(sql`${table.kind} = 'interaction_wakeup' AND ${table.status} IN ('issued', 'processing')`),
+    index("chat_actions_inbound_wakeup_work_idx")
+      .on(table.deliveryId, table.companyId, table.endpointId)
+      .where(
+        sql`${table.kind} = 'inbound_wakeup' AND ${table.deliveryId} IS NOT NULL AND ${table.status} IN ('issued', 'processing')`,
+      )
+      .concurrently(),
     index("chat_actions_confirmation_recovery_idx")
       .on(table.companyId, table.id)
       .where(sql`${table.kind} = 'confirmation_response' AND ${table.status} = 'processing'`),
