@@ -167,13 +167,10 @@ export interface TaskSidePanelProps {
     count: number;
     content: ReactNode;
     hasError?: boolean;
-    /** The tab also browses every task in the company, so it is offered even with no related tasks. */
     browsable?: boolean;
   };
-  /** Explicit user request to read another task in the side panel. */
   openTask?: { taskRef: string; title?: string | null; requestId: number } | null;
   onTaskOpened?: () => void;
-  /** Lets task links inside the panel open their task in a panel tab. */
   taskPeekEnabled?: boolean;
   onAttachmentOpened?: () => void;
   openAttachment?: { id: string; title: string; requestId: number } | null;
@@ -364,8 +361,6 @@ function TaskSidePanelForScope({
   const viewer = useTaskSidePanelFileRouting();
   const artifactUploads = useIssueArtifactUploads(issue);
   const { data: planDocument } = useIssuePlanDocument(issue.id);
-  // A task opened from another task's side panel arrives with that panel's
-  // tabs, in place of the ones saved for it.
   const carriedRef = useRef(taskPeekEnabled ? readCarriedTaskPanelState(issue) : null);
   const restoredRef = useRef((() => {
     const saved = readTaskSidePanelState(accountScope, issue.companyId, issue.id, fileTabsEnabled);
@@ -435,7 +430,6 @@ function TaskSidePanelForScope({
     });
   }, [accountScope, issue.companyId, issue.id, launcherOpen]);
   const controller = useSidePanelTabs<TaskSidePanelTabPayload>({ initialState, onStateChange: persist });
-  // Carried tabs become this task's saved tabs, so a reload keeps them too.
   useEffect(() => {
     if (carriedRef.current) persist(initialState);
   }, []);
@@ -679,7 +673,6 @@ function TaskSidePanelForScope({
     onTaskOpened?.();
   }, [controller.openTab, openTask, onTaskOpened]);
 
-  // Recent tasks sit in the launcher beside the tabs, so a task is one search away.
   const launcherTasksQuery = useTaskPanelAllTasks(issue.companyId, tasksBrowsable && (launcherOpen || !activeTab));
   const { assigneeName } = useTaskPanelPeople(tasksBrowsable ? issue.companyId : "");
 
@@ -747,8 +740,6 @@ function TaskSidePanelForScope({
     }
   }
 
-  // A plain click on a task link inside the panel navigates the page. Hand
-  // the open tabs to that task before it does.
   function carryTabsToOpenedTask(event: ReactMouseEvent<HTMLElement>) {
     if (!taskPeekEnabled || event.button !== 0 || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
     const anchor = event.target instanceof Element ? event.target.closest("a[href]") : null;

@@ -4324,8 +4324,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     openTaskSidePanel();
     if (isMobile) setMobilePropsOpen(true);
   }, [issue?.id, openTaskSidePanel, isMobile]);
-  // Task links on the page offer the side panel as a second way in; the panel
-  // owns which tasks it shows, so the page only asks.
   const pageTaskPeek = useMemo<TaskPanelPeek | null>(() => (
     streamlinedTaskDetailEnabled && issue?.id
       ? {

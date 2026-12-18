@@ -14,10 +14,6 @@ export interface TaskPanelPerson {
 
 const UNASSIGNED = "Unassigned";
 
-/**
- * Names for the people a task list or task reader mentions. Both queries share
- * their keys with the task page, so the panel reads its cache.
- */
 export function useTaskPanelPeople(companyId: string) {
   const { data: agents } = useQuery({
     queryKey: queryKeys.agents.list(companyId),

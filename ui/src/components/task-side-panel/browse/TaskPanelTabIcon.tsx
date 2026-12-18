@@ -4,7 +4,6 @@ import { StatusIcon } from "@/components/StatusIcon";
 import { getIssueDetailQueryOptions, ISSUE_DETAIL_STALE_TIME_MS } from "@/lib/issueDetailCache";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
-/** A task tab wears its task's status, read from the same cache entry as the reader below it. */
 export function TaskPanelTabIcon({ taskRef }: { taskRef: string }) {
   const queryClient = useQueryClient();
   const { data: issue } = useQuery({

@@ -23,7 +23,6 @@ export function TaskBrowseTag({ children }: { children: ReactNode }) {
   );
 }
 
-/** Mono ID · assignee · last update: the facts a row or a hover card says about a task. */
 export function TaskBrowseMeta({
   task,
   assigneeName,
@@ -55,9 +54,6 @@ function PeekButton({ task }: { task: TaskPanelBrowseTask }) {
   if (!peek || peek.currentTaskRefs.includes(taskRef)) return null;
   const shown = peek.isOpen(taskRef);
   return (
-    // A plain tooltip on purpose: the lazy one swaps its trigger for a new
-    // element when the pointer presses it, and a press on a swapped element
-    // never becomes a click.
     <Tooltip>
       <TooltipTrigger asChild>
         <button
@@ -82,11 +78,6 @@ function PeekButton({ task }: { task: TaskPanelBrowseTask }) {
   );
 }
 
-/**
- * One task in a side panel list: its title on the first line, its ID, assignee
- * and last update on the second. The title opens the task on the page; the
- * button on the title's line (or Alt-click) opens it in the side panel instead.
- */
 export function TaskBrowseRow({
   task,
   assigneeName,
@@ -107,7 +98,6 @@ export function TaskBrowseRow({
       data-slot="task-browse-row"
       aria-current={current ? "page" : undefined}
       className={cn(
-        // No colour transition on the band: hover snaps, as on every other task row.
         "group/task-browse-row relative flex min-w-0 items-start gap-2.5 rounded-md px-2 py-2 focus-within:bg-accent/50 hover:bg-accent/50",
         current && "bg-foreground/5",
       )}

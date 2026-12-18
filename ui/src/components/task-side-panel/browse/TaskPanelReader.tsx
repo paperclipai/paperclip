@@ -6,7 +6,7 @@ import { AgentAvatar } from "@/components/AgentAvatar";
 import { deriveInitials } from "@/components/Identity";
 import { isLockedIssueStub } from "@/components/LockedIssueChip";
 import { MarkdownBody } from "@/components/MarkdownBody";
-import { QueryErrorState } from "@/components/QueryView";
+import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { StatusIcon } from "@/components/StatusIcon";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
@@ -20,7 +20,6 @@ import { taskStatusIconProps, taskStatusLabel } from "@/lib/task-status-presenta
 import { timeAgo } from "@/lib/timeAgo";
 import { cn } from "@/lib/utils";
 
-/** The reader shows a task's latest updates; the whole thread is one click away on the task itself. */
 export const TASK_PANEL_READER_UPDATE_LIMIT = 30;
 
 interface TaskUpdate {
@@ -98,11 +97,6 @@ function OpenTaskPill({ issue, pathId }: { issue: Issue | null; pathId: string }
   );
 }
 
-/**
- * Another task, read in the side panel beside the one on the page: what it is,
- * who has it and its updates, newest first. There is no composer here; replying
- * means opening the task, which the pinned button does.
- */
 export function TaskPanelReader({ taskRef }: { taskRef: string }) {
   const queryClient = useQueryClient();
   const issueQuery = useQuery({
@@ -116,14 +110,16 @@ export function TaskPanelReader({ taskRef }: { taskRef: string }) {
       issuesApi.listComments(issue!.id, { order: "desc", limit: TASK_PANEL_READER_UPDATE_LIMIT }, { signal }),
     enabled: Boolean(issue),
   });
+  const issueView = useQueryView(issueQuery);
+  const commentsView = useQueryView(commentsQuery);
   const { person, assigneeName } = useTaskPanelPeople(issue?.companyId ?? "");
 
   if (!issue) {
     return (
       <div className="flex min-h-full flex-col">
         <div className="flex-1">
-          {issueQuery.isError ? (
-            <QueryErrorState error={issueQuery.error} onRetry={() => void issueQuery.refetch()} retrying={issueQuery.isFetching} />
+          {issueView.kind === "error" ? (
+            <QueryErrorState error={issueView.error} action="load this task" onRetry={issueView.retry} retrying={issueView.isFetching} />
           ) : (
             <p role="status" className="text-sm text-muted-foreground">Loading task…</p>
           )}
@@ -186,10 +182,12 @@ export function TaskPanelReader({ taskRef }: { taskRef: string }) {
         </div>
       </header>
       <div className="flex-1 pt-5 pb-5">
-        {commentsQuery.isError ? (
-          <QueryErrorState error={commentsQuery.error} onRetry={() => void commentsQuery.refetch()} retrying={commentsQuery.isFetching} />
-        ) : !comments ? (
-          <p role="status" className="text-sm text-muted-foreground">Loading updates…</p>
+        {!comments ? (
+          commentsView.kind === "error" ? (
+            <QueryErrorState error={commentsView.error} action="load this task's updates" onRetry={commentsView.retry} retrying={commentsView.isFetching} />
+          ) : (
+            <p role="status" className="text-sm text-muted-foreground">Loading updates…</p>
+          )
         ) : updates.length > 0 ? (
           <ol className="flex list-none flex-col p-0" aria-label={`Updates on ${pathId}, newest first`}>
             {updates.map((update) => (

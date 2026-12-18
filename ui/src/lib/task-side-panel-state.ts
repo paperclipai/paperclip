@@ -38,7 +38,6 @@ export type TaskSidePanelTabPayload =
   | { kind: "agent-tasks" }
   | { kind: "attachment"; attachmentId: string }
   | { kind: "skill"; skillId: string }
-  /** Another task's thread, read beside the task on the page. `taskRef` is the task's path id. */
   | { kind: "task"; taskRef: string }
   | { kind: "issue-document"; documentKey: string; revisionId?: string; documentIssueId?: string }
   | {
@@ -250,7 +249,6 @@ export function taskPanelSkillTab(skillId: string, label = "Skill"): SidePanelTa
 
 const TASK_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** A task read in the panel. Keyed by its path id, so a row and a link to the same task share one tab. */
 export function taskPanelTaskTab(taskRef: string, title?: string | null): SidePanelTabRecord<TaskSidePanelTabPayload> {
   const label = TASK_UUID_PATTERN.test(taskRef) ? title?.trim() || "Task" : taskRef;
   return {
@@ -330,13 +328,6 @@ export function taskPanelPluginTab(panel: { entityId: string; slot: { pluginKey:
 
 type TaskPanelTabsState = SidePanelTabsState<TaskSidePanelTabPayload>;
 
-/**
- * The tabs that still mean something beside another task. Views of "the task
- * on the page" (Properties, Tasks, Artifacts) stay and follow the page; a task
- * being read and a skill stay as they are; a document stays pinned to the task
- * it belongs to. Tabs bound to the source task's runtime (its attachments,
- * workspace files, browsers and plugin views) do not travel.
- */
 export function carryableTaskPanelState(
   state: TaskPanelTabsState,
   source: { id: string },
@@ -362,12 +353,6 @@ export function carryableTaskPanelState(
 const CARRY_WINDOW_MS = 10_000;
 let carriedTaskPanelState: { taskRef: string; state: TaskPanelTabsState; at: number } | null = null;
 
-/**
- * Opening a task from the side panel navigates the page to it, and tab state
- * is saved per task. The open tabs are handed to the destination so they are
- * still there when the panel is next shown. The hand-off names its destination
- * and lapses on its own, so no other task picks it up.
- */
 export function carryTaskPanelStateTo(taskRef: string, state: TaskPanelTabsState, source: { id: string }): void {
   carriedTaskPanelState = { taskRef, state: carryableTaskPanelState(state, source), at: Date.now() };
 }
@@ -376,7 +361,6 @@ export function readCarriedTaskPanelState(task: { id: string; identifier?: strin
   const carried = carriedTaskPanelState;
   if (!carried || Date.now() - carried.at >= CARRY_WINDOW_MS) return null;
   if (carried.taskRef !== task.id && carried.taskRef !== task.identifier) return null;
-  // A task is not read beside itself.
   const tabs = carried.state.tabs.filter((tab) =>
     !(tab.payload.kind === "task" && (tab.payload.taskRef === task.id || tab.payload.taskRef === task.identifier)));
   const activeTabId = tabs.some((tab) => tab.id === carried.state.activeTabId)

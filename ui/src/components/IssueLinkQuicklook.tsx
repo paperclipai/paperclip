@@ -184,10 +184,6 @@ export function IssueQuicklookCard({
   linkTo: RouterDom.To;
   linkState?: unknown;
   compact?: boolean;
-  /**
-   * Offered only beside a task side panel. The title already opens the task,
-   * so the one button on the card is the secondary way in.
-   */
   sidePanelAction?: { shown: boolean; onSelect: () => void };
 }) {
   const appearance = useFlyoutAppearance();
@@ -408,7 +404,6 @@ export const IssueLinkQuicklook = React.forwardRef<
 
   const detailPath = createIssueDetailPath(issuePathId);
   const peek = useTaskPanelPeek();
-  // A row and a link to the same task share one panel tab, so prefer the identifier once it is known.
   const peekRef = data?.identifier ?? issuePrefetch?.identifier ?? issuePathId;
   const peekTitle = data?.title ?? issuePrefetch?.title ?? null;
   const peekable = Boolean(peek)

@@ -1,6 +1,5 @@
 import type { Issue } from "@paperclipai/shared";
 
-/** What the side panel's task lists read from a task, so full and compact tasks both fit. */
 export type TaskPanelBrowseTask = Pick<
   Issue,
   "id" | "title" | "status" | "priority" | "parentId" | "assigneeAgentId" | "assigneeUserId" | "updatedAt"
@@ -13,7 +12,6 @@ export type TaskPanelBrowseTask = Pick<
   project?: Issue["project"];
 };
 
-/** The order the status filter chips and the subtask summary read in. */
 export const TASK_PANEL_STATUS_ORDER = [
   "in_progress",
   "monitoring",
@@ -40,7 +38,6 @@ const IDLE_STATUSES = new Set(["todo", "backlog", "cancelled"]);
 
 export type TaskPanelMeterState = "done" | "active" | "idle";
 
-/** A meter segment is solid only when its subtask is done, so the bar never overstates progress. */
 export function taskPanelMeterState(status: string): TaskPanelMeterState {
   if (status === "done") return "done";
   return IDLE_STATUSES.has(status) ? "idle" : "active";
@@ -56,7 +53,6 @@ export function countTasksByStatus(tasks: readonly Pick<TaskPanelBrowseTask, "st
   return counts;
 }
 
-/** "3 in progress, 1 to do": the subtasks that are not done yet, most active first. */
 export function summarizeOpenSubtasks(tasks: readonly Pick<TaskPanelBrowseTask, "status">[]): string {
   const counts = countTasksByStatus(tasks);
   const known = new Set<string>(TASK_PANEL_STATUS_ORDER);
@@ -85,7 +81,6 @@ export function taskPanelRecency(updatedAt: Date | string, now: number): TaskPan
   return "Earlier";
 }
 
-/** Groups a newest-first list under recency headings without reordering it. */
 export function groupTasksByRecency<T extends Pick<TaskPanelBrowseTask, "updatedAt">>(
   tasks: readonly T[],
   now: number = Date.now(),
@@ -100,7 +95,6 @@ export function groupTasksByRecency<T extends Pick<TaskPanelBrowseTask, "updated
   return groups;
 }
 
-/** Every term must match the title, the ID, the status or the assignee. */
 export function searchPanelTasks<T extends TaskPanelBrowseTask>(
   tasks: readonly T[],
   query: string,
@@ -116,7 +110,6 @@ export function searchPanelTasks<T extends TaskPanelBrowseTask>(
   });
 }
 
-/** The All tasks list keeps its state for the session, so it reads the same on the next task. */
 export interface TaskPanelBrowseState {
   allOpen: boolean;
   query: string;

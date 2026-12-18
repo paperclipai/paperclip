@@ -1,7 +1,7 @@
 import { useMemo, useState, type CSSProperties } from "react";
 import type { Issue, Project } from "@paperclipai/shared";
 import { ArrowUpRight, ChevronDown, ChevronUp, Search, X } from "lucide-react";
-import { QueryErrorState } from "@/components/QueryView";
+import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { StatusIcon } from "@/components/StatusIcon";
 import { IssueCreatedFromNote } from "@/components/task-detail/IssueCreatedFromNote";
 import { RelationNavigationList, resolveTaskDetailSubtaskState } from "@/components/task-detail/TaskDetailRelationsPanel";
@@ -161,6 +161,7 @@ function AllTasks({
   issueLinkState?: unknown;
 }) {
   const tasksQuery = useTaskPanelAllTasks(companyId);
+  const tasksView = useQueryView(tasksQuery);
   const tasks = tasksQuery.data;
   const total = tasks ? `${tasks.length}${tasks.length >= TASK_PANEL_ALL_TASKS_LIMIT ? "+" : ""}` : null;
   const searched = useMemo(
@@ -222,10 +223,12 @@ function AllTasks({
           ) : null}
         </div>
       </div>
-      {tasksQuery.isError ? (
-        <QueryErrorState error={tasksQuery.error} onRetry={() => void tasksQuery.refetch()} retrying={tasksQuery.isFetching} className="pt-4" />
-      ) : !tasks ? (
-        <p role="status" className="pt-4 text-sm text-muted-foreground">Loading tasks…</p>
+      {!tasks ? (
+        tasksView.kind === "error" ? (
+          <QueryErrorState error={tasksView.error} action="load tasks" onRetry={tasksView.retry} retrying={tasksView.isFetching} className="pt-4" />
+        ) : (
+          <p role="status" className="pt-4 text-sm text-muted-foreground">Loading tasks…</p>
+        )
       ) : shown.length > 0 ? (
         groupTasksByRecency(shown).map((group) => (
           <section key={group.label} className="flex flex-col gap-1 pt-3 first-of-type:pt-2">
@@ -261,11 +264,8 @@ function AllTasks({
 }
 
 export interface TaskPanelIndexProps {
-  /** The task on the page: its subtasks lead the tab. */
   task: Pick<Issue, "id" | "identifier" | "companyId">;
-  /** API order: immediate parent first. Displayed root first. */
   ancestors?: NonNullable<Issue["ancestors"]>;
-  /** Access-checked creation provenance; shown even when the source is not the parent. */
   createdFrom?: Issue["createdFrom"];
   subtasks: Issue[];
   createdTasks: Issue[];
@@ -282,10 +282,6 @@ function sortTasks(items: Issue[]) {
   );
 }
 
-/**
- * The side panel's Tasks tab: the tasks related to the one on the page, then
- * every task in the company, last updated first, behind a slim filter.
- */
 export function TaskPanelIndex({
   task,
   ancestors = [],
