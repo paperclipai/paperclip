@@ -12,6 +12,7 @@ import { MarkdownBody } from "@/components/MarkdownBody";
 import { HtmlArtifactPreview } from "@/components/HtmlArtifactPreview";
 import { FilePreviewModeToggle, type FilePreviewMode } from "@/components/FilePreviewModeToggle";
 import { isHtmlPreview } from "@/lib/html-preview";
+import { canEditMarkdown } from "@/lib/markdown-attachment-editing";
 import { attachmentDownloadPath, isMarkdownAttachment, isTextAttachment } from "@/lib/issue-attachments";
 import { resolveCanonicalIssueId } from "@/lib/issue-alias-cache";
 import { queryKeys } from "@/lib/queryKeys";
@@ -63,11 +64,6 @@ interface AttachmentAuthoring {
   verify: () => Promise<void>;
   draft: ReactNode;
   status: ReactNode;
-}
-
-function canEditMarkdown(text: string) {
-  return Boolean(text.trim()) && !/^(?:---|\+\+\+)\r?\n|\r|!\[|\]\[|^\s*\[[^\]]+\]:|<[^>]+>/m.test(text)
-    && [...text.matchAll(/\]\(\s*<?([^\s)>]+)/g)].every((link) => /^https?:\/\//i.test(link[1] ?? ""));
 }
 
 export function TaskAttachmentPanel({ issueId, attachmentId, authoring }: {
