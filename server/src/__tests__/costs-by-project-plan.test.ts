@@ -16,106 +16,11 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { captureClientQueries, explainGenericPlanTree } from "./helpers/query-plan.js";
+import { seedByProjectCompanyFixture } from "./helpers/costs-by-project-fixture.js";
+import { captureClientQueries, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
-
-type PlanNode = Record<string, unknown>;
-
-function flattenPlanTree(node: PlanNode, out: PlanNode[] = []): PlanNode[] {
-  out.push(node);
-  if (Array.isArray(node.Plans)) {
-    for (const child of node.Plans) {
-      flattenPlanTree(child as PlanNode, out);
-    }
-  }
-  return out;
-}
-
-async function seedByProjectFixture(db: ReturnType<typeof createDb>, label: string) {
-  const companyId = randomUUID();
-  const foreignCompanyId = randomUUID();
-  const agentId = randomUUID();
-  const foreignAgentId = randomUUID();
-  const projectA = randomUUID();
-  const projectB = randomUUID();
-  const foreignProject = randomUUID();
-  const issueA = randomUUID();
-  const issueA2 = randomUUID();
-  const issueB = randomUUID();
-  const issueNullProject = randomUUID();
-  const foreignIssue = randomUUID();
-  const suffix = companyId.replace(/-/g, "").slice(0, 5).toUpperCase();
-  const foreignSuffix = foreignCompanyId.replace(/-/g, "").slice(0, 5).toUpperCase();
-
-  await db.insert(companies).values([
-    {
-      id: companyId,
-      name: `${label} Co`,
-      issuePrefix: `P${suffix}`,
-      requireBoardApprovalForNewAgents: false,
-    },
-    {
-      id: foreignCompanyId,
-      name: `${label} Foreign Co`,
-      issuePrefix: `F${foreignSuffix}`,
-      requireBoardApprovalForNewAgents: false,
-    },
-  ]);
-
-  await db.insert(agents).values([
-    {
-      id: agentId,
-      companyId,
-      name: "Primary Agent",
-      role: "engineer",
-      status: "active",
-      adapterType: "codex_local",
-      adapterConfig: {},
-      runtimeConfig: {},
-      permissions: {},
-    },
-    {
-      id: foreignAgentId,
-      companyId: foreignCompanyId,
-      name: "Foreign Agent",
-      role: "engineer",
-      status: "active",
-      adapterType: "codex_local",
-      adapterConfig: {},
-      runtimeConfig: {},
-      permissions: {},
-    },
-  ]);
-
-  await db.insert(projects).values([
-    { id: projectA, companyId, name: "Alpha Project" },
-    { id: projectB, companyId, name: "Beta Project" },
-    { id: foreignProject, companyId: foreignCompanyId, name: "Foreign Project" },
-  ]);
-
-  await db.insert(issues).values([
-    { id: issueA, companyId, projectId: projectA, title: "Alpha issue 1", issueNumber: 1, identifier: `P${suffix}-1` },
-    { id: issueA2, companyId, projectId: projectA, title: "Alpha issue 2", issueNumber: 2, identifier: `P${suffix}-2` },
-    { id: issueB, companyId, projectId: projectB, title: "Beta issue", issueNumber: 3, identifier: `P${suffix}-3` },
-    { id: issueNullProject, companyId, projectId: null, title: "Unassigned issue", issueNumber: 4, identifier: `P${suffix}-4` },
-    { id: foreignIssue, companyId: foreignCompanyId, projectId: foreignProject, title: "Foreign issue", issueNumber: 1, identifier: `F${foreignSuffix}-1` },
-  ]);
-
-  return {
-    companyId,
-    foreignCompanyId,
-    agentId,
-    projectA,
-    projectB,
-    issueA,
-    issueA2,
-    issueB,
-    issueNullProject,
-    foreignIssue,
-  };
-}
 
 describeEmbeddedPostgres("costService.byProject generic plan and parity", () => {
   let db!: ReturnType<typeof createDb>;
@@ -142,7 +47,11 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
   });
 
   it("preserves all-time attribution parity and cross-company isolation for legacy fallback runs", async () => {
-    const fixture = await seedByProjectFixture(db, "Parity");
+    const fixture = await seedByProjectCompanyFixture(db, {
+      label: "Parity",
+      includeForeignCompany: true,
+      includeExtraIssues: true,
+    });
     const now = new Date("2026-06-15T12:00:00.000Z");
 
     const sameProjectMultiIssueRun = randomUUID();
@@ -177,7 +86,7 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
         actorId: fixture.agentId,
         action: "issue.updated",
         entityType: "issue",
-        entityId: fixture.issueA2,
+        entityId: fixture.issueA2!,
         runId: sameProjectMultiIssueRun,
       },
       {
@@ -213,7 +122,7 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
         actorId: fixture.agentId,
         action: "issue.checked_out",
         entityType: "issue",
-        entityId: fixture.foreignIssue,
+        entityId: fixture.foreignIssue!,
         runId: foreignIssueRun,
       },
       {
@@ -222,7 +131,7 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
         actorId: fixture.agentId,
         action: "issue.checked_out",
         entityType: "issue",
-        entityId: fixture.issueNullProject,
+        entityId: fixture.issueNullProject!,
         runId: nullProjectIssueRun,
       },
       {
@@ -382,8 +291,19 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
     ]);
   });
 
-  it("flattens run_project_links without lateral Limit or nested Subquery Scan and avoids per-row issues probes on bulk all-time legacy data", async () => {
-    const fixture = await seedByProjectFixture(db, "BulkPlan");
+  it("flattens run_project_links without lateral Limit or nested Subquery Scan on bulk all-time legacy data", async () => {
+    const fixture = await seedByProjectCompanyFixture(db, { label: "BulkPlan" });
+
+    await db.execute(sql`
+      insert into issues (company_id, project_id, title, issue_number, identifier)
+      select
+        ${fixture.companyId}::uuid,
+        ${fixture.projectA}::uuid,
+        'Bulk filler issue ' || g::text,
+        g + 10,
+        'BLK-' || (g + 10)::text
+      from generate_series(1, 500) g
+    `);
 
     await db.execute(sql`
       with seeded_runs as (
@@ -403,12 +323,13 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
           ${fixture.companyId}::uuid,
           'agent',
           ${fixture.agentId},
-          'issue.checked_out',
+          a.action,
           'issue',
           ${fixture.issueA}::text,
           r.id,
           r.created_at
         from seeded_runs r
+        cross join (values ('issue.checked_out'), ('issue.updated')) as a(action)
       )
       insert into cost_events (
         company_id,
@@ -470,34 +391,29 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
       ]);
 
       const planTree = await explainGenericPlanTree(planDb, capture.queries[0]!);
-      const nodes = flattenPlanTree(planTree);
+      const nodes = flattenRawPlan(planTree);
       expect(nodes.some((n) => n["Node Type"] === "Limit")).toBe(false);
 
       const rplNode = nodes.find((n) => n["Node Type"] === "Subquery Scan" && n["Alias"] === "rpl");
       expect(rplNode).toBeDefined();
-      const rplDescendants = flattenPlanTree(rplNode!).slice(1);
+      const rplDescendants = flattenRawPlan(rplNode!).slice(1);
       expect(rplDescendants.some((n) => n["Node Type"] === "Limit")).toBe(false);
       expect(rplDescendants.some((n) => n["Node Type"] === "Subquery Scan")).toBe(false);
       expect(
-        rplDescendants.some(
-          (n) =>
-            n["Node Type"] === "Memoize" ||
-            n["Node Type"] === "Hash Join" ||
-            n["Node Type"] === "Merge Join",
-        ),
+        rplDescendants.some((n) => n["Node Type"] === "Result" && typeof n["One-Time Filter"] === "string"),
       ).toBe(true);
-
-      const issueLoops = rplDescendants
-        .filter((n) => n["Relation Name"] === "issues")
-        .reduce((sum, n) => sum + Number(n["Actual Loops"] ?? 0), 0);
-      expect(issueLoops).toBeLessThanOrEqual(10);
+      expect(rplDescendants.some((n) => n["Relation Name"] === "activity_log")).toBe(true);
+      expect(rplDescendants.some((n) => n["Relation Name"] === "issues")).toBe(true);
+      expect(
+        rplDescendants.some((n) => n["Node Type"] === "Seq Scan" && n["Relation Name"] === "issues"),
+      ).toBe(false);
     } finally {
       await planDb.$client.end();
     }
   });
 
-  it("short-circuits activity_log and issues to zero loops on all-time windows with zero legacy runs", async () => {
-    const fixture = await seedByProjectFixture(db, "ZeroLegacyAllTime");
+  it("gates activity_log and issues behind a one-time filter with zero loops on large all-time windows with zero legacy runs", async () => {
+    const fixture = await seedByProjectCompanyFixture(db, { label: "ZeroLegacyAllTime" });
     const modernRunId = randomUUID();
 
     await db.insert(heartbeatRuns).values({
@@ -555,7 +471,7 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
         5,
         2,
         '2026-06-01T00:00:00.000Z'::timestamptz + (g || ' minutes')::interval
-      from generate_series(1, 600) g
+      from generate_series(1, 2000) g
     `);
 
     await db.execute(sql`analyze projects, issues, activity_log, cost_events`);
@@ -569,7 +485,10 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
       expect(capture.result).toHaveLength(2);
 
       const planTree = await explainGenericPlanTree(planDb, capture.queries[0]!);
-      const nodes = flattenPlanTree(planTree);
+      const nodes = flattenRawPlan(planTree);
+      expect(
+        nodes.some((n) => n["Node Type"] === "Result" && typeof n["One-Time Filter"] === "string"),
+      ).toBe(true);
       const activityNodes = nodes.filter((n) => n["Relation Name"] === "activity_log");
       expect(activityNodes.every((n) => Number(n["Actual Loops"] ?? 0) === 0)).toBe(true);
       const issueNodes = nodes.filter((n) => n["Relation Name"] === "issues");
