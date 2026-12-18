@@ -400,7 +400,7 @@ export async function readIssuePluginChatEmbeds(
       payload: Record<string, unknown> | null;
       lastSeq: number;
       recordedAt: Date | string;
-      recordedAtSortKey?: string | null;
+      recordedAtSortKey: string;
     }>(buildIssuePluginChatEmbedsEventsQuery(companyId, uncachedRuns, declaredPayloads));
 
     for (const row of [...rows].reverse()) {
@@ -412,9 +412,7 @@ export async function readIssuePluginChatEmbeds(
       const recordedAt = row.recordedAt instanceof Date
         ? row.recordedAt.toISOString()
         : new Date(String(row.recordedAt)).toISOString();
-      const recordedAtSortKey = typeof row.recordedAtSortKey === "string" && row.recordedAtSortKey.length > 0
-        ? row.recordedAtSortKey
-        : recordedAt;
+      const recordedAtSortKey = row.recordedAtSortKey;
       const runSettledMap = freshSettledByRun.get(row.runId);
       for (const match of matches) {
         const key = `${row.runId}:${match.pluginKey}:${match.slotId}`;

@@ -179,8 +179,6 @@ export function createAgentAvatarService(
   let prewarmTimer: ReturnType<typeof setTimeout> | undefined;
   let prewarmInflight: Promise<number> | undefined;
   let prewarmCompleted = false;
-  let activeLiveRequests = 0;
-  const liveIdleWaiters = new Set<() => void>();
   let activeResizes = 0;
   const activeResizePromises = new Set<Promise<void>>();
   const resizeQueue: Array<{
@@ -357,21 +355,6 @@ export function createAgentAvatarService(
     }
   }
 
-  function notifyLiveIdleWaiters(): void {
-    if (liveIdleWaiters.size === 0) return;
-    for (const wake of [...liveIdleWaiters]) {
-      liveIdleWaiters.delete(wake);
-      wake();
-    }
-  }
-
-  function waitForLiveIdle(): Promise<void> {
-    if (closed || isIdleTaskDrainActive() || activeLiveRequests === 0) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      liveIdleWaiters.add(resolve);
-    });
-  }
-
   async function renderColdUncached(
     request: AgentAvatarRequest,
     key: string,
@@ -415,9 +398,6 @@ export function createAgentAvatarService(
         let budgetExceeded = false;
         for (const size of sizes) {
           for (const palette of palettes) {
-            if (activeLiveRequests > 0) {
-              await waitForLiveIdle();
-            }
             if (closed || budgetExceeded || isIdleTaskDrainActive() || cachedBytes >= prewarmBudgetBytes) {
               completedAll = false;
               break;
@@ -499,65 +479,58 @@ export function createAgentAvatarService(
       const key = avatarCacheKey(request);
       const hit = readMemoryCache(key);
       if (hit) return hit;
-      activeLiveRequests++;
-      try {
-        let inflight = pending.get(key);
-        if (!inflight) {
-          const geometryKey = avatarGeometryKey(request);
-          const targetPixelSize = avatarPixelSize(request);
-          const warmSource = findWarmSameGeometrySource(geometryKey, targetPixelSize);
-          if (warmSource) {
+      let inflight = pending.get(key);
+      if (!inflight) {
+        const geometryKey = avatarGeometryKey(request);
+        const targetPixelSize = avatarPixelSize(request);
+        const warmSource = findWarmSameGeometrySource(geometryKey, targetPixelSize);
+        if (warmSource) {
+          inflight = withColdAdmission(client, async () => {
+            const derived = await tryDeriveFromPng(request, key, warmSource.bytes, warmSource.pixelSize);
+            if (derived) return derived;
+            return await renderColdUncached(request, key);
+          }).finally(() => pending.delete(key));
+          pending.set(key, inflight);
+        } else {
+          const inflightSource = findInflightSameGeometrySource(geometryKey, targetPixelSize);
+          if (inflightSource) {
             inflight = withColdAdmission(client, async () => {
-              const derived = await tryDeriveFromPng(request, key, warmSource.bytes, warmSource.pixelSize);
-              if (derived) return derived;
+              let sourceResult: AgentAvatarResult | undefined;
+              try {
+                sourceResult = await inflightSource.promise;
+              } catch {
+              }
+              if (sourceResult) {
+                const derived = await tryDeriveFromPng(request, key, sourceResult.bytes, inflightSource.pixelSize);
+                if (derived) return derived;
+              }
               return await renderColdUncached(request, key);
             }).finally(() => pending.delete(key));
             pending.set(key, inflight);
           } else {
-            const inflightSource = findInflightSameGeometrySource(geometryKey, targetPixelSize);
-            if (inflightSource) {
-              inflight = withColdAdmission(client, async () => {
-                let sourceResult: AgentAvatarResult | undefined;
-                try {
-                  sourceResult = await inflightSource.promise;
-                } catch {
-                }
-                if (sourceResult) {
-                  const derived = await tryDeriveFromPng(request, key, sourceResult.bytes, inflightSource.pixelSize);
-                  if (derived) return derived;
-                }
-                return await renderColdUncached(request, key);
-              }).finally(() => pending.delete(key));
-              pending.set(key, inflight);
-            } else {
-              inflight = loadOrRender(request, key, client).finally(() => {
-                pending.delete(key);
-                const group = pendingByGeometry.get(geometryKey);
-                if (group) {
-                  group.delete(key);
-                  if (group.size === 0) pendingByGeometry.delete(geometryKey);
-                }
-              });
-              pending.set(key, inflight);
-              let group = pendingByGeometry.get(geometryKey);
-              if (!group) {
-                group = new Map();
-                pendingByGeometry.set(geometryKey, group);
+            inflight = loadOrRender(request, key, client).finally(() => {
+              pending.delete(key);
+              const group = pendingByGeometry.get(geometryKey);
+              if (group) {
+                group.delete(key);
+                if (group.size === 0) pendingByGeometry.delete(geometryKey);
               }
-              group.set(key, { pixelSize: targetPixelSize, promise: inflight });
+            });
+            pending.set(key, inflight);
+            let group = pendingByGeometry.get(geometryKey);
+            if (!group) {
+              group = new Map();
+              pendingByGeometry.set(geometryKey, group);
             }
+            group.set(key, { pixelSize: targetPixelSize, promise: inflight });
           }
         }
-        return await inflight;
-      } finally {
-        activeLiveRequests--;
-        if (activeLiveRequests === 0) notifyLiveIdleWaiters();
       }
+      return await inflight;
     },
     prewarmCommonRest,
     async close() {
       closed = true;
-      notifyLiveIdleWaiters();
       if (prewarmTimer) {
         clearTimeout(prewarmTimer);
         prewarmTimer = undefined;
