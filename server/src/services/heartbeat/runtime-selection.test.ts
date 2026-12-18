@@ -1481,4 +1481,106 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(followUp.normalizedSessionId).not.toBe(savedSessionId);
   });
 
+  it("does not deadlock with an issue-then-run writer during native runtime selection", async () => {
+    const f = await fixture();
+    await claimPreparation(f);
+    let writerBlockedSelection = false;
+    let selectionEntered = false;
+    let selectionTxCalls = 0;
+    const origTx = db.transaction.bind(db);
+    const txSpy = vi.spyOn(db, "transaction").mockImplementation(((...args: Parameters<typeof db.transaction>) => {
+      if (selectionEntered) selectionTxCalls += 1;
+      return origTx(...args);
+    }) as typeof db.transaction);
+    let writer: Promise<void> | undefined;
+    f.input.beforeNativeRuntimeSelection = async () => {
+      let releaseWriter!: () => void;
+      const writerHoldsIssue = new Promise<void>((resolve) => {
+        releaseWriter = resolve;
+      });
+      writer = db.transaction(async (tx) => {
+        await tx.execute(sql`set local deadlock_timeout = '10s'`);
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issue.id)).for("update");
+        const [{ pid: writerPid }] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        releaseWriter();
+        for (let poll = 0; poll < 1_000 && !writerBlockedSelection; poll++) {
+          const rows = await db.execute(
+            sql`select 1 from pg_stat_activity where ${writerPid} = any(pg_blocking_pids(pid))`,
+          ) as unknown as Array<unknown>;
+          if (rows[0]) writerBlockedSelection = true;
+          else await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id)).for("update");
+      });
+      void writer.catch(() => {});
+      await writerHoldsIssue;
+      selectionEntered = true;
+    };
+
+    try {
+      const selected = await selectHeartbeatRuntime(db, f.input);
+      await writer;
+      expect(writerBlockedSelection).toBe(true);
+      expect(selected.selected).toBe(true);
+      // Canonical issue -> run lock order prevents the ABBA cycle on the first attempt.
+      expect(selectionTxCalls).toBe(1);
+      expect(await read(f.run.id)).toMatchObject({ runtimeMode: "native", nativeIssueId: f.issue.id });
+      expect(await coordinators(f.run.id)).toHaveLength(1);
+    } finally {
+      txSpy.mockRestore();
+      await Promise.allSettled(writer ? [writer] : []);
+    }
+  });
+
+  it("retries native runtime selection once on transient 40P01 without leaking rolled-back state", async () => {
+    const f = await fixture();
+    await claimPreparation(f);
+    let selectionTxCalls = 0;
+    const origTx = db.transaction.bind(db);
+    const txSpy = vi.spyOn(db, "transaction").mockImplementation(((...args: Parameters<typeof db.transaction>) => {
+      // ensureNativeCompletionContract runs before runtime_selection and uses one transaction;
+      // count only transactions starting after native execution is ready (after completionContract).
+      selectionTxCalls += 1;
+      return origTx(...args);
+    }) as typeof db.transaction);
+
+    await db.execute(sql`CREATE SEQUENCE test_runtime_selection_deadlock_seq`);
+    await db.execute(sql`
+      CREATE FUNCTION test_runtime_selection_deadlock_once() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF nextval('test_runtime_selection_deadlock_seq') = 1 THEN
+          RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '40P01';
+        END IF;
+        RETURN NEW;
+      END
+      $$
+    `);
+    await db.execute(sql`
+      CREATE TRIGGER test_runtime_selection_deadlock_once
+      BEFORE INSERT ON native_run_finalizations
+      FOR EACH ROW EXECUTE FUNCTION test_runtime_selection_deadlock_once()
+    `);
+
+    try {
+      const selected = await selectHeartbeatRuntime(db, f.input);
+      expect(selected.selected).toBe(true);
+      // 1 transaction for ensureNativeCompletionContract + 2 attempts for runtime_selection
+      expect(selectionTxCalls).toBe(3);
+      expect(f.input.stopControllerLease).toHaveBeenCalledOnce();
+      expect(await read(f.run.id)).toMatchObject({
+        runtimeMode: "native",
+        controllerBootId: null,
+        controllerLeaseExpiresAt: null,
+        executionStage: null,
+        nativeIssueId: f.issue.id,
+      });
+      expect(await coordinators(f.run.id)).toHaveLength(1);
+    } finally {
+      txSpy.mockRestore();
+      await db.execute(sql`DROP TRIGGER IF EXISTS test_runtime_selection_deadlock_once ON native_run_finalizations`);
+      await db.execute(sql`DROP FUNCTION IF EXISTS test_runtime_selection_deadlock_once()`);
+      await db.execute(sql`DROP SEQUENCE IF EXISTS test_runtime_selection_deadlock_seq`);
+    }
+  });
+
 });
