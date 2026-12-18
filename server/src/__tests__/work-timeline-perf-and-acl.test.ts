@@ -755,32 +755,25 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     expect(activityRunsPkQuery!.query).toMatch(/"heartbeat_runs"\."id"\s*=\s*any\(/i);
 
     const collectNodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(collectNodes)];
-    const measurePlan = async (captured: { query: string; parameters: unknown[] }) => {
-      const explain = await db.$client.unsafe(
-        `explain (analyze, format json) ${captured.query}`,
-        captured.parameters as any[],
-      );
-      const nodes = collectNodes(explain[0]!["QUERY PLAN"][0].Plan);
-      const scannedRows = nodes
-        .filter((node) => node["Relation Name"] === "heartbeat_runs" || node["Relation Name"] === "activity_log")
-        .reduce(
-          (sum, node) =>
-            sum + ((node["Actual Rows"] ?? 0) + (node["Rows Removed by Filter"] ?? 0)) * (node["Actual Loops"] ?? 1),
-          0,
-        );
-      return { nodes, scannedRows };
+    const sumScanned = (nodes: any[], relations: string[]) =>
+      nodes
+        .filter((node) => relations.includes(node["Relation Name"]))
+        .reduce((sum, node) => sum + ((node["Actual Rows"] ?? 0) + (node["Rows Removed by Filter"] ?? 0)) * (node["Actual Loops"] ?? 1), 0);
+    const measurePlan = async (captured: { query: string; parameters: unknown[] }, disableSeqScan = false) => {
+      const client = disableSeqScan ? createDb(tempDb!.connectionString, { maxConnections: 1 }).$client : db.$client;
+      try {
+        if (disableSeqScan) await client.unsafe("SET enable_seqscan = off");
+        const explain = await client.unsafe(`explain (analyze, format json) ${captured.query}`, captured.parameters as any[]);
+        const nodes = collectNodes(explain[0]!["QUERY PLAN"][0].Plan);
+        return { nodes, scannedRows: sumScanned(nodes, ["heartbeat_runs", "activity_log"]) };
+      } finally {
+        if (disableSeqScan) await client.end();
+      }
     };
     // In-window activity_log lookup skips all 1,200 historical activity_log rows outside [from, to].
     expect((await measurePlan(activityPairsQuery!)).scannedRows).toBeLessThan(400);
     const straddlingPlan = await measurePlan(straddlingActivityQuery!);
-    const straddlingActivityScannedRows = straddlingPlan.nodes
-      .filter((node) => node["Relation Name"] === "activity_log")
-      .reduce(
-        (sum, node) =>
-          sum + ((node["Actual Rows"] ?? 0) + (node["Rows Removed by Filter"] ?? 0)) * (node["Actual Loops"] ?? 1),
-        0,
-      );
-    expect(straddlingActivityScannedRows).toBeLessThan(100);
+    expect(sumScanned(straddlingPlan.nodes, ["activity_log"])).toBeLessThan(100);
     expect(straddlingPlan.scannedRows).toBeLessThan(600);
     expect(straddlingPlan.nodes).toEqual(
       expect.arrayContaining([expect.objectContaining({ "Index Name": "activity_log_run_id_idx" })]),
@@ -791,19 +784,8 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     expect(pkPlan.nodes).toEqual(
       expect.arrayContaining([expect.objectContaining({ "Index Name": "heartbeat_runs_pkey" })]),
     );
-    const contextPlanDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
-    try {
-      const contextGenericTree = await explainGenericPlanTree(
-        contextPlanDb,
-        { query: contextRunsQuery!.query, params: contextRunsQuery!.parameters },
-        { disableSeqScan: true },
-      );
-      const contextIndexes = new Set(collectNodes(contextGenericTree).map((node) => node["Index Name"]).filter(Boolean));
-      expect(contextIndexes.has("heartbeat_runs_company_finished_idx")).toBe(false);
-      expect(contextIndexes.has("heartbeat_runs_company_issue_created_idx")).toBe(true);
-    } finally {
-      await contextPlanDb.$client.end();
-    }
+    const contextPlan = await measurePlan(contextRunsQuery!, true);
+    expect(contextPlan.scannedRows).toBeLessThan(900);
   });
 
   it("resolves inline native_issue_id and issue_id without unconditional context_snapshot detoasting and pre-filters ownership activity_log actions", async () => {

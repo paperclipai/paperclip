@@ -422,22 +422,6 @@ export function workTimelineService(db: Db, options?: { maxSourceRows?: number }
       });
     }
 
-    const queryStraddlingPairs = (straddlingRunIds: string[]) =>
-      straddlingRunIds.length > 0
-        ? db
-          .select({ runId: activityLog.runId, issueId: activityLog.entityId })
-          .from(activityLog)
-          .where(
-            and(
-              eq(activityLog.companyId, input.companyId),
-              eq(activityLog.entityType, "issue"),
-              sql`${activityLog.runId} = any(${sql.param(straddlingRunIds)}::uuid[])`,
-              inArray(activityLog.entityId, readableIssueIds),
-            ),
-          )
-          .groupBy(activityLog.runId, activityLog.entityId)
-        : Promise.resolve([]);
-
     const queryComments = () =>
       db
         .select({
@@ -487,9 +471,15 @@ export function workTimelineService(db: Db, options?: { maxSourceRows?: number }
       () => (useCompletePrefetch ? Promise.resolve([] as OverlappingRunRow[]) : loadOverlappingRuns(db, input.companyId, from, to, readableIssueIds)),
       () => (useCompletePrefetch && contextRunIds.length > 0 ? loadRunUsageByIds(db, input.companyId, contextRunIds) : Promise.resolve([])),
       () => loadScopedActivityFacts(db, input.companyId, readableIssueIds, from, to),
-      () => (useCompletePrefetch
-        ? queryStraddlingPairs(maybeUuidList(prefetchedStraddlingRunIds))
-        : loadScopedStraddlingActivityPairs(db, input.companyId, readableIssueIds, from, to)),
+      () =>
+        loadScopedStraddlingActivityPairs(
+          db,
+          input.companyId,
+          readableIssueIds,
+          from,
+          to,
+          useCompletePrefetch ? maybeUuidList(prefetchedStraddlingRunIds) : undefined,
+        ),
       queryComments,
       () => loadScopedApprovals(db, input.companyId, readableIssueIds, from, to),
       () => loadScopedInteractions(db, input.companyId, readableIssueIds, from, to),

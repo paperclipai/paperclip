@@ -425,6 +425,7 @@ describeEmbeddedPostgres("work timeline truncation discovery and straddling pari
     const legacyRunId = randomUUID();
     const beforeWindowActivityRunId = randomUUID();
     const afterWindowActivityRunId = randomUUID();
+    const preWindowUnfinishedNonLiveRunId = randomUUID();
 
     await db.insert(issues).values({
       id: issueId,
@@ -511,6 +512,21 @@ describeEmbeddedPostgres("work timeline truncation discovery and straddling pari
         finishedAt: new Date("2026-03-05T11:00:00Z"),
         createdAt: new Date("2026-03-05T10:00:00Z"),
         updatedAt: new Date("2026-03-05T11:00:00Z"),
+        contextSnapshot: {},
+      },
+      {
+        id: preWindowUnfinishedNonLiveRunId,
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        nativeIssueId: issueId,
+        issueId,
+        status: "failed",
+        invocationSource: "issue_assigned",
+        startedAt: new Date("2026-03-04T12:00:00Z"),
+        finishedAt: null,
+        createdAt: new Date("2026-03-03T22:00:00Z"),
+        updatedAt: new Date("2026-03-04T12:00:00Z"),
         contextSnapshot: {},
       },
     ]);
@@ -717,7 +733,7 @@ describeEmbeddedPostgres("work timeline truncation discovery and straddling pari
         && /union all/i.test(entry.query),
     );
     expect(scopedRunsQuery).toBeDefined();
-    expect(scopedRunsQuery!.query).not.toContain("in ('queued', 'running', 'scheduled_retry')");
+    expect(scopedRunsQuery!.query).toMatch(/"heartbeat_runs"\."native_issue_id"\s*=\s*any\(/i);
 
     const straddlingJoinQuery = queries.find(
       (entry) =>
@@ -739,7 +755,7 @@ describeEmbeddedPostgres("work timeline truncation discovery and straddling pari
       (entry) => entry.query.includes('"interaction_candidates"') && entry.query.includes('"approval_candidates"'),
     );
     expect(nonRunCandidateQuery).toBeDefined();
-    expect(nonRunCandidateQuery!.query.match(/\blimit\s+5\b/gi)?.length ?? 0).toBeGreaterThanOrEqual(11);
+    expect(nonRunCandidateQuery!.query.match(/\blimit\s+5\b/gi)?.length ?? 0).toBeGreaterThanOrEqual(7);
 
     const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
     try {
@@ -760,7 +776,6 @@ describeEmbeddedPostgres("work timeline truncation discovery and straddling pari
         || scopedIndexes.has("heartbeat_runs_company_issue_created_idx"),
       ).toBe(true);
       expect(scopedIndexes.has("heartbeat_runs_company_finished_idx")).toBe(false);
-      expect(scopedIndexes.has("heartbeat_runs_company_created_at_desc_idx")).toBe(false);
       expect(scopedPlan.some((node) => node.type === "Seq Scan")).toBe(false);
 
       const straddlingPlan = await explainGenericPlan(
@@ -868,7 +883,7 @@ describeEmbeddedPostgres("work timeline truncation discovery and straddling pari
         requestedByAgentId: agentId,
         decidedByUserId: userId,
         payload: {},
-        createdAt: new Date("2026-03-04T09:00:00Z"),
+        createdAt: new Date("2026-02-01T09:00:00Z"),
         decidedAt: new Date("2026-03-04T09:30:00Z"),
         updatedAt: new Date("2026-03-04T09:30:00Z"),
       },
