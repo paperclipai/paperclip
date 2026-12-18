@@ -655,26 +655,18 @@ async function downloadDecryptAndVerifyToFile(input: {
     input.signal?.throwIfAborted();
     const ciphertext = path.join(scratch, "ciphertext");
     let received = 0;
-    let lastActivityAt = Date.now();
+    let lastRefreshAt = Date.now();
     const stalled = new DOMException("remote_workspace_snapshot_download_stalled", "TimeoutError");
     const idle = new AbortController();
     const signal = input.signal ? AbortSignal.any([input.signal, idle.signal]) : idle.signal;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const scheduleIdleTimeout = () => {
-      const remaining = DOWNLOAD_IDLE_TIMEOUT_MS - (Date.now() - lastActivityAt);
-      if (remaining <= 0) {
-        idle.abort(stalled);
-        return;
-      }
-      timer = setTimeout(scheduleIdleTimeout, remaining);
-      timer.unref();
-    };
-    scheduleIdleTimeout();
+    const timer = setTimeout(() => idle.abort(stalled), DOWNLOAD_IDLE_TIMEOUT_MS);
+    timer.unref();
     try {
       let attempts = 0;
       await timedStep(input.timing, "downloadMs", "storage.snapshot.download", () => sendThroughStorageOutage(async () => {
         if (attempts++ > 0) {
-          lastActivityAt = Date.now();
+          lastRefreshAt = Date.now();
+          timer.refresh();
           received = 0;
           await rm(ciphertext, { force: true });
         }
@@ -683,7 +675,13 @@ async function downloadDecryptAndVerifyToFile(input: {
           highWaterMark: WORKSPACE_ARCHIVE_IO_BUFFER_BYTES,
           transform(bytes, _encoding, callback) {
             const chunk = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
-            if (chunk.length > 0) lastActivityAt = Date.now();
+            if (chunk.length > 0) {
+              const now = Date.now();
+              if (now - lastRefreshAt >= 1000) {
+                lastRefreshAt = now;
+                timer.refresh();
+              }
+            }
             received += chunk.length;
             if (received > ref.byteSize) {
               callback(new Error("remote_workspace_snapshot_object_size_mismatch"));
