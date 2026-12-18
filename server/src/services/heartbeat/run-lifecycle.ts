@@ -1122,6 +1122,22 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     return recordHeartbeatRunRuntimeProgress(currentRun, update, issueId);
   }
 
+  async function acknowledgeDeliveredRunStatus(
+    run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "executionStatusDeliveryId">,
+  ) {
+    if (!run.executionStatusDeliveryId) return;
+    await db
+      .update(heartbeatRuns)
+      .set({ executionStatusDeliveryId: null })
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, run.companyId),
+          eq(heartbeatRuns.id, run.id),
+          eq(heartbeatRuns.executionStatusDeliveryId, run.executionStatusDeliveryId),
+        ),
+      );
+  }
+
   async function writeRunStatus<T>(status: string, previous: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "runtimeMode" | "nativeIssueId" | "issueId" | "contextSnapshot" | "scheduledRetryReason"> | null,
     write: (tx: Db) => Promise<T>) {
     const companyId = previous?.companyId;
@@ -1224,6 +1240,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         type: "heartbeat.run.status",
         payload: buildHeartbeatRunStatusLiveEventPayload(updated),
       });
+      await acknowledgeDeliveredRunStatus(updated);
       publishRunLifecyclePluginEvent(updated);
       emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null);
     }
@@ -1432,6 +1449,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
           type: "heartbeat.run.status",
           payload: buildHeartbeatRunStatusLiveEventPayload(updated),
         });
+        await acknowledgeDeliveredRunStatus(updated);
       }
       publishRunLifecyclePluginEvent(updated);
       emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null, failureReport);
