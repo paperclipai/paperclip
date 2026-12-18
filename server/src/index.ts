@@ -1,5 +1,6 @@
 import { markServerEnvironment, setRemoteCommandEnvironmentReporter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { installManagedSandboxFloor } from "./services/managed-sandbox-host-floor.js";
+import { registerDbPluginWorkerManager } from "./services/plugin-worker-registry.js";
 import { finishServerReplacements } from "@paperclipai/adapter-utils/server-git-replace";
 import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
 import { agentSetupProgressService } from "./services/agent-setup-progress.js";
@@ -1005,6 +1006,7 @@ async function startServerWithDatabaseTeardown(
     logger,
   });
   const pluginWorkerManager = createPluginWorkerManager();
+  registerDbPluginWorkerManager(db as any, pluginWorkerManager);
   const heartbeat = config.heartbeatSchedulerEnabled
     ? heartbeatService(db as any, { pluginWorkerManager })
     : null;

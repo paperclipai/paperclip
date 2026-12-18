@@ -17623,6 +17623,49 @@ describe("native session bounded recovery", () => {
     expect(state.upsertRecoveryAction).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["plugin prepare unavailable", "Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying", false],
+    ["plugin poll failure", "Plugin Runner operation failed; reconcile the saved task", true],
+  ])("preserves a governance pause Stop instead of native_session_interrupted when %s races cancellation", async (_label, errorMessage, acknowledged) => {
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const stop: Record<string, unknown> = {};
+    state.execute.mockReset().mockImplementationOnce(async () => {
+      Object.assign(stop, {
+        cancellation: {
+          reason: "Agent lifecycle stop requested",
+          source: "control_plane",
+          expected: true,
+          initiator: { type: "system" },
+          recordedAt: new Date().toISOString(),
+        },
+        pauseStop: { holds: ["company_paused"], companyPauseReason: "budget" },
+        ...(acknowledged
+          ? {
+              nativeCancellation: {
+                schema: "paperclip.native-cancellation.v1",
+                ...execution.binding,
+                scope: "run",
+                reasonCode: "cancellation_run_only",
+                dispatched: true,
+                dispatchState: "acknowledged",
+                intentAuditId: "intent",
+                acknowledgementAuditId: "ack",
+              },
+            }
+          : {}),
+      });
+      throw new Error(errorMessage);
+    });
+    state.upsertRecoveryAction.mockClear();
+    await expect(executePaperclipNativeSession({
+      db: leaseDb(execution, {}, stop, updates), execution, runnerInstanceId: "governance-stop-plugin-race",
+    })).rejects.toThrow("native_cancellation_pending_recovery");
+    expect(updates.some(update => update.table === heartbeatRuns && update.values.status === "failed")).toBe(false);
+    expect(updates.some(update => update.table === nativeRunFinalizations && update.values.failureCode === "native_retry_cancelled")).toBe(true);
+    expect(updates.some(update => update.table === nativeRunFinalizations && update.values.failureCode === "native_session_interrupted")).toBe(false);
+    expect(state.upsertRecoveryAction).not.toHaveBeenCalled();
+  });
+
   it("waits for an in-flight governance pause Stop to save its acknowledgement before judging a missing result", async () => {
     let releaseCleanup!: () => void, endTurn!: () => void, opened!: () => void;
     const turnEnded = new Promise<void>(resolve => { endTurn = resolve; });
