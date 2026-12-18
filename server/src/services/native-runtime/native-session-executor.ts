@@ -18310,6 +18310,27 @@ function remoteRunnerStateDirectory(remoteCwd: string, normalizedSessionId: stri
     createHash("sha256").update(normalizedSessionId).digest("hex"), "runner");
 }
 
+function remoteRunnerRecoveryTarget(target: AdapterExecutionTarget | null | undefined) {
+  if (target?.kind !== "remote") return null;
+  if (target.transport === "ssh") {
+    const binding = target.sshLeaseBinding;
+    if (!binding || (["host", "port", "username", "remoteWorkspacePath"] as const)
+      .some(field => target.spec[field] !== binding[field])) return null;
+  }
+  const runner = target.transport === "ssh"
+    ? createNativeSshCommandRunner({ spec: target.spec, defaultCwd: target.remoteCwd })
+    : target.runner;
+  if (!runner) return null;
+  return {
+    runner,
+    remoteCwd: target.remoteCwd,
+    providerLeaseId: target.transport === "ssh"
+      ? target.sshLeaseBinding!.providerLeaseId
+      : target.sandboxLeaseAcquisition?.providerLeaseId,
+    replacement: target.transport === "sandbox" && target.sandboxLeaseAcquisition?.outcome === "replacement",
+  };
+}
+
 /** Verify remote ownership before exposing the transport's authenticated adoption path. */
 export async function verifyRemoteRunnerReattachment(input: {
   claim: Pick<Extract<
@@ -18326,17 +18347,18 @@ export async function verifyRemoteRunnerReattachment(input: {
 }) {
   const { claim, target, identity } = input;
   if (claim.remote.kind === "plugin_task") throw remoteRecoveryLeaseMismatch("runner_verification", "plugin_task");
-  if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) {
+  const recoveryTarget = remoteRunnerRecoveryTarget(target);
+  if (target?.kind !== "remote" || !recoveryTarget) {
     throw remoteRecoveryLeaseMismatch("runner_verification", "target");
   }
   const mismatch = claim.runId !== input.runId ? "run_id" as const
     : identity.runId !== input.runId ? "identity_run_id" as const
     : identity.normalizedSessionId !== input.normalizedSessionId ? "identity_session_id" as const
-    : claim.remote.providerLeaseId !== target.sandboxLeaseAcquisition?.providerLeaseId ? "provider_lease_id" as const
-    : target.sandboxLeaseAcquisition?.outcome === "replacement" ? "replacement_sandbox" as const
+    : claim.remote.providerLeaseId !== recoveryTarget.providerLeaseId ? "provider_lease_id" as const
+    : recoveryTarget.replacement ? "replacement_sandbox" as const
     : claim.remote.remoteCwd !== target.remoteCwd ? "remote_cwd" as const : null;
   if (mismatch) throw remoteRecoveryLeaseMismatch("runner_verification", mismatch);
-  const runner = target.runner;
+  const runner = recoveryTarget.runner;
   const probeDeadline = Math.min(input.recoveryDeadline ?? Number.POSITIVE_INFINITY,
     Date.now() + REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS);
   const stall = input.stall ?? remoteRunnerPluginStall(input.recoveryDeadline);
@@ -18521,9 +18543,10 @@ export async function verifyRemoteRunnerOrSettledExit(
     Date.now() + REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS);
   const stall = input.stall ?? remoteRunnerPluginStall(input.recoveryDeadline);
   const target = input.target;
+  const recoveryTarget = remoteRunnerRecoveryTarget(target);
   const replaceUnanswered = input.claim.replaceUnansweredRunner === true
     && input.providerAttempt <= NATIVE_PROVIDER_RECOVERY_ATTEMPT_LIMIT + 1
-    && target?.kind === "remote" && target.transport === "sandbox" && Boolean(target.runner);
+    && recoveryTarget !== null;
   let verified: Awaited<ReturnType<typeof verifyRemoteRunnerReattachment>>;
   try {
     verified = await verifyRemoteRunnerReattachment({ ...input, recoveryDeadline, stall });
@@ -18564,10 +18587,10 @@ export async function verifyRemoteRunnerOrSettledExit(
     });
     return undefined;
   }
-  if (!replaceUnanswered) return verified;
+  if (!replaceUnanswered || !recoveryTarget) return verified;
   if (!input.unansweredRunnerProgress) return undefined;
-  const progress = await observeUnansweredRunnerProgress({ runner: target.runner!,
-    stateDirectory: remoteRunnerStateDirectory(target.remoteCwd, input.normalizedSessionId), identity: input.identity,
+  const progress = await observeUnansweredRunnerProgress({ runner: recoveryTarget.runner,
+    stateDirectory: remoteRunnerStateDirectory(recoveryTarget.remoteCwd, input.normalizedSessionId), identity: input.identity,
     probe: input.unansweredRunnerProgress, isAlive: () => verified.isAlive(), stall,
     recoveryDeadline: Math.min(input.recoveryDeadline ?? Number.POSITIVE_INFINITY, Date.now() + REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS) });
   if (progress === "progressing") return verified;
@@ -18588,15 +18611,16 @@ export function unconnectedAuthorityRelaunchRefusals(input: {
 }): UnconnectedAuthorityRelaunchRefusal[] {
   const { target } = input;
   const remote = input.claim.remote;
+  const recoveryTarget = remoteRunnerRecoveryTarget(target);
   const refusals: UnconnectedAuthorityRelaunchRefusal[] = [];
   if (remote.kind === "plugin_task") refusals.push("plugin_task");
-  if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) {
+  if (!recoveryTarget) {
     refusals.push("target_not_remote_sandbox");
   } else {
-    if (target.sandboxLeaseAcquisition?.outcome === "replacement") refusals.push("replacement_lease");
+    if (recoveryTarget.replacement) refusals.push("replacement_lease");
     if (remote.kind !== "plugin_task") {
-      if (remote.providerLeaseId !== target.sandboxLeaseAcquisition?.providerLeaseId) refusals.push("provider_lease_mismatch");
-      if (remote.remoteCwd !== target.remoteCwd) refusals.push("remote_cwd_mismatch");
+      if (remote.providerLeaseId !== recoveryTarget.providerLeaseId) refusals.push("provider_lease_mismatch");
+      if (remote.remoteCwd !== recoveryTarget.remoteCwd) refusals.push("remote_cwd_mismatch");
     }
   }
   if (input.controlPlaneRoot === undefined) return [...refusals, "control_plane_root_missing"];
@@ -18628,18 +18652,17 @@ async function authorizeSettledRemoteRunnerExit(input: {
   stall: RemoteRunnerPluginStall;
 }): Promise<void> {
   const diagnostic = readRemoteRunnerRecoveryError(input.error);
+  const recoveryTarget = remoteRunnerRecoveryTarget(input.target);
   if (
     !diagnostic
     || !diagnosticMatchesSettledRunnerExit(diagnostic, input.policy)
-    || input.target?.kind !== "remote"
-    || input.target.transport !== "sandbox"
-    || !input.target.runner
+    || !recoveryTarget
   ) {
     throw input.error;
   }
   const state = await readRemoteRunnerState({
-    runner: input.target.runner,
-    stateDirectory: remoteRunnerStateDirectory(input.target.remoteCwd, input.normalizedSessionId),
+    runner: recoveryTarget.runner,
+    stateDirectory: remoteRunnerStateDirectory(recoveryTarget.remoteCwd, input.normalizedSessionId),
     recoveryDeadline: input.recoveryDeadline,
     stall: input.stall,
   });

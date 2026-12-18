@@ -528,6 +528,11 @@ that classification finishes.
 - A verified live runner re-registers its existing PRP authority and reconnects
   with the same operating-system PID. Paperclip does not spawn a competing
   runner.
+- An SSH execution target carries `sshLeaseBinding` from its scoped saved lease:
+  the original provider lease ID and the host, port, user, and configured workspace.
+  Recovery checks that binding before verifying the remote runner and process.
+  The provider lease ID retains the remote shell's resolved workspace path;
+  recovery does not reconstruct it from the configured path's spelling.
 - For a running sandbox session, recovery checks the original provider lease,
   remote workspace, durable runner identity, and process marker inside that
   sandbox. The process marker must include the Linux boot ID and start ticks;
