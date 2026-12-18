@@ -319,8 +319,9 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
               Raise the limit only for a tool that cannot page or filter its results. A smaller page size or a
               narrower query is almost always faster and cheaper. Each call can use 10 to 20 times the limit in
               server memory while Paperclip reads, redacts and screens the response, and an agent that reads a
-              large result uses many tokens. Large responses also reach the tool call timeout sooner, and the
-              model-based prompt injection check reads only the first 256 KB.
+              large result uses many tokens. Large responses also reach the tool call timeout sooner. The
+              model-based prompt injection check is skipped when its complete request exceeds 256 KiB. Only the
+              built-in patterns check those results.
             </p>
           </div>
           <div className="flex flex-wrap gap-2">

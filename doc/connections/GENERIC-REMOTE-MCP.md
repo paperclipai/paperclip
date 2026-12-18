@@ -338,8 +338,9 @@ higher limit has these costs:
   parts, and each part that the agent reads uses tokens.
 - **Timeouts.** One deadline covers the request and the full response. A large
   response reaches `tool_timeout` sooner.
-- **Prompt injection screening.** The model-based check reads at most 256 KiB.
-  The built-in patterns check the rest.
+- **Prompt injection screening.** The model-based check is skipped when its
+  complete request exceeds 256 KiB. Only the built-in patterns check those
+  results.
 
 Recommended values: keep the default of 1 MB. Use 2 to 5 MB for a known tool
 without paging. Use 10 MB only for a short time, on a server with enough
