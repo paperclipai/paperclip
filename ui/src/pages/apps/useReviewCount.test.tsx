@@ -289,15 +289,17 @@ describe("pendingToolActionRequestsQueryOptions and review queue polling dedupe"
     expect(api.listActionRequests).toHaveBeenCalledTimes(6);
   });
 
-  it("does not cancel or restart an in-flight fetch when the 20s poller ticks", async () => {
+  it("does not cancel or restart an in-flight background refresh when the 20s poller ticks", async () => {
     vi.useFakeTimers();
     let resolveInFlight!: (value: ToolActionRequestsResponse) => void;
-    api.listActionRequests.mockImplementationOnce(
-      () =>
-        new Promise<ToolActionRequestsResponse>((resolve) => {
-          resolveInFlight = resolve;
-        }),
-    );
+    api.listActionRequests
+      .mockResolvedValueOnce(makePendingResponse())
+      .mockImplementationOnce(
+        () =>
+          new Promise<ToolActionRequestsResponse>((resolve) => {
+            resolveInFlight = resolve;
+          }),
+      );
 
     root = createRoot(container);
     await act(async () => {
@@ -314,7 +316,13 @@ describe("pendingToolActionRequestsQueryOptions and review queue polling dedupe"
       await vi.advanceTimersByTimeAsync(20_000);
     });
     await flushMicrotasks();
-    expect(api.listActionRequests).toHaveBeenCalledTimes(1);
+    expect(api.listActionRequests).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    await flushMicrotasks();
+    expect(api.listActionRequests).toHaveBeenCalledTimes(2);
 
     await act(async () => {
       resolveInFlight(makePendingResponse());
@@ -325,6 +333,6 @@ describe("pendingToolActionRequestsQueryOptions and review queue polling dedupe"
       await vi.advanceTimersByTimeAsync(20_000);
     });
     await flushMicrotasks();
-    expect(api.listActionRequests).toHaveBeenCalledTimes(2);
+    expect(api.listActionRequests).toHaveBeenCalledTimes(3);
   });
 });
