@@ -1,4 +1,4 @@
-import { and, asc, eq, exists, gt, inArray, isNotNull, ne } from "drizzle-orm";
+import { and, asc, eq, exists, gt, isNotNull, sql } from "drizzle-orm";
 import { heartbeatRuns, issues, nativeRunFinalizations, statusDecisionEffects, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
@@ -11,7 +11,7 @@ export function pendingNativeStatusEffectsCondition(db: Db) {
     eq(statusDecisionEffects.companyId, nativeRunFinalizations.companyId),
     eq(statusDecisionEffects.issueId, nativeRunFinalizations.issueId),
     eq(statusDecisionEffects.decisionId, nativeRunFinalizations.decisionId),
-    inArray(statusDecisionEffects.deliveryState, ["pending", "failed"]),
+    sql`${statusDecisionEffects.deliveryState} in ('pending', 'failed')`,
   )));
 }
 
@@ -48,7 +48,7 @@ export async function findPendingNativeStatusEffects(db: Db, scope?: NativeFinal
       eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
     .innerJoin(issues, and(eq(issues.id, nativeRunFinalizations.issueId), eq(issues.companyId, nativeRunFinalizations.companyId)))
     .where(and(eq(heartbeatRuns.runtimeMode, "native"), isNotNull(nativeRunFinalizations.resultId),
-      isNotNull(nativeRunFinalizations.decisionId), ne(nativeRunFinalizations.phase, "terminal_failure"),
+      isNotNull(nativeRunFinalizations.decisionId), sql`${nativeRunFinalizations.phase} <> 'terminal_failure'`,
       scope ? and(eq(nativeRunFinalizations.companyId, scope.companyId), scope.runId ? eq(nativeRunFinalizations.runId, scope.runId) : undefined) : undefined,
       after ? gt(nativeRunFinalizations.runId, after) : undefined,
       pendingDecisionIds
@@ -73,6 +73,7 @@ export function registerNativePendingEffectWork(db: Db, coordinator: ReturnType<
   return registerScopedDeadlineWork(coordinator, {
     queue: DELIVERY_QUEUES.nativePendingEffects, batchSize: 25,
     decodeScope: (hint: string): NativeFinalizationWorkScope | undefined => hint === "*" ? undefined : JSON.parse(hint),
+    scopeKey: { entry: (entry: Entry) => entry.companyId, scope: (scope: NativeFinalizationWorkScope) => scope.companyId },
     matches: (entry: Entry, scope?: NativeFinalizationWorkScope) => !scope || entry.companyId === scope.companyId && (!scope.runId || entry.id === scope.runId),
     scopeKey: { entry: (entry: Entry) => entry.companyId, scope: (scope: NativeFinalizationWorkScope) => scope.companyId },
     load,
