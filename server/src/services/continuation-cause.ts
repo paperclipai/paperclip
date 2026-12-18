@@ -16,6 +16,7 @@ import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_RUNTIME_UPDATING_CODE } from 
 import { PLUGIN_TASK_OPERATION_FAILED_CODE, PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE } from "./plugin-task-error-codes.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
+import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "./native-runtime/remote-recovery-lease-mismatch.js";
 import { isProviderAccessActionRequired, providerAccessFailureSql } from "./ai-auth-failure.js";
 
 export const PERSON_OWNED_FAILURE_CODES = [
@@ -76,6 +77,7 @@ export const RESTART_CLASS_FAILURE_CODES = [
   "native_runner_process_exited", "server_shutdown_interrupted", "process_lost", "controller_lease_lost",
   "execution_finalization_deadline_exceeded", "local_runtime_api_listener_unavailable",
   "runner_remote_process_identity_unavailable", "continuation_user_authorization_missing", "runner_harness_state_mismatch",
+  NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH,
 ] as const;
 
 /**

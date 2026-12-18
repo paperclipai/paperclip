@@ -3066,4 +3066,20 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     ));
     expect(wakes.some(wake => wake.payload?.issueId === issue.id)).toBe(true);
   });
+
+  it.each(["environment_driver", "plugin_task"] as const)(
+    "stamps native_remote_recovery_lease_mismatch instead of generic setup_failed on %s mismatch",
+    async (field) => {
+      const f = await fixture();
+      await f.completion.failRunSetup(
+        f.setup(new Error(`native_remote_recovery_lease_mismatch: stage=environment_acquire field=${field}`)),
+      );
+      const failed = await read(f.run.id);
+      expect(failed).toMatchObject({
+        status: "failed",
+        errorCode: "native_remote_recovery_lease_mismatch",
+      });
+      expect(failed?.error).toContain(`native_remote_recovery_lease_mismatch: stage=environment_acquire field=${field}`);
+    },
+  );
 });
