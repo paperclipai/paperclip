@@ -40,6 +40,8 @@ import {
 import { runningProcesses, type AdapterExecutionContext, type AdapterExecutionResult } from "../adapters/index.ts";
 import { recoveryService } from "../services/recovery/service.ts";
 import { withQueuedCommentIdsInWakePayload } from "../services/issue-queued-comment-queue.ts";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.ts";
+import { questionResponseDeliveryService } from "../services/question-response-delivery.ts";
 
 const mockAdapterExecute = vi.hoisted(() =>
   vi.fn(async (_context: AdapterExecutionContext): Promise<AdapterExecutionResult> => ({
@@ -107,6 +109,7 @@ async function cleanupHeartbeatInvalidationFixture(db: ReturnType<typeof createD
         "company_skills",
         "issue_comments",
         "issue_documents",
+        "issue_question_response_deliveries",
         "document_revisions",
         "documents",
         "issue_relations",
@@ -2024,6 +2027,79 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     expect((await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]?.status).toBe("succeeded");
     expect(countExecuteCallsForRun(runId)).toBe(1);
     expect(claimedIssue).toEqual({ status: "in_progress", executionRunId: runId });
+  });
+
+  it("moves a review task to in_progress when a real answered question continuation starts", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const issueId = randomUUID();
+    const sourceRunId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Waiting for an answer",
+      status: "in_review", priority: "medium", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, issueId,
+      invocationSource: "assignment", status: "succeeded", runtimeMode: "legacy",
+      startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId } });
+    const interactions = issueThreadInteractionService(db);
+    const interaction = await interactions.create(
+      { id: issueId, companyId },
+      {
+        kind: "ask_user_questions",
+        continuationPolicy: "wake_assignee",
+        sourceRunId,
+        payload: { version: 1, questions: [{ id: "choice", prompt: "Which path?",
+          selectionMode: "single", required: true,
+          options: [{ id: "continue", label: "Continue" }] }] },
+      },
+      { agentId, runId: sourceRunId },
+    );
+    await interactions.answerQuestions(
+      { id: issueId, companyId, status: "in_review" },
+      interaction.id,
+      { answers: [{ questionId: "choice", optionIds: ["continue"] }] },
+      { userId: "responsible-user" },
+    );
+
+    let dispatchedIssue: { status: string; checkoutRunId: string | null; executionRunId: string | null } | null = null;
+    let dispatchedContext: unknown;
+    afterContinuationDispatchCheck = async ({ runId: checkedRunId, issueId: checkedIssueId }) => {
+      if (checkedIssueId !== issueId || dispatchedIssue) return;
+      dispatchedIssue = await db
+        .select({ status: issues.status, checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId })
+        .from(issues)
+        .where(eq(issues.id, issueId))
+        .then((rows) => rows[0] ?? null);
+      dispatchedContext = await db
+        .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, checkedRunId))
+        .then((rows) => rows[0]?.contextSnapshot ?? null);
+    };
+
+    const outcome = await questionResponseDeliveryService(db, { heartbeat }).deliver(interaction.id);
+    expect(outcome).toMatchObject({ status: "fallback_queued", mode: "wake_fallback" });
+    const runId = outcome?.targetRunId;
+    expect(runId).toBeTruthy();
+    await vi.waitFor(async () => {
+      expect(countExecuteCallsForRun(runId!)).toBe(1);
+    }, { timeout: 5_000 });
+    await heartbeat.waitForRunExecutionDrain(runId!);
+
+    expect(dispatchedIssue).toEqual({ status: "in_progress", checkoutRunId: runId, executionRunId: runId });
+    expect(dispatchedContext).toMatchObject({
+      mutation: "interaction",
+      interactionId: interaction.id,
+      interactionKind: "ask_user_questions",
+      interactionStatus: "answered",
+      wakeReason: "issue_commented",
+      paperclipWake: { checkedOutByHarness: true },
+    });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId!));
+    expect(run?.contextSnapshot).toMatchObject({
+      mutation: "interaction",
+      interactionId: interaction.id,
+      interactionStatus: "answered",
+    });
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue?.status).toBe("in_progress");
   });
 
   async function seedAnsweredQuestion(input: {
