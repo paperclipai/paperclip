@@ -479,7 +479,7 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
           //    exclusion before touching result_json TOAST blocks.
           sql`case
             when ${chatPublications.id} is not null then false
-            when not (${or(
+            when (${or(
               and(
                 sql`${heartbeatRuns.contextSnapshot} ->> 'source' like 'chat:%'`,
                 sql`not (${hasQuestionContinuationTarget})`,
@@ -503,8 +503,8 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
               hasConnectionContinuation,
               hasMonitorContinuation,
               hasTaskContinuation,
-            )}) then false
-            when not (${or(
+            )}) is not true then false
+            when (${or(
               hasConnectionContinuation,
               hasMonitorContinuation,
               hasTaskContinuation,
@@ -544,8 +544,8 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
                   and target_delivery.target_run_id = ${heartbeatRuns.id}
                   and target_delivery.status in ('delivered', 'fallback_queued')
               )`,
-            )}) then false
-            when not (${or(
+            )}) is not true then false
+            when (${or(
               and(
                 ne(heartbeatRuns.status, "succeeded"),
                 ne(heartbeatRuns.status, "interrupted"),
@@ -575,7 +575,7 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
                     ),
                   ),
               ),
-            )}) then false
+            )}) is not true then false
             else (
               -- Heartbeat marks a run succeeded before the presentation resolver
               -- finishes. Waiting for its durable decision prevents a generic
