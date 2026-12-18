@@ -835,6 +835,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                   adapterEnv,
                   process.env,
                   executionWorkspace.cwd,
+                  // Host proxy and TLS settings only apply to local provider
+                  // processes. Remote runner tasks keep explicit agent config.
+                  { inheritHostTransport: executionTarget?.kind !== "remote" },
                 ),
                 ...buildAgentIdentityEnv(agentIdentity),
                 ...(input.instructions.instructionCopy && isAgentDirectoryCopy(input.instructions.instructionCopy) ? { AGENT_HOME: input.instructions.instructionCopy.executionRoot } : {}),

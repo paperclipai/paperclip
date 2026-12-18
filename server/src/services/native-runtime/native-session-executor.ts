@@ -1993,6 +1993,30 @@ function readBoundedNativeFile(
   }
 }
 
+/** Host proxy and TLS trust settings describe the controller host. Local
+ * provider processes may need them; remote runner tasks must not inherit
+ * them, or a host-only CA path or localhost proxy breaks their connections. */
+const NATIVE_PROVIDER_HOST_TRANSPORT_ENV_KEYS = [
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "GIT_SSL_CAINFO",
+  "NODE_EXTRA_CA_CERTS",
+  "DENO_CERT",
+  "REQUESTS_CA_BUNDLE",
+  "CURL_CA_BUNDLE",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "all_proxy",
+] as const;
+
+const NATIVE_PROVIDER_HOST_TRANSPORT_ENV_KEY_SET: ReadonlySet<string> =
+  new Set<string>(NATIVE_PROVIDER_HOST_TRANSPORT_ENV_KEYS);
+
 const NATIVE_PROVIDER_HOST_ENV_KEYS = [
   "PATH",
   "HOME",
@@ -2009,21 +2033,7 @@ const NATIVE_PROVIDER_HOST_ENV_KEYS = [
   "XDG_DATA_HOME",
   "SystemRoot",
   "PATHEXT",
-  "SSL_CERT_FILE",
-  "SSL_CERT_DIR",
-  "GIT_SSL_CAINFO",
-  "NODE_EXTRA_CA_CERTS",
-  "DENO_CERT",
-  "REQUESTS_CA_BUNDLE",
-  "CURL_CA_BUNDLE",
-  "HTTP_PROXY",
-  "HTTPS_PROXY",
-  "NO_PROXY",
-  "ALL_PROXY",
-  "http_proxy",
-  "https_proxy",
-  "no_proxy",
-  "all_proxy",
+  ...NATIVE_PROVIDER_HOST_TRANSPORT_ENV_KEYS,
 ] as const;
 
 async function measureNativeRunnerSpan<T>(
@@ -2057,9 +2067,14 @@ export function buildNativeProviderEnvironment(
   configured: NodeJS.ProcessEnv,
   host: NodeJS.ProcessEnv = process.env,
   assignedWorkspaceCwd?: string,
+  options?: { inheritHostTransport?: boolean },
 ): NodeJS.ProcessEnv {
+  const inheritHostTransport = options?.inheritHostTransport !== false;
   const inherited = Object.fromEntries(
     NATIVE_PROVIDER_HOST_ENV_KEYS.flatMap((key) => {
+      if (!inheritHostTransport && NATIVE_PROVIDER_HOST_TRANSPORT_ENV_KEY_SET.has(key)) {
+        return [];
+      }
       const value = host[key];
       return typeof value === "string" && value.length > 0
         ? [[key, value]]
