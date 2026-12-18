@@ -480,6 +480,30 @@ describe("runner API request boundary", () => {
     expect(JSON.stringify(result)).not.toContain("private-fixture-value");
     expect(request).toHaveBeenCalledOnce();
   });
+  it("checks authority before dispatch and once after a short response body", async () => {
+    const order: string[] = [];
+    const request = vi.fn<typeof fetch>(async () => {
+      order.push("fetch");
+      return Response.json([{ id: "fixture-project" }]);
+    });
+    const result = await executeRunnerApi({ operationId: projects }, context, {
+      ...io(request), beforeDispatch: async () => { order.push("authority"); },
+    });
+    expect(result).toMatchObject({ ok: true, status: 200, data: [{ id: "fixture-project" }] });
+    expect(order).toEqual(["authority", "fetch", "authority"]);
+  });
+  it("withholds a read response when the run is revoked during HTTP", async () => {
+    let authorized = true;
+    const request = vi.fn<typeof fetch>(async () => {
+      authorized = false;
+      return Response.json({ secret: "revoked-read-fixture" });
+    });
+    const result = await executeRunnerApi({ operationId: projects }, context, {
+      ...io(request), beforeDispatch: async () => { if (!authorized) throw new Error("Run revoked"); },
+    });
+    expect(result).toMatchObject({ ok: false, error: "api_transport_failure", outcome: "read_failed" });
+    expect(JSON.stringify(result)).not.toContain("revoked-read-fixture");
+  });
   it("forwards only server-owned authentication and preserves API denials", async () => {
     const request = vi.fn<typeof fetch>(async () =>
       Response.json({ error: "User access required" }, { status: 403 }),

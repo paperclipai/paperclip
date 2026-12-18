@@ -1772,8 +1772,14 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     return validateSelection(input, reader, true);
   }
 
-  async function inspectTaskWorkspace(companyId: string, issueId: string, actor: AuthorizationActor) {
-    const [task] = await db.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId), await issueReadSqlCondition(db, actor)));
+  /**
+   * `readableTask` lets a caller that has just read the task under the same
+   * company and actor read condition skip a second identical read.
+   */
+  async function inspectTaskWorkspace(companyId: string, issueId: string, actor: AuthorizationActor,
+    readableTask?: typeof issues.$inferSelect) {
+    const [task] = readableTask?.id === issueId && readableTask.companyId === companyId ? [readableTask]
+      : await db.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId), await issueReadSqlCondition(db, actor)));
     if (!task) throw notFound("Task not found");
     const [workspace] = task.executionWorkspaceId ? await db.select().from(executionWorkspaces)
       .where(and(eq(executionWorkspaces.id, task.executionWorkspaceId), eq(executionWorkspaces.companyId, companyId), await executionWorkspaceReadSqlCondition(db, actor))) : [];

@@ -59,12 +59,14 @@ export function acquireRunnerApiResponseSlot(companyId: string): () => void {
   return release;
 }
 
-export async function waitForRunnerApiResponseSlot(companyId: string, signal: AbortSignal): Promise<() => void> {
+/** `onWait` runs only when no slot is free at once and the caller must queue. */
+export async function waitForRunnerApiResponseSlot(companyId: string, signal: AbortSignal, onWait?: () => void): Promise<() => void> {
   signal.throwIfAborted();
   const release = tryAcquireSlot(companyId);
   if (release) return release;
   if (waiters.size >= PROCESS_CAPTURE_WAITERS
     || [...waiters].filter(waiter => waiter.companyId === companyId).length >= COMPANY_CAPTURE_WAITERS) throw captureBusy();
+  onWait?.();
 
   const expiresAt = performance.now() + RUNNER_API_CAPTURE_WAIT_MS;
   return new Promise((resolve, reject) => {

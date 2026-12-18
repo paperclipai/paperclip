@@ -37,9 +37,13 @@ export async function captureRunnerApiResponse(response: Response, inlineBytes: 
     if (Number(response.headers.get("content-length")) > maxBytes) {
       throw new RunnerApiResponseLimitError("api_response_too_large", `API response exceeds the ${maxBytes}-byte capture limit. Narrow the query or use the endpoint's pagination.`);
     }
+    // Authority is rechecked after the body has been read, before anything is
+    // returned, and periodically while a long or large body streams. A check
+    // here as well, before the first chunk, would only repeat that final check
+    // for a short body. A spill to disk first reserves capture storage, which
+    // locks and rechecks the run binding.
     let checkedAt = Date.now();
     let checkedBytes = 0;
-    await checkAuthority?.();
     if (reader) {
       while (true) {
         controller.signal.throwIfAborted();

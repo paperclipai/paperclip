@@ -1576,14 +1576,21 @@ export class PaperclipRunnerToolAuthority {
     const token = this.#apiToken(bound);
     if (!token) throw new Error("Paperclip run authentication is unavailable");
     const execute = async (callKey?: string, current?: CallApiBoundContext) => {
-      // Reads reuse the bind above; beforeDispatch still re-binds and
-      // revalidates immediately before the request leaves the process.
+      // Reads reuse the dispatcher's bind; a mutation binds here, after its
+      // receipt transaction.
       current ??= await this.#boundContext();
       assertAvailable();
+      // The pre-dispatch check is the first beforeDispatch call. Without file
+      // uploads, nothing awaits I/O between the bind above and that call, so
+      // a second bind there would read the same rows. A file upload reads
+      // storage first, so it re-binds. Every later call (response capture,
+      // storage admission) re-binds after its I/O.
+      let unchangedSinceBind: CallApiBoundContext | undefined = input.files?.length ? undefined : current;
       const result = await executeRunnerApi(input, { ...context, workMode: current.issue.workMode }, {
         apiUrl, token, callKey,
         beforeDispatch: async () => {
-          const fresh = await this.#boundContext();
+          const fresh = unchangedSinceBind ?? await this.#boundContext();
+          unchangedSinceBind = undefined;
           assertAvailable();
           validateRunnerApiCall(input, { ...context, workMode: fresh.issue.workMode });
           await this.#assertDotApiFileAccess(operation.path, input);
@@ -1946,15 +1953,21 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #reserveApiResponseCapture(wait?: RunnerApiCaptureWait) {
+    let waited = false;
     const release = wait
-      ? await waitForRunnerApiResponseSlot(this.binding.companyId, wait.signal)
+      ? await waitForRunnerApiResponseSlot(this.binding.companyId, wait.signal, () => { waited = true; })
       : acquireRunnerApiResponseSlot(this.binding.companyId);
     let id: string | undefined;
     let cleanupFailing = false;
     try {
       if (wait) {
         wait.signal.throwIfAborted();
-        await wait.checkAuthority?.();
+        // A queued capture can wait while the run is revoked, so recheck
+        // authority after the wait. A slot granted at once has not waited:
+        // the transaction below still locks and rechecks the run binding,
+        // and the capture rechecks full authority after its last network
+        // read, before anything is returned or stored.
+        if (waited) await wait.checkAuthority?.();
         wait.signal.throwIfAborted();
       }
       for (let attempt = 0; id === undefined; attempt++) {

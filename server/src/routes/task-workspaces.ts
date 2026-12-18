@@ -36,8 +36,13 @@ export function taskWorkspaceRoutes(db: Db) {
   }
   router.get("/issues/:id/workspace", async (req, res) => {
     const issue = await task(req);
-    const view = await workspaces.inspectTaskWorkspace(issue.companyId, issue.id, req.actor);
-    res.json({ ...view, repositories: issue.executionWorkspaceId ? await workspaces.listTaskRepositories(issue.companyId, issue.executionWorkspaceId) : [], capabilities: { prepareRepository: view.workspace?.providerType === "adapter_managed" ? "unsupported" : "next_normal_admission", selectWorkspace: "next_normal_admission" }, fileLocations: { taskFiles: "workspace", personalInstructionsAndMemory: "AGENT_HOME", providerHome: "runtime_managed" } });
+    // task() read this row under the actor's read condition just now. The
+    // repository list is returned only if the inspection succeeds.
+    const [view, repositories] = await Promise.all([
+      workspaces.inspectTaskWorkspace(issue.companyId, issue.id, req.actor, issue),
+      issue.executionWorkspaceId ? workspaces.listTaskRepositories(issue.companyId, issue.executionWorkspaceId) : [],
+    ]);
+    res.json({ ...view, repositories, capabilities: { prepareRepository: view.workspace?.providerType === "adapter_managed" ? "unsupported" : "next_normal_admission", selectWorkspace: "next_normal_admission" }, fileLocations: { taskFiles: "workspace", personalInstructionsAndMemory: "AGENT_HOME", providerHome: "runtime_managed" } });
   });
   router.put("/issues/:id/workspace", validate(selectTaskWorkspaceSchema), async (req, res) => {
     const issue = await task(req, true);
