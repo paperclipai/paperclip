@@ -17,7 +17,7 @@ import {
   principalPermissionGrants,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
+import { captureClientQueries, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -599,7 +599,7 @@ describePostgres("agent action audit routes", () => {
     const { company, agent, run } = await seed();
     await db.delete(activityLog);
     const base = new Date("2026-07-17T00:00:00.000Z").getTime();
-    const bulkRows = Array.from({ length: 120 }, (_, i) => ({
+    const bulkRows = Array.from({ length: 320 }, (_, i) => ({
       companyId: company.id,
       actorType: "agent" as const,
       actorId: agent.id,
@@ -607,8 +607,8 @@ describePostgres("agent action audit routes", () => {
       entityType: "company",
       entityId: company.id,
       agentId: agent.id,
-      runId: i === 119 ? run.id : null,
-      responsibleUserId: i === 119 ? null : "direct-user",
+      runId: i === 319 ? run.id : null,
+      responsibleUserId: i === 319 ? null : "direct-user",
       createdAt: new Date(base + i * 1000),
     }));
     await db.insert(activityLog).values(bulkRows);
@@ -634,15 +634,23 @@ describePostgres("agent action audit routes", () => {
       expect(primaryQuery).toBeDefined();
       expect(primaryQuery!.query.toLowerCase()).not.toContain("heartbeat_runs");
 
-      const plan = await explainGenericPlan(planDb, primaryQuery!, { disableSeqScan: true });
+      const planTree = await explainGenericPlanTree(planDb, primaryQuery!);
+      const rawNodes = flattenRawPlan(planTree);
+      expect(planTree["Node Type"], JSON.stringify(rawNodes)).toBe("Limit");
       expect(
-        plan.some(
+        rawNodes.some(
           (node) =>
-            (node.type === "Index Scan" || node.type === "Index Only Scan") &&
-            node.index === "activity_log_company_created_idx",
+            (node["Node Type"] === "Index Scan" || node["Node Type"] === "Index Only Scan") &&
+            node["Index Name"] === "activity_log_company_created_idx" &&
+            node["Scan Direction"] === "Backward",
         ),
+        JSON.stringify(rawNodes),
       ).toBe(true);
-      expect(plan.some((node) => node.relation === "heartbeat_runs")).toBe(false);
+      expect(
+        rawNodes.some((node) => node["Node Type"] === "Sort"),
+        JSON.stringify(rawNodes),
+      ).toBe(false);
+      expect(rawNodes.some((node) => node["Relation Name"] === "heartbeat_runs")).toBe(false);
 
       const { queries: secondPageQueries, result: secondPage } = await captureClientQueries(planDb, () =>
         service.list({
@@ -776,7 +784,7 @@ describePostgres("agent action audit routes", () => {
         responsibleUserId: null,
         createdAt: new Date("2026-07-17T00:00:09.000Z"),
       },
-      ...Array.from({ length: 120 }, (_, i) => ({
+      ...Array.from({ length: 320 }, (_, i) => ({
         companyId: company.id,
         actorType: "user" as const,
         actorId: `noise-user-${i % 10}`,
@@ -830,16 +838,39 @@ describePostgres("agent action audit routes", () => {
       expect(firstQuery).toBeDefined();
       expect(firstQuery!.query.toLowerCase()).toContain("union all");
       expect(firstQuery!.query.toLowerCase()).not.toContain('left join "heartbeat_runs"');
-      const plan = await explainGenericPlan(planDb, firstQuery!, { disableSeqScan: true });
-      expect(plan.some((node) => node.type === "Append")).toBe(true);
+      const planTree = await explainGenericPlanTree(planDb, firstQuery!);
+      const rawNodes = flattenRawPlan(planTree);
+      const appendNode = rawNodes.find(
+        (node) =>
+          (node["Node Type"] === "Append" || node["Node Type"] === "Merge Append") &&
+          Array.isArray(node.Plans) &&
+          (node.Plans as Record<string, unknown>[]).some((child) =>
+            flattenRawPlan(child).some((n) => n["Node Type"] === "Limit"),
+          ),
+      );
+      expect(appendNode, JSON.stringify(rawNodes)).toBeDefined();
+      const appendArms = Array.isArray(appendNode?.Plans)
+        ? (appendNode.Plans as Record<string, unknown>[])
+        : [];
+      expect(appendArms).toHaveLength(2);
+      const directArmNodes = flattenRawPlan(appendArms[0]!);
       expect(
-        plan.some(
-          (node) =>
-            (node.type === "Index Scan" || node.type === "Index Only Scan") &&
-            node.index === "activity_log_company_responsible_user_created_idx",
-        ),
-        JSON.stringify(plan),
+        directArmNodes.some((node) => node["Node Type"] === "Limit"),
+        JSON.stringify(directArmNodes),
       ).toBe(true);
+      expect(
+        directArmNodes.some(
+          (node) =>
+            (node["Node Type"] === "Index Scan" || node["Node Type"] === "Index Only Scan") &&
+            node["Index Name"] === "activity_log_company_responsible_user_created_idx" &&
+            node["Scan Direction"] === "Backward",
+        ),
+        JSON.stringify(directArmNodes),
+      ).toBe(true);
+      expect(
+        directArmNodes.some((node) => node["Node Type"] === "Sort"),
+        JSON.stringify(directArmNodes),
+      ).toBe(false);
     } finally {
       await planDb.$client.end();
     }
