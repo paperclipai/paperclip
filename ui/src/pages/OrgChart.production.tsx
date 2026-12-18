@@ -199,7 +199,7 @@ export function OrgChart() {
   const orgTreeView = useQueryView(orgTreeQuery);
   usePageContentReady(
     !selectedCompanyId ||
-      (!isLoading && !orgTreeQuery.isPending && isQueryViewSettled(orgTreeView.kind)),
+      isQueryViewSettled(orgTreeView.kind),
     null,
     { enabled: Boolean(selectedCompanyId) },
   );

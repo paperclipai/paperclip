@@ -18,13 +18,12 @@ import { EntityRow } from "../components/EntityRow";
 import { BuiltInLifecycleChip } from "../components/BuiltInAgentBadges";
 import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
-import { QueryErrorState, isQueryViewSettled, useQueryView } from "../components/QueryView";
-import { usePageContentReady } from "../hooks/usePageContentReady";
+import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { relativeTime, cn, agentRouteRef, agentUrl } from "../lib/utils";
 import { Button } from "@/components/ui/button";
 import { AlertTriangle, Bot, Plus, List, GitBranch } from "lucide-react";
 import { AGENT_ROLE_LABELS, type Agent, type Environment, type EnvironmentCapabilities } from "@paperclipai/shared";
-import { useAgentsPageQueries, type InstanceDefaultEnvironmentStatus } from "./agents-page-queries";
+import { useAgentsPageQueries, useAgentsPageReadiness, type InstanceDefaultEnvironmentStatus } from "./agents-page-queries";
 
 import { getAdapterLabel } from "../adapters/adapter-display-registry";
 
@@ -228,14 +227,7 @@ export function Agents() {
   const rosterFilters = useAgentRosterFilters(selectedCompanyId, agents);
   const agentsView = useQueryView(agentsQuery);
   const orgTreeView = useQueryView(orgTreeQuery);
-  const agentsReady = !isLoading && !agentsQuery.isPending && isQueryViewSettled(agentsView.kind);
-  const orgReady = effectiveView !== "org" || agentsView.kind === "error" ||
-    (!orgTreeQuery.isLoading && !orgTreeQuery.isPending && isQueryViewSettled(orgTreeView.kind));
-  usePageContentReady(
-    !selectedCompanyId || (agentsReady && orgReady),
-    null,
-    { enabled: Boolean(selectedCompanyId) && requestedTab === "all" },
-  );
+  useAgentsPageReadiness({ selectedCompanyId, requestedTab, effectiveView, agentsView, orgTreeView });
 
   // Map agentId -> first live run + live run count
   const liveRunByAgent = useMemo(() => {
@@ -489,6 +481,14 @@ export function Agents() {
         <p className="text-sm text-muted-foreground text-center py-8">
           No organizational hierarchy defined.
         </p>
+      )}
+      {effectiveView === "org" && orgTreeView.kind === "error" && (
+        <QueryErrorState
+          error={orgTreeView.error}
+          action="load the org chart"
+          onRetry={orgTreeView.retry}
+          retrying={orgTreeView.isFetching}
+        />
       )}
       {configureState && selectedCompanyId && (
         <Suspense fallback={null}>

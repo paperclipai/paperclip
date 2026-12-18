@@ -102,7 +102,7 @@ export function GoalDetail() {
   const goalView = useQueryView(goalQuery);
   usePageContentReady(
     !goalId ||
-      (!isLoading && !goalQuery.isPending && isQueryViewSettled(goalView.kind)),
+      isQueryViewSettled(goalView.kind),
     null,
     { enabled: Boolean(goalId) },
   );

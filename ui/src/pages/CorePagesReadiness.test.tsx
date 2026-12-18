@@ -474,6 +474,24 @@ describe("Core pages content readiness gates", () => {
     });
   });
 
+  it("Agents and Agents.production render a retryable error and settle when orgTree fails in org view", async () => {
+    state.listAgents.mockResolvedValue([agentFixture]);
+    state.getOrg.mockRejectedValue(new Error("org unavailable"));
+
+    await renderPage(<Agents initialView="org" />);
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-query-view="error"]')).not.toBeNull();
+      expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 0 });
+    });
+
+    queryClient.clear();
+    await renderPage(<ProductionAgents />);
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-query-view="error"]')).not.toBeNull();
+      expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 0 });
+    });
+  });
+
   it("Artifacts keeps gate pending until the first page settles, marks ready on empty/error, and disables without company", async () => {
     const req = createDeferred<CompanyArtifactsResponse>();
     state.listArtifacts.mockReturnValue(req.promise);

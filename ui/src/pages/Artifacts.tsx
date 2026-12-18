@@ -225,7 +225,7 @@ export function Artifacts() {
   const artifactsView = useQueryView(artifactsQuery);
   usePageContentReady(
     !selectedCompanyId ||
-      (!artifactsQuery.isLoading && !artifactsQuery.isPending && isQueryViewSettled(artifactsView.kind)),
+      isQueryViewSettled(artifactsView.kind),
     null,
     { enabled: Boolean(selectedCompanyId) },
   );

@@ -161,7 +161,7 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
   usePageContentReady(
     !selectedCompanyId ||
       providedOrgTree !== undefined ||
-      (!isLoading && !orgTreeQuery.isPending && isQueryViewSettled(orgTreeView.kind)),
+      isQueryViewSettled(orgTreeView.kind),
     null,
     { enabled: !embedded && Boolean(selectedCompanyId) },
   );
