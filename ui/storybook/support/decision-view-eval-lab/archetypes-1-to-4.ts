@@ -147,11 +147,13 @@ export const ARCHETYPES_1_TO_4: DecisionViewArchetype[] = [
 (function(){
   var api=window.paperclip;
   var ro=Boolean(api.readOnly);
-  var state=JSON.parse(JSON.stringify((api.initialDraft&&api.initialDraft.value)||api.data));
+  var state=JSON.parse(JSON.stringify(api.data));
+  var saved=api.readOnly&&api.resolvedValue?api.resolvedValue:(api.initialDraft&&api.initialDraft.value);
+  if(saved&&Array.isArray(saved.channels)){state.channels=saved.channels;if(saved.activeTab)state.activeTab=saved.activeTab;}
   var noteOpen={};
   var app=document.getElementById("app");
 
-  function autoGrow(el){el.style.height="auto";el.style.height=el.scrollHeight+"px";}
+  function autoGrow(el){el.style.height="auto";el.style.height=(el.scrollHeight+2)+"px";}
   function cntClass(n){return n>280?"cnt-over":n>=255?"cnt-warn":"pv-muted";}
 
   function emit(){
@@ -362,7 +364,13 @@ export const ARCHETYPES_1_TO_4: DecisionViewArchetype[] = [
 (function(){
   var api=window.paperclip;
   var ro=Boolean(api.readOnly);
-  var state=JSON.parse(JSON.stringify((api.initialDraft&&api.initialDraft.value)||api.data));
+  var state=JSON.parse(JSON.stringify(api.data));
+  var saved=api.readOnly&&api.resolvedValue?api.resolvedValue:(api.initialDraft&&api.initialDraft.value);
+  if(saved&&typeof saved==="object"){
+    if(saved.selected)state.selected=saved.selected;
+    if(Array.isArray(saved.tweaks))state.activeTweaks=saved.tweaks;
+    if(typeof saved.note==="string")state.note=saved.note;
+  }
   var noteOpen=Boolean(state.note&&state.note.trim());
   var app=document.getElementById("app");
   var CHECK_SVG='<svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M2.2 6.3L4.8 8.9L9.8 3.4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -514,16 +522,19 @@ export const ARCHETYPES_1_TO_4: DecisionViewArchetype[] = [
     },
     html: `<div class="pv-root" id="app"></div>
 <style>
-  .df-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 11px;background:color-mix(in srgb,var(--pv-surface) 90%,transparent);border-bottom:1px solid var(--pv-border)}
-  .df-hunk-wrap{transition:opacity var(--pv-ease)}
-  .df-hunk-wrap.skipped{opacity:.52}
-  .df-hunk-wrap+.df-hunk-wrap{border-top:1px solid var(--pv-border)}
+  .df-file{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-bottom:10px;border-bottom:1px solid var(--pv-border)}
+  .df-hunk{display:flex;flex-direction:column;gap:4px;padding:10px 0;border-bottom:1px solid var(--pv-border);transition:opacity var(--pv-ease)}
+  .df-hunk:last-child{border-bottom:0;padding-bottom:0}
+  .df-hunk.skipped{opacity:.52}
+  .df-lines{display:flex;flex-direction:column;gap:1px;font-family:var(--pv-mono);font-size:12px;line-height:1.55}
 </style>
 <script>
 (function(){
   var api=window.paperclip;
   var ro=Boolean(api.readOnly);
-  var state=JSON.parse(JSON.stringify((api.initialDraft&&api.initialDraft.value)||api.data));
+  var state=JSON.parse(JSON.stringify(api.data));
+  var saved=api.readOnly&&api.resolvedValue?api.resolvedValue:(api.initialDraft&&api.initialDraft.value);
+  if(saved&&Array.isArray(saved.hunks)){state.hunks=saved.hunks;}
   var app=document.getElementById("app");
 
   function emit(){
@@ -539,21 +550,23 @@ export const ARCHETYPES_1_TO_4: DecisionViewArchetype[] = [
     var adds=0,dels=0;
     state.hunks.forEach(function(h){h.lines.forEach(function(l){if(l.t==="add")adds++;if(l.t==="del")dels++;});});
 
-    var box=document.createElement("div");
-    box.className="pv-diff";
-    box.innerHTML=
-      '<div class="df-head">'+
-        '<span class="pv-mono" style="color:var(--pv-fg);font-weight:500">'+state.file+'</span>'+
-        '<span class="pv-inline pv-mono" style="gap:6px"><span style="color:var(--pv-ok)">+'+adds+'</span><span style="color:var(--pv-danger)">−'+dels+'</span></span>'+
-      '</div>';
+    var fileBar=document.createElement("div");
+    fileBar.className="df-file";
+    fileBar.innerHTML=
+      '<span class="pv-mono" style="color:var(--pv-fg);font-weight:500">'+state.file+'</span>'+
+      '<span class="pv-inline pv-mono" style="gap:6px"><span style="color:var(--pv-ok)">+'+adds+'</span><span style="color:var(--pv-danger)">−'+dels+'</span></span>';
+    app.appendChild(fileBar);
 
+    var list=document.createElement("div");
+    list.className="pv-diff";
     state.hunks.forEach(function(h){
       var isSkip=h.decision==="skip";
       var wrap=document.createElement("div");
-      wrap.className="df-hunk-wrap"+(isSkip?" skipped":"");
+      wrap.className="df-hunk"+(isSkip?" skipped":"");
 
       var head=document.createElement("div");
       head.className="pv-diff-hunk";
+      head.style.padding="0 0 4px 0";
       var title=document.createElement("span");
       title.style.fontWeight="500";
       title.style.color="var(--pv-fg)";
@@ -575,34 +588,37 @@ export const ARCHETYPES_1_TO_4: DecisionViewArchetype[] = [
       head.appendChild(seg);
       wrap.appendChild(head);
 
+      var lines=document.createElement("div");
+      lines.className="df-lines";
       h.lines.forEach(function(ln){
         var row=document.createElement("div");
         row.className="pv-diff-line"+(ln.t==="add"?" pv-diff-add":ln.t==="del"?" pv-diff-del":"");
         row.innerHTML='<span class="pv-diff-ln">'+ln.ln+'</span><span></span>';
         row.lastChild.textContent=ln.s;
-        wrap.appendChild(row);
+        lines.appendChild(row);
       });
+      wrap.appendChild(lines);
 
       if(isSkip){
-        var ovWrap=document.createElement("div");
-        ovWrap.style.padding="6px 10px 8px";
-        ovWrap.style.fontFamily="var(--font-sans,Inter,system-ui,sans-serif)";
         var callout=document.createElement("div");
         callout.className="pv-callout";
-        callout.style.marginTop="0";
-        var inp=document.createElement("input");
-        inp.className="pv-input";
-        inp.disabled=ro;
-        inp.placeholder="Override or reason for skipping…";
-        inp.value=h.override||"";
-        inp.oninput=function(){h.override=inp.value;emit();};
-        callout.appendChild(inp);
-        ovWrap.appendChild(callout);
-        wrap.appendChild(ovWrap);
+        callout.style.marginTop="6px";
+        callout.style.fontFamily="var(--font-sans,ui-sans-serif,system-ui,sans-serif)";
+        var ta=document.createElement("textarea");
+        ta.className="pv-prose";
+        ta.rows=1;
+        ta.style.fontSize="12.5px";
+        ta.disabled=ro;
+        ta.placeholder="Override or reason for skipping…";
+        ta.value=h.override||"";
+        ta.oninput=function(){h.override=ta.value;ta.style.height="auto";ta.style.height=(ta.scrollHeight+2)+"px";emit();};
+        callout.appendChild(ta);
+        wrap.appendChild(callout);
+        requestAnimationFrame(function(){ta.style.height="auto";ta.style.height=(ta.scrollHeight+2)+"px";});
       }
-      box.appendChild(wrap);
+      list.appendChild(wrap);
     });
-    app.appendChild(box);
+    app.appendChild(list);
   }
 
   emit();
@@ -651,7 +667,13 @@ export const ARCHETYPES_1_TO_4: DecisionViewArchetype[] = [
 (function(){
   var api=window.paperclip;
   var ro=Boolean(api.readOnly);
-  var state=JSON.parse(JSON.stringify((api.initialDraft&&api.initialDraft.value)||api.data));
+  var state=JSON.parse(JSON.stringify(api.data));
+  var saved=api.readOnly&&api.resolvedValue?api.resolvedValue:(api.initialDraft&&api.initialDraft.value);
+  if(saved&&typeof saved==="object"){
+    if(Array.isArray(saved.prs))state.prs=saved.prs;
+    if(typeof saved.rolloutPct==="number")state.rolloutPct=saved.rolloutPct;
+    if(typeof saved.changelog==="string")state.changelog=saved.changelog;
+  }
   var app=document.getElementById("app");
   var PR_SVG='<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><circle cx="4.5" cy="4" r="1.8" stroke="currentColor" stroke-width="1.5"/><circle cx="4.5" cy="12" r="1.8" stroke="currentColor" stroke-width="1.5"/><circle cx="11.5" cy="12" r="1.8" stroke="currentColor" stroke-width="1.5"/><path d="M4.5 5.8V10.2M11.5 10.2V7.2C11.5 5.6 10.3 4.5 8.8 4.5H7.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
   var STEPS=[10,25,50,100];
@@ -736,10 +758,10 @@ export const ARCHETYPES_1_TO_4: DecisionViewArchetype[] = [
     ta.rows=2;
     ta.disabled=ro;
     ta.value=state.changelog||"";
-    ta.oninput=function(){state.changelog=ta.value;ta.style.height="auto";ta.style.height=ta.scrollHeight+"px";emit();};
+    ta.oninput=function(){state.changelog=ta.value;ta.style.height="auto";ta.style.height=(ta.scrollHeight+2)+"px";emit();};
     app.appendChild(clLabel);
     app.appendChild(ta);
-    requestAnimationFrame(function(){ta.style.height="auto";ta.style.height=ta.scrollHeight+"px";});
+    requestAnimationFrame(function(){ta.style.height="auto";ta.style.height=(ta.scrollHeight+2)+"px";});
   }
 
   emit();

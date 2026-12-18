@@ -196,11 +196,14 @@ var themeListeners=[];
 var modeListeners=[];
 var readyListeners=[];
 var isReady=false;
-function applyStyles(theme,vars){
+function applyStyles(theme,vars,mode){
   var root=document.documentElement;
   if(theme){
     root.setAttribute("data-theme",theme);
     root.style.colorScheme=theme;
+  }
+  if(mode){
+    root.setAttribute("data-display-mode",mode);
   }
   if(vars&&typeof vars==="object"){
     var keys=Object.keys(vars);
@@ -210,7 +213,7 @@ function applyStyles(theme,vars){
     }
   }
 }
-applyStyles(boot.theme,boot.styleVariables);
+applyStyles(boot.theme,boot.styleVariables,boot.displayMode||"inline");
 var api={
   data:boot.data||{},
   media:boot.media||{},
@@ -255,7 +258,7 @@ window.addEventListener("message",function(e){
     if(hc){
       if(hc.theme){api.theme=hc.theme;}
       if(hc.displayMode){api.displayMode=hc.displayMode;}
-      applyStyles(hc.theme,hc.styles&&hc.styles.variables);
+      applyStyles(hc.theme,hc.styles&&hc.styles.variables,hc.displayMode);
     }
     parent.postMessage({jsonrpc:"2.0",method:"ui/notifications/initialized",params:{}},"*");
     isReady=true;
@@ -274,6 +277,7 @@ window.addEventListener("message",function(e){
     }
     if(p.displayMode&&p.displayMode!==api.displayMode){
       api.displayMode=p.displayMode;
+      applyStyles(null,null,p.displayMode);
       for(var k=0;k<modeListeners.length;k++){try{modeListeners[k](p.displayMode);}catch(_){}}
     }
   }
@@ -295,7 +299,9 @@ function reportSize(){
   var body=document.body;
   var doc=document.documentElement;
   if(!body||!doc)return;
-  var h=Math.ceil(Math.max(body.scrollHeight,body.offsetHeight))+2;
+  var rectH=body.getBoundingClientRect?body.getBoundingClientRect().height:0;
+  var h=Math.ceil(Math.max(body.scrollHeight,body.offsetHeight,rectH))+4;
+  doc.setAttribute("data-overflow",h>640?"true":"false");
   if(h>0&&h!==lastHeight){
     lastHeight=h;
     parent.postMessage({jsonrpc:"2.0",method:"ui/notifications/size-changed",params:{height:h}},"*");
@@ -304,6 +310,7 @@ function reportSize(){
 function scheduleSize(){if(!rafId)rafId=requestAnimationFrame(reportSize);}
 window.addEventListener("DOMContentLoaded",function(){
   scheduleSize();
+  if(document.fonts&&document.fonts.ready){document.fonts.ready.then(scheduleSize);}
   if(typeof ResizeObserver!=="undefined"){
     var ro=new ResizeObserver(scheduleSize);
     ro.observe(document.documentElement);
@@ -314,6 +321,7 @@ window.addEventListener("DOMContentLoaded",function(){
     mo.observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});
   }
 });
+window.addEventListener("resize",scheduleSize);
 window.addEventListener("load",scheduleSize);
 })();`;
 }

@@ -34,7 +34,13 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
 (function(){
   var api=window.paperclip;
   var ro=Boolean(api.readOnly);
-  var state=JSON.parse(JSON.stringify((api.initialDraft&&api.initialDraft.value)||api.data));
+  var state=JSON.parse(JSON.stringify(api.data));
+  var saved=api.readOnly&&api.resolvedValue?api.resolvedValue:(api.initialDraft&&api.initialDraft.value);
+  if(saved&&typeof saved==="object"){
+    if(typeof saved.subject==="string")state.subject=saved.subject;
+    if(typeof saved.body==="string")state.body=saved.body;
+    if(Array.isArray(saved.activeTweaks))state.activeTweaks=saved.activeTweaks;
+  }
   var app=document.getElementById("app");
   var CHECK_SVG='<svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M2.2 6.3L4.8 8.9L9.8 3.4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
@@ -71,11 +77,11 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
     body.oninput=function(){
       state.body=body.value;
       body.style.height="auto";
-      body.style.height=body.scrollHeight+"px";
+      body.style.height=(body.scrollHeight+2)+"px";
       emit();
     };
     app.appendChild(body);
-    requestAnimationFrame(function(){body.style.height="auto";body.style.height=body.scrollHeight+"px";});
+    requestAnimationFrame(function(){body.style.height="auto";body.style.height=(body.scrollHeight+2)+"px";});
 
     var hr=document.createElement("hr");
     hr.className="pv-divider";
@@ -138,7 +144,9 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
 (function(){
   var api=window.paperclip;
   var ro=Boolean(api.readOnly);
-  var state=JSON.parse(JSON.stringify((api.initialDraft&&api.initialDraft.value)||api.data));
+  var state=JSON.parse(JSON.stringify(api.data));
+  var saved=api.readOnly&&api.resolvedValue?api.resolvedValue:(api.initialDraft&&api.initialDraft.value);
+  if(saved&&Array.isArray(saved.streams)){state.streams=saved.streams;}
   var app=document.getElementById("app");
   var LOCK_ON='<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.5"/><path d="M5.5 7V5a2.5 2.5 0 015 0v2" stroke="currentColor" stroke-width="1.5"/></svg>';
   var LOCK_OFF='<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.5"/><path d="M5.5 7V5a2.5 2.5 0 014.8-1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
@@ -282,7 +290,12 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
 (function(){
   var api=window.paperclip;
   var ro=Boolean(api.readOnly);
-  var state=JSON.parse(JSON.stringify((api.initialDraft&&api.initialDraft.value)||api.data));
+  var state=JSON.parse(JSON.stringify(api.data));
+  var saved=api.readOnly&&api.resolvedValue?api.resolvedValue:(api.initialDraft&&api.initialDraft.value);
+  if(saved&&typeof saved==="object"){
+    if(saved.verdict)state.verdict=saved.verdict;
+    if(typeof saved.nextStep==="string")state.nextStep=saved.nextStep;
+  }
   var app=document.getElementById("app");
   var OK_IC='<svg class="hd-ic" width="13" height="13" viewBox="0 0 16 16" fill="none" style="color:var(--pv-ok)"><path d="M3.2 8.4L6.4 11.6L12.8 4.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   var WARN_IC='<svg class="hd-ic" width="13" height="13" viewBox="0 0 16 16" fill="none" style="color:var(--pv-warn)"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.5"/><path d="M8 5.2v3.3M8 10.6h.01" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
@@ -352,9 +365,10 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
     ta.rows=2;
     ta.disabled=ro;
     ta.value=state.nextStep||"";
-    ta.oninput=function(){state.nextStep=ta.value;emit();};
+    ta.oninput=function(){state.nextStep=ta.value;ta.style.height="auto";ta.style.height=(ta.scrollHeight+2)+"px";emit();};
     app.appendChild(lbl);
     app.appendChild(ta);
+    requestAnimationFrame(function(){ta.style.height="auto";ta.style.height=(ta.scrollHeight+2)+"px";});
   }
 
   emit();
@@ -394,7 +408,13 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
 (function(){
   var api=window.paperclip;
   var ro=Boolean(api.readOnly);
-  var state=JSON.parse(JSON.stringify((api.initialDraft&&api.initialDraft.value)||api.data));
+  var state=JSON.parse(JSON.stringify(api.data));
+  var saved=api.readOnly&&api.resolvedValue?api.resolvedValue:(api.initialDraft&&api.initialDraft.value);
+  if(Array.isArray(saved)){
+    var map={};
+    saved.forEach(function(x){if(x&&x.id)map[x.id]=x.action;});
+    state.bugs.forEach(function(b){if(map[b.id])b.action=map[b.id];});
+  }
   var app=document.getElementById("app");
 
   function dotTone(sev){return sev==="P0"?"pv-dot--danger":sev==="P1"?"pv-dot--warn":"pv-dot--muted";}

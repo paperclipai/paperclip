@@ -64,6 +64,10 @@ function hostStyleVariables(): Record<string, string> {
       }
     }
   }
+  const bodyFont = document.body ? getComputedStyle(document.body).fontFamily.trim() : "";
+  if (bodyFont) {
+    variables["--font-sans"] = bodyFont;
+  }
   return variables;
 }
 

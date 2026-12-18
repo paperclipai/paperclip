@@ -94,9 +94,9 @@ function ArchetypeStage({
 
       <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-muted-foreground/75">
         <span>
-          <span className="font-mono">{archetype.shortName}</span> · {archetype.category}
+          {archetype.shortName} · {archetype.category}
         </span>
-        <span className="font-mono">
+        <span>
           {lint.pass ? `lint ${lint.score}/100` : `lint fail ${lint.score}/100`}
         </span>
       </div>

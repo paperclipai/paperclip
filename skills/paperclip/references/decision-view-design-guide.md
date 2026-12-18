@@ -94,6 +94,6 @@ Choose the archetype that matches the real medium of the decision:
 ## Bridge Contract Reminder
 
 - Read initial inputs from `window.paperclip.data` and embedded images from `window.paperclip.media` (data URLs).
-- Restore prior draft if `window.paperclip.initialDraft` is present; render frozen resolved state if `window.paperclip.readOnly` is true (`window.paperclip.resolvedValue`).
+- **Merge** `window.paperclip.initialDraft?.value` (or `window.paperclip.resolvedValue` when `readOnly`) onto a clone of `window.paperclip.data` — **never** replace `data` wholesale with a partial draft, or Expand/fullscreen remounts will lose static catalog fields (images, options, sections).
 - Call `window.paperclip.setDraft({ value, summary, valid })` on mount (if valid default) and on every user interaction.
 - Never fetch external URLs or scripts (strict `connect-src 'none'` CSP). Inline all logic cleanly inside `<script>`.

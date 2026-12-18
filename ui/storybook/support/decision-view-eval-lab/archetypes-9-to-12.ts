@@ -31,7 +31,9 @@ export const ARCHETYPES_9_TO_12: DecisionViewArchetype[] = [
 (function(){
   var api=window.paperclip;
   var ro=Boolean(api.readOnly);
-  var state=JSON.parse(JSON.stringify((api.initialDraft&&api.initialDraft.value)||api.data));
+  var state=JSON.parse(JSON.stringify(api.data));
+  var saved=api.readOnly&&api.resolvedValue?api.resolvedValue:(api.initialDraft&&api.initialDraft.value);
+  if(Array.isArray(saved)){state.slots=saved;}
   var app=document.getElementById("app");
 
   function emit(){
@@ -159,7 +161,12 @@ export const ARCHETYPES_9_TO_12: DecisionViewArchetype[] = [
 (function(){
   var api=window.paperclip;
   var ro=Boolean(api.readOnly);
-  var state=JSON.parse(JSON.stringify((api.initialDraft&&api.initialDraft.value)||api.data));
+  var state=JSON.parse(JSON.stringify(api.data));
+  var saved=api.readOnly&&api.resolvedValue?api.resolvedValue:(api.initialDraft&&api.initialDraft.value);
+  if(saved&&typeof saved==="object"){
+    if(saved.selected)state.selected=saved.selected;
+    if(Array.isArray(saved.modifiers))state.activeModifiers=saved.modifiers;
+  }
   var app=document.getElementById("app");
   var CHECK_SVG='<svg width="10" height="10" viewBox="0 0 12 12" fill="none"><path d="M2.2 6.3L4.8 8.9L9.8 3.4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
@@ -266,14 +273,20 @@ export const ARCHETYPES_9_TO_12: DecisionViewArchetype[] = [
     html: `<div class="pv-root" id="app"></div>
 <style>
   .g-hdr{font-size:11.5px;font-weight:600;color:var(--pv-muted);padding:4px 0 2px}
-  .g-row{display:flex;align-items:center;gap:10px;padding:7px 8px;margin:0 -8px;border-radius:6px;cursor:pointer;transition:background var(--pv-ease),opacity var(--pv-ease)}
+  .g-row{display:flex;align-items:center;gap:10px;padding:7px 6px;margin:0;border-radius:6px;cursor:pointer;transition:background var(--pv-ease),opacity var(--pv-ease)}
   .g-row:hover{background:color-mix(in srgb,var(--pv-surface) 55%,transparent)}
 </style>
 <script>
 (function(){
   var api=window.paperclip;
   var ro=Boolean(api.readOnly);
-  var state=JSON.parse(JSON.stringify((api.initialDraft&&api.initialDraft.value)||api.data));
+  var state=JSON.parse(JSON.stringify(api.data));
+  var saved=api.readOnly&&api.resolvedValue?api.resolvedValue:(api.initialDraft&&api.initialDraft.value);
+  if(Array.isArray(saved)){
+    var map={};
+    saved.forEach(function(x){if(x&&x.id)map[x.id]=Boolean(x.archive);});
+    state.groups.forEach(function(g){g.items.forEach(function(i){if(i.id in map)i.archive=map[i.id];});});
+  }
   var app=document.getElementById("app");
   var CHECK_SVG='<svg width="10" height="10" viewBox="0 0 12 12" fill="none"><path d="M2.2 6.3L4.8 8.9L9.8 3.4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   var ICONS={
@@ -430,7 +443,9 @@ export const ARCHETYPES_9_TO_12: DecisionViewArchetype[] = [
 (function(){
   var api=window.paperclip;
   var ro=Boolean(api.readOnly);
-  var state=JSON.parse(JSON.stringify((api.initialDraft&&api.initialDraft.value)||api.data));
+  var state=JSON.parse(JSON.stringify(api.data));
+  var saved=api.readOnly&&api.resolvedValue?api.resolvedValue:(api.initialDraft&&api.initialDraft.value);
+  if(Array.isArray(saved)){state.sections=saved;}
   var app=document.getElementById("app");
   var OK_SVG='<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M3.2 8.4L6.4 11.6L12.8 4.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   var MSG_SVG='<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M3 4.2C3 3.5 3.5 3 4.2 3h7.6c.7 0 1.2.5 1.2 1.2v5.6c0 .7-.5 1.2-1.2 1.2H6.6L3.6 13.2V11H4.2C3.5 11 3 10.5 3 9.8V4.2z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';

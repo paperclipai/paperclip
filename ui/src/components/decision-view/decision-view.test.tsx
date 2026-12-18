@@ -344,4 +344,54 @@ describe("DecisionViewCard trusted host commit boundary", () => {
     expect(iframe.getAttribute("data-readonly")).toBe("true");
     expect(iframe.getAttribute("sandbox")).toBe("allow-scripts");
   });
+
+  it("expands to fullscreen dialog preserving draft state and exits cleanly back to inline", async () => {
+    await act(async () => {
+      root.render(
+        <DecisionViewCard
+          interaction={BASE_INTERACTION}
+          onSubmitDecision={() => {}}
+          onCancelDecision={() => {}}
+        />,
+      );
+    });
+
+    const inlineIframe = container.querySelector('iframe[data-testid="decision-view-frame"]') as HTMLIFrameElement;
+    expect(inlineIframe.getAttribute("data-display-mode")).toBe("inline");
+
+    // Emit a draft before expanding
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: inlineIframe.contentWindow,
+          data: {
+            jsonrpc: "2.0",
+            method: DECISION_VIEW_DRAFT_NOTIFICATION,
+            params: { value: { picked: "blog" }, summary: "Picked blog", valid: true },
+          },
+        }),
+      );
+    });
+
+    const expandBtn = container.querySelector('button[data-testid="decision-view-expand"]') as HTMLButtonElement;
+    expect(expandBtn).toBeTruthy();
+    await act(async () => {
+      expandBtn.click();
+    });
+
+    const dialog = document.querySelector('[data-testid="decision-view-fullscreen"]');
+    expect(dialog).toBeTruthy();
+    const fsIframe = dialog?.querySelector('iframe[data-testid="decision-view-frame"]') as HTMLIFrameElement;
+    expect(fsIframe).toBeTruthy();
+    expect(fsIframe.getAttribute("data-display-mode")).toBe("fullscreen");
+    expect(dialog?.querySelector('[data-testid="decision-view-summary"]')?.textContent).toBe("Picked blog");
+
+    const exitBtn = dialog?.querySelector('button[data-testid="decision-view-exit-fullscreen"]') as HTMLButtonElement;
+    await act(async () => {
+      exitBtn.click();
+    });
+
+    expect(document.querySelector('[data-testid="decision-view-fullscreen"]')).toBeNull();
+    expect(container.querySelector('iframe[data-testid="decision-view-frame"]')?.getAttribute("data-display-mode")).toBe("inline");
+  });
 });
