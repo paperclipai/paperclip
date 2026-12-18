@@ -123,6 +123,7 @@ export function AttentionCloseMenu({
             className={className ?? "text-muted-foreground"}
             aria-label="Close…"
             title="Close…"
+            data-attention-close-trigger=""
             data-attention-close-menu
             onClick={(event) => event.stopPropagation()}
           >

@@ -21,6 +21,65 @@ export type IssueDetailGoKeyAction =
   | "open_file_viewer"
   | "disarm";
 export type AttentionQueueKeyAction = "ignore" | "next" | "previous" | "toggle" | "dismiss";
+export type CoordinatorDecisionKeyAction =
+  | "ignore"
+  | "next"
+  | "previous"
+  | "clear_selection"
+  | "archive"
+  | "undo_archive"
+  | "primary_action"
+  | "open_or_review"
+  | "open_task"
+  | "open_menu";
+
+const INTERACTIVE_ENTER_TARGET_SELECTOR = [
+  "button",
+  "a[href]",
+  "summary",
+  "[role='button']",
+  "[role='link']",
+  "[role='radio']",
+  "[role='checkbox']",
+  "[role='switch']",
+  "[role='menuitem']",
+  "[role='option']",
+  "[role='tab']",
+].join(", ");
+
+export function isMacPlatform(): boolean {
+  if (typeof navigator === "undefined") return true;
+  return /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || "");
+}
+
+export function hasOpenShortcutPopoverOrMenu(root: ParentNode = document): boolean {
+  return !!root.querySelector(
+    "[role='menu'][data-state='open'], [role='listbox'][data-state='open'], [data-radix-popper-content-wrapper]",
+  );
+}
+
+export function isInteractiveEnterTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return !!target.closest(INTERACTIVE_ENTER_TARGET_SELECTOR);
+}
+
+export function findDecisionCardPrimaryAction(cardElement: HTMLElement): HTMLElement | null {
+  const candidates = Array.from(
+    cardElement.querySelectorAll<HTMLElement>(
+      "[data-decision-actions] :is(button, a)[data-variant='default'], [data-decision-actions] :is(button, a)[data-variant='cta']",
+    ),
+  );
+  for (const candidate of candidates) {
+    if (!candidate.isConnected) continue;
+    if ("disabled" in candidate && typeof candidate.disabled === "boolean" && candidate.disabled) continue;
+    if (candidate.getAttribute("aria-disabled") === "true") continue;
+    if (candidate.closest("[hidden], .hidden, [aria-hidden='true'], [inert]")) continue;
+    const style = window.getComputedStyle(candidate);
+    if (style.display === "none" || style.visibility === "hidden") continue;
+    return candidate;
+  }
+  return null;
+}
 
 export function isKeyboardShortcutTextInputTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -118,7 +177,72 @@ export function resolveAttentionQueueKeyAction({
     case "Enter":
       return hasSelection ? "toggle" : "ignore";
     case "x":
+    case "y":
       return hasSelection ? "dismiss" : "ignore";
+    default:
+      return "ignore";
+  }
+}
+
+export function resolveCoordinatorDecisionKeyAction({
+  defaultPrevented,
+  key,
+  metaKey,
+  ctrlKey,
+  altKey,
+  shiftKey,
+  target,
+  hasOpenDialog,
+  hasOpenPopoverOrMenu = false,
+  hasSelection,
+  hasUndoableArchive,
+}: {
+  defaultPrevented: boolean;
+  key: string;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  target: EventTarget | null;
+  hasOpenDialog: boolean;
+  hasOpenPopoverOrMenu?: boolean;
+  hasSelection: boolean;
+  hasUndoableArchive: boolean;
+}): CoordinatorDecisionKeyAction {
+  if (defaultPrevented || altKey || isModifierOnlyKey(key)) return "ignore";
+  if (hasOpenDialog || hasOpenPopoverOrMenu) return "ignore";
+
+  // Cmd+Enter (Mac) / Ctrl+Enter triggers the selected card's primary action,
+  // including when focus is inside a field within that selected card.
+  if ((metaKey || ctrlKey) && !shiftKey && key === "Enter") {
+    return hasSelection ? "primary_action" : "ignore";
+  }
+
+  if (metaKey || ctrlKey) return "ignore";
+  if (isKeyboardShortcutTextInputTarget(target)) return "ignore";
+
+  if (key === "u" && !shiftKey && hasUndoableArchive) {
+    return "undo_archive";
+  }
+
+  switch (key) {
+    case "j":
+    case "ArrowDown":
+      return shiftKey ? "ignore" : "next";
+    case "k":
+    case "ArrowUp":
+      return shiftKey ? "ignore" : "previous";
+    case "Escape":
+      return hasSelection ? "clear_selection" : "ignore";
+    case "y":
+      return hasSelection && !shiftKey ? "archive" : "ignore";
+    case "Enter":
+      if (!hasSelection || shiftKey || isInteractiveEnterTarget(target)) return "ignore";
+      return "open_or_review";
+    case "o":
+      return hasSelection && !shiftKey ? "open_task" : "ignore";
+    case "m":
+      return hasSelection && !shiftKey ? "open_menu" : "ignore";
     default:
       return "ignore";
   }

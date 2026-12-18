@@ -1,4 +1,5 @@
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { isMacPlatform } from "@/lib/keyboardShortcuts";
 
 interface ShortcutEntry {
   keys: string[];
@@ -13,53 +14,62 @@ interface ShortcutSection {
   shortcuts: ShortcutEntry[];
 }
 
-const sections: ShortcutSection[] = [
-  {
-    title: "Inbox",
-    shortcuts: [
-      { keys: ["j"], label: "Move down" },
-      { keys: ["↓"], label: "Move down" },
-      { keys: ["k"], label: "Move up" },
-      { keys: ["↑"], label: "Move up" },
-      { keys: ["←"], label: "Collapse selected group" },
-      { keys: ["→"], label: "Expand selected group" },
-      { keys: ["Enter"], label: "Open selected item" },
-      { keys: ["a"], label: "Archive item" },
-      { keys: ["y"], label: "Archive item" },
-      { keys: ["r"], label: "Mark as read" },
-      { keys: ["U"], label: "Mark as unread" },
-    ],
-  },
-  {
-    title: "Task detail",
-    shortcuts: [
-      { keys: ["y"], label: "Quick-archive back to inbox" },
-      { keys: ["g", "i"], label: "Go to inbox" },
-      { keys: ["g", "c"], label: "Focus comment composer" },
-    ],
-  },
-  {
-    title: "Decisions",
-    shortcuts: [
-      { keys: ["j"], label: "Move down" },
-      { keys: ["↓"], label: "Move down" },
-      { keys: ["k"], label: "Move up" },
-      { keys: ["↑"], label: "Move up" },
-      { keys: ["Enter"], label: "Open or close selected decision" },
-      { keys: ["x"], label: "Dismiss selected decision" },
-    ],
-  },
-  {
-    title: "Global",
-    shortcuts: [
-      { keys: ["/"], label: "Search current page or quick search" },
-      { keys: ["c"], label: "New task" },
-      { keys: ["["], label: "Toggle sidebar" },
-      { keys: ["]"], label: "Toggle panel" },
-      { keys: ["?"], label: "Show keyboard shortcuts" },
-    ],
-  },
-];
+function buildSections(): ShortcutSection[] {
+  const modKey = isMacPlatform() ? "⌘" : "Ctrl";
+  return [
+    {
+      title: "Inbox",
+      shortcuts: [
+        { keys: ["j"], label: "Move down" },
+        { keys: ["↓"], label: "Move down" },
+        { keys: ["k"], label: "Move up" },
+        { keys: ["↑"], label: "Move up" },
+        { keys: ["←"], label: "Collapse selected group" },
+        { keys: ["→"], label: "Expand selected group" },
+        { keys: ["Enter"], label: "Open selected item" },
+        { keys: ["a"], label: "Archive item" },
+        { keys: ["y"], label: "Archive item" },
+        { keys: ["r"], label: "Mark as read" },
+        { keys: ["U"], label: "Mark as unread" },
+      ],
+    },
+    {
+      title: "Task detail",
+      shortcuts: [
+        { keys: ["y"], label: "Quick-archive back to inbox" },
+        { keys: ["g", "i"], label: "Go to inbox" },
+        { keys: ["g", "c"], label: "Focus comment composer" },
+      ],
+    },
+    {
+      title: "Decisions",
+      shortcuts: [
+        { keys: ["j"], label: "Move down" },
+        { keys: ["↓"], label: "Move down" },
+        { keys: ["k"], label: "Move up" },
+        { keys: ["↑"], label: "Move up" },
+        { keys: [modKey, "Enter"], label: "Run primary card action", combo: true },
+        { keys: ["Enter"], label: "Preview artifact or open decision" },
+        { keys: ["o"], label: "Open linked task" },
+        { keys: ["y"], label: "Archive selected card" },
+        { keys: ["u"], label: "Undo last archive" },
+        { keys: ["m"], label: "Open card actions menu" },
+        { keys: ["Esc"], label: "Clear selection" },
+        { keys: [modKey], label: "Hold to show button shortcut badges" },
+      ],
+    },
+    {
+      title: "Global",
+      shortcuts: [
+        { keys: ["/"], label: "Search current page or quick search" },
+        { keys: ["c"], label: "New task" },
+        { keys: ["["], label: "Toggle sidebar" },
+        { keys: ["]"], label: "Toggle panel" },
+        { keys: ["?"], label: "Show keyboard shortcuts" },
+      ],
+    },
+  ];
+}
 
 function KeyCap({ children }: { children: string }) {
   return (
@@ -70,9 +80,10 @@ function KeyCap({ children }: { children: string }) {
 }
 
 export function KeyboardShortcutsCheatsheetContent() {
+  const sections = buildSections();
   return (
     <>
-      <div className="divide-y divide-border border-t border-border">
+      <div className="max-h-(--sz-70vh) overflow-y-auto divide-y divide-border border-t border-border">
         {sections.map((section) => (
           <div key={section.title} className="px-5 py-3">
             <h3 className="mb-2 text-(length:--text-micro) font-semibold uppercase tracking-wider text-muted-foreground">

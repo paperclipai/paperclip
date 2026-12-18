@@ -24,7 +24,16 @@ import { queryKeys } from "@/lib/queryKeys";
 import { COORDINATOR_ASSIGNEE_PARAM, COORDINATOR_RECENT_DECISION_MS, DEFAULT_DECISION_HISTORY_SCOPE, coordinatorAssignee, coordinatorAssigneeNeedsEveryone, coordinatorAssigneeTarget, coordinatorAudienceKey, coordinatorCardDetail, coordinatorCardTitle, loadNeedsYouToolbar, needsYouToolbarStorageKey, openingCoordinatorAssignee, recentDecisionReceipts, saveNeedsYouToolbar, type CoordinatorAssignee, type NeedsYouGroup, type NeedsYouToolbar } from "@/lib/coordinator-attention";
 import { attentionDetailLine, isInlineResolvable } from "@/lib/attention";
 import { ATTENTION_VIEW_PARAM, EMPTY_ATTENTION_VIEW_COUNTS, attentionAudienceLineNamesResponders, parseAttentionView } from "@/lib/attention-views";
-import { splitArchivedAttentionItems, splitStaleAttentionItems } from "@/lib/attention-close";
+import { splitArchivedAttentionItems, splitStaleAttentionItems, attentionCloseModes } from "@/lib/attention-close";
+import { useCommandKeyHeld } from "@/hooks/useKeyboardShortcuts";
+import {
+  findDecisionCardPrimaryAction,
+  hasBlockingShortcutDialog,
+  hasOpenShortcutPopoverOrMenu,
+  isKeyboardShortcutTextInputTarget,
+  isMacPlatform,
+  resolveCoordinatorDecisionKeyAction,
+} from "@/lib/keyboardShortcuts";
 import { attentionObligationEvidence, foldAttentionObligations, inboxCardMatchesFilters, inboxProjectOptions } from "@/lib/attention-obligations";
 import { buildCompanyUserLabelMap, buildCompanyUserProfileMap } from "@/lib/company-members";
 import { AttentionCloseMenu, AttentionForOtherGate, AttentionHiddenChip, AttentionSnoozedGroup, AttentionStaleChip, AttentionStaleGroup } from "@/components/AttentionCloseMenu";
@@ -166,7 +175,15 @@ export function CoordinatorNeedsYou() {
   // Snoozed group starts open (PAP-749 plan §3).
   const [staleOpen, setStaleOpen] = useState(false);
   const [snoozedOpen, setSnoozedOpen] = useState(true);
-  useEffect(() => { setSettling([]); setSavedIds(new Map()); setStaleOpen(false); setSnoozedOpen(true); }, [selectedCompanyId, userId, view, folder]);
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
+  const selectedIndexRef = useRef(-1);
+  const scrollSelectionRef = useRef(false);
+  const [lastArchivedItem, setLastArchivedItem] = useState<AttentionItem | null>(null);
+  useEffect(() => {
+    setSettling([]); setSavedIds(new Map()); setStaleOpen(false); setSnoozedOpen(true);
+    setSelectedCardId(null); selectedIndexRef.current = -1; setLastArchivedItem(null);
+  }, [selectedCompanyId, userId, view, folder]);
   useEffect(() => { setWaitingFilters({ agentId: "", projectId: "" }); }, [selectedCompanyId, userId, folder]);
   const archivedView = view === "archived";
   const [renderLimit, setRenderLimit] = useState(40);
@@ -299,6 +316,41 @@ export function CoordinatorNeedsYou() {
     // By type, decisions come before problems (Paper "A · Compact cards").
     return groupBy === "type" ? [...result].sort(([a], [b]) => (a === "decisions" ? 0 : 1) - (b === "decisions" ? 0 : 1)) : [...result];
   }, [currentItems, groupBy, renderLimit]);
+  const keyboardItems = useMemo(() => {
+    const list = groups.flatMap(([, items]) => items);
+    if (staleOpen) list.push(...staleItems);
+    if (snoozedOpen) list.push(...snoozedItems);
+    return list;
+  }, [groups, staleOpen, staleItems, snoozedOpen, snoozedItems]);
+  const isMac = useMemo(() => isMacPlatform(), []);
+  const cmdHeld = useCommandKeyHeld(!historyOpen && selectedCardId !== null);
+  useEffect(() => {
+    if (!selectedCardId) {
+      selectedIndexRef.current = -1;
+      return;
+    }
+    const idx = keyboardItems.findIndex((item) => item.id === selectedCardId);
+    if (idx >= 0) {
+      selectedIndexRef.current = idx;
+      return;
+    }
+    if (keyboardItems.length === 0) {
+      selectedIndexRef.current = -1;
+      setSelectedCardId(null);
+      return;
+    }
+    const nextIndex = selectedIndexRef.current >= 0
+      ? Math.min(selectedIndexRef.current, keyboardItems.length - 1)
+      : 0;
+    setSelectedCardId(keyboardItems[nextIndex]?.id ?? null);
+  }, [keyboardItems, selectedCardId]);
+  useEffect(() => {
+    if (!selectedCardId || !scrollSelectionRef.current) return;
+    scrollSelectionRef.current = false;
+    const cards = sectionRef.current?.querySelectorAll<HTMLElement>("[data-attention-card]");
+    const el = cards ? Array.from(cards).find((node) => node.dataset.attentionCard === selectedCardId) : null;
+    el?.scrollIntoView?.({ block: "nearest", behavior: reducedMotion ? "auto" : "smooth" });
+  }, [selectedCardId, reducedMotion]);
   useEffect(() => {
     if (!deepLinkDecisionId || !selectedCompanyId || feed.isPlaceholderData) return;
     if (!pendingItems.some(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId)) {
@@ -314,6 +366,8 @@ export function CoordinatorNeedsYou() {
     if (index >= renderLimit) { setRenderLimit(Math.ceil((index + 1) / 40) * 40); return; }
     const card = document.getElementById(`coordinator-decision-${deepLinkDecisionId}`);
     if (!card) return;
+    const target = pendingItems.find(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId);
+    if (target) setSelectedCardId(target.id);
     card.focus({ preventScroll: true });
     card.scrollIntoView({ block: "center", behavior: reducedMotion ? "auto" : "smooth" });
     setSearchParams(current => { const next = new URLSearchParams(current); next.delete("decisionId"); return next; }, { replace: true });
@@ -407,6 +461,165 @@ export function CoordinatorNeedsYou() {
     });
     void feed.refetch();
   };
+  const archiveCard = useCallback((entry: AttentionItem) => {
+    setLastArchivedItem(entry);
+    closeActions.close({ item: entry, mode: "archive" });
+  }, [closeActions.close]);
+  const kbRef = useRef({
+    keyboardItems,
+    selectedCardId,
+    archivedView,
+    lastArchivedItem,
+    closingItemId: closeActions.closingItemId,
+    reviewPanelOpen,
+    panelVisible,
+    isMobile,
+    activeReviewTabId: reviewTabs.activeTabId,
+    archiveCard,
+    restoreCard: closeActions.restore,
+    showReview,
+    closeReviewTab,
+    navigate,
+  });
+  kbRef.current = {
+    keyboardItems,
+    selectedCardId,
+    archivedView,
+    lastArchivedItem,
+    closingItemId: closeActions.closingItemId,
+    reviewPanelOpen,
+    panelVisible,
+    isMobile,
+    activeReviewTabId: reviewTabs.activeTabId,
+    archiveCard,
+    restoreCard: closeActions.restore,
+    showReview,
+    closeReviewTab,
+    navigate,
+  };
+  useEffect(() => {
+    if (historyOpen) return;
+    const findCardElement = (cardId: string): HTMLElement | null => {
+      const cards = sectionRef.current?.querySelectorAll<HTMLElement>("[data-attention-card]");
+      return cards ? Array.from(cards).find((node) => node.dataset.attentionCard === cardId) ?? null : null;
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const st = kbRef.current;
+      const action = resolveCoordinatorDecisionKeyAction({
+        defaultPrevented: event.defaultPrevented,
+        key: event.key,
+        metaKey: event.metaKey,
+        ctrlKey: event.ctrlKey,
+        altKey: event.altKey,
+        shiftKey: event.shiftKey,
+        target: event.target,
+        hasOpenDialog: hasBlockingShortcutDialog(document),
+        hasOpenPopoverOrMenu: hasOpenShortcutPopoverOrMenu(document),
+        hasSelection: st.selectedCardId !== null,
+        hasUndoableArchive: st.lastArchivedItem !== null,
+      });
+      if (action === "ignore") return;
+
+      if (action === "undo_archive") {
+        if (!st.lastArchivedItem) return;
+        event.preventDefault();
+        const itemToRestore = st.lastArchivedItem;
+        setLastArchivedItem(null);
+        void st.restoreCard(itemToRestore);
+        return;
+      }
+
+      if (action === "clear_selection") {
+        event.preventDefault();
+        setSelectedCardId(null);
+        return;
+      }
+
+      if (st.keyboardItems.length === 0) return;
+
+      if (action === "next" || action === "previous") {
+        event.preventDefault();
+        const currentIndex = st.selectedCardId
+          ? st.keyboardItems.findIndex((item) => item.id === st.selectedCardId)
+          : -1;
+        const offset = action === "next" ? 1 : -1;
+        const nextIndex = currentIndex < 0
+          ? action === "next"
+            ? 0
+            : st.keyboardItems.length - 1
+          : (currentIndex + offset + st.keyboardItems.length) % st.keyboardItems.length;
+        scrollSelectionRef.current = true;
+        setSelectedCardId(st.keyboardItems[nextIndex]?.id ?? null);
+        return;
+      }
+
+      const selectedItem = st.selectedCardId
+        ? st.keyboardItems.find((item) => item.id === st.selectedCardId) ?? null
+        : null;
+      if (!selectedItem) return;
+
+      if (action === "archive") {
+        if (st.archivedView || st.closingItemId === selectedItem.id) return;
+        if (!attentionCloseModes(selectedItem).includes("archive")) return;
+        event.preventDefault();
+        st.archiveCard(selectedItem);
+        return;
+      }
+
+      if (action === "primary_action") {
+        const cardEl = findCardElement(selectedItem.id);
+        if (!cardEl) return;
+        if (isKeyboardShortcutTextInputTarget(event.target) && !cardEl.contains(event.target as Node)) {
+          return;
+        }
+        const primaryEl = findDecisionCardPrimaryAction(cardEl);
+        if (!primaryEl) return;
+        event.preventDefault();
+        primaryEl.click();
+        return;
+      }
+
+      if (action === "open_or_review") {
+        const artifact = needsYouArtifact(selectedItem);
+        if (artifact) {
+          event.preventDefault();
+          const tabId = needsYouReviewTabId(selectedItem);
+          const panelOpen = st.reviewPanelOpen && (st.isMobile || st.panelVisible);
+          if (panelOpen && st.activeReviewTabId === tabId) {
+            st.closeReviewTab(tabId);
+          } else {
+            st.showReview(selectedItem);
+          }
+          return;
+        }
+        const href = needsYouTaskRef(selectedItem)?.href ?? selectedItem.subject.href;
+        if (href) {
+          event.preventDefault();
+          st.navigate(href);
+        }
+        return;
+      }
+
+      if (action === "open_task") {
+        const href = needsYouTaskRef(selectedItem)?.href ?? selectedItem.subject.href;
+        if (!href) return;
+        event.preventDefault();
+        st.navigate(href);
+        return;
+      }
+
+      if (action === "open_menu") {
+        const cardEl = findCardElement(selectedItem.id);
+        const trigger = cardEl?.querySelector<HTMLButtonElement>("[data-attention-close-trigger]");
+        if (!trigger || trigger.disabled) return;
+        event.preventDefault();
+        trigger.focus();
+        trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [historyOpen]);
   const duration = typeof document === "undefined" ? 0 : parseCssTimeMs(getComputedStyle(document.documentElement).getPropertyValue("--motion-duration-base")) / 1_000;
   const renderCard = (item: AttentionItem) => {
     const issueId = item.relatedIssue?.id ?? String(item.subject.metadata?.issueId ?? "");
@@ -440,6 +653,7 @@ export function CoordinatorNeedsYou() {
         : taskRef?.href ?? item.subject.href ?? undefined;
     // The artifact opens beside the card from the first row of its context panel (IA5).
     const artifactRow = artifact && artifact.kind !== "approval" ? <NeedsYouPanelRow
+      artifactRow
       icon={artifact.kind === "images" ? <ImageIcon /> : <FileText />}
       title={artifact.kind === "document" && !artifact.title ? (artifact.key === "plan" ? "Plan" : documentKeyLabel(artifact.key)) : needsYouArtifactLabel(artifact)}
       meta={isMobile ? (reviewingOwn ? "Showing details" : "View details") : (reviewingOwn ? "Open in sidebar · Showing" : "Open in sidebar")}
@@ -480,7 +694,7 @@ export function CoordinatorNeedsYou() {
         <AttentionCloseMenu className={isMobile ? "size-11 -me-2 text-muted-foreground" : undefined} item={item} currentUserId={userId} userLabelMap={userLabelMap} userProfileMap={userProfileMap}
           busy={closeActions.closingItemId === item.id || closeActions.transferringItemId === item.id}
           onWithdraw={(entry, reason) => closeActions.close({ item: entry, mode: "withdraw", reason })}
-          onArchive={entry => closeActions.close({ item: entry, mode: "archive" })}
+          onArchive={archiveCard}
           onSnooze={(entry, until) => closeActions.close({ item: entry, mode: "snooze", until })}
           onTransfer={(entry, target) => closeActions.transfer({ item: entry, userId: target })}
           onRestore={archivedView || item.dismissal?.isActive ? entry => void closeActions.restore(entry) : undefined} />
@@ -490,8 +704,10 @@ export function CoordinatorNeedsYou() {
     <CoordinatorTaskMotion eventId={`decision:${selectedCompanyId}:${userId}:${id}`} phase={phase} createdAt={item.activityAt} className="coordinator-decision-motion"
       onSettled={() => setSettling(current => current.filter(entry => `${entry.sourceKind}:${entry.subject.id}` !== id))}>
     {receipt ? <Receipt item={receipt} userLabelMap={userLabelMap} /> : <article onClickCapture={openMentionedDocument}
+      onMouseDownCapture={() => setSelectedCardId(item.id)}
       className="coordinator-decision-card space-y-3"
-      data-attention-card={item.id} data-card-type={type} data-card-kind={needsYouSection(item) === "problems" ? "problem" : "decision"} data-reviewing={reviewing || undefined}>
+      data-attention-card={item.id} data-card-type={type} data-card-kind={needsYouSection(item) === "problems" ? "problem" : "decision"} data-reviewing={reviewing || undefined}
+      data-keyboard-selected={selectedCardId === item.id ? "true" : undefined}>
       <div className={cn("flex", isMobile ? "flex-col" : "flex-wrap items-center justify-between gap-3")}>
         {isMobile ? [ownershipContext, requestContext] : [requestContext, ownershipContext]}
       </div>
@@ -562,7 +778,9 @@ export function CoordinatorNeedsYou() {
     ? needsYouTabArtifact(mobileActiveItem, mobileActiveTab.payload)
     : null;
 
-  return <LayoutGroup id="coordinator-decisions"><section className="coordinator-needs-you w-full space-y-6" aria-label="Inbox">
+  return <LayoutGroup id="coordinator-decisions"><section ref={sectionRef} className="coordinator-needs-you w-full space-y-6" aria-label="Inbox"
+    data-shortcut-hints={cmdHeld ? "cmd" : undefined}
+    data-shortcut-platform={isMac ? "mac" : "other"}>
     {archivedView ? <div className="flex items-center gap-2"><Button asChild variant="ghost" size="icon-sm"><Link to={viewHref(null)} replace aria-label="Back to Needs You"><ArrowLeft className="size-4" /></Link></Button><h1 className="text-2xl font-medium">Archived</h1></div> : null}
     <div data-canonical-toolbar="inbox" className="design-page-toolbar" role="toolbar" aria-label="Decisions controls">
       <ToolbarSearch query={query} onQueryChange={setQuery} label="Search decisions" placeholder="Search…" />
