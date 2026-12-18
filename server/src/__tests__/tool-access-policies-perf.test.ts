@@ -29,6 +29,7 @@ vi.mock("../services/connection-management.js", async () => {
 });
 
 import { toolAccessRoutes } from "../routes/tool-access.js";
+import { filterConnectionManagementPolicies } from "../routes/connection-management-authz.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -314,8 +315,92 @@ describe("GET /api/companies/:companyId/tools/policies performance and authz", (
     ]);
     expect(queryCounts.get(toolConnections)).toBe(1);
     expect(queryCounts.get(toolCatalogEntries)).toBe(1);
-    expect(checkedResources).not.toContain("root");
+    expect(checkedResources.filter((entry) => entry === "root")).toHaveLength(1);
     expect(maxInFlight).toBeGreaterThan(1);
     expect(maxInFlight).toBeLessThanOrEqual(4);
+  });
+
+  it("hides root-only policies when a target-scoped agent queries with ?agent=<targetId>", async () => {
+    const allowedTargetAgentId = "dddddddd-dddd-4ddd-8ddd-ddddddddddd1";
+    const rootOnlyPolicy = makePolicyRow("11111111-1111-4111-8111-111111111110", 100, {});
+
+    mockAuthorize.mockImplementation(async (actor, action, resource, options?: { targetAgentIds?: string[] }) => {
+      if (!options?.targetAgentIds?.includes(allowedTargetAgentId)) {
+        throw forbidden("Scoped grant does not cover unscoped root");
+      }
+      return {
+        actor,
+        responsibleUserId: "user-1",
+        resource,
+        workContext: { runId: null, issueId: null, projectId: null },
+        decision: { allowed: true, reason: "allowed" },
+        audit: { authorization: { action, operation: resource.operation, reason: "allowed" } },
+        reauthorize: async () => undefined,
+      };
+    });
+
+    mockCapability.mockImplementation(async (_actor, _action, resource: { targetAgentId?: string }) => ({
+      allowed: resource.targetAgentId === allowedTargetAgentId,
+      reason: resource.targetAgentId === allowedTargetAgentId ? "allowed" : "denied",
+      operation: "GET /companies/:companyId/tools/policies",
+    }));
+
+    const { db } = makeMockDb(
+      new Map<unknown, () => Promise<unknown[]> | unknown[]>([
+        [toolPolicies, () => [rootOnlyPolicy]],
+      ]),
+    );
+
+    const dbWithMemberships = {
+      ...db,
+      select: () => ({
+        from: (table: unknown) => {
+          if (table !== toolPolicies) {
+            const rows = [
+              { principalType: "agent", principalId: "agent-1" },
+              { principalType: "user", principalId: "user-1" },
+            ];
+            const builder: Record<string, unknown> = {
+              where: () => builder,
+              then: (onFulfilled?: (v: unknown[]) => unknown, onRejected?: (e: unknown) => unknown) =>
+                Promise.resolve(rows).then(onFulfilled, onRejected),
+            };
+            return builder;
+          }
+          return (db.select as () => { from: (t: unknown) => unknown })().from(table);
+        },
+      }),
+    } as unknown as Db;
+
+    const app = createApp(dbWithMemberships, {
+      type: "agent",
+      agentId: "agent-1",
+      companyId: "company-1",
+      onBehalfOfUserId: "user-1",
+      onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "operator", status: "active" }],
+      source: "agent_key",
+    });
+
+    const res = await request(app).get(`/api/companies/company-1/tools/policies?agent=${allowedTargetAgentId}`);
+    expect(res.status).toBe(200);
+    expect(res.body.policies).toEqual([]);
+  });
+
+  it("throws 403 from filterConnectionManagementPolicies when an agent has no context even if rows is empty", async () => {
+    const { db } = makeMockDb(new Map());
+    const fakeReq = {
+      actor: {
+        type: "agent",
+        agentId: "agent-1",
+        companyId: "company-1",
+        onBehalfOfUserId: "user-1",
+        source: "agent_key",
+      },
+      query: {},
+    } as unknown as express.Request;
+
+    await expect(filterConnectionManagementPolicies(db, fakeReq, [])).rejects.toMatchObject({
+      status: 403,
+    });
   });
 });

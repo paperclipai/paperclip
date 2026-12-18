@@ -8,6 +8,7 @@ import { type Db, toolConnections, toolApplications, toolProfiles, toolProfileEn
 import { badRequest, forbidden, notFound, HttpError } from "../errors.js";
 import { assertAuthenticated, assertCompanyAccess, hasCompanyAccess, getActorInfo } from "./authz.js";
 import { connectionManagementService, responsibleConnectionUser, type ConnectionManagementContext } from "../services/connection-management.js";
+import { createConcurrencyLimiter } from "../services/attention-summary-enrichment.js";
 import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import type { ConnectionManagementAction, ConnectionManagementResource } from "../services/connection-management-policy.js";
 
@@ -476,46 +477,6 @@ export async function filterConnectionManagementRows<T>(db: Db, req: Request, ac
 
 const POLICY_CAPABILITY_CONCURRENCY = 4;
 
-function createConcurrencyLimiter(limit: number) {
-  let active = 0;
-  const queue: Array<() => void> = [];
-  const release = () => {
-    active -= 1;
-    queue.shift()?.();
-  };
-  return async <T>(task: () => Promise<T>): Promise<T> => {
-    if (active >= limit) {
-      await new Promise<void>((resolve) => queue.push(resolve));
-    }
-    active += 1;
-    try {
-      return await task();
-    } finally {
-      release();
-    }
-  };
-}
-
-async function runWithConcurrency<T, R>(
-  items: readonly T[],
-  limit: number,
-  worker: (item: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let nextIndex = 0;
-  const workerCount = Math.min(limit, items.length);
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextIndex < items.length) {
-        const current = nextIndex;
-        nextIndex += 1;
-        results[current] = await worker(items[current]!, current);
-      }
-    }),
-  );
-  return results;
-}
-
 export async function authorizeAndLoadConnectionRead<T>(
   guard: RequestHandler,
   req: Request,
@@ -541,7 +502,10 @@ export async function authorizeAndLoadConnectionRead<T>(
       reject(error);
     }
   });
-  const [guardResult, loadResult] = await Promise.allSettled([guardPromise, load()]);
+  const [guardResult, loadResult] = await Promise.allSettled([
+    guardPromise,
+    Promise.resolve().then(load),
+  ]);
   if (guardResult.status === "rejected") throw guardResult.reason;
   if (loadResult.status === "rejected") throw loadResult.reason;
   return loadResult.value;
@@ -549,9 +513,10 @@ export async function authorizeAndLoadConnectionRead<T>(
 
 /** Policies may name several private resources; omit the entire rule if any is hidden. */
 export async function filterConnectionManagementPolicies<T extends { selectors: Record<string, unknown> }>(db: Db, req: Request, rows: T[]): Promise<T[]> {
-  if (req.actor.type !== "agent" || rows.length === 0) return rows;
+  if (req.actor.type !== "agent") return rows;
   const context = connectionRequestContext(req);
   if (!context) throw forbidden("Connection management authority is required");
+  if (rows.length === 0) return rows;
   const ids = (selectors: Record<string, unknown>, key: string) =>
     [selectors[key], ...(Array.isArray(selectors[`${key}s`]) ? selectors[`${key}s`] as unknown[] : [])]
       .filter((id): id is string => typeof id === "string");
@@ -588,7 +553,8 @@ export async function filterConnectionManagementPolicies<T extends { selectors: 
     list.push({ connectionId: row.connectionId });
     connectionsByCatalogId.set(key, list);
   }
-  const rowResources = rows.map((row) => {
+  const uniqueResources = new Map<string, Partial<ConnectionManagementResource>>();
+  const rowKeys = rows.map((row) => {
     const resources: Partial<ConnectionManagementResource>[] = [{}];
     for (const key of ["connectionId", "profileId", "gatewayId", "projectId", "issueId", "routineId"] as const) {
       for (const id of ids(row.selectors, key)) resources.push({ [key]: id });
@@ -602,43 +568,31 @@ export async function filterConnectionManagementPolicies<T extends { selectors: 
       const linked = connectionsByCatalogId.get(catalogEntryId.toLowerCase());
       if (linked) resources.push(...linked);
     }
-    const deduped = new Map<string, Partial<ConnectionManagementResource>>();
+    const keys = new Set<string>();
     for (const resource of resources) {
       const key = JSON.stringify(Object.entries(resource).sort(([a], [b]) => a.localeCompare(b)));
-      if (!deduped.has(key)) deduped.set(key, resource);
+      keys.add(key);
+      if (!uniqueResources.has(key)) uniqueResources.set(key, resource);
     }
-    return [...deduped.entries()];
+    return [...keys];
   });
   const service = connectionManagementService(db);
-  const decisions = new Map<string, Promise<boolean>>();
-  if (
-    req.query.agentId === undefined &&
-    context.decision.allowed &&
-    context.audit.authorization?.action === "connections:profiles" &&
-    context.resource.readOnly === true
-  ) {
-    decisions.set("[]", Promise.resolve(true));
-  }
   const limitCapability = createConcurrencyLimiter(POLICY_CAPABILITY_CONCURRENCY);
-  const checkResource = (key: string, resource: Partial<ConnectionManagementResource>) => {
-    let pending = decisions.get(key);
-    if (!pending) {
-      pending = limitCapability(async () =>
-        (await service.capability(req.actor, "connections:profiles", { ...context.resource, ...resource }, { mutation: false, readContext: context })).allowed,
-      );
-      decisions.set(key, pending);
-    }
-    return pending;
-  };
-  const allowedFlags = await withFreshAuthorizationReads(() =>
-    runWithConcurrency(rowResources, POLICY_CAPABILITY_CONCURRENCY, async (entries) => {
-      for (let index = 0; index < entries.length; index += POLICY_CAPABILITY_CONCURRENCY) {
-        const batch = entries.slice(index, index + POLICY_CAPABILITY_CONCURRENCY);
-        const batchResults = await Promise.all(batch.map(([key, resource]) => checkResource(key, resource)));
-        if (batchResults.some((allowed) => !allowed)) return false;
-      }
-      return true;
-    }),
+  const allowedEntries = await withFreshAuthorizationReads(() =>
+    Promise.all(
+      [...uniqueResources.entries()].map(([key, resource]) =>
+        limitCapability(async () => [
+          key,
+          (await service.capability(
+            req.actor,
+            "connections:profiles",
+            { ...context.resource, ...resource },
+            { mutation: false, readContext: context },
+          )).allowed,
+        ] as const),
+      ),
+    ),
   );
-  return rows.filter((_, index) => allowedFlags[index]);
+  const allowedByKey = new Map(allowedEntries);
+  return rows.filter((_, index) => rowKeys[index]!.every((key) => allowedByKey.get(key) === true));
 }
