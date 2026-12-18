@@ -765,7 +765,7 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
     expect(maxActiveStatements).toBeLessThanOrEqual(ATTENTION_READ_CONCURRENCY);
   });
 
-  it("skips company agent and pending/revision approval queries when all lanes are empty", async () => {
+  it("skips company agent queries when all lanes are empty and skips pending/revision approvals when includeAllSources is false", async () => {
     let agentsQueryStarted = false;
     let approvalsQueryStarted = false;
 
@@ -803,8 +803,8 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       countsOnly: true,
       includeQueues: false,
       includeApprovals: true,
-      includeAllSources: true,
-      includeJoins: true,
+      includeAllSources: false,
+      includeJoins: false,
       openDecisionLimit: 50,
     });
 
@@ -812,9 +812,11 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
     expect(approvalsQueryStarted).toBe(false);
   });
 
-  it("keeps company-wide approval scope when reviews resolve before blocked roots", async () => {
+  it("starts company pending/revision approvals eagerly in Wave 1 before blocked roots or reviews resolve", async () => {
     const blockedGate = deferred<Array<Record<string, unknown>>>();
+    const idleChatGate = deferred<readonly string[]>();
     mocks.loadBlockedAttentionRootsFast.mockReturnValue(blockedGate.promise);
+    mocks.loadIdleExternalChatIssueIds.mockReturnValue(idleChatGate.promise);
 
     const reviewRow = {
       id: "00000000-0000-4000-8000-000000000101",
@@ -841,7 +843,7 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       status: "pending",
       createdAt: new Date("2026-12-01T00:00:00Z"),
     };
-    let approvalsStartedBeforeBlocked = false;
+    let approvalsStartedInWave1 = false;
     let approvalCalls = 0;
 
     const readDb = {
@@ -851,7 +853,7 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
           rows = [reviewRow];
         } else if (fields && "approvalId" in fields && "issueId" in fields && "status" in fields) {
           approvalCalls += 1;
-          approvalsStartedBeforeBlocked = true;
+          approvalsStartedInWave1 = true;
           rows = [blockedApprovalRow];
         }
         const promise = Promise.resolve(rows);
@@ -887,8 +889,10 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
     });
 
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(approvalsStartedBeforeBlocked).toBe(false);
+    expect(approvalsStartedInWave1).toBe(true);
+    expect(approvalCalls).toBe(1);
 
+    idleChatGate.resolve([]);
     blockedGate.resolve([
       {
         id: "00000000-0000-4000-8000-000000000202",
@@ -918,5 +922,61 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
         createdAt: blockedApprovalRow.createdAt,
       },
     ]);
+  });
+
+  it("does not emit unhandledRejection if Wave-1 pending/revision approvals reject after a sibling Wave-1 lane rejects", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const approvalsGate = deferred<unknown[]>();
+      mocks.loadBlockedAttentionRootsFast.mockRejectedValue(new Error("blocked lane boom"));
+
+      const readDb = {
+        select: (fields?: Record<string, unknown>) => {
+          const promise = fields && "approvalId" in fields && "issueId" in fields && "status" in fields
+            ? approvalsGate.promise
+            : Promise.resolve([]);
+          const builder: Record<string, unknown> = {
+            from: () => builder,
+            innerJoin: () => builder,
+            leftJoin: () => builder,
+            where: () => builder,
+            orderBy: () => builder,
+            limit: () => builder,
+            then: promise.then.bind(promise),
+            catch: promise.catch.bind(promise),
+            finally: promise.finally.bind(promise),
+          };
+          return builder;
+        },
+        selectDistinct: () => createFakeReadDb().selectDistinct(),
+      } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+
+      await expect(
+        loadAttentionSourceLanes({
+          readDb,
+          companyId: "company-1",
+          readCondition: sql`true`,
+          dismissals: new Map(),
+          timing: createAttentionReadTiming(),
+          summaryOnly: true,
+          countsOnly: true,
+          includeQueues: false,
+          includeApprovals: true,
+          includeAllSources: true,
+          includeJoins: false,
+          openDecisionLimit: 50,
+        }),
+      ).rejects.toThrow("blocked lane boom");
+
+      approvalsGate.reject(new Error("approvals wave-1 boom"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });
