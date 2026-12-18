@@ -100,6 +100,7 @@ export async function pumpNotifications(state: CodexSessionState): Promise<void>
 
 const NOTIFICATION_TRANSPORT_CAUSE_LIMIT = 1_000;
 const MAX_DESCENDANT_THREAD_IDS = 4_096;
+const MAX_DESCENDANT_CHILD_TURNS = 8_192;
 
 function rememberCodexDescendantThreads(
   state: CodexSessionState,
@@ -111,7 +112,19 @@ function rememberCodexDescendantThreads(
   if (threadId !== state.opened.threadId) return;
   if (method !== "item/started" && method !== "item/completed") return;
   const ownerTurnId = turnId || state.activeTurnId || "";
-  const addDescendant = (id: unknown) => {
+  const setThreadOwner = (id: string, overwrite: boolean) => {
+    if (!ownerTurnId) return;
+    if (
+      overwrite
+        ? (state.descendantOwnerTurnByThread.has(id) ||
+            state.descendantOwnerTurnByThread.size < MAX_DESCENDANT_THREAD_IDS)
+        : (!state.descendantOwnerTurnByThread.has(id) &&
+            state.descendantOwnerTurnByThread.size < MAX_DESCENDANT_THREAD_IDS)
+    ) {
+      state.descendantOwnerTurnByThread.set(id, ownerTurnId);
+    }
+  };
+  const addDescendant = (id: unknown, overwriteOwner: boolean) => {
     if (
       typeof id !== "string" ||
       id.length === 0 ||
@@ -124,30 +137,60 @@ function rememberCodexDescendantThreads(
       if (state.descendantThreadIds.size >= MAX_DESCENDANT_THREAD_IDS) return;
       state.descendantThreadIds.add(id);
     }
-    if (
-      ownerTurnId &&
-      !state.descendantOwnerTurnByThread.has(id) &&
-      state.descendantOwnerTurnByThread.size < MAX_DESCENDANT_THREAD_IDS
-    ) {
-      state.descendantOwnerTurnByThread.set(id, ownerTurnId);
-    }
+    setThreadOwner(id, overwriteOwner);
   };
   if (item.type === "subAgentActivity") {
-    addDescendant(item.agentThreadId);
+    const kind = text(item.kind);
+    addDescendant(item.agentThreadId, kind === "started" || kind === "running");
     return;
   }
   if (
-    method === "item/completed" &&
     item.type === "collabAgentToolCall" &&
-    item.tool === "spawnAgent" &&
-    item.status === "completed" &&
-    item.senderThreadId === state.opened.threadId &&
-    Array.isArray(item.receiverThreadIds)
+    Array.isArray(item.receiverThreadIds) &&
+    (item.senderThreadId === undefined || item.senderThreadId === state.opened.threadId)
   ) {
-    for (const id of item.receiverThreadIds) {
-      addDescendant(id);
+    const tool = text(item.tool);
+    if (
+      method === "item/completed" &&
+      tool === "spawnAgent" &&
+      item.status === "completed" &&
+      item.senderThreadId === state.opened.threadId
+    ) {
+      for (const id of item.receiverThreadIds) {
+        addDescendant(id, true);
+      }
+      return;
+    }
+    if (tool === "sendInput" || tool === "resumeAgent") {
+      for (const id of item.receiverThreadIds) {
+        if (typeof id === "string" && state.descendantThreadIds.has(id)) {
+          setThreadOwner(id, true);
+        }
+      }
     }
   }
+}
+
+function resolveDescendantOwnerTurn(
+  state: CodexSessionState,
+  childThreadId: string | null,
+  childTurnId: string | null,
+): string | undefined {
+  if (!childThreadId) return state.activeTurnId ?? undefined;
+  const childTurnKey = childTurnId ? `${childThreadId}:${childTurnId}` : null;
+  if (childTurnKey) {
+    const bound = state.descendantOwnerTurnByChildTurn.get(childTurnKey);
+    if (bound !== undefined) return bound;
+  }
+  const owner = state.descendantOwnerTurnByThread.get(childThreadId) ?? state.activeTurnId ?? undefined;
+  if (
+    childTurnKey &&
+    owner &&
+    state.descendantOwnerTurnByChildTurn.size < MAX_DESCENDANT_CHILD_TURNS
+  ) {
+    state.descendantOwnerTurnByChildTurn.set(childTurnKey, owner);
+  }
+  return owner;
 }
 
 function notificationTransportFailureMessage(error: unknown): string {
@@ -294,12 +337,14 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
       if (identity.classification === "descendant") {
         // Expected descendant progress does not consume the identity diagnostic
         // budget; forward bounded child tools, progress, and results instead.
-        // Bind each child's events to the root turn that spawned it so delayed
-        // child completions never leak into a later turn.
-        const ownerTurnId = identity.threadId
-          ? state.descendantOwnerTurnByThread.get(identity.threadId)
-          : undefined;
-        const targetTurnId = ownerTurnId ?? state.activeTurnId ?? undefined;
+        // Bind each child turn to the root turn that spawned or continued it so
+        // delayed events from earlier work stay on their original turn while
+        // follow-up sendInput/resumeAgent turns reach the active turn.
+        const targetTurnId = resolveDescendantOwnerTurn(
+          state,
+          identity.threadId,
+          identity.turnId,
+        );
         for (const canonical of canonicalProviderEventsFromCodexDescendant(
           notification.method,
           notification.params,

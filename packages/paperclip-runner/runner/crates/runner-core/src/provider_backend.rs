@@ -832,35 +832,42 @@ fn normalize_provider_notification(
     if method != "paperclip/runResult" {
         if let Some(active_turn) = state.active_provider_turn_id.as_deref() {
             let item = &params["item"];
-            if item["type"] == "subAgentActivity" {
-                if let Some(child_id) = item["agentThreadId"]
-                    .as_str()
-                    .filter(|id| !id.is_empty() && id.len() <= 240)
-                {
-                    if state.descendant_owner_turns.len()
-                        < crate::codex_provider::MAX_DESCENDANT_THREAD_IDS
+            let mut set_owner = |child_id: &str, overwrite: bool| {
+                if child_id.is_empty() || child_id.len() > 240 {
+                    return;
+                }
+                if overwrite {
+                    if state.descendant_owner_turns.contains_key(child_id)
+                        || state.descendant_owner_turns.len()
+                            < crate::codex_provider::MAX_DESCENDANT_THREAD_IDS
                     {
                         state
                             .descendant_owner_turns
-                            .entry(child_id.to_owned())
-                            .or_insert_with(|| active_turn.to_owned());
+                            .insert(child_id.to_owned(), active_turn.to_owned());
                     }
+                } else if state.descendant_owner_turns.len()
+                    < crate::codex_provider::MAX_DESCENDANT_THREAD_IDS
+                {
+                    state
+                        .descendant_owner_turns
+                        .entry(child_id.to_owned())
+                        .or_insert_with(|| active_turn.to_owned());
+                }
+            };
+            if item["type"] == "subAgentActivity" {
+                let overwrite = matches!(item["kind"].as_str(), Some("started" | "running"));
+                if let Some(child_id) = item["agentThreadId"].as_str() {
+                    set_owner(child_id, overwrite);
                 }
             } else if item["type"] == "collabAgentToolCall" {
+                let overwrite = matches!(
+                    item["tool"].as_str(),
+                    Some("spawnAgent" | "sendInput" | "resumeAgent")
+                );
                 if let Some(receivers) = item["receiverThreadIds"].as_array() {
                     for receiver in receivers {
-                        if let Some(child_id) = receiver
-                            .as_str()
-                            .filter(|id| !id.is_empty() && id.len() <= 240)
-                        {
-                            if state.descendant_owner_turns.len()
-                                < crate::codex_provider::MAX_DESCENDANT_THREAD_IDS
-                            {
-                                state
-                                    .descendant_owner_turns
-                                    .entry(child_id.to_owned())
-                                    .or_insert_with(|| active_turn.to_owned());
-                            }
+                        if let Some(child_id) = receiver.as_str() {
+                            set_owner(child_id, overwrite);
                         }
                     }
                 }
@@ -1388,6 +1395,8 @@ struct CodexProviderState {
     #[serde(skip)]
     descendant_owner_turns: std::collections::BTreeMap<String, String>,
     #[serde(skip)]
+    descendant_child_turn_owners: std::collections::BTreeMap<(String, String), String>,
+    #[serde(skip)]
     codex_subagents: std::collections::BTreeMap<String, CodexSubagentMetadata>,
     #[serde(default)]
     settled_provider_turn_filter: DurableReplayFilter,
@@ -1495,6 +1504,7 @@ impl CodexProviderState {
             settled_provider_turn_ids: std::collections::BTreeSet::new(),
             descendant_thread_ids: std::collections::BTreeSet::new(),
             descendant_owner_turns: std::collections::BTreeMap::new(),
+            descendant_child_turn_owners: std::collections::BTreeMap::new(),
             codex_subagents: std::collections::BTreeMap::new(),
             settled_provider_turn_filter: DurableReplayFilter::default(),
             receipt_limit_diagnostic_emitted: false,
@@ -5684,6 +5694,12 @@ impl CodexCommandExecutor {
                         .state
                         .as_mut()
                         .expect("Codex state remains available while polling");
+                    let child_turn = params
+                        .get("turnId")
+                        .or_else(|| params.pointer("/turn/id"))
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty() && id.len() <= 240)
+                        .map(str::to_owned);
                     let newly_known = child
                         .as_ref()
                         .is_some_and(|id| state.descendant_thread_ids.insert(id.clone()));
@@ -5701,16 +5717,40 @@ impl CodexCommandExecutor {
                             }
                         }
                     }
-                    // Never emit delayed child events from a settled root turn onto a later active turn.
-                    let belongs_to_other_turn = child
-                        .as_ref()
-                        .and_then(|id| state.descendant_owner_turns.get(id))
-                        .is_some_and(|owner_turn| {
-                            state
-                                .active_provider_turn_id
-                                .as_deref()
-                                .is_some_and(|active_turn| active_turn != owner_turn)
-                        });
+                    // Bind each child turn once to the root turn that spawned or continued
+                    // it, so delayed events from earlier work never leak into a newer turn
+                    // while follow-up sendInput/resumeAgent turns reach the active turn.
+                    let owner_turn = child.as_ref().and_then(|child_id| {
+                        if let Some(child_turn_id) = child_turn.as_ref() {
+                            let key = (child_id.clone(), child_turn_id.clone());
+                            if let Some(bound) = state.descendant_child_turn_owners.get(&key) {
+                                return Some(bound.clone());
+                            }
+                            let resolved = state
+                                .descendant_owner_turns
+                                .get(child_id)
+                                .cloned()
+                                .or_else(|| state.active_provider_turn_id.clone());
+                            if let Some(owner) = resolved.as_ref() {
+                                if state.descendant_child_turn_owners.len()
+                                    < crate::codex_provider::MAX_DESCENDANT_THREAD_IDS * 2
+                                {
+                                    state
+                                        .descendant_child_turn_owners
+                                        .insert(key, owner.clone());
+                                }
+                            }
+                            resolved
+                        } else {
+                            state.descendant_owner_turns.get(child_id).cloned()
+                        }
+                    });
+                    let belongs_to_other_turn = owner_turn.as_deref().is_some_and(|owner| {
+                        state
+                            .active_provider_turn_id
+                            .as_deref()
+                            .is_some_and(|active_turn| active_turn != owner)
+                    });
                     let cwd = state.config.cwd.clone();
                     let provider_name = state.config.provider.clone();
                     let descendant_events: Vec<NormalizedProviderEvent> = if belongs_to_other_turn {
@@ -8652,6 +8692,7 @@ done
             settled_provider_turn_ids: std::collections::BTreeSet::new(),
             descendant_thread_ids: std::collections::BTreeSet::new(),
             descendant_owner_turns: std::collections::BTreeMap::new(),
+            descendant_child_turn_owners: std::collections::BTreeMap::new(),
             codex_subagents: std::collections::BTreeMap::new(),
             settled_provider_turn_filter: DurableReplayFilter::default(),
             receipt_limit_diagnostic_emitted: false,

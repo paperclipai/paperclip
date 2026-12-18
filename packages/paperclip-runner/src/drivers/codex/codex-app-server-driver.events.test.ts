@@ -1195,6 +1195,10 @@ describe("Codex app-server Codex driver", () => {
         agentPath: "/root/read_alpha",
       },
     });
+    transport.push("turn/started", {
+      threadId: childA,
+      turn: { id: "child-turn-a", status: "inProgress" },
+    });
     transport.push("turn/completed", {
       threadId: "thread-1",
       turn: { id: turnA.turnId, status: "completed", items: [] },
@@ -1224,6 +1228,33 @@ describe("Codex app-server Codex driver", () => {
         text: "late result from turn A",
       },
     });
+    // Follow-up sendInput on turn B starts a new child turn -> must bind to turn B
+    transport.push("item/completed", {
+      threadId: "thread-1",
+      turnId: turnB.turnId,
+      item: {
+        type: "collabAgentToolCall",
+        id: "call_followup",
+        tool: "sendInput",
+        status: "completed",
+        senderThreadId: "thread-1",
+        receiverThreadIds: [childA],
+      },
+    });
+    transport.push("turn/started", {
+      threadId: childA,
+      turn: { id: "child-turn-b", status: "inProgress" },
+    });
+    transport.push("item/completed", {
+      threadId: childA,
+      turnId: "child-turn-b",
+      item: {
+        id: "msg-followup",
+        type: "agentMessage",
+        phase: "final_answer",
+        text: "follow-up result for turn B",
+      },
+    });
     transport.push("turn/completed", {
       threadId: "thread-1",
       turn: { id: turnB.turnId, status: "completed", items: [] },
@@ -1233,10 +1264,15 @@ describe("Codex app-server Codex driver", () => {
     const delayed = eventsB.find(
       (event) =>
         event.eventType === "delegation.completed" &&
-        event.payload.delegationId === childA,
+        (event.payload.children as Array<Record<string, unknown>>)?.[0]?.result === "late result from turn A",
+    );
+    const followup = eventsB.find(
+      (event) =>
+        event.eventType === "delegation.completed" &&
+        (event.payload.children as Array<Record<string, unknown>>)?.[0]?.result === "follow-up result for turn B",
     );
     expect(delayed?.turnId).toBe(turnA.turnId);
-    expect(delayed?.turnId).not.toBe(turnB.turnId);
+    expect(followup?.turnId).toBe(turnB.turnId);
     await session.close({ reason: "fixture complete" });
   });
 
