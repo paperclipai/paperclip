@@ -1,0 +1,224 @@
+import { randomUUID } from "node:crypto";
+import { eq, inArray } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  connectionGrants, createDb, issueThreadInteractions, toolActionRequests, toolInvocations, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolPolicies, toolProfiles,
+} from "@paperclipai/db";
+import { createToolGatewayService } from "../services/tool-gateway.js";
+import { assignedToolName } from "../services/native-runtime/assigned-mcp-tools.js";
+import { orderedRunCandidates, type RunSearchInput } from "../services/run-tool-search.js";
+import { discoveryCodec } from "../services/run-tool-reference.js";
+import { hashToolValue } from "../services/tool-content-guards.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { createListingFixture, recordingDb } from "./helpers/tool-gateway-listing-fixture.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+const secret = "run-search-test";
+
+(support.supported ? describe : describe.skip)("run-scoped app search", () => {
+  let db: ReturnType<typeof createDb>;
+  let temp: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+
+  beforeAll(async () => {
+    temp = await startEmbeddedPostgresTestDatabase("paperclip-run-search-");
+    db = createDb(temp.connectionString);
+  }, 60_000);
+  afterAll(async () => { await temp?.cleanup(); });
+
+  async function fixture(size = 12, connectionCount = 1) {
+    const f = await createListingFixture(db, size, { connectionCount });
+    const companyId = f.company.id;
+    const agentId = f.agent.id;
+    const binding = { companyId, agentId, runId: f.run.id, issueId: f.issue.id };
+    const connections = await db.select().from(toolConnections).where(eq(toolConnections.companyId, companyId));
+    await db.insert(toolConnectionInstalls).values(connections.map(({ id }) => ({
+      companyId, connectionId: id, targetType: "company" as const, targetId: companyId,
+    })));
+    await db.insert(connectionGrants).values(connections.map(({ id }) => ({
+      companyId, connectionId: id, kind: "organization" as const, isDefault: true,
+    })));
+    await db.update(toolProfiles).set({ defaultAction: "allow" }).where(eq(toolProfiles.companyId, companyId));
+    await db.delete(toolPolicies).where(eq(toolPolicies.companyId, companyId));
+    const recorder = recordingDb(db);
+    const calls: unknown[] = [];
+    const gateway = createToolGatewayService(recorder.db, {
+      toolActionSigningSecret: secret,
+      remoteHttpRequest: async (_url, init) => {
+        const { id, method, params } = JSON.parse(String(init.body));
+        if (method === "tools/call") calls.push(params);
+        return Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "done" }] } });
+      },
+    });
+    const session = await gateway.createSession(binding);
+    const auth = { ...binding, sessionToken: session.token };
+    const search = (args: Partial<RunSearchInput> = {}) => gateway.searchRunTools({ ...auth, query: "", ...args });
+    return { ...f, auth, search, recorder, gateway, session, connections, calls };
+  }
+
+  it("survives deletion of both a previous result and the cursor row, with live insertions on both sides", async () => {
+    const f = await fixture();
+    const first = await f.search();
+    expect(first.tools).toHaveLength(5);
+    const cursor = first.nextCursor!;
+    expect(cursor).not.toContain("tool_0004");
+    await db.delete(toolCatalogEntries).where(inArray(toolCatalogEntries.id, [f.entries[0]!.id, f.entries[4]!.id]));
+    const add = (name: string) => ({ ...f.entries[0]!, id: randomUUID(), name, toolName: name, description: name });
+    await db.insert(toolCatalogEntries).values([add("aaa"), add("zzz")]);
+    const next = await f.search({ cursor, limit: 20 });
+    expect(next.tools.map(t => t.description)).toEqual([...f.entries.slice(5).map(row => row.description), "zzz"]);
+    expect(next.nextCursor).toBeNull();
+    expect((await f.search()).tools[0]?.description).toBe("aaa");
+  });
+
+  it("can resume after a long escaped sort key without exposing the key", async () => {
+    const f = await fixture();
+    const toolName = '"'.repeat(2000);
+    await db.update(toolCatalogEntries).set({ toolName }).where(eq(toolCatalogEntries.id, f.entries[0]!.id));
+    const first = await f.search({ limit: 1 });
+    expect(first.nextCursor!.length).toBeGreaterThan(4096);
+    expect(first.nextCursor).not.toContain(toolName);
+    expect((await f.search({ cursor: first.nextCursor! })).tools[0]!.description).toBe("Fixture tool 1");
+  });
+
+  it("rejects mismatched, malformed and expired cursors and authenticates empty searches", async () => {
+    const f = await fixture();
+    const { nextCursor: cursor } = await f.search({ query: "   FIXTURE tool " });
+    expect((await f.search({ query: "tool Fixture", cursor: cursor! })).tools[0]?.description).toBe("Fixture tool 5");
+    const expired = discoveryCodec(secret, f.session, "cursor").seal({ query: hashToolValue([]), expires: 0, position: {} });
+    for (const args of [{ cursor: cursor! }, { cursor: "no" }, { cursor: expired }, { cursor: cursor! + "!", query: "fixture tool" }]) {
+      await expect(f.search(args)).rejects.toMatchObject({ reasonCode: "run_search_cursor_invalid" });
+    }
+    const other = await fixture();
+    await expect(other.search({ cursor: cursor!, query: "fixture tool" })).rejects.toMatchObject({ reasonCode: "run_search_cursor_invalid" });
+    await expect(f.search({ query: "nothing", sessionToken: randomUUID() })).rejects.toMatchObject({ status: 401 });
+    await expect(f.search({ query: "nothing", limit: 21 })).rejects.toMatchObject({ status: 400 });
+    await expect(f.search({ query: "nothing" })).resolves.toEqual({ tools: [], nextCursor: null });
+  });
+
+  it("finds the exact gateway name and direct alias without treating the alias as a grant", async () => {
+    const f = await fixture(30);
+    const [direct] = await f.gateway.resolveRunTools({ ...f.auth, catalogEntryIds: [f.entries[29]!.id] });
+    const query = assignedToolName(direct!.name);
+    const directToolRefs = new Map([[query, direct!.ref]]);
+    const byName = await f.search({ query: direct!.name });
+    expect(byName.tools.map(tool => tool.name)).toEqual([direct!.name]);
+    const byAlias = await f.search({ query, directToolRefs });
+    expect(byAlias.tools.map(tool => tool.name)).toEqual([query]);
+    expect(byAlias.tools[0]!.description).toBe(byName.tools[0]!.description);
+    await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.companyId, f.company.id));
+    expect((await f.search({ query, directToolRefs })).tools).toEqual([]);
+  });
+
+  it("continues after a bounded empty page without exposing denied names", async () => {
+    const f = await fixture(25);
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id, name: "Block first page", priority: 1, policyType: "block",
+      selectors: { catalogEntryIds: f.entries.slice(0, 20).map(row => row.id) },
+    });
+    const first = await f.search();
+    expect(first.tools).toEqual([]);
+    expect(first.nextCursor).toBeTruthy();
+    expect(JSON.stringify(first)).not.toContain("tool_0019");
+    const next = await f.search({ cursor: first.nextCursor! });
+    expect(next.tools.map(t => t.description)).toEqual(f.entries.slice(20).map(row => row.description));
+    expect(next.nextCursor).toBeNull();
+  });
+
+  it("keeps equal names on two connections distinct and prevents a stale call after revocation", async () => {
+    const f = await fixture(6, 2);
+    await db.update(toolCatalogEntries).set({ toolName: "same" })
+      .where(inArray(toolCatalogEntries.id, f.entries.slice(0, 2).map(t => t.id)));
+    const first = await f.search({ query: "same", limit: 1 });
+    const second = await f.search({ query: "same", cursor: first.nextCursor!, limit: 1 });
+    expect(second.tools[0]!.name).not.toBe(first.tools[0]!.name);
+    expect(second.nextCursor).toBeNull();
+    await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.companyId, f.company.id));
+    await expect(f.gateway.executeTool({
+      sessionToken: f.auth.sessionToken, runTarget: { ...f.auth, ref: first.tools[0]!.ref }, parameters: {},
+    })).rejects.toMatchObject({ reasonCode: "run_tool_unavailable" });
+  });
+
+  it("does not skip an unconsumed match at the byte limit and binds large schema chunks to the result", async () => {
+    const f = await fixture();
+    await db.update(toolCatalogEntries).set({ inputSchema: { type: "object", description: "🌿".repeat(5000) } })
+      .where(eq(toolCatalogEntries.id, f.entries[0]!.id));
+    const names: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await f.search({ maxBytes: 4096, cursor, limit: 20 });
+      expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(4096);
+      if (cursor === undefined) {
+        const first = page.tools[0]!;
+        expect(first.inputSchemaRef).toBe(first.ref);
+        const chunk = { ...f.auth, ref: first.ref, schemaOffset: 0, maxCharacters: 64 };
+        expect((await f.gateway.readRunToolSchema(chunk)).nextSchemaOffset).toBe(64);
+        await db.update(toolCatalogEntries).set({ inputSchema: {} }).where(eq(toolCatalogEntries.id, f.entries[0]!.id));
+        await expect(f.gateway.readRunToolSchema({ ...chunk, schemaOffset: 64 }))
+          .rejects.toMatchObject({ reasonCode: "tool_definition_changed" });
+      }
+      names.push(...page.tools.map(tool => tool.description));
+      expect(names.length).toBeLessThanOrEqual(12);
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor);
+    expect(names).toEqual(f.entries.map(row => row.description));
+  });
+
+  it("approves and audits the exact on-demand write before dispatching it once", async () => {
+    const f = await fixture();
+    const companyId = f.company.id;
+    await db.update(toolConnections).set({ config: { ...f.connection.config, onDemandTools: { enabled: true } } })
+      .where(eq(toolConnections.id, f.connection.id));
+    await db.insert(toolPolicies).values({
+      companyId, name: "Review writes", policyType: "require_approval", selectors: { riskLevel: "write" },
+    });
+    const page = await f.search({ query: "tool_0000" });
+    expect(page.tools).toHaveLength(1);
+    const [target] = page.tools;
+    expect(target!.description).toContain("Requires human approval");
+    const call = {
+      sessionToken: f.auth.sessionToken, runTarget: { ...f.auth, ref: target!.ref }, parameters: { query: "reviewed" },
+    };
+    await expect(f.gateway.executeTool(call)).rejects.toMatchObject({ reasonCode: "approval_required" });
+    expect(f.calls).toEqual([]);
+    const [request] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, companyId));
+    await db.update(issueThreadInteractions).set({ status: "accepted", resolvedByUserId: "board-user", resolvedAt: new Date() })
+      .where(eq(issueThreadInteractions.id, request!.interactionId!));
+    await expect(f.gateway.executeTool({ ...call, approvedActionRequestId: request!.id })).resolves.toMatchObject({ status: "completed" });
+    expect(f.calls).toMatchObject([{ name: "tool_0000", arguments: { query: "reviewed" } }]);
+    const [audit] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, request!.invocationId));
+    expect(audit).toMatchObject({
+      toolName: target!.name, connectionId: f.connection.id, catalogEntryId: f.entries[0]!.id, status: "succeeded",
+    });
+  });
+
+  it("uses an ordered metadata window, including on-demand targets without nested search or name dispatch", async () => {
+    const f = await fixture(1969);
+    await db.update(toolConnections).set({ config: { ...f.connection.config, onDemandTools: { enabled: true } } })
+      .where(eq(toolConnections.id, f.connection.id));
+    await db.$client.unsafe("analyze tool_catalog_entries");
+    const query = orderedRunCandidates(db, f.auth, [], undefined);
+    const { sql, params } = query.toSQL();
+    expect(sql).not.toContain("input_schema");
+    const plan = await db.$client.unsafe("explain (analyze, format json) " + sql, params as string[]);
+    expect(plan[0]!["QUERY PLAN"][0].Plan["Actual Rows"]).toBe(21);
+    expect(await query).toHaveLength(21);
+    const result = await f.search({ query: "MCP tool_1249" });
+    expect(result.tools.map(t => t.description)).toEqual(["Fixture tool 1249"]);
+    expect(result.nextCursor).toBeNull();
+    const reads = f.recorder.statements.filter(s => s.includes('"input_schema"') && s.includes('from "tool_catalog_entries"'));
+    expect(reads.length).toBeGreaterThan(0);
+    expect(reads.every(s => s.includes("limit"))).toBe(true);
+    const target = result.tools[0]!;
+    const call = (ref: string) => f.gateway.executeTool({
+      sessionToken: f.auth.sessionToken, runTarget: { ...f.auth, ref }, parameters: {},
+    });
+    await expect(call(target.name)).rejects.toMatchObject({ reasonCode: "run_tool_reference_invalid" });
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id, name: "Revoke target", priority: 1, policyType: "block",
+      selectors: { catalogEntryId: f.entries[1249]!.id },
+    });
+    expect((await f.search({ query: "tool_1249" })).tools).toEqual([]);
+    await expect(call(target.ref)).rejects.toMatchObject({ status: 403 });
+    expect(f.calls).toEqual([]);
+  });
+});

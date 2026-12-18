@@ -46,6 +46,7 @@ export function acpxCapabilities(
   };
   return {
     resume: profile.recovery === "session-load",
+    ...(profile.toolCatalog && { toolCatalog: structuredClone(profile.toolCatalog) }),
     toolRefreshOnResume: profile.recovery === "session-load" && profile.toolRefreshOnResume === true,
     typedEvents: true,
     typedEventFamilies: providerFamilyCapabilities({
