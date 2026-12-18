@@ -12,6 +12,11 @@
  * by hand-rolled fetches (health, uploads) classify the same way.
  */
 
+import {
+  isRetryableUpstreamFailure,
+  isTransientUpstreamHttpStatus,
+  isUpstreamBadGatewayFailureCode,
+} from "@paperclipai/shared";
 import { CancelledError } from "@tanstack/react-query";
 
 export type ErrorKind =
@@ -170,6 +175,44 @@ export function errorCodes(err: unknown): string[] {
   return [...new Set(codes.filter((code): code is string => code !== null))];
 }
 
+function structuredApplicationCodes(err: unknown): string[] {
+  const body = record(record(err)?.body);
+  if (!body) return [];
+  const codes = [
+    stringField(body.code),
+    stringField(record(body.details)?.code),
+  ];
+  return [...new Set(codes.filter((code): code is string => code !== null))];
+}
+
+function isStructuredUpstreamBadGateway(err: unknown): boolean {
+  if (isApiUnavailableError(err) || errorStatus(err) !== 502) return false;
+  const codes = structuredApplicationCodes(err);
+  if (!codes.some((code) => isUpstreamBadGatewayFailureCode(code))) return false;
+  return !errorCodes(err).some((code) => TRANSIENT_CODES.has(code));
+}
+
+function isRetryableUpstreamBadGateway(err: unknown): boolean {
+  const details = record(record(record(err)?.body)?.details);
+  const upstreamStatus = typeof details?.status === "number" && Number.isFinite(details.status)
+    ? details.status
+    : null;
+  return isRetryableUpstreamFailure(structuredApplicationCodes(err), {
+    providerError: stringField(details?.providerError),
+    status: upstreamStatus,
+  });
+}
+
+const REMOTE_MCP_APP_CONNECTION_STATUSES: ReadonlySet<number> = new Set([401, 403, 404, 405]);
+
+export function isExpectedRemoteMcpAppError(err: unknown): boolean {
+  if (!isStructuredUpstreamBadGateway(err)) return false;
+  if (!structuredApplicationCodes(err).includes("mcp_remote_http_error")) return false;
+  const status = record(record(record(err)?.body)?.details)?.status;
+  return typeof status === "number"
+    && (isTransientUpstreamHttpStatus(status) || REMOTE_MCP_APP_CONNECTION_STATUSES.has(status));
+}
+
 /**
  * True for a machine code (`tenant_app_unavailable`, `WORKER_UNAVAILABLE`,
  * `TIMEOUT`) rather than a sentence a person wrote. Single readable words such
@@ -185,7 +228,10 @@ export function isRawErrorCode(value: string): boolean {
 /** A server message that is safe to show: not a raw code, not a generic status line. */
 function readableServerMessage(err: unknown): string | null {
   const error = record(err);
-  const candidates = [stringField(record(error?.body)?.message), stringField(record(error?.body)?.error)];
+  const body = record(error?.body);
+  // OAuth endpoints (RFC 6749) put the readable sentence in `error_description`
+  // and a machine code in `error`.
+  const candidates = [stringField(body?.message), stringField(body?.error), stringField(body?.error_description)];
   if (err instanceof Error) candidates.push(stringField(err.message));
   for (const candidate of candidates) {
     if (!candidate) continue;
@@ -223,6 +269,7 @@ export function classifyError(err: unknown): ErrorKind {
 
   const status = errorStatus(err);
   if (status === null) return "unknown";
+  if (isStructuredUpstreamBadGateway(err)) return "unknown";
   if (TRANSIENT_STATUSES.has(status)) return "transient";
   if (status === 401) return "auth";
   if (status === 403) return "forbidden";
@@ -245,6 +292,7 @@ export function isTransientError(err: unknown): boolean {
 export function isConnectivityError(err: unknown): boolean {
   if (isApiUnavailableError(err) || isNetworkTypeError(err)) return true;
   if (errorCodes(err).some((code) => CONNECTIVITY_CODES.has(code))) return true;
+  if (isStructuredUpstreamBadGateway(err)) return false;
   const status = errorStatus(err);
   if (status === null || !CONNECTIVITY_STATUSES.has(status)) return false;
   // A plugin worker 503 is one route, not the server.
@@ -288,7 +336,9 @@ export function errorRetryAfterMs(err: unknown): number | null {
  */
 export function describeError(err: unknown, options: DescribeErrorOptions = {}): ErrorDescription {
   const kind = classifyError(err);
-  const retryable = kind === "transient" || kind === "unknown";
+  const retryable = isStructuredUpstreamBadGateway(err)
+    ? isRetryableUpstreamBadGateway(err)
+    : (kind === "transient" || kind === "unknown");
   const coded = errorCodes(err).map((code) => CODE_COPY[code]).find(Boolean);
   const fallback = KIND_COPY[kind];
 

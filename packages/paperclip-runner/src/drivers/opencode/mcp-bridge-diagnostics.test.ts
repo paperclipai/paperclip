@@ -13,7 +13,7 @@ const report = {
 };
 
 type RpcResponse = {
-  result: { isError?: boolean; tools: Array<{ name: string; inputSchema: unknown }> };
+  result: { isError?: boolean; tools: Array<{ name: string; inputSchema: unknown }>; content: Array<{ text: string }> };
 };
 
 async function rpc(bridge: OpenCodeMcpBridge, id: number, method: string, params?: unknown) {
@@ -21,6 +21,45 @@ async function rpc(bridge: OpenCodeMcpBridge, id: number, method: string, params
     Authorization: `Bearer ${bridge.secret}`, "Content-Type": "application/json",
   }, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) })).json() as Promise<RpcResponse>;
 }
+
+it("explains how to correct a rejected finish after confirmed publication", async () => {
+  const receipt = { summaryUrl: "https://example.com/disposable-review" };
+  const publish = vi.fn(async () => receipt);
+  const complete = vi.fn(async (_call: unknown) => ({ accepted: true }));
+  const bridge = await startOpenCodeMcpBridge({
+    tools: [{ name: "submit_review", inputSchema: { type: "object" } }],
+    handler: call => call.tool === "submit_review" ? publish() : complete(call),
+  });
+  bridges.push(bridge);
+  const listed = await rpc(bridge, 1, "tools/list");
+  const schema = listed.result.tools.find(tool => tool.name === "paperclip_finish")?.inputSchema;
+  const { remainingWork, ...incompleteClaim } = report.completionClaim;
+  const finish = (id: number, completionClaim: unknown) => rpc(bridge, id, "tools/call", {
+    name: "paperclip_finish",
+    arguments: { ...report, summary: "The assessment was published.", completionClaim,
+      evidence: [{ ref: "https://example.com/disposable-review" }] },
+  });
+
+  const publication = await rpc(bridge, 2, "tools/call", { name: "submit_review", arguments: {} });
+  expect(publication.result.isError).not.toBe(true);
+  expect(publication.result.content[0]?.text).toContain(receipt.summaryUrl);
+  const rejected = await finish(3, incompleteClaim);
+  expect(rejected.result.isError).toBe(true);
+  expect(rejected.result.content[0]?.text).toContain("/completionClaim must have required property 'remainingWork'");
+  expect(rejected.result.content[0]?.text).toMatch(/remainingWork.*\[\].*no work remains/);
+  expect(schema).toMatchObject({ properties: { completionClaim: {
+    required: expect.arrayContaining(["remainingWork"]),
+    properties: { remainingWork: { description: expect.stringMatching(/\[\].*no work remains/) } },
+  } } });
+  expect((await finish(4, { ...incompleteClaim, remainingWork: null })).result.isError).toBe(true);
+  expect(complete).not.toHaveBeenCalled();
+  expect((await finish(5, { ...incompleteClaim, remainingWork })).result.isError).not.toBe(true);
+  expect(complete).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    tool: "paperclip_finish",
+    arguments: expect.objectContaining({ evidence: [{ ref: receipt.summaryUrl }] }),
+  }));
+  expect(publish).toHaveBeenCalledOnce();
+});
 
 it("binds closed rejection shapes to the actual offered finish schema without recording values", async () => {
   const messages: string[] = [], handler = vi.fn(async () => ({ accepted: true }));
@@ -44,7 +83,7 @@ it("binds closed rejection shapes to the actual offered finish schema without re
   });
   expect(unrelated.result.isError).toBe(true);
   expect(handler).toHaveBeenCalledTimes(2);
-  expect(messages.map(message => JSON.parse(message))).toEqual([
+  expect(messages.map(message => JSON.parse(message)).filter(message => message.schema === "paperclip.opencode.finish-input-diagnostic/v1")).toEqual([
     { schema: "paperclip.opencode.finish-input-diagnostic/v1", stage: "offered", schemaSha256: digest },
     ...["string", "array", "number", "boolean"].map((continuationShape, index) => ({
       schema: "paperclip.opencode.finish-input-diagnostic/v1", stage: "input_rejected",
@@ -63,7 +102,7 @@ it("reports the effective supplied schema and bounds diagnostics without admitti
   const inputSchema = { type: "object", required: ["continuation"], properties: { continuation: { type: "object" } } };
   const bridge = await startOpenCodeMcpBridge({
     tools: [{ name: "paperclip_finish", inputSchema }], handler,
-    onDiagnostic: message => messages.push(message),
+    onDiagnostic: message => { if (message.includes("finish-input-diagnostic")) messages.push(message); },
   });
   bridges.push(bridge);
   for (let index = 0; index < 12; index++) {

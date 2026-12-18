@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
 import { resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
@@ -7,6 +7,7 @@ import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./r
 import { validatePrpEvent } from "../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { isConfirmedCursorCloudTerminalObservation } from "./native-runtime/cursor-cloud-runtime.js";
+import { isAgentLifecycleStopRecord } from "./governance-pause-stop.js";
 
 export function hasAcknowledgedNativeRunStopRequest(run: {
   id: string; companyId: string; status: string; nativeIssueId: string | null;
@@ -31,6 +32,68 @@ export function hasAcknowledgedNativeStopIntent(run: Parameters<typeof hasAcknow
   return run.resultJson?.cancelledByActorType === "user" &&
     typeof run.resultJson.cancelledByUserId === "string" && Boolean(run.resultJson.cancelledByUserId) &&
     hasAcknowledgedNativeRunStopReceipt(run);
+}
+
+export function hasRecordedUserStopRequest(run: { resultJson: Record<string, unknown> | null }): boolean {
+  const result = run.resultJson;
+  if (result?.cancelledByActorType !== "user" || typeof result.cancelledByUserId !== "string" || !result.cancelledByUserId) return false;
+  const state = parseObject(result.executionCancellation).state;
+  const startup = result.startupCancellation;
+  return state === "requested" || state === "acknowledged" ||
+    (Boolean(startup) && typeof startup === "object" && !Array.isArray(startup));
+}
+
+export function recordedUserStopRequestSql() {
+  const result = heartbeatRuns.resultJson;
+  return sql`(coalesce(${result}->>'cancelledByActorType', '') = 'user'
+    and coalesce(${result}->>'cancelledByUserId', '') <> ''
+    and (coalesce(${result}->'executionCancellation'->>'state', '') in ('requested', 'acknowledged')
+      or jsonb_typeof(${result}->'startupCancellation') = 'object'))`;
+}
+
+export function hasAcknowledgedNativeLifecycleStopIntent(run: Parameters<typeof hasAcknowledgedNativeRunStopReceipt>[0]): boolean {
+  return isAgentLifecycleStopRecord(run.resultJson) && hasAcknowledgedNativeRunStopReceipt(run);
+}
+
+/** Control-plane cancellation of a GitHub review run superseded by a newer push. */
+export function hasAcknowledgedNativeGitHubSupersessionStopIntent(
+  run: Parameters<typeof hasAcknowledgedNativeRunStopReceipt>[0] & { errorCode?: string | null },
+): boolean {
+  const result = parseObject(run.resultJson);
+  const cancellation = parseObject(result.cancellation);
+  const initiator = parseObject(cancellation.initiator);
+  const startup = parseObject(result.startupCancellation);
+  return initiator.type === "system" &&
+    cancellation.source === "control_plane" &&
+    cancellation.expected === true &&
+    (run.errorCode === "github_review_superseded" || startup.errorCode === "github_review_superseded") &&
+    hasAcknowledgedNativeRunStopReceipt(run);
+}
+
+/**
+ * Postgres-safe predicate mirroring `hasAcknowledgedNativeGitHubSupersessionStopIntent`.
+ * Every sub-clause avoids NULL propagation so `not(...)` evaluates to strict boolean.
+ */
+export function acknowledgedNativeGitHubSupersessionStopSql() {
+  const result = heartbeatRuns.resultJson;
+  return sql`(coalesce(${result}->'cancellation'->'initiator'->>'type', '') = 'system'
+    and coalesce(${result}->'cancellation'->>'source', '') = 'control_plane'
+    and coalesce(jsonb_typeof(${result}->'cancellation'->'expected'), '') = 'boolean'
+    and coalesce(${result}->'cancellation'->>'expected', '') = 'true'
+    and (coalesce(${heartbeatRuns.errorCode}, '') = 'github_review_superseded'
+      or coalesce(${result}->'startupCancellation'->>'errorCode', '') = 'github_review_superseded')
+    and coalesce(${result}->'nativeCancellation'->>'schema', '') = 'paperclip.native-cancellation.v1'
+    and coalesce(${result}->'nativeCancellation'->>'runId', '') = ${heartbeatRuns.id}::text
+    and coalesce(${result}->'nativeCancellation'->>'companyId', '') = ${heartbeatRuns.companyId}::text
+    and coalesce(${heartbeatRuns.nativeIssueId}::text, '') <> ''
+    and coalesce(${result}->'nativeCancellation'->>'issueId', '') = coalesce(${heartbeatRuns.nativeIssueId}::text, '')
+    and coalesce(${result}->'nativeCancellation'->>'scope', '') = 'run'
+    and coalesce(${result}->'nativeCancellation'->>'reasonCode', '') = 'cancellation_run_only'
+    and coalesce(${result}->'nativeCancellation'->>'dispatchState', '') = 'acknowledged'
+    and coalesce(jsonb_typeof(${result}->'nativeCancellation'->'dispatched'), '') = 'boolean'
+    and coalesce(${result}->'nativeCancellation'->>'dispatched', '') = 'true'
+    and coalesce(${result}->'nativeCancellation'->>'intentAuditId', '') <> ''
+    and coalesce(${result}->'nativeCancellation'->>'acknowledgementAuditId', '') <> '')`;
 }
 
 /** An intentional handoff retains task state and deferred work for its successor. */

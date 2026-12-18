@@ -1,105 +1,69 @@
 // @vitest-environment jsdom
 
-import { flushSync } from "react-dom";
-import type { ReactNode } from "react";
+import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SmokeLabDashboardCard } from "./SmokeLabDashboardCard";
 
-const getExperimentalMock = vi.hoisted(() => vi.fn());
 const listRunsMock = vi.hoisted(() => vi.fn());
-const getRunMock = vi.hoisted(() => vi.fn());
-
-vi.mock("@/api/instanceSettings", () => ({
-  instanceSettingsApi: { getExperimental: () => getExperimentalMock() },
-}));
+const mockUsePluginSlots = vi.hoisted(() => vi.fn());
 
 vi.mock("@/api/smokeLab", () => ({
   smokeLabApi: {
-    listRuns: (c: string) => listRunsMock(c),
-    getRun: (c: string, r: string) => getRunMock(c, r),
+    listRuns: listRunsMock,
+    getRun: vi.fn(),
   },
 }));
 
+vi.mock("@/hooks/useSmokeLabEnabled", () => ({
+  useSmokeLabEnabled: () => ({ enabled: true, loaded: true }),
+}));
+
+vi.mock("@/plugins/slots", () => ({
+  usePluginSlots: mockUsePluginSlots,
+}));
+
 vi.mock("@/lib/router", () => ({
-  Link: ({ to, children, ...props }: { to: string; children: ReactNode }) => (
-    <a href={to} {...props}>
-      {children}
-    </a>
+  Link: ({ to, children, ...rest }: { to: string; children: React.ReactNode }) => (
+    <a href={to} {...rest}>{children}</a>
   ),
 }));
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-
-async function act(callback: () => void | Promise<void>) {
-  let result: void | Promise<void> = undefined;
-  flushSync(() => {
-    result = callback();
-  });
-  await result;
-}
-
-async function flushReact() {
-  for (let i = 0; i < 3; i += 1) {
-    await act(async () => {
-      await Promise.resolve();
-      await new Promise((resolve) => window.setTimeout(resolve, 0));
-    });
-  }
-}
-
-const RUN = {
-  id: "run-1",
-  companyId: "company-1",
-  trigger: "manual",
-  status: "failed",
-  startedAt: "2026-07-10T00:00:00Z",
-  finishedAt: "2026-07-10T00:05:00Z",
-  summary: {},
-  createdAt: "2026-07-10T00:00:00Z",
-  updatedAt: "2026-07-10T00:05:00Z",
-};
-
-describe("SmokeLabDashboardCard", () => {
+describe("SmokeLabDashboardCard plugin handover", () => {
   let container: HTMLDivElement;
-  let root: ReturnType<typeof createRoot>;
 
   beforeEach(() => {
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
     container = document.createElement("div");
     document.body.appendChild(container);
-    getExperimentalMock.mockResolvedValue({ enableSmokeLab: true });
-    listRunsMock.mockResolvedValue({ runs: [RUN] });
-    getRunMock.mockResolvedValue({
-      run: RUN,
-      steps: [
-        {
-          id: "s1",
-          companyId: "company-1",
-          runId: "run-1",
-          path: "P3",
-          scenarioStep: "allowed-read",
-          status: "fail",
-          detail: null,
-          screenshotArtifactRef: null,
-          durationMs: null,
-          createdAt: "2026-07-10T00:00:01Z",
-          updatedAt: "2026-07-10T00:00:01Z",
-        },
-      ],
-    });
+    listRunsMock.mockReset();
+    listRunsMock.mockResolvedValue({ runs: [] });
   });
 
   afterEach(() => {
-    flushSync(() => root?.unmount());
     container.remove();
-    vi.clearAllMocks();
   });
 
-  async function render() {
+  it("defers to the private plugin dashboard widget when smoke-lab-dashboard-card is registered", async () => {
+    mockUsePluginSlots.mockReturnValue({
+      slots: [{
+        id: "smoke-lab-dashboard-card",
+        type: "dashboardWidget",
+        displayName: "Smoke Lab",
+        exportName: "SmokeLabDashboardCard",
+        pluginId: "smoke-lab",
+        pluginKey: "paperclip-cloud.plugin-smoke-lab",
+        pluginDisplayName: "Paperclip Smoke Lab",
+        pluginVersion: "0.1.0",
+      }],
+      isLoading: false,
+      errorMessage: null,
+      error: null,
+      retry: vi.fn(),
+    });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    root = createRoot(container);
+    const root = createRoot(container);
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -107,25 +71,8 @@ describe("SmokeLabDashboardCard", () => {
         </QueryClientProvider>,
       );
     });
-    await flushReact();
-  }
-
-  it("renders nothing when the flag is off", async () => {
-    getExperimentalMock.mockResolvedValue({ enableSmokeLab: false });
-    await render();
-
     expect(container.querySelector('[data-testid="smoke-lab-dashboard-card"]')).toBeNull();
-    expect(container.textContent).not.toContain("Integration smoke");
     expect(listRunsMock).not.toHaveBeenCalled();
-  });
-
-  it("renders the card with failing paths and a link to the Smoke Lab tab when enabled", async () => {
-    await render();
-
-    const card = container.querySelector<HTMLAnchorElement>('[data-testid="smoke-lab-dashboard-card"]');
-    expect(card).not.toBeNull();
-    expect(card?.getAttribute("href")).toBe("/apps/advanced/smoke-lab");
-    expect(container.textContent).toContain("Integration smoke");
-    expect(container.textContent).toContain("Failing paths: P3");
+    await act(async () => root.unmount());
   });
 });

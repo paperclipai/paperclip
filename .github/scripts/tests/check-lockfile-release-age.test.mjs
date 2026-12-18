@@ -95,6 +95,27 @@ test('the CLI rejects unpaired lockfiles before any registry lookup', () => {
   }
 });
 
+test('required-CI mode rejects a held refresh while generation can still report a hold', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'release-age-required-'));
+  try {
+    const base = path.join(root, 'base.yaml');
+    const head = path.join(root, 'head.yaml');
+    const output = path.join(root, 'output');
+    writeFileSync(base, lockfile([]));
+    writeFileSync(head, lockfile([['unsafe@1.0.0', '{tarball: https://example.invalid/unsafe.tgz}']]));
+    const args = [path.resolve('.github/scripts/check-lockfile-release-age.mjs'),
+      '--base', base, '--head', head, '--min-age-days', '3'];
+    assert.equal(spawnSync(process.execPath, args, { encoding: 'utf8' }).status, 0);
+    const held = spawnSync(process.execPath, [...args, '--require-eligible'], {
+      encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: output },
+    });
+    assert.equal(held.status, 1, held.stderr);
+    assert.match(held.stdout, /not a registry resolution/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('lists an existing version whose resolution changed', () => {
   const swapped = ['left-pad@1.3.0', '{tarball: https://example.com/left-pad-1.3.0.tgz}'];
   assert.deepEqual(addedPackageVersions(lockfile(['left-pad@1.3.0']), lockfile([swapped])), [
@@ -148,6 +169,56 @@ test('holds a version newer than the minimum age', async () => {
   assert.equal(result.eligible, false);
   assert.deepEqual(result.held.map(h => h.key), ['fresh@1.0.1']);
   assert.match(result.held[0].reason, /0\.5 days ago/);
+});
+
+test('gives only named harness releases an exception to the minimum age', async () => {
+  const harnessKeys = [
+    '@agentclientprotocol/claude-agent-acp@0.73.0',
+    '@agentclientprotocol/codex-acp@1.6.2',
+    '@anthropic-ai/claude-agent-sdk@0.3.328',
+    '@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.328',
+    '@github/copilot-darwin-arm64@1.0.88',
+    '@openai/codex@0.170.0',
+    '@openai/codex@0.170.0-win32-arm64',
+    'opencode-ai@1.18.34',
+    'opencode-linux-x64-baseline-musl@1.18.34',
+  ];
+  const harnesses = addedPackageVersions(lockfile([]), lockfile(harnessKeys));
+  const other = addedPackageVersions(lockfile([]), lockfile([
+    '@agentclientprotocol/sdk@1.9.0',
+    '@anthropic-ai/claude-agent-sdk-lookalike@1.0.0',
+    'fresh@1.0.1',
+  ]));
+  const options = { fetchPublishTime: async () => daysAgo(0.5), now, minAgeMs: 3 * DAY_MS };
+
+  const result = await checkReleaseAge(harnesses, options);
+  assert.deepEqual(result, { eligible: true, checked: harnessKeys.length, held: [] });
+  assert.match(formatReport(result, 3), /passed the release-age gate/);
+
+  const mixed = await checkReleaseAge([...harnesses, ...other], options);
+  assert.equal(mixed.eligible, false);
+  assert.deepEqual(mixed.held.map(h => h.key), other.map(h => h.key));
+});
+
+test('still requires a verified npm release for allowlisted names', async () => {
+  const entries = addedPackageVersions(lockfile([]), lockfile([
+    '@openai/codex@0.170.0',
+    '@openai/codex@0.171.0',
+    ['@openai/codex@0.172.0', '{tarball: https://example.com/codex.tgz}'],
+    '@openai/codex@https://example.com/codex.tgz',
+  ]));
+  const result = await checkReleaseAge(entries, {
+    fetchPublishTime: timesFrom({ '@openai/codex@0.170.0': new Error('npm registry returned 503') }),
+    now,
+    minAgeMs: 3 * DAY_MS,
+  });
+  assert.equal(result.eligible, false);
+  assert.deepEqual(result.held.map(h => h.reason), [
+    'registry lookup failed: npm registry returned 503',
+    'no publish time on npm',
+    'not a registry resolution: {tarball: https://example.com/codex.tgz}',
+    'not a registry version',
+  ]);
 });
 
 test('fails closed on lookup errors, missing publish times and non-registry versions', async () => {

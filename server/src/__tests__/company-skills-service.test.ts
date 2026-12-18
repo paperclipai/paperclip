@@ -668,8 +668,11 @@ describeEmbeddedPostgres("companySkillService.list", () => {
   });
 
   it("keeps folder classification and stored content while narrowing inventory refresh reads", async () => {
-    const companyId = randomUUID();
-    await db.insert(companies).values({ id: companyId, name: "Inventory projections", issuePrefix: "IVP" });
+    const companyId = randomUUID(), catalogOnlyCompanyId = randomUUID();
+    await db.insert(companies).values([
+      { id: companyId, name: "Inventory projections", issuePrefix: "IVP" },
+      { id: catalogOnlyCompanyId, name: "Catalog only", issuePrefix: "IVC" },
+    ]);
     const unused = "unused".repeat(11_000);
     const savedMarkdown = "# Required detail content\n".repeat(2_000);
     const inserted = await db.insert(companySkills).values(Array.from({ length: 10 }, (_, index) => ({
@@ -679,14 +682,25 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     }))).returning();
     const before = await svc.list(companyId);
     expect(before.find(item => item.id === inserted[0]!.id)?.folderPath).toBe("bundled/paperclip-core");
-    const events: Record<string, unknown>[] = [], now = Date.now();
-    const capture = createFullDatabaseResponseCapture({ start: now - 1, end: now + 59_000 }, event => events.push(event));
-    installDatabaseResponseCapture(db, { companySkills }, capture);
-    let after: Awaited<ReturnType<typeof svc.list>>;
-    try { after = await svc.list(companyId); } finally { capture.flush(); }
+    const catalogBefore = await svc.list(catalogOnlyCompanyId);
+    async function listWithReadBytes(targetCompanyId: string) {
+      const events: Record<string, unknown>[] = [], now = Date.now();
+      const capture = createFullDatabaseResponseCapture({ start: now - 1, end: now + 59_000 }, event => events.push(event));
+      installDatabaseResponseCapture(db, { companySkills }, capture);
+      let listed: Awaited<ReturnType<typeof svc.list>>;
+      try { listed = await svc.list(targetCompanyId); } finally { capture.flush(); }
+      const bytes = events.filter(event => event.event === "paperclip.test_db_response_capture.entry.v1"
+        && event.table === "company_skills").reduce((sum, event) => sum + Number(event.responseValueBytes), 0);
+      return { listed, bytes };
+    }
+    const catalogOnly = await listWithReadBytes(catalogOnlyCompanyId);
+    expect(catalogOnly.listed).toEqual(catalogBefore);
+    const { listed: after, bytes: catalogAndFixtureBytes } = await listWithReadBytes(companyId);
     expect(after).toEqual(before);
-    const reads = events.filter(event => event.event === "paperclip.test_db_response_capture.entry.v1" && event.table === "company_skills");
-    expect(reads.reduce((sum, event) => sum + Number(event.responseValueBytes), 0)).toBeLessThan(950_000);
+    expect(after).toHaveLength(catalogBefore.length + inserted.length);
+    const fixtureRowReadBytes = catalogAndFixtureBytes - catalogOnly.bytes;
+    const fixtureRowBudgetWithoutUnusedMetadataOrMarkdownRereads = 950_000;
+    expect(fixtureRowReadBytes).toBeLessThan(fixtureRowBudgetWithoutUnusedMetadataOrMarkdownRereads);
     const stored = await svc.getById(companyId, inserted[0]!.id);
     expect(stored?.markdown).toBe(savedMarkdown);
     expect(stored?.metadata).toEqual({ unused, sourceKind: " paperclip_bundled " });
@@ -3556,6 +3570,125 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(pinned).toMatchObject({ key: skill.key, versionId: before!.versionId, runtimeName: before!.runtimeName });
     expect(await fs.readFile(path.join(pinned!.source, "SKILL.md"), "utf8")).toBe(skill.markdown);
     expect(renamed.skill.currentVersionId).not.toBe(before!.versionId);
+  });
+
+  it("listReadOnlyRuntimeSkillEntries never deletes missing local_path skills or cached files and matches listRuntimeSkillEntries", async () => {
+    const companyId = randomUUID();
+    await seedCompany(companyId);
+
+    const missingLocalDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-missing-local-skill-"));
+    await fs.writeFile(path.join(missingLocalDir, "SKILL.md"), "# Disappearing local skill\n", "utf8");
+    const liveLocalDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-live-local-skill-"));
+    cleanupDirs.add(liveLocalDir);
+    await fs.writeFile(path.join(liveLocalDir, "SKILL.md"), "# Live local skill\n", "utf8");
+
+    const missingSkillId = randomUUID();
+    const liveSkillId = randomUUID();
+    const unmaterializedSkillId = randomUUID();
+    const remoteUnavailableSkillId = randomUUID();
+    const missingVersionId = randomUUID();
+
+    await db.insert(companySkills).values([
+      {
+        id: missingSkillId,
+        companyId,
+        key: `company/${companyId}/disappeared-local`,
+        slug: "disappeared-local",
+        name: "Disappeared Local",
+        markdown: "# Disappearing local skill\n",
+        sourceType: "local_path",
+        sourceLocator: missingLocalDir,
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+      },
+      {
+        id: liveSkillId,
+        companyId,
+        key: `company/${companyId}/live-local`,
+        slug: "live-local",
+        name: "Live Local",
+        markdown: "# Live local skill\n",
+        sourceType: "local_path",
+        sourceLocator: liveLocalDir,
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+      },
+      {
+        id: unmaterializedSkillId,
+        companyId,
+        key: `github/acme/unmaterialized`,
+        slug: "unmaterialized",
+        name: "Unmaterialized",
+        markdown: "# Unmaterialized\n",
+        sourceType: "github",
+        sourceLocator: "https://github.com/acme/unmaterialized",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+      },
+      {
+        id: remoteUnavailableSkillId,
+        companyId,
+        key: `github/acme/remote-unavailable`,
+        slug: "remote-unavailable",
+        name: "Remote Unavailable",
+        markdown: "# Remote Unavailable\n",
+        sourceType: "github",
+        sourceLocator: "https://github.com/acme/remote-unavailable",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        metadata: {
+          missingSource: {
+            reason: "remote_source_unavailable",
+            sourceType: "github",
+            sourceLocator: "https://github.com/acme/remote-unavailable",
+            sourcePath: null,
+          },
+        },
+        fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+      },
+    ]);
+
+    await svc.createVersion(companyId, unmaterializedSkillId, {}, null, {
+      skipInventoryRefresh: true,
+      fileInventory: [{ path: "SKILL.md", kind: "skill", content: "# Unmaterialized\n" }],
+    });
+
+    // Remove the unassigned local_path directory on disk so a mutating list() would prune it.
+    await fs.rm(missingLocalDir, { recursive: true, force: true });
+
+    const readOnlyPinnedMissing = await svc.listReadOnlyRuntimeSkillEntries(companyId, {
+      versionSelections: new Map([[`github/acme/unmaterialized`, missingVersionId]]),
+    });
+
+    // The disappeared local_path skill row must STILL exist in the DB (zero mutations/deletions).
+    const remaining = await db.select({ id: companySkills.id }).from(companySkills).where(eq(companySkills.id, missingSkillId));
+    expect(remaining).toHaveLength(1);
+    expect(readOnlyPinnedMissing.find((entry) => entry.key === `company/${companyId}/disappeared-local`))
+      .toMatchObject({ sourceStatus: "missing" });
+    expect(readOnlyPinnedMissing.find((entry) => entry.key === `company/${companyId}/live-local`))
+      .toMatchObject({ sourceStatus: "available", source: liveLocalDir });
+    // Matches listRuntimeSkillEntriesLocked: a pinned versionId that does not exist omits the skill.
+    expect(readOnlyPinnedMissing.find((entry) => entry.key === `github/acme/unmaterialized`)).toBeUndefined();
+    expect(readOnlyPinnedMissing.find((entry) => entry.key === `github/acme/remote-unavailable`))
+      .toMatchObject({
+        sourceStatus: "missing",
+        missingDetail: expect.stringContaining("could not be recovered"),
+      });
+
+    // Compare unpinned read-only entries against canonical listRuntimeSkillEntries(..., { materializeMissing: false })
+    // after removing the disappeared local skill (since listRuntimeSkillEntries runs ensureSkillInventoryCurrent).
+    await db.delete(companySkills).where(eq(companySkills.id, missingSkillId));
+    const canonical = await svc.listRuntimeSkillEntries(companyId, { materializeMissing: false });
+    const readOnlyCanonical = await svc.listReadOnlyRuntimeSkillEntries(companyId);
+    expect(readOnlyCanonical).toEqual(canonical);
+    expect(readOnlyCanonical.find((entry) => entry.key === `github/acme/unmaterialized`))
+      .toMatchObject({
+        sourceStatus: "missing",
+        missingDetail: "The selected skill version will be materialized on the next run.",
+      });
   });
 
 });

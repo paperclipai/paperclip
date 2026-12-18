@@ -1,9 +1,19 @@
+import { markServerEnvironment, setRemoteCommandEnvironmentReporter } from "@paperclipai/adapter-utils/remote-command-environment";
+import { installManagedSandboxFloor } from "./services/managed-sandbox-host-floor.js";
+import { registerDbPluginWorkerManager } from "./services/plugin-worker-registry.js";
+import { finishServerReplacements } from "@paperclipai/adapter-utils/server-git-replace";
+import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
+import { agentSetupProgressService } from "./services/agent-setup-progress.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
-import { closeProcessRunAdmission } from "./services/heartbeat/run-admission.js";
+import { closeProcessRunAdmission, isProcessRunAdmissionClosed } from "./services/heartbeat/run-admission.js";
+import { registerReattachPhaseWork } from "./services/heartbeat/reattach-phase.js";
+import { createRunStartHandover, registerRunStartHandover } from "./services/run-start-handover.js";
 import { registerOwnershipReconciliationWork } from "./services/native-runtime/native-finalization-reconciler.js";
+import { registerPersonCommentWaitWork } from "./services/native-runtime/native-provider-turn-wait.js";
 import { bindIdleDeadlineOwner } from "./services/idle-deadline-owner.js";
 import { readIdleRetrySchedule } from "./services/heartbeat/idle-retry-schedule.js";
 import { readIdleQuotaSchedule } from "./services/heartbeat/idle-quota-schedule.js";
+import { readIdleCoordinationSchedule } from "./services/coordination/event-triggers.js";
 import { readIdleSkillSourceSchedule } from "./services/skill-source-idle-schedule.js";
 import { registerNativeCancellationDelivery } from "./services/native-runtime/native-cancellation-delivery.js";
 import { registerNativeRuntimeResponseDelivery } from "./services/native-runtime/native-runtime-response-delivery.js";
@@ -14,6 +24,9 @@ import { registerMergeConfirmationWork } from "./services/merged-pr-confirmation
 import { registerNativeHarnessBackupExpirationWork } from "./services/native-runtime/native-harness-backup-expiration-work.js";
 import { registerGitHubConnectionEventWork, registerGitHubConnectionContinuityWork } from "./services/github-connection-work.js";
 import { registerProviderTraceRetentionWork } from "./services/provider-trace-retention-work.js";
+import { registerToolConnectionContentDeletionWork } from "./services/tool-connection-content-deletion-work.js";
+import { registerGooglePendingRevocationWork } from "./services/google-pending-revocation-work.js";
+import { registerGoogleTechnicalInformationWork } from "./services/google-technical-information-work.js";
 import { registerRunEvidenceMigrationWork } from "./services/run-evidence-migration-work.js";
 import { registerSkillVersionRetentionWork } from "./services/skill-version-retention-work.js";
 import { registerDatabaseBackupWork } from "./services/database-backup-work.js";
@@ -33,7 +46,9 @@ import { registerToolReviewInterruptionWork } from "./services/tool-review-inter
 import { registerToolReviewRecoveryWork } from "./services/tool-review-recovery-work.js";
 import { registerToolReviewExpiryWork } from "./services/tool-review-expiry-work.js";
 import { registerGatewayCredentialExpiryWork } from "./services/gateway-credential-expiry-work.js";
+import { registerMcpTaskWork } from "./services/mcp-task-work.js";
 import { registerSecretProposalExpiryWork } from "./services/secret-proposal-expiry-work.js";
+import { registerCloudPluginNotifications } from "./services/cloud-plugin-notifications.js";
 import { registerCustomImageCleanupWork } from "./services/custom-image-cleanup-work.js";
 import { registerWorkspaceRecoveryWork } from "./services/workspace-recovery-work.js";
 import { registerEnvironmentCleanupWork } from "./services/environment-cleanup-work.js";
@@ -60,10 +75,14 @@ import { markGitRestorePointExpired } from "./services/git-restore-point-storage
 import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
-import { caseHandoffDeliveryService } from "./services/case-handoff-delivery.js";
 import { registerScheduledWork } from "./services/scheduled-work.js";
+import {
+  coordinationDeadlinesService,
+  RoutineBatchRunFailedError,
+} from "./services/coordination/event-triggers.js";
 import type { createDeliveryWorkCoordinator } from "./services/delivery-work-coordinator.js";
 import { assertEphemeralServerConfig, assertEphemeralServerData } from "./services/ephemeral-server-contract.js";
+import { claimVolumeFreeControllerState } from "./services/native-runtime/volume-free-controller-state.js";
 import { deploymentNotifications } from "./services/deployment-notifications.js";
 import { registerTerminalWorkspaceWork, TERMINAL_WORKSPACE_RETRY_MS } from "./services/terminal-workspace-work.js";
 import { isIdleTaskDrainActive, readTaskDrain, beginIdleTrackedWork, trackIdleWork, registerTaskDrainExpiryWork } from "./services/task-admission.js";
@@ -72,6 +91,7 @@ import { idleBackupWakeMarker } from "./services/idle-database-backup.js";
 import { createDatabaseBackupOwner } from "./services/database-backup-owner.js";
 import { cloudWarmStandbyServerOptions } from "./middleware/cloud-warm-standby.js";
 import { createCloudWarmStandby } from "./services/cloud-warm-standby.js";
+import { initializeCloudBootstrapDiagnostics } from "./services/cloud-bootstrap-diagnostics.js";
 import { chatCompletionDeliveryService } from "./services/chat-completion-delivery.js";
 /// <reference path="./types/express.d.ts" />
 // Kicks off the OTel bootstrap as early as possible (no-op unless
@@ -81,6 +101,8 @@ import { chatCompletionDeliveryService } from "./services/chat-completion-delive
 import { instrumentationReady, shutdownInstrumentation } from "./instrumentation.js";
 import { controllerInstanceLeaseEnabled, registerControllerInstanceDb, registerControllerInstanceLeaseWork,
   stopControllerInstanceLease } from "./services/controller-instance-lease.js";
+import { registerPeerEndpoint, resolveControllerInternalUrl } from "./services/peer-ipc.js";
+import { registerPeerRunControlHandler } from "./services/heartbeat/run-control.js";
 import { sentryReady, shutdownSentry, captureException } from "./sentry.js";
 import { setSentryRunLinkResolver } from "./sentry-links.js";
 import { createSentryRunLinkResolver } from "./services/sentry-run-links.js";
@@ -90,12 +112,14 @@ import { registerNativeCleanupReleaseWake } from "./services/native-runtime/nati
 import { logNativeCleanupQuarantines } from "./services/native-runtime/native-cleanup-quarantine-log.js";
 import { embeddedPostgresOwnerPort } from "./embedded-postgres-owner.js";
 import { deliverExecutionStatuses } from "./services/execution-status-delivery.js";
+import { registerNativeRestartRecheck } from "./services/recovery/ownership-registry.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./services/execution-recovery-resolution.js";
 import { deliverPendingPauseResumes } from "./services/issue-tree-resume.js";
 import { deliverBudgetResumeContinuations, type BudgetResumeDelivery } from "./services/budget-resume-continuation.js";
 import { invalidateNativeReplacementDiscovery, reconcileSafeNativeReplacements } from "./services/native-runtime/native-safe-replacement.js";
 import { reconcileAbandonedExecutionControl } from "./services/execution-control-reconciliation.js";
 import { acknowledgeNativeStartupCleanup } from "./services/native-runtime/native-startup-cleanup.js";
+import { NATIVE_STARTUP_TIMEOUT_CANCELLATION_REASON } from "./services/native-runtime/native-startup-requeue.js";
 import { executionControlSchedule, registerExecutionControlWork } from "./services/execution-control-work.js";
 import { connectionIntentDeliveryService } from "./services/connection-intent-delivery.js";
 import { existsSync, readFileSync, rmSync } from "node:fs";
@@ -125,15 +149,19 @@ import {
   closeLivenessDb,
   closeCheckpointDb,
   closeFileStorageDb,
+  closeDedicatedDbConnections,
 } from "@paperclipai/db";
 import detectPort from "detect-port";
 import { createApp } from "./app.js";
+import { serverDatabaseClientOptions } from "./services/controller-process-identity.js";
+import { installRunIntakeStallWatch, stopRunIntakeStallWatch } from "./services/run-intake-stall-watch.js";
 import { drainHttpRequestWork } from "./middleware/idle-admission.js";
 import { initializeCloudRuntimeConfig } from "./services/cloud-runtime-config.js";
 import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
-import { setStartupRecoveryPhase } from "./startup-recovery-state.js";
+import { setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
+import { startupTimeline } from "./startup-timeline.js";
 import {
   StartupRefusalError,
   migrationRefusalError,
@@ -146,6 +174,7 @@ import {
 import { getOperatorSettingDefaults } from "./services/setting-defaults.js";
 import { setupEnvironmentCustomImageTerminalWebSocketServer } from "./realtime/environment-custom-image-terminal-ws.js";
 import { setupLiveEventsWebSocketServer } from "./realtime/live-events-ws.js";
+import { localOperatorCredential } from "./middleware/local-operator-credential.js";
 import { cloudActorHeaderSourceFromHeaders, resolveCloudTenantActor } from "./middleware/auth.js";
 import {
   feedbackService,
@@ -153,6 +182,8 @@ import {
   createManagedEnvironmentRecovery,
   backfillPrincipalAccessCompatibility,
   backfillLegacyToolOAuthTokens,
+  recordExistingCredentialDestinations,
+  tagConnectionOAuthTokenSecrets,
   bootstrapExecutionPolicyFromEnv,
   environmentCustomImageService,
   decisionService,
@@ -167,11 +198,14 @@ import {
   reconcileBuiltInAgentsOnStartup,
   reconcileCodexLocalManagedHomesOnStartup,
   reconcilePersistedRuntimeServicesOnStartup,
+  expirePendingInteractionsOnClosedIssues,
   routineService,
   toolAccessService,
   workspaceOperationService,
 } from "./services/index.js";
 import { questionResponseDeliveryService, registerQuestionResponseDeliveryWork } from "./services/question-response-delivery.js";
+import { moveAgentsOffRetiredEnvironments, retireUninstalledPluginEnvironments } from "./services/managed-plugin-uninstall.js";
+import { createAgentLifecycle } from "./services/agent-lifecycle.js";
 import { deliverNativeQuestionResponse } from "./services/native-runtime/native-question-bridge.js";
 import { registerStatusCardEvaluationWork, statusCardEvaluationService } from "./services/status-card-evaluation.js";
 import { createSecretProposalsService } from "./services/secret-proposals.js";
@@ -200,7 +234,9 @@ import { abortInFlightMultipartUploads } from "./storage/s3-multipart.js";
 import { printStartupBanner } from "./startup-banner.js";
 import { getBoardClaimWarningUrl, initializeBoardClaimChallenge } from "./board-claim.js";
 import { maybePersistWorktreeRuntimePorts } from "./worktree-config.js";
-import { initTelemetry, getTelemetryClient } from "./telemetry.js";
+import { shutdownSkillPackageCacheTrims } from "./services/skill-package-store.js";
+import { shutdownGitHubCatalogRevalidations } from "./services/tool-access.js";
+import { initTelemetry, getTelemetryClient, shutdownTelemetry } from "./telemetry.js";
 import { conflict } from "./errors.js";
 import { ensureDecisionSigningSecret } from "./services/decision-signing.js";
 import { createDecisionRetentionNotifyOriginAgent, createDecisionWakeOriginAgent } from "./services/decision-wakeup.js";
@@ -208,12 +244,17 @@ import {
   afterStalledShutdownStep,
   closeHttpListenerForShutdown,
   coordinateHeartbeatSchedulerShutdown,
+  createPostDrainShutdownBudget,
   createPreDrainShutdownBudget,
   drainRunExecutionFinalizersForShutdown,
   finalizeServerShutdown,
   loadWithoutCoordinatedShutdownSignalHooks,
   runBoundedShutdownStep,
 } from "./shutdown.js";
+import {
+  releaseOwnedSettledNativeRunProcessesAtShutdown,
+  type ShutdownSettledProcessRelease,
+} from "./services/native-local-process-stop.js";
 import { initializeCloudRuntimeIdentity } from "./services/cloud-runtime-identity.js";
 import { initializeAdapterSettings } from "./services/adapter-settings.js";
 import { migrateCloudConfiguration } from "./services/cloud-configuration-migration.js";
@@ -251,7 +292,6 @@ type EmbeddedPostgresCtor = new (opts: {
   onLog?: (message: unknown) => void;
   onError?: (message: unknown) => void;
 }) => EmbeddedPostgresInstance;
-
 
 export interface StartedServer {
   server: Server;
@@ -292,6 +332,66 @@ function initializeRuntimeConfigConsumers(config: ReturnType<typeof loadConfig>)
   }
 }
 
+const LOCAL_BOARD_USER_ID = "local-board";
+const LOCAL_BOARD_USER_EMAIL = "local@paperclip.local";
+const LOCAL_BOARD_USER_NAME = "Local user";
+
+export async function ensureLocalTrustedBoardPrincipal(db: any): Promise<void> {
+  const now = new Date();
+  const existingUser = await db
+    .select({ id: authUsers.id })
+    .from(authUsers)
+    .where(eq(authUsers.id, LOCAL_BOARD_USER_ID))
+    .then((rows: Array<{ id: string }>) => rows[0] ?? null);
+
+  if (!existingUser) {
+    await db.insert(authUsers).values({
+      id: LOCAL_BOARD_USER_ID,
+      name: LOCAL_BOARD_USER_NAME,
+      email: LOCAL_BOARD_USER_EMAIL,
+      emailVerified: true,
+      image: null,
+      createdAt: now,
+      updatedAt: now,
+    }).onConflictDoNothing();
+  }
+
+  const role = await db
+    .select({ id: instanceUserRoles.id })
+    .from(instanceUserRoles)
+    .where(and(eq(instanceUserRoles.userId, LOCAL_BOARD_USER_ID), eq(instanceUserRoles.role, "instance_admin")))
+    .then((rows: Array<{ id: string }>) => rows[0] ?? null);
+  if (!role) {
+    await db.insert(instanceUserRoles).values({
+      userId: LOCAL_BOARD_USER_ID,
+      role: "instance_admin",
+    }).onConflictDoNothing();
+  }
+
+  const companyRows = await db.select({ id: companies.id }).from(companies);
+  for (const company of companyRows) {
+    const membership = await db
+      .select({ id: companyMemberships.id })
+      .from(companyMemberships)
+      .where(
+        and(
+          eq(companyMemberships.companyId, company.id),
+          eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, LOCAL_BOARD_USER_ID),
+        ),
+      )
+      .then((rows: Array<{ id: string }>) => rows[0] ?? null);
+    if (membership) continue;
+    await db.insert(companyMemberships).values({
+      companyId: company.id,
+      principalType: "user",
+      principalId: LOCAL_BOARD_USER_ID,
+      status: "active",
+      membershipRole: "owner",
+    }).onConflictDoNothing();
+  }
+}
+
 export async function startServer(): Promise<StartedServer> {
   const startupDatabase: StartupDatabaseTeardown = { close: null };
   try {
@@ -310,6 +410,8 @@ async function startServerWithDatabaseTeardown(
   startupDatabase: StartupDatabaseTeardown,
 ): Promise<StartedServer> {
   setStartupRecoveryPhase("starting");
+  markServerEnvironment();
+  setRemoteCommandEnvironmentReporter((entry) => logger.warn(entry, "Removed inherited settings from a remote command"));
   warnIfUnsupportedNodeVersion(process.versions.node, (message) => logger.warn(message));
 
   // Tracing must be active (or have failed and logged) before the first DB
@@ -319,6 +421,7 @@ async function startServerWithDatabaseTeardown(
   // sentry.ts.
   await sentryReady;
   const startupConfig = isCloudManagedInstance() ? loadCloudBootstrapConfig() : loadConfig();
+  initializeCloudBootstrapDiagnostics();
   if ("deploymentMode" in startupConfig) {
     assertEphemeralServerConfig(startupConfig);
     ensureDecisionSigningSecret();
@@ -447,66 +550,6 @@ async function startServerWithDatabaseTeardown(
     }
   }
 
-  const LOCAL_BOARD_USER_ID = "local-board";
-  const LOCAL_BOARD_USER_EMAIL = "local@paperclip.local";
-  const LOCAL_BOARD_USER_NAME = "Board";
-  
-  async function ensureLocalTrustedBoardPrincipal(db: any): Promise<void> {
-    const now = new Date();
-    const existingUser = await db
-      .select({ id: authUsers.id })
-      .from(authUsers)
-      .where(eq(authUsers.id, LOCAL_BOARD_USER_ID))
-      .then((rows: Array<{ id: string }>) => rows[0] ?? null);
-  
-    if (!existingUser) {
-      await db.insert(authUsers).values({
-        id: LOCAL_BOARD_USER_ID,
-        name: LOCAL_BOARD_USER_NAME,
-        email: LOCAL_BOARD_USER_EMAIL,
-        emailVerified: true,
-        image: null,
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
-  
-    const role = await db
-      .select({ id: instanceUserRoles.id })
-      .from(instanceUserRoles)
-      .where(and(eq(instanceUserRoles.userId, LOCAL_BOARD_USER_ID), eq(instanceUserRoles.role, "instance_admin")))
-      .then((rows: Array<{ id: string }>) => rows[0] ?? null);
-    if (!role) {
-      await db.insert(instanceUserRoles).values({
-        userId: LOCAL_BOARD_USER_ID,
-        role: "instance_admin",
-      });
-    }
-  
-    const companyRows = await db.select({ id: companies.id }).from(companies);
-    for (const company of companyRows) {
-      const membership = await db
-        .select({ id: companyMemberships.id })
-        .from(companyMemberships)
-        .where(
-          and(
-            eq(companyMemberships.companyId, company.id),
-            eq(companyMemberships.principalType, "user"),
-            eq(companyMemberships.principalId, LOCAL_BOARD_USER_ID),
-          ),
-        )
-        .then((rows: Array<{ id: string }>) => rows[0] ?? null);
-      if (membership) continue;
-      await db.insert(companyMemberships).values({
-        companyId: company.id,
-        principalType: "user",
-        principalId: LOCAL_BOARD_USER_ID,
-        status: "active",
-        membershipRole: "owner",
-      });
-    }
-  }
-  
   let db;
   let pluginMigrationDb;
   let embeddedPostgres: EmbeddedPostgresInstance | null = null;
@@ -523,7 +566,7 @@ async function startServerWithDatabaseTeardown(
     const migrationUrl = startupConfig.databaseMigrationUrl ?? startupConfig.databaseUrl;
     migrationSummary = await ensureMigrations(migrationUrl, "PostgreSQL");
 
-    db = createDb(startupConfig.databaseUrl);
+    db = createDb(startupConfig.databaseUrl, serverDatabaseClientOptions());
     pluginMigrationDb = startupConfig.databaseMigrationUrl ? createDb(startupConfig.databaseMigrationUrl) : db;
     logger.info("Using external PostgreSQL via DATABASE_URL/config");
     activeDatabaseConnectionString = startupConfig.databaseUrl;
@@ -730,7 +773,7 @@ async function startServerWithDatabaseTeardown(
       autoApply: shouldAutoApplyFirstRunMigrations,
     });
   
-    db = createDb(embeddedConnectionString);
+    db = createDb(embeddedConnectionString, serverDatabaseClientOptions());
     pluginMigrationDb = db;
     logger.info("Embedded PostgreSQL ready");
     activeDatabaseConnectionString = embeddedConnectionString;
@@ -743,10 +786,13 @@ async function startServerWithDatabaseTeardown(
   // by the fail-loud startup path, so no exit leaves pooled backends behind.
   const closeDatabaseClients = async () => {
     setSentryRunLinkResolver(null);
+    stopRunIntakeStallWatch();
     const clients = pluginMigrationDb === db ? [db] : [db, pluginMigrationDb];
-    await Promise.all([...clients.map((client) => endDatabaseClient(client, 5)), closeLivenessDb(db, 5), closeCheckpointDb(db, 5), closeFileStorageDb(db, 5)]);
+    await Promise.all([...clients.map((client) => endDatabaseClient(client, 5)), closeLivenessDb(db, 5), closeCheckpointDb(db, 5), closeFileStorageDb(db, 5), closeDedicatedDbConnections(db, 5)]);
   };
   startupDatabase.close = closeDatabaseClients;
+  installRunIntakeStallWatch(db);
+  startupTimeline.mark("database");
   setSentryRunLinkResolver(createSentryRunLinkResolver(db));
   await migrateCloudConfiguration(db as any);
   await initializeAdapterSettings(db as any);
@@ -754,6 +800,10 @@ async function startServerWithDatabaseTeardown(
   await initializeCloudRuntimeConfig(db as any);
   let config = "deploymentMode" in startupConfig ? startupConfig : loadConfig();
   const deploymentListenUrl = assertEphemeralServerConfig(config);
+  const runnerStateClaim = await claimVolumeFreeControllerState(deploymentListenUrl !== null);
+  if (runnerStateClaim === "unclaimed") {
+    logger.warn("Volume-free server found runner controller state it did not write; the data eligibility gate decides whether it blocks startup");
+  }
   // Cloud storage depends on the canonical DB snapshot. Validate it before
   // signing keys or other configuration consumers can mutate local state.
   if (isCloudManagedInstance()) ensureDecisionSigningSecret();
@@ -764,6 +814,19 @@ async function startServerWithDatabaseTeardown(
   const restoredCloudRuntimeIdentity = await initializeCloudRuntimeIdentity(db as any);
   if (restoredCloudRuntimeIdentity) config = loadConfig();
   if (isCloudManagedInstance()) initializeRuntimeConfigConsumers(config);
+
+  // The volume-free data gate can refuse to start. Its inputs are the migrated
+  // database and the owner marker claimed above, so it runs here: before the
+  // app, its delivery queues and plugins start, before the listener binds, and
+  // before any queued run is dispatched or any old run adopted. A refused start
+  // then abandons no work. It used to run minutes later, after startup had
+  // already dispatched queued runs. No startup step it skipped could make an
+  // ineligible database eligible: the migrations that clear its blockers are
+  // maintenance commands (the gate itself copies only retained runtime skill
+  // bundles still on this disk), and the background passes startup starts
+  // were never awaited before it.
+  if (deploymentListenUrl !== null) await assertEphemeralServerData(db as any);
+  startupTimeline.mark("volume_free_data_gate");
 
   const isWarmStandby = await createCloudWarmStandby(db as any);
 
@@ -820,11 +883,18 @@ async function startServerWithDatabaseTeardown(
   if (toolOAuthBackfill.sanitizedConnections > 0 || toolOAuthBackfill.migratedConnections > 0) {
     logger.info(toolOAuthBackfill, "Backfilled legacy tool OAuth credentials into company secrets");
   }
+  const recordedDestinations = await recordExistingCredentialDestinations(db as any);
+  logger.info(recordedDestinations, "Recorded the addresses saved connection credentials belong to");
+  const taggedConnectionTokens = await tagConnectionOAuthTokenSecrets(db as any);
+  if (taggedConnectionTokens > 0) {
+    logger.info({ taggedConnectionTokens }, "Labelled connection OAuth tokens as server-only secrets");
+  }
   const confirmationSweep = await issueThreadInteractionService(db as any)
     .sweepSupersededPendingRequestConfirmations();
   if (confirmationSweep.expired > 0) {
     logger.info(confirmationSweep, "Expired pending confirmations superseded by newer agent requests");
   }
+  startupTimeline.mark("startup_backfills");
   if (config.deploymentMode === "authenticated") {
     const {
       createBetterAuthHandler,
@@ -936,10 +1006,14 @@ async function startServerWithDatabaseTeardown(
     logger,
   });
   const pluginWorkerManager = createPluginWorkerManager();
+  registerDbPluginWorkerManager(db as any, pluginWorkerManager);
   const heartbeat = config.heartbeatSchedulerEnabled
     ? heartbeatService(db as any, { pluginWorkerManager })
     : null;
   const accountingHeartbeat = heartbeat ?? heartbeatService(db as any, { pluginWorkerManager });
+  // A native run whose controller the ownership reconciler proves gone is re-checked here,
+  // so a crashed old server's runs end or resume without another server boot.
+  if (heartbeat) registerNativeRestartRecheck(runIds => heartbeat.recoverNativeRunsAfterRestart(new Date(), runIds));
   const decisionServiceOptions = {
     wakeOriginAgent: createDecisionWakeOriginAgent(heartbeat?.wakeup ?? null),
   };
@@ -955,6 +1029,8 @@ async function startServerWithDatabaseTeardown(
   // createApp fills the chat Retry callback; the continuation and
   // provider-limit Retry workers read it.
   const budgetResumeDelivery: BudgetResumeDelivery = {};
+  await installManagedSandboxFloor(db as any);
+  await finishServerReplacements().catch((err) => { logger.warn({ err }, "could not complete the replacement of a Git repository"); });
   const app = await createApp(db as any, {
     idleDeadlineOwners,
     budgetResumeDelivery,
@@ -992,6 +1068,7 @@ async function startServerWithDatabaseTeardown(
     chatWebhookPublicBaseUrl: config.chatWebhookPublicBaseUrl,
     authReady,
     companyDeletionEnabled: config.companyDeletionEnabled,
+    companyDeletionDisabled: config.companyDeletionDisabled,
     announcements: { enabled: config.announcementsEnabled, feedUrl: config.announcementsFeedUrl },
     pluginMigrationDb: pluginMigrationDb as any,
     betterAuthHandler,
@@ -999,8 +1076,10 @@ async function startServerWithDatabaseTeardown(
     pluginWorkerManager,
     decisionServiceOptions,
     managedPluginAutoInstall,
+    managedPluginUninstall: managedConfig?.plugins.uninstall ?? [],
   });
   
+  startupTimeline.mark("app_created");
   if (listenPort !== requestedListenPort) {
     logger.warn(`Requested port is busy; using next free port (requestedPort=${requestedListenPort}, selectedPort=${listenPort})`);
   }
@@ -1057,8 +1136,9 @@ async function startServerWithDatabaseTeardown(
     // Cloud-proxied browsers carry trusted x-paperclip-cloud-* headers instead
     // of a local Better Auth session; without this lane every live-events
     // upgrade behind the Cloud front door 403s forever. The resolver is
-    // self-gating: it returns null unless PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN
-    // is configured and the request presents the matching trust token, so
+    // self-gating: it returns null unless a Cloud server credential
+    // (PAPERCLIP_CLOUD_TENANT_STACK_TOKEN or PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN)
+    // is configured and the request presents it for this workspace's id, so
     // self-hosted deployments never take this path.
     resolveCloudActor: async (req) => {
       const actor = await resolveCloudTenantActor(
@@ -1066,7 +1146,7 @@ async function startServerWithDatabaseTeardown(
         cloudActorHeaderSourceFromHeaders(req.headers),
       );
       if (!actor?.userId || !actor.companyIds) return null;
-      return { userId: actor.userId, companyIds: actor.companyIds };
+      return { userId: actor.userId, companyIds: actor.companyIds, ...(actor.supportSession ? { supportSession: true } : {}) };
     },
   });
 
@@ -1076,7 +1156,7 @@ async function startServerWithDatabaseTeardown(
   // to this address; delaying listen until after orphan reconciliation makes
   // authenticated adoption impossible and turns a healthy process into a
   // duplicate-provider risk.
-  await new Promise<void>((resolveListen, rejectListen) => {
+  await startupTimeline.precondition("listen", () => new Promise<void>((resolveListen, rejectListen) => {
     const onError = (err: Error) => {
       server.off("error", onError);
       rejectListen(err);
@@ -1089,8 +1169,9 @@ async function startServerWithDatabaseTeardown(
       );
       resolveListen();
     });
-  });
+  }));
   startupListenerBound = true;
+  startupTimeline.mark("listening");
   // A blocked event loop lapses every controller lease and freezes every
   // request, so record each long block with the deltas that name its class.
   const eventLoopStallMonitor = startEventLoopStallMonitor({
@@ -1103,8 +1184,8 @@ async function startServerWithDatabaseTeardown(
   resolveLocalRuntimeApiUrl();
 
   try {
-    const result = await workspaceOperationService(db as any)
-      .reconcileStaleRuntimeControlOperations();
+    const result = await startupTimeline.precondition("runtime_control_operations", () => workspaceOperationService(db as any)
+      .reconcileStaleRuntimeControlOperations());
     if (result.reconciled > 0) {
       logger.warn(
         { reconciled: result.reconciled, operationIds: result.operationIds },
@@ -1121,6 +1202,15 @@ async function startServerWithDatabaseTeardown(
   const controllerInstanceLeaseWork = controllerInstanceLeaseEnabled()
     ? registerControllerInstanceLeaseWork(db as any, deliveryWork) : null;
   if (controllerInstanceLeaseWork) server.on("close", () => { void controllerInstanceLeaseWork.stop(); });
+  const unregisterPeerRunControl = registerPeerRunControlHandler(db as any);
+  server.on("close", unregisterPeerRunControl);
+  if (resolveControllerInternalUrl()) {
+    void trackIdleWork(
+      registerPeerEndpoint(db as any).catch((err) => {
+        logger.warn({ err }, "failed to register peer IPC endpoint in controller_instances");
+      }),
+    );
+  }
 
   // These jobs need not delay readiness, but their writes must finish before
   // an idle report can authorize sleep. Count the whole detached promise.
@@ -1192,13 +1282,25 @@ async function startServerWithDatabaseTeardown(
       logger.error({ err }, "startup reconciliation of built-in agents failed");
     }));
 
+  // Expire pending cards that older code paths left on done or cancelled
+  // issues (PAP-749). Idempotent, once per start, never on a timer.
+  void trackIdleWork(expirePendingInteractionsOnClosedIssues(db as any)
+    .then((result) => {
+      if (result.expired > 0 || result.failed > 0) {
+        logger.warn(result, "expired pending interactions on closed issues");
+      }
+    })
+    .catch((err) => {
+      logger.error({ err }, "startup sweep of pending interactions on closed issues failed");
+    }));
+
   // Force the instance onto the Kubernetes sandbox provider when configured via
   // env (PAPERCLIP_EXECUTION_MODE=kubernetes). Runs BEFORE the heartbeat resumes
   // queued runs so the policy + managed k8s environments are in place. A bad
   // PAPERCLIP_EXECUTION_MODE / PAPERCLIP_K8S_* value throws and fails startup
   // (fail-loud) rather than silently allowing local execution.
   try {
-    const policyResult = await bootstrapExecutionPolicyFromEnv(db as any);
+    const policyResult = await startupTimeline.precondition("execution_policy", () => bootstrapExecutionPolicyFromEnv(db as any));
     if (policyResult) {
       logger.warn(
         {
@@ -1236,13 +1338,23 @@ async function startServerWithDatabaseTeardown(
   // row of a provider that did not come up).
   try {
     const appLocals = (app as {
-      locals?: { bundledPluginsStartup?: Promise<unknown>; managedBundledPluginKeys?: readonly string[] };
+      locals?: { bundledPluginsStartup?: Promise<unknown>; managedBundledPluginKeys?: readonly string[]; managedUninstalledPluginKeys?: readonly string[] };
     }).locals;
-    const managedEnvironmentsResult = await applyManagedEnvironments(db as any, managedConfig, {
-      recovery: managedEnvironmentRecovery,
-      pluginsReady: appLocals?.bundledPluginsStartup,
-      autoInstalledPluginKeys: appLocals?.managedBundledPluginKeys,
-      workerManager: pluginWorkerManager,
+    const managedEnvironmentsResult = await startupTimeline.precondition("managed_environments", async () => {
+      await appLocals?.bundledPluginsStartup;
+      const retiredEnvironmentIds = await retireUninstalledPluginEnvironments(db as any, appLocals?.managedUninstalledPluginKeys ?? [], { logger })
+        .catch((err) => { logger.error({ err }, "could not retire environments of uninstalled managed plugins"); return [] as string[]; });
+      const result = await applyManagedEnvironments(db as any, managedConfig, {
+        recovery: managedEnvironmentRecovery,
+        pluginsReady: appLocals?.bundledPluginsStartup,
+        autoInstalledPluginKeys: appLocals?.managedBundledPluginKeys,
+        workerManager: pluginWorkerManager,
+      });
+      if (managedConfig) {
+        await moveAgentsOffRetiredEnvironments(db as any, retiredEnvironmentIds, managedConfig, { lifecycle: createAgentLifecycle(db as any), logger })
+          .catch((err) => logger.error({ err }, "could not move agents off retired environments"));
+      }
+      return result;
     });
     if (managedEnvironmentsResult) {
       logger.warn(managedEnvironmentsResult, "managed environments ensured from managed config");
@@ -1257,7 +1369,9 @@ async function startServerWithDatabaseTeardown(
     runIds?: readonly string[] | null,
   ) => Promise<unknown>) | null = null;
   let drainHeartbeatExecutionFinalizers: (() => Promise<void>) | null = null;
-  let prepareHotRestartShutdown: ((signal: "SIGINT" | "SIGTERM") => Promise<{
+  let handOffNativeRunsForShutdown: ((signal: "SIGINT" | "SIGTERM") => Promise<string[]>) | null = null;
+  let releaseSettledNativeProcessesForShutdown: (() => Promise<ShutdownSettledProcessRelease>) | null = null;
+  let prepareHotRestartShutdown: ((signal: "SIGINT" | "SIGTERM", now?: Date, abort?: AbortSignal) => Promise<{
     skipDrain: boolean;
     drainRunIds?: string[];
   }>) | null = null;
@@ -1274,6 +1388,23 @@ async function startServerWithDatabaseTeardown(
       });
     heartbeatSchedulerInFlight.add(tracked);
   };
+  // Deploy overlap: once this server starts runs, an older server still serving
+  // leaves new run starts to it (and starts them again if this server stops).
+  // Only where servers overlap and hear each other's notifications.
+  const runStartHandover = deploymentListenUrl !== null && controllerInstanceLeaseWork && config.heartbeatSchedulerEnabled
+    ? createRunStartHandover({
+      db: db as any,
+      coordinator: deliveryWork,
+      canDispatch: () => !heartbeatSchedulerStopped && !isProcessRunAdmissionClosed() && !isWarmStandby()
+        && readTaskDrain(new Date()) === null,
+      onResume: () => {
+        if (heartbeatSchedulerStopped) return;
+        trackHeartbeatSchedulerWork(accountingHeartbeat.resumeQueuedRunsAfterDrain().catch(err => {
+          logger.error({ err }, "failed to resume queued runs after the newer server stopped starting them");
+        }));
+      },
+    }) : null;
+  registerRunStartHandover(runStartHandover);
   const waitForHeartbeatSchedulerIdle = async () => {
     while (heartbeatSchedulerInFlight.size > 0) {
       await Promise.allSettled([...heartbeatSchedulerInFlight]);
@@ -1284,6 +1415,18 @@ async function startServerWithDatabaseTeardown(
   // instead of behind every unrelated startup recovery pass. Agents with a run
   // left `running`, or a queued retry/continuation, keep waiting for the full
   // queued-run pass registered after native restart recovery below.
+  if (heartbeat && config.heartbeatSchedulerEnabled && !isWarmStandby()) {
+    const reattachHeartbeat = heartbeat;
+    registerReattachPhaseWork(deliveryWork, db as any, {
+      claim: runIds => reattachHeartbeat.recoverNativeRunsAfterRestart(new Date(), runIds),
+      onEnd: summary => {
+        if (!summary.gatedStarts || heartbeatSchedulerStopped) return;
+        trackHeartbeatSchedulerWork(accountingHeartbeat.resumeQueuedRunsAfterDrain().catch(err => {
+          logger.error({ err }, "failed to start queued runs held during the reattach phase");
+        }));
+      },
+    });
+  }
   if (heartbeat) {
     const startupHeartbeat = heartbeat;
     trackHeartbeatSchedulerWork(timeStartupRecovery("fresh_queued_runs", async () => {
@@ -1362,6 +1505,18 @@ async function startServerWithDatabaseTeardown(
     () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby());
   trackHeartbeatSchedulerWork(providerTraceRetentionWork.ready);
   server.on("close", providerTraceRetentionWork.stop);
+  const toolConnectionContentDeletionWork = registerToolConnectionContentDeletionWork(db, deliveryWork,
+    () => !heartbeatSchedulerStopped && !isWarmStandby());
+  trackHeartbeatSchedulerWork(toolConnectionContentDeletionWork.ready);
+  server.on("close", toolConnectionContentDeletionWork.stop);
+  const googlePendingRevocationWork = registerGooglePendingRevocationWork(db, deliveryWork,
+    () => !heartbeatSchedulerStopped && !isWarmStandby());
+  trackHeartbeatSchedulerWork(googlePendingRevocationWork.ready);
+  server.on("close", googlePendingRevocationWork.stop);
+  const googleTechnicalInformationWork = registerGoogleTechnicalInformationWork(db, deliveryWork,
+    () => !heartbeatSchedulerStopped && !isWarmStandby());
+  trackHeartbeatSchedulerWork(googleTechnicalInformationWork.ready);
+  server.on("close", googleTechnicalInformationWork.stop);
   const executionSchedule = executionControlSchedule(db);
   const workspaceRecoveryRuntime = environmentRuntimeService(db, { pluginWorkerManager });
   const nativeRunnerEvidenceRetentionWorker = config.nativeHarnessBackupExpirationEnabled
@@ -1400,7 +1555,7 @@ async function startServerWithDatabaseTeardown(
   registerExecutionControlWork(deliveryWork, [
     { queue: DELIVERY_QUEUES.executionFinalization, run: () => reconcileAbandonedExecutionControl(db, new Date(), {
       startupCleanup: async scope => {
-        await accountingHeartbeat.cancelRun(scope.runId, "Native startup timed out; cancelling and verifying cleanup");
+        await accountingHeartbeat.cancelRun(scope.runId, NATIVE_STARTUP_TIMEOUT_CANCELLATION_REASON);
         await acknowledgeNativeStartupCleanup(db, scope);
       },
     }), next: executionSchedule.finalization },
@@ -1426,18 +1581,14 @@ async function startServerWithDatabaseTeardown(
   server.on("close", () => { void budgetEnforcementWorker.stop(); });
   const accountingWorker = registerCostAccountingWork(db, deliveryWork, accountingHeartbeat.reconcileCostAccounting);
   server.on("close", accountingWorker.stop);
+  const personCommentWaitWorker = registerPersonCommentWaitWork(db, deliveryWork);
+  server.on("close", personCommentWaitWorker.stop);
   skillSourceSync.start(deliveryWork);
   idleDeadlineOwners.skills = bindIdleDeadlineOwner(skillSourceSync.reconciliationSnapshot, readIdleSkillSourceSchedule,
     () => ({ coverage: { kind: "skill_sources" } }));
   skillPackageWork(db).start(deliveryWork);
   const runtimeAssetCleanup = runtimeAssetRetention(db).start(deliveryWork);
   server.on("close", () => { void runtimeAssetCleanup.stop(); });
-  const caseHandoffDeliveries = caseHandoffDeliveryService(db as any, { heartbeat: environmentLeaseCleanupHeartbeat });
-  deliveryWork.register(DELIVERY_QUEUES.caseHandoffs, {
-    retryMs: 5_000,
-    run: signal => caseHandoffDeliveries.sweepPending(signal),
-    hasPending: () => caseHandoffDeliveries.hasPending(),
-  });
   let unregisterTerminalWorkspaceProbe: (() => void) | undefined;
   let unsubscribeNativeResponsePresentation: (() => void) | undefined;
   let unsubscribeNativeWorkspaceFinalization: (() => void) | undefined;
@@ -1508,7 +1659,14 @@ async function startServerWithDatabaseTeardown(
     if (githubCanRun()) await githubConnectionEvents.pollOnce({ forSetup: true });
   }));
 
-  await timeStartupRecovery("tool_reviews", async () => {
+  // A queue's first pass scales with saved backlog and can wait on outside
+  // services, so none of them holds readiness: on a busy instance these passes
+  // took longer than a deploy's whole health-check window and the replacement
+  // server was killed before it reported ready. Each queue owns its work, is
+  // woken by commits and retries on its own schedule; a first pass that ends
+  // after ready is the same as any later pass. Requests are already served
+  // while they run, and shutdown and idle sleep wait for them as tracked work.
+  trackHeartbeatSchedulerWork(startupTimeline.background("tool_reviews", () => timeStartupRecovery("tool_reviews", async () => {
     if (config.heartbeatSchedulerEnabled) {
       await registerToolReviewExpiryWork(deliveryWork, app.locals.toolGateway,
         () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready;
@@ -1531,13 +1689,22 @@ async function startServerWithDatabaseTeardown(
       ? registerToolReviewProjectionWork(deliveryWork, { sweep: app.locals.toolGateway.repairActionReviewProjections, companies: app.locals.toolGateway.actionReviewProjectionCompanies },
         () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready
       : app.locals.toolGateway.repairActionReviewProjections();
-  }).catch((err: unknown) => logger.error({ err }, "startup tool review recovery failed"));
-  await timeStartupRecovery("gateway_sessions", () => config.heartbeatSchedulerEnabled
+  }).catch((err: unknown) => logger.error({ err }, "startup tool review recovery failed"))));
+  trackHeartbeatSchedulerWork(startupTimeline.background("gateway_sessions", () => timeStartupRecovery("gateway_sessions", () => config.heartbeatSchedulerEnabled
     ? registerGatewayCredentialExpiryWork(deliveryWork, app.locals.toolGateway,
       () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready
-    : app.locals.toolGateway.cleanupExpiredSessions()).catch((err: unknown) => logger.error({ err }, "startup gateway token cleanup failed"));
-  await timeStartupRecovery("delivery_workers", () => Promise.all([budgetEnforcementWorker, accountingWorker, fastResponseWorker, ...deliveryWorkers].map(worker => worker.ready)));
-  await Promise.all([githubEventWorker.ready, githubContinuityWorker.ready]);
+    : app.locals.toolGateway.cleanupExpiredSessions()).catch((err: unknown) => logger.error({ err }, "startup gateway token cleanup failed"))));
+  // Provider tasks outlive calls, restarts, and deploys; polling resumes from
+  // the rows. Tool calls create tasks whether or not heartbeats are scheduled,
+  // so recovery always runs; only waking an agent needs the scheduler.
+  trackHeartbeatSchedulerWork(startupTimeline.background("mcp_tasks", () => timeStartupRecovery("mcp_tasks", () =>
+    registerMcpTaskWork(deliveryWork, app.locals.toolGateway, heartbeat,
+      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready)
+    .catch((err: unknown) => logger.error({ err }, "startup provider task recovery failed"))));
+  trackHeartbeatSchedulerWork(startupTimeline.background("delivery_workers", () => timeStartupRecovery("delivery_workers",
+    () => Promise.all([budgetEnforcementWorker, accountingWorker, personCommentWaitWorker, fastResponseWorker, ...deliveryWorkers].map(worker => worker.ready)))));
+  trackHeartbeatSchedulerWork(startupTimeline.background("github_connections",
+    () => Promise.all([githubEventWorker.ready, githubContinuityWorker.ready])));
 
   if (heartbeat) {
     const secretProposals = createSecretProposalsService(db as any);
@@ -1550,6 +1717,8 @@ async function startServerWithDatabaseTeardown(
     );
     drainHeartbeatExecutionFinalizers = () =>
       heartbeat.drainActiveRunExecutions();
+    handOffNativeRunsForShutdown = signal => heartbeat.handOffNativeRunsForShutdown(signal);
+    releaseSettledNativeProcessesForShutdown = () => releaseOwnedSettledNativeRunProcessesAtShutdown(db as any);
     prepareHotRestartShutdown = heartbeat.prepareHotRestartShutdown;
     const routines = routineService(db as any, { pluginWorkerManager });
     const statusCardEvaluation = statusCardEvaluationService(db as any, heartbeat);
@@ -1615,8 +1784,8 @@ async function startServerWithDatabaseTeardown(
     let lastTerminalWorkspaceSkipLogAt = 0;
     const terminalWorkspaceWorker = registerTerminalWorkspaceWork(deliveryWork, {
       ...terminalWorkspaces,
-      terminalWorkspaceWorkSettled: (hints) => {
-        terminalWorkspaces.terminalWorkspaceWorkSettled?.(hints);
+      terminalWorkspaceWorkSettled: (hints, options) => {
+        terminalWorkspaces.terminalWorkspaceWorkSettled?.(hints, options);
         gitRestorePointWorker.issuesChanged();
       },
       sweepTerminalWorkspaces: async (limit, signal, options) => {
@@ -1631,7 +1800,7 @@ async function startServerWithDatabaseTeardown(
       },
     }, () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
     unregisterTerminalWorkspaceProbe = registerIdleLocalWorkProbe(() => terminalWorkspaceWorker.hasUnrecoveredWork() ? "present" : "none");
-    await terminalWorkspaceWorker.ready;
+    trackHeartbeatSchedulerWork(startupTimeline.background("terminal_workspaces", () => terminalWorkspaceWorker.ready));
 
     const adapterLoginReaper = createDeviceLoginReaper({
       store: createDbAdapterAuthSessionStore(db as any),
@@ -1662,13 +1831,13 @@ async function startServerWithDatabaseTeardown(
       result: Awaited<ReturnType<typeof setupTokenReaper.sweep>>,
     ) => {
       if (result.released > 0 || result.failed > 0) {
-        logger.info(result, "setup-token login reaper released leases");
+        logger.info(result, "setup-token login reaper cleared records");
       }
     };
 
-    const worktreeRunExecutionActivation = await resolveWorktreeRunExecutionActivationState({
+    const worktreeRunExecutionActivation = await startupTimeline.precondition("worktree_run_execution", () => resolveWorktreeRunExecutionActivationState({
       getExperimental: () => instanceSettingsService(db).getExperimental(),
-    });
+    }));
     logger.info(
       {
         state: worktreeRunExecutionActivation.armed ? "armed" : "disarmed",
@@ -1676,7 +1845,7 @@ async function startServerWithDatabaseTeardown(
       },
       "worktree run-execution cutoff state",
     );
-    const heartbeatSchedulingSuppression = await heartbeat.resolveSchedulingSuppression();
+    const heartbeatSchedulingSuppression = await startupTimeline.precondition("scheduling_suppression", () => heartbeat.resolveSchedulingSuppression());
 
     // Reap orphaned runs before timer ticks start so wakeups cannot coalesce
     // into a dead "running" row during startup recovery.
@@ -1758,124 +1927,164 @@ async function startServerWithDatabaseTeardown(
         throw err;
       });
       trackHeartbeatSchedulerWork(startupHeartbeatRecovery);
-      await startupHeartbeatRecovery;
+      // Adoption of old runs and the gates that can refuse a start finish
+      // before this server takes over (see the comment below).
+      await startupTimeline.precondition("native_recovery", () => startupHeartbeatRecovery);
     }
+    startupTimeline.mark("native_recovery");
 
-    if (config.heartbeatSchedulerEnabled) await heartbeat.registerResidualRecoveryWork(deliveryWork,
-      () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready;
+    // The first passes of the periodic recovery queues below (residual
+    // recovery, the full queued-run dispatch, watchdogs, native settlement)
+    // scale with saved work: minutes on a busy workspace. They need not finish
+    // before the server serves requests correctly, so they run after readiness,
+    // in this order, as tracked scheduler work:
+    // - Every gate that can refuse a start (the volume-free data gate, native
+    //   recovery failing closed) and the adoption of old runs (native recovery,
+    //   hot-restart adoption) still complete before ready.
+    // - Each queue is the owner of its work and is already retried, woken by
+    //   commits, and re-run on its deadline; a first pass that finishes after
+    //   ready is the same as any later pass.
+    // - Until the queued-run pass finishes, a queued turn still says it waits
+    //   for the server to finish recovery (see startup-recovery-state.ts).
+    // - Idle sleep stays blocked while the passes run (tracked work), and
+    //   shutdown waits for them like any scheduler work.
+    const runStartupRecoveryPasses = async () => {
+      if (!config.heartbeatSchedulerEnabled) return;
+      // Each pass is isolated: one that throws is logged and the passes after
+      // it still run. A pass's queue stays registered and retries on its own
+      // schedule (retry interval, deadlines, commit wakes).
+      const pass = async (name: string, work: () => unknown) => {
+        if (heartbeatSchedulerStopped) return;
+        try { await work(); }
+        catch (err) { logger.error({ err, startupRecoveryPass: name }, "startup recovery pass failed; its queue retries on its own schedule"); }
+      };
+      await pass("ResidualRecovery", () => heartbeat.registerResidualRecoveryWork(deliveryWork,
+      () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
     // Report-only ownership reconciliation (durable ownership plan, Phase 1).
     // Its first pass runs in the background so it never delays readiness.
-    if (config.heartbeatSchedulerEnabled) void registerOwnershipReconciliationWork(db as any, deliveryWork,
+      void registerOwnershipReconciliationWork(db as any, deliveryWork,
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
       { enabled: async () => !(await heartbeat.resolveSchedulingSuppression()).suppressed }).ready
       .catch(err => logger.warn({ err }, "ownership reconciliation report pass failed"));
-    if (config.heartbeatSchedulerEnabled) await heartbeat.registerActiveRunSilenceWork(deliveryWork,
-      () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready;
-    if (config.heartbeatSchedulerEnabled) {
-      const work = heartbeat.registerIssueStateRecoveryWork(deliveryWork,
-        () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
-      idleDeadlineOwners.watchdogs = bindIdleDeadlineOwner(work.watchdogs.reconciliationSnapshot,
-        heartbeat.readIdleWatchdogSchedule, () => ({ coverage: { kind: "watchdogs" } }));
-      await work.ready;
-    }
-    if (config.heartbeatSchedulerEnabled) await heartbeat.registerDeferredReceiptWork(deliveryWork,
-      () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready;
+      await pass("ActiveRunSilence", () => heartbeat.registerActiveRunSilenceWork(deliveryWork,
+      () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
+      await pass("IssueStateRecovery", async () => {
+        const work = heartbeat.registerIssueStateRecoveryWork(deliveryWork,
+          () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
+        idleDeadlineOwners.watchdogs = bindIdleDeadlineOwner(work.watchdogs.reconciliationSnapshot,
+          heartbeat.readIdleWatchdogSchedule, () => ({ coverage: { kind: "watchdogs" } }));
+        await work.ready;
+      });
+      await pass("DeferredReceipt", () => heartbeat.registerDeferredReceiptWork(deliveryWork,
+      () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
     // A connected conversation's Retry needs the chat callback createApp registered.
-    if (config.heartbeatSchedulerEnabled) await heartbeat.registerProviderLimitResumeWork(deliveryWork,
+      await pass("ProviderLimitResume", () => heartbeat.registerProviderLimitResumeWork(deliveryWork,
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
-      () => budgetResumeDelivery.prepareChatRetry).ready;
-    if (config.heartbeatSchedulerEnabled) {
-      const work = heartbeat.registerRunDispatchWork(deliveryWork,
-        () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
-      idleDeadlineOwners.retries = bindIdleDeadlineOwner(work.retries.reconciliationSnapshot, readIdleRetrySchedule,
-        snapshot => ({ coverage: { kind: "scheduled_retries", runIds: snapshot.runIds, wakeIds: snapshot.wakeIds }, issueWaits: snapshot.issueWaits }));
-      await work.ready;
-      logger.info({ processUptimeMs: Math.round(process.uptime() * 1000) }, "startup queued-run dispatch pass complete");
-    }
-    if (config.heartbeatSchedulerEnabled) await heartbeat.registerScheduledRetryCancellationWork(deliveryWork,
-      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready;
+      () => budgetResumeDelivery.prepareChatRetry).ready);
+      await pass("RunDispatch", async () => {
+        const work = heartbeat.registerRunDispatchWork(deliveryWork,
+          () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
+        idleDeadlineOwners.retries = bindIdleDeadlineOwner(work.retries.reconciliationSnapshot, readIdleRetrySchedule,
+          snapshot => ({ coverage: { kind: "scheduled_retries", runIds: snapshot.runIds, wakeIds: snapshot.wakeIds }, issueWaits: snapshot.issueWaits }));
+        try { await work.ready; }
+        // A failed first pass still ends the "waiting for server restart"
+        // status: the dispatch queue now owns those turns and retries them.
+        finally { setStartupQueuedRunPassPending(false); }
+        startupTimeline.mark("queued_run_pass");
+        // Queued-run dispatch is running here now: take new run starts over from
+        // an older server, then sweep the queue so runs it left start at once.
+        if (runStartHandover && !heartbeatSchedulerStopped) {
+          await runStartHandover.begin()
+            .catch(err => logger.warn({ err }, "could not record that this server starts runs; an older server keeps starting them"));
+          if (runStartHandover.isHandingOver()) work.wake();
+        }
+        logger.info({ processUptimeMs: Math.round(process.uptime() * 1000) }, "startup queued-run dispatch pass complete");
+      });
+      await pass("ScheduledRetryCancellation", () => heartbeat.registerScheduledRetryCancellationWork(deliveryWork,
+      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
 
-    if (config.heartbeatSchedulerEnabled) await heartbeat.registerCapturedInstructionCommitWork(deliveryWork,
-      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready;
-    if (config.heartbeatSchedulerEnabled) await heartbeat.registerInstructionDirectoryCleanupWork(deliveryWork,
-      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready;
-    if (config.heartbeatSchedulerEnabled) {
-      const worker = heartbeat.registerNativeWorkspaceFinalizationWork(deliveryWork,
-        () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby());
-      unsubscribeNativeWorkspaceFinalization = worker.stop;
-      server.on("close", worker.stop);
-
-      trackHeartbeatSchedulerWork(worker.ready);
-    }
-    if (config.heartbeatSchedulerEnabled) {
-      const worker = heartbeat.registerRetainedNativeSessionCleanupWork(deliveryWork,
-        () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby());
-      unsubscribeRetainedNativeSessionCleanup = worker.stop;
-      server.on("close", worker.stop);
-
-
-      trackHeartbeatSchedulerWork(worker.ready);
-    }
-    if (config.heartbeatSchedulerEnabled) {
-      const worker = heartbeat.registerExternalConversationSettlementWork(deliveryWork,
-        () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby());
-
-      trackHeartbeatSchedulerWork(worker.ready);
-    }
-    if (config.heartbeatSchedulerEnabled) {
-      const worker = heartbeat.registerNativeRecoveryNoticeWork(deliveryWork,
-        () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby());
-
-      trackHeartbeatSchedulerWork(worker.ready);
-    }
-    if (config.heartbeatSchedulerEnabled) {
-      const worker = heartbeat.registerNativeEnvironmentSettlementWork(deliveryWork,
-        () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby());
-
-      trackHeartbeatSchedulerWork(worker.ready);
-    }
-    if (config.heartbeatSchedulerEnabled) {
-      const worker = heartbeat.registerNativeRunProjectionWork(deliveryWork,
-        () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby());
-
-
-      trackHeartbeatSchedulerWork(worker.ready);
-    }
-    if (config.heartbeatSchedulerEnabled) {
-      const worker = heartbeat.registerNativeResultCommitWork(deliveryWork,
-        () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby());
-
-      trackHeartbeatSchedulerWork(worker.ready);
-    }
-    if (config.heartbeatSchedulerEnabled) await heartbeat.registerNativeStatusReassessmentWork(deliveryWork,
-      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready;
-    if (config.heartbeatSchedulerEnabled) await heartbeat.registerNativeReviewResponseWork(deliveryWork,
-      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready;
-    if (config.heartbeatSchedulerEnabled) {
-      const worker = heartbeat.registerNativeResponsePresentationWork(deliveryWork,
-        () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby());
-      unsubscribeNativeResponsePresentation = worker.stop;
-      server.on("close", worker.stop);
-      trackHeartbeatSchedulerWork(worker.ready);
-    }
-    if (config.heartbeatSchedulerEnabled) await heartbeat.registerNativePendingEffectWork(deliveryWork,
-      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready;
-    if (config.heartbeatSchedulerEnabled) await heartbeat.registerUnsafeWorkspaceExportWork(deliveryWork,
-      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready;
-    if (config.heartbeatSchedulerEnabled) await heartbeat.registerAutomaticCompletionReviewWork(deliveryWork,
-      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready;
-    if (config.heartbeatSchedulerEnabled) await heartbeat.registerObsoletePolicyReviewWork(deliveryWork,
-      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready;
-    if (config.heartbeatSchedulerEnabled) await heartbeat.registerCancelledWorkspacePreservationWork(deliveryWork,
-      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready;
-    if (config.heartbeatSchedulerEnabled) await heartbeat.registerStoppedInstructionCollectionWork(deliveryWork,
-      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready;
+      await pass("CapturedInstructionCommit", () => heartbeat.registerCapturedInstructionCommitWork(deliveryWork,
+      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
+      await pass("InstructionDirectoryCleanup", () => heartbeat.registerInstructionDirectoryCleanupWork(deliveryWork,
+      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
+      await pass("NativeWorkspaceFinalization", async () => {
+        const worker = heartbeat.registerNativeWorkspaceFinalizationWork(deliveryWork,
+          () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby());
+        unsubscribeNativeWorkspaceFinalization = worker.stop;
+        server.on("close", worker.stop);
+        trackHeartbeatSchedulerWork(worker.ready);
+      });
+      await pass("RetainedNativeSessionCleanup", async () => {
+        const worker = heartbeat.registerRetainedNativeSessionCleanupWork(deliveryWork,
+          () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby());
+        unsubscribeRetainedNativeSessionCleanup = worker.stop;
+        server.on("close", worker.stop);
+        trackHeartbeatSchedulerWork(worker.ready);
+      });
+      await pass("ExternalConversationSettlement", async () => {
+        const worker = heartbeat.registerExternalConversationSettlementWork(deliveryWork,
+          () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby());
+        trackHeartbeatSchedulerWork(worker.ready);
+      });
+      await pass("NativeRecoveryNotice", async () => {
+        const worker = heartbeat.registerNativeRecoveryNoticeWork(deliveryWork,
+          () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby());
+        trackHeartbeatSchedulerWork(worker.ready);
+      });
+      await pass("NativeEnvironmentSettlement", async () => {
+        const worker = heartbeat.registerNativeEnvironmentSettlementWork(deliveryWork,
+          () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby());
+        trackHeartbeatSchedulerWork(worker.ready);
+      });
+      await pass("NativeRunProjection", async () => {
+        const worker = heartbeat.registerNativeRunProjectionWork(deliveryWork,
+          () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby());
+        trackHeartbeatSchedulerWork(worker.ready);
+      });
+      await pass("NativeResultCommit", async () => {
+        const worker = heartbeat.registerNativeResultCommitWork(deliveryWork,
+          () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby());
+        trackHeartbeatSchedulerWork(worker.ready);
+      });
+      await pass("NativeStatusReassessment", () => heartbeat.registerNativeStatusReassessmentWork(deliveryWork,
+      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
+      await pass("NativeReviewResponse", () => heartbeat.registerNativeReviewResponseWork(deliveryWork,
+      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
+      await pass("NativeResponsePresentation", async () => {
+        const worker = heartbeat.registerNativeResponsePresentationWork(deliveryWork,
+          () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby());
+        unsubscribeNativeResponsePresentation = worker.stop;
+        server.on("close", worker.stop);
+        trackHeartbeatSchedulerWork(worker.ready);
+      });
+      await pass("NativePendingEffect", () => heartbeat.registerNativePendingEffectWork(deliveryWork,
+      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
+      await pass("UnsafeWorkspaceExport", () => heartbeat.registerUnsafeWorkspaceExportWork(deliveryWork,
+      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
+      await pass("AutomaticCompletionReview", () => heartbeat.registerAutomaticCompletionReviewWork(deliveryWork,
+      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
+      await pass("ObsoletePolicyReview", () => heartbeat.registerObsoletePolicyReviewWork(deliveryWork,
+      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
+      await pass("CancelledWorkspacePreservation", () => heartbeat.registerCancelledWorkspacePreservationWork(deliveryWork,
+      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
+      await pass("StoppedInstructionCollection", () => heartbeat.registerStoppedInstructionCollectionWork(deliveryWork,
+      () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
+    startupTimeline.mark("recovery_passes");
+    };
 
     const runStartupHousekeeping = async () => {
       const step = (name: string, work: () => Promise<unknown>) =>
         work().catch((err: unknown) => {
           logger.error({ err, startupStep: name }, "startup housekeeping step failed");
         });
+      await step("plugin_availability_notifications", async () => registerCloudPluginNotifications(
+        db,
+        deliveryWork,
+        () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby(),
+        process.env,
+        fetch,
+        { pluginWorkerManager },
+      )?.ready);
       await step("secret_proposal_expiry", () => registerSecretProposalExpiryWork(deliveryWork, secretProposals,
         () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
       await step("custom_image_setup_cleanup", () => registerCustomImageCleanupWork(deliveryWork, environmentCustomImages,
@@ -1894,7 +2103,7 @@ async function startServerWithDatabaseTeardown(
       const loginSchedule = loginCleanupSchedule(db, config.heartbeatSchedulerIntervalMs);
       await step("login_cleanup_workers", () => registerLoginCleanupWork(deliveryWork, [
         { queue: DELIVERY_QUEUES.adapterLoginCleanup, run: () => adapterLoginReaper.sweep().then(logAdapterLoginReaperResult), next: loginSchedule.adapter },
-        { queue: DELIVERY_QUEUES.setupTokenCleanup, run: () => setupTokenReaper.sweep().then(logSetupTokenReaperResult), next: loginSchedule.setupToken },
+        { queue: DELIVERY_QUEUES.setupTokenCleanup, run: () => setupTokenReaper.sweep().then(logSetupTokenReaperResult), next: loginSchedule.setupToken, retryDelayMs: setupTokenReaper.retryDelayMs },
       ], () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped, config.heartbeatSchedulerIntervalMs).ready);
       // Retry any orphan sandbox teardown left by a failed acquire before a
       // server restart, so a leaked sandbox does not stay allocated.
@@ -1903,6 +2112,8 @@ async function startServerWithDatabaseTeardown(
         () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
       await step("approval_queue_seeding", () => registerApprovalQueueSeedingWork(deliveryWork, approvalQueueSeedingService(db as any),
         () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
+      // Once per start, not a recurring scan: clear agent setup checklists a day past expiry.
+      await step("agent_setup_progress_cleanup", () => agentSetupProgressService(db).sweepExpired());
       await step("approval_retention", () => registerApprovalRetentionWork(deliveryWork, approvalRetentionService(db as any),
         () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
       await step("join_request_retention", () => registerJoinRequestRetentionWork(deliveryWork, joinRequestRetentionService(db as any),
@@ -1925,6 +2136,24 @@ async function startServerWithDatabaseTeardown(
           () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
         trackHeartbeatSchedulerWork(status.ready);
       }
+      const coordIssues = issueService(db as any);
+      const coordDeadlines = coordinationDeadlinesService(db as any, {
+        heartbeat,
+        checkIssueReady: async (issueId) =>
+          (await coordIssues.getDependencyReadiness(issueId)).isDependencyReady,
+        dispatchRoutineBatch: async ({ routineId, payload, idempotencyKey }) => {
+          const run = await routines.runRoutine(routineId, {
+            source: "api",
+            payload,
+            idempotencyKey,
+          });
+          if (run.status === "failed") {
+            throw new RoutineBatchRunFailedError(
+              run.failureReason ?? "Routine event-trigger batch run failed",
+            );
+          }
+        },
+      });
       const scheduled = registerScheduledWork(deliveryWork, {
         retryMs: config.heartbeatSchedulerIntervalMs,
         tickAgentTimers: async signal => {
@@ -1942,22 +2171,54 @@ async function startServerWithDatabaseTeardown(
           () => !signal.aborted && !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).then(result => {
           if (result.triggered > 0) logger.info({ ...result }, "routine scheduler tick enqueued runs");
         }),
+        nextCoordinationDeadlineAt: () => coordDeadlines.nextDeadlineAt(),
+        tickCoordinationDeadlines: signal => coordDeadlines.tickDeadlines(new Date(),
+          () => !signal.aborted && !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).then(result => {
+          if (result.evaluatedRequirements > 0 || result.flushedTriggers > 0) {
+            logger.info({ ...result }, "coordination deadlines tick completed");
+          }
+        }),
       });
       idleDeadlineOwners.quota = bindIdleDeadlineOwner(scheduled.monitors.reconciliationSnapshot, readIdleQuotaSchedule,
         snapshot => ({ issueWaits: snapshot.issueWaits }));
-      trackHeartbeatSchedulerWork(Promise.all([scheduled.timers.ready, scheduled.monitors.ready, scheduled.routines.ready]));
+      if (scheduled.coordination) {
+        idleDeadlineOwners.coordination = bindIdleDeadlineOwner(
+          scheduled.coordination.reconciliationSnapshot,
+          readIdleCoordinationSchedule,
+          () => ({ coverage: { kind: "coordination_deadlines" } }),
+        );
+      }
+      trackHeartbeatSchedulerWork(Promise.all([
+        scheduled.timers.ready,
+        scheduled.monitors.ready,
+        scheduled.routines.ready,
+        ...(scheduled.coordination ? [scheduled.coordination.ready] : []),
+      ]));
     };
-    trackHeartbeatSchedulerWork(runStartupHousekeeping().then(() => {
-      if (!heartbeatSchedulerStopped) startHeartbeatScheduler();
-    }));
+    // Same order as before: recovery passes, then housekeeping, then the
+    // scheduler. A pass that fails is logged and the passes after it, the
+    // housekeeping and the scheduler still run, as after a failed housekeeping
+    // step. A queue whose first pass failed stays registered and retries.
+    setStartupQueuedRunPassPending(true);
+    trackHeartbeatSchedulerWork(runStartupRecoveryPasses()
+      .catch((err: unknown) => { logger.error({ err }, "startup recovery passes failed; their queues retry on their own schedule"); })
+      .finally(() => setStartupQueuedRunPassPending(false))
+      .then(() => {
+        startupTimeline.log("startup recovery passes complete");
+        return runStartupHousekeeping();
+      })
+      .then(() => {
+        if (!heartbeatSchedulerStopped) startHeartbeatScheduler();
+      }));
   } else {
     // The heartbeat scheduler is disabled, but the orphan-sandbox cleanup sweep
     // is still required. A failed acquire can leak a paid provider sandbox, so
     // this path registers the same startup recovery and pending-work deadlines
     // as the enabled path.
-    await startEnvironmentCleanup();
+    trackHeartbeatSchedulerWork(startupTimeline.background("environment_lease_cleanup", startEnvironmentCleanup));
   }
   
+  let idleWakeBackup: Promise<void> | null = null;
   if (config.databaseBackupEnabled) {
     const backupIntervalMs = config.databaseBackupIntervalMinutes * 60 * 1000;
 
@@ -1972,20 +2233,25 @@ async function startServerWithDatabaseTeardown(
     // The final pre-sleep dump remains on the volume throughout sleep. Take
     // a fresh backup on restart before idle eligibility is enabled, including
     // after rollback of the opt-in flag. Failure retains the marker for retry.
+    // A dump grows with the database, so it holds idle eligibility, not
+    // readiness.
     if (!isWarmStandby() && existsSync(idleBackupWakeMarker(config.databaseBackupDir))) {
-      await runServerDatabaseBackup("scheduled").catch(() => {});
+      idleWakeBackup = startupTimeline.background("idle_wake_backup", () => runServerDatabaseBackup("scheduled").catch(() => {}));
+      trackHeartbeatSchedulerWork(idleWakeBackup);
     }
-    await registerDatabaseBackupWork(deliveryWork, {
+    trackHeartbeatSchedulerWork(startupTimeline.background("database_backups", () => registerDatabaseBackupWork(deliveryWork, {
       intervalMs: backupIntervalMs,
       run: () => runServerDatabaseBackup("scheduled"),
-    }).ready;
+    }).ready));
   }
   
   // Wait for external adapters to finish loading before accepting requests.
   // Without this, adapter type validation (assertKnownAdapterType) would
   // reject valid external adapter types during the startup loading window.
-  const { waitForExternalAdapters } = await import("./adapters/registry.js");
-  await waitForExternalAdapters();
+  await startupTimeline.precondition("external_adapters", async () => {
+    const { waitForExternalAdapters } = await import("./adapters/registry.js");
+    await waitForExternalAdapters();
+  });
 
   // Reconcile the agent-creation picker to the declaratively-configured adapter
   // set (PAPERCLIP_ADAPTERS). Must run after external adapters are loaded so the
@@ -2000,14 +2266,19 @@ async function startServerWithDatabaseTeardown(
   }
 
   if (deploymentListenUrl !== null) {
-    await assertEphemeralServerData(db as any);
-    const qualification = await qualifyCloudConfigurationForCurrentImage(db as any);
+    const qualification = await startupTimeline.precondition("cloud_configuration", () => qualifyCloudConfigurationForCurrentImage(db as any, {
+      bundledManifestsReady: app.locals.bundledPluginManifestsReady,
+    }));
     if (qualification && !qualification.configurationPackagesEligible) {
       throw new Error(`Volume-free server packages are not eligible: ${qualification.blockers.map(blocker => blocker.code).join(", ")}`);
     }
   }
-  markIdleStartupComplete({ scheduledBackups: config.databaseBackupEnabled });
+  const markIdleStartup = () => markIdleStartupComplete({ scheduledBackups: config.databaseBackupEnabled });
+  if (idleWakeBackup) void idleWakeBackup.then(markIdleStartup);
+  else markIdleStartup();
   setStartupRecoveryPhase("ready");
+  startupTimeline.mark("ready");
+  startupTimeline.log("startup timeline at readiness");
   deploymentHints?.markReady();
   logger.info(`Server startup recovery complete on ${config.host}:${listenPort}`);
   void systemdNotify(["--ready", `--status=Listening on ${config.host}:${listenPort}`]).then((notified) => {
@@ -2015,14 +2286,21 @@ async function startServerWithDatabaseTeardown(
   });
   if (process.env.PAPERCLIP_OPEN_ON_LISTEN === "true") {
     const openHost = config.host === "0.0.0.0" || config.host === "::" ? "127.0.0.1" : config.host;
-    const url = `http://${openHost}:${listenPort}`;
+    const boardUrl = `http://${openHost.includes(":") ? `[${openHost}]` : openHost}:${listenPort}`;
+    const operator = config.deploymentMode === "local_trusted" ? localOperatorCredential() : null;
+    let url = boardUrl;
+    try {
+      if (operator?.required) url = operator.signInUrl(boardUrl);
+    } catch (err) {
+      logger.warn({ err }, "Could not make a board sign-in link; run `paperclipai open` to sign in");
+    }
     void import("open")
       .then((mod) => mod.default(url))
       .then(() => {
-        logger.info(`Opened browser at ${url}`);
+        logger.info(`Opened browser at ${boardUrl}`);
       })
       .catch((err) => {
-        logger.warn({ err, url }, "Failed to open browser on startup");
+        logger.warn({ err, url: boardUrl }, "Failed to open browser on startup");
       });
   }
   printStartupBanner({
@@ -2043,6 +2321,10 @@ async function startServerWithDatabaseTeardown(
         databaseBackupRetentionDays: config.databaseBackupRetentionDays,
         databaseBackupDir: config.databaseBackupDir,
   });
+  if (config.deploymentMode === "local_trusted" && localOperatorCredential().required
+    && process.env.PAPERCLIP_OPEN_ON_LISTEN !== "true") {
+    console.log("  Open the board from this computer with `paperclipai open`.");
+  }
   const boardClaimUrl = getBoardClaimWarningUrl(config.host, listenPort);
   if (boardClaimUrl) {
     const red = "\x1b[41m\x1b[30m";
@@ -2071,14 +2353,32 @@ async function startServerWithDatabaseTeardown(
     const shutdownStartedAt = Date.now();
     logger.info({ signal }, "shutdown signal received; starting ordered shutdown");
     eventLoopStallMonitor.stop();
+    const nativeHandOffStartedAt = Date.now();
+    const nativeHandOff = runStartHandover && handOffNativeRunsForShutdown
+      ? handOffNativeRunsForShutdown(signal).then(runIds => {
+        logger.info({ signal, runs: runIds.length, durationMs: Date.now() - nativeHandOffStartedAt },
+          "handed live native runs to the next server at shutdown start");
+      }, err => { logger.warn({ err, signal }, "early native run hand-off failed; the graceful drain hands them off"); })
+      : null;
     setStartupRecoveryPhase("draining");
     for (const client of liveEventsWebSocketServer.clients) client.close(1012, "Server restarting");
     liveEventsWebSocketServer.close();
     // Finish admitted HTTP requests while their services, workers and database
     // are still available. Railway must switch routing before signaling A.
-    await closeHttpListenerForShutdown({ server, signal, timeoutMs: 30_000, log: logger, closeRunAdmission: closeProcessRunAdmission,
+    // An older server still serving (rollback, failed deploy) starts runs again at once:
+    // the release starts when run admission closes, and shutdown waits for it below.
+    let runStartRelease: Promise<void> | undefined;
+    await closeHttpListenerForShutdown({ server, signal, timeoutMs: 30_000, log: logger, closeRunAdmission: () => {
+      closeProcessRunAdmission();
+      runStartRelease = runStartHandover?.release();
+    },
       drainRequests: abort => drainHttpRequestWork(app, abort) });
     const preDrain = createPreDrainShutdownBudget({ signal, log: logger });
+    await preDrain.run("run_start_handover_release", async () => {
+      await runStartRelease;
+      // A failed clear is retried once more before the workers stop.
+      await runStartHandover?.release();
+    });
     await preDrain.run("systemd_notify", () =>
       systemdNotify(["--stopping", `--status=Stopping after ${signal}`]));
     heartbeatSchedulerStopped = true;
@@ -2101,6 +2401,9 @@ async function startServerWithDatabaseTeardown(
       await runEvidenceMigrationWork?.stop();
     });
     await preDrain.run("provider_trace_retention_stop", () => providerTraceRetentionWork.stop());
+    await preDrain.run("tool_connection_content_deletion_stop", () => toolConnectionContentDeletionWork.stop());
+    await preDrain.run("google_pending_revocation_stop", () => googlePendingRevocationWork.stop());
+    await preDrain.run("google_technical_information_stop", () => googleTechnicalInformationWork.stop());
     await preDrain.run("skill_version_retention_dispose", async () => {
       await skillVersionRetentionWorker?.dispose();
     });
@@ -2110,13 +2413,14 @@ async function startServerWithDatabaseTeardown(
     unregisterTerminalWorkspaceProbe?.();
     unsubscribeNativeWorkspaceSyncRetention?.();
 
+    if (nativeHandOff) await preDrain.run("native_run_hand_off", () => nativeHandOff);
     const prepareHotRestart = prepareHotRestartShutdown;
     const heartbeatShutdown = await coordinateHeartbeatSchedulerShutdown({
       signal,
       prepareHotRestartShutdown: prepareHotRestart
         ? async (preparationSignal) => {
-          const preparation = await preDrain.run("hot_restart_prepare", () =>
-            prepareHotRestart(preparationSignal));
+          const preparation = await preDrain.run("hot_restart_prepare", abort =>
+            prepareHotRestart(preparationSignal, undefined, abort));
           if (preparation.outcome === "completed") return preparation.value;
           if (preparation.outcome === "failed") throw preparation.error;
           throw new Error("hot-restart shutdown preparation timed out");
@@ -2170,33 +2474,47 @@ async function startServerWithDatabaseTeardown(
 
     await workspaceRecoveryStop;
 
-    const telemetryClient = getTelemetryClient();
-    if (telemetryClient) {
-      telemetryClient.stop();
+    const releaseSettledNativeProcesses = releaseSettledNativeProcessesForShutdown;
+    if (releaseSettledNativeProcesses) {
       await runBoundedShutdownStep({
-        step: "telemetry_flush",
+        step: "settled_native_process_release",
         signal,
-        timeoutMs: 5_000,
-        run: () => telemetryClient.flush(),
+        timeoutMs: 3_000,
+        run: async () => {
+          const release = await releaseSettledNativeProcesses();
+          logger.info({ signal, ...release }, "released the process identity of settled native runs this server ran");
+          return release;
+        },
         log: logger,
       });
     }
 
-    await cancellationDelivery?.stop();
-    await runtimeResponseDelivery?.stop();
-    await deploymentHints?.stop();
-    await deliveryWork.stop();
-    await managedEnvironmentRecovery.stop();
+    if (getTelemetryClient()) {
+      await runBoundedShutdownStep({
+        step: "telemetry_flush",
+        signal,
+        timeoutMs: 5_000,
+        // Flushes queued events, then closes the Cloud PostHog client if any.
+        run: () => shutdownTelemetry(),
+        log: logger,
+      });
+    }
+
+    // One deadline covers every stop from here through the application
+    // teardown, and each step is logged by name. A stalled stop must not keep
+    // a finished server alive until the platform's SIGKILL.
+    const postDrain = createPostDrainShutdownBudget({ signal, log: logger });
+    await postDrain.run("cancellation_delivery_stop", async () => { await cancellationDelivery?.stop(); });
+    await postDrain.run("runtime_response_delivery_stop", async () => { await runtimeResponseDelivery?.stop(); });
+    await postDrain.run("deployment_hints_stop", async () => { await deploymentHints?.stop(); });
+    await postDrain.run("delivery_work_final_stop", () => deliveryWork.stop());
+    await postDrain.run("managed_environment_recovery_stop", () => managedEnvironmentRecovery.stop());
 
     // Whatever the drain did not finalize (timed-out runs, the hot-restart
     // skip path) still has a local-only tail when the in-flight run-log
     // mirror is enabled; upload those tails now so an orderly restart
     // never loses run output. No-op when the mirror is off.
-    try {
-      await flushInFlightRunLogMirrors();
-    } catch (err) {
-      logger.error({ err, signal }, "run-log in-flight mirror flush failed");
-    }
+    await postDrain.run("run_log_mirror_flush", () => flushInFlightRunLogMirrors());
 
     const appShutdown = (app as { locals?: { paperclipShutdown?: () => Promise<void> } }).locals
       ?.paperclipShutdown;
@@ -2213,7 +2531,13 @@ async function startServerWithDatabaseTeardown(
     await finalizeServerShutdown({
       signal,
       shutdownAppServices: async () => {
-        try { await appShutdown?.(); } finally { await stopControllerInstanceLease(); }
+        try { await appShutdown?.(); } finally {
+          await shutdownSkillPackageCacheTrims(db).catch(() => {});
+          await shutdownGitHubCatalogRevalidations(db).catch(() => {});
+          await runStartHandover?.stop().catch(() => {});
+          registerRunStartHandover(null);
+          try { await tailscaleNetworks.close(); } finally { await stopControllerInstanceLease(); }
+        }
       },
       closeHttpListener: () =>
         closeHttpListenerForShutdown({ server, signal, log: logger }),
@@ -2228,6 +2552,7 @@ async function startServerWithDatabaseTeardown(
       shutdownInstrumentation,
       shutdownSentry,
       log: logger,
+      postDrain,
     });
 
     if (!exitProcess && server.listening) {

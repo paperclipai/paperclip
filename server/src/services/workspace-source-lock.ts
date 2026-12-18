@@ -6,6 +6,7 @@ import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { canonicalRepositoryRoot } from "./execution-workspace-source-roots.js";
 import { readWorkspaceGitSourceRoots } from "./workspace-git-source-roots.js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
+import { WORKSPACE_SOURCE_KEY_LIMIT } from "./workspace-source-key-limit.js";
 
 type SourceTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type SourceLockScope = { db: Db; companyId: string; keys: Set<string>; transaction: SourceTransaction; active: boolean };
@@ -85,7 +86,7 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
     ...(input.issueIds ?? []).map(id => `isolated_repository_source:${input.companyId}:${id}`),
     ...(input.projectIds ?? []).map(id => `managed_project_source:${input.companyId}:${id}`),
   ])].sort();
-  if (keys.length > 128) throw new Error("workspace_source_scope_limit");
+  if (keys.length > WORKSPACE_SOURCE_KEY_LIMIT) throw new Error("workspace_source_scope_limit");
   const held = heldScope();
   if (wait && held?.db === db) throw new Error("workspace_source_wait_requires_independent_scope");
   const acquire = async (scope: SourceLockScope, nonblocking: boolean) => {
@@ -99,7 +100,7 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
     }
   };
   if (held?.db === db) {
-    if (new Set([...held.keys, ...keys]).size > 128) throw new Error("workspace_source_scope_limit");
+    if (new Set([...held.keys, ...keys]).size > WORKSPACE_SOURCE_KEY_LIMIT) throw new Error("workspace_source_scope_limit");
     if (held.companyId !== input.companyId) throw new Error("workspace_source_company_mismatch");
     const onlyProjectKeys = keys.filter(key => !held.keys.has(key)).every(key => key.startsWith("managed_project_source:"));
     const alreadyHasProject = [...held.keys].some(key => key.startsWith("managed_project_source:"));
@@ -109,12 +110,23 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
   return withDedicatedDbConnection(db, connection => connection.transaction(async transaction => {
     const scope: SourceLockScope = { db, companyId: input.companyId, transaction, keys: new Set<string>(), active: true };
     try {
+      let idleTimeoutMs: number;
       if (wait) {
         await acquireQueuedSourceLocks(db, transaction, keys, wait);
         for (const key of keys) scope.keys.add(key);
-      } else await acquire(scope, tryOnly);
-      const rows = await transaction.execute(sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`);
-      return await withWorkspaceLockKeepalive(transaction, Number(rows[0]?.idle_timeout_ms),
+        const rows = await transaction.execute(sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`);
+        idleTimeoutMs = Number(rows[0]?.idle_timeout_ms);
+      } else if (!tryOnly && keys.length === 1) {
+        const rows = await transaction.execute(sql`select pg_advisory_xact_lock(hashtextextended(${keys[0]!}, 0)),
+          (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`);
+        scope.keys.add(keys[0]!);
+        idleTimeoutMs = Number(rows[0]?.idle_timeout_ms);
+      } else {
+        await acquire(scope, tryOnly);
+        const rows = await transaction.execute(sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`);
+        idleTimeoutMs = Number(rows[0]?.idle_timeout_ms);
+      }
+      return await withWorkspaceLockKeepalive(transaction, idleTimeoutMs,
         () => sourceLocks.run(scope, () => action(transaction)));
     } finally {
       scope.active = false;

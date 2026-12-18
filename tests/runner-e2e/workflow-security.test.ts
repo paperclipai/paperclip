@@ -150,9 +150,12 @@ describe("public repository paid workflow security", () => {
         expect(nodeBootstrapStep, name).toContain("uses: actions/setup-node@");
         expect(nodeBootstrapStep, name).not.toContain("cache: pnpm");
 
-        const nodeVersionMatch = nodeBootstrapStep.match(
-          /^\s*node-version:\s*["']?(\d+)(?:\.(\d+))?/mu,
-        );
+        const nodeVersionFile = nodeBootstrapStep.match(/^\s*node-version-file:\s*["']?([^\s"']+)/mu)?.[1];
+        if (nodeVersionFile) expect(nodeVersionFile, name).toBe(".nvmrc");
+        const nodeVersion = nodeVersionFile
+          ? (await readFile(path.join(repositoryRoot, nodeVersionFile), "utf8")).trim()
+          : nodeBootstrapStep.match(/^\s*node-version:\s*["']?([^\s"']+)/mu)?.[1] ?? "";
+        const nodeVersionMatch = nodeVersion.match(/^(\d+)(?:\.(\d+))?/u);
         expect(nodeVersionMatch, name).not.toBeNull();
         const nodeMajor = Number(nodeVersionMatch![1]);
         const nodeMinor = Number(nodeVersionMatch![2] ?? 0);
@@ -282,9 +285,10 @@ describe("public repository paid workflow security", () => {
     expect(authorizeJob.match(/actions\/checkout@/gu)).toHaveLength(1);
     expect(authorizeJob).toContain("ref: ${{ github.sha }}");
     expect(authorizeJob).not.toContain("ref: ${{ needs.authorize.outputs.target_sha }}");
-    expect(authorizeJob.match(/run: pnpm install.*$/gmu)).toEqual([
-      "run: pnpm install --lockfile-only --frozen-lockfile --ignore-scripts --offline",
+    expect(authorizeJob.match(/run: node tests\/runner-e2e\/prepare-report-lock\.mjs --reporting-preflight$/gmu)).toEqual([
+      "run: node tests/runner-e2e/prepare-report-lock.mjs --reporting-preflight",
     ]);
+    expect(authorizeJob).not.toContain("run: pnpm install");
     expect(targetLockJob).toContain("name: Resolve target pnpm lockfile");
     expect(targetLockJob).toContain("needs: authorize");
     expect(targetLockJob).toContain(
@@ -704,6 +708,11 @@ describe("public repository paid workflow security", () => {
     expect(buildJob).toContain(
       "node packages/paperclip-runner/scripts/materialize-opencode-binary.mjs",
     );
+    // The source server imports the plugin SDK from generated output. Build,
+    // check and ship it once so a missing dist fails here, not in every cell.
+    expect(buildJob).toContain("node scripts/ensure-plugin-build-deps.mjs");
+    expect(buildJob).toMatch(/archive_paths=\(\n(?:\s+\S+\n)*?\s+packages\/plugins\/sdk\/dist\n/u);
+    expect(testJob).toContain("Campaign outputs lack $entry");
     expect(buildJob).toContain("runner-e2e-build-bundle.tar.gz.sha256");
     expect(buildJob).toContain("runner-e2e-provider-pack.tar.gz.sha256");
     expect(buildJob).toContain(
@@ -795,6 +804,8 @@ describe("public repository paid workflow security", () => {
       expect(job).not.toContain("resolved-target-lockfile");
       expect(job, jobName).not.toContain("--no-frozen-lockfile");
       expect(job, jobName).not.toContain("--lockfile-only");
+      expect(job, jobName).not.toContain("--reporting-preflight");
+      expect(job, jobName).toContain("--reporting-install -- pnpm install --frozen-lockfile --ignore-scripts");
       expect(install, jobName).toBeGreaterThan(job.indexOf("ref: ${{ github.sha }}"));
       const credentials = job.indexOf("aws-actions/configure-aws-credentials@");
       if (credentials >= 0) expect(install).toBeLessThan(credentials);

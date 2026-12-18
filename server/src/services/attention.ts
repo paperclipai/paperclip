@@ -1,76 +1,208 @@
-import { recoveryActionAttentionCondition, ATTENTION_BUDGET_WARNING_PERCENT, ATTENTION_AGENT_ERROR_STATUS, collapsePendingConfirmationsToNewest, loadNewestSettledConfirmationAt, readRunIssueId, listFailedRunsWithNewerRun, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
-import { approvalExecutionIssueCondition, firstApprovalIssueId } from "./approval-visibility.js";
-import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { runsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutRecoveryTextForSupportSession } from "./cloud-support-session.js";
+import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
+import { shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert, shouldInvalidateAttentionSummaryForLiveEvent } from "./attention-live-invalidation.js";
+import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
+import { firstApprovalIssueId } from "./approval-visibility.js";
+import { Param, SQL, StringChunk, and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
+  activityLog,
+  agentWakeupRequests,
   agents,
   approvals,
-  assets,
+  budgetIncidents,
+  channelAccessMembers,
+  channels,
+  chatConversations,
+  chatDeliveries,
+  chatEndpoints,
+  chatGitHubReviews,
   companies,
+  companyMemberships,
   decisionBundles,
-  decisionQueueItems,
-  decisionQueues,
-  decisionTrainingExamples,
+  decisionRetention,
   decisionTriage,
   decisions,
+  executionWorkspaces,
+  heartbeatRunEvents,
   heartbeatRuns,
   inboxDismissals,
-  invites,
+  instanceUserRoles,
+  issueAccessGrants,
   issueApprovals,
-  issueAttachments,
-  issueDocuments,
+  issueComments,
   issueRecoveryActions,
   issueRelations,
   issueThreadInteractions,
   issues,
   joinRequests,
-  documents,
+  principalPermissionGrants,
+  projectAccessMembers,
   projects,
-  projectWorkspaces,
+  statusDecisions,
+  toolActionDeliveries,
+  userInboxAgentPolicies,
 } from "@paperclipai/db";
-import { deriveProjectUrlKey } from "@paperclipai/shared";
+import { ATTENTION_CLAIMABLE_SOURCE_KINDS, ATTENTION_PERSONAL_VIEWS } from "@paperclipai/shared";
+import { normalizedContentHash } from "@paperclipai/shared/portability-hash";
 import type {
+  AttentionAudience,
+  AttentionClaimResult,
+  AttentionCloseMode,
   AttentionDecisionVerb,
   AttentionFeed,
   AttentionSummary,
   AttentionTaskIndex,
   AttentionFeedQuery,
+  AttentionFeedView,
   AttentionDetailImage,
   AttentionItem,
   AttentionItemDetail,
   AttentionProjectRef,
+  AttentionRequestKind,
   AttentionQueueRef,
   AttentionResolverAudience,
   AttentionSeverity,
   AttentionSortMode,
   AttentionSourceKind,
+  AttentionStale,
   AttentionSubject,
+  AttentionTransferResult,
   AttentionTriageAttribution,
+  AttentionViewCounts,
   AttentionWorkspaceRef,
+  IssueThreadInteraction,
   IssueThreadInteractionEffectiveResolverPolicySource,
   IssueThreadInteractionResolverPolicyProvenance,
-  IssueReviewPolicy,
 } from "@paperclipai/shared";
 import { withoutSqlStatementText } from "@paperclipai/shared";
-import { badRequest } from "../errors.js";
-import { listAttentionExhaustedRuns } from "./attention-exhausted-runs.js";
-import { budgetService } from "./budgets.js";
+import { inUuidArray } from "../database-id-filter.js";
+import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import {
   BLOCKER_ATTENTION_MAX_DEPTH,
   BLOCKER_ATTENTION_MAX_NODES,
-  issueService,
 } from "./issues.js";
-import { attentionIssueCondition, executionIssueCondition } from "./issue-visibility.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
-import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
+import {
+  authorizationService,
+  canActorReadApproval,
+  issueReadSqlCondition,
+  type AuthorizationActor,
+} from "./authorization.js";
+import { cacheInvalidationBus } from "./cache-invalidation-bus.js";
+import {
+  subscribeAllCompanyLiveEvents,
+  subscribeCompanyResyncSignals,
+  subscribeGlobalLiveEvents,
+} from "./live-events.js";
+import { humanCreatedIssueCondition } from "./issue-participation.js";
+import { attentionAlreadyClosedError } from "./attention-already-closed.js";
+import { inboxDismissalService } from "./inbox-dismissals.js";
+import { assertInteractionRoutingRecipientAllowed } from "./issue-thread-interactions.js";
+import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
-import { decisionQueueService } from "./decision-queues.js";
 import {
   decisionRetentionService,
   DEFAULT_DECISION_SHELF_DAYS,
+  type DecisionRetentionState,
 } from "./decision-retention.js";
+import {
+  materializeAndReadQueueAndTriage,
+  resolveTiedBlockedRootWinners,
+  type BlockingIssueSummary,
+  type IssueSubjectRow,
+  type IssueSummaryRow,
+  type PlanDocumentSummary,
+  type QueueMembershipRow,
+} from "./attention-feed-presentation.js";
+import {
+  applyAttentionPresentationBundle,
+  applySummaryEnrichmentFlags,
+  EMPTY_DISMISSAL_MAP,
+  hasProviderLimitDismissalKey,
+  loadAttentionPresentationBundle,
+  type AttentionPresentationBundle,
+} from "./attention-post-hydration.js";
+import { createAttentionReadTiming, type AttentionReadTiming } from "./attention-read-timing.js";
+import {
+  PENDING_INTERACTION_STATUSES,
+  isPlanDocumentTarget,
+  loadAttentionSourceLanes,
+  readRecord,
+  type BlockedAttentionIssue,
+  type InteractionLaneRow,
+} from "./attention-source-lanes.js";
+import {
+  ATTENTION_STALE_AFTER_DAYS,
+  ATTENTION_UNOWNED_ESCALATE_AFTER_DAYS,
+  SEVERITY_RANK,
+  SOURCE_RANK,
+  activeDismissalState,
+  applyAttentionItemDismissalState,
+  attentionChangeFingerprint,
+  attentionCloseModes,
+  audienceMatchesView,
+  buildInteractionItem,
+  compareAttentionItems,
+  createItem,
+  decisionVerbs,
+  dismissalCoversChange,
+  escalateStaleAudience,
+  interactionLabel,
+  interactionRequestKind,
+  interactionResolverAudience,
+  interactionVerbs,
+  issueContext,
+  issueHref,
+  issueSubject,
+  itemId,
+  readMetadataAgentId,
+  readMetadataRequesterUserId,
+  resolveAttentionAudience,
+  resolveAttentionItemAudienceState,
+  resolveAttentionStale,
+  timestamp,
+  toIso,
+  type AttentionAudienceCompanyConfig,
+  type AttentionAudienceInput,
+  type AttentionChangeBasis,
+  type DismissalState,
+  type IssueAudienceContext,
+} from "./attention-item-model.js";
+import { loadTaskQuestions } from "./attention-task-questions.js";
+import {
+  ATTENTION_READ_CONCURRENCY,
+  createStatementLimitedDb,
+  enrichAttentionItemsForSummary,
+  needsAudienceContextInSummary,
+} from "./attention-summary-enrichment.js";
+import {
+  invalidateAttentionSummaryCache,
+  readAttentionSummaryWithSwr,
+  type AttentionSummaryCacheStore,
+} from "./attention-summary-cache.js";
+
+export {
+  ATTENTION_STALE_AFTER_DAYS,
+  ATTENTION_UNOWNED_ESCALATE_AFTER_DAYS,
+  attentionChangeFingerprint,
+  attentionCloseModes,
+  audienceMatchesView,
+  dismissalCoversChange,
+  escalateStaleAudience,
+  interactionLabel,
+  interactionResolverAudience,
+  invalidateAttentionSummaryCache,
+  resolveAttentionAudience,
+  resolveAttentionStale,
+  type AttentionAudienceCompanyConfig,
+  type AttentionAudienceInput,
+  type AttentionChangeBasis,
+  type IssueAudienceContext,
+};
 
 const ATTENTION_SOURCE_KINDS: AttentionSourceKind[] = [
   "approval",
@@ -86,77 +218,500 @@ const ATTENTION_SOURCE_KINDS: AttentionSourceKind[] = [
   "agent_error_alert",
 ];
 
-const SEVERITY_RANK: Record<AttentionSeverity, number> = {
-  critical: 0,
-  high: 1,
-  medium: 2,
-  low: 3,
-};
-
-const SOURCE_RANK: Record<AttentionSourceKind, number> = {
-  failed_run: 0,
-  recovery_action: 1,
-  blocker_attention: 2,
-  budget_alert: 3,
-  agent_error_alert: 4,
-  approval: 5,
-  decision: 6,
-  issue_thread_interaction: 7,
-  review: 8,
-  productivity_review: 9,
-  join_request: 10,
-};
-
-const PENDING_INTERACTION_STATUSES = ["pending"] as const;
 const DETAIL_EXCERPT_LENGTH = 160;
-const DETAIL_IMAGE_LIMIT = 3;
 const OPEN_DECISION_DEFAULT_LIMIT = 500;
 const OPEN_DECISION_MAX_LIMIT = 1_000;
 const ATTENTION_PAGE_DEFAULT_LIMIT = 50;
 const ATTENTION_PAGE_MAX_LIMIT = 100;
 const ATTENTION_GRAPH_QUERY_CHUNK_SIZE = 500;
 
+const SUMMARY_RELEVANT_MUTATION_TABLES: ReadonlySet<unknown> = new Set([
+  companies,
+  companyMemberships,
+  principalPermissionGrants,
+  instanceUserRoles,
+  projects,
+  projectAccessMembers,
+  channels,
+  channelAccessMembers,
+  issueAccessGrants,
+  userInboxAgentPolicies,
+  inboxDismissals,
+  issues,
+  issueRelations,
+  issueApprovals,
+  issueThreadInteractions,
+  issueRecoveryActions,
+  issueComments,
+  approvals,
+  decisions,
+  decisionBundles,
+  decisionRetention,
+  decisionTriage,
+  joinRequests,
+  budgetIncidents,
+  agents,
+  executionWorkspaces,
+  heartbeatRuns,
+  heartbeatRunEvents,
+  agentWakeupRequests,
+  statusDecisions,
+  chatEndpoints,
+  chatConversations,
+  chatDeliveries,
+  chatGitHubReviews,
+  toolActionDeliveries,
+]);
+
+type SummaryMutationHooksTarget = {
+  insert?: (table: unknown, ...rest: unknown[]) => unknown;
+  update?: (table: unknown, ...rest: unknown[]) => unknown;
+  delete?: (table: unknown, ...rest: unknown[]) => unknown;
+  transaction?: (callback: (tx: unknown) => unknown, ...rest: unknown[]) => unknown;
+};
+
+const hookedSummaryMutationObjects = new WeakSet<object>();
+
+function unwrapDrizzleScalarString(value: unknown): string | null {
+  if (typeof value === "string" && value.length > 0) return value;
+  if (value instanceof Param && typeof value.value === "string" && value.value.length > 0) {
+    return value.value;
+  }
+  return null;
+}
+
+function isCompanyColumn(table: unknown, col: unknown): boolean {
+  if (!col || typeof col !== "object") return false;
+  const name = (col as { name?: unknown }).name;
+  if (name === "company_id") return true;
+  if (col === companies.id || (table === companies && name === "id")) return true;
+  return false;
+}
+
+function extractRowCompanyId(
+  table: unknown,
+  row: unknown,
+  companyKey = table === companies ? "id" : "companyId",
+): string | null {
+  if (!row || typeof row !== "object") return null;
+  return unwrapDrizzleScalarString((row as Record<string, unknown>)[companyKey]);
+}
+
+function extractPayloadCompanyIds(
+  table: unknown,
+  payload: unknown,
+  companyKey = table === companies ? "id" : "companyId",
+): string[] | null {
+  if (!payload || typeof payload !== "object") return null;
+  if (Array.isArray(payload)) {
+    if (payload.length === 0) return [];
+    const ids = new Set<string>();
+    for (const row of payload) {
+      const cid = extractRowCompanyId(table, row, companyKey);
+      if (!cid) return null;
+      ids.add(cid);
+    }
+    return [...ids];
+  }
+  const cid = extractRowCompanyId(table, payload, companyKey);
+  return cid ? [cid] : null;
+}
+
+function extractCompanyIdsFromSqlCondition(
+  table: unknown,
+  node: unknown,
+  depth = 0,
+): string[] | null {
+  if (!(node instanceof SQL) || depth > 16) return null;
+  const chunks = node.queryChunks.filter(
+    (chunk) => !(chunk instanceof StringChunk && chunk.value.join("") === ""),
+  );
+  if (chunks.length === 0) return null;
+
+  if (
+    chunks.length === 3 &&
+    chunks[0] instanceof StringChunk &&
+    chunks[0].value.join("").trim() === "(" &&
+    chunks[2] instanceof StringChunk &&
+    chunks[2].value.join("").trim() === ")"
+  ) {
+    return extractCompanyIdsFromSqlCondition(table, chunks[1], depth + 1);
+  }
+
+  if (chunks.length === 1 && chunks[0] instanceof SQL) {
+    return extractCompanyIdsFromSqlCondition(table, chunks[0], depth + 1);
+  }
+
+  const ops = chunks
+    .filter((chunk): chunk is StringChunk => chunk instanceof StringChunk)
+    .map((chunk) => chunk.value.join("").trim().toLowerCase());
+  const subNodes = chunks.filter((chunk) => !(chunk instanceof StringChunk));
+
+  if (ops.length > 0 && subNodes.length === ops.length + 1 && ops.every((op) => op === "and")) {
+    const ids = new Set<string>();
+    let matched = false;
+    for (const sub of subNodes) {
+      const subIds = extractCompanyIdsFromSqlCondition(table, sub, depth + 1);
+      if (subIds !== null) {
+        matched = true;
+        for (const id of subIds) ids.add(id);
+      }
+    }
+    return matched ? [...ids] : null;
+  }
+
+  if (ops.length > 0 && subNodes.length === ops.length + 1 && ops.every((op) => op === "or")) {
+    const ids = new Set<string>();
+    for (const sub of subNodes) {
+      const subIds = extractCompanyIdsFromSqlCondition(table, sub, depth + 1);
+      if (subIds === null) return null;
+      for (const id of subIds) ids.add(id);
+    }
+    return [...ids];
+  }
+
+  if (chunks.length === 3 && isCompanyColumn(table, chunks[0]) && chunks[1] instanceof StringChunk) {
+    const op = chunks[1].value.join("").trim().toLowerCase();
+    const rhs = chunks[2];
+    if (op === "=") {
+      const id = unwrapDrizzleScalarString(rhs);
+      return id ? [id] : null;
+    }
+    if (op === "in" && Array.isArray(rhs)) {
+      if (rhs.length === 0) return [];
+      const ids = new Set<string>();
+      for (const item of rhs) {
+        const id = unwrapDrizzleScalarString(item);
+        if (!id) return null;
+        ids.add(id);
+      }
+      return [...ids];
+    }
+  }
+
+  return null;
+}
+
+function resolveMutationBuilderCompanyIds(
+  table: unknown,
+  method: "insert" | "update" | "delete",
+  queryObj: unknown,
+): string[] | null {
+  const cfg = (queryObj as { config?: { values?: unknown; set?: unknown; where?: unknown } })?.config;
+  if (method === "insert") return extractPayloadCompanyIds(table, cfg?.values);
+  if (method === "delete") return extractCompanyIdsFromSqlCondition(table, cfg?.where);
+  const whereIds = extractCompanyIdsFromSqlCondition(table, cfg?.where);
+  const setCid = extractRowCompanyId(table, cfg?.set);
+  if (whereIds !== null) {
+    return setCid ? [...new Set([...whereIds, setCid])] : whereIds;
+  }
+  return null;
+}
+
+function builderReturningCompanyKey(table: unknown, queryObj: unknown): string | null {
+  const fields = (queryObj as { config?: { returningFields?: Record<string, unknown> } })?.config
+    ?.returningFields;
+  if (!fields || typeof fields !== "object") return null;
+  for (const [key, col] of Object.entries(fields)) {
+    if (isCompanyColumn(table, col)) return key;
+  }
+  return null;
+}
+
+function hookExecutableSummaryMutation(
+  table: unknown,
+  method: "insert" | "update" | "delete",
+  queryObj: unknown,
+  notify: (companyIds: string[] | null) => void,
+): unknown {
+  if (!queryObj || typeof queryObj !== "object" || hookedSummaryMutationObjects.has(queryObj)) {
+    return queryObj;
+  }
+  const target = queryObj as {
+    execute?: (...args: unknown[]) => unknown;
+    prepare?: (...args: unknown[]) => unknown;
+  };
+  if (typeof target.execute === "function") {
+    hookedSummaryMutationObjects.add(queryObj);
+    const origExecute = target.execute;
+    Object.defineProperty(target, "execute", {
+      configurable: true,
+      writable: true,
+      value(this: unknown, ...execArgs: unknown[]) {
+        const syncCompanyIds = resolveMutationBuilderCompanyIds(table, method, this);
+        if (syncCompanyIds !== null) {
+          notify(syncCompanyIds);
+          return Promise.resolve(origExecute.apply(this, execArgs)).then(
+            (res) => {
+              notify(syncCompanyIds);
+              return res;
+            },
+            (err) => {
+              notify(syncCompanyIds);
+              throw err;
+            },
+          );
+        }
+        const returningKey = builderReturningCompanyKey(table, this);
+        if (returningKey !== null) {
+          return Promise.resolve(origExecute.apply(this, execArgs)).then((rows) => {
+            const returnedIds = Array.isArray(rows)
+              ? extractPayloadCompanyIds(table, rows, returningKey)
+              : null;
+            notify(returnedIds);
+            return rows;
+          });
+        }
+        notify(null);
+        return Promise.resolve(origExecute.apply(this, execArgs)).then(
+          (res) => {
+            notify(null);
+            return res;
+          },
+          (err) => {
+            notify(null);
+            throw err;
+          },
+        );
+      },
+    });
+  }
+  if (typeof target.prepare === "function") {
+    const origPrepare = target.prepare;
+    Object.defineProperty(target, "prepare", {
+      configurable: true,
+      writable: true,
+      value(this: unknown, ...prepArgs: unknown[]) {
+        const prepared = origPrepare.apply(this, prepArgs);
+        if (
+          prepared &&
+          typeof prepared === "object" &&
+          !hookedSummaryMutationObjects.has(prepared) &&
+          typeof (prepared as { execute?: unknown }).execute === "function"
+        ) {
+          hookedSummaryMutationObjects.add(prepared);
+          const prepTarget = prepared as { execute: (...args: unknown[]) => unknown };
+          const origPrepExecute = prepTarget.execute;
+          Object.defineProperty(prepTarget, "execute", {
+            configurable: true,
+            writable: true,
+            value(this: unknown, ...execArgs: unknown[]) {
+              const params = execArgs[0];
+              const cid =
+                params && typeof params === "object"
+                  ? unwrapDrizzleScalarString((params as Record<string, unknown>).companyId)
+                  : null;
+              const ids = cid ? [cid] : null;
+              notify(ids);
+              return Promise.resolve(origPrepExecute.apply(this, execArgs)).then(
+                (res) => {
+                  notify(ids);
+                  return res;
+                },
+                (err) => {
+                  notify(ids);
+                  throw err;
+                },
+              );
+            },
+          });
+        }
+        return prepared;
+      },
+    });
+  }
+  return queryObj;
+}
+
+function hookSummaryMutationBuilder(
+  table: unknown,
+  method: "insert" | "update" | "delete",
+  builder: unknown,
+  notify: (companyIds: string[] | null) => void,
+): unknown {
+  if (!builder || typeof builder !== "object") return builder;
+  if (method === "delete") {
+    return hookExecutableSummaryMutation(table, "delete", builder, notify);
+  }
+  const chainMethods = method === "insert" ? (["values", "select"] as const) : (["set"] as const);
+  const target = builder as Record<string, ((...args: unknown[]) => unknown) | undefined>;
+  let hookedAny = false;
+  for (const chainMethod of chainMethods) {
+    const origChain = target[chainMethod];
+    if (typeof origChain !== "function") continue;
+    hookedAny = true;
+    Object.defineProperty(target, chainMethod, {
+      configurable: true,
+      writable: true,
+      value(this: unknown, ...args: unknown[]) {
+        const next = origChain.apply(this, args);
+        if (table === heartbeatRunEvents && method === "insert" && chainMethod === "values" && !shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert(args[0])) return next;
+        return hookExecutableSummaryMutation(table, method, next, notify);
+      },
+    });
+  }
+  if (!hookedAny) return hookExecutableSummaryMutation(table, method, builder, notify);
+  return builder;
+}
+
+function installMutationMethodsOnTarget(
+  targetObj: object,
+  notify: (companyIds: string[] | null) => void,
+): void {
+  const target = targetObj as SummaryMutationHooksTarget;
+  for (const method of ["insert", "update", "delete"] as const) {
+    const orig = target[method];
+    if (typeof orig !== "function") continue;
+    const bound = orig.bind(targetObj);
+    try {
+      Object.defineProperty(target, method, {
+        configurable: true,
+        writable: true,
+        value(table: unknown, ...rest: unknown[]) {
+          const builder = bound(table, ...rest);
+          if (!SUMMARY_RELEVANT_MUTATION_TABLES.has(table)) return builder;
+          return hookSummaryMutationBuilder(table, method, builder, notify);
+        },
+      });
+    } catch {
+      return;
+    }
+  }
+}
+
+function installAttentionSummaryMutationHooks(db: object, store: AttentionSummaryCacheStore): void {
+  if (store.hooked || !Object.isExtensible(db)) return;
+  store.hooked = true;
+  const target = db as SummaryMutationHooksTarget;
+
+  const notifyRootDb = (companyIds: string[] | null) => {
+    if (companyIds === null) {
+      invalidateAttentionSummaryCache(db);
+    } else {
+      for (const cid of companyIds) invalidateAttentionSummaryCache(db, cid);
+    }
+  };
+  installMutationMethodsOnTarget(db, notifyRootDb);
+
+  const origTransaction = target.transaction;
+  if (typeof origTransaction === "function") {
+    const boundTransaction = origTransaction.bind(db);
+    try {
+      Object.defineProperty(target, "transaction", {
+        configurable: true,
+        writable: true,
+        value(callback: (tx: unknown) => unknown, ...rest: unknown[]) {
+          let touchedSummaryTable = false;
+          let hasUnscopedMutation = false;
+          const txCompanyIds = new Set<string>();
+          const notifyTx = (companyIds: string[] | null) => {
+            touchedSummaryTable = true;
+            if (companyIds === null) {
+              hasUnscopedMutation = true;
+              invalidateAttentionSummaryCache(db);
+            } else {
+              for (const cid of companyIds) {
+                txCompanyIds.add(cid);
+                invalidateAttentionSummaryCache(db, cid);
+              }
+            }
+          };
+          const flushTx = () => {
+            if (!touchedSummaryTable) return;
+            if (hasUnscopedMutation) {
+              invalidateAttentionSummaryCache(db);
+            } else {
+              for (const cid of txCompanyIds) invalidateAttentionSummaryCache(db, cid);
+            }
+          };
+          const wrapTx = (tx: unknown): unknown => {
+            if (
+              !tx ||
+              typeof tx !== "object" ||
+              !Object.isExtensible(tx) ||
+              hookedSummaryMutationObjects.has(tx)
+            ) {
+              return tx;
+            }
+            hookedSummaryMutationObjects.add(tx);
+            installMutationMethodsOnTarget(tx, notifyTx);
+            const txTarget = tx as SummaryMutationHooksTarget;
+            const origNestedTx = txTarget.transaction;
+            if (typeof origNestedTx === "function") {
+              const boundNestedTx = origNestedTx.bind(tx);
+              try {
+                Object.defineProperty(txTarget, "transaction", {
+                  configurable: true,
+                  writable: true,
+                  value(nestedCallback: (nestedTx: unknown) => unknown, ...nestedRest: unknown[]) {
+                    return boundNestedTx((nestedTx) => nestedCallback(wrapTx(nestedTx)), ...nestedRest);
+                  },
+                });
+              } catch {
+                return tx;
+              }
+            }
+            return tx;
+          };
+
+          const result = boundTransaction((tx) => callback(wrapTx(tx)), ...rest);
+          return Promise.resolve(result).then(
+            (resolved) => {
+              flushTx();
+              return resolved;
+            },
+            (error) => {
+              flushTx();
+              throw error;
+            },
+          );
+        },
+      });
+    } catch {
+      return;
+    }
+  }
+}
+
+subscribeAllCompanyLiveEvents((event) => {
+  if (!shouldInvalidateAttentionSummaryForLiveEvent(event)) return;
+  invalidateAttentionSummaryCache(undefined, event.companyId);
+});
+subscribeGlobalLiveEvents((event) => {
+  if (!shouldInvalidateAttentionSummaryForLiveEvent(event)) return;
+  invalidateAttentionSummaryCache();
+});
+subscribeCompanyResyncSignals("*", (signal) => {
+  if (signal.companyId === "*") {
+    invalidateAttentionSummaryCache();
+  } else {
+    invalidateAttentionSummaryCache(undefined, signal.companyId);
+  }
+});
+for (const scope of [
+  "company_memberships",
+  "principal_permission_grants",
+  "instance_user_roles",
+  "auth_users",
+] as const) {
+  cacheInvalidationBus.subscribe(
+    scope,
+    (event) => {
+      if (event.companyId) {
+        invalidateAttentionSummaryCache(undefined, event.companyId);
+      } else {
+        invalidateAttentionSummaryCache();
+      }
+    },
+    { includeLocal: true },
+  );
+}
+
 function chunkValues<T>(values: T[], size: number): T[][] {
   const chunks: T[][] = [];
   for (let index = 0; index < values.length; index += size) chunks.push(values.slice(index, index + size));
   return chunks;
 }
-
-type IssueSummaryRow = {
-  id: string;
-  companyId: string;
-  identifier: string | null;
-  title: string;
-  status: string;
-  priority: string;
-  /** Who may give the `in_review` verdict; `null`/absent ≡ "anyone" (PAP-16506). */
-  reviewPolicy?: IssueReviewPolicy | null;
-  assigneeAgentId: string | null;
-  assigneeUserId: string | null;
-  createdAt: Date;
-  updatedAt: Date;
-  project: AttentionProjectRef | null;
-  workspace: AttentionWorkspaceRef | null;
-};
-
-type IssueSubjectRow = Omit<IssueSummaryRow, "project" | "workspace">;
-
-type DismissalState = {
-  kind: "dismiss" | "snooze";
-  dismissedAt: Date;
-  snoozedUntil: Date | null;
-};
-
-type PlanDocumentSummary = {
-  title: string | null;
-  body: string;
-};
-
-type BlockingIssueSummary = {
-  id: string | null;
-  identifier: string | null;
-  title: string | null;
-};
 
 type AttentionListOptions = AttentionFeedQuery & {
   userId?: string | null;
@@ -167,6 +722,15 @@ type AttentionListOptions = AttentionFeedQuery & {
   excludeSources?: readonly AttentionSourceKind[];
   /** Count the canonical complete set without card bodies or presentation reads. */
   summaryOnly?: boolean;
+  /**
+   * `summaryOnly` for a caller that reads the counts and not the items: it
+   * also skips the reads that only say which task a card belongs to.
+   */
+  countsOnly?: boolean;
+  /** Optional request-scoped OTel + Server-Timing collector. */
+  timing?: AttentionReadTiming;
+  /** Optional precomputed actor read predicate when the caller already built it. */
+  precomputedReadCondition?: SQL<boolean>;
 };
 
 type AttentionServiceOptions = {
@@ -178,48 +742,25 @@ function emptyCounts(): Record<AttentionSourceKind, number> {
   return Object.fromEntries(ATTENTION_SOURCE_KINDS.map((kind) => [kind, 0])) as Record<AttentionSourceKind, number>;
 }
 
-function toIso(value: Date | string | null | undefined): string {
-  if (!value) return new Date(0).toISOString();
-  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
-}
-
-function timestamp(value: Date | string | null | undefined): number {
-  if (!value) return 0;
-  const time = new Date(value).getTime();
-  return Number.isFinite(time) ? time : 0;
-}
-
-function activeDismissalState(
-  dismissalByKey: ReadonlyMap<string, DismissalState>,
-  dismissalKey: string,
-  activityAt: string,
-  now: number,
-) {
-  const dismissal = dismissalByKey.get(dismissalKey);
-  if (!dismissal) return null;
-
-  const dismissedAt = toIso(dismissal.dismissedAt);
-  const snoozedUntil = dismissal.snoozedUntil ? toIso(dismissal.snoozedUntil) : null;
-  const isActive = dismissal.kind === "snooze"
-    ? dismissal.snoozedUntil != null && timestamp(dismissal.snoozedUntil) > now
-    : timestamp(dismissal.dismissedAt) >= timestamp(activityAt);
-
-  return {
-    kind: dismissal.kind,
-    dismissedAt,
-    snoozedUntil,
-    isActive,
-  };
-}
-
-function stripMarkdown(value: string) {
+/**
+ * Plain text for a card excerpt. Removes markdown syntax only, so characters
+ * inside words and numbers stay: "(#2)", "in-review", "snake_case", an email
+ * address (PAP-767).
+ */
+export function stripMarkdown(value: string) {
   return value
-    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/(`{3,}|~{3,})[\s\S]*?(?:\1|$)/g, " ")
     .replace(/`([^`]+)`/g, "$1")
     .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
     .replace(/^#{1,6}\s+/gm, "")
-    .replace(/[>*_~#-]+/g, " ")
+    // Block syntax at the start of a line: rules, quotes and list bullets.
+    .replace(/^\s*(?:[-*_]\s*){3,}$/gm, " ")
+    .replace(/^\s*>+\s?/gm, "")
+    .replace(/^\s*[-*+]\s+/gm, "")
+    // Emphasis and strikethrough markers around text.
+    .replace(/(\*\*|__|~~)(?=\S)([\s\S]*?\S)\1/g, "$2")
+    .replace(/(^|[^\w*])[*_](?=\S)([^*_\n]*?\S)[*_](?=[^\w*]|$)/g, "$1$2")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -232,29 +773,12 @@ function excerpt(value: unknown, maxLength = DETAIL_EXCERPT_LENGTH) {
   return `${cleaned.slice(0, Math.max(0, maxLength - 1)).trimEnd()}...`;
 }
 
-function readRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
 function readArray(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
 
 function readString(value: unknown) {
   return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function isPlanDocumentTarget(payload: Record<string, unknown>) {
-  const target = readRecord(payload.target);
-  return target.type === "issue_document" && target.key === "plan";
-}
-
-function issueContext(issue: IssueSummaryRow | IssueSubjectRow | null | undefined) {
-  const summary = issue && "project" in issue ? issue : null;
-  return {
-    project: summary?.project ?? null,
-    workspace: summary?.workspace ?? null,
-  };
 }
 
 function issueImages(imageMap: ReadonlyMap<string, AttentionDetailImage[]>, issueId: string | null | undefined) {
@@ -277,7 +801,7 @@ function approvalDetail(type: string, payload: Record<string, unknown>): Attenti
 function interactionDetail(input: {
   kind: string;
   payload: Record<string, unknown>;
-  issue: IssueSummaryRow | null;
+  issue: Pick<IssueSubjectRow, "title"> | null;
   planDocument: PlanDocumentSummary | null;
   images: AttentionDetailImage[];
 }): AttentionItemDetail {
@@ -337,105 +861,6 @@ function interactionDetail(input: {
   };
 }
 
-function issueHref(prefix: string, issue: Pick<IssueSubjectRow, "id" | "identifier">) {
-  return `/${prefix}/issues/${issue.identifier ?? issue.id}`;
-}
-
-function issueSubject(prefix: string, issue: IssueSubjectRow): AttentionSubject {
-  return {
-    kind: "issue",
-    id: issue.id,
-    companyId: issue.companyId,
-    title: issue.title,
-    identifier: issue.identifier,
-    status: issue.status,
-    href: issueHref(prefix, issue),
-    metadata: {
-      priority: issue.priority,
-      assigneeAgentId: issue.assigneeAgentId,
-      assigneeUserId: issue.assigneeUserId,
-      // Only present when the row was selected with the column, so subjects
-      // built from narrower selects do not claim a policy they never read.
-      ...(issue.reviewPolicy !== undefined ? { reviewPolicy: issue.reviewPolicy } : {}),
-    },
-  };
-}
-
-function itemId(sourceKind: AttentionSourceKind, dedupKey: string) {
-  return `${sourceKind}:${dedupKey}`;
-}
-
-function decisionVerbs(...verbs: AttentionDecisionVerb[]): AttentionDecisionVerb[] {
-  return verbs;
-}
-
-type CreateAttentionItemInput = Omit<AttentionItem,
-  | "id"
-  | "dismissalKey"
-  | "rank"
-  | "dismissal"
-  | "project"
-  | "workspace"
-  | "expiresAt"
-  | "ruleKey"
-  | "originAgentName"
-  | "queues"
-  | "shelf"
-  | "retentionDays"
-  | "keep"
-  | "archivedAt"
-  | "retentionVersion"
-  | "decideBy"
-  | "decideByAttribution"
-  | "snoozedUntil"
-  | "detail"
-  | "trainingExampleId"
-> & {
-  project?: AttentionProjectRef | null;
-  workspace?: AttentionWorkspaceRef | null;
-  expiresAt?: string | null;
-  ruleKey?: string | null;
-  originAgentName?: string | null;
-  detail?: AttentionItemDetail | null;
-};
-
-function createItem(input: CreateAttentionItemInput): AttentionItem {
-  return {
-    ...input,
-    id: itemId(input.sourceKind, input.dedupKey),
-    dismissalKey: `attention:${input.dedupKey}`,
-    dismissal: null,
-    project: input.project ?? null,
-    workspace: input.workspace ?? null,
-    expiresAt: input.expiresAt ?? null,
-    ruleKey: input.ruleKey ?? null,
-    originAgentName: input.originAgentName ?? null,
-    queues: [],
-    shelf: false,
-    retentionDays: DEFAULT_DECISION_SHELF_DAYS,
-    keep: false,
-    archivedAt: null,
-    retentionVersion: 0,
-    decideBy: null,
-    decideByAttribution: null,
-    snoozedUntil: null,
-    detail: input.detail ?? null,
-    trainingExampleId: null,
-    resolverAudience: input.resolverAudience ?? null,
-    rank: 0,
-  };
-}
-
-function compareAttentionItems(left: AttentionItem, right: AttentionItem) {
-  const timeDiff = timestamp(right.activityAt) - timestamp(left.activityAt);
-  if (timeDiff !== 0) return timeDiff;
-  const severityDiff = SEVERITY_RANK[left.severity] - SEVERITY_RANK[right.severity];
-  if (severityDiff !== 0) return severityDiff;
-  const sourceDiff = SOURCE_RANK[left.sourceKind] - SOURCE_RANK[right.sourceKind];
-  if (sourceDiff !== 0) return sourceDiff;
-  return left.dedupKey.localeCompare(right.dedupKey);
-}
-
 function blockedTaskCount(item: AttentionItem) {
   return item.sourceKind === "blocker_attention"
     && item.detail?.kind === "blocker"
@@ -470,13 +895,6 @@ function itemSourceKey(item: AttentionItem) {
   return sourceKey(item.sourceKind, item.subject.id);
 }
 
-function readMetadataAgentId(item: AttentionItem) {
-  const metadata = item.subject.metadata;
-  const value = metadata?.originAgentId ?? metadata?.createdByAgentId ?? metadata?.requestedByAgentId
-    ?? metadata?.agentId ?? (item.subject.kind === "agent" ? item.subject.id : null);
-  return typeof value === "string" && value.length > 0 ? value : null;
-}
-
 function startOfUtcDay(now: number) {
   const value = new Date(now);
   return Date.UTC(value.getUTCFullYear(), value.getUTCMonth(), value.getUTCDate());
@@ -504,17 +922,6 @@ function decideOrder(item: AttentionItem, now: number): [number, number] {
   }
   if (item.decideBy === "whenever") return [1, Number.MAX_SAFE_INTEGER];
   return [2, Number.MAX_SAFE_INTEGER];
-}
-
-function isDecideNow(item: AttentionItem, now: number) {
-  const [bucket, deadline] = decideOrder(item, now);
-  return bucket === 0 && deadline <= endOfUtcDay(now);
-}
-
-/** Surfaced today (arrival). Mirrors `attentionIsNewToday` in `ui/src/lib/attention.ts`. */
-function isNewToday(item: AttentionItem, now: number) {
-  const ts = timestamp(item.createdAt);
-  return ts > 0 && ts >= startOfUtcDay(now);
 }
 
 function compareDecideItems(left: AttentionItem, right: AttentionItem, now: number) {
@@ -558,27 +965,19 @@ function parseActivityBoundary(value: string | undefined, field: "activitySince"
   return parsed;
 }
 
-async function enrichAttentionItems(db: Db, companyId: string, items: AttentionItem[], now: number, includePresentation = true) {
+async function enrichAttentionItems(
+  db: Db,
+  companyId: string,
+  items: AttentionItem[],
+  now: number,
+  preloaded: {
+    queueRows: QueueMembershipRow[];
+    triageRows: Array<typeof decisionTriage.$inferSelect>;
+    retentionBySource?: Map<string, DecisionRetentionState>;
+  },
+) {
   if (items.length === 0) return items;
-  const sourceIds = [...new Set(items.map((item) => item.subject.id))];
-  const queueRows = await db
-    .select({
-      sourceKind: decisionQueueItems.sourceKind,
-      sourceId: decisionQueueItems.sourceId,
-      key: decisionQueues.key,
-      title: decisionQueues.title,
-      retentionDays: decisionQueues.retentionDays,
-    })
-    .from(decisionQueueItems)
-    .innerJoin(decisionQueues, and(
-      eq(decisionQueueItems.queueId, decisionQueues.id),
-      eq(decisionQueues.companyId, companyId),
-    ))
-    .where(and(
-      eq(decisionQueueItems.companyId, companyId),
-      inArray(decisionQueueItems.sourceId, sourceIds),
-    ))
-    .orderBy(asc(decisionQueues.title), asc(decisionQueues.key));
+  const { queueRows, triageRows } = preloaded;
   const queuesBySource = new Map<string, AttentionQueueRef[]>();
   const retentionDaysBySource = new Map<string, number[]>();
   for (const row of queueRows) {
@@ -592,52 +991,38 @@ async function enrichAttentionItems(db: Db, companyId: string, items: AttentionI
       retentionDaysBySource.set(key, values);
     }
   }
-
-  const triageRows = await db
-    .select()
-    .from(decisionTriage)
-    .where(and(
-      eq(decisionTriage.companyId, companyId),
-      inArray(decisionTriage.sourceId, sourceIds),
-    ));
   const triageBySource = new Map(triageRows.map((row) => [
     sourceKey(row.sourceKind as AttentionSourceKind, row.sourceId),
     row,
   ]));
 
-  const agentIds = [...new Set([
-    ...items.map(readMetadataAgentId),
-    ...triageRows.map((row) => row.setByAgentId),
-  ].filter((value): value is string => Boolean(value)))];
-  const agentNameById = new Map(!includePresentation || agentIds.length === 0 ? [] : await db
-    .select({ id: agents.id, name: agents.name })
-    .from(agents)
-    .where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds)))
-    .then((rows) => rows.map((row) => [row.id, row.name] as const)));
-
+  // Agent names and requester labels are hydrated only for the visible page
+  // during the presentation phase; keep queue, triage, and retention fields here.
   const enriched = items.map((item) => {
     const triage = triageBySource.get(itemSourceKey(item));
     const decideBy = triage?.decideBy === "date" ? triage.decideByDate : triage?.decideBy ?? null;
     const decideByAttribution: AttentionTriageAttribution | null = triage ? {
       type: triage.setByType as AttentionTriageAttribution["type"],
       agentId: triage.setByAgentId ?? null,
-      agentName: triage.setByAgentId ? agentNameById.get(triage.setByAgentId) ?? null : null,
+      agentName: null,
       userId: triage.setByUserId ?? null,
       runId: triage.setByRunId ?? null,
       responsibleUserId: triage.responsibleUserId ?? null,
       updatedAt: toIso(triage.updatedAt),
     } : null;
-    const originAgentId = readMetadataAgentId(item);
+    const requesterUserId = readMetadataRequesterUserId(item);
     return {
       ...item,
-      originAgentName: originAgentId ? agentNameById.get(originAgentId) ?? null : null,
+      originAgentName: null,
+      requester: requesterUserId ? { kind: "user" as const, id: requesterUserId, name: null } : null,
       queues: queuesBySource.get(itemSourceKey(item)) ?? [],
       decideBy,
       decideByAttribution,
       snoozedUntil: triage?.snoozedUntil ? toIso(triage.snoozedUntil) : null,
     };
   });
-  const retentionBySource = await decisionRetentionService(db).syncItems(companyId, enriched);
+  const retentionBySource =
+    preloaded.retentionBySource ?? await decisionRetentionService(db).syncItems(companyId, enriched);
   return enriched.map((item) => {
     const key = itemSourceKey(item);
     const retention = retentionBySource.get(key);
@@ -658,7 +1043,7 @@ function betterDuplicate(left: AttentionItem, right: AttentionItem) {
   return compareAttentionItems(left, right) <= 0 ? left : right;
 }
 
-function approvalTitle(type: string, payload: Record<string, unknown>) {
+export function approvalTitle(type: string, payload: Record<string, unknown>) {
   const title = typeof payload.title === "string" ? payload.title.trim() : "";
   if (title) return title;
   const summary = typeof payload.summary === "string" ? payload.summary.trim() : "";
@@ -666,117 +1051,44 @@ function approvalTitle(type: string, payload: Record<string, unknown>) {
   return type.replaceAll("_", " ");
 }
 
-function interactionLabel(kind: string) {
-  switch (kind) {
-    case "request_confirmation":
-      return "Confirmation requested";
-    case "request_checkbox_confirmation":
-      return "Selection confirmation requested";
-    case "ask_user_questions":
-      return "Questions need answers";
-    case "suggest_tasks":
-      return "Suggested tasks need a decision";
-    case "request_item_verdicts":
-      return "Item verdicts need a decision";
-    default:
-      return "Interaction needs a decision";
-  }
-}
-
-function interactionVerbs(kind: string, payload: Record<string, unknown>) {
-  if (kind === "ask_user_questions") {
-    return decisionVerbs({
-      id: "respond",
-      label: "Respond",
-      description: "Submit answers to the pending questions.",
-    });
-  }
-  if (kind === "request_confirmation") {
-    const acceptLabel = typeof payload.acceptLabel === "string" && payload.acceptLabel.trim()
-      ? payload.acceptLabel.trim()
-      : "Confirm";
-    const rejectLabel = typeof payload.rejectLabel === "string" && payload.rejectLabel.trim()
-      ? payload.rejectLabel.trim()
-      : "Decline";
-    return decisionVerbs(
-      {
-        id: "accept",
-        label: acceptLabel,
-        description: "Accept the pending confirmation.",
-      },
-      {
-        id: "reject",
-        label: rejectLabel,
-        description: "Decline the pending confirmation.",
-      },
-    );
-  }
-  return decisionVerbs(
-    {
-      id: "accept",
-      label: "Accept",
-      description: "Accept the pending interaction.",
-    },
-    {
-      id: "reject",
-      label: "Reject",
-      description: "Reject the pending interaction and provide a reason when required.",
-    },
-  );
-}
-
-/**
- * The resolver audience carried by an `issue_thread_interaction` feed row
- * (PAP-17287). A collapsed queue row offers Accept/Reject long before anything
- * fetches the interaction itself, so the audience the server will enforce has
- * to ride along with the item — the queue must never ask for a decision without
- * saying whose decision it is.
- *
- * Facts only. The stored columns are canonicalized through the same helper the
- * resolution evaluator uses, so a pre-migration row cannot read as `Anyone`
- * here while the API still treats it as `not_creator`.
- */
-export function interactionResolverAudience(
-  row: {
-    addresseeAgentId: string | null;
-    addresseeUserId?: string | null;
-    createdByAgentId: string | null;
-    requestedResolverPolicy: string;
-    effectiveResolverPolicy: string;
-    resolverPolicyProvenance: string | null;
-    effectiveResolverPolicySource: string | null;
-  },
-  agentName: (agentId: string) => string | null,
-): AttentionResolverAudience {
-  const provenance = (row.resolverPolicyProvenance
-    ?? (row.requestedResolverPolicy === "board_only" || row.requestedResolverPolicy === "board_or_agents"
-      ? "legacy_inherited_restriction"
-      : "inherited")) as IssueThreadInteractionResolverPolicyProvenance;
-  return {
-    requestedResolverPolicy: canonicalizeStoredResolverPolicy(row.requestedResolverPolicy, provenance),
-    effectiveResolverPolicy: canonicalizeStoredResolverPolicy(row.effectiveResolverPolicy, provenance),
-    effectiveResolverPolicySource:
-      (row.effectiveResolverPolicySource ?? "requested") as IssueThreadInteractionEffectiveResolverPolicySource,
-    resolverPolicyProvenance: provenance,
-    addresseeAgentId: row.addresseeAgentId,
-    addresseeUserId: row.addresseeUserId ?? null,
-    addresseeName: row.addresseeAgentId ? agentName(row.addresseeAgentId) : null,
-    createdByAgentId: row.createdByAgentId,
-    createdByAgentName: row.createdByAgentId ? agentName(row.createdByAgentId) : null,
-  };
-}
-
 function budgetObservedPercent(amountObserved: number, amountLimit: number) {
   return amountLimit > 0 ? Math.round((amountObserved / amountLimit) * 10_000) / 100 : 0;
 }
 
-async function companyPrefix(db: Db, companyId: string) {
+/**
+ * Company-level facts the feed needs once per request: the issue prefix for
+ * href building and the company's active escalation owners for the audience
+ * post-pass (default decision owner and budget owner). A removed or inactive
+ * owner resolves to null so cards move to the next step instead of hiding on a
+ * list nobody reads.
+ */
+export async function loadCompanyAttentionConfig(db: Db, companyId: string) {
   const row = await db
-    .select({ issuePrefix: companies.issuePrefix })
+    .select({
+      issuePrefix: companies.issuePrefix,
+      defaultDecisionOwnerUserId: sql<string | null>`case when ${companies.defaultDecisionOwnerUserId} is not null and exists (
+        select 1 from ${companyMemberships} cm
+        where cm.company_id = ${companyId}
+          and cm.principal_type = 'user'
+          and cm.principal_id = ${companies.defaultDecisionOwnerUserId}
+          and cm.status = 'active'
+      ) then ${companies.defaultDecisionOwnerUserId} else null end`,
+      budgetOwnerUserId: sql<string | null>`case when ${companies.budgetOwnerUserId} is not null and exists (
+        select 1 from ${companyMemberships} cm
+        where cm.company_id = ${companyId}
+          and cm.principal_type = 'user'
+          and cm.principal_id = ${companies.budgetOwnerUserId}
+          and cm.status = 'active'
+      ) then ${companies.budgetOwnerUserId} else null end`,
+    })
     .from(companies)
     .where(eq(companies.id, companyId))
     .then((rows) => rows[0] ?? null);
-  return row?.issuePrefix ?? "PAP";
+  return {
+    prefix: row?.issuePrefix ?? "PAP",
+    defaultDecisionOwnerUserId: row?.defaultDecisionOwnerUserId ?? null,
+    budgetOwnerUserId: row?.budgetOwnerUserId ?? null,
+  };
 }
 
 async function dismissalByKey(db: Db, companyId: string, userId: string | null | undefined) {
@@ -787,6 +1099,7 @@ async function dismissalByKey(db: Db, companyId: string, userId: string | null |
       kind: inboxDismissals.kind,
       dismissedAt: inboxDismissals.dismissedAt,
       snoozedUntil: inboxDismissals.snoozedUntil,
+      fingerprint: inboxDismissals.fingerprint,
     })
     .from(inboxDismissals)
     .where(and(eq(inboxDismissals.companyId, companyId), eq(inboxDismissals.userId, userId)));
@@ -794,172 +1107,8 @@ async function dismissalByKey(db: Db, companyId: string, userId: string | null |
     kind: row.kind,
     dismissedAt: row.dismissedAt,
     snoozedUntil: row.snoozedUntil,
+    fingerprint: row.fingerprint,
   }]));
-}
-
-async function issueSummaryMap(
-  db: Db,
-  companyId: string,
-  issueIds: Array<string | null | undefined>,
-  readCondition: SQL<boolean> = sql<boolean>`true`,
-  includeConversations = false,
-) {
-  const ids = [...new Set(issueIds.filter((value): value is string => Boolean(value)))];
-  if (ids.length === 0) return new Map<string, IssueSummaryRow>();
-  const rows = await db
-    .select({
-      id: issues.id,
-      companyId: issues.companyId,
-      identifier: issues.identifier,
-      title: issues.title,
-      status: issues.status,
-      priority: issues.priority,
-      reviewPolicy: issues.reviewPolicy,
-      assigneeAgentId: issues.assigneeAgentId,
-      assigneeUserId: issues.assigneeUserId,
-      createdAt: issues.createdAt,
-      updatedAt: issues.updatedAt,
-      projectId: projects.id,
-      projectName: projects.name,
-      projectColor: projects.color,
-      projectIcon: projects.icon,
-      workspaceId: projectWorkspaces.id,
-      workspaceName: projectWorkspaces.name,
-    })
-    .from(issues)
-    .leftJoin(projects, and(eq(issues.projectId, projects.id), eq(projects.companyId, companyId)))
-    .leftJoin(projectWorkspaces, and(
-      eq(issues.projectWorkspaceId, projectWorkspaces.id),
-      eq(projectWorkspaces.companyId, companyId),
-    ))
-    .where(and(
-      eq(issues.companyId, companyId),
-      inArray(issues.id, ids),
-      attentionIssueCondition(includeConversations),
-      readCondition,
-    ));
-  return new Map(rows.map((row) => [row.id, {
-    id: row.id,
-    companyId: row.companyId,
-    identifier: row.identifier,
-    title: row.title,
-    status: row.status,
-    priority: row.priority,
-    reviewPolicy: row.reviewPolicy ?? null,
-    assigneeAgentId: row.assigneeAgentId,
-    assigneeUserId: row.assigneeUserId,
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
-    project: row.projectId && row.projectName ? {
-      id: row.projectId,
-      name: row.projectName,
-      urlKey: deriveProjectUrlKey(row.projectName, row.projectId),
-      color: row.projectColor,
-      icon: row.projectIcon,
-    } : null,
-    workspace: row.workspaceId && row.workspaceName ? {
-      id: row.workspaceId,
-      name: row.workspaceName,
-    } : null,
-  }]));
-}
-
-async function issueImageMap(
-  db: Db,
-  companyId: string,
-  issueIds: Array<string | null | undefined>,
-  readCondition: SQL<boolean> = sql<boolean>`true`,
-) {
-  const ids = [...new Set(issueIds.filter((value): value is string => Boolean(value)))];
-  if (ids.length === 0) return new Map<string, AttentionDetailImage[]>();
-  const rows = await db
-    .select({
-      issueId: issueAttachments.issueId,
-      assetId: issueAttachments.assetId,
-      originalFilename: assets.originalFilename,
-    })
-    .from(issueAttachments)
-    .innerJoin(assets, eq(issueAttachments.assetId, assets.id))
-    .innerJoin(issues, and(eq(issueAttachments.issueId, issues.id), eq(issues.companyId, companyId)))
-    .where(and(
-      eq(issueAttachments.companyId, companyId),
-      eq(assets.companyId, companyId),
-      inArray(issueAttachments.issueId, ids),
-      sql`${assets.contentType} like 'image/%'`,
-      readCondition,
-    ))
-    .orderBy(asc(issueAttachments.issueId), asc(issueAttachments.createdAt), asc(issueAttachments.id));
-
-  const map = new Map<string, AttentionDetailImage[]>();
-  for (const row of rows) {
-    const images = map.get(row.issueId) ?? [];
-    if (images.length >= DETAIL_IMAGE_LIMIT) continue;
-    images.push({ assetId: row.assetId, alt: row.originalFilename ?? null });
-    map.set(row.issueId, images);
-  }
-  return map;
-}
-
-async function planDocumentMap(
-  db: Db,
-  companyId: string,
-  issueIds: Array<string | null | undefined>,
-  readCondition: SQL<boolean> = sql<boolean>`true`,
-) {
-  const ids = [...new Set(issueIds.filter((value): value is string => Boolean(value)))];
-  if (ids.length === 0) return new Map<string, PlanDocumentSummary>();
-  const rows = await db
-    .select({
-      issueId: issueDocuments.issueId,
-      title: documents.title,
-      body: documents.latestBody,
-    })
-    .from(issueDocuments)
-    .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
-    .innerJoin(issues, and(eq(issueDocuments.issueId, issues.id), eq(issues.companyId, companyId)))
-    .where(and(
-      eq(issueDocuments.companyId, companyId),
-      eq(documents.companyId, companyId),
-      eq(issueDocuments.key, "plan"),
-      inArray(issueDocuments.issueId, ids),
-      readCondition,
-    ));
-  return new Map(rows.map((row) => [row.issueId, { title: row.title, body: row.body }]));
-}
-
-async function blockingIssueMap(
-  db: Db,
-  companyId: string,
-  blockedIssueIds: Array<string | null | undefined>,
-  readCondition: SQL<boolean> = sql<boolean>`true`,
-) {
-  const ids = [...new Set(blockedIssueIds.filter((value): value is string => Boolean(value)))];
-  if (ids.length === 0) return new Map<string, BlockingIssueSummary>();
-  const rows = await db
-    .select({
-      blockedIssueId: issueRelations.relatedIssueId,
-      id: issues.id,
-      identifier: issues.identifier,
-      title: issues.title,
-    })
-    .from(issueRelations)
-    .innerJoin(issues, eq(issueRelations.issueId, issues.id))
-    .where(and(
-      eq(issueRelations.companyId, companyId),
-      eq(issues.companyId, companyId),
-      eq(issueRelations.type, "blocks"),
-      inArray(issueRelations.relatedIssueId, ids),
-      isNull(issues.hiddenAt),
-      readCondition,
-    ))
-    .orderBy(asc(issueRelations.relatedIssueId), asc(issueRelations.createdAt), asc(issueRelations.id));
-  const map = new Map<string, BlockingIssueSummary>();
-  for (const row of rows) {
-    if (!map.has(row.blockedIssueId)) {
-      map.set(row.blockedIssueId, { id: row.id, identifier: row.identifier, title: row.title });
-    }
-  }
-  return map;
 }
 
 type BlockedWorkEdge = {
@@ -1075,62 +1224,420 @@ function resolveBlockingIssue(
   return null;
 }
 
+/**
+ * Raw audience inputs a single source branch already has in hand. The resolver
+ * reads these plus the per-issue context; it deliberately has no field for
+ * `responsibleUserId`, the routine creator, a connected account, the agent
+ * owner, or a manual routine starter, so it is structurally impossible to route
+ * a card by any of them (PAP-749 plan §1, Rule 2).
+ */
+export const MAX_INSTIGATOR_CHAIN_DEPTH = 50;
+
+export type AttentionObligationHint = { key: string; anchor: boolean };
+
+/** Lower leads: the card that carries the one action for its obligation. */
+function obligationLeadRank(item: AttentionItem) {
+  switch (item.sourceKind) {
+    // A budget hard stop answers its override approval: Raise limit approves
+    // it and Keep paused rejects it (`budgets.resolveIncident`; PAP-768).
+    case "budget_alert":
+      return 0;
+    case "approval":
+      return 1;
+    // The failed run carries the working action (Retry) for the task it blocks.
+    case "failed_run":
+      return 2;
+    case "blocker_attention":
+      return item.dedupKey.startsWith("blocked-owner:") ? 3 : 4;
+    default:
+      return 5;
+  }
+}
+
+/**
+ * Join the cards that are one obligation (PAP-749 plan §2, Rule 11) and pick
+ * the lead: a budget hard stop over its override approval (PAP-768), else the
+ * approval, else the failed run that caused the block, else the blocked task.
+ * Every member keeps its own record (the server keeps all the evidence); the
+ * members share one placement, so the obligation shows in one view and counts
+ * once. A failed run, a company alert that is not a required gate, goes with
+ * the work it blocks, to that person. A hard stop keeps its own placement: the
+ * budget owner, else Company. Mutates `items`.
+ */
+export function assignAttentionObligations(
+  items: AttentionItem[],
+  hintByDedupKey: ReadonlyMap<string, AttentionObligationHint>,
+) {
+  const groups = new Map<string, { members: AttentionItem[]; anchored: boolean }>();
+  for (const item of items) {
+    const hint = hintByDedupKey.get(item.dedupKey);
+    if (!hint) continue;
+    const group = groups.get(hint.key) ?? { members: [], anchored: false };
+    group.members.push(item);
+    group.anchored ||= hint.anchor;
+    groups.set(hint.key, group);
+  }
+  for (const [key, group] of groups) {
+    if (!group.anchored || group.members.length < 2) continue;
+    const [lead, ...evidence] = [...group.members].sort((left, right) =>
+      obligationLeadRank(left) - obligationLeadRank(right) || compareAttentionItems(left, right));
+    const audience = lead!.audience.kind === "company" && !lead!.required && lead!.sourceKind !== "budget_alert"
+      ? evidence.find((member) => member.audience.kind === "user")?.audience ?? lead!.audience
+      : lead!.audience;
+    for (const member of group.members) {
+      member.obligationKey = key;
+      member.obligationLeadId = lead!.id;
+      member.audience = audience;
+    }
+  }
+}
+
+function isObligationEvidence(item: AttentionItem) {
+  return item.obligationLeadId != null && item.obligationLeadId !== item.id;
+}
+
+/**
+ * Put each obligation's evidence right after its lead, in the lead's place, so
+ * a page keeps them together. Evidence whose lead is not in `items` stays put.
+ */
+function keepObligationsTogether(items: AttentionItem[]) {
+  const evidenceByLeadId = new Map<string, AttentionItem[]>();
+  for (const item of items) {
+    if (!isObligationEvidence(item)) continue;
+    evidenceByLeadId.set(item.obligationLeadId!, [...(evidenceByLeadId.get(item.obligationLeadId!) ?? []), item]);
+  }
+  if (evidenceByLeadId.size === 0) return items;
+  const ids = new Set(items.map((item) => item.id));
+  const ordered: AttentionItem[] = [];
+  for (const item of items) {
+    if (isObligationEvidence(item) && ids.has(item.obligationLeadId!)) continue;
+    ordered.push(item, ...(evidenceByLeadId.get(item.id) ?? []));
+  }
+  return ordered;
+}
+
+/**
+ * Load the per-issue audience context for `startIssueIds`: the chat user and
+ * human assignee of each start issue, plus the instigator found by walking the
+ * parent chain to the nearest human-created ancestor. The human-created test is
+ * the shared {@link humanCreatedIssueCondition} predicate (no copy), so this
+ * never attributes agent- or routine-created work to a person.
+ */
+export async function resolveIssueAudienceContextMap(
+  db: Db,
+  companyId: string,
+  startIssueIds: Array<string | null | undefined>,
+): Promise<Map<string, IssueAudienceContext>> {
+  const starts = [...new Set(startIssueIds.filter((value): value is string => Boolean(value)))];
+  if (starts.length === 0) return new Map();
+
+  type ChainNode = { parentId: string | null; instigatorSelf: string | null };
+  const chain = new Map<string, ChainNode>();
+  const starterContext = new Map<string, {
+    conversationUserId: string | null;
+    assigneeUserId: string | null;
+    issueStatus: string;
+    projectOwnerUserId: string | null;
+  }>();
+
+  const parent1 = alias(issues, "audience_parent_1");
+  const parent2 = alias(issues, "audience_parent_2");
+  const human0 = humanCreatedIssueCondition(issues);
+  const human1 = humanCreatedIssueCondition(parent1);
+  const human2 = humanCreatedIssueCondition(parent2);
+
+  const applyChainRow = (
+    id: string,
+    parentId: string | null,
+    createdByUserId: string | null,
+    humanCreated: boolean,
+    nextFrontier?: string[],
+  ) => {
+    chain.set(id, {
+      parentId,
+      instigatorSelf: humanCreated ? createdByUserId : null,
+    });
+    if (nextFrontier && !humanCreated && parentId) {
+      nextFrontier.push(parentId);
+    }
+  };
+
+  // Load depths 0, 1, and 2 plus each start issue's active project decision
+  // owner in one query per chunk (running chunks concurrently under `db`'s cap).
+  // Almost all task hierarchies resolve within two hops; deeper agent-only
+  // chains fall through to the bounded frontier loop below.
+  let frontier: string[] = [];
+  const initialRowBatches = await Promise.all(
+    chunkValues(starts, 1_000).map((chunk) =>
+      db
+        .select({
+          id: issues.id,
+          parentId: issues.parentId,
+          status: issues.status,
+          conversationUserId: issues.conversationUserId,
+          assigneeUserId: issues.assigneeUserId,
+          createdByUserId: issues.createdByUserId,
+          humanCreated: human0,
+          projectOwnerUserId: sql<string | null>`case when ${projects.decisionOwnerUserId} is not null and exists (
+            select 1 from ${companyMemberships} cm
+            where cm.company_id = ${companyId}
+              and cm.principal_type = 'user'
+              and cm.principal_id = ${projects.decisionOwnerUserId}
+              and cm.status = 'active'
+          ) then ${projects.decisionOwnerUserId} else null end`,
+          p1Id: parent1.id,
+          p1ParentId: parent1.parentId,
+          p1CreatedByUserId: parent1.createdByUserId,
+          p1HumanCreated: human1,
+          p2Id: parent2.id,
+          p2ParentId: parent2.parentId,
+          p2CreatedByUserId: parent2.createdByUserId,
+          p2HumanCreated: human2,
+        })
+        .from(issues)
+        .leftJoin(projects, and(eq(projects.companyId, companyId), eq(projects.id, issues.projectId)))
+        .leftJoin(parent1, and(
+          eq(parent1.companyId, companyId),
+          eq(parent1.id, issues.parentId),
+          sql`not ${human0}`,
+        ))
+        .leftJoin(parent2, and(
+          eq(parent2.companyId, companyId),
+          eq(parent2.id, parent1.parentId),
+          sql`not ${human1}`,
+        ))
+        .where(and(eq(issues.companyId, companyId), sql`${issues.id} = any(${sql.param(chunk)}::uuid[])`)),
+    ),
+  );
+  for (const initialRows of initialRowBatches) {
+    for (const row of initialRows) {
+      applyChainRow(row.id, row.parentId, row.createdByUserId, row.humanCreated);
+      starterContext.set(row.id, {
+        conversationUserId: row.conversationUserId,
+        assigneeUserId: row.assigneeUserId,
+        issueStatus: row.status,
+        projectOwnerUserId: row.projectOwnerUserId,
+      });
+      if (row.p1Id) {
+        applyChainRow(row.p1Id, row.p1ParentId, row.p1CreatedByUserId, row.p1HumanCreated);
+      }
+      if (row.p2Id) {
+        applyChainRow(row.p2Id, row.p2ParentId, row.p2CreatedByUserId, row.p2HumanCreated, frontier);
+      }
+    }
+  }
+
+  for (let depth = 3; depth <= MAX_INSTIGATOR_CHAIN_DEPTH && frontier.length > 0; depth += 1) {
+    const need = [...new Set(frontier)].filter((id) => !chain.has(id));
+    if (need.length === 0) break;
+    const nextFrontier: string[] = [];
+    const depthRowBatches = await Promise.all(
+      chunkValues(need, 1_000).map((chunk) =>
+        db
+          .select({
+            id: issues.id,
+            parentId: issues.parentId,
+            createdByUserId: issues.createdByUserId,
+            humanCreated: humanCreatedIssueCondition(),
+          })
+          .from(issues)
+          .where(and(eq(issues.companyId, companyId), sql`${issues.id} = any(${sql.param(chunk)}::uuid[])`)),
+      ),
+    );
+    for (const rows of depthRowBatches) {
+      for (const row of rows) {
+        applyChainRow(row.id, row.parentId, row.createdByUserId, row.humanCreated, nextFrontier);
+      }
+    }
+    frontier = nextFrontier;
+  }
+
+  const result = new Map<string, IssueAudienceContext>();
+  for (const start of starts) {
+    let cursor: string | null = start;
+    let instigatorUserId: string | null = null;
+    for (let steps = 0; cursor && steps <= MAX_INSTIGATOR_CHAIN_DEPTH; steps += 1) {
+      const node = chain.get(cursor);
+      if (!node) break;
+      if (node.instigatorSelf) {
+        instigatorUserId = node.instigatorSelf;
+        break;
+      }
+      cursor = node.parentId;
+    }
+    const context = starterContext.get(start);
+    result.set(start, {
+      conversationUserId: context?.conversationUserId ?? null,
+      assigneeUserId: context?.assigneeUserId ?? null,
+      instigatorUserId,
+      issueStatus: context?.issueStatus ?? null,
+      projectOwnerUserId: context?.projectOwnerUserId ?? null,
+    });
+  }
+  return result;
+}
+
+/** The task is locked first, as in resolution, before locking its interaction.
+ * Read access and mutation authority are rechecked against that task snapshot. */
+async function lockAttentionRoutingSource(db: Db, companyId: string, sourceId: string, actor: AuthorizationActor) {
+  if (actor.type !== "board" || !actor.userId) throw forbidden("A signed-in user is required to route a request.");
+  const readCondition = await issueReadSqlCondition(db, actor);
+  const [observed] = await db.select({ issueId: issues.id,
+    addresseeUserId: issueThreadInteractions.addresseeUserId, addresseeAgentId: issueThreadInteractions.addresseeAgentId,
+  }).from(issueThreadInteractions).innerJoin(issues, eq(issues.id, issueThreadInteractions.issueId)).where(and(
+    eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.id, sourceId), eq(issues.companyId, companyId), readCondition,
+  )).limit(1);
+  if (!observed) throw notFound("Card not found");
+  const [issue] = await db.select().from(issues).where(and(
+    eq(issues.id, observed.issueId), eq(issues.companyId, companyId), readCondition,
+  )).for("update");
+  if (!issue) throw notFound("Card not found");
+  const write = await authorizationService(db).decide({ actor, action: "issue:mutate", resource: { ...issue, type: "issue", issueId: issue.id } });
+  if (!write.allowed) throw forbidden("Issue write access is required to route a request.");
+  const [interaction] = await db.select().from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issue.id), eq(issueThreadInteractions.id, sourceId),
+  )).for("update");
+  if (!interaction) throw notFound("Card not found");
+  return { issue, interaction, observed };
+}
+
 export function attentionService(db: Db, serviceOptions: AttentionServiceOptions = {}) {
+  const rootDb = db;
   const openDecisionLimit = Math.min(
     Math.max(Math.trunc(serviceOptions.openDecisionLimit ?? OPEN_DECISION_DEFAULT_LIMIT), 1),
     OPEN_DECISION_MAX_LIMIT,
   );
-  async function list(companyId: string, options: AttentionListOptions = {}, questionIssueIds?: readonly string[]): Promise<AttentionFeed> {
+  async function list(companyId: string, options: AttentionListOptions = {}): Promise<AttentionFeed> {
       if (options.all && !options.queue && !options.allowUnscopedAll) {
         throw badRequest("all requires a queue filter");
       }
-      const readCondition = options.actor
-        ? await issueReadSqlCondition(db, options.actor)
-        : sql<boolean>`true`;
-      const [prefix, dismissals] = await Promise.all([
-        companyPrefix(db, companyId),
-        dismissalByKey(db, companyId, options.userId),
-      ]);
       const includeDismissed = options.includeDismissed === true;
       const now = serviceOptions.now?.() ?? Date.now();
-      const summaryOnly = options.summaryOnly === true;
-      const loadImages = (...args: Parameters<typeof issueImageMap>) => summaryOnly
-        ? Promise.resolve(new Map<string, AttentionDetailImage[]>()) : issueImageMap(...args);
-      const collected: AttentionItem[] = [];
+      const countsOnly = options.countsOnly === true;
+      const summaryOnly = options.summaryOnly === true || countsOnly;
+      const includeQueues = !summaryOnly || Boolean(options.queue?.trim());
+      const view: AttentionFeedView = options.view ?? "all";
+      const timing = options.timing ?? createAttentionReadTiming();
+      const readMode = countsOnly ? "summary" : summaryOnly ? "task_index" : "feed";
 
-      const add = (item: AttentionItem) => {
-        const dismissal = activeDismissalState(dismissals, item.dismissalKey, item.activityAt, now);
-        if (!includeDismissed && dismissal?.isActive) return;
-        collected.push({ ...item, dismissal });
+      return timing.run(
+        {
+          "attention.read.mode": readMode,
+          "attention.read.view": view,
+          "attention.read.all": options.all === true,
+          "attention.read.include_queues": includeQueues,
+        },
+        async (setRootAttrs) => {
+      // Cap concurrent SQL statements across all overlapping lanes (including
+      // nested `issueService.listReviewAttention` and `listBlockerAttention`
+      // fanouts) so one attention read stays strictly within its pool budget.
+      const readDb = createStatementLimitedDb(db, ATTENTION_READ_CONCURRENCY);
+
+      // Wave 0: actor read condition, company config, and viewer dismissals are
+      // independent; fetch in one wave before fanning out the source lanes.
+      const [readCondition, companyConfig, dismissals] = await timing.time(
+        "bootstrap",
+        () =>
+          Promise.all([
+            options.precomputedReadCondition
+              ? Promise.resolve(options.precomputedReadCondition)
+              : options.actor
+                ? issueReadSqlCondition(readDb, options.actor)
+                : Promise.resolve(sql<boolean>`true`),
+            loadCompanyAttentionConfig(readDb, companyId),
+            dismissalByKey(readDb, companyId, options.userId),
+          ]),
+      );
+      const prefix = companyConfig.prefix;
+      const collected: AttentionItem[] = [];
+      // Raw audience inputs and important-change facts captured per item during
+      // collection, keyed by dedup key, then resolved once after dedup.
+      // Presentation-only references are also tracked by dedup key so project,
+      // workspace, attachment, plan-doc, and blocking-issue hydration only runs
+      // for the final visible page after view filtering and pagination.
+      const audienceInputByDedupKey = new Map<string, AttentionAudienceInput>();
+      const changeBasisByDedupKey = new Map<string, AttentionChangeBasis>();
+      const obligationHintByDedupKey = new Map<string, AttentionObligationHint>();
+      const contextIssueIdByDedupKey = new Map<string, string>();
+      const imageIssueIdByDedupKey = new Map<string, string>();
+      const interactionDetailMetaByDedupKey = new Map<string, {
+        kind: string;
+        payload: Record<string, unknown>;
+        issueId: string;
+        issue: Pick<IssueSubjectRow, "title"> | null;
+      }>();
+      const blockedOwnerByDedupKey = new Map<string, { id: string; identifier: string | null }>();
+      const terminalBlockerStateByDedupKey = new Map<string, "stalled" | "needs_attention">();
+
+      const add = (
+        item: AttentionItem,
+        audienceInput: AttentionAudienceInput,
+        change: AttentionChangeBasis,
+        obligation?: AttentionObligationHint | null,
+      ) => {
+        audienceInputByDedupKey.set(item.dedupKey, audienceInput);
+        changeBasisByDedupKey.set(item.dedupKey, change);
+        if (obligation) obligationHintByDedupKey.set(item.dedupKey, obligation);
+        collected.push(item);
       };
 
-      if (!questionIssueIds && !options.excludeSources?.includes("approval")) {
-        const pendingApprovals = await db
-          .select({
-            id: approvals.id,
-            linkedIssueId: firstApprovalIssueId(),
-            type: approvals.type,
-            status: approvals.status,
-            requestedByAgentId: approvals.requestedByAgentId,
-            requestedByUserId: approvals.requestedByUserId,
-            payload: summaryOnly ? sql<Record<string, unknown>>`'{}'::jsonb` : approvals.payload,
-            createdAt: approvals.createdAt,
-            updatedAt: approvals.updatedAt,
-          })
-          .from(approvals)
-          .where(and(eq(approvals.companyId, companyId), eq(approvals.status, "pending"), approvalExecutionIssueCondition()))
-          .orderBy(desc(approvals.updatedAt), desc(approvals.id));
+      const includeApprovals = !options.excludeSources?.includes("approval");
+      const includeAllSources = true;
+      const includeJoins = !options.excludeSources?.includes("join_request");
 
-        const readableApprovalIssues = await issueSummaryMap(
-          db,
-          companyId,
-          pendingApprovals.map((row) => row.linkedIssueId),
-          readCondition,
-        );
+      const {
+        pre: {
+          recoveryRows,
+          reviewRows,
+          companyAgentMap,
+          visibleInteractionRows,
+          pendingApprovalByIssueId,
+          holdRuns,
+        },
+        pendingApprovals,
+        openDecisions,
+        bundleRows,
+        pendingJoins,
+        blockedIssues,
+        blockedRowById,
+        usedFastBlockedOrder,
+        blockerAttentionOf,
+        scheduledByRun,
+        survivingFailedRows,
+        openBudgetIncidents,
+        erroredAgents,
+        reviewRowById,
+        fetchedIssues,
+        reviewAttentionByIssueId,
+      } = await loadAttentionSourceLanes({
+        readDb,
+        companyId,
+        readCondition,
+        dismissals,
+        timing,
+        summaryOnly,
+        countsOnly,
+        includeQueues,
+        includeApprovals,
+        includeAllSources,
+        includeJoins,
+        all: options.all,
+        openDecisionLimit,
+      });
 
+      const getExecutionIssue = (issueId: string | null | undefined): IssueSummaryRow | IssueSubjectRow | null => {
+        if (!issueId) return null;
+        const row = fetchedIssues.get(issueId);
+        if (row) return row.conversationAgentId == null ? row : null;
+        return reviewRowById.get(issueId) ?? blockedRowById.get(issueId) ?? null;
+      };
+      const getInteractionIssue = (issueId: string): IssueSummaryRow | IssueSubjectRow | null =>
+        fetchedIssues.get(issueId) ?? reviewRowById.get(issueId) ?? blockedRowById.get(issueId) ?? null;
+
+      if (includeApprovals) {
         for (const approval of pendingApprovals) {
           const linkedIssueId = approval.linkedIssueId ?? null;
-          if (linkedIssueId && !readableApprovalIssues.has(linkedIssueId)) continue;
+          if (linkedIssueId && !getExecutionIssue(linkedIssueId)) continue;
           const dedupKey = `approval:${approval.id}`;
           const title = approvalTitle(approval.type, approval.payload);
           add(createItem({
@@ -1151,13 +1658,14 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                 issueId: approval.linkedIssueId ?? null,
               },
             },
-            whyNow: "Approval is pending a board decision.",
+            whyNow: "Approval is pending a user decision.",
             decisionVerbs: decisionVerbs(
               { id: "approve", label: "Approve", description: "Approve the request." },
               { id: "reject", label: "Reject", description: "Reject the request." },
               { id: "request_revision", label: "Request revision", description: "Send the request back for changes." },
             ),
-            inlineResolvable: approval.type !== "request_board_approval",
+            // Every approval, board approvals included, is answered on the card (PAP-775).
+            inlineResolvable: true,
             entryRule: "approvals.status = 'pending'",
             exitRule: "Approval leaves pending status.",
             dedupKey,
@@ -1167,719 +1675,711 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             updatedAt: toIso(approval.updatedAt),
             relatedIssue: null,
             detail: approvalDetail(approval.type, approval.payload),
-          }));
+          }), { issueId: linkedIssueId, requestedByUserId: approval.requestedByUserId }, {
+            // `updatedAt` moves only when the request (re)enters pending, e.g. a
+            // resubmission with a revised proposal; comments do not touch it.
+            content: approval.changeContent,
+            since: approval.updatedAt,
+            required: true,
+          }, { key: `approval:${approval.id}`, anchor: true });
         }
-
       }
-
-      const interactionRows = await db
-        .select({
-          id: issueThreadInteractions.id,
-          issueId: issueThreadInteractions.issueId,
-          kind: issueThreadInteractions.kind,
-          status: issueThreadInteractions.status,
-          title: issueThreadInteractions.title,
-          summary: issueThreadInteractions.summary,
-          payload: summaryOnly ? sql<Record<string, unknown>>`jsonb_build_object('target', ${issueThreadInteractions.payload}->'target', 'qualityReview', ${issueThreadInteractions.payload}->'qualityReview', 'toolAction', ${issueThreadInteractions.payload}->'toolAction', 'secretProposal', ${issueThreadInteractions.payload}->'secretProposal', 'connectionAuthorization', ${issueThreadInteractions.payload}->'connectionAuthorization')` : issueThreadInteractions.payload,
-          addresseeAgentId: issueThreadInteractions.addresseeAgentId,
-          addresseeUserId: issueThreadInteractions.addresseeUserId,
-          createdByAgentId: issueThreadInteractions.createdByAgentId,
-          requestedResolverPolicy: issueThreadInteractions.requestedResolverPolicy,
-          effectiveResolverPolicy: issueThreadInteractions.effectiveResolverPolicy,
-          resolverPolicyProvenance: issueThreadInteractions.resolverPolicyProvenance,
-          effectiveResolverPolicySource: issueThreadInteractions.effectiveResolverPolicySource,
-          createdAt: issueThreadInteractions.createdAt,
-          updatedAt: issueThreadInteractions.updatedAt,
-        })
-        .from(issueThreadInteractions)
-        .where(and(
-          eq(issueThreadInteractions.companyId, companyId),
-          inArray(issueThreadInteractions.status, [...PENDING_INTERACTION_STATUSES]),
-          questionIssueIds ? inArray(issueThreadInteractions.issueId, [...questionIssueIds]) : undefined,
-          questionIssueIds ? eq(issueThreadInteractions.kind, "ask_user_questions") : undefined,
-        ))
-        .orderBy(desc(issueThreadInteractions.updatedAt), desc(issueThreadInteractions.id));
-      // Addressee invokability needs the org graph; the audience line also needs
-      // the creator's name whenever the effective policy excludes it, so a
-      // creator-excluding row pulls the roster in too (PAP-17287).
-      const needsCompanyAgents = interactionRows.some((row) =>
-        row.addresseeAgentId !== null
-        || canonicalizeStoredResolverPolicy(row.effectiveResolverPolicy, row.resolverPolicyProvenance) === "not_creator"
-      );
-      const companyAgentRows: AgentOrgRow[] = needsCompanyAgents
-        ? await db
-          .select({
-            id: agents.id,
-            companyId: agents.companyId,
-            name: agents.name,
-            reportsTo: agents.reportsTo,
-            status: agents.status,
-          })
-          .from(agents)
-          .where(eq(agents.companyId, companyId))
-        : [];
-      const companyAgentMap = new Map(companyAgentRows.map((agent) => [agent.id, agent]));
-      const boardInteractionRows = interactionRows.filter((row) =>
-        (row.addresseeAgentId === null ||
-          !evaluateAgentInvokability(companyAgentMap.get(row.addresseeAgentId), companyAgentRows).invokable)
-        && (row.addresseeUserId === null || row.addresseeUserId === options.userId)
-      );
-      const visibleInteractionRows = collapsePendingConfirmationsToNewest(boardInteractionRows, await loadNewestSettledConfirmationAt(
-        db, companyId, boardInteractionRows.filter((row) => row.kind === "request_confirmation").map((row) => row.issueId),
-      ));
-      const [interactionIssueMap, interactionImageMap, interactionPlanDocumentMap] = await Promise.all([
-        // A pending human request remains actionable in a persistent chat even
-        // though its idle container is intentionally absent from work queues.
-        issueSummaryMap(db, companyId, visibleInteractionRows.map((row) => row.issueId), readCondition, true),
-        loadImages(db, companyId, visibleInteractionRows.map((row) => row.issueId), readCondition),
-        summaryOnly ? Promise.resolve(new Map<string, PlanDocumentSummary>())
-          : planDocumentMap(db, companyId, visibleInteractionRows.map((row) => row.issueId), readCondition),
-      ]);
 
       for (const interaction of visibleInteractionRows) {
-        const issue = interactionIssueMap.get(interaction.issueId) ?? null;
+        const issue = getInteractionIssue(interaction.issueId);
         if (!issue) continue;
         const payload = readRecord(interaction.payload);
-        const detail = summaryOnly ? null : interactionDetail({
-          kind: interaction.kind,
-          payload,
+        const item = buildInteractionItem({
+          companyId,
+          prefix,
+          interaction,
           issue,
-          planDocument: interactionPlanDocumentMap.get(interaction.issueId) ?? null,
-          images: issueImages(interactionImageMap, interaction.issueId),
+          payload,
+          companyAgentMap,
         });
-        const isPlanTarget = interaction.kind === "request_confirmation" && isPlanDocumentTarget(payload);
-        const dedupKey = `interaction:${interaction.id}`;
-        add(createItem({
-          companyId,
-          sourceKind: "issue_thread_interaction",
-          subject: {
-            kind: "interaction",
-            id: interaction.id,
-            companyId,
-            title: isPlanTarget && issue ? `Plan approval - ${issue.title}` : interaction.title ?? interaction.summary ?? interactionLabel(interaction.kind),
-            identifier: null,
-            status: interaction.status,
-            href: issue ? `${issueHref(prefix, issue)}#interaction-${interaction.id}` : null,
-            metadata: {
-              kind: interaction.kind,
-              issueId: interaction.issueId,
-              createdByAgentId: interaction.createdByAgentId,
-              isPlanTarget,
-              targetDocumentKey: isPlanTarget ? "plan" : null,
-            },
-          },
-          whyNow: `${interactionLabel(interaction.kind)} on an issue thread.`,
-          decisionVerbs: interactionVerbs(interaction.kind, payload),
-          inlineResolvable: true,
-          entryRule: "issue_thread_interactions.status = 'pending'",
-          exitRule: "Interaction resolves, expires, fails, or is cancelled.",
-          dedupKey,
-          severity: "medium",
-          activityAt: toIso(interaction.updatedAt),
-          createdAt: toIso(interaction.createdAt),
-          updatedAt: toIso(interaction.updatedAt),
-          relatedIssue: issue ? issueSubject(prefix, issue) : null,
-          ...issueContext(issue),
-          detail,
-          resolverAudience: interactionResolverAudience(
-            interaction,
-            (agentId) => companyAgentMap.get(agentId)?.name ?? null,
-          ),
-        }));
+        if (!summaryOnly) {
+          contextIssueIdByDedupKey.set(item.dedupKey, interaction.issueId);
+          imageIssueIdByDedupKey.set(item.dedupKey, interaction.issueId);
+          interactionDetailMetaByDedupKey.set(item.dedupKey, {
+            kind: interaction.kind,
+            payload,
+            issueId: interaction.issueId,
+            issue,
+          });
+        }
+        add(item, { issueId: interaction.issueId, addresseeUserId: interaction.addresseeUserId }, {
+          content: interaction.changeContent,
+          since: interaction.createdAt,
+          required: interaction.required,
+        });
       }
 
-      if (!questionIssueIds) {
-      const openDecisionQuery = db.select({
-        id: decisions.id,
-        bundleId: decisions.bundleId,
-        originAgentId: decisions.originAgentId,
-        ruleKey: decisions.ruleKey,
-        title: decisions.title,
-        body: summaryOnly ? sql<string>`''` : decisions.body,
-        status: decisions.status,
-        expiresAt: decisions.expiresAt,
-        originIssueId: decisions.originIssueId,
-        createdAt: decisions.createdAt,
-        updatedAt: decisions.updatedAt,
-      }).from(decisions).where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open")))
-        .orderBy(desc(decisions.updatedAt), desc(decisions.id));
-      const openDecisions = options.all
-        ? await openDecisionQuery
-        : await openDecisionQuery.limit(openDecisionLimit);
-      // Bundle titles let the feed render a single "Agent proposed N decisions"
-      // group header over sibling decisions (v1 still decides each independently).
-      const bundleIds = [...new Set(openDecisions.map((decision) => decision.bundleId).filter((value): value is string => Boolean(value)))];
-      const bundleTitleMap = new Map<string, string>();
-      const [decisionIssueMap, bundleRows] = await Promise.all([
-        issueSummaryMap(db, companyId, openDecisions.map((decision) => decision.originIssueId), readCondition),
-        bundleIds.length > 0
-          ? db.select({ id: decisionBundles.id, title: decisionBundles.title })
-            .from(decisionBundles).where(and(eq(decisionBundles.companyId, companyId), inArray(decisionBundles.id, bundleIds)))
-          : Promise.resolve([]),
-      ]);
-      for (const row of bundleRows) bundleTitleMap.set(row.id, row.title);
-      for (const decision of openDecisions) {
-        const issue = decisionIssueMap.get(decision.originIssueId) ?? null;
-        if (decision.originIssueId && !issue) continue;
-        add(createItem({
-          companyId,
-          sourceKind: "decision",
-          subject: { kind: "decision", id: decision.id, companyId, title: decision.title, identifier: null, status: decision.status,
-            href: `/${prefix}/decisions?decisionId=${decision.id}`,
-            metadata: { originIssueId: decision.originIssueId, originAgentId: decision.originAgentId, bundleId: decision.bundleId,
-              bundleTitle: decision.bundleId ? bundleTitleMap.get(decision.bundleId) ?? null : null } },
-          whyNow: "An agent decision is waiting for a board response.",
-          decisionVerbs: decisionVerbs({ id: "decide", label: "Review", description: "Review and choose an option." }),
-          inlineResolvable: true,
-          entryRule: "decisions.status = 'open'",
-          exitRule: "Decision is decided, expired, or cancelled.",
-          dedupKey: `decision:${decision.id}`,
-          severity: "medium",
-          expiresAt: decision.expiresAt ? toIso(decision.expiresAt) : null,
-          ruleKey: decision.ruleKey,
-          activityAt: toIso(decision.updatedAt),
-          createdAt: toIso(decision.createdAt),
-          updatedAt: toIso(decision.updatedAt),
-          relatedIssue: issue ? issueSubject(prefix, issue) : null,
-          ...issueContext(issue),
-          detail: { kind: "generic", summaryExcerpt: decision.body.slice(0, DETAIL_EXCERPT_LENGTH), images: [] },
-        }));
-      }
-
-      if (!options.excludeSources?.includes("join_request")) {
-      const pendingJoins = await db
-        .select({
-          id: joinRequests.id,
-          requestType: joinRequests.requestType,
-          status: joinRequests.status,
-          requestingUserId: joinRequests.requestingUserId,
-          requestEmailSnapshot: joinRequests.requestEmailSnapshot,
-          agentName: joinRequests.agentName,
-          adapterType: joinRequests.adapterType,
-          createdAt: joinRequests.createdAt,
-          updatedAt: joinRequests.updatedAt,
-        })
-        .from(joinRequests)
-        .innerJoin(invites, eq(joinRequests.inviteId, invites.id))
-        .where(and(
-          eq(joinRequests.companyId, companyId),
-          eq(invites.companyId, companyId),
-          eq(joinRequests.status, "pending_approval"),
-        ))
-        .orderBy(desc(joinRequests.updatedAt), desc(joinRequests.id));
-
-      for (const join of pendingJoins) {
-        const label = join.requestType === "agent"
-          ? join.agentName ?? "Agent join request"
-          : join.requestEmailSnapshot ?? join.requestingUserId ?? "Human join request";
-        const dedupKey = `join:${join.id}`;
-        add(createItem({
-          companyId,
-          sourceKind: "join_request",
-          subject: {
-            kind: "join_request",
-            id: join.id,
-            companyId,
-            title: label,
-            identifier: null,
-            status: join.status,
-            href: `/${prefix}/settings/access`,
-            metadata: {
-              requestType: join.requestType,
-              requestingUserId: join.requestingUserId,
-              adapterType: join.adapterType,
-            },
-          },
-          whyNow: "Join request is pending approval.",
-          decisionVerbs: decisionVerbs(
-            { id: "approve", label: "Approve", description: "Approve this join request." },
-            { id: "reject", label: "Reject", description: "Reject this join request." },
-          ),
-          inlineResolvable: true,
-          entryRule: "join_requests.status = 'pending_approval'",
-          exitRule: "Join request is approved or rejected.",
-          dedupKey,
-          severity: "medium",
-          activityAt: toIso(join.updatedAt),
-          createdAt: toIso(join.createdAt),
-          updatedAt: toIso(join.updatedAt),
-          relatedIssue: null,
-          detail: genericDetail(label, []),
-        }));
-      }
-
-      }
-
-      const recoveryRows = await db
-        .select()
-        .from(issueRecoveryActions)
-        .where(and(
-          eq(issueRecoveryActions.companyId, companyId),
-          recoveryActionAttentionCondition(),
-        ))
-        .orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id));
-      const [recoveryIssueMap, recoveryImageMap] = await Promise.all([
-        issueSummaryMap(
-          db,
-          companyId,
-          recoveryRows.flatMap((row) => [row.sourceIssueId, row.recoveryIssueId]),
-          readCondition,
-        ),
-        loadImages(db, companyId, recoveryRows.map((row) => row.sourceIssueId), readCondition),
-      ]);
-
-      for (const recovery of recoveryRows) {
-        const sourceIssue = recoveryIssueMap.get(recovery.sourceIssueId) ?? null;
-        if (!sourceIssue) continue;
-        const recoveryIssue = recovery.recoveryIssueId ? recoveryIssueMap.get(recovery.recoveryIssueId) ?? null : null;
-        const dedupKey = `recovery:${recovery.kind}:${recovery.sourceIssueId}:${recovery.cause}:${recovery.fingerprint}`;
-        add(createItem({
-          companyId,
-          sourceKind: "recovery_action",
-          subject: {
-            kind: "recovery_action",
-            id: recovery.id,
-            companyId,
-            title: recovery.nextAction,
-            identifier: null,
-            status: recovery.status,
-            href: recoveryIssue ? issueHref(prefix, recoveryIssue) : sourceIssue ? issueHref(prefix, sourceIssue) : null,
-            metadata: {
-              kind: recovery.kind,
-              cause: recovery.cause,
-              ownerType: recovery.ownerType,
-              ownerUserId: recovery.ownerUserId,
-              sourceIssueId: recovery.sourceIssueId,
-              recoveryIssueId: recovery.recoveryIssueId,
-            },
-          },
-          whyNow: recovery.status === "escalated"
-            ? "Recovery action escalated to a human owner."
-            : "Recovery action is assigned to a human owner.",
-          decisionVerbs: decisionVerbs(
-            { id: "resolve", label: "Resolve", description: "Record the recovery outcome." },
-            { id: "reassign", label: "Reassign", description: "Move the recovery to another owner." },
-            { id: "cancel", label: "Cancel", description: "Cancel the recovery action." },
-          ),
-          inlineResolvable: false,
-          entryRule: "issue_recovery_actions.status in ('active','escalated') and owner_type in ('user','board')",
-          exitRule: "Recovery action resolves, is cancelled, or moves back to an agent/system owner.",
-          dedupKey,
-          severity: recovery.status === "escalated" ? "high" : "medium",
-          activityAt: toIso(recovery.updatedAt),
-          createdAt: toIso(recovery.createdAt),
-          updatedAt: toIso(recovery.updatedAt),
-          relatedIssue: sourceIssue ? issueSubject(prefix, sourceIssue) : null,
-          ...issueContext(sourceIssue),
-          detail: genericDetail(recovery.nextAction, issueImages(recoveryImageMap, recovery.sourceIssueId)),
-        }));
-      }
-
-      const blockedIssues = await issueService(db).list(companyId, { status: "blocked", includeBlockedBy: true, readCondition });
-      type BlockedAttentionIssue = IssueSubjectRow & {
-        blockerAttention?: {
-          state?: string;
-          sampleStalledBlockerIdentifier?: string | null;
-          sampleBlockerIdentifier?: string | null;
-          blockingTreeLive?: boolean;
-          terminalBlockerIssueId?: string | null;
-        } | null;
-        unblockDescriptor?: { owner: { userId: string } | { agentId: string } | "board"; action: string } | null;
-        blockedTransitionAt?: Date | null;
-      };
-      const typedBlockedIssues = blockedIssues as BlockedAttentionIssue[];
-      const terminalBlockerIssueIds = typedBlockedIssues
-        .map((issue) => issue.blockerAttention?.terminalBlockerIssueId)
-        .filter((issueId): issueId is string => Boolean(issueId));
-      const [blockedIssueSummaries, terminalBlockerSummaries, blockerImageMap, blockingIssues] = await Promise.all([
-        issueSummaryMap(db, companyId, blockedIssues.map((issue) => issue.id), readCondition),
-        issueSummaryMap(db, companyId, terminalBlockerIssueIds, readCondition),
-        loadImages(
-          db,
-          companyId,
-          [...blockedIssues.map((issue) => issue.id), ...terminalBlockerIssueIds],
-          readCondition,
-        ),
-        blockingIssueMap(db, companyId, blockedIssues.map((issue) => issue.id), readCondition),
-      ]);
-      const terminalCandidates = new Map<string, {
-        issue: BlockedAttentionIssue;
-        issueSummary: IssueSummaryRow | null;
-        terminalSummary: IssueSummaryRow | IssueSubjectRow;
-        state: "stalled" | "needs_attention";
-      }>();
-
-      for (const issue of typedBlockedIssues) {
-        const descriptor = issue.unblockDescriptor;
-        const humanOwnerMatches = descriptor?.owner === "board"
-          || (descriptor?.owner && "userId" in descriptor.owner && descriptor.owner.userId === options.userId);
-        if (descriptor && humanOwnerMatches && isProspectiveBlockedTransition(issue)) {
-          const issueSummary = blockedIssueSummaries.get(issue.id) ?? null;
+      if (includeAllSources) {
+        const bundleTitleMap = new Map(bundleRows.map((row) => [row.id, row.title]));
+        for (const decision of openDecisions) {
+          const issue = getExecutionIssue(decision.originIssueId);
+          if (decision.originIssueId && !issue) continue;
+          const dedupKey = `decision:${decision.id}`;
+          if (!summaryOnly && issue) {
+            contextIssueIdByDedupKey.set(dedupKey, issue.id);
+          }
           add(createItem({
             companyId,
-            sourceKind: "blocker_attention",
-            subject: issueSubject(prefix, issueSummary ?? issue),
-            whyNow: descriptor.action,
+            sourceKind: "decision",
+            subject: {
+              kind: "decision",
+              id: decision.id,
+              companyId,
+              title: decision.title,
+              identifier: null,
+              status: decision.status,
+              href: `/${prefix}/decisions?decisionId=${decision.id}`,
+              metadata: {
+                originIssueId: decision.originIssueId,
+                originAgentId: decision.originAgentId,
+                bundleId: decision.bundleId,
+                bundleTitle: decision.bundleId ? bundleTitleMap.get(decision.bundleId) ?? null : null,
+              },
+            },
+            whyNow: "An agent decision is waiting for a user response.",
+            decisionVerbs: decisionVerbs({ id: "decide", label: "Review", description: "Review and choose an option." }),
+            inlineResolvable: true,
+            entryRule: "decisions.status = 'open'",
+            exitRule: "Decision is decided, expired, or cancelled.",
+            dedupKey,
+            severity: "medium",
+            expiresAt: decision.expiresAt ? toIso(decision.expiresAt) : null,
+            ruleKey: decision.ruleKey,
+            activityAt: toIso(decision.updatedAt),
+            createdAt: toIso(decision.createdAt),
+            updatedAt: toIso(decision.updatedAt),
+            relatedIssue: issue ? issueSubject(prefix, issue) : null,
+            ...issueContext(issue),
+            detail: { kind: "generic", summaryExcerpt: decision.body.slice(0, DETAIL_EXCERPT_LENGTH), images: [] },
+          }), { issueId: decision.originIssueId }, {
+            content: decision.changeContent,
+            since: decision.createdAt,
+          });
+        }
+
+        if (includeJoins) {
+          for (const join of pendingJoins) {
+            const label = join.requestType === "agent"
+              ? join.agentName ?? "Agent join request"
+              : join.requestEmailSnapshot ?? join.requestingUserId ?? "Human join request";
+            const dedupKey = `join:${join.id}`;
+            add(createItem({
+              companyId,
+              sourceKind: "join_request",
+              subject: {
+                kind: "join_request",
+                id: join.id,
+                companyId,
+                title: label,
+                identifier: null,
+                status: join.status,
+                href: `/${prefix}/settings/access`,
+                metadata: {
+                  requestType: join.requestType,
+                  requestingUserId: join.requestingUserId,
+                  adapterType: join.adapterType,
+                },
+              },
+              whyNow: "Join request is pending approval.",
+              decisionVerbs: decisionVerbs(
+                { id: "approve", label: "Approve", description: "Approve this join request." },
+                { id: "reject", label: "Reject", description: "Reject this join request." },
+              ),
+              inlineResolvable: true,
+              entryRule: "join_requests.status = 'pending_approval'",
+              exitRule: "Join request is approved or rejected.",
+              dedupKey,
+              severity: "medium",
+              activityAt: toIso(join.updatedAt),
+              createdAt: toIso(join.createdAt),
+              updatedAt: toIso(join.updatedAt),
+              relatedIssue: null,
+              detail: genericDetail(label, []),
+            }), { issueId: null, companyScoped: true }, {
+              content: { requestType: join.requestType },
+              since: join.createdAt,
+            });
+          }
+        }
+
+        for (const recovery of recoveryRows) {
+          const shownNextAction = withoutRecoveryTextForSupportSession(options.actor, recovery).nextAction;
+          const sourceIssue = getExecutionIssue(recovery.sourceIssueId);
+          if (!sourceIssue) continue;
+          const isProviderLimit = recovery.cause === "native_provider_usage_limit";
+          if (isProviderLimit && ["done", "cancelled"].includes(sourceIssue.status)) continue;
+          const run = isProviderLimit ? holdRuns.get(String(recovery.evidence?.runId)) : undefined;
+          if (run?.taskId === sourceIssue.id && run.resumed) continue;
+          const providerLimit = run?.taskId === sourceIssue.id
+            ? providerLimitForHold(run, recovery.evidence, recovery.nextAction) : undefined;
+          const queuedRetry = run && scheduledByRun.get(run.runId);
+          if (providerLimit && queuedRetry) {
+            providerLimit.state = queuedRetry.state;
+            providerLimit.retryAt = queuedRetry.retryAt;
+          }
+          const recoveryIssue = recovery.recoveryIssueId ? getExecutionIssue(recovery.recoveryIssueId) : null;
+          const dedupKey = `recovery:${recovery.kind}:${recovery.sourceIssueId}:${recovery.cause}:${recovery.fingerprint}`;
+          if (!summaryOnly) {
+            contextIssueIdByDedupKey.set(dedupKey, recovery.sourceIssueId);
+            imageIssueIdByDedupKey.set(dedupKey, recovery.sourceIssueId);
+          }
+          add(createItem({
+            companyId,
+            sourceKind: "recovery_action",
+            providerLimit,
+            subject: {
+              kind: "recovery_action",
+              id: recovery.id,
+              companyId,
+              title: shownNextAction,
+              identifier: null,
+              status: recovery.status,
+              href: recoveryIssue ? issueHref(prefix, recoveryIssue) : sourceIssue ? issueHref(prefix, sourceIssue) : null,
+              metadata: {
+                kind: recovery.kind,
+                cause: recovery.cause,
+                ownerType: recovery.ownerType,
+                ownerUserId: recovery.ownerUserId,
+                sourceIssueId: recovery.sourceIssueId,
+                recoveryIssueId: recovery.recoveryIssueId,
+              },
+            },
+            whyNow: recovery.status === "escalated"
+              ? "Recovery action escalated to a human owner."
+              : "Recovery action is assigned to a human owner.",
+            // PAP-749 Rule 7: resolving, reassigning or cancelling a recovery
+            // also sets the task's next status, so the card links to the recovery
+            // control on the task instead of offering verbs it cannot complete.
             decisionVerbs: decisionVerbs(
-              { id: "unblock", label: "Unblock", description: descriptor.action },
-              { id: "reassign", label: "Reassign", description: "Route this blocked issue to another owner." },
+              { id: "open_recovery", label: "Open recovery", description: "Resolve, reassign or cancel this recovery on its task." },
             ),
             inlineResolvable: false,
-            entryRule: "blocked issue has a human-owned unblockDescriptor",
-            exitRule: "Issue leaves blocked status.",
-            dedupKey: `blocked-owner:${issue.id}:${issue.blockedTransitionAt.toISOString()}`,
-            severity: "high",
-            activityAt: toIso(issue.blockedTransitionAt),
-            createdAt: toIso(issue.createdAt),
-            updatedAt: toIso(issue.updatedAt),
-            relatedIssue: null,
-            ...issueContext(issueSummary),
-            detail: {
-              kind: "blocker",
-              blockingIssue: resolveBlockingIssue(issue, blockingIssues.get(issue.id)),
-              images: issueImages(blockerImageMap, issue.id),
-            },
-          }));
+            entryRule: "issue_recovery_actions.status in ('active','escalated') and owner_type in ('user','board')",
+            exitRule: "Recovery action resolves, is cancelled, or moves back to an agent/system owner.",
+            dedupKey,
+            severity: recovery.status === "escalated" ? "high" : "medium",
+            activityAt: toIso(recovery.updatedAt),
+            createdAt: toIso(recovery.createdAt),
+            updatedAt: toIso(recovery.updatedAt),
+            relatedIssue: sourceIssue ? issueSubject(prefix, sourceIssue) : null,
+            ...issueContext(sourceIssue),
+            detail: genericDetail(shownNextAction, []),
+          }), {
+            issueId: recovery.sourceIssueId,
+            ownerUserId: recovery.ownerType === "user" ? recovery.ownerUserId : null,
+            companyScoped: recovery.ownerType === "board" && !providerLimit,
+          }, {
+            // Escalation and a new next action are important; retry attempts
+            // that only move `updatedAt` are not.
+            content: { status: recovery.status, nextAction: recovery.nextAction },
+            since: recovery.createdAt,
+          });
         }
-        const blockerAttention = issue.blockerAttention;
-        if (!terminalBlockerRequiresAttention(blockerAttention)) continue;
-        const issueSummary = blockedIssueSummaries.get(issue.id) ?? null;
-        const terminalIssueId = blockerAttention.terminalBlockerIssueId ?? issue.id;
-        const terminalSummary = terminalBlockerSummaries.get(terminalIssueId)
-          ?? (terminalIssueId === issue.id ? issueSummary ?? issue : null);
-        if (!terminalSummary) continue;
-        const current = terminalCandidates.get(terminalIssueId);
-        if (!current || issue.updatedAt > current.issue.updatedAt) {
-          terminalCandidates.set(terminalIssueId, {
+
+        const terminalCandidates = new Map<string, {
+          issue: BlockedAttentionIssue;
+          issueSummary: IssueSummaryRow | IssueSubjectRow | null;
+          terminalSummary: IssueSummaryRow | IssueSubjectRow;
+          state: "stalled" | "needs_attention";
+        }>();
+        const tiedTerminalCandidates = new Map<string, Array<{
+          issue: BlockedAttentionIssue;
+          issueSummary: IssueSummaryRow | IssueSubjectRow | null;
+          terminalSummary: IssueSummaryRow | IssueSubjectRow;
+          state: "stalled" | "needs_attention";
+        }>>();
+
+        for (const issue of blockedIssues) {
+          const descriptor = issue.unblockDescriptor;
+          const humanOwnerMatches = descriptor?.owner === "board"
+            || (descriptor?.owner && "userId" in descriptor.owner && descriptor.owner.userId === options.userId);
+          if (descriptor && humanOwnerMatches && isProspectiveBlockedTransition(issue)) {
+            const issueSummary = countsOnly ? null : getExecutionIssue(issue.id);
+            const ownerDedupKey = `blocked-owner:${issue.id}:${issue.blockedTransitionAt.toISOString()}`;
+            if (!summaryOnly) {
+              if (issueSummary) contextIssueIdByDedupKey.set(ownerDedupKey, issueSummary.id);
+              imageIssueIdByDedupKey.set(ownerDedupKey, issue.id);
+              blockedOwnerByDedupKey.set(ownerDedupKey, { id: issue.id, identifier: issue.identifier });
+            }
+            add(createItem({
+              companyId,
+              sourceKind: "blocker_attention",
+              subject: issueSubject(prefix, issueSummary ?? issue),
+              whyNow: descriptor.action,
+              decisionVerbs: decisionVerbs(
+                { id: "unblock", label: "Unblock", description: descriptor.action },
+                { id: "reassign", label: "Reassign", description: "Route this blocked issue to another owner." },
+              ),
+              inlineResolvable: false,
+              entryRule: "blocked issue has a human-owned unblockDescriptor",
+              exitRule: "Issue leaves blocked status.",
+              dedupKey: ownerDedupKey,
+              severity: "high",
+              activityAt: toIso(issue.blockedTransitionAt),
+              createdAt: toIso(issue.createdAt),
+              updatedAt: toIso(issue.updatedAt),
+              relatedIssue: null,
+              ...issueContext(issueSummary),
+              detail: {
+                kind: "blocker",
+                blockingIssue: null,
+                images: [],
+              },
+            }), {
+              issueId: issue.id,
+              // A named user owner receives the card; a "board" owner falls through
+              // to the issue chain (PAP-749 plan §1, "Other sources").
+              ownerUserId: descriptor.owner && typeof descriptor.owner === "object" && "userId" in descriptor.owner
+                ? descriptor.owner.userId
+                : null,
+            }, {
+              content: { action: descriptor.action },
+              since: issue.blockedTransitionAt,
+            }, { key: `blocked:${issue.id}`, anchor: true });
+          }
+          const blockerAttention = blockerAttentionOf(issue);
+          if (!terminalBlockerRequiresAttention(blockerAttention)) continue;
+          const issueSummary = countsOnly ? null : getExecutionIssue(issue.id);
+          const terminalIssueId = blockerAttention.terminalBlockerIssueId ?? issue.id;
+          const terminalSummary = (countsOnly && terminalIssueId === issue.id
+            ? issue
+            : getExecutionIssue(terminalIssueId))
+            ?? (terminalIssueId === issue.id ? issueSummary ?? issue : null);
+          if (!terminalSummary) continue;
+          const candidateEntry = {
             issue,
             issueSummary,
             terminalSummary,
             state: blockerAttention.state,
+          };
+          const current = terminalCandidates.get(terminalIssueId);
+          if (!current || issue.updatedAt > current.issue.updatedAt) {
+            terminalCandidates.set(terminalIssueId, candidateEntry);
+            tiedTerminalCandidates.delete(terminalIssueId);
+          } else if (
+            !countsOnly
+            && usedFastBlockedOrder
+            && issue.updatedAt.getTime() === current.issue.updatedAt.getTime()
+          ) {
+            const tied = tiedTerminalCandidates.get(terminalIssueId) ?? [current];
+            tied.push(candidateEntry);
+            tiedTerminalCandidates.set(terminalIssueId, tied);
+          }
+        }
+
+        if (tiedTerminalCandidates.size > 0) {
+          const tiedGroups = new Map(
+            [...tiedTerminalCandidates.entries()].map(([terminalIssueId, entries]) => [
+              terminalIssueId,
+              entries.map((entry) => entry.issue),
+            ]),
+          );
+          const winners = await resolveTiedBlockedRootWinners(readDb, companyId, tiedGroups);
+          for (const [terminalIssueId, winner] of winners) {
+            const match = tiedTerminalCandidates.get(terminalIssueId)?.find((entry) => entry.issue.id === winner.id);
+            if (match) terminalCandidates.set(terminalIssueId, match);
+          }
+        }
+
+        for (const [terminalIssueId, candidate] of terminalCandidates) {
+          const dedupKey = `blocker:${terminalIssueId}`;
+          if (!summaryOnly) {
+            contextIssueIdByDedupKey.set(dedupKey, terminalIssueId);
+            imageIssueIdByDedupKey.set(dedupKey, terminalIssueId);
+            terminalBlockerStateByDedupKey.set(dedupKey, candidate.state);
+          }
+          add(createItem({
+            companyId,
+            sourceKind: "blocker_attention",
+            subject: issueSubject(prefix, candidate.terminalSummary),
+            whyNow: candidate.state === "needs_attention"
+              ? "Blocks 0 tasks and needs human attention."
+              : "Blocks 0 tasks; choose the next owner or action.",
+            decisionVerbs: decisionVerbs(
+              { id: "unblock", label: "Unblock", description: "Repair or replace the stalled blocker path." },
+              { id: "reassign", label: "Reassign", description: "Assign the stalled blocker to a live owner." },
+              { id: "nudge", label: "Nudge", description: "Wake or prompt the current owner." },
+            ),
+            inlineResolvable: false,
+            entryRule: `terminal blocker has a non-live blockerAttention.state = '${candidate.state}'`,
+            exitRule: "The blocking tree becomes live or no open work remains blocked.",
+            dedupKey,
+            severity: "high",
+            activityAt: toIso(candidate.terminalSummary.updatedAt),
+            createdAt: toIso(candidate.terminalSummary.createdAt),
+            updatedAt: toIso(candidate.terminalSummary.updatedAt),
+            relatedIssue: candidate.issueSummary ? issueSubject(prefix, candidate.issueSummary) : null,
+            ...issueContext(candidate.terminalSummary),
+            detail: {
+              kind: "blocker",
+              blockingIssue: null,
+              blockedTaskCount: 0,
+              images: [],
+            },
+          }), { issueId: terminalIssueId }, {
+            content: { state: candidate.state },
+            since: candidate.terminalSummary.updatedAt,
+          }, { key: `blocked:${terminalIssueId}`, anchor: true });
+        }
+
+        for (const review of reviewRows) {
+          const state = parseIssueExecutionState(review.executionState);
+          const currentParticipant = state?.status === "pending" ? state.currentParticipant : null;
+          const hasHumanParticipant = currentParticipant?.type === "user";
+          const pendingApprovalId = pendingApprovalByIssueId.get(review.id) ?? null;
+          const reviewAttention = reviewAttentionByIssueId.get(review.id);
+          const stalled = reviewAttention?.state === "stalled";
+          if (!requiresReviewAttention({ hasHumanParticipant, hasUserAssignee: Boolean(review.assigneeUserId),
+            hasPendingApproval: Boolean(pendingApprovalId), stalled })) continue;
+          const issue = summaryOnly ? review : getExecutionIssue(review.id);
+          if (!issue) continue;
+          const dedupKey = `review:${review.id}`;
+          if (!summaryOnly) {
+            contextIssueIdByDedupKey.set(dedupKey, review.id);
+            imageIssueIdByDedupKey.set(dedupKey, review.id);
+          }
+          // A stalled review carries no interaction/approval/monitor to open, so
+          // it is resolved in-row with the three review verbs (PAP-16080 §4.4).
+          // Covered reviews still deep-link — their real action lives elsewhere
+          // (the pending interaction/approval card, a monitor, a live run).
+          const reviewSubject = issueSubject(prefix, issue);
+          add(createItem({
+            companyId,
+            sourceKind: "review",
+            subject: stalled
+              ? { ...reviewSubject, metadata: { ...reviewSubject.metadata, reviewAttentionState: "stalled" } }
+              : reviewSubject,
+            whyNow: stalled
+              ? "Issue is in review without a maintained reviewer, interaction, approval, monitor, run, wake, or recovery path."
+              : pendingApprovalId
+              ? "Issue is in review with a linked pending approval."
+              : hasHumanParticipant
+                ? "Issue is in review and the current execution participant is a user."
+                : "Issue is in review and assigned to a user.",
+            decisionVerbs: stalled
+              ? decisionVerbs(
+                  { id: "choose_review_path", label: "Choose review path", description: "Add a reviewer or waiting path, return the issue to work, or accept it." },
+                  { id: "request_changes", label: "Request changes", description: "Return the issue to the assignee with changes requested." },
+                )
+              : decisionVerbs(
+                  { id: "approve", label: "Approve", description: "Approve the review and advance the issue." },
+                  { id: "request_changes", label: "Request changes", description: "Return the issue to the assignee with changes requested." },
+                ),
+            inlineResolvable: stalled,
+            entryRule: stalled
+              ? "issues.status = 'in_review' and reviewAttention.state = 'stalled'."
+              : "issues.status = 'in_review' and human reviewer, user assignee, or linked pending approval exists.",
+            exitRule: "Issue leaves in_review or the human review path resolves.",
+            dedupKey,
+            severity: stalled ? "high" : "medium",
+            activityAt: toIso(review.updatedAt),
+            createdAt: toIso(review.createdAt),
+            updatedAt: toIso(review.updatedAt),
+            relatedIssue: null,
+            ...issueContext(issue),
+            detail: genericDetail(review.title, []),
+          }), {
+            issueId: review.id,
+            reviewParticipantUserId: currentParticipant?.type === "user" ? currentParticipant.userId : null,
+          }, {
+            // A new review round (stage or decision) or a newly linked approval
+            // is important; the reviewer is audience, not content.
+            content: {
+              stalled,
+              pendingApprovalId,
+              stageId: state?.currentStageId ?? null,
+              lastDecisionId: state?.lastDecisionId ?? null,
+            },
+            since: review.updatedAt,
+            // Rule 11: the in-review state of a task that waits on its approval is
+            // the approval's obligation. A configured human review stage is an
+            // independent quality gate and keeps its own card.
+          }, pendingApprovalId && !hasHumanParticipant && !stalled
+            ? { key: `approval:${pendingApprovalId}`, anchor: false }
+            : null);
+        }
+
+        const hiddenRuns = await runsHiddenFromSupportSession(readDb, options.actor, companyId, survivingFailedRows.map((run) => run.id));
+        for (const row of survivingFailedRows) {
+          const run = hiddenRuns.has(row.id) ? { ...row, error: null, exhaustionMessage: null } : row;
+          const issueId = run.boundTaskId ?? readRunIssueId(run.contextSnapshot);
+          const scheduledLimit = scheduledByRun.get(run.id);
+          const issue = issueId ? getExecutionIssue(issueId) : null;
+          if (issueId && (!issue || ["done", "cancelled"].includes(issue.status))) continue;
+          const providerLimit = scheduledLimit ?? ("providerRetryAt" in run && issueId && run.providerLimited
+            ? providerLimitForHold({ runId: run.id, agentId: run.agentId, agentName: run.agentName, account: run.account, taskId: issueId },
+              { providerLimitResetAt: run.providerRetryAt }, "") : undefined);
+          const dedupKey = `run:${run.id}`;
+          if (!summaryOnly && issueId) {
+            if (issue) contextIssueIdByDedupKey.set(dedupKey, issue.id);
+            imageIssueIdByDedupKey.set(dedupKey, issueId);
+          }
+          add(createItem({
+            companyId,
+            sourceKind: "failed_run",
+            providerLimit,
+            subject: {
+              kind: "run",
+              id: run.id,
+              companyId,
+              title: `${run.agentName} run ${run.status}`,
+              identifier: null,
+              status: run.status,
+              href: `/${prefix}/agents/${run.agentId}/runs/${run.id}`,
+              metadata: {
+                agentId: run.agentId,
+                agentName: run.agentName,
+                issueId,
+                errorCode: run.errorCode,
+                error: run.error ? withoutSqlStatementText(run.error) : run.error,
+                retryExhaustedReason: run.exhaustionMessage,
+              },
+            },
+            whyNow: "Run failed after automatic retries were exhausted.",
+            // PAP-749 Rule 7: offer only what works. Retry uses the task retry
+            // (POST /issues/:id/retry); reassigning happens on the task; hiding
+            // the card is "Archive for me" in the Close… menu.
+            decisionVerbs: issueId
+              ? decisionVerbs(
+                  { id: "retry", label: "Retry", description: "Retry the task's failed run." },
+                  { id: "inspect", label: "Open run", description: "Open the run log to see why it failed." },
+                )
+              : decisionVerbs(
+                  { id: "inspect", label: "Open run", description: "Open the run log to see why it failed." },
+                ),
+            inlineResolvable: Boolean(issueId),
+            entryRule: "latest failed/timed_out run has a Bounded retry exhausted lifecycle event.",
+            exitRule: "A newer run exists for the same issue/agent pair or the row is dismissed.",
+            dedupKey,
+            severity: "high",
+            activityAt: toIso(run.finishedAt ?? run.updatedAt ?? run.createdAt),
+            createdAt: toIso(run.createdAt),
+            updatedAt: toIso(run.updatedAt),
+            relatedIssue: issue ? issueSubject(prefix, issue) : null,
+            ...issueContext(issue),
+            detail: {
+              kind: "failed_run",
+              agentName: run.agentName,
+              // Rows saved before SQL text was kept out of run errors still carry it.
+              failureReasonExcerpt: excerpt((run.error ? withoutSqlStatementText(run.error) : null) ?? run.exhaustionMessage ?? run.errorCode),
+              images: [],
+            },
+          }), { issueId, companyScoped: !providerLimit }, {
+            // Each failed run is its own card; nothing about it changes later.
+            content: null,
+            since: run.finishedAt ?? run.updatedAt ?? run.createdAt,
+            // Rule 11: a failed run joins the card for the task it blocks, if any.
+          }, issueId && !providerLimit ? { key: `blocked:${issueId}`, anchor: false } : null);
+        }
+
+        for (const incident of openBudgetIncidents) {
+          const observedPercent = budgetObservedPercent(incident.amountObserved, incident.amountLimit);
+          if (incident.thresholdType !== "hard" && observedPercent < ATTENTION_BUDGET_WARNING_PERCENT) continue;
+          const dedupKey = `budget:${incident.policyId}:${toIso(incident.windowStart)}:${incident.thresholdType}`;
+          add(createItem({
+            companyId,
+            sourceKind: "budget_alert",
+            subject: {
+              kind: "budget_incident",
+              id: incident.id,
+              companyId,
+              title: `${incident.scopeName} budget ${incident.thresholdType === "hard" ? "hard stop" : "warning"}`,
+              identifier: null,
+              status: incident.status,
+              href: `/${prefix}/costs`,
+              metadata: {
+                policyId: incident.policyId,
+                scopeType: incident.scopeType,
+                scopeId: incident.scopeId,
+                thresholdType: incident.thresholdType,
+                amountObserved: incident.amountObserved,
+                amountLimit: incident.amountLimit,
+                observedPercent,
+                approvalId: incident.approvalId,
+                approvalStatus: incident.approvalStatus,
+              },
+            },
+            whyNow: incident.thresholdType === "hard"
+              ? "Budget hard stop was reached."
+              : "Budget crossed the 85% warning threshold.",
+            decisionVerbs: decisionVerbs(
+              { id: "raise_budget_and_resume", label: "Raise limit", description: "Raise the budget limit and resume paused work." },
+              { id: "keep_paused", label: "Keep paused", description: "Dismiss or keep the budget stop in place." },
+            ),
+            inlineResolvable: true,
+            entryRule: "open budget incident is hard, or soft with observed spend >= 85% of limit.",
+            exitRule: "Budget incident is resolved or dismissed.",
+            dedupKey,
+            severity: incident.thresholdType === "hard" ? "high" : "medium",
+            activityAt: toIso(incident.updatedAt),
+            createdAt: toIso(incident.createdAt),
+            updatedAt: toIso(incident.updatedAt),
+            relatedIssue: null,
+            detail: {
+              kind: "budget",
+              observedPercent,
+              amountObserved: incident.amountObserved,
+              amountLimit: incident.amountLimit,
+              images: [],
+            },
+          }), {
+            issueId: null,
+            companyScoped: true,
+            // A hard stop pauses work, so the budget owner also gets it (task 1d).
+            escalatesToBudgetOwner: incident.thresholdType === "hard",
+          }, {
+            // Spend creeping upward inside one incident is not a new choice.
+            content: { status: incident.status },
+            since: incident.createdAt,
+            // Rule 11 (PAP-768): the hard stop and its override approval are one
+            // card. The stop leads; the approval, which has no owner of its own,
+            // is its evidence and leaves Unassigned.
+          }, incident.thresholdType === "hard" && incident.approvalId
+            ? { key: `approval:${incident.approvalId}`, anchor: true }
+            : null);
+        }
+
+        const knownLimitRuns = new Set(collected.flatMap(item => item.providerLimit ? [item.providerLimit.runId] : []));
+        const unresolvedErrors = erroredAgents.flatMap(agent => agent.lastRunId && !knownLimitRuns.has(agent.lastRunId)
+          ? [agent.lastRunId] : []);
+        for (const run of await recoveredProviderRuns(readDb, companyId, unresolvedErrors, readCondition)) knownLimitRuns.add(run.id);
+        for (const agent of erroredAgents) {
+          const shownError = withoutAgentErrorForSupportSession(options.actor, agent).errorReason;
+          if (agent.lastRunId && knownLimitRuns.has(agent.lastRunId) && agent.lastError && agent.errorReason
+            && (agent.errorReason === agent.lastError || agent.errorReason === agent.lastError.slice(0, 499) + "…")) continue;
+          const dedupKey = `agent_error:${agent.id}`;
+          add(createItem({
+            companyId,
+            sourceKind: "agent_error_alert",
+            subject: {
+              kind: "agent",
+              id: agent.id,
+              companyId,
+              title: agent.name,
+              identifier: null,
+              status: agent.status,
+              href: `/${prefix}/agents/${agent.id}`,
+              metadata: { role: agent.role, errorReason: shownError },
+            },
+            whyNow: "Agent is in error status and needs operator action or dismissal.",
+            // PAP-749 Rule 7: the fix happens on the agent page; hiding the alert
+            // is "Archive for me" in the Close… menu.
+            decisionVerbs: decisionVerbs(
+              { id: "inspect", label: "Inspect", description: "Inspect the agent error." },
+            ),
+            inlineResolvable: false,
+            entryRule: "agents.status = 'error'",
+            exitRule: "Agent leaves error status or the row is dismissed.",
+            dedupKey,
+            severity: "high",
+            activityAt: toIso(agent.updatedAt),
+            createdAt: toIso(agent.createdAt),
+            updatedAt: toIso(agent.updatedAt),
+            relatedIssue: null,
+            detail: {
+              kind: "agent_error",
+              agentName: agent.name,
+              failureReasonExcerpt: excerpt(shownError),
+              images: [],
+            },
+          }), { issueId: null, companyScoped: true }, {
+            content: { errorReason: agent.errorReason },
+            since: agent.updatedAt,
           });
         }
       }
 
-      const blockedWorkCounts = await blockedWorkCountMap(db, companyId, [...terminalCandidates.keys()]);
-      for (const [terminalIssueId, candidate] of terminalCandidates) {
-        const blockedTaskCount = blockedWorkCounts.get(terminalIssueId) ?? 0;
-        const taskLabel = blockedTaskCount === 1 ? "task" : "tasks";
-        const dedupKey = `blocker:${terminalIssueId}`;
-        add(createItem({
-          companyId,
-          sourceKind: "blocker_attention",
-          subject: issueSubject(prefix, candidate.terminalSummary),
-          whyNow: candidate.state === "needs_attention"
-            ? `Blocks ${blockedTaskCount} ${taskLabel} and needs human attention.`
-            : `Blocks ${blockedTaskCount} ${taskLabel}; choose the next owner or action.`,
-          decisionVerbs: decisionVerbs(
-            { id: "unblock", label: "Unblock", description: "Repair or replace the stalled blocker path." },
-            { id: "reassign", label: "Reassign", description: "Assign the stalled blocker to a live owner." },
-            { id: "nudge", label: "Nudge", description: "Wake or prompt the current owner." },
-          ),
-          inlineResolvable: false,
-          entryRule: `terminal blocker has a non-live blockerAttention.state = '${candidate.state}'`,
-          exitRule: "The blocking tree becomes live or no open work remains blocked.",
-          dedupKey,
-          severity: "high",
-          activityAt: toIso(candidate.terminalSummary.updatedAt),
-          createdAt: toIso(candidate.terminalSummary.createdAt),
-          updatedAt: toIso(candidate.terminalSummary.updatedAt),
-          relatedIssue: candidate.issueSummary ? issueSubject(prefix, candidate.issueSummary) : null,
-          ...issueContext(candidate.terminalSummary),
-          detail: {
-            kind: "blocker",
-            blockingIssue: null,
-            blockedTaskCount,
-            images: issueImages(blockerImageMap, terminalIssueId),
-          },
-        }));
-      }
-
-      const reviewRows = await db
-        .select({
-          id: issues.id,
-          companyId: issues.companyId,
-          identifier: issues.identifier,
-          title: issues.title,
-          status: issues.status,
-          priority: issues.priority,
-          assigneeAgentId: issues.assigneeAgentId,
-          assigneeUserId: issues.assigneeUserId,
-          executionState: issues.executionState,
-          createdAt: issues.createdAt,
-          updatedAt: issues.updatedAt,
-        })
-        .from(issues)
-        .where(and(
-          eq(issues.companyId, companyId),
-          eq(issues.status, "in_review"),
-          executionIssueCondition(),
-          readCondition,
-        ))
-        .orderBy(desc(issues.updatedAt), desc(issues.id));
-      const reviewIssueIds = reviewRows.map((row) => row.id);
-      const pendingReviewApprovalRows = reviewIssueIds.length === 0
-        ? []
-        : await db
-          .select({ issueId: issueApprovals.issueId, approvalId: approvals.id })
-          .from(issueApprovals)
-          .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
-          .where(and(
-            eq(issueApprovals.companyId, companyId),
-            eq(approvals.companyId, companyId),
-            inArray(issueApprovals.issueId, reviewIssueIds),
-            eq(approvals.status, "pending"),
-          ));
-      const pendingApprovalByIssueId = new Map(pendingReviewApprovalRows.map((row) => [row.issueId, row.approvalId]));
-      const [reviewAttentionByIssueId, reviewIssueMap, reviewImageMap] = await Promise.all([
-        issueService(db).listReviewAttention(companyId, reviewRows),
-        issueSummaryMap(db, companyId, reviewIssueIds, readCondition),
-        loadImages(db, companyId, reviewIssueIds, readCondition),
-      ]);
-
-      for (const review of reviewRows) {
-        const state = parseIssueExecutionState(review.executionState);
-        const currentParticipant = state?.status === "pending" ? state.currentParticipant : null;
-        const hasHumanParticipant = currentParticipant?.type === "user";
-        const pendingApprovalId = pendingApprovalByIssueId.get(review.id) ?? null;
-        const reviewAttention = reviewAttentionByIssueId.get(review.id);
-        const stalled = reviewAttention?.state === "stalled";
-        if (!requiresReviewAttention({ hasHumanParticipant, hasUserAssignee: Boolean(review.assigneeUserId),
-          hasPendingApproval: Boolean(pendingApprovalId), stalled })) continue;
-        const issue = reviewIssueMap.get(review.id);
-        if (!issue) continue;
-        const dedupKey = `review:${review.id}`;
-        // A stalled review carries no interaction/approval/monitor to open, so
-        // it is resolved in-row with the three review verbs (PAP-16080 §4.4).
-        // Covered reviews still deep-link — their real action lives elsewhere
-        // (the pending interaction/approval card, a monitor, a live run).
-        const reviewSubject = issueSubject(prefix, issue);
-        add(createItem({
-          companyId,
-          sourceKind: "review",
-          subject: stalled
-            ? { ...reviewSubject, metadata: { ...reviewSubject.metadata, reviewAttentionState: "stalled" } }
-            : reviewSubject,
-          whyNow: stalled
-            ? "Issue is in review without a maintained reviewer, interaction, approval, monitor, run, wake, or recovery path."
-            : pendingApprovalId
-            ? "Issue is in review with a linked pending approval."
-            : hasHumanParticipant
-              ? "Issue is in review and the current execution participant is a user."
-              : "Issue is in review and assigned to a user.",
-          decisionVerbs: stalled
-            ? decisionVerbs(
-                { id: "choose_review_path", label: "Choose review path", description: "Add a reviewer or waiting path, return the issue to work, or accept it." },
-                { id: "request_changes", label: "Request changes", description: "Return the issue to the assignee with changes requested." },
-              )
-            : decisionVerbs(
-                { id: "approve", label: "Approve", description: "Approve the review and advance the issue." },
-                { id: "request_changes", label: "Request changes", description: "Return the issue to the assignee with changes requested." },
-              ),
-          inlineResolvable: stalled,
-          entryRule: stalled
-            ? "issues.status = 'in_review' and reviewAttention.state = 'stalled'."
-            : "issues.status = 'in_review' and human reviewer, user assignee, or linked pending approval exists.",
-          exitRule: "Issue leaves in_review or the human review path resolves.",
-          dedupKey,
-          severity: stalled ? "high" : "medium",
-          activityAt: toIso(review.updatedAt),
-          createdAt: toIso(review.createdAt),
-          updatedAt: toIso(review.updatedAt),
-          relatedIssue: null,
-          ...issueContext(issue),
-          detail: genericDetail(review.title, issueImages(reviewImageMap, review.id)),
-        }));
-      }
-
-      const failedRows = await listAttentionExhaustedRuns(db, companyId);
-      const failedIssueIds = failedRows.map((row) => readRunIssueId(row.contextSnapshot));
-      const [failedIssueMap, failedImageMap, failedRunsWithNewerRun] = await Promise.all([
-        issueSummaryMap(
-          db,
-          companyId,
-          failedIssueIds,
-          readCondition,
-        ),
-        loadImages(db, companyId, failedIssueIds, readCondition),
-        listFailedRunsWithNewerRun(db, companyId, failedRows.map((row, index) => ({
-          id: row.id,
-          agentId: row.agentId,
-          issueId: failedIssueIds[index],
-          createdAt: row.createdAt,
-        }))),
-      ]);
-      for (const run of failedRows) {
-        const issueId = readRunIssueId(run.contextSnapshot);
-        if (failedRunsWithNewerRun.has(run.id)) continue;
-
-        const issue = issueId ? failedIssueMap.get(issueId) ?? null : null;
-        if (issueId && !issue) continue;
-        const dedupKey = `run:${run.id}`;
-        add(createItem({
-          companyId,
-          sourceKind: "failed_run",
-          subject: {
-            kind: "run",
-            id: run.id,
-            companyId,
-            title: `${run.agentName} run ${run.status}`,
-            identifier: null,
-            status: run.status,
-            href: `/${prefix}/agents/${run.agentId}/runs/${run.id}`,
-            metadata: {
-              agentId: run.agentId,
-              agentName: run.agentName,
-              issueId,
-              errorCode: run.errorCode,
-              error: run.error ? withoutSqlStatementText(run.error) : run.error,
-              retryExhaustedReason: run.exhaustionMessage,
-            },
-          },
-          whyNow: "Run failed after automatic retries were exhausted.",
-          decisionVerbs: decisionVerbs(
-            { id: "retry", label: "Retry", description: "Retry the failed run or issue." },
-            { id: "reassign", label: "Reassign", description: "Move the work to another owner." },
-            { id: "dismiss", label: "Dismiss", description: "Dismiss this failed-run attention row." },
-          ),
-          inlineResolvable: true,
-          entryRule: "latest failed/timed_out run has a Bounded retry exhausted lifecycle event.",
-          exitRule: "A newer run exists for the same issue/agent pair or the row is dismissed.",
-          dedupKey,
-          severity: "high",
-          activityAt: toIso(run.finishedAt ?? run.updatedAt ?? run.createdAt),
-          createdAt: toIso(run.createdAt),
-          updatedAt: toIso(run.updatedAt),
-          relatedIssue: issue ? issueSubject(prefix, issue) : null,
-          ...issueContext(issue),
-          detail: {
-            kind: "failed_run",
-            agentName: run.agentName,
-            // Rows saved before SQL text was kept out of run errors still carry it.
-            failureReasonExcerpt: excerpt((run.error ? withoutSqlStatementText(run.error) : null) ?? run.exhaustionMessage ?? run.errorCode),
-            images: issueImages(failedImageMap, issueId),
-          },
-        }));
-      }
-
-      const budgetOverview = await budgetService(db).overview(companyId);
-      for (const incident of budgetOverview.activeIncidents) {
-        const observedPercent = budgetObservedPercent(incident.amountObserved, incident.amountLimit);
-        if (incident.thresholdType !== "hard" && observedPercent < ATTENTION_BUDGET_WARNING_PERCENT) continue;
-        const dedupKey = `budget:${incident.policyId}:${toIso(incident.windowStart)}:${incident.thresholdType}`;
-        add(createItem({
-          companyId,
-          sourceKind: "budget_alert",
-          subject: {
-            kind: "budget_incident",
-            id: incident.id,
-            companyId,
-            title: `${incident.scopeName} budget ${incident.thresholdType === "hard" ? "hard stop" : "warning"}`,
-            identifier: null,
-            status: incident.status,
-            href: `/${prefix}/costs`,
-            metadata: {
-              policyId: incident.policyId,
-              scopeType: incident.scopeType,
-              scopeId: incident.scopeId,
-              thresholdType: incident.thresholdType,
-              amountObserved: incident.amountObserved,
-              amountLimit: incident.amountLimit,
-              observedPercent,
-              approvalId: incident.approvalId,
-              approvalStatus: incident.approvalStatus,
-            },
-          },
-          whyNow: incident.thresholdType === "hard"
-            ? "Budget hard stop was reached."
-            : "Budget crossed the 85% warning threshold.",
-          decisionVerbs: decisionVerbs(
-            { id: "raise_budget_and_resume", label: "Raise budget", description: "Raise the budget and resume paused work." },
-            { id: "keep_paused", label: "Keep paused", description: "Dismiss or keep the budget stop in place." },
-          ),
-          inlineResolvable: true,
-          entryRule: "open budget incident is hard, or soft with observed spend >= 85% of limit.",
-          exitRule: "Budget incident is resolved or dismissed.",
-          dedupKey,
-          severity: incident.thresholdType === "hard" ? "high" : "medium",
-          activityAt: toIso(incident.updatedAt),
-          createdAt: toIso(incident.createdAt),
-          updatedAt: toIso(incident.updatedAt),
-          relatedIssue: null,
-          detail: {
-            kind: "budget",
-            observedPercent,
-            amountObserved: incident.amountObserved,
-            amountLimit: incident.amountLimit,
-            images: [],
-          },
-        }));
-      }
-
-      const erroredAgents = await db
-        .select({
-          id: agents.id,
-          companyId: agents.companyId,
-          name: agents.name,
-          role: agents.role,
-          status: agents.status,
-          errorReason: agents.errorReason,
-          createdAt: agents.createdAt,
-          updatedAt: agents.updatedAt,
-        })
-        .from(agents)
-        .where(and(eq(agents.companyId, companyId), eq(agents.status, ATTENTION_AGENT_ERROR_STATUS)))
-        .orderBy(desc(agents.updatedAt), desc(agents.id));
-
-      for (const agent of erroredAgents) {
-        const dedupKey = `agent_error:${agent.id}`;
-        add(createItem({
-          companyId,
-          sourceKind: "agent_error_alert",
-          subject: {
-            kind: "agent",
-            id: agent.id,
-            companyId,
-            title: agent.name,
-            identifier: null,
-            status: agent.status,
-            href: `/${prefix}/agents/${agent.id}`,
-            metadata: { role: agent.role, errorReason: agent.errorReason },
-          },
-          whyNow: "Agent is in error status and needs operator action or dismissal.",
-          decisionVerbs: decisionVerbs(
-            { id: "inspect", label: "Inspect", description: "Inspect the agent error." },
-            { id: "dismiss", label: "Dismiss", description: "Dismiss this alert." },
-          ),
-          inlineResolvable: true,
-          entryRule: "agents.status = 'error'",
-          exitRule: "Agent leaves error status or the row is dismissed.",
-          dedupKey,
-          severity: "high",
-          activityAt: toIso(agent.updatedAt),
-          createdAt: toIso(agent.createdAt),
-          updatedAt: toIso(agent.updatedAt),
-          relatedIssue: null,
-          detail: {
-            kind: "agent_error",
-            agentName: agent.name,
-            failureReasonExcerpt: excerpt(agent.errorReason),
-            images: [],
-          },
-        }));
-      }
-
-      }
-
+      const providerTasks = new Set(collected.flatMap(item => item.providerLimit && item.relatedIssue ? [item.relatedIssue.id] : []));
       const deduped = new Map<string, AttentionItem>();
       for (const item of collected) {
+        // The active hold already explains this terminal task's stalled path. An
+        // explicit unblock request has its own key and stays independently actionable.
+        if (item.sourceKind === "blocker_attention" && item.dedupKey === `blocker:${item.subject.id}`
+          && providerTasks.has(item.subject.id)) continue;
         const current = deduped.get(item.dedupKey);
         deduped.set(item.dedupKey, current ? betterDuplicate(current, item) : item);
       }
 
-      const collectedItems = [...deduped.values()].sort(compareAttentionItems);
-      await decisionQueueService(db).materializeSeededQueues(companyId, collectedItems);
-      const enrichedItems = await enrichAttentionItems(db, companyId, collectedItems, now, !summaryOnly);
+      // Resolve each surviving item's audience exactly once (PAP-749 plan §1,
+      // Rule 2). The instigator step walks the parent chain, so batch the
+      // per-issue context lookup across every item rather than per source.
+      const dedupedItems = [...deduped.values()];
+      const summaryEnrichmentPromise = dedupedItems.length > 0
+        ? enrichAttentionItemsForSummary(readDb, companyId, dedupedItems, now)
+        : Promise.resolve(dedupedItems);
+      void summaryEnrichmentPromise.catch(() => undefined);
+
+      const currentItems = await timing.time("audience", async () => {
+        const audienceContextIssueIds = dedupedItems.flatMap((item) => {
+          const input = audienceInputByDedupKey.get(item.dedupKey) ?? { issueId: null };
+          if (!input.issueId) return [];
+          if (summaryOnly) {
+            const change = changeBasisByDedupKey.get(item.dedupKey) ?? { content: null, since: item.createdAt };
+            if (!needsAudienceContextInSummary(input, change, now, ATTENTION_STALE_AFTER_DAYS)) return [];
+          }
+          return [input.issueId];
+        });
+        const hasProviderLimitDismissal = hasProviderLimitDismissalKey(dismissals);
+        const hasRetryChainItems = dedupedItems.some((item) => item.providerLimit?.grouping === "retry_chain");
+        const audienceContextPromise = resolveIssueAudienceContextMap(
+          readDb,
+          companyId,
+          audienceContextIssueIds,
+        );
+        const earlyRetryChainsPromise = !hasProviderLimitDismissal && hasRetryChainItems
+          ? attachProviderRetryChains(readDb, companyId, dedupedItems, EMPTY_DISMISSAL_MAP)
+          : Promise.resolve(new Map<string, string>());
+        const [audienceContext, earlyLegacyLimitDismissals] = await Promise.all([
+          audienceContextPromise,
+          earlyRetryChainsPromise,
+        ]);
+        const audienceConfig: AttentionAudienceCompanyConfig = {
+          defaultDecisionOwnerUserId: companyConfig.defaultDecisionOwnerUserId,
+          budgetOwnerUserId: companyConfig.budgetOwnerUserId,
+        };
+        const resolvedItems: AttentionItem[] = [];
+        for (const item of dedupedItems) {
+          const input = audienceInputByDedupKey.get(item.dedupKey) ?? { issueId: null };
+          const ctx = input.issueId ? audienceContext.get(input.issueId) ?? null : null;
+          const change = changeBasisByDedupKey.get(item.dedupKey) ?? { content: null, since: item.createdAt };
+          const keepForViewer = resolveAttentionItemAudienceState({
+            item,
+            input,
+            ctx,
+            change,
+            audienceConfig,
+            userId: options.userId,
+            summaryOnly,
+            now,
+          });
+          if (!keepForViewer) continue;
+          resolvedItems.push(item);
+        }
+        // Rule 11: one card for each obligation. Members share one placement, so
+        // the fingerprint below reads the obligation's audience.
+        assignAttentionObligations(resolvedItems, obligationHintByDedupKey);
+        const legacyLimitDismissals = hasProviderLimitDismissal && hasRetryChainItems
+          ? await attachProviderRetryChains(readDb, companyId, resolvedItems, dismissals)
+          : earlyLegacyLimitDismissals;
+        groupProviderLimits(resolvedItems, legacyLimitDismissals);
+        for (const item of resolvedItems) {
+          if (summaryOnly && !dismissals.has(item.dismissalKey)) continue;
+          const change = changeBasisByDedupKey.get(item.dedupKey) ?? { content: null, since: item.createdAt };
+          applyAttentionItemDismissalState({
+            item,
+            content: change.content,
+            userId: options.userId,
+            dismissals,
+            now,
+          });
+        }
+        return resolvedItems;
+      });
 
       const activitySince = parseActivityBoundary(options.activitySince, "activitySince");
       const activityUntil = parseActivityBoundary(options.activityUntil, "activityUntil");
@@ -1887,48 +2387,216 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         throw badRequest("activitySince must be before or equal to activityUntil");
       }
       const queueKey = options.queue?.trim() || null;
-      const visibleItems = enrichedItems.filter((item) => {
-        if (options.archived === true ? !item.archivedAt : Boolean(item.archivedAt)) return false;
-        if (!includeDismissed && item.snoozedUntil && timestamp(item.snoozedUntil) > now) return false;
-        const activity = timestamp(item.activityAt);
-        if (activitySince != null && activity < activitySince) return false;
-        if (activityUntil != null && activity > activityUntil) return false;
-        if (queueKey && !item.queues.some((queue) => queue.key === queueKey)) return false;
-        return true;
+      const hiddenForViewer = (item: AttentionItem) => item.dismissal?.isActive === true;
+      const automatic = (item: AttentionItem) => Boolean(item.providerLimit && item.providerLimit.state !== "needs_retry");
+      const waitingForViewer = (item: AttentionItem) => hiddenForViewer(item)
+        ? item.dismissal?.kind === "snooze"
+        : automatic(item) && (item.audience.kind !== "user" || item.audience.userId === options.userId);
+
+      const collectedItems = currentItems.sort(compareAttentionItems);
+      let waitingCount = 0;
+      let nextSnoozeAt: string | null = null;
+      const viewCounts: AttentionViewCounts = { mine: 0, unassigned: 0, company: 0, archived: 0, all: 0 };
+      let eagerBlockedWorkCountsPromise: Promise<Map<string, number>> | null = null;
+
+      const visibleItems = await timing.time("enrichment", async (setEnrichAttrs) => {
+        const summaryItems = applySummaryEnrichmentFlags(collectedItems, await summaryEnrichmentPromise);
+        // Rule 11: evidence shows and hides with its lead, so archiving, snoozing
+        // or filtering the one card never leaves part of the obligation behind.
+        const summaryById = new Map(summaryItems.map((item) => [item.id, item]));
+        const summaryLeadOf = (item: AttentionItem) =>
+          isObligationEvidence(item) ? summaryById.get(item.obligationLeadId!) ?? item : item;
+
+        // One count per view for the switch, the Unassigned banner and the shared
+        // badge. Counted before the view, date and queue
+        // filters and pagination, so every surface reads the same numbers. The
+        // three audience views and Everyone skip the cards this person archived
+        // or snoozed; the Archived tab counts exactly those. Only For
+        // you is the badge. Each obligation counts once, as its lead.
+        for (const item of summaryItems) {
+          if (summaryLeadOf(item) !== item) continue;
+          if (item.archivedAt) continue;
+          if (item.snoozedUntil && timestamp(item.snoozedUntil) > now) continue;
+          if (waitingForViewer(item)) waitingCount++;
+          if (hiddenForViewer(item)) {
+            viewCounts.archived += 1;
+            const until = item.dismissal?.snoozedUntil;
+            if (until && (!nextSnoozeAt || until < nextSnoozeAt)) nextSnoozeAt = until;
+            continue;
+          }
+          if (automatic(item)) continue;
+          for (const countedView of ATTENTION_PERSONAL_VIEWS) {
+            if (countedView === "archived") continue;
+            if (audienceMatchesView(item.audience, countedView, options.userId)) viewCounts[countedView] += 1;
+          }
+        }
+
+        const viewMatchedItems = summaryItems.filter((member) => {
+          const item = summaryLeadOf(member);
+          if (view === "waiting") {
+            if (!waitingForViewer(item)) return false;
+          } else if (view === "archived") {
+            if (!hiddenForViewer(item)) return false;
+          } else {
+            if (view !== "all" && !audienceMatchesView(item.audience, view, options.userId)) return false;
+            if (!includeDismissed && (hiddenForViewer(item) || automatic(item))) return false;
+          }
+          if (options.archived === true ? !item.archivedAt : Boolean(item.archivedAt)) return false;
+          if (!includeDismissed && item.snoozedUntil && timestamp(item.snoozedUntil) > now) return false;
+          const activity = timestamp(item.activityAt);
+          if (activitySince != null && activity < activitySince) return false;
+          if (activityUntil != null && activity > activityUntil) return false;
+          return true;
+        });
+
+        if (!includeQueues) {
+          return viewMatchedItems;
+        }
+
+        if (viewMatchedItems.length === 0) {
+          setEnrichAttrs({ "attention.read.queue_materialized": false });
+          return viewMatchedItems;
+        }
+
+        if (!summaryOnly && !queueKey) {
+          const eagerTerminalBlockerIds = viewMatchedItems.flatMap((item) =>
+            item.sourceKind === "blocker_attention" && terminalBlockerStateByDedupKey.has(item.dedupKey)
+              ? [item.subject.id]
+              : [],
+          );
+          if (eagerTerminalBlockerIds.length > 0) {
+            eagerBlockedWorkCountsPromise = timing.time("blocked_work_counts", () =>
+              blockedWorkCountMap(readDb, companyId, eagerTerminalBlockerIds),
+            );
+            void eagerBlockedWorkCountsPromise.catch(() => undefined);
+          }
+        }
+
+        const [{ queueRows, triageRows, materialized }, retentionBySource] = await Promise.all([
+          materializeAndReadQueueAndTriage(db, readDb, companyId, viewMatchedItems),
+          decisionRetentionService(readDb).syncItems(companyId, viewMatchedItems),
+        ]);
+        setEnrichAttrs({ "attention.read.queue_materialized": materialized });
+        // Defer agent-name presentation hydration to the final visible page.
+        const enrichedCandidates = await enrichAttentionItems(
+          readDb,
+          companyId,
+          viewMatchedItems,
+          now,
+          { queueRows, triageRows, retentionBySource },
+        );
+        const enrichedById = new Map(enrichedCandidates.map((item) => [item.id, item]));
+        const enrichedLeadOf = (item: AttentionItem) =>
+          isObligationEvidence(item) ? enrichedById.get(item.obligationLeadId!) ?? item : item;
+        return enrichedCandidates.filter((member) => {
+          const item = enrichedLeadOf(member);
+          if (options.archived === true ? !item.archivedAt : Boolean(item.archivedAt)) return false;
+          if (!includeDismissed && item.snoozedUntil && timestamp(item.snoozedUntil) > now) return false;
+          if (queueKey && !item.queues.some((queue) => queue.key === queueKey)) return false;
+          return true;
+        });
       });
 
       const countsBySourceKind = emptyCounts();
       for (const item of visibleItems) countsBySourceKind[item.sourceKind] += 1;
-      const summary: AttentionSummary = {
-        companyId, generatedAt: new Date().toISOString(), totalCount: visibleItems.length,
-        deskBadgeCount: visibleItems.filter(item => isNewToday(item, now) || isDecideNow(item, now)).length,
-        countsBySourceKind,
-      };
-      if (summaryOnly) return { ...summary, nextCursor: null, items: visibleItems };
+
+      const waiting = { ...(waitingCount ? { waitingCount } : {}), ...(nextSnoozeAt ? { nextSnoozeAt } : {}) };
+      const summary: AttentionSummary = { companyId, ...waiting, generatedAt: new Date().toISOString(), totalCount: visibleItems.length, deskBadgeCount: viewCounts.mine, viewCounts, countsBySourceKind };
+      if (summaryOnly) {
+        setRootAttrs({
+          "attention.read.total_count": summary.totalCount,
+          "attention.read.item_count": visibleItems.length,
+        });
+        return { ...summary, nextCursor: null, items: visibleItems };
+      }
 
       const sort = options.sort ?? "activity";
       if (sort !== "activity" && sort !== "decide") throw badRequest("sort must be 'activity' or 'decide'");
-      const selectedComparator = sort === "decide"
-        ? (left: AttentionItem, right: AttentionItem) => compareDecideItems(left, right, now)
-        : compareAttentionItems;
-      const rankedItems = orderBlockedAttentionByWeight(
-        visibleItems.sort(selectedComparator),
-        selectedComparator,
-      )
-        .map((item, index) => ({ ...item, rank: index + 1 }));
-      let items: AttentionItem[];
-      let nextCursor: string | null;
+      let effectiveLimit = ATTENTION_PAGE_DEFAULT_LIMIT;
       if (options.all) {
         if (options.cursor || options.limit !== undefined) {
           throw badRequest("all cannot be combined with cursor or limit");
         }
+      } else {
+        effectiveLimit = options.limit ?? ATTENTION_PAGE_DEFAULT_LIMIT;
+        if (!Number.isInteger(effectiveLimit) || effectiveLimit < 1 || effectiveLimit > ATTENTION_PAGE_MAX_LIMIT) {
+          throw badRequest(`limit must be an integer between 1 and ${ATTENTION_PAGE_MAX_LIMIT}`);
+        }
+      }
+
+      const loadPresentationFor = (targetItems: readonly AttentionItem[]) =>
+        timing.time("presentation", () =>
+          loadAttentionPresentationBundle({
+            readDb,
+            companyId,
+            items: targetItems,
+            userId: options.userId,
+            actor: options.actor,
+            readCondition,
+            companyAgentMap,
+            contextIssueIdByDedupKey,
+            imageIssueIdByDedupKey,
+            interactionDetailMetaByDedupKey,
+            blockedOwnerByDedupKey,
+            readMetadataAgentId,
+          }),
+        );
+
+      // Compute blocked-work weights only for terminal blockers that survived
+      // view/archive/snooze/date/queue filtering, before ranking by weight.
+      const visibleTerminalBlockerIds = visibleItems.flatMap((item) =>
+        item.sourceKind === "blocker_attention" && terminalBlockerStateByDedupKey.has(item.dedupKey)
+          ? [item.subject.id]
+          : [],
+      );
+      let overlappedPresentationBundle: AttentionPresentationBundle | null = null;
+      if (visibleTerminalBlockerIds.length > 0) {
+        let blockedWorkCounts: Map<string, number>;
+        if (eagerBlockedWorkCountsPromise) {
+          blockedWorkCounts = await eagerBlockedWorkCountsPromise;
+        } else {
+          const pageSetKnownBeforeSort =
+            options.all === true || (!options.cursor && visibleItems.length <= effectiveLimit);
+          const blockedCountsPromise = timing.time("blocked_work_counts", () =>
+            blockedWorkCountMap(readDb, companyId, visibleTerminalBlockerIds),
+          );
+          if (pageSetKnownBeforeSort && visibleItems.length > 0) {
+            [blockedWorkCounts, overlappedPresentationBundle] = await Promise.all([
+              blockedCountsPromise,
+              loadPresentationFor(visibleItems),
+            ]);
+          } else {
+            blockedWorkCounts = await blockedCountsPromise;
+          }
+        }
+        for (const item of visibleItems) {
+          const state = terminalBlockerStateByDedupKey.get(item.dedupKey);
+          if (!state || item.sourceKind !== "blocker_attention") continue;
+          const blockedTaskCount = blockedWorkCounts.get(item.subject.id) ?? 0;
+          const taskLabel = blockedTaskCount === 1 ? "task" : "tasks";
+          item.whyNow = state === "needs_attention"
+            ? `Blocks ${blockedTaskCount} ${taskLabel} and needs human attention.`
+            : `Blocks ${blockedTaskCount} ${taskLabel}; choose the next owner or action.`;
+          if (item.detail?.kind === "blocker") {
+            item.detail = { ...item.detail, blockedTaskCount };
+          }
+        }
+      }
+
+      const selectedComparator = sort === "decide"
+        ? (left: AttentionItem, right: AttentionItem) => compareDecideItems(left, right, now)
+        : compareAttentionItems;
+      const rankedItems = keepObligationsTogether(orderBlockedAttentionByWeight(
+        visibleItems.sort(selectedComparator),
+        selectedComparator,
+      ))
+        .map((item, index) => ({ ...item, rank: index + 1 }));
+      let items: AttentionItem[];
+      let nextCursor: string | null;
+      if (options.all) {
         items = rankedItems;
         nextCursor = null;
       } else {
-        const limit = options.limit ?? ATTENTION_PAGE_DEFAULT_LIMIT;
-        if (!Number.isInteger(limit) || limit < 1 || limit > ATTENTION_PAGE_MAX_LIMIT) {
-          throw badRequest(`limit must be an integer between 1 and ${ATTENTION_PAGE_MAX_LIMIT}`);
-        }
         let pageStart = 0;
         if (options.cursor) {
           const cursorItemId = decodeCursor(options.cursor, sort);
@@ -1936,68 +2604,528 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           if (cursorIndex < 0) throw badRequest("Attention cursor no longer matches the filtered feed");
           pageStart = cursorIndex + 1;
         }
-        items = rankedItems.slice(pageStart, pageStart + limit);
+        items = rankedItems.slice(pageStart, pageStart + effectiveLimit);
         const hasNextPage = pageStart + items.length < rankedItems.length;
         nextCursor = hasNextPage && items.length > 0 ? encodeCursor(sort, items[items.length - 1]!) : null;
       }
 
-      if (options.userId) {
-        const trainable: Array<{ sourceKind: "approval" | "interaction"; sourceId: string }> = [];
-        for (const item of items) {
-          if (item.sourceKind === "approval") {
-            trainable.push({ sourceKind: "approval", sourceId: item.subject.id });
-          }
-          if (item.sourceKind === "issue_thread_interaction") {
-            trainable.push({ sourceKind: "interaction", sourceId: item.subject.id });
-          }
-        }
-        if (trainable.length > 0) {
-          const examples = await db
-            .select({
-              id: decisionTrainingExamples.id,
-              sourceKind: decisionTrainingExamples.sourceKind,
-              sourceId: decisionTrainingExamples.sourceId,
-            })
-            .from(decisionTrainingExamples)
-            .where(and(
-              eq(decisionTrainingExamples.companyId, companyId),
-              eq(decisionTrainingExamples.createdByUserId, options.userId),
-              inArray(decisionTrainingExamples.sourceId, trainable.map((item) => item.sourceId)),
-            ));
-          const exampleBySource = new Map(examples.map((row) => [`${row.sourceKind}:${row.sourceId}`, row.id]));
-          for (const item of items) {
-            const sourceKind = item.sourceKind === "approval"
-              ? "approval"
-              : item.sourceKind === "issue_thread_interaction"
-                ? "interaction"
-                : null;
-            item.trainingExampleId = sourceKind
-              ? exampleBySource.get(`${sourceKind}:${item.subject.id}`) ?? null
-              : null;
-          }
-        }
+      // Hydrate presentation-only metadata (project/workspace, attachments,
+      // plan documents, blocking-issue banners, agent names, transfer actors,
+      // inline thread interactions, and training examples) only for the final
+      // returned page in one wave.
+      if (items.length > 0) {
+        const presentationBundle = overlappedPresentationBundle ?? await loadPresentationFor(items);
+        applyAttentionPresentationBundle({
+          items,
+          bundle: presentationBundle,
+          userId: options.userId,
+          contextIssueIdByDedupKey,
+          imageIssueIdByDedupKey,
+          interactionDetailMetaByDedupKey,
+          blockedOwnerByDedupKey,
+          interactionDetail,
+          resolveBlockingIssue,
+          issueImages,
+          readMetadataAgentId,
+          readMetadataRequesterUserId,
+        });
       }
-      return { ...summary, nextCursor, items };
+
+      setRootAttrs({
+        "attention.read.total_count": rankedItems.length,
+        "attention.read.item_count": items.length,
+      });
+      return {
+        companyId,
+        generatedAt: new Date().toISOString(),
+        totalCount: rankedItems.length,
+        ...waiting,
+        // The badge is the "For you" count. It has no day boundary: an open
+        // card stays in it until a person answers it.
+        deskBadgeCount: viewCounts.mine,
+        viewCounts,
+        nextCursor,
+        countsBySourceKind,
+        items,
+      };
+        },
+      );
+
   }
   return {
     list: (companyId: string, options: AttentionListOptions = {}) => list(companyId, options),
-    taskQuestions: async (companyId: string, issueIds: readonly string[], options: { actor: AuthorizationActor; userId: string }): Promise<AttentionItem[]> => {
-      if (issueIds.length === 0) return [];
-      const feed = await list(companyId, { ...options, all: true, allowUnscopedAll: true }, issueIds);
-      return feed.items;
+    taskQuestions: (
+      companyId: string,
+      issueIds: readonly string[],
+      options: { actor: AuthorizationActor; userId: string; precomputedReadCondition?: SQL<boolean> },
+    ): Promise<AttentionItem[]> =>
+      loadTaskQuestions(
+        db,
+        companyId,
+        issueIds,
+        options,
+        serviceOptions.now?.() ?? Date.now(),
+        {
+          loadCompanyAttentionConfig,
+          dismissalByKey,
+          resolveIssueAudienceContextMap,
+          enrichAttentionItems,
+          interactionDetail,
+          resolveBlockingIssue,
+          issueImages,
+        },
+      ),
+    summary: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing"> = {}): Promise<AttentionSummary> => {
+      const loadColdSummary = async ({ background }: { background: boolean }): Promise<AttentionSummary> => {
+        const { items: _items, nextCursor: _cursor, ...summary } = await list(companyId, {
+          ...options,
+          timing: background ? undefined : options.timing,
+          all: true,
+          allowUnscopedAll: true,
+          countsOnly: true,
+        });
+        return summary;
+      };
+      const runWithCache = () =>
+        readAttentionSummaryWithSwr({
+          db: rootDb,
+          companyId,
+          options,
+          now: serviceOptions.now,
+          onStoreCreate: installAttentionSummaryMutationHooks,
+          loadColdSummary,
+        });
+      const timing = options.timing;
+      if (!timing) {
+        return runWithCache();
+      }
+      return timing.run(
+        {
+          "attention.read.mode": "summary",
+          "attention.read.view": "all",
+          "attention.read.all": true,
+          "attention.read.include_queues": false,
+        },
+        async (setRootAttrs) => {
+          const summary = await runWithCache();
+          setRootAttrs({
+            "attention.read.total_count": summary.totalCount,
+            "attention.read.item_count": summary.totalCount,
+          });
+          return summary;
+        },
+      );
     },
-    summary: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor"> = {}): Promise<AttentionSummary> => {
-      const { items: _items, nextCursor: _cursor, ...summary } = await list(companyId, {
-        ...options, all: true, allowUnscopedAll: true, summaryOnly: true,
-      });
-      return summary;
-    },
-    taskIndex: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor"> = {}): Promise<AttentionTaskIndex> => {
+    taskIndex: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing"> = {}): Promise<AttentionTaskIndex> => {
       const { items, nextCursor: _cursor, ...summary } = await list(companyId, {
         ...options, all: true, allowUnscopedAll: true, summaryOnly: true,
       });
       return { ...summary, taskIds: [...new Set(items.flatMap(item => item.relatedIssue
         ? [item.relatedIssue.id] : item.subject.kind === "issue" ? [item.subject.id] : []))] };
     },
+
+    /**
+     * Claim an ownerless card (PAP-749 plan §1, Rule 3). The claimer becomes the
+     * addressee, so the card leaves the Unassigned pool of every other person
+     * and moves to the claimer's "For you". This changes placement only: the
+     * resolver policy still decides who may answer. Only sources with an
+     * addressee field can store a claim; the caller writes the activity entry.
+     */
+    claim: async (
+      companyId: string,
+      input: { sourceKind: string; sourceId: string; userId: string; actor: AuthorizationActor },
+    ): Promise<AttentionClaimResult & { issueId: string; previousAddresseeAgentId: string | null }> => {
+      if (!(ATTENTION_CLAIMABLE_SOURCE_KINDS as readonly string[]).includes(input.sourceKind)) {
+        throw unprocessable("This card has no addressee to claim. Open it to act on it.");
+      }
+      if (input.userId !== input.actor.userId) throw forbidden("A claim must name the signed-in user.");
+      return db.transaction(async tx => {
+        const db = tx as unknown as Db;
+        const { issue, interaction } = await lockAttentionRoutingSource(db, companyId, input.sourceId, input.actor);
+        const row = { ...interaction, issueStatus: issue.status, executionPolicy: issue.executionPolicy,
+          assigneeAgentId: issue.assigneeAgentId, assigneeUserId: issue.assigneeUserId,
+          conversationAgentId: issue.conversationAgentId, conversationUserId: issue.conversationUserId };
+        const result = {
+          sourceKind: "issue_thread_interaction" as const,
+          sourceId: row.id,
+          issueId: row.issueId,
+          claimedByUserId: input.userId,
+        };
+        if (!(PENDING_INTERACTION_STATUSES as readonly string[]).includes(row.status)) {
+          throw attentionAlreadyClosedError({ sourceKind: "issue_thread_interaction", sourceId: row.id, ...row });
+        }
+        if (row.addresseeUserId === input.userId) {
+          return { ...result, alreadyClaimed: true, previousAddresseeAgentId: null };
+        }
+        if (row.addresseeUserId) {
+          throw conflict("This card is already for another person", { addresseeUserId: row.addresseeUserId });
+        }
+        const contexts = await resolveIssueAudienceContextMap(db, companyId, [row.issueId]);
+        const config = await loadCompanyAttentionConfig(db, companyId);
+        const audience = resolveAttentionAudience({ issueId: row.issueId, addresseeUserId: row.addresseeUserId }, contexts.get(row.issueId) ?? null, config);
+        if (audience.kind === "user") {
+          throw conflict("This card already has an owner", { addresseeUserId: audience.userId });
+        }
+        if (row.addresseeAgentId) {
+          // A request to an agent that can still run stays with that agent; only
+          // a stuck agent's request reaches the pool (plan §1, special conditions).
+          const companyAgentRows: AgentOrgRow[] = await db
+            .select({ id: agents.id, companyId: agents.companyId, name: agents.name, reportsTo: agents.reportsTo, status: agents.status })
+            .from(agents)
+            .where(eq(agents.companyId, companyId));
+          const addressee = companyAgentRows.find((agent) => agent.id === row.addresseeAgentId);
+          if (evaluateAgentInvokability(addressee, companyAgentRows).invokable) {
+            throw conflict("This request is for an agent that can still answer it");
+          }
+        }
+        await assertInteractionRoutingRecipientAllowed(db, issue, interaction, input.userId);
+        // An interaction names an agent or a user, never both, so the claim
+        // replaces a stuck agent addressee. The status and empty-addressee guard
+        // make two simultaneous claims resolve to one winner.
+        const [updated] = await db
+          .update(issueThreadInteractions)
+          .set({ addresseeUserId: input.userId, addresseeAgentId: null, updatedAt: new Date() })
+          .where(and(
+            eq(issueThreadInteractions.companyId, companyId),
+            eq(issueThreadInteractions.id, row.id),
+            inArray(issueThreadInteractions.status, [...PENDING_INTERACTION_STATUSES]),
+            isNull(issueThreadInteractions.addresseeUserId),
+          ))
+          .returning({ id: issueThreadInteractions.id });
+        if (!updated) {
+          const closed = await attentionService(db, serviceOptions).alreadyClosedError(companyId, {
+            sourceKind: "issue_thread_interaction", sourceId: row.id, actor: input.actor,
+          });
+          throw closed ?? conflict("Someone else claimed this card first");
+        }
+        return { ...result, alreadyClaimed: false, previousAddresseeAgentId: row.addresseeAgentId };
+      }).then((claimResult) => {
+        invalidateAttentionSummaryCache(rootDb, companyId);
+        return claimResult;
+      });
+    },
+
+    /**
+     * Archive or snooze a card for one person (PAP-749 plan §2, Rule 6). The
+     * source stays open and teammates still see the card. The card is looked up
+     * in this person's own feed, so the dismissal key and change fingerprint
+     * are the ones the list compares; a card the person cannot see is 404.
+     */
+    hideForUser: async (
+      companyId: string,
+      input: {
+        sourceKind: AttentionSourceKind;
+        sourceId: string;
+        userId: string;
+        actor: AuthorizationActor;
+        mode: "archive" | "snooze";
+        until?: string | null;
+        fingerprint?: string | null;
+      },
+    ) => {
+      const feed = await attentionService(db, serviceOptions).list(companyId, {
+        userId: input.userId,
+        actor: input.actor,
+        view: "all",
+        all: true,
+        allowUnscopedAll: true,
+        includeDismissed: true,
+      });
+      const requested = feed.items.find((entry) => entry.sourceKind === input.sourceKind && entry.subject.id === input.sourceId);
+      const item = requested?.obligationLeadId && requested.obligationLeadId !== requested.id
+        ? feed.items.find(entry => entry.id === requested.obligationLeadId) ?? requested
+        : requested;
+      if (!item) {
+        const state = await sourceCloseState(db, companyId, input.sourceKind, input.sourceId, input.actor);
+        if (state && !state.open) throw attentionAlreadyClosedError({ sourceKind: input.sourceKind, sourceId: input.sourceId, ...state });
+        throw notFound("Card not found");
+      }
+      if (!item.closeModes.includes(input.mode)) {
+        throw unprocessable("This card cannot be hidden.", { code: "attention_close_mode_unsupported", closeModes: item.closeModes });
+      }
+      // The version the person saw; the card returns when its content differs.
+      const fingerprint = item.providerLimit || item.id === requested?.id
+        ? input.fingerprint ?? item.changeFingerprint : item.changeFingerprint;
+      const dismissals = inboxDismissalService(db);
+      const dismissal = input.mode === "snooze"
+        ? await dismissals.snooze(companyId, input.userId, item.dismissalKey, new Date(input.until!), new Date(), fingerprint)
+        : await dismissals.dismiss(companyId, input.userId, item.dismissalKey, new Date(), fingerprint);
+      invalidateAttentionSummaryCache(rootDb, companyId);
+      return {
+        issueId: attentionItemIssueId(item),
+        itemKey: dismissal.itemKey,
+        fingerprint: dismissal.fingerprint,
+        until: dismissal.snoozedUntil ? dismissal.snoozedUntil.toISOString() : null,
+      };
+    },
+
+    /**
+     * Find and check the source that "Withdraw request" closes (PAP-749 plan §2,
+     * Rule 6): an interaction (withdraw), a decision (cancel) or an approval
+     * (cancel). The caller runs the owner's withdraw flow, which tells the
+     * agent. 422 for cards with no request to withdraw, 404 when the person
+     * cannot read the source, 409 when someone already answered it.
+     */
+    withdrawTarget: async (
+      companyId: string,
+      input: { sourceKind: AttentionSourceKind; sourceId: string; actor: AuthorizationActor },
+    ): Promise<
+      | { sourceKind: "issue_thread_interaction"; issueId: string; issue: { id: string; companyId: string; status: string; assigneeAgentId: string | null } }
+      | { sourceKind: "approval"; issueId: string | null }
+      | { sourceKind: "decision"; issueId: string }
+    > => {
+      if (!WITHDRAWABLE_SOURCE_KINDS.has(input.sourceKind)) {
+        throw unprocessable(WITHDRAW_UNSUPPORTED_TEXT[input.sourceKind] ?? "This card has no request to withdraw.", {
+          code: "attention_close_mode_unsupported",
+          closeModes: attentionCloseModes(input.sourceKind, { metadata: undefined }),
+        });
+      }
+      const state = await sourceCloseState(db, companyId, input.sourceKind, input.sourceId, input.actor);
+      if (!state) throw notFound("Card not found");
+      if (input.sourceKind === "approval" && state.approvalType === "hire_agent") {
+        throw unprocessable("Reject this hire request instead of withdrawing it.", {
+          code: "attention_close_mode_unsupported",
+          closeModes: attentionCloseModes("approval", { metadata: { type: "hire_agent" } }),
+        });
+      }
+      if (!state.open) throw attentionAlreadyClosedError({ sourceKind: input.sourceKind, sourceId: input.sourceId, ...state });
+      if (input.sourceKind === "issue_thread_interaction") {
+        return { sourceKind: "issue_thread_interaction", issueId: state.issue!.id, issue: state.issue! };
+      }
+      if (input.sourceKind === "decision") return { sourceKind: "decision", issueId: state.issueId! };
+      return { sourceKind: "approval", issueId: state.issueId };
+    },
+
+    /** The 409 for a source someone else closed first, or `null` while it is open. */
+    alreadyClosedError: async (
+      companyId: string,
+      input: { sourceKind: AttentionSourceKind; sourceId: string; actor: AuthorizationActor },
+    ) => {
+      const state = await sourceCloseState(db, companyId, input.sourceKind, input.sourceId, input.actor);
+      return state && !state.open
+        ? attentionAlreadyClosedError({ sourceKind: input.sourceKind, sourceId: input.sourceId, ...state })
+        : null;
+    },
+
+    /**
+     * Transfer a card to a different person, "Route to @x" (PAP-749 plan §2,
+     * Rule 6). Like Claim, it stores the person as the addressee, so the card
+     * moves to their "For you" and only they may answer it. Only its current
+     * addressee or a routing administrator may change an addressed request;
+     * the new owner must satisfy its own resolver and review rules. The caller
+     * writes the activity entry.
+     */
+    transfer: async (
+      companyId: string,
+      input: { sourceKind: string; sourceId: string; toUserId: string; actor: AuthorizationActor },
+    ): Promise<AttentionTransferResult & { issueId: string; previousAddresseeAgentId: string | null }> => {
+      if (!(ATTENTION_CLAIMABLE_SOURCE_KINDS as readonly string[]).includes(input.sourceKind)) {
+        throw unprocessable("This card has no addressee to transfer. Open it to act on it.");
+      }
+      return db.transaction(async tx => {
+        const db = tx as unknown as Db;
+        const { issue, interaction, observed } = await lockAttentionRoutingSource(db, companyId, input.sourceId, input.actor);
+        const row = { ...interaction, issueStatus: issue.status, executionPolicy: issue.executionPolicy,
+          assigneeAgentId: issue.assigneeAgentId, assigneeUserId: issue.assigneeUserId,
+          conversationAgentId: issue.conversationAgentId, conversationUserId: issue.conversationUserId };
+        const result = {
+          sourceKind: "issue_thread_interaction" as const,
+          sourceId: row.id,
+          issueId: row.issueId,
+          transferredToUserId: input.toUserId,
+          previousAddresseeUserId: row.addresseeUserId,
+        };
+        if (!(PENDING_INTERACTION_STATUSES as readonly string[]).includes(row.status)) {
+          throw attentionAlreadyClosedError({ sourceKind: "issue_thread_interaction", sourceId: row.id, ...row });
+        }
+        if (row.addresseeUserId === input.toUserId) {
+          return { ...result, alreadyTransferred: true, previousAddresseeAgentId: null };
+        }
+        if (row.addresseeUserId !== observed.addresseeUserId || row.addresseeAgentId !== observed.addresseeAgentId) {
+          throw conflict("Someone else routed this card first");
+        }
+        if (row.addresseeUserId && row.addresseeUserId !== input.actor.userId) {
+          const admin = await authorizationService(db).decide({ actor: input.actor, action: "attention:route", resource: { type: "company", companyId } });
+          if (!admin.allowed) throw forbidden("Only the addressed user or a routing administrator can transfer this request.");
+        }
+        if (row.kind === "ask_user_questions" && row.conversationAgentId && row.conversationUserId) {
+          // Chat ownership is server-owned: a chat question stays with its owner.
+          throw unprocessable("A chat question stays with the person in the chat.", {
+            code: "interaction_chat_addressee_mismatch",
+          });
+        }
+        if (row.addresseeAgentId) {
+          // A request to an agent that can still run stays with that agent.
+          const companyAgentRows: AgentOrgRow[] = await db
+            .select({ id: agents.id, companyId: agents.companyId, name: agents.name, reportsTo: agents.reportsTo, status: agents.status })
+            .from(agents)
+            .where(eq(agents.companyId, companyId));
+          const addressee = companyAgentRows.find((agent) => agent.id === row.addresseeAgentId);
+          if (evaluateAgentInvokability(addressee, companyAgentRows).invokable) {
+            throw conflict("This request is for an agent that can still answer it");
+          }
+        }
+        const recipientRead = await issueReadSqlCondition(db, { type: "board", userId: input.toUserId });
+        const [readableTask] = await db.select({ id: issues.id }).from(issues).where(and(
+          eq(issues.companyId, companyId), eq(issues.id, row.issueId), recipientRead,
+        )).limit(1);
+        if (!readableTask) throw unprocessable("This person cannot access the task.");
+        await assertInteractionRoutingRecipientAllowed(db, issue, interaction, input.toUserId);
+        // Compare-and-set on the addressee seen above, so two people routing the
+        // same card at once resolve to one winner instead of a silent overwrite.
+        const [updated] = await db
+          .update(issueThreadInteractions)
+          .set({ addresseeUserId: input.toUserId, addresseeAgentId: null, updatedAt: new Date() })
+          .where(and(
+            eq(issueThreadInteractions.companyId, companyId),
+            eq(issueThreadInteractions.id, row.id),
+            inArray(issueThreadInteractions.status, [...PENDING_INTERACTION_STATUSES]),
+            row.addresseeUserId === null
+              ? isNull(issueThreadInteractions.addresseeUserId)
+              : eq(issueThreadInteractions.addresseeUserId, row.addresseeUserId),
+          ))
+          .returning({ id: issueThreadInteractions.id });
+        if (!updated) {
+          const closed = await attentionService(db, serviceOptions).alreadyClosedError(companyId, {
+            sourceKind: "issue_thread_interaction", sourceId: row.id, actor: input.actor,
+          });
+          throw closed ?? conflict("Someone else routed this card first");
+        }
+        return { ...result, alreadyTransferred: false, previousAddresseeAgentId: row.addresseeAgentId };
+      }).then((transferResult) => {
+        invalidateAttentionSummaryCache(rootDb, companyId);
+        return transferResult;
+      });
+    },
   };
+}
+
+const WITHDRAWABLE_SOURCE_KINDS: ReadonlySet<AttentionSourceKind> = new Set<AttentionSourceKind>([
+  "issue_thread_interaction",
+  "decision",
+  "approval",
+]);
+
+/** Where to go instead, for cards with no request to withdraw (PAP-749 Rules 6-7). */
+const WITHDRAW_UNSUPPORTED_TEXT: Partial<Record<AttentionSourceKind, string>> = {
+  budget_alert: "Budget cards are not withdrawn. Raise the limit or keep it paused, or archive the card for yourself.",
+  recovery_action: "Cancel this recovery on its task, where you also choose the task's next status.",
+  failed_run: "A failed run is not a request. Retry the task, or archive the card for yourself.",
+  agent_error_alert: "Fix the agent on its page, or archive the alert for yourself.",
+  review: "Approve the review or request changes, or archive the card for yourself.",
+  blocker_attention: "Unblock the task on its page, or archive the card for yourself.",
+  join_request: "Approve or reject the join request, or archive the card for yourself.",
+};
+
+function attentionItemIssueId(item: AttentionItem): string | null {
+  if (item.relatedIssue) return item.relatedIssue.id;
+  if (item.subject.kind === "issue") return item.subject.id;
+  const metadataIssueId = item.subject.metadata?.issueId ?? item.subject.metadata?.sourceIssueId;
+  return typeof metadataIssueId === "string" ? metadataIssueId : null;
+}
+
+type SourceCloseState = {
+  open: boolean;
+  status: string;
+  resolvedByUserId: string | null;
+  resolvedByAgentId: string | null;
+  resolvedAt: Date | null;
+  issueId: string | null;
+  issue?: { id: string; companyId: string; status: string; assigneeAgentId: string | null };
+  approvalType?: string;
+};
+
+/**
+ * Open/closed state of a withdrawable source, read under the person's read
+ * rules: `null` when it does not exist or they cannot read it. Used for the
+ * 409 "Already answered by @x" (PAP-749 plan §2, special conditions).
+ */
+async function sourceCloseState(
+  db: Db,
+  companyId: string,
+  sourceKind: AttentionSourceKind,
+  sourceId: string,
+  actor: AuthorizationActor,
+): Promise<SourceCloseState | null> {
+  if (sourceKind === "issue_thread_interaction") {
+    const readCondition = await issueReadSqlCondition(db, actor);
+    const [row] = await db
+      .select({
+        status: issueThreadInteractions.status,
+        resolvedByUserId: issueThreadInteractions.resolvedByUserId,
+        resolvedByAgentId: issueThreadInteractions.resolvedByAgentId,
+        resolvedAt: issueThreadInteractions.resolvedAt,
+        issueId: issues.id,
+        issueStatus: issues.status,
+        assigneeAgentId: issues.assigneeAgentId,
+      })
+      .from(issueThreadInteractions)
+      .innerJoin(issues, eq(issues.id, issueThreadInteractions.issueId))
+      .where(and(
+        eq(issueThreadInteractions.companyId, companyId),
+        eq(issueThreadInteractions.id, sourceId),
+        eq(issues.companyId, companyId),
+        readCondition,
+      ))
+      .limit(1);
+    if (!row) return null;
+    return {
+      open: (PENDING_INTERACTION_STATUSES as readonly string[]).includes(row.status),
+      status: row.status,
+      resolvedByUserId: row.resolvedByUserId,
+      resolvedByAgentId: row.resolvedByAgentId,
+      resolvedAt: row.resolvedAt,
+      issueId: row.issueId,
+      issue: { id: row.issueId, companyId, status: row.issueStatus, assigneeAgentId: row.assigneeAgentId },
+    };
+  }
+  if (sourceKind === "approval") {
+    const [row] = await db
+      .select({
+        id: approvals.id,
+        type: approvals.type,
+        status: approvals.status,
+        decidedByUserId: approvals.decidedByUserId,
+        decidedAt: approvals.decidedAt,
+        issueId: firstApprovalIssueId(),
+      })
+      .from(approvals)
+      .where(and(eq(approvals.companyId, companyId), eq(approvals.id, sourceId)))
+      .limit(1);
+    if (!row || !(await canActorReadApproval(db, actor, row.id))) return null;
+    return {
+      open: (resolvableApprovalStatuses as readonly string[]).includes(row.status),
+      status: row.status,
+      resolvedByUserId: row.decidedByUserId,
+      resolvedByAgentId: null,
+      resolvedAt: row.decidedAt,
+      issueId: row.issueId ?? null,
+      approvalType: row.type,
+    };
+  }
+  if (sourceKind === "decision") {
+    const readCondition = await issueReadSqlCondition(db, actor);
+    const [row] = await db
+      .select({
+        status: decisions.status,
+        decidedByUserId: decisions.decidedByUserId,
+        decidedAt: decisions.decidedAt,
+        updatedAt: decisions.updatedAt,
+        issueId: issues.id,
+      })
+      .from(decisions)
+      .innerJoin(issues, and(eq(issues.id, decisions.originIssueId), eq(issues.companyId, companyId)))
+      .where(and(eq(decisions.companyId, companyId), eq(decisions.id, sourceId), readCondition))
+      .limit(1);
+    if (!row) return null;
+    return {
+      open: row.status === "open",
+      status: row.status,
+      resolvedByUserId: row.decidedByUserId,
+      resolvedByAgentId: null,
+      resolvedAt: row.decidedAt ?? (row.status === "open" ? null : row.updatedAt),
+      issueId: row.issueId,
+    };
+  }
+  return null;
 }

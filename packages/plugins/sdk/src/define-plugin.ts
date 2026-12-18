@@ -1,7 +1,14 @@
-import type { PluginWorkspaceParams, PluginWorkspaceResult } from "./workspace-provider.js";
+import type { PluginWorkspaceParams, PluginWorkspacePrepareParams, PluginWorkspacePrepareResult, PluginWorkspaceResult } from "./workspace-provider.js";
 import type { PluginEnvironmentTaskParams, PluginEnvironmentTaskResult } from "./environment-tasks.js";
 import type { AgentLifecycleRequest, AgentLifecycleResult } from "@paperclipai/shared";
-import type { AiConnectionRouterRequest, AiConnectionRouterResult } from "@paperclipai/shared";
+import type {
+  AiConnectionRouterRequest,
+  AiConnectionRouterResult,
+  AiProviderCatalogResult,
+  AiProviderRevokeRequest,
+  AiProviderRuntimeRequest,
+  AiProviderRuntimeResult,
+} from "@paperclipai/shared";
 /**
  * `definePlugin` — the top-level helper for authoring a Paperclip plugin.
  *
@@ -379,6 +386,15 @@ export interface PluginDefinition {
   /** Propose a member from host-authorized candidates. Requires ai.connections.route. */
   onRouteAiConnection?(params: AiConnectionRouterRequest): Promise<AiConnectionRouterResult>;
 
+  /** Return current availability and model catalog for this AI provider. Requires ai.providers.provide. */
+  onGetAiProviderCatalog?(): Promise<AiProviderCatalogResult>;
+
+  /** Mint short-lived runtime credentials/endpoint for one authorized execution or setup probe. Requires ai.providers.provide. */
+  onPrepareAiProviderRuntime?(params: AiProviderRuntimeRequest): Promise<AiProviderRuntimeResult>;
+
+  /** Best-effort revoke one active lease or all leases for a connection/grant/agent. Requires ai.providers.provide. */
+  onRevokeAiProviderRuntime?(params: AiProviderRevokeRequest): Promise<void>;
+
   /**
    * Called when Paperclip needs the current normalized status for one external
    * object owned by a manifest-declared provider.
@@ -408,6 +424,7 @@ export interface PluginDefinition {
   ): Promise<PluginEnvironmentValidationResult>;
 
   /** Required with manifest.workspaceProvider, together with project resource lifecycle. */
+  onWorkspacePrepare?(params: PluginWorkspacePrepareParams): Promise<PluginWorkspacePrepareResult>;
   onWorkspaceOperation?(params: PluginWorkspaceParams): Promise<PluginWorkspaceResult>;
 
   /** Provide Runner execution: prepare resources, start Runner, connect via PRP, and manage task lifecycle. */

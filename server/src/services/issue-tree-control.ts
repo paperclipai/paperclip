@@ -620,56 +620,89 @@ export function issueTreeControlService(db: Db) {
     companyId: string,
     issueId: string,
   ): Promise<ActiveIssueTreePauseHoldGate | null> {
-    const activePauseHolds = await db
-      .select({
-        id: issueTreeHolds.id,
-        rootIssueId: issueTreeHolds.rootIssueId,
-        reason: issueTreeHolds.reason,
-        releasePolicy: issueTreeHolds.releasePolicy,
-      })
-      .from(issueTreeHolds)
-      .where(
-        and(
-          eq(issueTreeHolds.companyId, companyId),
-          eq(issueTreeHolds.status, "active"),
-          eq(issueTreeHolds.mode, "pause"),
-        ),
+    const result = await db.execute<{
+      holdId: string;
+      rootIssueId: string;
+      reason: string | null;
+      releasePolicy: IssueTreeHoldReleasePolicy | null;
+    }>(sql`
+      with recursive chain(id, depth, path) as (
+        select ${issueId}::uuid, 1, array[${issueId}::uuid]
+        where exists (
+          select 1
+          from issue_tree_holds hold
+          where hold.company_id = ${companyId}::uuid
+            and hold.status = 'active'
+            and hold.mode = 'pause'
+        )
+        union all
+        select parent.parent_id, chain.depth + 1, chain.path || parent.parent_id
+        from chain
+        join issues parent
+          on parent.id = chain.id
+         and parent.company_id = ${companyId}::uuid
+        where parent.parent_id is not null
+          and chain.depth < ${MAX_PAUSE_HOLD_ANCESTOR_DEPTH}
+          and not (parent.parent_id = any(chain.path))
       )
-      .orderBy(asc(issueTreeHolds.createdAt), asc(issueTreeHolds.id));
-    if (activePauseHolds.length === 0) return null;
+      select
+        hold.id::text as "holdId",
+        hold.root_issue_id::text as "rootIssueId",
+        hold.reason as "reason",
+        hold.release_policy as "releasePolicy"
+      from chain
+      join issue_tree_holds hold
+        on hold.company_id = ${companyId}::uuid
+       and hold.status = 'active'
+       and hold.mode = 'pause'
+       and hold.root_issue_id = chain.id
+      order by chain.depth asc, hold.created_at desc, hold.id desc
+      limit 1
+    `);
+    const rows = Array.isArray(result)
+      ? result
+      : (result as {
+          rows?: Array<{
+            holdId: string;
+            rootIssueId: string;
+            reason: string | null;
+            releasePolicy: IssueTreeHoldReleasePolicy | null;
+          }>;
+        }).rows ?? [];
+    const hold = rows[0];
+    if (!hold) return null;
+    return {
+      holdId: hold.holdId,
+      rootIssueId: hold.rootIssueId,
+      issueId,
+      isRoot: hold.rootIssueId === issueId,
+      mode: "pause",
+      reason: hold.reason ?? null,
+      releasePolicy: (hold.releasePolicy as IssueTreeHoldReleasePolicy | null) ?? null,
+    };
+  }
 
-    const holdByRootIssueId = new Map(activePauseHolds.map((hold) => [hold.rootIssueId, hold]));
-    let currentIssueId: string | null = issueId;
-    const visited = new Set<string>();
-
-    while (
-      currentIssueId
-      && !visited.has(currentIssueId)
-      && visited.size < MAX_PAUSE_HOLD_ANCESTOR_DEPTH
-    ) {
-      visited.add(currentIssueId);
-      const hold = holdByRootIssueId.get(currentIssueId);
-      if (hold) {
-        return {
-          holdId: hold.id,
-          rootIssueId: hold.rootIssueId,
-          issueId,
-          isRoot: hold.rootIssueId === issueId,
-          mode: "pause",
-          reason: hold.reason,
-          releasePolicy: (hold.releasePolicy as IssueTreeHoldReleasePolicy | null) ?? null,
-        };
-      }
-
-      const parent: { parentId: string | null } | null = await db
-        .select({ parentId: issues.parentId })
-        .from(issues)
-        .where(and(eq(issues.id, currentIssueId), eq(issues.companyId, companyId)))
-        .then((rows) => rows[0] ?? null);
-      currentIssueId = parent?.parentId ?? null;
-    }
-
-    return null;
+  async function listActivePauseHeldIssueIds(companyId: string, issueIds: string[]): Promise<Set<string>> {
+    if (issueIds.length === 0) return new Set();
+    const [anyHold] = await db.select({ id: issueTreeHolds.id }).from(issueTreeHolds).where(and(
+      eq(issueTreeHolds.companyId, companyId), eq(issueTreeHolds.status, "active"), eq(issueTreeHolds.mode, "pause"))).limit(1);
+    if (!anyHold) return new Set();
+    const result = await db.execute<{ issueId: string }>(sql`
+      with recursive chain(start_id, id, depth, path) as (
+        select requested.id, requested.id, 1, array[requested.id]
+        from unnest(${sql.param(issueIds)}::uuid[]) as requested(id)
+        union all
+        select chain.start_id, parent.parent_id, chain.depth + 1, chain.path || parent.parent_id
+        from chain
+        join issues parent on parent.id = chain.id and parent.company_id = ${companyId}
+        where parent.parent_id is not null and chain.depth < ${MAX_PAUSE_HOLD_ANCESTOR_DEPTH}
+          and not parent.parent_id = any(chain.path)
+      )
+      select distinct chain.start_id::text as "issueId" from chain
+      where exists (select 1 from issue_tree_holds hold where hold.company_id = ${companyId}
+        and hold.status = 'active' and hold.mode = 'pause' and hold.root_issue_id = chain.id)`);
+    const rows = Array.isArray(result) ? result : (result as { rows?: Array<{ issueId: string }> }).rows ?? [];
+    return new Set(rows.map(row => row.issueId));
   }
 
   async function preview(
@@ -783,7 +816,7 @@ export function issueTreeControlService(db: Db) {
       const releaseReason = input.reason ?? "Subtree resume applied.";
 
       const { hold: resumeHold } = await db.transaction(async (tx) => {
-        await notifyIssueRecovery(tx, { companyId });
+        await notifyIssueRecovery(tx, { companyId, everyTask: true });
         await notifyDeferredExecutionEligibility(tx, { companyId });
         const [createdHold] = await tx
           .insert(issueTreeHolds)
@@ -863,7 +896,7 @@ export function issueTreeControlService(db: Db) {
     }
 
     const { hold, members } = await db.transaction(async (tx) => {
-      await notifyIssueRecovery(tx, { companyId });
+      await notifyIssueRecovery(tx, { companyId, everyTask: true });
       await notifyDeferredExecutionEligibility(tx, { companyId });
       const [createdHold] = await tx
         .insert(issueTreeHolds)
@@ -1348,6 +1381,7 @@ export function issueTreeControlService(db: Db) {
     getHold,
     listHolds,
     getActivePauseHoldGate,
+    listActivePauseHeldIssueIds,
     releaseHold,
     findOwedPauseResume,
     cancelUnclaimedWakeupsForTree,

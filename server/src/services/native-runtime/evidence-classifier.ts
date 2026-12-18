@@ -1,8 +1,9 @@
 import { and, eq, or } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { nativeBlockerUserId } from "./native-blocker-owner.js";
+import { resolveNativeBlockerOwner } from "./blocker-owner.js";
 import {
   approvals,
-  caseHandoffs,
   agents,
   heartbeatRunEvents,
   issueApprovals,
@@ -21,10 +22,18 @@ export type NativeEvidenceOutcome = "accepted" | "missing" | "rejected" | "unver
 
 export interface NativeEvidenceRefAssessment {
   ref: string;
-  kind: "event" | "work_product" | "approval" | "interaction" | "attachment" | "case_handoff" | "unknown";
+  kind: "event" | "work_product" | "approval" | "interaction" | "attachment" | "unknown";
   outcome: NativeEvidenceOutcome;
   reasonCode: string;
   durableRecordId: string | null;
+}
+
+export type NativeBlockerOwnerKind = "agent" | "user" | "system" | "external" | "board" | "unspecified";
+
+export function nativeBlockerOwnerKind(owner: Record<string, unknown>): NativeBlockerOwnerKind {
+  if (owner.owner === "board") return "board";
+  return ["agent", "user", "system", "external", "board"].includes(String(owner.kind))
+    ? owner.kind as NativeBlockerOwnerKind : "unspecified";
 }
 
 export interface NativeEvidenceAssessment {
@@ -65,13 +74,16 @@ export interface NativeEvidenceAssessment {
   blocker: {
     unblockAction: string;
     boardOwned: boolean;
+    ownerKind?: NativeBlockerOwnerKind;
+    ownerUserId?: string;
+    /** The agent the report named as unblock owner, when it resolved to one. */
+    ownerAgentId?: string | null;
     scope: "current_track" | "task_wide";
   } | null;
   continuation: {
-    kind: "same_agent" | "retry" | "delegated_issue" | "response_wake" | "monitor" | "case_handoff";
+    kind: "same_agent" | "retry" | "delegated_issue" | "response_wake" | "monitor";
     summary: string;
     idempotencyKey: string;
-    handoffId?: string;
   } | null;
   /** Actionable, blocking requests only. */
   attentionRequests: PrpNormalizedAttentionRequest[];
@@ -117,16 +129,6 @@ async function classifyEvidenceRef(input: {
   ref: string;
   lockSources?: boolean;
 }): Promise<NativeEvidenceRefAssessment> {
-  const handoffId = uuidRef(input.ref, ["case-handoff"]);
-  if (handoffId) {
-    const query = input.db.select({ id: caseHandoffs.id, state: caseHandoffs.state }).from(caseHandoffs).where(and(
-      eq(caseHandoffs.id, handoffId), eq(caseHandoffs.companyId, input.companyId), eq(caseHandoffs.issueId, input.issueId),
-      eq(caseHandoffs.sourceRunId, input.runId),
-    )).limit(1);
-    const [row] = await (input.lockSources ? query.for("share", { noWait: true }) : query);
-    return { ref: input.ref, kind: "case_handoff", outcome: !row ? "missing" : row.state === "cancelled" ? "rejected" : "accepted",
-      reasonCode: !row ? "case_handoff_missing" : row.state === "cancelled" ? "case_handoff_cancelled" : "case_handoff_persisted", durableRecordId: row?.id ?? null };
-  }
   const eventMatch = /^event:(\d+)$/.exec(input.ref);
   if (eventMatch) {
     const cursor = Number(eventMatch[1]);
@@ -277,6 +279,8 @@ export async function classifyNativeEvidence(input: {
   const reported = input.result.reportedWorkDisposition;
   const blocker = record(input.result.blocker);
   const blockerOwner = record(blocker.owner);
+  const ownerUserId = reported === "blocked" && typeof blocker.unblockAction === "string"
+    ? await nativeBlockerUserId({ ...input, owner: blockerOwner }) : null;
   const continuation = record(input.result.continuation);
   if (!["done", "blocked", "needs_review", "yielded"].includes(String(reported))) {
     throw new Error("native_result_invalid_disposition");
@@ -389,6 +393,14 @@ export async function classifyNativeEvidence(input: {
     actionableAttentionRequests.push(request);
   }
 
+  const resolvedOwner = reported === "blocked" && typeof blocker.unblockAction === "string"
+    ? await resolveNativeBlockerOwner(input.db, {
+        companyId: input.companyId,
+        owner: blocker.owner,
+        lockSources: input.lockSources,
+      })
+    : { kind: "unspecified" as const };
+
   return {
     objectiveClaimSatisfied: claim.objectiveSatisfied === true,
     objectiveSatisfied: claim.objectiveSatisfied === true && allCriteriaSatisfied,
@@ -417,19 +429,24 @@ export async function classifyNativeEvidence(input: {
     blocker: reported === "blocked" && typeof blocker.unblockAction === "string"
       ? {
           unblockAction: blocker.unblockAction,
-          boardOwned: blockerOwner.kind === "board" || blockerOwner.owner === "board",
+          // A person owner is acted on by the board (or resolved company member).
+          // An agent name that cannot be resolved stays visible to the board
+          // rather than silently falling back to the reporting agent.
+          boardOwned: resolvedOwner.kind === "board" || resolvedOwner.kind === "unresolved",
+          ...(ownerUserId ? { ownerUserId } : {}),
+          ownerKind: nativeBlockerOwnerKind(blockerOwner),
+          ownerAgentId: resolvedOwner.kind === "agent" ? resolvedOwner.agentId : null,
           scope: blocker.scope === "task_wide" ? "task_wide" : "current_track",
         }
       : null,
     continuation: reported === "yielded"
-      && ["same_agent", "retry", "delegated_issue", "response_wake", "monitor", "case_handoff"].includes(String(continuationKind))
+      && ["same_agent", "retry", "delegated_issue", "response_wake", "monitor"].includes(String(continuationKind))
       && text(continuation.summary)
       && text(continuation.idempotencyKey)
       ? {
-          kind: continuationKind as NativeEvidenceAssessment["continuation"] extends infer T ? T extends { kind: infer K } ? K : never : never,
+          kind: continuationKind as NonNullable<NativeEvidenceAssessment["continuation"]>["kind"],
           summary: text(continuation.summary)!,
           idempotencyKey: text(continuation.idempotencyKey)!,
-          ...(continuationKind === "case_handoff" && text(continuation.handoffId) ? { handoffId: text(continuation.handoffId)! } : {}),
         }
       : null,
     attentionRequests: actionableAttentionRequests,

@@ -58,6 +58,16 @@ export interface OpenHarnessSessionInput {
   signal?: AbortSignal;
 }
 
+export interface RunnerAttachmentDownloadGrant {
+  url: string;
+  token: string;
+  byteSize: number;
+  sha256: string;
+  contentType: string;
+}
+
+export type DownloadRunnerAttachment = (grant: (turnId: string) => RunnerAttachmentDownloadGrant) => Promise<string | null>;
+
 export interface HarnessSessionRecoveryOptions {
   normalizeReplayPayload?(payload: PrpEvent["payload"]): PrpEvent["payload"];
   /** Abort provider recovery and release any not-yet-returned provider state. */
@@ -487,14 +497,20 @@ export interface PersistedHarnessSession {
   pendingRuntimeRequests?: HarnessRuntimeRequest[];
   goal?: HarnessThreadGoal | null;
   lineage?: HarnessThreadLineageEntry[];
+  /** Owning root turn id per known descendant thread, preserved across recovery. */
+  descendantOwnerTurns?: Record<string, string>;
   lastSourceSequence?: number;
   /** Tagged provider identity used to reject cross-profile recovery. */
   providerIdentity?: PersistedHarnessProviderIdentity;
+  /** Harness state directory the driver kept this session's durable state in;
+   * absent when it kept that state in its runtime directory. */
+  harnessStateDirectory?: string;
   /** Narrow escape hatch for a durable response-wake when a provider cannot reload its prior native session. */
   providerRecoveryPolicy?:
     | "same_session_only"
     | "allow_replacement_after_governed_wait"
     | "allow_replacement_after_resume_failure";
+  awaitingProviderTurn?: boolean;
 }
 
 /** Runner proof that saved provider state cannot be restored by this runner
@@ -520,6 +536,25 @@ const RUNNER_RECOVERY_FAILURE_CLASSES: ReadonlySet<string> = new Set([
   PROVIDER_ATTACH_REFUSED,
   PROVIDER_SIDE_EFFECT_PENDING,
 ]);
+
+export function runAttachRecoveryClass(detail: Record<string, unknown>): RunnerRecoveryFailureClass | undefined {
+  if (detail.code !== "command_execution_failed" && detail.code !== "invalid_request") return undefined;
+  if (typeof detail.message === "string" &&
+      /could not settle tool calls left by a closed turn|requires an idle session with no pending work|requires a settled Codex provider session/.test(detail.message)) {
+    return PROVIDER_SIDE_EFFECT_PENDING;
+  }
+  if (detail.classification !== undefined) {
+    return typeof detail.classification === "string" && RUNNER_RECOVERY_FAILURE_CLASSES.has(detail.classification)
+      ? detail.classification as RunnerRecoveryFailureClass : undefined;
+  }
+  const sidecar = detail.sidecarRejection as Record<string, unknown> | undefined;
+  if (sidecar?.command === "session.open" && (sidecar.code === "ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH" ||
+      (sidecar.code === "ACPX_ADMISSION_IDENTITY" &&
+       sidecar.message === "ACPX recovery identity does not match the persisted runtime record"))) {
+    return PROVIDER_STATE_INCOMPATIBLE;
+  }
+  return undefined;
+}
 
 /** A predecessor's semantic tool call or bridged runtime input has no settled
  * result, so the source runner cannot hand its session to a new run. */
@@ -555,12 +590,63 @@ export interface HarnessSessionRecoveryResult {
   recovered: boolean;
   session?: HarnessSession;
   reason?: string;
+  cause?: unknown;
   /** Closed runner class of a deterministic recovery failure. */
   failureClass?: RunnerRecoveryFailureClass;
   /** Set only with PROVIDER_STATE_INCOMPATIBLE: the Runner proved it holds no
    * saved state for this session (NativeRunnerResumeStateUnavailableError) and
    * the checkpoint had no turn or runtime request in flight. */
   resumeStateUnavailable?: true;
+  runnerExitConfirmed?: true;
+}
+
+export function withRecoveryCause<T extends { recovered: boolean }>(
+  result: T,
+  cause: unknown,
+): T {
+  if (cause !== undefined) {
+    Object.defineProperty(result, "cause", {
+      value: cause,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  return result;
+}
+
+function ownDescriptorValue(value: unknown, key: string): unknown {
+  if (!value || typeof value !== "object") return undefined;
+  try {
+    return Object.getOwnPropertyDescriptor(value, key)?.value;
+  } catch {
+    return undefined;
+  }
+}
+
+export function causeChainMatches(
+  error: unknown,
+  predicate: (entry: unknown) => boolean,
+): boolean {
+  for (
+    let current = error, depth = 0;
+    current && depth < 5;
+    current = ownDescriptorValue(current, "cause"), depth += 1
+  ) {
+    if (predicate(current)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isEnvironmentTaskRunnerRevisionMismatch(error: unknown): boolean {
+  return causeChainMatches(error, (current) => {
+    const data = ownDescriptorValue(current, "data");
+    return (
+      ownDescriptorValue(data, "schema") === "paperclip/environment-task-error-code/v1" &&
+      ownDescriptorValue(data, "errorCode") === "runner_revision_mismatch"
+    );
+  });
 }
 
 /** Reads the closed class of an authenticated runner command failure, or of a
@@ -574,6 +660,9 @@ export function runnerRecoveryFailureClass(
   const value = error as Record<string, unknown>;
   const result = value.runnerCommandResult as Record<string, unknown> | undefined;
   const detail = result?.result as Record<string, unknown> | undefined;
+  if (result?.commandType === "run.attach" && result.status === "failed" && detail) {
+    return runAttachRecoveryClass(detail);
+  }
   if (typeof detail?.classification === "string" && RUNNER_RECOVERY_FAILURE_CLASSES.has(detail.classification)) {
     return detail.classification as RunnerRecoveryFailureClass;
   }
@@ -588,6 +677,7 @@ export interface CancelledTurnSettlement {
 
 export interface HarnessSession {
   supportsTurnReasoning?(): boolean;
+  downloadAttachment?: DownloadRunnerAttachment;
   turnControlCapabilities?(): NativeTurnControlCapabilities | null;
   ids(): {
     driverSessionId: string;
@@ -656,11 +746,13 @@ export interface HarnessSession {
   usage?(): Promise<Record<string, unknown> | null>;
   transcript?(): Promise<HarnessTranscriptSnapshot>;
   snapshot(): Promise<PersistedHarnessSession>;
+  boundarySnapshot?(sourceSeq: number): PersistedHarnessSession | null;
   /** Return the confirmed released source, or false when active use was not released. */
   release?(): Promise<DurableRecoveryIdentity | false>;
+  retireReleasedController?(): Promise<{ source: DurableRecoveryIdentity; runner: { version: string; digest: string } } | null>;
   /** Relinquish controller authority without semantically closing the session. */
   detachControllerForRestart?(): Promise<void>;
-  close(input: { reason: string; force?: boolean }): Promise<void>;
+  close(input: { reason: string; force?: boolean; retainUnsettledRemoteRunner?: boolean }): Promise<void>;
 }
 
 /** A local harness implementation hidden behind the runner daemon boundary. */

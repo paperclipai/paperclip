@@ -17,8 +17,9 @@ import {
   nativeRunFinalizations,
   workspaceOperations,
 } from "@paperclipai/db";
+import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { currentControllerBootId, currentProcessSpaceHash } from "../services/controller-process-identity.js";
+import { currentControllerBootId, currentProcessSpaceHash, currentProcessStartedAtMs } from "../services/controller-process-identity.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.js";
@@ -36,6 +37,12 @@ async function exitedPid(): Promise<number> {
   return pid;
 }
 
+async function ownProcessStartedAt(): Promise<Date> {
+  const startedAt = await currentProcessStartedAtMs();
+  if (startedAt === null) throw new Error("This host cannot report this process's start time");
+  return new Date(startedAt);
+}
+
 /**
  * The staging shape of a run that completed its provider turn after a restart
  * orphaned one tool callback. Close could not prove the drain, so the run
@@ -49,11 +56,13 @@ async function exitedPid(): Promise<number> {
 suite("completed-turn cleanup holds on the shared ownership path", () => {
   let db!: ReturnType<typeof createDb>;
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  let heartbeat!: ReturnType<typeof heartbeatService>;
   let companyId = "", agentId = "";
 
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("paperclip-completed-turn-cleanup-");
     db = createDb(temporary.connectionString);
+    heartbeat = heartbeatService(db);
     companyId = randomUUID(); agentId = randomUUID();
     const responsibleUserId = randomUUID();
     await db.insert(authUsers).values({ id: responsibleUserId, name: "Board", email: `${responsibleUserId}@example.test`,
@@ -65,6 +74,7 @@ suite("completed-turn cleanup holds on the shared ownership path", () => {
   }, 30_000);
 
   afterEach(async () => {
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
     await db.delete(activityLog);
     await db.delete(issueRecoveryActions);
     await db.delete(workspaceOperations);
@@ -104,7 +114,7 @@ suite("completed-turn cleanup holds on the shared ownership path", () => {
       leaseOwner: null, failureCode: "native_session_cleanup_quarantined", recoveryState: "blocked", controllerGeneration: 2,
       ...(options.controllerAlive
         ? { controllerBootId: currentControllerBootId(), controllerPid: process.pid, controllerHostHash: currentProcessSpaceHash(),
-          controllerProcessStartedAt: new Date(Date.now() - process.uptime() * 1_000) }
+          controllerProcessStartedAt: await ownProcessStartedAt() }
         : { controllerBootId: options.controllerBootId ?? randomUUID(), controllerPid: await exitedPid(),
           controllerHostHash: options.hostHashUnrecorded ? null : currentProcessSpaceHash(),
           controllerProcessStartedAt: new Date(finishedAt.getTime() - 20 * 60_000) }) });
@@ -216,7 +226,6 @@ suite("completed-turn cleanup holds on the shared ownership path", () => {
     expect((await db.select().from(heartbeatRuns)).map(run => run.id)).toEqual([f.runId]);
     expect(await pass()).toMatchObject({ inProgress: 0 });
     // Normal admission accepts the continuation exactly once, as a fresh session.
-    const heartbeat = heartbeatService(db);
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     const successors = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));

@@ -132,7 +132,7 @@ describe("MarkdownBody", () => {
       { identifier: "PAP-1271", status: "done" },
       { identifier: "PAP-1271", status: "done", cacheKey: "PAP-1271#document-output" },
     ], { linkIssueReferences: true });
-    expect(html).toContain('href="/issues/PAP-1271#document-output"');
+    expect(html).toContain('href="/PAP/issues/PAP-1271#document-output"');
     expect(html).not.toContain("PAP-1271%23document-output");
   });
 
@@ -161,6 +161,32 @@ describe("MarkdownBody", () => {
 
     expect(html).toContain('src="/resolved/images/org-chart.png"');
     expect(html).toContain('alt="Org chart"');
+    expect(html).toContain('loading="lazy"');
+    expect(html).toContain('decoding="async"');
+  });
+
+  it("renders renderUnresolvedImage fallback instead of img when resolveImageSrc returns null", () => {
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <ThemeProvider>
+          <MarkdownBody
+            resolveImageSrc={(src) => (src.startsWith("https://") ? src : null)}
+            renderUnresolvedImage={({ src, alt }) => (
+              <span data-testid="unresolved-img">
+                {alt}: {src}
+              </span>
+            )}
+          >
+            {"![Missing hero](./screenshots/light/hero.png)\n\n![Remote](https://cdn.example.com/ok.png)"}
+          </MarkdownBody>
+        </ThemeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(html).toContain('data-testid="unresolved-img"');
+    expect(html).toContain("Missing hero: ./screenshots/light/hero.png");
+    expect(html).not.toContain('src="./screenshots/light/hero.png"');
+    expect(html).toContain('src="https://cdn.example.com/ok.png"');
   });
 
   it("renders decision images as inert references without resolving or preloading them", () => {
@@ -422,7 +448,7 @@ describe("MarkdownBody", () => {
     ]);
 
     expect(html).toContain('href="/issues/PAP-1179"');
-    expect(html).toContain('href="/issues/PAP-1180"');
+    expect(html).toContain('href="/PAP/issues/PAP-1180"');
     expect(html).toContain(">/issues/PAP-1179<");
     expect(html).toContain(">/PAP/issues/pap-1180<");
     expect(html).toContain("var(--status-task-icon-blocked)");
@@ -507,7 +533,7 @@ describe("MarkdownBody", () => {
     );
 
     expect(html).not.toContain("data-workspace-file-link");
-    expect(html).toContain('href="/issues/PAP-10306"');
+    expect(html).toContain('href="/PAP/issues/PAP-10306"');
   });
 
   it("promotes an openable auto-detected path to a workspace file chip", () => {
@@ -632,7 +658,7 @@ describe("MarkdownBody", () => {
       "| 2026-04-30T14:31:35Z | PAP-2505 | in_review_without_action_path | PAP-2779 | PAP-2910 |",
     ].join("\n"));
 
-    expect(html).toContain('class="paperclip-markdown-table-scroll"');
+    expect(html).toContain('class="paperclip-markdown-table-scroll max-w-full overflow-x-auto"');
     expect(html).toContain('aria-label="Scrollable table"');
     expect(html).toContain('tabindex="0"');
     expect(html).toContain("<table>");
@@ -805,6 +831,18 @@ describe("MarkdownBody", () => {
     expect(html).not.toContain("paperclip-mention-chip--issue");
   });
 
+  it("keeps another company's task link in that company", () => {
+    mockUseOptionalCompany.mockReturnValue({ companies: [{ issuePrefix: "COM" }, { issuePrefix: "BIR" }] });
+    const html = renderMarkdown("I can't read [BIR-1](/BIR/issues/BIR-1); BIR-1 and [this link](/issues/BIR-1) stay in Birch.", [
+      { identifier: "BIR-1", status: "todo" },
+    ]);
+    expect(html.match(/href="[^"]*"/g)).toEqual([
+      'href="/BIR/issues/BIR-1"',
+      'href="/BIR/issues/BIR-1"',
+      'href="/BIR/issues/BIR-1"',
+    ]);
+  });
+
   it("gates bare-identifier auto-linking to known company prefixes", () => {
     mockUseOptionalCompany.mockReturnValue({ companies: [{ issuePrefix: "PAP" }] });
 
@@ -814,7 +852,7 @@ describe("MarkdownBody", () => {
     ]);
 
     // Known prefix links; foreign tracker key stays as plain text.
-    expect(html).toContain('href="/issues/PAP-1271"');
+    expect(html).toContain('href="/PAP/issues/PAP-1271"');
     expect(html).not.toContain('href="/issues/JIRA-2"');
     expect(html).toContain("blocked by JIRA-2.");
   });
@@ -857,7 +895,29 @@ describe("MarkdownBody", () => {
       { identifier: "ACME-1", status: "done" },
     ]);
 
-    expect(html).toContain('href="/issues/ACME-1"');
+    expect(html).toContain('href="/ACME/issues/ACME-1"');
+  });
+
+  it("renders queued pull request links with queued state and icon instead of open green", () => {
+    const href = "https://github.com/paperclipai/paperclip/pull/24438";
+    const html = renderMarkdown(`[PR #24438](${href})`, [], {
+      externalReferences: {
+        [href]: {
+          providerKey: "github",
+          objectType: "pull_request",
+          displayKey: "GitHub Pull Request",
+          displayTitle: "paperclipai/paperclip#24438: Queued change",
+          statusCategory: "waiting",
+          statusLabel: "Queued",
+          statusIconKey: "git-merge-queue",
+          liveness: "fresh",
+        },
+      },
+    });
+
+    expect(html).toContain('data-link-state="queued"');
+    expect(html).toContain('data-state="queued"');
+    expect(html).toContain("lucide-git-pull-request-arrow");
   });
 
 });

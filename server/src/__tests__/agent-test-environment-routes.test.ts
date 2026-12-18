@@ -21,7 +21,7 @@ const mockSecretService = vi.hoisted(() => ({
   normalizeAdapterConfigForPersistence: vi.fn(async (_companyId: string, config: Record<string, unknown>) => config),
   resolveAdapterConfigForRuntime: vi.fn(async (_companyId: string, config: Record<string, unknown>) => ({ config })),
   collectMissingRuntimeBindings: vi.fn(async () => [] as Array<Record<string, unknown>>),
-  resolveEnvBindings: vi.fn(async () => ({
+  resolveEnvBindings: vi.fn(async (_companyId: string, _env: Record<string, unknown>) => ({
     env: {} as Record<string, string>,
     secretKeys: new Set<string>(),
     manifest: [],
@@ -575,6 +575,24 @@ describe("agent test-environment route", () => {
     expect(mockCopilotModels).not.toHaveBeenCalled();
   });
 
+  it.each([undefined, true, false])("uses the selected SSH authentication source for probes (%s)", async useHostAuth => {
+    const environmentId = "11111111-1111-4111-8111-111111111111";
+    mockEnvironmentService.getById.mockResolvedValue({ id: environmentId, name: "SSH", driver: "ssh",
+      config: { ...(useHostAuth !== undefined ? { useHostAuth } : {}), host: "fixture.invalid", username: "fixture", remoteWorkspacePath: "/workspace" } });
+    const target = { kind: "remote", transport: "ssh", remoteCwd: "/workspace", spec: { host: "fixture.invalid", port: 22, username: "fixture", remoteCwd: "/workspace", remoteWorkspacePath: "/workspace", useHostAuth } };
+    mockResolveEnvironmentExecutionTarget.mockResolvedValue(target);
+    const response = await request(await createApp()).post("/api/companies/company-1/adapters/external_test/test-environment")
+      .send({ adapterConfig: {}, environmentId });
+    if (useHostAuth === false) {
+      expect(response.status, JSON.stringify(response.body)).toBe(422);
+      expect(response.body.code).toBe("ssh_ai_connection_required");
+      expect(testEnvironmentSpy).not.toHaveBeenCalled();
+    } else {
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(testEnvironmentSpy).toHaveBeenCalledWith(expect.objectContaining({ executionTarget: target }));
+    }
+  });
+
   it("tests the instance default sandbox when the agent inherits its environment", async () => {
     const environmentId = "11111111-1111-4111-8111-111111111111";
     mockInstanceSettingsService.get.mockResolvedValue({ defaultEnvironmentId: environmentId });
@@ -637,6 +655,27 @@ describe("agent test-environment route", () => {
     expect(testEnvironmentSpy).toHaveBeenCalledWith(expect.objectContaining({ executionTarget: null }));
   });
 
+  it.each([null, "33333333-3333-4333-8333-333333333333"])("uses the managed sandbox on a Cloud managed instance for selection %s", async (environmentId) => {
+    vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", "{}");
+    try {
+      const managed = { id: "11111111-1111-4111-8111-111111111111", companyId: "company-1", name: "Managed", driver: "sandbox", config: { provider: "daytona" } };
+      mockEnvironmentService.findManagedSandboxEnvironment.mockResolvedValue(managed);
+      mockEnvironmentService.getById.mockImplementation(async (id: string) => id === managed.id ? managed
+        : { id, companyId: "company-1", name: "Local", driver: "local", config: {} });
+      const target = { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", providerKey: "daytona", runner: { execute: vi.fn() } };
+      mockResolveEnvironmentExecutionTarget.mockResolvedValue(target);
+      const app = await createApp();
+      const send = () => request(app).post("/api/companies/company-1/adapters/external_test/test-environment").send({ environmentId });
+      const res = await send();
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(testEnvironmentSpy).toHaveBeenCalledWith(expect.objectContaining({ executionTarget: target }));
+      testEnvironmentSpy.mockClear();
+      mockEnvironmentService.findManagedSandboxEnvironment.mockResolvedValue(null);
+      await send();
+      expect(testEnvironmentSpy).not.toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("uses the managed sandbox when managed-only execution has no configured default", async () => {
     mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: true });
     mockEnvironmentService.findManagedSandboxEnvironment.mockResolvedValue({ id: "11111111-1111-4111-8111-111111111111" });
@@ -648,6 +687,21 @@ describe("agent test-environment route", () => {
       .send({ environmentId: null });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(testEnvironmentSpy).toHaveBeenCalledWith(expect.objectContaining({ executionTarget: target }));
+  });
+
+  it.each([true, false])("tests with a saved outside folder only when the managed sandbox is not required (required=%s)", async required => {
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: required });
+    mockEnvironmentService.findManagedSandboxEnvironment.mockResolvedValue({ id: "11111111-1111-4111-8111-111111111111" });
+    mockResolveEnvironmentExecutionTarget.mockResolvedValue({ kind: "remote", transport: "sandbox", remoteCwd: "/workspace", providerKey: "daytona", runner: { execute: vi.fn() } });
+    const { setManagedSandboxFloorSettings } = await import("../services/managed-sandbox-host-floor.js");
+    const restore = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: required }) });
+    try {
+      const res = await request(await createApp())
+        .post("/api/companies/company-1/adapters/external_test/test-environment")
+        .send({ environmentId: "11111111-1111-4111-8111-111111111111", adapterConfig: { model: "m", cwd: "/srv/outside" } });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(testEnvironmentSpy.mock.calls[0]![0].config.cwd).toBe(required ? undefined : "/srv/outside");
+    } finally { restore(); }
   });
 
   it.each([null, "33333333-3333-4333-8333-333333333333"])("verifies Copilot on forced Kubernetes before the host selection (%s)", async environmentId => {
@@ -743,7 +797,7 @@ describe("agent test-environment route", () => {
     expect(testEnvironmentSpy).not.toHaveBeenCalled();
   });
 
-  it.each(["CURSOR_API_KEY", "KIMI_MODEL_API_KEY", "ZAI_API_KEY", "KIMI_API_KEY", "MINIMAX_API_KEY"])("accepts %s as a probe-only credential", async (key) => {
+  it.each(["CURSOR_API_KEY", "KIMI_MODEL_API_KEY", "ZAI_API_KEY", "KIMI_API_KEY", "MINIMAX_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"])("accepts %s as a probe-only credential", async (key) => {
     const app = await createApp();
     const res = await request(app)
       .post("/api/companies/company-1/adapters/external_test/test-environment")
@@ -751,6 +805,61 @@ describe("agent test-environment route", () => {
     expect(res.status).toBe(200);
     expect(mockSecretService.normalizeAdapterConfigForPersistence.mock.calls[0]?.[1]).toEqual({});
     expect(testEnvironmentSpy.mock.calls[0]?.[0].config.env).toEqual({ [key]: "probe-only-key" });
+  });
+
+  it("strips stale secret refs overridden by testCredentials before persistence and runtime secret resolution", async () => {
+    const { HttpError } = await import("../errors.js");
+    const staleSecretId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const envId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    mockEnvironmentService.getById.mockResolvedValue({
+      id: envId,
+      companyId: "company-1",
+      name: "Local",
+      driver: "local",
+      status: "active",
+      config: {},
+      envVars: {
+        GEMINI_API_KEY: { type: "secret_ref", secretId: staleSecretId, version: "latest" },
+        GOOGLE_GENERATIVE_AI_API_KEY: { type: "secret_ref", secretId: staleSecretId, version: "latest" },
+        KEEP_ENV: { type: "plain", value: "keep-env-value" },
+      },
+    });
+    mockSecretService.normalizeAdapterConfigForPersistence.mockImplementation(async (_companyId, config) => {
+      const env = (config.env ?? {}) as Record<string, unknown>;
+      if ("GEMINI_API_KEY" in env || "GOOGLE_GENERATIVE_AI_API_KEY" in env) throw new HttpError(404, "Secret not found");
+      return config;
+    });
+    mockSecretService.resolveAdapterConfigForRuntime.mockImplementation(async (_companyId, config) => {
+      const env = (config.env ?? {}) as Record<string, unknown>;
+      if ("GEMINI_API_KEY" in env || "GOOGLE_GENERATIVE_AI_API_KEY" in env) throw new HttpError(404, "Secret not found");
+      return { config };
+    });
+    mockSecretService.resolveEnvBindings.mockImplementation(async (_companyId, env) => {
+      if ("GEMINI_API_KEY" in env || "GOOGLE_GENERATIVE_AI_API_KEY" in env) throw new HttpError(404, "Secret not found");
+      return { env: { KEEP_ENV: "keep-env-value" }, secretKeys: new Set<string>(), manifest: [] };
+    });
+    const app = await createApp();
+
+    const res = await request(app)
+      .post("/api/companies/company-1/adapters/external_test/test-environment")
+      .send({
+        environmentId: envId,
+        adapterConfig: {
+          env: {
+            GEMINI_API_KEY: { type: "secret_ref", secretId: staleSecretId, version: "latest" },
+            GOOGLE_GENERATIVE_AI_API_KEY: { type: "secret_ref", secretId: staleSecretId, version: "latest" },
+            OTHER_PLAIN: "other-value",
+          },
+        },
+        testCredentials: { GEMINI_API_KEY: "fresh-gemini-key" },
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(testEnvironmentSpy.mock.calls[0]?.[0].config.env).toEqual({
+      KEEP_ENV: "keep-env-value",
+      OTHER_PLAIN: "other-value",
+      GEMINI_API_KEY: "fresh-gemini-key",
+    });
   });
 
   it("maps the Hermes gateway probe key without passing it to persistence", async () => {

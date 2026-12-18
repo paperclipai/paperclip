@@ -88,7 +88,7 @@ function Chip({
       )}
       <span className="truncate">{label}</span>
       {count != null && count > 0 && (
-        <span className="tabular-nums text-(length:--text-nano) text-muted-foreground">{count}</span>
+        <span className="count-badge tabular-nums text-(length:--text-nano) text-muted-foreground">{count}</span>
       )}
     </Link>
   );

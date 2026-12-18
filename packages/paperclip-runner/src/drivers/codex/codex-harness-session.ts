@@ -1,3 +1,4 @@
+import { watchTurnChanges } from "./codex-turn-changes.js";
 import { readCodexThreadState, readCodexTurnMetadata, readCodexTurnItems } from "./codex-history.js";
 import type { DurableRecoveryIdentity } from "../../contracts/durable-recovery.js";
 import { codexRunUsage, codexUsageBaselineForNextRun, observeCodexUsage } from "./codex-usage-baseline.js";
@@ -83,12 +84,16 @@ export class CodexHarnessSession
         "runtime_request_recovery_failed", error instanceof Error ? error.message : String(error),
       ));
     }
-    if (this.terminal) {
+    if (this.terminal && !this.awaitingProviderTurn) {
       this.#deferredNotificationPump = true;
       this.eventQueue.close();
     } else {
       void pumpNotifications(this);
     }
+  }
+
+  downloadAttachment(grant: Parameters<NonNullable<HarnessSession["downloadAttachment"]>>[0]) {
+    return this.transport.downloadAttachment?.(grant) ?? Promise.resolve(null);
   }
 
   supportsTurnReasoning(): boolean {
@@ -260,6 +265,7 @@ export class CodexHarnessSession
       this.dispositionOnlyRecoveryConsumed = true;
       this.dispositionOnlyRecoveryTurnId = null;
     }
+    this.awaitingProviderTurn = false;
     // The submitted text is part of the canonical record so a tracer can show
     // the operator's own message without keeping shadow state next to the
     // reducer. A compaction turn submits no message.
@@ -469,6 +475,20 @@ export class CodexHarnessSession
           status: "queued",
         },
         { itemId: `interrupt:queued:${++this.interruptSequence}` },
+      );
+      return;
+    }
+    if (this.awaitingProviderTurn && this.activeTurnId === null && !this.turnStartPending) {
+      this.awaitingProviderTurn = false;
+      this.emit(
+        "item.completed",
+        {
+          kind: "interrupt_acknowledgement",
+          text: "Paperclip stopped waiting for the provider's own next turn.",
+          status: "provider_turn_wait_ended",
+          reason: boundedText(input.reason),
+        },
+        { itemId: `interrupt:provider-turn-wait:${++this.interruptSequence}` },
       );
       return;
     }
@@ -743,9 +763,16 @@ export class CodexHarnessSession
     }
   }
 
-  async reconcile(): Promise<Record<string, unknown>> {
+  reconcile(): Promise<Record<string, unknown>> {
+    const reconciled = this.#reconcile();
+    this.recoveryReconciled = reconciled.then(() => undefined, () => undefined);
+    return reconciled;
+  }
+
+  async #reconcile(): Promise<Record<string, unknown>> {
     this.assertProtocolIntegrity();
     this.requireCapability("reconciliation");
+    const duringRead = watchTurnChanges(this);
     const snapshot = await this.read();
     const thread = record(snapshot.thread);
     if (text(thread.id) !== this.opened.threadId) {
@@ -793,23 +820,27 @@ export class CodexHarnessSession
       }
     }
     const activeTurns = turns.filter(
-      (turn) => text(turn.status) === "inProgress",
+      (turn) => text(turn.status) === "inProgress" && !duringRead.ended(text(turn.id)),
     );
     const expectedTurnId = this.activeTurnId;
     const unexpectedActive = activeTurns.find(
       (turn) => text(turn.id) !== expectedTurnId,
     );
-    if (unexpectedActive !== undefined) {
-      throw new HarnessReconciliationError(
-        `thread/read exposed active turn ${text(unexpectedActive.id)} instead of persisted active turn ${expectedTurnId ?? "none"}`,
-      );
-    }
+    const expectedIndex = turns.findIndex((turn) => text(turn.id) === expectedTurnId);
+    const awaitedProviderTurn = unexpectedActive !== undefined && activeTurns.length === 1 && expectedIndex >= 0
+      && turns.indexOf(unexpectedActive) > expectedIndex && text(turns[expectedIndex]!.status) === "completed"
+      && turns[expectedIndex]!.awaitingProviderTurn === true;
+    const unexpectedActiveTurn = () => new HarnessReconciliationError(
+      `thread/read exposed active turn ${text(unexpectedActive?.id)} instead of persisted active turn ${expectedTurnId ?? "none"}`,
+    );
+    const lastTerminalIndex = turns.findLastIndex((turn) => this.terminalTurns.has(text(turn.id)));
+    const awaitedWhileWaiting = unexpectedActive !== undefined && activeTurns.length === 1 && expectedTurnId === null
+      && this.awaitingProviderTurn && lastTerminalIndex >= 0 && turns.indexOf(unexpectedActive) > lastTerminalIndex;
+    if (unexpectedActive !== undefined && !awaitedProviderTurn && !awaitedWhileWaiting) throw unexpectedActiveTurn();
 
     let reconciledTerminalTurnId: string | null = null;
-    if (expectedTurnId !== null) {
-      const expectedTurn = turns.find(
-        (turn) => text(turn.id) === expectedTurnId,
-      );
+    const expectedTurn = turns.find((turn) => text(turn.id) === expectedTurnId);
+    if (expectedTurnId !== null && (expectedTurn !== undefined || !duringRead.started(expectedTurnId))) {
       if (expectedTurn === undefined && this.result !== null && this.resultTurnId === expectedTurnId) {
         // Provider history can lose a turn whose process was killed before its
         // terminal was flushed. Paperclip already holds the semantic result this
@@ -832,7 +863,7 @@ export class CodexHarnessSession
           ["completed", "failed", "interrupted", "cancelled"].includes(status)
         ) {
           reconciledTerminalTurnId = expectedTurnId;
-          mapTerminalTurn(this, expectedTurn, expectedTurnId, true);
+          mapTerminalTurn(this, expectedTurn, expectedTurnId, true, expectedTurn.awaitingProviderTurn === true);
         } else {
           throw new HarnessReconciliationError(
             `persisted active turn ${expectedTurnId} has unreconcilable status ${status || "missing"}`,
@@ -840,10 +871,11 @@ export class CodexHarnessSession
         }
       }
     }
+    if (awaitedProviderTurn && !this.awaitingProviderTurn) throw unexpectedActiveTurn();
 
     for (const [turnId, fingerprint] of this.terminalTurns) {
       const reported = turns.find((turn) => text(turn.id) === turnId);
-      if (reported === undefined) continue;
+      if (reported === undefined || (duringRead.ended(turnId) && text(reported.status) === "inProgress")) continue;
       // A turn settled from its held result keeps that outcome when the
       // restored runner later reports the same turn lost on restore.
       const observed = settleRestoreLostTurnWithHeldResult(this, reported, turnId);
@@ -882,6 +914,10 @@ export class CodexHarnessSession
 
   async snapshot(): Promise<PersistedHarnessSession> {
     this.assertProtocolIntegrity();
+    return this.persistedSnapshot();
+  }
+
+  protected persistedSnapshot(): PersistedHarnessSession {
     return {
       driverKind: this.driverKind,
       workingDirectory: this.opened.context.workingDirectory,
@@ -915,7 +951,11 @@ export class CodexHarnessSession
       goal:
         this.currentGoal === null ? null : structuredClone(this.currentGoal),
       lineage: this.lineage(),
+      ...(this.descendantOwnerTurnByThread.size > 0
+        ? { descendantOwnerTurns: Object.fromEntries(this.descendantOwnerTurnByThread) }
+        : {}),
       lastSourceSequence: this.sourceSequence,
+      ...(this.awaitingProviderTurn ? { awaitingProviderTurn: true } : {}),
     };
   }
 
@@ -933,16 +973,21 @@ export class CodexHarnessSession
   }
 
   // `force` is part of the contract. Codex closes the same way with or without it.
-  async close(input: { reason: string; force?: boolean }): Promise<void> {
+  async close(input: { reason: string; force?: boolean; retainUnsettledRemoteRunner?: boolean }): Promise<void> {
     this.cancelPendingRequests("session_closed");
     this.eventQueue.close();
     // Untyped callers (for example generated scripts) may still omit the input.
-    await this.transport.close(input?.reason);
+    await this.transport.close(input?.reason, { retainUnsettledRemoteRunner: input?.retainUnsettledRemoteRunner === true });
   }
 
   async release(): Promise<DurableRecoveryIdentity | false> {
     this.assertProtocolIntegrity();
     return this.transport.release?.() ?? false;
+  }
+
+  async retireReleasedController(): Promise<{ source: DurableRecoveryIdentity; runner: { version: string; digest: string } } | null> {
+    this.assertProtocolIntegrity();
+    return this.transport.retireReleasedController?.() ?? null;
   }
 
   async detachControllerForRestart(): Promise<void> {

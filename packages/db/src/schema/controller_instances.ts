@@ -6,6 +6,9 @@ import { bigint, bigserial, index, integer, pgTable, text, timestamp, uniqueInde
  * expired, and a fenced or lease-less process stops. Stamps name the boot id,
  * so a record owned by a replaced container is proven gone without sharing a
  * host or PID space with it.
+ *
+ * During a deploy overlap the newer boot records when it began starting runs,
+ * and the older boot leaves new run starts to it (run-start-handover.ts).
  */
 export const controllerInstances = pgTable(
   "controller_instances",
@@ -20,6 +23,16 @@ export const controllerInstances = pgTable(
     fencedAt: timestamp("fenced_at", { withTimezone: true }),
     fencedByEpoch: bigint("fenced_by_epoch", { mode: "number" }),
     stoppedAt: timestamp("stopped_at", { withTimezone: true }),
+    /** When this boot began starting queued runs; null until then, and on rows written by older releases. */
+    dispatchingAt: timestamp("dispatching_at", { withTimezone: true }),
+    /** While in the future, an older boot that is still serving leaves new run starts to this boot. */
+    dispatchLeaseExpiresAt: timestamp("dispatch_lease_expires_at", { withTimezone: true }),
+    /** Validated internal peer IPC origin (e.g. http://127.0.0.1:4101 or a configured internal origin). */
+    internalUrl: text("internal_url"),
+    /** Runtime process role for multi-process topologies ('all' | 'web' | 'worker'). */
+    processRole: text("process_role").$type<"all" | "web" | "worker">(),
+    /** Optional deployment/cluster cohort identifier for peer grouping. */
+    cohortId: text("cohort_id"),
   },
   (table) => ({
     epochIdx: uniqueIndex("controller_instances_epoch_idx").on(table.epoch),

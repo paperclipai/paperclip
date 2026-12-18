@@ -27,7 +27,10 @@ export type UnrunnableWorktreeIssueRef = {
 
 function cloneRecord(value: Record<string, unknown> | null | undefined): Record<string, unknown> | null {
   if (!value) return null;
-  return { ...value };
+  if (Object.prototype.hasOwnProperty.call(value, "__proto__")) {
+    return { ...value };
+  }
+  return Object.assign({}, value);
 }
 
 function parseExecutionWorkspaceStrategy(raw: unknown): ExecutionWorkspaceStrategy | null {
@@ -94,7 +97,11 @@ export function isUnrunnableWorktreeCombo(input: {
   resolvedStrategy: string | null | undefined;
   reusableExecutionWorkspaceAvailable?: boolean | null;
   hasResolvablePriorSessionWorkspace?: boolean | null;
+  /** The wake continues a cut-off run in a new isolated workspace that the run
+   * prepares itself (`create_new`); it never needs the task's old binding. */
+  freshIsolatedContinuation?: boolean | null;
 }): boolean {
+  if (input.freshIsolatedContinuation === true) return false;
   if (input.resolvedMode !== "isolated_workspace" && input.resolvedMode !== "operator_branch") return false;
   if (input.resolvedStrategy !== "git_worktree") return false;
   if (input.issue.projectId || input.issue.projectWorkspaceId) return false;
@@ -110,8 +117,6 @@ export function parseProjectExecutionWorkspacePolicy(raw: unknown): ProjectExecu
   const enabled = typeof parsed.enabled === "boolean" ? parsed.enabled : false;
   const workspaceStrategy = parseExecutionWorkspaceStrategy(parsed.workspaceStrategy);
   const defaultMode = asString(parsed.defaultMode, "");
-  const defaultProjectWorkspaceId =
-    typeof parsed.defaultProjectWorkspaceId === "string" ? parsed.defaultProjectWorkspaceId : undefined;
   const allowIssueOverride =
     typeof parsed.allowIssueOverride === "boolean" ? parsed.allowIssueOverride : undefined;
   const sharedWorkspaceConcurrency = parseSharedWorkspaceConcurrency(parsed.sharedWorkspaceConcurrency);
@@ -134,7 +139,6 @@ export function parseProjectExecutionWorkspacePolicy(raw: unknown): ProjectExecu
     ...(sharedWorkspaceConcurrency ? { sharedWorkspaceConcurrency } : {}),
     ...(normalizedDefaultMode ? { defaultMode: normalizedDefaultMode } : {}),
     ...(allowIssueOverride !== undefined ? { allowIssueOverride } : {}),
-    ...(defaultProjectWorkspaceId ? { defaultProjectWorkspaceId } : {}),
     ...(workspaceStrategy ? { workspaceStrategy } : {}),
     ...(parsed.workspaceRuntime && typeof parsed.workspaceRuntime === "object" && !Array.isArray(parsed.workspaceRuntime)
       ? { workspaceRuntime: { ...(parsed.workspaceRuntime as Record<string, unknown>) } }
@@ -294,6 +298,17 @@ export class ManagedSandboxUnavailableError extends Error {
     );
     this.name = "ManagedSandboxUnavailableError";
   }
+}
+
+export function lowTrustIssueEnvironmentIdForResolution(
+  trustKind: string,
+  issueExecutionWorkspaceSettings: unknown,
+): string | null {
+  return trustKind === "low_trust_review"
+    ? (parseIssueExecutionWorkspaceSettings(issueExecutionWorkspaceSettings, {
+        includeEnvironmentId: true,
+      })?.environmentId ?? null)
+    : null;
 }
 
 export function resolveExecutionWorkspaceEnvironmentId(input: {
@@ -479,7 +494,14 @@ export function buildExecutionWorkspaceAdapterConfig(input: {
     }
   }
 
-  return { ...nextConfig, ...input.adapterConfigOverrides };
+  const { env: overrideEnv, ...overrideWithoutEnv } = input.adapterConfigOverrides ?? {};
+  return {
+    ...nextConfig,
+    ...overrideWithoutEnv,
+    ...(overrideEnv === undefined
+      ? {}
+      : { env: { ...parseObject(nextConfig.env), ...parseObject(overrideEnv) } }),
+  };
 }
 
 export function taskWorkspaceRuntimeSelectionEnabled(input: {

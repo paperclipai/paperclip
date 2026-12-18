@@ -1,4 +1,5 @@
 import { type CopilotToolEvidence } from "./copilot-tool-evidence.js";
+import { RUNNER_TOOL_BRIDGE_DIAGNOSTIC_CODE } from "../tool-input-coercion.js";
 import { classifyClaudeStatusBanner } from "./claude-status-banners.js";
 import { resolveCompletionContinuation } from "../completion-continuation.js";
 import { isProviderMode } from "../../contracts/provider-mode.js";
@@ -22,14 +23,17 @@ import type {
 import {
   PRP_BLOCK_TOOL_NAME,
   PRP_COMPLETION_TOOL_NAME,
+  prpSemanticResultConflictMessage,
 } from "../../contracts/completion-result.js";
 import {
   HarnessCapabilityUnavailableError,
   HarnessRuntimeRequestResolutionError,
   HarnessStaleTurnError,
+  PROVIDER_ATTACH_REFUSED,
   harnessRuntimeInputExpiredOutcome,
   harnessRuntimeRequestOutcome,
   parseHarnessRuntimeRequestResolution,
+  withRecoveryCause,
   type HarnessDriver,
   type HarnessDriverConfigValidation,
   type HarnessDriverDescriptor,
@@ -55,9 +59,13 @@ import {
   canonicalProviderEventsFromAcpxRuntimeEvent,
   claudePlanProposalEvent,
   createAcpxToolEventNormalizer,
+  createAcpxToolBoundaryMessageNormalizer,
   createGrokMessageNormalizer,
 } from "../../provider-events.js";
 import { createClaudeSubagentLineageTracker } from "../../claude-subagent-lineage.js";
+import { createAntigravitySubagentLineageTracker } from "./antigravity-subagent-lineage.js";
+import { createGrokSubagentLineageTracker } from "../../grok-subagent-lineage.js";
+import { createCursorTaskSubagentTracker } from "./cursor-extensions.js";
 import {
   canonicalRunnerToolName,
   type RunnerToolCall,
@@ -65,8 +73,8 @@ import {
 import {
   DEFAULT_CODEX_ACPX_RUNTIME_SHUTDOWN_BOUND_MS,
   AcpxProviderProcessLostError,
-  openCodexAcpxRuntime,
-} from "./codex-runtime-adapter.js";
+  openQualifiedAcpxRuntime,
+} from "./acpx-runtime-adapter.js";
 import { normalizeAcpxPermission } from "./acp-permission-adapter.js";
 import {
   normalizeAcpFormElicitation,
@@ -154,6 +162,7 @@ export interface CodexAcpxDriverOptions {
   /** Defaults to Codex for backward compatibility. */
   agent?: QualifiedAcpxAgent;
   runtimeDirectory: string;
+  harnessStateDirectory?: string;
   model: string;
   permissionMode?: NativeAcpxPermissionMode;
   mode?: string;
@@ -165,7 +174,7 @@ export interface CodexAcpxDriverOptions {
   runtimeContext?: OpenAcpxRuntimeHostOptions["runtimeContext"];
   systemInstructions?: string;
   environment?: NodeJS.ProcessEnv;
-  managedCodexCredentialSourcePath?: string;
+  managedCredentialSourcePath?: string;
   dynamicTools?: readonly Readonly<Record<string, unknown>>[];
   dynamicToolHandler?: (call: CodexAcpxDynamicToolCall) => Promise<unknown>;
   /** Server-owned task completion validation, shared with Codex tool calls. */
@@ -274,7 +283,7 @@ function openProductionAcpxHost(
   options: OpenAcpxRuntimeHostOptions,
 ): Promise<AcpxRuntimeHost> {
   return AcpxRuntimeHost.open(options, {
-    openRuntime: openCodexAcpxRuntime,
+    openRuntime: openQualifiedAcpxRuntime,
     reportRetainedCleanupFailure: reportRetainedAcpxCleanupFailure,
   });
 }
@@ -383,6 +392,15 @@ export class CodexAcpxDriver implements HarnessDriver {
         this.#retryQuarantinedHostCleanups(),
       );
       validateRecoverySnapshot(snapshot);
+      // The session's records and agent home live where it was opened. Another
+      // directory would look like a missing session while it survives there.
+      if (snapshot.harnessStateDirectory !== this.#options.harnessStateDirectory) {
+        return {
+          recovered: false,
+          reason: "persisted ACPX session keeps its state in a different harness state directory",
+          failureClass: PROVIDER_ATTACH_REFUSED,
+        };
+      }
       const terminalTurnIds = new Set(
         (snapshot.terminalTurns ?? []).map(({ turnId }) => turnId),
       );
@@ -430,7 +448,7 @@ export class CodexAcpxDriver implements HarnessDriver {
         throw error;
       }
     } catch (error) {
-      return { recovered: false, reason: safeMessage(error) };
+      return withRecoveryCause({ recovered: false, reason: safeMessage(error) }, error);
     }
   }
 
@@ -469,6 +487,9 @@ export class CodexAcpxDriver implements HarnessDriver {
     const host = await this.#openHostForAdmission(
       {
         runtimeDirectory: this.#options.runtimeDirectory,
+        ...(this.#options.harnessStateDirectory === undefined
+          ? {}
+          : { harnessStateDirectory: this.#options.harnessStateDirectory }),
         normalizedSessionId: input.normalizedSessionId,
         workingDirectory: input.workingDirectory,
         agent: this.#options.agent ?? "codex",
@@ -483,8 +504,8 @@ export class CodexAcpxDriver implements HarnessDriver {
         runtimeContext: this.#options.runtimeContext,
         systemInstructions: this.#options.systemInstructions,
         environment: this.#options.environment,
-        managedCodexCredentialSourcePath:
-          this.#options.managedCodexCredentialSourcePath,
+        managedCredentialSourcePath:
+          this.#options.managedCredentialSourcePath,
         ...(assertWorkspaceHeld === undefined ? {} : { assertWorkspaceHeld }),
         ...(snapshot?.providerIdentity?.kind === "acpx"
           ? { expectedIdentity: snapshot.providerIdentity }
@@ -499,6 +520,7 @@ export class CodexAcpxDriver implements HarnessDriver {
             }
             return session.dispatchTool(call);
           },
+          onDiagnostic: (message) => session?.recordToolBridgeDiagnostic(message),
         },
       },
       input.signal,
@@ -509,6 +531,9 @@ export class CodexAcpxDriver implements HarnessDriver {
         host,
         agent: this.#options.agent ?? "codex",
         input,
+        ...(this.#options.harnessStateDirectory === undefined
+          ? {}
+          : { harnessStateDirectory: this.#options.harnessStateDirectory }),
         dynamicToolHandler: this.#options.dynamicToolHandler,
         completionFeedback: this.#options.completionFeedback,
         now: this.#options.now ?? (() => new Date()),
@@ -753,6 +778,7 @@ class CodexAcpxSession implements HarnessSession {
   readonly #host: CodexAcpxHost;
   readonly #agent: QualifiedAcpxAgent;
   readonly #input: OpenHarnessSessionInput;
+  readonly #harnessStateDirectory: string | undefined;
   readonly #dynamicToolHandler?: CodexAcpxDriverOptions["dynamicToolHandler"];
   readonly #completionFeedback?: CodexAcpxDriverOptions["completionFeedback"];
   readonly #now: () => Date;
@@ -789,6 +815,10 @@ class CodexAcpxSession implements HarnessSession {
   #rateLimits: ProviderRateLimitSnapshot | null = null;
   #rateLimitNoticeSequence = 0;
   #assistantText = "";
+  #progressText = "";
+  #progressItemId: string | null = null;
+  #progressSegmentCount = 0;
+  #lastFlushedMessageId: string | null = null;
   /** Claude compaction banners in this session; pairs start and end notices. */
   #compactionCount = 0;
   #assistantMessageId: string | null = null;
@@ -813,11 +843,13 @@ class CodexAcpxSession implements HarnessSession {
   } | null = null;
   #runtimeRequestSequence = 0;
   readonly #turnControls = new AcpxTurnControlLedger();
+  readonly #grokSubagents: ReturnType<typeof createGrokSubagentLineageTracker<AcpRuntimeEvent>> | null;
 
   constructor(input: {
     host: CodexAcpxHost;
     agent: QualifiedAcpxAgent;
     input: OpenHarnessSessionInput;
+    harnessStateDirectory?: string;
     dynamicToolHandler?: CodexAcpxDriverOptions["dynamicToolHandler"];
     completionFeedback?: CodexAcpxDriverOptions["completionFeedback"];
     now: () => Date;
@@ -834,7 +866,12 @@ class CodexAcpxSession implements HarnessSession {
     }
     this.#host = input.host;
     this.#agent = input.agent;
+    const grokActivity = acpxProfileActivity(input.agent);
+    this.#grokSubagents = input.agent === "grok"
+      ? createGrokSubagentLineageTracker<AcpRuntimeEvent>(grokActivity.toolExecutionId ?? ((id) => id))
+      : null;
     this.#input = structuredClone(input.input);
+    this.#harnessStateDirectory = input.harnessStateDirectory;
     this.#dynamicToolHandler = input.dynamicToolHandler;
     this.#completionFeedback = input.completionFeedback;
     this.#now = input.now;
@@ -923,6 +960,10 @@ class CodexAcpxSession implements HarnessSession {
     this.#activeTurnId = turnId;
     this.#turnControls.begin(turnId);
     this.#assistantText = "";
+    this.#progressText = "";
+    this.#progressItemId = null;
+    this.#progressSegmentCount = 0;
+    this.#lastFlushedMessageId = null;
     this.#assistantMessageId = null;
     this.#emit("turn.submitted", { text: input.message.text }, { turnId });
     this.#emit("turn.accepted", { turnId }, { turnId });
@@ -1151,6 +1192,13 @@ class CodexAcpxSession implements HarnessSession {
     return this.#copilotToolEvidence?.captureSemanticReceipt();
   }
 
+  /** Records a runner tool bridge diagnostic, such as an accepted input coercion, as a run event. */
+  recordToolBridgeDiagnostic(message: string): void {
+    if (this.#closed) return;
+    this.#emit("harness.diagnostic", { code: RUNNER_TOOL_BRIDGE_DIAGNOSTIC_CODE, message },
+      this.#activeTurnId ? { turnId: this.#activeTurnId } : {});
+  }
+
   async dispatchTool(call: RunnerToolCall): Promise<unknown> {
     this.#assertOpen();
     if (this.#pendingTerminal) {
@@ -1190,7 +1238,7 @@ class CodexAcpxSession implements HarnessSession {
         this.#semanticFingerprint !== null &&
         this.#semanticFingerprint !== fingerprint
       ) {
-        throw new Error("A different semantic result is already committed");
+        throw new Error(prpSemanticResultConflictMessage(this.#semanticResult));
       }
       const claimsLaterTurn =
         this.#semanticFingerprint === fingerprint &&
@@ -1317,6 +1365,9 @@ class CodexAcpxSession implements HarnessSession {
       providerRecoveryPolicy: this.#providerRecoveryPolicy,
       runId: this.#input.runId,
       normalizedSessionId: this.#input.normalizedSessionId,
+      ...(this.#harnessStateDirectory === undefined
+        ? {}
+        : { harnessStateDirectory: this.#harnessStateDirectory }),
       activeTurnId: this.#activeTurnId,
       lastSourceSequence: this.#sourceSequence,
       providerIdentity: {
@@ -1507,18 +1558,48 @@ class CodexAcpxSession implements HarnessSession {
       const piMessages = this.#agent === "pi" ? createPiMessageProjection<AcpRuntimeEvent>() : null;
       const kimiMessages = this.#agent === "kimi" ? createKimiMessageProjection<AcpRuntimeEvent>() : null;
       const normalizeMessage = piMessages ? piMessages.normalize : kimiMessages ? kimiMessages.normalize : this.#agent === "grok"
-        ? createGrokMessageNormalizer<AcpRuntimeEvent>() : (event: AcpRuntimeEvent) => event;
+        ? createGrokMessageNormalizer<AcpRuntimeEvent>()
+        : this.#agent === "antigravity"
+          ? createAcpxToolBoundaryMessageNormalizer<AcpRuntimeEvent>("antigravity")
+          : (event: AcpRuntimeEvent) => event;
+      const antigravitySubagents = this.#agent === "antigravity"
+        ? createAntigravitySubagentLineageTracker<AcpRuntimeEvent>()
+        : null;
       const trackSubagents = this.#agent === "claude"
         ? createClaudeSubagentLineageTracker<AcpRuntimeEvent>(activity.toolExecutionId ?? ((id) => id))
-        : (event: AcpRuntimeEvent) => event;
-      for await (const event of turn.events) {
-        toolEvidence?.tool(event);
+        : this.#grokSubagents ?? antigravitySubagents ?? ((event: AcpRuntimeEvent) => event);
+      const trackCursorTaskSubagents = this.#agent === "cursor"
+        ? createCursorTaskSubagentTracker()
+        : null;
+      const projectToolEvent = activity.createToolEventProjection?.() ?? ((event: AcpRuntimeEvent) => event);
+      for await (const raw of turn.events) {
+        toolEvidence?.tool(raw);
+        const event = projectToolEvent(raw);
+        if (!event) continue;
+        const cursorDelegation = trackCursorTaskSubagents?.(event) ?? null;
+        if (cursorDelegation) {
+          try {
+            validateAcpxRichEvent(cursorDelegation);
+            this.#emit(cursorDelegation.eventType, cursorDelegation.payload, { turnId, itemId: cursorDelegation.itemId });
+          } catch {
+            // Display-only delegation projection must never fail the provider turn.
+          }
+          continue;
+        }
         const projected = activity.toolExecutionId && event.type === "tool_call" && typeof event.toolCallId === "string"
           ? { ...event, toolCallId: activity.toolExecutionId(event.toolCallId) } : event;
         this.#mapRuntimeEvent(normalizeMessage(trackSubagents(normalizeToolEvent(projected))), turnId, ++index);
       }
       const result = await turn.result;
-      if (result.status === "completed") { piMessages?.settle(); kimiMessages?.settle(); }
+      if (result.status === "completed") {
+        piMessages?.settle();
+        kimiMessages?.settle();
+        if (antigravitySubagents) {
+          for (const settled of antigravitySubagents.settle()) {
+            this.#mapRuntimeEvent(settled as AcpRuntimeEvent, turnId, ++index);
+          }
+        }
+      }
       await drainExtensions();
       const usageAfter = await readUsageStatus(this.#host);
       // Diagnostic projection failures cannot replace the provider's terminal result.
@@ -1713,8 +1794,40 @@ class CodexAcpxSession implements HarnessSession {
   }
 
   #assistantItemId(turnId: string, messageId: string | null): string {
-    if (this.#agent !== "copilot" && this.#agent !== "kimi") return `${turnId}:assistant-message`;
-    return messageId ? `${turnId}:assistant-message:${messageId}` : `${turnId}:assistant-activity`;
+    if (this.#agent !== "copilot" && this.#agent !== "kimi") {
+      return this.#progressSegmentCount > 0
+        ? `${turnId}:assistant-message:segment:${this.#progressSegmentCount}`
+        : `${turnId}:assistant-message`;
+    }
+    if (messageId) {
+      return this.#lastFlushedMessageId === messageId && this.#progressSegmentCount > 0
+        ? `${turnId}:assistant-message:${messageId}:segment:${this.#progressSegmentCount}`
+        : `${turnId}:assistant-message:${messageId}`;
+    }
+    return this.#progressSegmentCount > 0
+      ? `${turnId}:assistant-activity:segment:${this.#progressSegmentCount}`
+      : `${turnId}:assistant-activity`;
+  }
+
+  #flushProgress(turnId: string): void {
+    const progressText = this.#progressText.trim();
+    const itemId =
+      this.#progressItemId ?? this.#assistantItemId(turnId, this.#assistantMessageId);
+    this.#progressText = "";
+    this.#progressItemId = null;
+    if (!progressText) return;
+    this.#lastFlushedMessageId = this.#assistantMessageId;
+    this.#progressSegmentCount += 1;
+    this.#emit(
+      "item.completed",
+      {
+        kind: "agentMessage",
+        channel: "progress",
+        providerPhase: "commentary",
+        text: progressText,
+      },
+      { turnId, itemId },
+    );
   }
 
   #mapRuntimeEvent(
@@ -1764,19 +1877,32 @@ class CodexAcpxSession implements HarnessSession {
         if (kimiClears && this.#assistantText) {
           kimiCommentary = { text: this.#assistantText, itemId: this.#assistantItemId(turnId, this.#assistantMessageId) };
         }
-        if (piBoundaryClearsFinal(event) || kimiClears) this.#assistantText = "";
+        if (kimiClears) {
+          this.#assistantText = "";
+          this.#progressText = "";
+          this.#progressItemId = null;
+        } else if (piBoundaryClearsFinal(event)) {
+          this.#flushProgress(turnId);
+          this.#assistantText = "";
+        }
         if (messageId && this.#assistantMessageId && messageId !== this.#assistantMessageId) {
           if (this.#agent === "copilot" && this.#assistantText) {
-            this.#emit("item.completed", { kind: "agentMessage", channel: "commentary", text: this.#assistantText },
+            this.#emit("item.completed", { kind: "agentMessage", channel: "progress", providerPhase: "commentary", text: this.#assistantText },
               { turnId, itemId: this.#assistantItemId(turnId, this.#assistantMessageId) });
           }
           this.#assistantText = "";
+          this.#progressText = "";
+          this.#progressItemId = null;
         }
         if (messageId) this.#assistantMessageId = messageId;
         this.#assistantText = boundedText(
           `${this.#assistantText}${output}`,
           256 * 1024,
         );
+        if (output && this.#progressText.length < 256 * 1024) {
+          this.#progressText = boundedText(`${this.#progressText}${output}`, 256 * 1024);
+          this.#progressItemId = this.#assistantItemId(turnId, messageId);
+        }
       }
       this.#emit(
         "item.delta",
@@ -1792,8 +1918,14 @@ class CodexAcpxSession implements HarnessSession {
             : this.#assistantItemId(turnId, messageId),
         },
       );
-      if (kimiCommentary) this.#emit("item.completed", { kind: "agentMessage", channel: "commentary", text: kimiCommentary.text },
+      if (kimiCommentary) this.#emit("item.completed", { kind: "agentMessage", channel: "progress", providerPhase: "commentary", text: kimiCommentary.text },
         { turnId, itemId: kimiCommentary.itemId });
+    }
+    if (
+      event.type === "tool_call" &&
+      (event as { paperclipSuppressToolExecution?: unknown }).paperclipSuppressToolExecution !== true
+    ) {
+      this.#flushProgress(turnId);
     }
     if (event.type === "status" && event.tag === "usage_update") {
       this.#usage = boundedRecord({

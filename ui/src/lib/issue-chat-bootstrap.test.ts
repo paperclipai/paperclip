@@ -11,11 +11,13 @@ import {
   loadIssueChatBootstraps,
   readFromIssueChatBootstrap,
   resetIssueChatBootstrapsForTest,
+  resolveCanonicalIssueId,
   startIssueChatBootstrap,
   type ChatBootstrapItem,
 } from "./issue-chat-bootstrap";
 import { queryKeys } from "./queryKeys";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "./issueChatBootstrapCache";
+import { recentIssueActivityQueryKey } from "./issue-chat-history-queries";
 
 const chatBootstrap = vi.hoisted(() => vi.fn());
 vi.mock("@/api/issues", () => ({ issuesApi: { chatBootstrap } }));
@@ -207,6 +209,39 @@ describe("startIssueChatBootstrap", () => {
     expect(read).toHaveBeenCalledOnce();
   });
 
+  it("opens a task on its own request instead of waiting for a slow preload of ten tasks", async () => {
+    // Recents' preload of ten tasks is still loading (each task costs the server time).
+    let answerBatch!: (value: unknown) => void;
+    chatBootstrap.mockImplementationOnce(() => new Promise((resolve) => { answerBatch = resolve; }));
+    const batchRefs = Array.from({ length: 10 }, (_, index) => ({ id: idFor(index + 1), identifier: `ABC-${index + 1}` }));
+    void loadIssueChatBootstraps(client, "company-1", batchRefs);
+    await Promise.resolve();
+    // The person opens one of them: the page reads by identifier, a later read by id.
+    startIssueChatBootstrap(client, "company-1", "ABC-4");
+    const ownRead = vi.fn();
+    const byIdentifier = readFromIssueChatBootstrap(client, ["unread", "ABC-4"], "ABC-4", (bootstrap) => bootstrap.recentActivity, ownRead);
+    const byId = readFromIssueChatBootstrap(client, ["unread", idFor(4)], idFor(4), (bootstrap) => bootstrap.issue.identifier, ownRead);
+    await expect(byIdentifier).resolves.toEqual([{ id: "event-4" }]);
+    await expect(byId).resolves.toBe("ABC-4");
+    expect(ownRead).not.toHaveBeenCalled();
+    expect(requestedRefs()).toEqual([batchRefs.map((task) => task.id).join(","), "ABC-4"]);
+    // The preload's later answer seeds the other tasks and does not replace the newer read.
+    answerBatch({ items: batchRefs.map((task) => item(task.id, { recentActivity: [{ id: "stale" }] as never })) });
+    await vi.waitFor(() => expect(client.getQueryData([...queryKeys.issues.detail("ABC-5"), "core"])).toMatchObject({ identifier: "ABC-5" }));
+    expect(client.getQueryData(recentIssueActivityQueryKey("ABC-4"))).toEqual([{ id: "event-4" }]);
+  });
+
+  it("still shares a loading request that was made for this task alone", async () => {
+    let answer!: (value: unknown) => void;
+    chatBootstrap.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    startIssueChatBootstrap(client, "company-1", "ABC-7");
+    await Promise.resolve();
+    startIssueChatBootstrap(client, "company-1", "ABC-7");
+    answer(respondWith(["ABC-7"]));
+    await expect(readFromIssueChatBootstrap(client, ["unread", "ABC-7"], "ABC-7", (bootstrap) => bootstrap.issue.identifier, vi.fn())).resolves.toBe("ABC-7");
+    expect(requestedRefs()).toEqual(["ABC-7"]);
+  });
+
   it("ignores an early fetch for another task and loads this one through the company endpoint", async () => {
     (window as unknown as Record<string, unknown>)[EARLY_CHAT_BOOTSTRAP_GLOBAL] = { ref: "ABC-1", promise: Promise.resolve(item("ABC-1")) };
     startIssueChatBootstrap(client, "company-1", "ABC-2");
@@ -241,6 +276,64 @@ describe("background preloads", () => {
     const read = vi.fn().mockResolvedValue([{ id: "new" }]);
     await expect(readFromIssueChatBootstrap(client, key, "ABC-4", (bootstrap) => bootstrap.interactions, read)).resolves.toEqual([{ id: "new" }]);
     expect(read).toHaveBeenCalledOnce();
+  });
+
+  it("serializes concurrent background warmups and skips tasks warmed under another alias", async () => {
+    let concurrent = 0;
+    let maxConcurrent = 0;
+    let releaseFirst!: () => void;
+    chatBootstrap.mockImplementationOnce(async (_companyId: string, refs: string[]) => {
+      maxConcurrent = Math.max(maxConcurrent, ++concurrent);
+      await new Promise<void>((resolve) => { releaseFirst = resolve; });
+      concurrent--;
+      return respondWith(refs);
+    }).mockImplementation(async (_companyId: string, refs: string[]) => {
+      maxConcurrent = Math.max(maxConcurrent, ++concurrent);
+      await Promise.resolve();
+      concurrent--;
+      return respondWith(refs);
+    });
+
+    const first = loadIssueChatBootstraps(client, "company-1", ["ABC-1", "ABC-2"], { background: true });
+    await Promise.resolve();
+    // Second caller asks by UUID only for ABC-1 plus a cold task ABC-3 while the first is in flight.
+    const second = loadIssueChatBootstraps(client, "company-1", [
+      { id: idFor(1), identifier: null },
+      { id: idFor(3), identifier: "ABC-3" },
+    ], { background: true });
+    await Promise.resolve();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    releaseFirst();
+    await Promise.all([first, second]);
+    expect(maxConcurrent).toBe(1);
+    expect(requestedRefs()).toEqual(["ABC-1,ABC-2", idFor(3)]);
+  });
+
+  it("lets a foreground open bypass an in-flight background warmup immediately", async () => {
+    let releaseBackground!: () => void;
+    chatBootstrap.mockImplementationOnce(async (_companyId: string, refs: string[]) => {
+      await new Promise<void>((resolve) => { releaseBackground = resolve; });
+      return respondWith(refs);
+    });
+
+    const bg = loadIssueChatBootstraps(client, "company-1", ["ABC-1", "ABC-2"], { background: true });
+    await Promise.resolve();
+    const fg = startIssueChatBootstrap(client, "company-1", "ABC-9");
+    await fg;
+    expect(requestedRefs()).toEqual(["ABC-1,ABC-2", "ABC-9"]);
+    releaseBackground();
+    await bg;
+  });
+
+  it("deduplicates mixed identifier and id+identifier aliases within one call", async () => {
+    await loadIssueChatBootstraps(client, "company-1", [
+      "ABC-4",
+      { id: idFor(4), identifier: "ABC-4" },
+      { id: idFor(5), identifier: "ABC-5" },
+      "ABC-5",
+    ], { background: true });
+    expect(requestedRefs()).toEqual([`ABC-4,${idFor(5)}`]);
   });
 });
 
@@ -384,5 +477,316 @@ describe("safeguards", () => {
     await Promise.resolve();
     // Only ABC-2 remains, under its identifier and its id.
     expect(issueChatBootstrapEntryCountForTest()).toBe(2);
+  });
+});
+
+describe("readFromIssueChatBootstrap in-flight fallback coalescing", () => {
+  it("coalesces 4 simultaneous live-runs reads across identifier and UUID aliases into 1 fetch", async () => {
+    const issueUuid = idFor(123);
+    client.setQueryData(queryKeys.issues.detail(issueUuid), {
+      id: issueUuid,
+      identifier: "ABC-123",
+      companyId: "company-1",
+    });
+
+    let resolveRead!: (value: Array<{ id: string }>) => void;
+    const read = vi.fn(() => new Promise<Array<{ id: string }>>((resolve) => { resolveRead = resolve; }));
+
+    const p1 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns("ABC-123"), "ABC-123", (b) => b.liveRuns as unknown as Array<{ id: string }>, read);
+    const p2 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns(issueUuid), issueUuid, (b) => b.liveRuns as unknown as Array<{ id: string }>, read);
+    const p3 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns("abc-123"), "abc-123", (b) => b.liveRuns as unknown as Array<{ id: string }>, read);
+    const p4 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns(issueUuid), issueUuid, (b) => b.liveRuns as unknown as Array<{ id: string }>, read);
+
+    expect(read).toHaveBeenCalledTimes(1);
+    const payload = [{ id: "run-123" }];
+    resolveRead(payload);
+
+    await expect(Promise.all([p1, p2, p3, p4])).resolves.toEqual([payload, payload, payload, payload]);
+  });
+
+  it("rejects an aborted subscriber immediately without aborting the shared fetch until all subscribers abort", async () => {
+    const issueUuid = idFor(124);
+    client.setQueryData(queryKeys.issues.detail("ABC-124"), {
+      id: issueUuid,
+      identifier: "ABC-124",
+      companyId: "company-1",
+    });
+
+    let sharedSignal: AbortSignal | undefined;
+    let resolveRead!: (value: Array<{ id: string }>) => void;
+    const read = vi.fn((options?: { signal?: AbortSignal }) => {
+      sharedSignal = options?.signal;
+      return new Promise<Array<{ id: string }>>((resolve, reject) => {
+        resolveRead = resolve;
+        options?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+        }, { once: true });
+      });
+    });
+
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const c3 = new AbortController();
+
+    const p1 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns("ABC-124"), "ABC-124", (b) => b.liveRuns as unknown as Array<{ id: string }>, read, { signal: c1.signal });
+    const p2 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns(issueUuid), issueUuid, (b) => b.liveRuns as unknown as Array<{ id: string }>, read, { signal: c2.signal });
+    const p3 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns("ABC-124"), "ABC-124", (b) => b.liveRuns as unknown as Array<{ id: string }>, read, { signal: c3.signal });
+
+    expect(read).toHaveBeenCalledTimes(1);
+    c1.abort();
+    await expect(p1).rejects.toMatchObject({ name: "AbortError" });
+    expect(sharedSignal?.aborted).toBe(false);
+
+    const payload = [{ id: "run-124" }];
+    resolveRead(payload);
+    await expect(Promise.all([p2, p3])).resolves.toEqual([payload, payload]);
+
+    // When every active subscriber aborts, the shared fetch aborts too.
+    const c4 = new AbortController();
+    const c5 = new AbortController();
+    const p4 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns("ABC-124"), "ABC-124", (b) => b.liveRuns as unknown as Array<{ id: string }>, read, { signal: c4.signal });
+    const p5 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns(issueUuid), issueUuid, (b) => b.liveRuns as unknown as Array<{ id: string }>, read, { signal: c5.signal });
+    expect(read).toHaveBeenCalledTimes(2);
+    c4.abort();
+    await expect(p4).rejects.toMatchObject({ name: "AbortError" });
+    expect(sharedSignal?.aborted).toBe(false);
+    c5.abort();
+    await expect(p5).rejects.toMatchObject({ name: "AbortError" });
+    expect(sharedSignal?.aborted).toBe(true);
+  });
+
+  it("coalesces concurrent refreshes even when cached data already exists and starts fresh after settlement", async () => {
+    const issueUuid = idFor(125);
+    client.setQueryData(queryKeys.issues.detail(issueUuid), {
+      id: issueUuid,
+      identifier: "ABC-125",
+      companyId: "company-1",
+    });
+    client.setQueryData(queryKeys.issues.liveRuns("ABC-125"), []);
+    client.setQueryData(queryKeys.issues.liveRuns(issueUuid), []);
+
+    let resolveFirst!: (value: Array<{ id: string }>) => void;
+    const read = vi.fn()
+      .mockImplementationOnce(() => new Promise<Array<{ id: string }>>((resolve) => { resolveFirst = resolve; }))
+      .mockResolvedValueOnce([{ id: "run-125-next" }]);
+
+    const p1 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns("ABC-125"), "ABC-125", (b) => b.liveRuns as unknown as Array<{ id: string }>, read);
+    const p2 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns(issueUuid), issueUuid, (b) => b.liveRuns as unknown as Array<{ id: string }>, read);
+    expect(read).toHaveBeenCalledTimes(1);
+    resolveFirst([{ id: "run-125" }]);
+    await expect(Promise.all([p1, p2])).resolves.toEqual([[{ id: "run-125" }], [{ id: "run-125" }]]);
+
+    // After settlement, a subsequent refresh fetches fresh data.
+    await expect(
+      readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns("ABC-125"), "ABC-125", (b) => b.liveRuns as unknown as Array<{ id: string }>, read),
+    ).resolves.toEqual([{ id: "run-125-next" }]);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not coalesce receipt-sensitive slices like comment-inputs or work-products", async () => {
+    let resolveFirst!: (value: Array<{ id: string }>) => void;
+    const readFirst = vi.fn(() => new Promise<Array<{ id: string }>>((resolve) => { resolveFirst = resolve; }));
+    const readFresh = vi.fn().mockResolvedValue([{ id: "post-steer-fact" }]);
+
+    const commentInputsKey = ["issues", "comment-inputs", "ABC-126", "batch", ["c-1"]] as const;
+    const p1 = readFromIssueChatBootstrap(client, commentInputsKey, "ABC-126", (b) => b.commentInputFacts as unknown as Array<{ id: string }>, readFirst);
+    const p2 = readFromIssueChatBootstrap(client, commentInputsKey, "ABC-126", (b) => b.commentInputFacts as unknown as Array<{ id: string }>, readFresh);
+
+    expect(readFirst).toHaveBeenCalledTimes(1);
+    expect(readFresh).toHaveBeenCalledTimes(1);
+    await expect(p2).resolves.toEqual([{ id: "post-steer-fact" }]);
+    resolveFirst([{ id: "pre-steer-fact" }]);
+    await expect(p1).resolves.toEqual([{ id: "pre-steer-fact" }]);
+  });
+
+  it("recovers an active subscriber if a peer caller with a closure-bound signal aborts", async () => {
+    const issueUuid = idFor(127);
+    client.setQueryData(queryKeys.issues.detail(issueUuid), {
+      id: issueUuid,
+      identifier: "ABC-127",
+      companyId: "company-1",
+    });
+
+    const peerController = new AbortController();
+    const peerRead = vi.fn(() => new Promise<Array<{ id: string }>>((_resolve, reject) => {
+      peerController.signal.addEventListener("abort", () => {
+        reject(new DOMException("The operation was aborted.", "AbortError"));
+      }, { once: true });
+    }));
+    const activeRead = vi.fn().mockResolvedValue([{ id: "run-127" }]);
+    const activeController = new AbortController();
+
+    const pPeer = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns(issueUuid), issueUuid, (b) => b.liveRuns as unknown as Array<{ id: string }>, peerRead);
+    const pActive = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns("ABC-127"), "ABC-127", (b) => b.liveRuns as unknown as Array<{ id: string }>, activeRead, { signal: activeController.signal });
+
+    expect(peerRead).toHaveBeenCalledTimes(1);
+    expect(activeRead).not.toHaveBeenCalled();
+
+    peerController.abort();
+    await expect(pPeer).rejects.toMatchObject({ name: "AbortError" });
+    await expect(pActive).resolves.toEqual([{ id: "run-127" }]);
+    expect(activeRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects promptly when aborted while waiting on an in-flight bootstrap", async () => {
+    chatBootstrap.mockImplementationOnce(() => new Promise(() => {}));
+    void loadIssueChatBootstraps(client, "company-1", ["ABC-128"]);
+    await Promise.resolve();
+
+    const controller = new AbortController();
+    const ownRead = vi.fn();
+    const pending = readFromIssueChatBootstrap(
+      client,
+      queryKeys.issues.liveRuns("ABC-128"),
+      "ABC-128",
+      (b) => b.liveRuns,
+      ownRead,
+      { signal: controller.signal },
+    );
+
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(ownRead).not.toHaveBeenCalled();
+  });
+
+  it("coalesces concurrent live-runs and active-run fallback reads across UUID and identifier aliases from agent-chat and agent-chats caches before issues.detail is seeded", async () => {
+    const detailUuid = idFor(129);
+    client.setQueryData(queryKeys.agentChats.detail("company-1", "user-1", "agent-a"), {
+      id: detailUuid,
+      identifier: "ABC-129",
+      companyId: "company-1",
+    });
+
+    let resolveLiveRuns!: (value: Array<{ id: string }>) => void;
+    const readLiveRuns = vi.fn(
+      () => new Promise<Array<{ id: string }>>((resolve) => { resolveLiveRuns = resolve; }),
+    );
+    const p1 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns("ABC-129"), "ABC-129", (b) => b.liveRuns as unknown as Array<{ id: string }>, readLiveRuns);
+    const p2 = readFromIssueChatBootstrap(client, queryKeys.issues.liveRuns(detailUuid), detailUuid, (b) => b.liveRuns as unknown as Array<{ id: string }>, readLiveRuns);
+    expect(readLiveRuns).toHaveBeenCalledTimes(1);
+    resolveLiveRuns([{ id: "run-129" }]);
+    await expect(Promise.all([p1, p2])).resolves.toEqual([[{ id: "run-129" }], [{ id: "run-129" }]]);
+
+    const listUuid = idFor(130);
+    client.setQueryData(queryKeys.agentChats.list("company-1", "user-1"), [
+      { id: listUuid, identifier: "ABC-130", companyId: "company-1" },
+    ]);
+
+    let resolveActiveRun!: (value: { id: string } | null) => void;
+    const readActiveRun = vi.fn(
+      () => new Promise<{ id: string } | null>((resolve) => { resolveActiveRun = resolve; }),
+    );
+    const p3 = readFromIssueChatBootstrap(client, queryKeys.issues.activeRun("ABC-130"), "ABC-130", (b) => b.activeRun as unknown as { id: string } | null, readActiveRun);
+    const p4 = readFromIssueChatBootstrap(client, queryKeys.issues.activeRun(listUuid), listUuid, (b) => b.activeRun as unknown as { id: string } | null, readActiveRun);
+    expect(readActiveRun).toHaveBeenCalledTimes(1);
+    resolveActiveRun({ id: "run-130" });
+    await expect(Promise.all([p3, p4])).resolves.toEqual([{ id: "run-130" }, { id: "run-130" }]);
+  });
+
+  it("shares an in-flight chat-bootstrap across UUID and identifier aliases via agent-chats cache and keeps repeated lookups O(1) across large query caches", async () => {
+    const DETAIL_COUNT = 300;
+    const AGENT_CHAT_COUNT = 50;
+    const CHAT_COUNT = 300;
+    let propertyReads = 0;
+    const maxReads = (DETAIL_COUNT + AGENT_CHAT_COUNT + CHAT_COUNT) * 6;
+    const wrap = <T extends object>(base: T): T =>
+      new Proxy(base, {
+        get(target, prop, receiver) {
+          if (typeof prop === "string" && ++propertyReads > maxReads) {
+            throw new Error(`alias lookup exceeded linear budget (${propertyReads} > ${maxReads})`);
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+
+    // Seed a realistically large query cache across issues.detail, agent-chat, and agent-chats.
+    for (let index = 0; index < DETAIL_COUNT; index += 1) {
+      const uuid = idFor(1000 + index);
+      client.setQueryData(
+        queryKeys.issues.detail(uuid),
+        wrap({ id: uuid, identifier: `TASK-${1000 + index}`, companyId: "company-1" }),
+      );
+    }
+    for (let index = 0; index < AGENT_CHAT_COUNT; index += 1) {
+      const uuid = idFor(2000 + index);
+      client.setQueryData(
+        queryKeys.agentChats.detail("company-1", "user-1", `agent-detail-${index}`),
+        wrap({ id: uuid, identifier: `CHAT-${2000 + index}`, companyId: "company-1" }),
+      );
+    }
+    const chats = Array.from({ length: CHAT_COUNT }, (_, index) =>
+      wrap({
+        id: idFor(200 + index),
+        identifier: `ABC-${200 + index}`,
+        companyId: "company-1",
+      }),
+    );
+    client.setQueryData(queryKeys.agentChats.list("company-1", "user-1"), chats);
+
+    const getQueriesDataSpy = vi.spyOn(client, "getQueriesData");
+    const getAllSpy = vi.spyOn(client.getQueryCache(), "getAll");
+
+    let resolveBootstrap!: (value: { items: ChatBootstrapItem[] }) => void;
+    chatBootstrap.mockImplementationOnce(
+      () => new Promise<{ items: ChatBootstrapItem[] }>((resolve) => { resolveBootstrap = resolve; }),
+    );
+
+    const targetUuid = idFor(450);
+    const targetIdentifier = "ABC-450";
+    void startIssueChatBootstrap(client, "company-1", targetUuid);
+    void startIssueChatBootstrap(client, "company-1", targetIdentifier);
+    await Promise.resolve();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    const fallbackRead = vi.fn().mockResolvedValue([{ id: "fallback" }]);
+    const liveRunsPromise = readFromIssueChatBootstrap(
+      client,
+      queryKeys.issues.liveRuns(targetIdentifier),
+      targetIdentifier,
+      (b) => b.liveRuns as unknown as Array<{ id: string }>,
+      fallbackRead,
+    );
+
+    // Repeated lookups against the large cache must stay strictly O(1):
+    // 0 getQueriesData scans, 0 additional getAll scans, and 0 extra property reads.
+    const readsAfterIndex = propertyReads;
+    const getAllCallsAfterIndex = getAllSpy.mock.calls.length;
+    for (let i = 0; i < 50; i += 1) {
+      void startIssueChatBootstrap(client, "company-1", targetIdentifier);
+    }
+    expect(getQueriesDataSpy).not.toHaveBeenCalled();
+    expect(getAllSpy.mock.calls.length).toBe(getAllCallsAfterIndex);
+    expect(propertyReads).toBe(readsAfterIndex);
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    resolveBootstrap({
+      items: [item(targetUuid, { liveRuns: [{ id: "boot-run-450" }] as never })],
+    });
+    await expect(liveRunsPromise).resolves.toEqual([{ id: "boot-run-450" }]);
+    expect(fallbackRead).not.toHaveBeenCalled();
+  });
+
+  it("evicts indexed aliases when their last owning query is removed even while unrelated queries remain cached", () => {
+    const uuid = idFor(901);
+    const identifier = "EVICT-901";
+    client.setQueryData(queryKeys.auth.session, { user: { id: "user-1" } });
+    client.setQueryData(queryKeys.agentChats.detail("company-1", "user-1", "agent-evict"), {
+      id: uuid,
+      identifier,
+      companyId: "company-1",
+    });
+    client.setQueryData(queryKeys.agentChats.list("company-1", "user-1"), [
+      { id: uuid, identifier, companyId: "company-1" },
+    ]);
+
+    expect(resolveCanonicalIssueId(client, identifier)).toBe(uuid);
+
+    // Removing one owner keeps the alias alive while the other owner remains.
+    client.removeQueries({ queryKey: queryKeys.agentChats.detail("company-1", "user-1", "agent-evict"), exact: true });
+    expect(resolveCanonicalIssueId(client, identifier)).toBe(uuid);
+
+    // Removing the last owner evicts the alias even though auth.session is still in cache.
+    client.removeQueries({ queryKey: queryKeys.agentChats.list("company-1", "user-1"), exact: true });
+    expect(resolveCanonicalIssueId(client, identifier)).toBe(identifier);
   });
 });

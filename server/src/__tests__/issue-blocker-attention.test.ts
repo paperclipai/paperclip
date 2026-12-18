@@ -9,11 +9,13 @@ import {
   companies,
   createDb,
   applyPendingMigrations,
+  executionWorkspaces,
   heartbeatRuns,
   issueApprovals,
   issueRelations,
   issueThreadInteractions,
   issues,
+  workspaceOperations,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -145,6 +147,21 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     });
   }
 
+  async function pendingInteraction(input: {
+    companyId: string;
+    issueId: string;
+    continuationPolicy?: string;
+  }) {
+    await db.insert(issueThreadInteractions).values({
+      companyId: input.companyId,
+      issueId: input.issueId,
+      kind: "request_confirmation",
+      status: "pending",
+      continuationPolicy: input.continuationPolicy ?? "wake_assignee",
+      payload: { version: 1, prompt: "Proceed?" },
+    });
+  }
+
   async function activeRun(input: {
     companyId: string;
     agentId: string;
@@ -194,6 +211,132 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     });
   });
 
+  it("classifies a blocked parent as covered when its child's wake already created a queued run that has not started", async () => {
+    const { companyId, agentId } = await createCompany("PBQ");
+    const parentId = await insertIssue({ companyId, identifier: "PBQ-1", title: "Parent", status: "blocked" });
+    const childId = await insertIssue({
+      companyId,
+      identifier: "PBQ-2",
+      title: "Queued child",
+      status: "todo",
+      parentId,
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: childId, blockedIssueId: parentId });
+    const runId = await activeRun({ companyId, agentId, issueId: childId, status: "queued", current: false });
+    await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "assignment",
+      status: "queued",
+      runId,
+      payload: { issueId: childId },
+    });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "covered",
+      reason: "active_child",
+      coveredBlockerCount: 1,
+      attentionBlockerCount: 0,
+    });
+  });
+
+  it("classifies a blocked parent whose children are all done as covered while its own children-completed run is queued", async () => {
+    const { companyId, agentId } = await createCompany("PBS");
+    const parentId = await insertIssue({
+      companyId,
+      identifier: "PBS-1",
+      title: "Parent",
+      status: "blocked",
+      assigneeAgentId: agentId,
+    });
+    for (const identifier of ["PBS-2", "PBS-3"]) {
+      const childId = await insertIssue({
+        companyId,
+        identifier,
+        title: `Done child ${identifier}`,
+        status: "done",
+        parentId,
+        assigneeAgentId: agentId,
+      });
+      await block({ companyId, blockerIssueId: childId, blockedIssueId: parentId });
+    }
+    await activeRun({ companyId, agentId, issueId: parentId, status: "queued" });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "covered",
+      reason: null,
+      unresolvedBlockerCount: 0,
+      attentionBlockerCount: 0,
+      blockingTreeLive: true,
+      terminalBlockerIssueId: null,
+    });
+  });
+
+  it("keeps a blocked issue with no unresolved blockers and no active run as needs_attention", async () => {
+    const { companyId, agentId } = await createCompany("PBN");
+    const parentId = await insertIssue({
+      companyId,
+      identifier: "PBN-1",
+      title: "Parent",
+      status: "blocked",
+      assigneeAgentId: agentId,
+    });
+    const childId = await insertIssue({
+      companyId,
+      identifier: "PBN-2",
+      title: "Done child",
+      status: "done",
+      parentId,
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: childId, blockedIssueId: parentId });
+    await activeRun({ companyId, agentId, issueId: parentId, status: "succeeded" });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "needs_attention",
+      reason: "attention_required",
+      terminalBlockerIssueId: parentId,
+    });
+  });
+
+  it("does not cover a blocked parent through a wake whose created run already finished", async () => {
+    const { companyId, agentId } = await createCompany("PBF");
+    const parentId = await insertIssue({ companyId, identifier: "PBF-1", title: "Parent", status: "blocked" });
+    const childId = await insertIssue({
+      companyId,
+      identifier: "PBF-2",
+      title: "Finished child run",
+      status: "todo",
+      parentId,
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: childId, blockedIssueId: parentId });
+    const runId = await activeRun({ companyId, agentId, issueId: childId, status: "failed", current: false });
+    await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "assignment",
+      status: "queued",
+      runId,
+      payload: { issueId: childId },
+    });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "needs_attention",
+      coveredBlockerCount: 0,
+      attentionBlockerCount: 1,
+    });
+  });
+
   it("classifies an assigned backlog blocker leaf without a waiting path as attention-needed", async () => {
     const { companyId, agentId } = await createCompany("PBB");
     const parentId = await insertIssue({ companyId, identifier: "PBB-1", title: "Parent", status: "blocked" });
@@ -240,6 +383,105 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       coveredBlockerCount: 1,
       attentionBlockerCount: 0,
       sampleBlockerIdentifier: "PBU-2",
+    });
+  });
+
+  it("does not treat a pending interaction as a covered path when its host has no assignee", async () => {
+    const { companyId } = await createCompany("PBI");
+    const parentId = await insertIssue({ companyId, identifier: "PBI-1", title: "Parent", status: "blocked" });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "PBI-2",
+      title: "Assignee-less blocker with a pending interaction",
+      status: "todo",
+    });
+    await block({ companyId, blockerIssueId: blockerId, blockedIssueId: parentId });
+    await pendingInteraction({ companyId, issueId: blockerId });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "needs_attention",
+      reason: "attention_required",
+      unresolvedBlockerCount: 1,
+      coveredBlockerCount: 0,
+      attentionBlockerCount: 1,
+      sampleBlockerIdentifier: "PBI-2",
+    });
+  });
+
+  it("treats a pending interaction on an assigned, open blocker as a covered waiting path", async () => {
+    const { companyId, agentId } = await createCompany("PBW");
+    const parentId = await insertIssue({ companyId, identifier: "PBW-1", title: "Parent", status: "blocked" });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "PBW-2",
+      title: "Assigned blocker with a pending interaction",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: blockerId, blockedIssueId: parentId });
+    await pendingInteraction({ companyId, issueId: blockerId });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "covered",
+      reason: "active_dependency",
+      unresolvedBlockerCount: 1,
+      coveredBlockerCount: 1,
+      attentionBlockerCount: 0,
+      sampleBlockerIdentifier: "PBW-2",
+    });
+  });
+
+  it("does not treat a pending interaction as a covered path when its continuation policy cannot wake anyone", async () => {
+    const { companyId, agentId } = await createCompany("PBN");
+    const parentId = await insertIssue({ companyId, identifier: "PBN-1", title: "Parent", status: "blocked" });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "PBN-2",
+      title: "Assigned blocker with a non-waking pending interaction",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: blockerId, blockedIssueId: parentId });
+    await pendingInteraction({ companyId, issueId: blockerId, continuationPolicy: "none" });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "needs_attention",
+      reason: "attention_required",
+      unresolvedBlockerCount: 1,
+      coveredBlockerCount: 0,
+      attentionBlockerCount: 1,
+      sampleBlockerIdentifier: "PBN-2",
+    });
+  });
+
+  it("treats a pending interaction with continuation policy wake_assignee_on_accept as a covered waiting path", async () => {
+    const { companyId, agentId } = await createCompany("PBA2");
+    const parentId = await insertIssue({ companyId, identifier: "PBA2-1", title: "Parent", status: "blocked" });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "PBA2-2",
+      title: "Assigned blocker with a wake_assignee_on_accept interaction",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: blockerId, blockedIssueId: parentId });
+    await pendingInteraction({ companyId, issueId: blockerId, continuationPolicy: "wake_assignee_on_accept" });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "covered",
+      reason: "active_dependency",
+      unresolvedBlockerCount: 1,
+      coveredBlockerCount: 1,
+      attentionBlockerCount: 0,
+      sampleBlockerIdentifier: "PBA2-2",
     });
   });
 
@@ -318,6 +560,50 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       attentionBlockerCount: 0,
     });
     expect(parent?.blockerAttention?.sampleBlockerIdentifier).not.toBe("PBD-4");
+  });
+
+  it("flags a blocked issue that has no blocker edges at all", async () => {
+    const { companyId, agentId } = await createCompany("PBE");
+    const issueId = await insertIssue({
+      companyId,
+      identifier: "PBE-1",
+      title: "Blocked in prose only",
+      status: "blocked",
+      assigneeAgentId: agentId,
+      description: "Waiting on the vendor, no first-class blocker recorded.",
+    });
+
+    const issue = (await svc.list(companyId, { status: "blocked" })).find((row) => row.id === issueId);
+
+    expect(issue?.blockerAttention).toMatchObject({
+      state: "needs_attention",
+      reason: "attention_required",
+      unresolvedBlockerCount: 0,
+      coveredBlockerCount: 0,
+      stalledBlockerCount: 0,
+      attentionBlockerCount: 0,
+    });
+  });
+
+  it("keeps a blocked parent attention-needed when its only child was cancelled", async () => {
+    const { companyId, agentId } = await createCompany("PBF");
+    const parentId = await insertIssue({ companyId, identifier: "PBF-1", title: "Parent", status: "blocked" });
+    await insertIssue({
+      companyId,
+      identifier: "PBF-2",
+      title: "Cancelled child",
+      status: "cancelled",
+      parentId,
+      assigneeAgentId: agentId,
+    });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "needs_attention",
+      reason: "attention_required",
+      unresolvedBlockerCount: 0,
+    });
   });
 
   it("covers recursive blocker chains when the downstream leaf has active work", async () => {
@@ -758,6 +1044,33 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     await expect(svc.count(companyId, { attention: "blocked", q: "Public context" })).resolves.toBe(1);
   });
 
+  it("detects external_wait blockedInboxAttention on the normal issue list path", async () => {
+    const { companyId } = await createCompany("BIXN");
+    const issueId = await insertIssue({
+      companyId,
+      identifier: "BIXN-1",
+      title: "Blocked on vendor normal list",
+      status: "blocked",
+      description: [
+        "Waiting on external review.",
+        "external owner: Vendor Security Team",
+        "external action: Approve the staging certificate",
+      ].join("\n"),
+    });
+
+    const rows = await svc.list(companyId, { includeBlockedInboxAttention: true });
+    const issue = rows.find((row) => row.id === issueId);
+
+    expect(issue?.description).toContain("Waiting on external review.");
+    expect(issue?.blockedInboxAttention).toMatchObject({
+      state: "external_wait",
+      reason: "external_owner_action",
+      owner: { type: "external", label: null },
+      action: { label: "External owner action", detail: null },
+      redaction: { externalDetailsRedacted: true, secretFieldsOmitted: true },
+    });
+  });
+
   it("excludes healthy active blockers from blocked inbox attention", async () => {
     const { companyId, agentId } = await createCompany("BIB");
     const parentId = await insertIssue({ companyId, identifier: "BIB-1", title: "Blocked source", status: "blocked" });
@@ -1016,5 +1329,319 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     await expect(
       svc.count(companyId, { attention: "blocked", assigneeAgentId: "not-a-uuid" }),
     ).rejects.toThrow(/assigneeAgentId/i);
+  });
+
+  it("maintains in_review attention via taskId fallbacks and partial-index recovery issues", async () => {
+    const { companyId, agentId } = await createCompany("RVM");
+    const strandedSourceId = await insertIssue({
+      companyId, identifier: "RVM-1", title: "Stranded review", status: "in_review", assigneeAgentId: agentId,
+    });
+    const livenessSourceId = await insertIssue({
+      companyId, identifier: "RVM-2", title: "Liveness review", status: "in_review", assigneeAgentId: agentId,
+    });
+    const taskIdRunReviewId = await insertIssue({
+      companyId, identifier: "RVM-3", title: "TaskId active run review", status: "in_review", assigneeAgentId: agentId,
+    });
+    const taskIdWakeReviewId = await insertIssue({
+      companyId, identifier: "RVM-4", title: "TaskId queued wake review", status: "in_review", assigneeAgentId: agentId,
+    });
+    const unattendedReviewId = await insertIssue({
+      companyId, identifier: "RVM-5", title: "Unattended review", status: "in_review", assigneeAgentId: agentId,
+    });
+
+    await db.insert(issues).values([
+      {
+        companyId, identifier: "RVM-6", title: "Stranded recovery", status: "todo",
+        originKind: "stranded_issue_recovery", originId: strandedSourceId,
+      },
+      {
+        companyId, identifier: "RVM-7", title: "Liveness recovery", status: "in_progress",
+        originKind: "harness_liveness_escalation",
+        originId: buildIssueGraphLivenessIncidentKey({
+          companyId, issueId: livenessSourceId, state: "needs_review_attention",
+        }),
+      },
+    ]);
+    await db.insert(heartbeatRuns).values({
+      companyId, agentId, status: "running", contextSnapshot: { taskId: taskIdRunReviewId },
+    });
+    await db.insert(agentWakeupRequests).values({
+      companyId, agentId, source: "automation", status: "queued", payload: { taskId: taskIdWakeReviewId },
+    });
+
+    const rows = await svc.list(companyId, {
+      issueIds: [strandedSourceId, livenessSourceId, taskIdRunReviewId, taskIdWakeReviewId, unattendedReviewId],
+    }) as Array<Issue>;
+    const byId = new Map(rows.map((row) => [row.id, row]));
+
+    expect(byId.get(strandedSourceId)?.reviewAttention?.state).toBe("covered");
+    expect(byId.get(strandedSourceId)?.reviewAttention?.paths.some((p) => p.kind === "recovery")).toBe(true);
+    expect(byId.get(livenessSourceId)?.reviewAttention?.state).toBe("covered");
+    expect(byId.get(livenessSourceId)?.reviewAttention?.paths.some((p) => p.kind === "recovery")).toBe(true);
+    expect(byId.get(taskIdRunReviewId)?.reviewAttention?.state).toBe("covered");
+    expect(byId.get(taskIdRunReviewId)?.reviewAttention?.paths.some((p) => p.kind === "active_run")).toBe(true);
+    expect(byId.get(taskIdWakeReviewId)?.reviewAttention?.state).toBe("covered");
+    expect(byId.get(taskIdWakeReviewId)?.reviewAttention?.paths.some((p) => p.kind === "queued_wake")).toBe(true);
+    expect(byId.get(unattendedReviewId)?.reviewAttention?.state).toBe("stalled");
+  });
+
+  it("short-circuits Wave 2/3 when edgeCount === 0, skips workspace_operations when no done workspace blockers exist, and probes issues_active_liveness_recovery_incident_uq under force_generic_plan", async () => {
+    const { companyId, agentId } = await createCompany("BPF");
+    const standaloneBlockedId = await insertIssue({
+      companyId,
+      identifier: "BPF-1",
+      title: "Standalone blocked root",
+      status: "blocked",
+      assigneeAgentId: agentId,
+    });
+
+    const recordedQueries: Array<{ sql: string; params: unknown[] }> = [];
+    const origUnsafe = db.$client.unsafe;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      recordedQueries.push({
+        sql: typeof args[0] === "string" ? args[0] : "",
+        params: Array.isArray(args[1]) ? args[1] : [],
+      });
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    try {
+      const batch = await svc.listBlockerAttentionBatch(companyId, [
+        {
+          id: standaloneBlockedId,
+          companyId,
+          parentId: null,
+          identifier: "BPF-1",
+          title: "Standalone blocked root",
+          status: "blocked",
+          executionRunId: null,
+          assigneeAgentId: agentId,
+          assigneeUserId: null,
+        },
+      ]);
+      expect(batch.edgeCount).toBe(0);
+      expect(batch.attention.get(standaloneBlockedId)?.state).toBe("needs_attention");
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+
+    // With 0 edges and no preloaded facts: resolved in 1 single blocked-root pre-probe query (0 BFS/evidence round-trips, 0 workspace_operations!).
+    expect(recordedQueries.some((q) => q.sql.includes("workspace_operations"))).toBe(false);
+    expect(recordedQueries).toHaveLength(1);
+
+    // Now test with an open blocker and many historical closed liveness escalations:
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "BPF-2",
+      title: "Open blocker",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+    await db.insert(issueRelations).values({
+      companyId,
+      issueId: blockerId,
+      relatedIssueId: standaloneBlockedId,
+      type: "blocks",
+    });
+    await db.insert(issues).values(
+      Array.from({ length: 80 }, (_, idx) => ({
+        companyId,
+        identifier: `BPF-HIST-${idx}`,
+        title: `Closed escalation ${idx}`,
+        status: "done",
+        originKind: "harness_liveness_escalation",
+        originId: `closed-escalation-${idx}`,
+      })),
+    );
+    await db.$client.unsafe("VACUUM ANALYZE issues");
+
+    recordedQueries.length = 0;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      recordedQueries.push({
+        sql: typeof args[0] === "string" ? args[0] : "",
+        params: Array.isArray(args[1]) ? args[1] : [],
+      });
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    try {
+      await svc.listBlockerAttentionBatch(companyId, [
+        {
+          id: standaloneBlockedId,
+          companyId,
+          parentId: null,
+          identifier: "BPF-1",
+          title: "Standalone blocked root",
+          status: "blocked",
+          executionRunId: null,
+          assigneeAgentId: agentId,
+          assigneeUserId: null,
+        },
+      ]);
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+
+    expect(recordedQueries.some((q) => q.sql.includes("workspace_operations"))).toBe(false);
+    const recoveryQuery = recordedQueries.find((q) => q.sql.includes("harness_liveness_escalation"));
+    expect(recoveryQuery).toBeDefined();
+    const literal = (value: unknown) => `'${String(value).replaceAll("'", "''")}'`;
+    const genericRecoveryPlan = await db.$client.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL enable_seqscan = off");
+      await tx.unsafe("SET LOCAL plan_cache_mode = force_generic_plan");
+      await tx.unsafe(`PREPARE blocker_recovery_plan AS ${recoveryQuery!.sql}`);
+      const plan = await tx.unsafe(
+        `EXPLAIN (FORMAT JSON) EXECUTE blocker_recovery_plan(${recoveryQuery!.params.map(literal).join(", ")})`,
+      );
+      await tx.unsafe("DEALLOCATE blocker_recovery_plan");
+      return JSON.stringify(plan);
+    });
+    expect(genericRecoveryPlan).toContain("issues_active_liveness_recovery_incident_uq");
+
+    // Keyset paging over >500 completed workspace blockers finds a trailing unfinalized blocker
+    // and stops early once rowLimit unresolved blockers establish truncation:
+    const [workspace] = await db
+      .insert(executionWorkspaces)
+      .values({
+        companyId,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        name: "bpf-rollup-ws",
+      })
+      .returning();
+    const rollupRootId = await insertIssue({
+      companyId,
+      identifier: "BPF-ROLLUP",
+      title: "Rollup blocked root",
+      status: "blocked",
+      assigneeAgentId: agentId,
+    });
+    const insertedDoneBlockers = await db
+      .insert(issues)
+      .values(
+        Array.from({ length: 520 }, (_, idx) => ({
+          companyId,
+          identifier: `BPF-DONE-${idx}`,
+          title: `Completed workspace blocker ${idx}`,
+          status: "done",
+          executionWorkspaceId: workspace!.id,
+        })),
+      )
+      .returning({ id: issues.id });
+    await db.insert(issueRelations).values(
+      insertedDoneBlockers.map((blocker) => ({
+        companyId,
+        issueId: blocker.id,
+        relatedIssueId: rollupRootId,
+        type: "blocks" as const,
+      })),
+    );
+    const sortedDoneIds = insertedDoneBlockers.map((row) => row.id).sort();
+    const trailingDoneId = sortedDoneIds.at(-1)!;
+    const [prepRun] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId,
+        agentId,
+        issueId: trailingDoneId,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "succeeded",
+      })
+      .returning();
+    await db.insert(workspaceOperations).values({
+      companyId,
+      executionWorkspaceId: workspace!.id,
+      heartbeatRunId: prepRun!.id,
+      issueId: trailingDoneId,
+      phase: "workspace_prepare",
+      status: "succeeded",
+    });
+
+    // Finalize the shared workspace first so only explicit unfinalized operations remain pending,
+    // then add a newer unfinalized operation on trailingDoneId.
+    const baseTime = new Date("2026-06-01T00:00:00.000Z");
+    await db.insert(workspaceOperations).values([
+      {
+        companyId,
+        executionWorkspaceId: workspace!.id,
+        heartbeatRunId: prepRun!.id,
+        issueId: null,
+        phase: "workspace_finalize",
+        status: "succeeded",
+        startedAt: baseTime,
+        createdAt: baseTime,
+      },
+      {
+        companyId,
+        executionWorkspaceId: workspace!.id,
+        heartbeatRunId: prepRun!.id,
+        issueId: trailingDoneId,
+        phase: "workspace_prepare",
+        status: "succeeded",
+        startedAt: new Date(baseTime.getTime() + 10_000),
+        createdAt: new Date(baseTime.getTime() + 10_000),
+      },
+    ]);
+
+    const fillerRoots = Array.from({ length: 1995 }, (_, idx) => ({
+      id: randomUUID(),
+      companyId,
+      parentId: null,
+      identifier: `BPF-FILL-${idx}`,
+      title: `Filler ${idx}`,
+      status: "blocked",
+      executionRunId: null,
+      assigneeAgentId: null,
+      assigneeUserId: null,
+    }));
+    const rollupInput = [
+      {
+        id: rollupRootId,
+        companyId,
+        parentId: null,
+        identifier: "BPF-ROLLUP",
+        title: "Rollup blocked root",
+        status: "blocked",
+        executionRunId: null,
+        assigneeAgentId: agentId,
+        assigneeUserId: null,
+      },
+      ...fillerRoots,
+    ];
+    const trailingBatch = await svc.listBlockerAttentionBatch(companyId, rollupInput);
+    expect(trailingBatch.deferredRootIds.has(rollupRootId)).toBe(false);
+    expect(trailingBatch.attention.get(rollupRootId)?.pendingFinalizeBlockerIssueIds).toEqual([
+      trailingDoneId,
+    ]);
+
+    // When the first 6 sorted blockers (>= rowLimit = 5) have pending finalize, Stage 1 stops
+    // after the first 250-row finalize chunk without paging through the remaining completed rows.
+    await db.insert(workspaceOperations).values(
+      sortedDoneIds.slice(0, 6).map((issueId, idx) => ({
+        companyId,
+        executionWorkspaceId: workspace!.id,
+        heartbeatRunId: prepRun!.id,
+        issueId,
+        phase: "workspace_prepare",
+        status: "succeeded",
+        startedAt: new Date(baseTime.getTime() + 20_000 + idx),
+        createdAt: new Date(baseTime.getTime() + 20_000 + idx),
+      })),
+    );
+    recordedQueries.length = 0;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      recordedQueries.push({
+        sql: typeof args[0] === "string" ? args[0] : "",
+        params: Array.isArray(args[1]) ? args[1] : [],
+      });
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    try {
+      const earlyStopBatch = await svc.listBlockerAttentionBatch(companyId, rollupInput);
+      expect(earlyStopBatch.deferredRootIds.has(rollupRootId)).toBe(true);
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+    const workspaceOpQueries = recordedQueries.filter((q) => q.sql.includes("workspace_operations"));
+    expect(workspaceOpQueries).toHaveLength(1);
   });
 });

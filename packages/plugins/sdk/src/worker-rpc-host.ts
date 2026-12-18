@@ -1,9 +1,14 @@
 import { freshWorkspaceSchema } from "./workspace-provider.js";
 import { workspaceProviderBindingSchema } from "@paperclipai/shared";
-import { pluginWorkspaceParamsSchema, parseWorkspaceProviderResult } from "./workspace-provider.js";
+import { pluginWorkspaceParamsSchema, pluginWorkspacePrepareParamsSchema, parseWorkspacePrepareResult, parseWorkspaceProviderResult } from "./workspace-provider.js";
 import { environmentTaskOperationSchema, parseEnvironmentTaskResult, type PluginEnvironmentTaskParams } from "./environment-tasks.js";
 import type { AgentLifecycleRequest, AgentLifecycleResult } from "@paperclipai/shared";
-import type { AiConnectionRouterRequest, AiConnectionRouterResult } from "@paperclipai/shared";
+import type {
+  AiConnectionRouterRequest,
+  AiConnectionRouterResult,
+  AiProviderRevokeRequest,
+  AiProviderRuntimeRequest,
+} from "@paperclipai/shared";
 import { environmentCreationCleanupErrorData } from "./environment-creation-cleanup.js";
 import { environmentSyncErrorData, withEnvironmentSyncErrorCapture } from "./environment-sync-error.js";
 import { environmentRunnerIngressErrorData } from "./environment-runner-ingress-error.js";
@@ -50,7 +55,8 @@ import { createPluginIdleDrain } from "./idle-drain.js";
  * @see PLUGIN_SPEC.md §14 — SDK Surface
  */
 
-import type { ResourceLifecycleEvent } from "./types.js";
+import type { ResourceLifecycleEvent, ConnectorToolRunContext, ConnectorToolListConnection, ConnectorToolDescriptor } from "./types.js";
+import type { ListConnectorToolsParams, ListConnectorToolsResult } from "./protocol.js";
 import fs from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
@@ -61,6 +67,7 @@ import type {
   AskUserQuestionsInteraction,
   PaperclipPluginManifestV1,
   RequestCheckboxConfirmationInteraction,
+  RequestDecisionViewInteraction,
   RequestConfirmationInteraction,
   SuggestTasksInteraction,
 } from "@paperclipai/shared";
@@ -361,6 +368,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
   let configCompanyId: string | null = null;
   let databaseNamespace: string | null = null;
   const invocationContextStorage = new AsyncLocalStorage<PluginInvocationContext>();
+  const finishedInvocations = new WeakSet<PluginInvocationContext>();
   const canRecordSpans = () => Boolean(invocationContextStorage.getStore()?.traceparent)
     && (manifest?.capabilities.includes("environment.drivers.register") === true
       || manifest?.capabilities.includes("workspaces.manage") === true);
@@ -384,6 +392,11 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     fn: (params: unknown, runCtx: ToolRunContext) => Promise<ToolResult>;
   }>();
 
+  // Plugin connector handlers, keyed by `${appSlug}\u0000${toolName}` and appSlug.
+  const connectorToolHandlers = new Map<string, (params: unknown, runCtx: ConnectorToolRunContext) => Promise<ToolResult>>();
+  const connectorToolListers = new Map<string, (connection: ConnectorToolListConnection) => Promise<ConnectorToolDescriptor[]>>();
+  const connectorKey = (appSlug: string, toolName: string) => `${appSlug}\u0000${toolName}`;
+
   // Agent session event callbacks (populated by sendMessage, cleared by close)
   const sessionEventCallbacks = new Map<string, (event: AgentSessionEvent) => void>();
 
@@ -403,6 +416,22 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     if (!running) return;
     const serialized = serializeMessage(message as any);
     stdoutStream.write(serialized);
+  }
+
+  function liveInvocation(): PluginInvocationContext | undefined {
+    const invocation = invocationContextStorage.getStore();
+    return invocation && !finishedInvocations.has(invocation) ? invocation : undefined;
+  }
+
+  async function runInInvocationScope<T>(
+    invocation: PluginInvocationContext,
+    fn: () => T | Promise<T>,
+  ): Promise<T> {
+    try {
+      return await invocationContextStorage.run(invocation, fn);
+    } finally {
+      finishedInvocations.add(invocation);
+    }
   }
 
   /**
@@ -469,7 +498,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       });
 
       try {
-        const activeInvocation = invocationContextStorage.getStore();
+        const activeInvocation = liveInvocation();
         const request = {
           ...createRequest(method, params, id),
           ...(activeInvocation ? { paperclipInvocationId: activeInvocation.id } : {}),
@@ -488,7 +517,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
    */
   function notifyHost(method: string, params: unknown): void {
     try {
-      const activeInvocation = invocationContextStorage.getStore();
+      const activeInvocation = liveInvocation();
       sendMessage({
         ...createNotification(method, params),
         ...(activeInvocation ? { paperclipInvocationId: activeInvocation.id } : {}),
@@ -673,6 +702,12 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
             companyId: options.companyId,
             configPath: options.configPath,
           });
+        },
+      },
+
+      environmentTasks: {
+        async reportStartupStage(input): Promise<void> {
+          await callHost("environmentTasks.reportStartupStage", { taskId: input.taskId, stage: input.stage });
         },
       },
 
@@ -1060,6 +1095,23 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
             },
             authorAgentId: options?.authorAgentId,
           }) as Promise<RequestCheckboxConfirmationInteraction>;
+        },
+
+        async requestDecisionView(
+          issueId: string,
+          interaction,
+          companyId: string,
+          options?: { authorAgentId?: string },
+        ): Promise<RequestDecisionViewInteraction> {
+          return callHost("issues.createInteraction", {
+            issueId,
+            companyId,
+            interaction: {
+              ...interaction,
+              kind: "request_decision_view",
+            },
+            authorAgentId: options?.authorAgentId,
+          }) as Promise<RequestDecisionViewInteraction>;
         },
 
         async listInteractions(issueId: string, companyId: string) {
@@ -1529,6 +1581,15 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
         },
       },
 
+      connectors: {
+        register(appSlug, toolName, fn) {
+          connectorToolHandlers.set(connectorKey(appSlug, toolName), fn);
+        },
+        listTools(appSlug, fn) {
+          connectorToolListers.set(appSlug, fn);
+        },
+      },
+
       metrics: {
         async write(name: string, value: number, tags?: Record<string, string>): Promise<void> {
           await callHost("metrics.write", { name, value, tags });
@@ -1643,7 +1704,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       }
       const invoke = () => withSpan("plugin.worker", () => dispatchMethod(method, params));
       const result = request.paperclipInvocation
-        ? await invocationContextStorage.run(request.paperclipInvocation, invoke)
+        ? await runInInvocationScope(request.paperclipInvocation, invoke)
         : await invoke();
       sendMessage(createSuccessResponse(id, result ?? null));
     } catch (err) {
@@ -1660,14 +1721,16 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
           : PLUGIN_RPC_ERROR_CODES.WORKER_ERROR;
 
       sendMessage(createErrorResponse(id, errorCode, errorMessage,
-        method === "environmentAcquireLease" ? environmentAcquireErrorData(err)
+        // An interactive setup creates a sandbox the same way an acquisition does,
+        // so a failed create keeps the same ownership envelope and create status.
+        method === "environmentAcquireLease" || method === "environmentStartInteractiveSetup" ? environmentAcquireErrorData(err)
           : method === "environmentDestroyLease" ? environmentCreationCleanupErrorData(err)
           : method === "environmentSyncOut" ? environmentSyncErrorData(err)
           : method === "environmentRunnerIngressEndpoint" ? environmentRunnerIngressErrorData(err)
           : method === "environmentStopLease" ? environmentStopErrorData(err)
           : method === "environmentResumeLease" ? environmentResumeErrorData(err)
-          : method === "environmentTask" ? taskError ?? environmentTaskErrorCodeData(err)
-          : method === "workspaceOperation" ? workspaceOperationErrorData(err) : undefined));
+          : method === "environmentTask" ? taskError ?? environmentTaskErrorCodeData(err) ?? workspaceOperationErrorData(err)
+          : method === "workspaceOperation" || method === "workspacePrepare" ? workspaceOperationErrorData(err) : undefined));
     } finally {
       done?.();
     }
@@ -1723,8 +1786,19 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
 
       case "executeTool":
         return handleExecuteTool(params as ExecuteToolParams);
+      case "listConnectorTools": {
+        const input = params as ListConnectorToolsParams;
+        const lister = connectorToolListers.get(input.appSlug);
+        if (!lister) throw methodNotImplemented("listConnectorTools");
+        return { tools: await lister(input.connection) } satisfies ListConnectorToolsResult;
+      }
       case "detectExternalObjects":
         return handleDetectExternalObjects(params as DetectExternalObjectsParams);
+      case "workspacePrepare": {
+        if (!plugin.definition.onWorkspacePrepare) throw methodNotImplemented("workspacePrepare");
+        const input = pluginWorkspacePrepareParamsSchema.parse(params);
+        return parseWorkspacePrepareResult(input, await plugin.definition.onWorkspacePrepare(input));
+      }
       case "workspaceOperation": {
         if (!plugin.definition.onWorkspaceOperation) throw methodNotImplemented("workspaceOperation");
         const input = pluginWorkspaceParamsSchema.parse(params);
@@ -1739,6 +1813,15 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       case "routeAiConnection":
         if (!plugin.definition.onRouteAiConnection) throw methodNotImplemented("routeAiConnection");
         return plugin.definition.onRouteAiConnection(params as AiConnectionRouterRequest);
+      case "getAiProviderCatalog":
+        if (!plugin.definition.onGetAiProviderCatalog) throw methodNotImplemented("getAiProviderCatalog");
+        return plugin.definition.onGetAiProviderCatalog();
+      case "prepareAiProviderRuntime":
+        if (!plugin.definition.onPrepareAiProviderRuntime) throw methodNotImplemented("prepareAiProviderRuntime");
+        return plugin.definition.onPrepareAiProviderRuntime(params as AiProviderRuntimeRequest);
+      case "revokeAiProviderRuntime":
+        if (!plugin.definition.onRevokeAiProviderRuntime) throw methodNotImplemented("revokeAiProviderRuntime");
+        return plugin.definition.onRevokeAiProviderRuntime(params as AiProviderRevokeRequest);
       case "resolveExternalObject":
         return handleResolveExternalObject(params as ResolveExternalObjectParams);
       case "refreshExternalObjects":
@@ -1864,6 +1947,23 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     // Call the plugin's setup function
     await plugin.definition.setup(ctx);
 
+    // A declared static connector tool without a handler would fail every
+    // call; refuse to start instead, so the operator sees it at enable time.
+    for (const app of manifest.apps ?? []) {
+      for (const method of app.methods) {
+        if (method.transport !== "plugin" || !method.tools) continue;
+        if (method.tools.kind === "dynamic") {
+          if (!connectorToolListers.has(app.slug)) throw new Error(`Connector "${app.slug}" declares dynamic tools but registers no ctx.connectors.listTools handler`);
+          continue;
+        }
+        for (const tool of method.tools.list) {
+          if (!connectorToolHandlers.has(connectorKey(app.slug, tool.name))) {
+            throw new Error(`Connector "${app.slug}" declares tool "${tool.name}" but registers no ctx.connectors.register handler for it`);
+          }
+        }
+      }
+    }
+
     initialized = true;
 
     // Report which optional methods this plugin implements
@@ -1875,10 +1975,14 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     if (plugin.definition.onIdleDrain) supportedMethods.push("prepareIdleSleep", "releaseIdleSleep");
     if (plugin.definition.onApiRequest) supportedMethods.push("handleApiRequest");
     if (plugin.definition.onDetectExternalObjects) supportedMethods.push("detectExternalObjects");
+    if (plugin.definition.onWorkspacePrepare) supportedMethods.push("workspacePrepare");
     if (plugin.definition.onWorkspaceOperation) supportedMethods.push("workspaceOperation");
     if (plugin.definition.onResourceLifecycle) supportedMethods.push("resourceLifecycle");
     if (plugin.definition.onAgentLifecycle) supportedMethods.push("agentLifecycle");
     if (plugin.definition.onRouteAiConnection) supportedMethods.push("routeAiConnection");
+    if (plugin.definition.onGetAiProviderCatalog) supportedMethods.push("getAiProviderCatalog");
+    if (plugin.definition.onPrepareAiProviderRuntime) supportedMethods.push("prepareAiProviderRuntime");
+    if (plugin.definition.onRevokeAiProviderRuntime) supportedMethods.push("revokeAiProviderRuntime");
     if (plugin.definition.onResolveExternalObject) supportedMethods.push("resolveExternalObject");
     if (plugin.definition.onRefreshExternalObjects) supportedMethods.push("refreshExternalObjects");
     if (plugin.definition.onEnvironmentValidateConfig) supportedMethods.push("environmentValidateConfig");
@@ -2117,6 +2221,15 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
   }
 
   async function handleExecuteTool(params: ExecuteToolParams): Promise<ToolResult> {
+    if (params.appSlug !== undefined || params.runContext.connection) {
+      const connection = params.runContext.connection;
+      if (!connection || !params.appSlug || connection.appSlug !== params.appSlug) {
+        throw new Error("A connector tool call requires its connection");
+      }
+      const handler = connectorToolHandlers.get(connectorKey(params.appSlug, params.toolName));
+      if (!handler) throw new Error(`No connector tool handler registered for "${params.appSlug}/${params.toolName}"`);
+      return handler(params.parameters, { ...params.runContext, connection });
+    }
     const entry = toolHandlers.get(params.toolName);
     if (!entry) {
       throw new Error(`No tool handler registered for "${params.toolName}"`);
@@ -2428,7 +2541,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       const runNotification = async (fn: () => void | Promise<void>) => {
         const done = idleDrain.begin();
         try {
-          await (notif.paperclipInvocation ? invocationContextStorage.run(notif.paperclipInvocation, fn) : fn());
+          await (notif.paperclipInvocation ? runInInvocationScope(notif.paperclipInvocation, fn) : fn());
         } finally { done(); }
       };
       if (notif.method === "releaseIdleSleep" && notif.params) {

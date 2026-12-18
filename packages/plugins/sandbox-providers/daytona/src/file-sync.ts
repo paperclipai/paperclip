@@ -323,16 +323,17 @@ export async function assertTarballEntriesConfined(
   });
   let spawnError: Error | undefined;
   let failure: Error | undefined;
-  let stderr = Buffer.alloc(0);
-  let pending: Buffer = Buffer.alloc(0);
+  const stderrChunks: Buffer[] = [];
+  let stderrBytes = 0;
+  let pendingChunks: Buffer[] = [];
+  let pendingBytes = 0;
   let totalBytes = 0;
   let entries = 0;
-  const validateLine = (line: Buffer) => {
-    // Count empty lines too, so whitespace cannot evade the parsing-work quota.
+  const validateLine = (line: string) => {
     if (++entries > TAR_LISTING_MAX_ENTRIES) {
       throw recordEnvironmentSyncError(new Error("Daytona syncOut tar listing entry limit exceeded (250000)"), { transferFailureKind: "listing_entry_limit" });
     }
-    try { assertTarListingLineConfined(line.toString("utf8"), rejectSpecialModes); }
+    try { assertTarListingLineConfined(line, rejectSpecialModes); }
     catch (error) {
       if (error instanceof UnsafeOutboundArchiveError) recordEnvironmentSyncError(error, { transferFailureKind: "unsafe_archive" });
       throw error;
@@ -350,11 +351,12 @@ export async function assertTarballEntriesConfined(
     stop(recordEnvironmentSyncError(new Error("Daytona syncOut tar listing validation timed out"), { transferFailureKind: "listing_timeout", errorCode: "ETIMEDOUT" }));
   }, Math.max(1, Math.min(timeoutMs, TAR_LISTING_TIMEOUT_MS)));
   child.stderr.on("data", (chunk: Buffer) => {
-    if (stderr.length + chunk.length > TAR_LISTING_MAX_STDERR_BYTES) {
+    if (stderrBytes + chunk.length > TAR_LISTING_MAX_STDERR_BYTES) {
       stop(recordEnvironmentSyncError(new Error("Daytona syncOut tar listing diagnostics exceed the byte limit"), { transferFailureKind: "listing_stderr_limit" }));
       return;
     }
-    stderr = Buffer.concat([stderr, chunk]);
+    stderrChunks.push(chunk);
+    stderrBytes += chunk.length;
   });
   try {
     for await (const chunk of child.stdout) {
@@ -368,22 +370,37 @@ export async function assertTarballEntriesConfined(
       while (start < bytes.length) {
         const newline = bytes.indexOf(10, start);
         const end = newline < 0 ? bytes.length : newline;
-        if (pending.length + end - start > TAR_LISTING_MAX_LINE_BYTES) {
+        const segmentLength = end - start;
+        if (pendingBytes + segmentLength > TAR_LISTING_MAX_LINE_BYTES) {
           throw recordEnvironmentSyncError(new Error("Daytona syncOut refusing tarball with an entry listing exceeding the byte limit"), { transferFailureKind: "listing_line_limit" });
         }
-        pending = Buffer.concat([pending, bytes.subarray(start, end)]);
-        if (newline < 0) break;
-        validateLine(pending);
-        pending = Buffer.alloc(0);
+        if (newline < 0) {
+          if (segmentLength > 0) {
+            pendingChunks.push(bytes.subarray(start, end));
+            pendingBytes += segmentLength;
+          }
+          break;
+        }
+        if (pendingBytes === 0) {
+          validateLine(bytes.toString("utf8", start, end));
+        } else {
+          if (segmentLength > 0) pendingChunks.push(bytes.subarray(start, end));
+          validateLine(Buffer.concat(pendingChunks, pendingBytes + segmentLength).toString("utf8"));
+          pendingChunks = [];
+          pendingBytes = 0;
+        }
         start = newline + 1;
       }
     }
-    if (!failure && pending.length > 0) validateLine(pending);
+    if (!failure && pendingBytes > 0) {
+      validateLine(Buffer.concat(pendingChunks, pendingBytes).toString("utf8"));
+    }
     const result = await closed;
     if (failure) throw failure;
     if (spawnError) throw spawnError;
     if (result.code !== 0) {
-      throw recordEnvironmentSyncError(new Error(`Daytona syncOut tar listing failed (${result.signal ?? result.code}): ${stderr.toString("utf8").trim()}`), {
+      const stderrText = stderrChunks.length === 0 ? "" : Buffer.concat(stderrChunks, stderrBytes).toString("utf8").trim();
+      throw recordEnvironmentSyncError(new Error(`Daytona syncOut tar listing failed (${result.signal ?? result.code}): ${stderrText}`), {
         transferFailureKind: "command_failed", exitCode: result.code ?? undefined,
       });
     }
@@ -1104,27 +1121,42 @@ async function syncInDirectoryMapping(input: {
         // A resumed sandbox can already contain these immutable 0444/0555
         // assets. Repack a private extraction as the sandbox user: tar --diff
         // otherwise rejects identical bytes because the host UID/GID differ.
-        // Compare content and modes, never chmod the live bundle or skip
-        // unverified old files. Extra user files in the target stay untouched.
+        // Compare content and modes, never skip unverified old files. A
+        // recovery re-materializes the same admitted bytes on the host with
+        // new timestamps, so a timestamp-only difference is still a match.
+        // Extra user files in the target stay untouched.
         ...(immutable ? [
           `compare_dir=${shellQuote(`${remoteTar}.compare`)};`,
           `compare_tar=${shellQuote(`${remoteTar}.normalized`)};`,
           `compare_list=${shellQuote(`${remoteTar}.members`)};`,
-          'cleanup_compare() { if [ -d "$compare_dir" ]; then find "$compare_dir" -type d -exec chmod u+w {} +; rm -rf "$compare_dir"; fi; rm -f "$compare_tar" "$compare_list"; };',
+          `compare_out=${shellQuote(`${remoteTar}.differences`)};`,
+          'cleanup_compare() { if [ -d "$compare_dir" ]; then find "$compare_dir" -type d -exec chmod u+w {} +; rm -rf "$compare_dir"; fi; rm -f "$compare_tar" "$compare_list" "$compare_out"; };',
           "trap cleanup_compare EXIT;",
           'mkdir -m 700 "$compare_dir" || exit 43;',
           `tar -xf ${shellQuote(remoteTar)} --no-same-owner --delay-directory-restore -C "$compare_dir" || exit 43;`,
           '(cd "$compare_dir" && find . -mindepth 1 -maxdepth 1 -print0) > "$compare_list" || exit 43;',
           'tar -cf "$compare_tar" --format=pax -C "$compare_dir" --null -T "$compare_list" || exit 43;',
-          `if tar -df "$compare_tar" -C ${shellQuote(mapping.targetPath)} >/dev/null 2>&1; then rm -f ${shellQuote(remoteTar)}; exit 0; fi;`,
+          `LC_ALL=C tar -df "$compare_tar" -C ${shellQuote(mapping.targetPath)} > "$compare_out" 2>&1; compare_status=$?;`,
+          `if [ "$compare_status" -le 1 ] && ! grep -v ': Mod time differs$' "$compare_out" >/dev/null; then rm -f ${shellQuote(remoteTar)}; exit 0; fi;`,
           "cleanup_compare;",
           "trap - EXIT;",
+          // The old copy really differs (a changed or damaged file). Its
+          // read-only directories would make tar fail with "Cannot open: File
+          // exists", so reopen them; the extract restores the archived modes.
+          // Record exactly which ones were reopened so a failed repair re-seals
+          // only those and never touches writable user directories. A reopen
+          // that fails part-way (an unreadable directory) re-seals the same way.
+          `reopened_list=${shellQuote(`${remoteTar}.reopened`)};`,
+          'reseal_reopened() { if [ -s "$reopened_list" ]; then xargs -0 chmod u-w < "$reopened_list"; fi; rm -f "$reopened_list"; };',
+          `find ${shellQuote(mapping.targetPath)} -mindepth 1 -type d ! -perm -u+w -print0 -exec chmod u+w {} + > "$reopened_list" || { reseal_reopened; echo "reopen failed"; exit 43; };`,
         ] : []),
         // BSD archives may revisit a directory after its parent's files. Keep
         // GNU tar from restoring a read-only skill directory's mode before all
         // of its children are extracted; final permissions remain unchanged.
-        `tar -xf ${shellQuote(remoteTar)} --delay-directory-restore -C ${shellQuote(mapping.targetPath)} || { echo "extract failed"; exit 43; };`,
-        `rm -f ${shellQuote(remoteTar)};`,
+        // A failed repair must not leave the read-only bundle writable.
+        `tar -xf ${shellQuote(remoteTar)} --delay-directory-restore -C ${shellQuote(mapping.targetPath)} || { ${immutable
+          ? "reseal_reopened; " : ""}echo "extract failed"; exit 43; };`,
+        `rm -f ${shellQuote(remoteTar)}${immutable ? ' "$reopened_list"' : ""};`,
       ].join("\n");
       // `extractTarball` span: one round trip — re-check the path, `tar -xf`, and
       // remove the scratch tarball.

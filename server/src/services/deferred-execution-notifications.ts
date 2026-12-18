@@ -2,15 +2,31 @@ import { agentWakeupRequests, type Db } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
-export type DeferredExecutionScope = { companyId: string; requestId?: string };
+export type DeferredExecutionScope = { companyId: string; requestId?: string; immediate?: boolean };
 export type DeferredReceiptRecoveryOptions = {
   companyId?: string;
   requestId?: string;
   onError?: (error: unknown) => void;
+  onDeferredDeadline?: (at: number) => void;
 };
 
+const ASSIGNMENT_WAKE_REASON = "issue_assigned";
+
+export const assignmentWakePayloadSql =
+  sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeReason}' = ${ASSIGNMENT_WAKE_REASON}`;
+
+export function isAssignmentWakePayload(payload: Record<string, unknown> | null | undefined): boolean {
+  const context = payload?._paperclipWakeContext;
+  return context !== null && typeof context === "object" && !Array.isArray(context)
+    && (context as Record<string, unknown>).wakeReason === ASSIGNMENT_WAKE_REASON;
+}
+
 function hint(scope: DeferredExecutionScope) {
-  return JSON.stringify({ companyId: scope.companyId, requestId: scope.requestId });
+  return JSON.stringify({
+    companyId: scope.companyId,
+    requestId: scope.requestId,
+    ...(scope.immediate ? { immediate: true } : {}),
+  });
 }
 
 export async function notifyDeferredExecutionWork(tx: object, scope: DeferredExecutionScope) {
@@ -26,7 +42,7 @@ export async function notifyDeferredWakesForIssue(tx: object, scope: { companyId
     eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
   )).limit(25);
-  for (const wake of wakes) await notifyDeferredExecutionWork(tx, { companyId: scope.companyId, requestId: wake.id });
+  for (const wake of wakes) await notifyDeferredExecutionWork(tx, { companyId: scope.companyId, requestId: wake.id, immediate: true });
 }
 
 export async function notifyNativeStatusWakeWork(tx: object, scope: DeferredExecutionScope) {

@@ -267,6 +267,19 @@ describe("decideScheduledRetryGate", () => {
 });
 
 describe("decideQueuedRunStaleness", () => {
+  it("continues a task its agent blocked to wait for the answered question", () => {
+    const answer = { ...baseStalenessFacts(), isResolvedInteractionContinuation: true,
+      issueStatus: "blocked", isAgentBlockingQuestionAnswer: true };
+    expect(decideQueuedRunStaleness(answer, NOW)).toEqual({ stale: false });
+    expect(decideQueuedRunStaleness({ ...answer, isAgentBlockingQuestionAnswer: false }, NOW))
+      .toMatchObject({ stale: true, errorCode: "issue_not_in_progress" });
+    expect(decideQueuedRunStaleness({ ...answer, issueAssigneeAgentId: "other-agent" }, NOW))
+      .toMatchObject({ stale: true, errorCode: "issue_assignee_changed" });
+    for (const issueStatus of ["backlog", "done", "cancelled"]) {
+      expect(decideQueuedRunStaleness({ ...answer, issueStatus }, NOW)).toMatchObject({ stale: true });
+    }
+  });
+
   it("keeps a verified response bounded to a blocked task and its current assignee", () => {
     const response = { ...baseStalenessFacts(), isResolvedInteractionContinuation: true,
       issueStatus: "blocked", isDependencyBlockedInteractionResponse: true };
@@ -280,6 +293,18 @@ describe("decideQueuedRunStaleness", () => {
     }
     expect(decideQueuedRunStaleness({ ...response, pendingResponse: "approval" }, NOW))
       .toMatchObject({ stale: true, errorCode: "issue_waiting_for_response" });
+  });
+
+  it("delivers a queued response to a reviewer only while the reviewer keeps the issue", () => {
+    const reviewer: ReviewParticipantFacts = { isInReview: true, hasParticipant: true, participantIsAgent: true,
+      participantAgentId: "agent-1", currentStageType: "review", currentParticipant: { type: "agent", agentId: "agent-1" } };
+    const response = { ...baseStalenessFacts(), isResolvedInteractionContinuation: true,
+      issueStatus: "in_review", reviewParticipant: reviewer };
+    expect(decideQueuedRunStaleness(response, NOW)).toEqual({ stale: false });
+    expect(decideQueuedRunStaleness({ ...response, issueAssigneeAgentId: "agent-2",
+      reviewParticipant: { ...reviewer, participantAgentId: "agent-2", currentStageType: "approval",
+        currentParticipant: { type: "agent", agentId: "agent-2" } } }, NOW))
+      .toMatchObject({ stale: true, errorCode: "issue_assignee_changed" });
   });
 
   it("is not stale when every rule passes", () => {

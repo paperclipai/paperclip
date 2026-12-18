@@ -38,8 +38,8 @@ import {
 } from "../native-runtime/native-accepted-result-lease-settlement.js";
 import { settleClaimedWakeRequest } from "./wake-request-claimed-settlement.js";
 import { settleAbandonedRemoteSnapshotSave, settleAbandonedWorkspaceCommandOperation, settleAbandonedWorkspaceFinalizeAttempt } from "./workspace-finalize-attempt-settlement.js";
-import { settlePreparationOnlyRemoteWorkspaceEpoch } from "./remote-workspace-unsaved-files-settlement.js";
-import { settleAbandonedRemoteSnapshotLedger } from "./remote-snapshot-ledger-settlement.js";
+import { preparationOnlyWriterCondition, settlePreparationOnlyRemoteWorkspaceEpoch } from "./remote-workspace-unsaved-files-settlement.js";
+import { retirableRemoteSnapshotLedgerCondition, settleAbandonedRemoteSnapshotLedger } from "./remote-snapshot-ledger-settlement.js";
 import { LOCAL_WORKSPACE_COMMAND_PHASES, runtimeControlOperationOwnerStamp, settleRuntimeControlOperation } from "../workspace-operations.js";
 import { copybackOwnerHoldOwner, settleCopybackOwnerHold } from "./copyback-owner-hold.js";
 import { applyObservedFenceProviderProof, observedWorkspaceFenceOwner, settleObservedWorkspaceFence } from "./observed-workspace-fence.js";
@@ -48,7 +48,7 @@ import { legacyShutdownSettlementOwner, settleLegacyShutdownSettlementFence } fr
 import { nativeControllerOwnerStamp, runProcessOwnerStamp } from "../native-runtime/native-owner-stamps.js";
 import { settleIssueLock } from "./issue-lock-settlement.js";
 import { settleAgentLifecycleLease } from "./agent-lifecycle-lease-settlement.js";
-import { legacyControllerOwnerStamp, settleLegacyControllerLease } from "../legacy-controller-lease.js";
+import { finishedLegacyControllerOwnerStamp, legacyControllerOwnerStamp, settleLegacyControllerLease } from "../legacy-controller-lease.js";
 import { heldInterruptedPreparationWhere, settleHeldInterruptedPreparation } from "../interrupted-preparation-hold-settlement.js";
 import { completedTurnCleanupHoldWhere, settleCompletedTurnCleanupHolds } from "../native-runtime/completed-turn-cleanup-hold-settlement.js";
 import {
@@ -62,7 +62,7 @@ import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../environment-lease-controlle
 import {
   ENVIRONMENT_CLEANUP_RETRY_MS,
   pendingCleanupDeadlineSql,
-  recoveredOrphanFirstAttemptSql,
+  recoveredCleanupFirstAttemptSql,
 } from "../environment-cleanup-state.js";
 import { settleEnvironmentLoginProbeLease } from "../environment-login-probe-lease-settlement.js";
 import { settleEnvironmentRunLease } from "../environment-run-lease-settlement.js";
@@ -275,6 +275,37 @@ function nrfKind(id: string, title: string, obligation: Obligation, where: SQL |
   };
 }
 
+/**
+ * A native run whose controller died after another server's startup pass
+ * (a crash mid-overlap, not a graceful drain) has no server re-checking it:
+ * restart recovery only schedules re-checks for runs it saw. When the
+ * reconciler proves such a run's owner gone, this server runs the same restart
+ * recovery for that run now; its bounded wait and re-check schedule then end
+ * or resume the run without waiting for another server to boot.
+ */
+let nativeRestartRecheck: ((runIds: string[]) => Promise<unknown>) | null = null;
+export function registerNativeRestartRecheck(recheck: (runIds: string[]) => Promise<unknown>) {
+  nativeRestartRecheck = recheck;
+  return () => { if (nativeRestartRecheck === recheck) nativeRestartRecheck = null; };
+}
+/** The reconciler re-checks every 30 s; restart recovery schedules its own
+ * follow-ups, so one hand-off per run per minute is enough. */
+const NATIVE_RESTART_RECHECK_SPACING_MS = 60_000;
+const lastNativeRestartRecheck = new Map<string, number>();
+const recheckNativeRunOwnership: SettleRecord = async (_db, record, context) => {
+  if (!nativeRestartRecheck || !record.runId) return { settled: false, reason: "restart_recheck_unavailable" };
+  const last = lastNativeRestartRecheck.get(record.runId);
+  if (last !== undefined && context.now.getTime() - last < NATIVE_RESTART_RECHECK_SPACING_MS)
+    return { settled: false, reason: "restart_recovery_recheck_recent" };
+  if (lastNativeRestartRecheck.size > 10_000) lastNativeRestartRecheck.clear();
+  lastNativeRestartRecheck.set(record.runId, context.now.getTime());
+  await nativeRestartRecheck([record.runId]);
+  return { settled: false, reason: "restart_recovery_rechecked" };
+};
+function withNativeRestartRecheck(kind: OwnableKind): OwnableKind {
+  return { ...kind, settle: recheckNativeRunOwnership };
+}
+
 const notFinalizerOrCleanup = and(notLike(nativeRunFinalizations.leaseOwner, "native-finalizer:%"),
   notLike(nativeRunFinalizations.leaseOwner, "native-cleanup:%"));
 
@@ -393,7 +424,7 @@ function runLeaseOwner(row: RunLeaseRow): RecordOwner {
 /** Shared path since Phase 2: replaces the "run terminal plus five minutes"
  * orphaned active lease sweep. */
 function runLeaseKind(): OwnableKind {
-  const where = and(eq(environmentLeases.status, "active"), isNotNull(environmentLeases.heartbeatRunId));
+  const where = and(sql`${environmentLeases.status} = 'active'`, isNotNull(environmentLeases.heartbeatRunId));
   const select = (db: Db) => db.select({ id: environmentLeases.id, companyId: environmentLeases.companyId,
     heartbeatRunId: environmentLeases.heartbeatRunId, issueId: environmentLeases.issueId,
     metadata: environmentLeases.metadata, updatedAt: environmentLeases.updatedAt, runStatus: heartbeatRuns.status })
@@ -477,14 +508,14 @@ const PENDING_CLEANUP_OVERDUE_GRACE_MS = 2 * ENVIRONMENT_CLEANUP_RETRY_MS;
  * as a gap (I7), never released. Invariant 1 then measures only real gaps.
  */
 function pendingCleanupKind(): OwnableKind {
-  const where = and(eq(environmentLeases.status, "pending_cleanup"),
+  const where = and(sql`${environmentLeases.status} = 'pending_cleanup'`,
     sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`);
   // The first attempt of a settled orphan is due at once: the worker's "run
   // now" deadline is 0, so its due time is when the settle queued it (saved
   // by the settle; a row from before that is due since its last write).
   // Built per listing: the deadline reader bounds saved deadlines relative to
   // the current time, so it must not be frozen at module load.
-  const dueMs = () => sql<string>`case when ${recoveredOrphanFirstAttemptSql()}
+  const dueMs = () => sql<string>`case when ${recoveredCleanupFirstAttemptSql()}
       then coalesce(case when jsonb_typeof(${environmentLeases.metadata}->'pendingCleanupRecoveredAtMs') = 'number'
         then (${environmentLeases.metadata}->>'pendingCleanupRecoveredAtMs')::numeric end,
         extract(epoch from ${environmentLeases.updatedAt}) * 1000)
@@ -682,13 +713,13 @@ const acceptedNativeResultLease = nrfKind("native_accepted_result_lease", "Accep
 
 export const OWNABLE_KINDS: readonly OwnableKind[] = [
   // Native runtime and Runner
-  nrfKind("native_executor_claim", "Executor execution claim (fresh run)", "ownership",
+  withNativeRestartRecheck(nrfKind("native_executor_claim", "Executor execution claim (fresh run)", "ownership",
     and(eq(nativeRunFinalizations.phase, "observed"), isNull(nativeRunFinalizations.resultId),
-      isNotNull(nativeRunFinalizations.leaseOwner), notFinalizerOrCleanup, isNull(nativeRunFinalizations.recoveryState))),
-  nrfKind("native_restart_recovery_claim", "Restart-recovery claim", "ownership",
-    inArray(nativeRunFinalizations.recoveryState, ["awaiting_runner_reattach", "resuming_session", "bootstrap_incomplete"])),
-  nrfKind("native_awaiting_evidence", "\"Awaiting evidence\" wait", "ownership",
-    eq(nativeRunFinalizations.recoveryState, "awaiting_evidence"), undefined, [1, 2, 7]),
+      isNotNull(nativeRunFinalizations.leaseOwner), notFinalizerOrCleanup, isNull(nativeRunFinalizations.recoveryState)))),
+  withNativeRestartRecheck(nrfKind("native_restart_recovery_claim", "Restart-recovery claim", "ownership",
+    inArray(nativeRunFinalizations.recoveryState, ["awaiting_runner_reattach", "resuming_session", "bootstrap_incomplete"]))),
+  withNativeRestartRecheck(nrfKind("native_awaiting_evidence", "\"Awaiting evidence\" wait", "ownership",
+    eq(nativeRunFinalizations.recoveryState, "awaiting_evidence"), undefined, [1, 2, 7])),
   {
     // Shared path since Phase 2: a hard kill after `run.result` is accepted
     // leaves the result leased to the dead controller; settle expires that
@@ -819,8 +850,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
   ownerGoneAttestable({
     // Shared path since Phase 2: a claimant proven gone ends its fence now.
     ...leaseKind("environment_teardown_claim", "Teardown claim (in-flight cleanup)", "ownership",
-      // Text compare: a malformed flag never makes the whole listing fail.
-      and(eq(environmentLeases.status, "pending_cleanup"),
+      and(sql`${environmentLeases.status} = 'pending_cleanup'`,
         sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') = 'true'`),
       teardownClaimOwner),
     settle: settleEnvironmentTeardownClaim,
@@ -828,18 +858,14 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
   }, versionLock(environmentLeases)),
   pendingCleanupKind(),
   leaseKind("environment_stop_and_retain_intent", "Stop-and-retain intent", "workspace_preservation",
-    and(eq(environmentLeases.status, "pending_cleanup"), sql`${environmentLeases.metadata} ? 'sandboxStopAndRetain'`),
+    and(sql`${environmentLeases.status} = 'pending_cleanup'`, sql`${environmentLeases.metadata} ? 'sandboxStopAndRetain'`),
     row => runOwner(row.heartbeatRunId)),
   leaseKind("environment_native_export_resume", "Native export resume (stop-only)", "workspace_preservation",
-    and(eq(environmentLeases.status, "pending_cleanup"), sql`${environmentLeases.metadata} ? 'nativeWorkspaceExportResume'`),
+    and(sql`${environmentLeases.status} = 'pending_cleanup'`, sql`${environmentLeases.metadata} ? 'nativeWorkspaceExportResume'`),
     row => runOwner(row.heartbeatRunId)),
   leaseKind("environment_retained_hold", "Retained / reusable hold", "workspace_preservation",
-    eq(environmentLeases.status, "retained"), () => ({ kind: "none" }), [1, 7]),
+    sql`${environmentLeases.status} = 'retained'`, () => ({ kind: "none" }), [1, 7]),
   {
-    // Shared path since Phase 2: a sandbox the orphaned-run-lease settle
-    // stopped and kept is destroyed once nothing references it. Only
-    // releasable orphans are listed, so a held one is never polled; its
-    // retention window end is a due time.
     ...leaseKind("environment_retained_orphan_sandbox", "Retained orphan sandbox", "workspace_preservation",
       releasableRetainedOrphanCondition(), row => runOwner(row.heartbeatRunId), [1]),
     settle: settleRetainedOrphanSandbox,
@@ -848,7 +874,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
   spoolKind("sandbox_orphan_cleanup_spool", "Orphan cleanup buffer/spool", "ownership", idleOrphanSpoolPath),
   {
     ...leaseKind("environment_login_probe_lease", "Login/probe lease", "ownership",
-      and(eq(environmentLeases.status, "active"), isNull(environmentLeases.heartbeatRunId)),
+      and(sql`${environmentLeases.status} = 'active'`, isNull(environmentLeases.heartbeatRunId)),
       row => controllerStamp(json(row.metadata)[ENVIRONMENT_LEASE_CONTROLLER_KEY], "environment_login_probe_lease")),
     settle: settleEnvironmentLoginProbeLease,
   },
@@ -937,7 +963,8 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
     listInProgress: async (db, limit, offset) => {
       const rows = await db.select({ id: executionWorkspaces.id, companyId: executionWorkspaces.companyId,
         metadata: executionWorkspaces.metadata, updatedAt: executionWorkspaces.updatedAt }).from(executionWorkspaces)
-        .where(sql`(${executionWorkspaces.metadata}->'remoteWorkspace'->>'dirty')::boolean is true`).orderBy(asc(executionWorkspaces.id)).limit(limit + 1).offset(offset);
+        .where(and(sql`(${executionWorkspaces.metadata}->'remoteWorkspace'->>'dirty')::boolean is true`,
+          preparationOnlyWriterCondition())).orderBy(asc(executionWorkspaces.id)).limit(limit + 1).offset(offset);
       const result = page(rows, limit);
       return { truncated: result.truncated, records: result.rows.map(row => {
         const writerRunId = str(json(json(row.metadata).remoteWorkspace).writerRunId);
@@ -952,7 +979,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
     listInProgress: async (db, limit, offset) => {
       const rows = await db.select({ id: executionWorkspaceSnapshots.id, companyId: executionWorkspaceSnapshots.companyId,
         sourceRunId: executionWorkspaceSnapshots.sourceRunId, updatedAt: executionWorkspaceSnapshots.updatedAt })
-        .from(executionWorkspaceSnapshots).where(inArray(executionWorkspaceSnapshots.status, ["pending", "uploaded"])).orderBy(asc(executionWorkspaceSnapshots.id)).limit(limit + 1).offset(offset);
+        .from(executionWorkspaceSnapshots).where(retirableRemoteSnapshotLedgerCondition()).orderBy(asc(executionWorkspaceSnapshots.id)).limit(limit + 1).offset(offset);
       const result = page(rows, limit);
       return { truncated: result.truncated, records: result.rows.map(row => ({
         recordId: row.id, companyId: row.companyId, runId: row.sourceRunId, issueId: null,
@@ -999,7 +1026,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
   },
   leaseKind("legacy_restore_recovery_hold", "Legacy restore-recovery preservation hold", "workspace_preservation",
     and(eq(environmentLeases.leasePolicy, "retain_on_failure"), sql`${environmentLeases.metadata} ? 'workspaceRestoreRecovery'`,
-      notInArray(environmentLeases.status, ["released", "expired", "failed"])),
+      sql`${environmentLeases.status} not in ('released', 'expired', 'failed')`),
     row => runOwner(row.heartbeatRunId), [2, 7]),
   recoveryActionKind("system_recovery_attempt", "System recovery attempt for retained work", "workspace_preservation",
     sql`${issueRecoveryActions.evidence}->'systemRecovery'->>'state' in ('scheduled', 'running', 'awaiting_evidence')`,
@@ -1065,7 +1092,8 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
   }, versionLock(heartbeatRuns)),
   {
     // A preparation a shutdown interrupted, held before its no-provider-work
-    // proof could exist. Its owner is the recorded controller process: the
+    // proof could exist, or one the orphan reaper ended as process_lost. Its
+    // owner is the recorded controller process: the
     // shared prover must prove it gone (a missing stamp, or one from another
     // host or PID space, is unprovable and stays held). The settle re-checks
     // the durable proof and replays the preparation exactly once.
@@ -1073,7 +1101,9 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
     // in a pass is released before this kind lists in that same pass.
     ...runKind("legacy_interrupted_preparation_hold", "Interrupted preparation held for replay", "ownership",
       heldInterruptedPreparationWhere(), row => {
-        const stamp = legacyControllerOwnerStamp(row);
+        // A preparation the orphan reaper ended has a revoked lease: its owner
+        // is still the recorded controller process.
+        const stamp = finishedLegacyControllerOwnerStamp(row);
         return stamp ? { kind: "process", stamp } : { kind: "none" };
       }),
     settle: settleHeldInterruptedPreparation,

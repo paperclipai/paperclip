@@ -3,6 +3,8 @@ import type { SecretBindingTargetType } from "@paperclipai/shared";
 import { forbidden, HttpError, unauthorized } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { responsibleUserAuthzShadowMode } from "../services/authorization.js";
+import { assertNotSupportSession, isSkillTestTaskHiddenFrom } from "../services/cloud-support-session.js";
+import { dashboardConversationReadable, type DashboardConversationFields } from "../services/responsibility-privacy.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 
 function throwOrShadowResponsibleUserCompanyAccessDeny(
@@ -49,6 +51,8 @@ export type BoardControlPage = [label: string, path: string];
 
 /** Budgets are board-only. These pages hold the budget controls behind any route that writes one. */
 export const COMPANY_BUDGETS_PAGE: BoardControlPage = ["budgets", "/<prefix>/activity/budgets"];
+/** Cost recording controls (such as retrying a run's saved-usage cost) are on the Costs page, not Budgets. */
+export const COMPANY_COSTS_PAGE: BoardControlPage = ["costs", "/<prefix>/activity/costs"];
 export function agentBudgetPage(agentId: string): BoardControlPage {
   return [`the agent's ${AGENT_PROFILE_TABS.budgets![0]}`, `/<prefix>/agents/${agentId}/${AGENT_PROFILE_TABS.budgets![1]}`];
 }
@@ -59,7 +63,8 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 
 const BOARD_CONTROL_PAGES: Array<[RegExp, (match: RegExpExecArray, req: Request) => [string, string] | null]> = [
   [/^\/(?:companies\/[^/]+\/)?secrets?(?:[-/]|$)/, () => ["company secrets", "/<prefix>/company/settings/secrets"]],
-  [/^\/companies\/[^/]+\/(?:budgets|budget-incidents|costs)(?:\/|$)/, () => COMPANY_BUDGETS_PAGE],
+  [/^\/companies\/[^/]+\/(?:budgets|budget-incidents)(?:\/|$)/, () => COMPANY_BUDGETS_PAGE],
+  [/^\/companies\/[^/]+\/costs(?:\/|$)/, () => COMPANY_COSTS_PAGE],
   [/^\/companies\/[^/]+\/(?:prompt-injection-prevention|decision-model)(?:\/|$)/, () => ["connection settings", "/<prefix>/company/settings/connections"]],
   [/^\/companies\/[^/]+\/(?:members|invites|join-requests)(?:\/|$)/, () => ["company members", "/<prefix>/company/settings/members"]],
   [/^\/companies\/[^/]+\/(?:tools\/)?gateways(?:\/|$)|^\/tool-gateway\//, () => ["tool gateways", "/<prefix>/apps/gateways"]],
@@ -73,6 +78,9 @@ const BOARD_CONTROL_PAGES: Array<[RegExp, (match: RegExpExecArray, req: Request)
     return tab ? [`the agent's ${tab[0]}`, `/<prefix>/agents/${match[1]}/${tab[1]}`] : ["the agent's profile", `/<prefix>/agents/${match[1]}`];
   }],
   [/^\/companies\/[^/]+(?:\/(?:archive|branding|settings))?\/?$/, () => ["company settings", "/<prefix>/company/settings"]],
+  // An operator can hide the Experimental page, so link it only while it is visible.
+  [/^\/instance\/settings\/experimental\/?$/, () => getHiddenSettings().has("instance.experimental")
+    ? null : ["Experimental settings", "/<prefix>/company/settings/instance/experimental"]],
 ];
 
 // Plugin management pages. A plugin id or key segment opens that plugin's settings
@@ -93,7 +101,14 @@ function pluginControlPage(path: string): [string, string] | null {
 // Every plugin management route is board-only, so a denial on any one of them
 // (often the list an agent reads first) also answers the plugin's other management steps.
 const PLUGIN_ROUTE = /^\/plugins(?:\/|$)/;
-const PLUGIN_ADMINISTRATION_SCOPE = "Plugin management is board-only throughout: listing, installing, configuring (including choosing a secret for a plugin setting), enabling, disabling, upgrading and removing plugins have no agent route either.";
+const PLUGIN_ADMINISTRATION_SCOPE = "Plugin management is user-only throughout: listing, installing, configuring (including choosing a secret for a plugin setting), enabling, disabling, upgrading and removing plugins have no agent route either.";
+
+const ENVIRONMENT_ROUTE = /^\/(?:companies\/[^/]+\/)?environments(?:\/|$)|^\/environment-(?:leases|custom-image-setup-sessions)(?:\/|$)/;
+const ENVIRONMENT_ADMINISTRATION_SCOPE = "Execution environments are user-only throughout: listing computers, reading which coding harnesses they support, testing (probing) them and changing them have no agent route either.";
+function environmentControlPage(path: string): [string, string] | null {
+  if (!ENVIRONMENT_ROUTE.test(path) || getHiddenSettings().has("instance.environments")) return null;
+  return ["environment settings", "/<prefix>/company/settings/instance/environments"];
+}
 
 function deniedApiPath(req: Request) {
   return (req.originalUrl ?? "").split("?")[0]!.replace(/^\/api(?=\/)/, "");
@@ -103,6 +118,8 @@ function boardControlPage(req: Request) {
   const path = deniedApiPath(req);
   const pluginPage = pluginControlPage(path);
   if (pluginPage) return pluginPage;
+  const environmentPage = environmentControlPage(path);
+  if (environmentPage) return environmentPage;
   for (const [pattern, page] of BOARD_CONTROL_PAGES) {
     const match = pattern.exec(path);
     if (match) return page(match, req);
@@ -115,15 +132,17 @@ function boardControlPage(req: Request) {
  * action to the person instead of searching other routes for one that does not exist.
  */
 export function boardAccessRequired(req: Request, controlPage?: BoardControlPage) {
-  if (req.actor.type !== "agent") return forbidden("Board access required");
+  if (req.actor.type !== "agent") return forbidden("User access required");
   const page = controlPage ?? boardControlPage(req);
-  const scope = PLUGIN_ROUTE.test(deniedApiPath(req)) ? `${PLUGIN_ADMINISTRATION_SCOPE} ` : "";
+  const deniedPath = deniedApiPath(req);
+  const scope = PLUGIN_ROUTE.test(deniedPath) ? `${PLUGIN_ADMINISTRATION_SCOPE} `
+    : ENVIRONMENT_ROUTE.test(deniedPath) ? `${ENVIRONMENT_ADMINISTRATION_SCOPE} ` : "";
   const where = page
     ? `They can do it in the Paperclip web app: link [Open ${page[0]}](${page[1]}), with this conversation's company prefix as <prefix>.`
     : "They can do it in the Paperclip web app or with their own board credentials. Link a page only if you already know its route; do not search for one.";
-  return forbidden("Board access required", {
+  return forbidden("User access required", {
     code: BOARD_ACCESS_REQUIRED_CODE,
-    remediation: `This action is board-only by design and this denial is final: no agent credential, tool or other API route can do it, so do not search for one. Stop working on this step and reply now: tell the person that a board user must do it. ${scope}${where}`,
+    remediation: `This action is user-only by design and this denial is final: no agent credential, tool or other API route can do it, so do not search for one. Stop working on this step and reply now: tell the person that a user must do it. ${scope}${where}`,
   });
 }
 
@@ -180,7 +199,7 @@ export function assertBoardOrAgent(req: Request) {
     assertBoardOrgAccess(req);
     return;
   }
-  throw forbidden("Board or agent access required");
+  throw forbidden("User or agent access required");
 }
 
 export function assertInstanceAdmin(req: Request) {
@@ -221,6 +240,25 @@ export function assertCompanyAccess(req: Request, companyId: string) {
     }
   }
   if (req.actor.type === "board" && req.actor.source !== "local_implicit") {
+    if (req.actor.source === "board_key") {
+      if (req.actor.keyCompanyId && req.actor.keyCompanyId !== companyId) {
+        throw forbidden("Board API key is scoped to another company", {
+          code: "company_scope_denied",
+        });
+      }
+      if (req.actor.keyScopes) {
+        const hasChannelRestriction = Array.isArray(req.actor.keyScopes.channels);
+        const actionsList = req.actor.keyScopes.actions;
+        const allowsWildcardAction =
+          Array.isArray(actionsList) &&
+          actionsList.some((action) => action.trim() === "*");
+        if (hasChannelRestriction || (Array.isArray(actionsList) && !allowsWildcardAction)) {
+          throw forbidden("Scoped board API key cannot access unrestricted company routes", {
+            code: "scope_denied",
+          });
+        }
+      }
+    }
     const allowedCompanies = req.actor.companyIds ?? [];
     if (!allowedCompanies.includes(companyId)) {
       throw forbidden("User does not have access to this company");
@@ -298,7 +336,7 @@ export function hasCompanyAccess(req: Request, companyId: string): boolean {
  * Routes with bespoke not-found behavior (legacy `200 []` contracts,
  * audit-logged denials) should still compose `hasCompanyAccess` directly.
  */
-export async function getAccessibleResource<T extends { companyId: string }>(
+export async function getAccessibleResource<T extends { companyId: string } & DashboardConversationFields>(
   req: Request,
   res: Response,
   resource: T | null | undefined | Promise<T | null | undefined>,
@@ -306,7 +344,9 @@ export async function getAccessibleResource<T extends { companyId: string }>(
   notFoundBody: Record<string, unknown> = { error: notFoundMessage },
 ): Promise<T | null> {
   const resolved = await resource;
-  if (!resolved || !hasCompanyAccess(req, resolved.companyId)) {
+  // Say why, rather than that the task is missing. Lists leave it out by the same rule.
+  if (resolved && hasCompanyAccess(req, resolved.companyId) && isSkillTestTaskHiddenFrom(req.actor, resolved)) assertNotSupportSession(req.actor);
+  if (!resolved || !hasCompanyAccess(req, resolved.companyId) || !dashboardConversationReadable(req.actor, resolved)) {
     res.status(404).json(notFoundBody);
     return null;
   }

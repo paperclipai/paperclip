@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "slug": "pandadoc",
+  "name": "PandaDoc",
+  "description": "List and inspect PandaDoc documents, templates, contacts, and folders, and create or send documents via PandaDoc's REST API.",
+  "categories": [
+    "productivity",
+    "content"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/pandadoc.png"
+  },
+  "urlPatterns": [
+    "https://app.pandadoc.com/*",
+    "https://api.pandadoc.com/*",
+    "https://www.pandadoc.com/*"
+  ],
+  "docsUrl": "https://developers.pandadoc.com/reference/about",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect with PandaDoc API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect PandaDoc directly with a vaulted PandaDoc API key (`Authorization: API-Key <key>`).",
+      "defaults": {
+        "serverUrl": "https://api.pandadoc.com/public/v1"
+      },
+      "guidanceMd": "Open PandaDoc Developer Dashboard -> Configuration (https://app.pandadoc.com/a/#/settings/api-dashboard/configuration), generate a Sandbox or Production API key, and paste it here. Paperclip stores the key in its encrypted vault and sends it as `Authorization: API-Key <key>`.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "PandaDoc API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Your PandaDoc API key",
+          "secret": true,
+          "helperMd": "Create a Sandbox or Production API key in PandaDoc API Dashboard. Paperclip invokes only reviewed document/template/contact/folder reads and document/contact writes; destructive document deletion is excluded in v1."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "API-Key "
+      },
+      "consoleLinks": {
+        "keys": "https://app.pandadoc.com/a/#/settings/api-dashboard/configuration",
+        "docs": "https://developers.pandadoc.com/reference/about"
+      }
+    }
+  ],
+  "agentInstructions": {
+    "id": "pandadoc-default-v1",
+    "version": 1,
+    "text": "Use PandaDoc to inspect documents, templates, contacts, and folders, or create and send documents:\n- Start with read-only tools (`pandadoc_list_documents`, `pandadoc_get_document`, `pandadoc_get_document_details`, `pandadoc_list_templates`, `pandadoc_list_contacts`, `pandadoc_list_folders`) before creating or sending documents.\n- Confirm recipient emails and template UUIDs before calling `pandadoc_create_document_from_template` or `pandadoc_send_document`.\n- If a write fails or returns `pandadoc_outcome_unknown`, check `pandadoc_list_documents` or `pandadoc_list_contacts` before retrying to avoid duplicate documents or sends."
+  }
+}

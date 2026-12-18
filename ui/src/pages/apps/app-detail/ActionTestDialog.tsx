@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -45,6 +46,9 @@ import {
 } from "@/components/JsonSchemaForm";
 import { cn, relativeTime } from "@/lib/utils";
 import { appTabHref } from "../app-tabs";
+import { actionLabel } from "./action-permissions";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { safeExternalHttpUrl } from "@/lib/safe-url";
 
 // ---------------------------------------------------------------------------
 // Small format helpers
@@ -127,11 +131,11 @@ export function ActionTestDialog({
     ));
     return tool?.decision ?? "off";
   }, [entry.toolName, selectedAgent]);
-  const title = entry.title ?? entry.toolName;
+  const title = actionLabel(entry);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-(--sz-85vh) overflow-y-auto sm:max-w-2xl">
+      <DialogContent className={cn("max-h-(--sz-85vh) overflow-y-auto sm:max-w-2xl", ANALYTICS_MASK_CLASS)}>
         <DialogHeader>
           <DialogTitle>Test {title}</DialogTitle>
           <DialogDescription>
@@ -202,11 +206,11 @@ export function ActionTestDialog({
 const DECISION_META: Record<ToolConnectionTestDecision, DecisionMeta> = {
   allowed: {
     label: "Allowed",
-    className: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+    className: uiStyle("border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300", "border-success/30 bg-success-surface text-success"),
   },
   ask_first: {
     label: "Ask first",
-    className: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+    className: uiStyle("border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300", "border-warning/30 bg-warning-surface text-warning"),
   },
   off: {
     label: "Off",
@@ -264,7 +268,7 @@ function AgentPicker({
           <ChevronsUpDown className="h-3.5 w-3.5 text-muted-foreground" />
         </button>
       </PopoverTrigger>
-      <PopoverContent align="start" className="w-80 p-0" disablePortal>
+      <PopoverContent align="start" className={cn("w-80 p-0", ANALYTICS_MASK_CLASS)} disablePortal>
         <div className="border-b border-border p-2">
           <div className="relative">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -862,9 +866,9 @@ function AllowedResult({
   const value = outcome.result.result;
   const preview = resultPreview(value);
   return (
-    <div className="rounded-md border border-emerald-500/40 bg-emerald-500/5 p-4">
+    <div className={cn(`rounded-md border ${uiStyle("border-emerald-500/40 bg-emerald-500/5", "border-success/30 bg-success-surface")} p-4`, ANALYTICS_MASK_CLASS)}>
       <div className="flex items-center gap-2">
-        <Check className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+        <Check className={uiStyle("h-4 w-4 text-emerald-600 dark:text-emerald-400", "h-4 w-4 text-success")} />
         <span className="text-sm font-medium text-foreground">{successHeadline(preview.summary, entry, appName)}</span>
       </div>
       <p className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -948,22 +952,22 @@ function PrettyPreview({ value }: { value: unknown }) {
     );
   }
   if (typeof value === "string") {
-    return <pre className="max-h-64 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-background p-3 text-xs text-foreground">{value}</pre>;
+    return <pre className={cn("max-h-64 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-background p-3 text-xs text-foreground", ANALYTICS_MASK_CLASS)}>{value}</pre>;
   }
   if (value && typeof value === "object" && !Array.isArray(value)) {
     return (
       <dl className="max-h-64 overflow-auto divide-y divide-border rounded-md border border-border bg-background text-xs">
         {Object.entries(value as Record<string, unknown>).map(([key, field]) => (
-          <div key={key} className="grid grid-cols-3 gap-3 px-3 py-2">
+          <div key={key} className="grid grid-cols-1 gap-1 px-3 py-2 sm:grid-cols-3 sm:gap-3">
             <dt className="min-w-0 break-words text-muted-foreground">{key}</dt>
-            <dd className="col-span-2 min-w-0 break-words whitespace-pre-wrap text-foreground">{typeof field === "object" && field !== null ? safeStringify(collapseDeep(field, 2)) : cellText(field)}</dd>
+            <dd className="min-w-0 break-words whitespace-pre-wrap text-foreground sm:col-span-2">{typeof field === "object" && field !== null ? safeStringify(collapseDeep(field, 2)) : cellText(field)}</dd>
           </div>
         ))}
       </dl>
     );
   }
   return (
-    <pre className="max-h-64 overflow-auto rounded-md border border-border bg-background p-3 text-xs text-foreground">
+    <pre className={cn("max-h-64 overflow-auto rounded-md border border-border bg-background p-3 text-xs text-foreground", ANALYTICS_MASK_CLASS)}>
       {safeStringify(collapseDeep(value, 2))}
     </pre>
   );
@@ -972,7 +976,7 @@ function PrettyPreview({ value }: { value: unknown }) {
 function PreviewRowCard({ row, index }: { row: Record<string, unknown>; index: number }) {
   const titleKey = ["title", "name", "label"].find((key) => typeof row[key] === "string" && row[key] !== "");
   const summaryKey = ["highlight", "description", "summary"].find((key) => typeof row[key] === "string" && row[key] !== "");
-  const url = typeof row.url === "string" && /^https?:\/\//i.test(row.url) ? row.url : null;
+  const url = safeExternalHttpUrl(row.url);
   const details = Object.entries(row)
     .filter(([key]) => key !== titleKey && key !== summaryKey && (key !== "url" || !url))
     .sort(([left], [right]) => {
@@ -993,9 +997,9 @@ function PreviewRowCard({ row, index }: { row: Record<string, unknown>; index: n
       {details.length > 0 && (
         <dl className="mt-2 space-y-1">
           {details.slice(0, 3).map(([key, field]) => (
-            <div key={key} className="grid grid-cols-3 gap-2">
+            <div key={key} className="grid grid-cols-1 gap-0.5 sm:grid-cols-3 sm:gap-2">
               <dt className="min-w-0 break-words text-muted-foreground">{key}</dt>
-              <dd className="col-span-2 min-w-0 break-all text-foreground">{cellText(field)}</dd>
+              <dd className="min-w-0 break-all text-foreground sm:col-span-2">{cellText(field)}</dd>
             </div>
           ))}
         </dl>
@@ -1036,7 +1040,7 @@ function RawResponseDisclosure({ value, initiallyOpen = false }: { value: unknow
         {showRaw ? "Hide raw response" : "Show raw response"}
       </button>
       {showRaw && (
-        <pre className="mt-2 max-h-64 overflow-auto rounded-md border border-border bg-background p-3 text-xs text-foreground">
+        <pre className={cn("mt-2 max-h-64 overflow-auto rounded-md border border-border bg-background p-3 text-xs text-foreground", ANALYTICS_MASK_CLASS)}>
           {safeStringify(value)}
         </pre>
       )}
@@ -1061,9 +1065,9 @@ function ErrorResult({
   const hints = errorHints(toolErrorMessage, error.reasonCode);
   const needsReconnect = isReconnectError(error.reasonCode);
   return (
-    <div className="rounded-md border border-amber-500/40 bg-amber-500/5 p-4">
+    <div className={cn(`rounded-md border ${uiStyle("border-amber-500/40 bg-amber-500/5", "border-warning/30 bg-warning-surface")} p-4`, ANALYTICS_MASK_CLASS)}>
       <div className="flex items-center gap-2">
-        <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+        <AlertTriangle className={uiStyle("h-4 w-4 text-amber-600 dark:text-amber-400", "h-4 w-4 text-warning")} />
         <span className="text-sm font-medium text-foreground">It didn't work.</span>
       </div>
       <p className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -1202,9 +1206,9 @@ function AskFirstResult({
   const settled = phase === "denied" || phase === "cancelled" || phase === "expired";
 
   return (
-    <div className="rounded-md border border-amber-500/40 bg-amber-500/5 p-4">
+    <div className={`rounded-md border ${uiStyle("border-amber-500/40 bg-amber-500/5", "border-warning/30 bg-warning-surface")} p-4`}>
       <div className="flex items-center gap-2">
-        <ShieldQuestion className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+        <ShieldQuestion className={uiStyle("h-4 w-4 text-amber-600 dark:text-amber-400", "h-4 w-4 text-warning")} />
         <span className="text-sm font-medium text-foreground">Sent for your OK.</span>
       </div>
       <p className="mt-0.5 text-xs text-muted-foreground">{outcome.agentName} needs your approval before this runs.</p>
@@ -1212,7 +1216,7 @@ function AskFirstResult({
       <dl className="mt-3 space-y-1.5 text-sm">
         <div className="flex gap-3">
           <dt className="w-16 shrink-0 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Action</dt>
-          <dd className="text-foreground">{entry.title ?? entry.toolName}</dd>
+          <dd className="text-foreground">{actionLabel(entry)}</dd>
         </div>
         {where && (
           <div className="flex gap-3">
@@ -1269,7 +1273,7 @@ function OffExplanation({
   allAgents: ToolConnectionTestAgent[];
   onSelectAgent: (agentId: string) => void;
 }) {
-  const title = entry.title ?? entry.toolName;
+  const title = actionLabel(entry);
   const permHref = `${appTabHref(connectionId, "permissions")}?focus=${encodeURIComponent(entry.id)}`;
 
   // Other agents are intentionally not summarized up front. Selecting one

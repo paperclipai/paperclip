@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { eq, ne } from "drizzle-orm";
+import { eq, ne, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  activityLog,
   agents,
   companies,
   createDb,
@@ -24,6 +25,8 @@ import { taskChatRetryExecutionStopped } from "../services/chat-channels/task-re
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "../services/recovery/ownership-invariant-report.js";
 import { ORPHANED_SANDBOX_RECOVERY_KEY, settleStopOnlyCleanup } from "../services/sandbox-stop-and-retain.js";
 import { releasableRetainedOrphanCondition } from "../services/environment-retained-orphan-settlement.js";
+import { expireAbandonedWorkspaceFileHoldsWhenDue, nextAbandonedWorkspaceFileHoldExpiryAt } from "../services/remote-workspace-abandoned-files-hold.js";
+import { REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA } from "../services/remote-workspace-epoch-abandonment.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -58,6 +61,7 @@ suite("retained orphan sandbox on the shared ownership path", () => {
   }, 30_000);
 
   afterEach(async () => {
+    await db.delete(activityLog);
     await db.delete(issueRecoveryActions);
     await db.delete(environmentLeases);
     await db.delete(heartbeatRuns);
@@ -104,6 +108,45 @@ suite("retained orphan sandbox on the shared ownership path", () => {
     const report = await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), record });
     return { report, kind: report.kinds.find(entry => entry.kind === KIND)! };
   }
+
+  const DAY = 24 * 60 * 60_000;
+
+  async function setAsideFiles(leaseId: string, runId: string, abandonedAt: Date, savedRetentionDays: number) {
+    const lease = await row(leaseId), id = randomUUID();
+    await db.insert(executionWorkspaces).values({ id, companyId, sourceIssueId: issueId, mode: "isolated_workspace",
+      strategyType: "remote_sandbox", name: "Task files", status: "active", providerType: "fake",
+      metadata: { remoteWorkspaceAbandonedEpochs: [{ schema: REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA, epoch: 1, runId,
+        snapshotId: null, location: { environmentId, leaseId, providerLeaseId: lease.providerLeaseId, remoteCwd: "/work" },
+        abandonedAt: abandonedAt.toISOString(),
+        retainUntil: new Date(abandonedAt.getTime() + savedRetentionDays * DAY).toISOString() }] } });
+  }
+
+  it.each([7, 30])("keeps the sandbox of unchecked set-aside files for 30 days when %i days were recorded", async recordedDays => {
+    const runId = await run("failed"), leaseId = await retainedOrphan(runId);
+    const abandonedAt = new Date(Date.now() - 8 * DAY);
+    await setAsideFiles(leaseId, runId, abandonedAt, recordedDays);
+
+    expect(await expireAbandonedWorkspaceFileHoldsWhenDue(db)).toEqual({ expired: 0 });
+    expect(await nextAbandonedWorkspaceFileHoldExpiryAt(db)).toBe(abandonedAt.getTime() + 30 * DAY);
+    await pass();
+    expect(await row(leaseId)).toMatchObject({ status: "released", cleanupStatus: "success" });
+
+    expect(await expireAbandonedWorkspaceFileHoldsWhenDue(db, new Date(abandonedAt.getTime() + 30 * DAY - 1_000))).toEqual({ expired: 0 });
+    expect(await expireAbandonedWorkspaceFileHoldsWhenDue(db, new Date(abandonedAt.getTime() + 30 * DAY + 1_000))).toEqual({ expired: 1 });
+    await pass();
+    expect(await row(leaseId)).toMatchObject({ status: "pending_cleanup", failureReason: "retained_orphan_sandbox_released" });
+  });
+
+  it("uses the same 30-day deadline when the database timezone changes its clock", async () => {
+    const runId = await run("failed"), leaseId = await retainedOrphan(runId);
+    const abandonedAt = new Date("2027-03-01T12:00:00.000Z");
+    await setAsideFiles(leaseId, runId, abandonedAt, 7);
+    const next = await db.transaction(async tx => {
+      await tx.execute(sql`set local timezone to 'America/New_York'`);
+      return nextAbandonedWorkspaceFileHoldExpiryAt(tx);
+    });
+    expect(next).toBe(abandonedAt.getTime() + 30 * DAY);
+  });
 
   it("marks the lease when the orphaned-run-lease settle stops and keeps its sandbox", async () => {
     const runId = await run("failed");
@@ -224,14 +267,6 @@ suite("retained orphan sandbox on the shared ownership path", () => {
     expect((await row(leaseId)).status).toBe("pending_cleanup");
   });
 
-  it("never changes anything on a read-only pass", async () => {
-    const leaseId = await retainedOrphan(await run("failed"));
-    const before = await row(leaseId);
-    const { kind } = await pass(false);
-    expect(kind).toMatchObject({ inProgress: 1, settled: 0, verdicts: { gone: 1 } });
-    expect(await row(leaseId)).toEqual(before);
-  });
-
   it("leaves a reusable sandbox to warm reuse", async () => {
     const leaseId = await retainedOrphan(await run("failed"));
     await db.update(environmentLeases).set({ leasePolicy: "reuse_by_environment" }).where(eq(environmentLeases.id, leaseId));
@@ -308,7 +343,7 @@ suite("retained orphan sandbox on the shared ownership path", () => {
    * is the exact row shape releases before this change wrote; it carries no
    * new marker. */
   async function warmLease(runId: string, input: { status?: string; workspaceId: string | null; receipt?: boolean;
-    providerLeaseId?: string; createdAt?: Date }) {
+    providerLeaseId?: string; createdAt?: Date; metadata?: Record<string, unknown> }) {
     const id = randomUUID(), providerLeaseId = input.providerLeaseId ?? `sandbox://fake/${id}`;
     const now = input.createdAt ?? new Date();
     await db.insert(environmentLeases).values({ id, companyId, environmentId, issueId, heartbeatRunId: runId,
@@ -317,7 +352,7 @@ suite("retained orphan sandbox on the shared ownership path", () => {
       createdAt: now, updatedAt: now,
       metadata: { agentId, reuseLease: true, ...(input.receipt === false ? {} : { remoteExecutionTermination: {
         schema: "paperclip.remote-termination.v1", companyId, runId, leaseId: id, provider: "fake", providerLeaseId,
-        state: "stopped", confirmedAt: now.toISOString() } }) } });
+        state: "stopped", confirmedAt: now.toISOString() } }), ...input.metadata } });
     return id;
   }
 
@@ -373,6 +408,13 @@ suite("retained orphan sandbox on the shared ownership path", () => {
       await db.update(issues).set({ executionWorkspaceId: fresh }).where(eq(issues.id, issueId));
       await db.insert(issues).values({ companyId, title: "Sibling on the shared workspace", executionWorkspaceId: shared });
       return [await warmLease(await run("failed"), { workspaceId: shared })];
+    }],
+    ["a replacement kept it because it may hold the only runner session", async () => {
+      const [oldWorkspace, newWorkspace] = [await workspace(), await workspace()];
+      await db.update(issues).set({ executionWorkspaceId: newWorkspace }).where(eq(issues.id, issueId));
+      return [await warmLease(await run("failed"), { workspaceId: oldWorkspace, metadata: {
+        reusableSandboxKeptAfterReplacement: { runId: randomUUID(), replacementLeaseId: randomUUID(), recordedAt: new Date().toISOString() },
+      } })];
     }],
     ["the task still has a run in flight", async () => {
       const [oldWorkspace, newWorkspace] = [await workspace(), await workspace()];

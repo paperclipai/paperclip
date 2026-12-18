@@ -11,7 +11,7 @@ import type { SlackSetupActor, SlackSetupOptions } from "./setup/registration.js
 
 type Options = Pick<SlackSetupOptions, "fetch" | "withLock" | "runtimeBotToken" | "linkInstaller"> & {
   ensureAccount: (endpointId: string, user: Record<string, unknown>) => Promise<string>;
-  createLinkIntent: (endpointId: string, principalId: string, expiresInSeconds: number) => Promise<{ confirmationUrl: string; expiresAt: string }>;
+  createLinkIntent: (endpointId: string, principalId: string, expiresInSeconds: number, requester: SlackSetupActor["requester"]) => Promise<{ confirmationUrl: string; expiresAt: string }>;
 };
 const human = (user: Record<string, unknown>, workspaceId: string) =>
   typeof user.id === "string" && /^[UW][A-Z0-9]+$/.test(user.id) && user.team_id === workspaceId &&
@@ -120,7 +120,7 @@ export function slackTestMessageService(db: Db, options: Options) {
         await authorizeTestMessage();
         // The account holder must follow the private Slack challenge and sign in.
         // Selecting a workspace member does not prove identity ownership.
-        const intent = await options.createLinkIntent(endpointId, principalId, 600);
+        const intent = await options.createLinkIntent(endpointId, principalId, 600, actor.requester);
         const [pending] = await db.insert(chatActions).values({ companyId: endpoint.companyId, endpointId, principalId,
           kind: "slack_test_message_invitation", providerActionId: `${actionKey}:invite`, status: "processing", payload: { userId: actor.userId, slackUserId: userId } }).returning();
         try {

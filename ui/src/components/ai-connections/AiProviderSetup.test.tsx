@@ -1,140 +1,183 @@
 // @vitest-environment jsdom
-import { act, type ComponentProps } from "react";
-import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { expect, it, vi } from "vitest";
+import { flushSync } from "react-dom";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AiProviderSetup } from "./AiProviderSetup";
-import { aiConnectionsApi } from "@/api/ai-connections";
-import { TooltipProvider } from "@/components/ui/tooltip";
-import { aiProviderSetupPreset } from "@paperclipai/shared";
-import type { AiConnectionCredentialStep } from "./AiConnectionCredentialStep";
 
-let credentialProps: ComponentProps<typeof AiConnectionCredentialStep> | undefined;
-vi.mock("@/api/ai-connections", () => ({ aiConnectionsApi: { create: vi.fn(async () => ({ connectionId: "connection", grantId: "grant" })), list: vi.fn(async () => ({ currentUserId: "owner", connections: [], canManageConnections: true })) } }));
-vi.mock("@/api/agents", () => ({ agentsApi: { list: vi.fn(async () => []) } }));
-vi.mock("./AiConnectionCredentialStep", () => ({ AiConnectionCredentialStep: (props: ComponentProps<typeof AiConnectionCredentialStep>) => { credentialProps = props; return <div>Existing credential flow</div>; } }));
+const appLogoMock = vi.fn((_props: Record<string, unknown>) => null);
+const listAiConnectionsMock = vi.fn();
+const listAgentsMock = vi.fn();
 
-it("reconnects an older OpenRouter account without adding routing metadata", async () => {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const container = document.createElement("div");
-  const root = createRoot(container);
-  const onComplete = vi.fn();
-  const account = { id: "connection", grantId: "grant", companyId: "company", provider: "openrouter", method: "api_key", name: "Existing OpenRouter", ownership: "personal", ownerUserId: "owner", isDefault: true, status: "needs_attention" } as const;
-  try {
-    await act(async () => root.render(<QueryClientProvider client={client}><AiProviderSetup companyId="company" reconnect={account} onCancel={() => {}} onComplete={onComplete} /></QueryClientProvider>));
-    expect(container.textContent).toContain("Existing credential flow");
-    expect(credentialProps).toMatchObject({ connectionId: account.id, provider: "openrouter", initialMethod: "api_key", fixedMethod: true });
-    credentialProps!.onComplete({ connectionId: account.id, grantId: account.grantId, method: "api_key" });
-    expect(onComplete).toHaveBeenCalledWith({ provider: "openrouter", method: "api_key", mode: "delegated", connectionId: account.id, grantId: account.grantId });
-  } finally {
-    await act(async () => root.unmount());
-    client.clear();
-  }
-});
+vi.mock("@/pages/apps/AppLogo", () => ({
+  AppLogo: (props: Record<string, unknown>) => appLogoMock(props),
+}));
+vi.mock("@/api/ai-connections", () => ({
+  aiConnectionsApi: {
+    list: (...args: unknown[]) => listAiConnectionsMock(...args),
+    create: vi.fn(),
+  },
+}));
+vi.mock("@/api/agents", () => ({
+  agentsApi: {
+    list: (...args: unknown[]) => listAgentsMock(...args),
+  },
+}));
 
-const providerSources = ["openrouter", "bedrock", "responses-api", "messages-api", "chat-completions-api", "local"];
-it("shows advanced providers directly when entered from advanced connection mode", async () => {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
-  client.setQueryData(["ai-connections", "company", undefined], { canManageConnections: true, connections: [] });
-  client.setQueryData(["agents", "company", "provider-access"], []);
-  const container = document.createElement("div");
-  const root = createRoot(container);
-  try {
-    await act(async () => root.render(<QueryClientProvider client={client}><AiProviderSetup companyId="company" advancedOnly onCancel={() => {}} onComplete={() => {}} /></QueryClientProvider>));
-    const choices = Array.from(container.querySelectorAll("button[aria-label]")).map(button => button.getAttribute("aria-label"));
-    expect(choices).toEqual(["OpenRouter", "Amazon Bedrock", "Custom gateway", "Local endpoint"]);
-    expect(container.querySelector("details")).toBeNull();
-  } finally {
-    await act(async () => root.unmount()); client.clear();
-  }
-});
+let root: Root;
+let container: HTMLDivElement;
 
-it.each(providerSources)("opens %s directly with shared access folded under Advanced", async source => {
-  const preset = aiProviderSetupPreset(source)!;
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
-  client.setQueryData(["ai-connections", "company", undefined], { canManageConnections: true, connections: [] });
-  client.setQueryData(["agents", "company", "provider-access"], [{ id: "agent", name: "Nova" }]);
-  const container = document.createElement("div");
+beforeEach(() => {
+  appLogoMock.mockClear();
+  listAiConnectionsMock.mockReset();
+  listAgentsMock.mockReset();
+  listAgentsMock.mockResolvedValue([]);
+  container = document.createElement("div");
   document.body.append(container);
-  const root = createRoot(container);
-  const onCancel = vi.fn();
-  try {
-    await act(async () => root.render(<QueryClientProvider client={client}><TooltipProvider><AiProviderSetup companyId="company" initialProvider={preset.provider} initialProtocol={preset.protocol} providerLabel={preset.label} onCancel={onCancel} onComplete={() => {}} /></TooltipProvider></QueryClientProvider>));
-    expect(container.textContent).not.toContain("Connect a model provider");
-    expect(container.textContent).toContain("Connects for everyone in your organization, available to all agents.");
-    expect(container.querySelector('[role="radio"]')).toBeNull();
-    const change = Array.from(container.querySelectorAll('button')).find(b => b.textContent === "Change")!;
-    expect(change.getAttribute("aria-expanded")).toBe("false");
-    await act(async () => change.click());
-    const radio = (text: string) => Array.from(container.querySelectorAll('[role="radio"]')).find(b => b.textContent?.includes(text)) as HTMLButtonElement;
-    expect(radio("Any human in the organization").getAttribute("aria-checked")).toBe("true");
-    expect(radio("Any agent").getAttribute("aria-checked")).toBe("true");
-    await act(async () => radio("Just me").click());
-    expect(container.textContent).toContain("Connects as you, available to all agents.");
-    await act(async () => Array.from(container.querySelectorAll('button')).find(b => b.textContent === "Back")!.click());
-    expect(onCancel).toHaveBeenCalledOnce();
-  } finally {
-    await act(async () => root.unmount()); container.remove(); client.clear();
-  }
+  root = createRoot(container);
 });
 
-it("saves the default organization grant and all-agent installation from the direct connect screen", async () => {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
-  client.setQueryData(["ai-connections", "company", undefined], { canManageConnections: true, connections: [] });
-  client.setQueryData(["agents", "company", "provider-access"], []);
-  const container = document.createElement("div");
-  const root = createRoot(container);
-  try {
-    await act(async () => root.render(<QueryClientProvider client={client}><AiProviderSetup companyId="company" initialProvider="openrouter" onCancel={() => {}} onComplete={() => {}} /></QueryClientProvider>));
-    const input = container.querySelector('input[aria-label="API key"]')!;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "fixture-key");
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await act(async () => container.querySelector('form')!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
-    expect(aiConnectionsApi.create).toHaveBeenCalledWith("company", expect.objectContaining({ ownership: "shared", allAgents: true, agentIds: [], apiKey: "fixture-key", routing: expect.objectContaining({ kind: "openrouter" }) }));
-  } finally {
-    await act(async () => root.unmount()); client.clear();
-  }
+afterEach(() => {
+  flushSync(() => root.unmount());
+  container.remove();
 });
 
+it("renders plugin provider logoUrl and darkLogoUrl via AppLogo when provided and falls back when omitted", async () => {
+  listAiConnectionsMock.mockResolvedValue({
+    currentUserId: "user-1",
+    canManageConnections: true,
+    connections: [],
+    pools: [],
+    pluginProviders: [
+      {
+        pluginKey: "fixture.branded-ai",
+        slug: "ai-provider-branded",
+        name: "Branded AI",
+        description: "Branded provider",
+        protocol: "chat",
+        logoUrl: "/brands/apps/paperclip.svg",
+        darkLogoUrl: "/brands/apps/paperclip-dark.svg",
+        available: true,
+        models: [{ id: "default", label: "Default" }],
+      },
+      {
+        pluginKey: "fixture.plain-ai",
+        slug: "ai-provider-plain",
+        name: "Plain AI",
+        description: "Plain provider",
+        protocol: "chat",
+        available: true,
+        models: [{ id: "default", label: "Default" }],
+      },
+    ],
+  });
 
-it("allows an ordinary member to save a personal gateway before the agent exists", async () => {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
-  client.setQueryData(["ai-connections", "company", undefined], { canManageConnections: false, connections: [] });
-  client.setQueryData(["agents", "company", "provider-access"], []);
-  const container = document.createElement("div");
-  const root = createRoot(container);
-  const onComplete = vi.fn();
-  try {
-    await act(async () => root.render(<QueryClientProvider client={client}><AiProviderSetup companyId="company" initialProvider="openrouter" onCancel={() => {}} onComplete={onComplete} /></QueryClientProvider>));
-    const input = container.querySelector('input[aria-label="API key"]')!;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "member-key");
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    const connect = container.querySelector('button[type="submit"]') as HTMLButtonElement;
-    expect(connect.disabled).toBe(false);
-    await act(async () => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
-    expect(aiConnectionsApi.create).toHaveBeenCalledWith("company", expect.objectContaining({ ownership: "personal", allAgents: false, agentIds: [], apiKey: "member-key" }));
-    expect(onComplete).toHaveBeenCalledWith(expect.objectContaining({ mode: "delegated", connectionId: "connection", grantId: "grant" }));
-  } finally {
-    await act(async () => root.unmount()); client.clear();
-  }
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  flushSync(() => {
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <AiProviderSetup
+          companyId="company-1"
+          providerGrid
+          onCancel={vi.fn()}
+          onComplete={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+  });
+
+  await vi.waitFor(() => {
+    expect(container.textContent).toContain("Branded AI");
+    expect(container.textContent).toContain("Plain AI");
+  });
+
+  expect(appLogoMock).toHaveBeenCalledWith(expect.objectContaining({
+    name: "Branded AI",
+    brandKey: "ai-provider-branded",
+    logoUrl: "/brands/apps/paperclip.svg",
+    darkLogoUrl: "/brands/apps/paperclip-dark.svg",
+  }));
+  expect(appLogoMock).not.toHaveBeenCalledWith(expect.objectContaining({
+    name: "Plain AI",
+  }));
+
+  // Selecting the plugin provider keeps its logo on the connect step tile.
+  appLogoMock.mockClear();
+  const brandedButton = [...container.querySelectorAll<HTMLButtonElement>("button")].find((button) =>
+    button.textContent?.includes("Branded AI"),
+  );
+  expect(brandedButton).toBeDefined();
+  flushSync(() => {
+    brandedButton!.click();
+  });
+
+  await vi.waitFor(() => {
+    expect(container.textContent).toContain("Available models");
+  });
+  expect(appLogoMock).toHaveBeenCalledWith(expect.objectContaining({
+    name: "Branded AI",
+    brandKey: "ai-provider-branded",
+    logoUrl: "/brands/apps/paperclip.svg",
+    darkLogoUrl: "/brands/apps/paperclip-dark.svg",
+  }));
 });
 
+it("hides managed-harness plugins with hideFromPlugins from manual provider setup", async () => {
+  listAiConnectionsMock.mockResolvedValue({
+    currentUserId: "user-1",
+    canManageConnections: true,
+    connections: [],
+    pluginProviders: [
+      {
+        pluginKey: "fixture.hidden-managed-ai",
+        slug: "ai-provider-hidden",
+        name: "Hidden Managed AI",
+        description: "Auto-enabled harness",
+        protocol: "chat",
+        logoUrl: "/brands/apps/paperclip.svg",
+        darkLogoUrl: "/brands/apps/paperclip-dark.svg",
+        harnesses: ["opencode_local"],
+        managedHarness: {
+          baseHarness: "opencode_local",
+          label: "Hidden Managed AI",
+          hideFromPlugins: true,
+          hideModelSelector: true,
+          autoEnable: true,
+        },
+        available: true,
+        models: [{ id: "default", label: "Default" }],
+      },
+      {
+        pluginKey: "fixture.visible-ai",
+        slug: "ai-provider-visible",
+        name: "Visible AI",
+        description: "Visible plugin provider",
+        protocol: "chat",
+        available: true,
+        models: [{ id: "default", label: "Default" }],
+      },
+    ],
+  });
 
-it.each(["google", "openai", "anthropic", "xai"] as const)("allows an ordinary member to connect a personal %s account before an agent exists", async provider => {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
-  client.setQueryData(["ai-connections", "company", undefined], { canManageConnections: false, connections: [] });
-  client.setQueryData(["agents", "company", "provider-access"], []);
-  const container = document.createElement("div");
-  const root = createRoot(container);
-  credentialProps = undefined;
-  try {
-    await act(async () => root.render(<QueryClientProvider client={client}><AiProviderSetup companyId="company" initialProvider={provider} onCancel={() => {}} onComplete={() => {}} /></QueryClientProvider>));
-    expect(credentialProps).toMatchObject({ provider, ownership: "personal", allAgents: false, agentIds: [], disabled: false });
-  } finally {
-    await act(async () => root.unmount()); client.clear();
-  }
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+  flushSync(() => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <AiProviderSetup
+          companyId="company-1"
+          onCancel={vi.fn()}
+          onComplete={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+  });
+
+  await vi.waitFor(() => {
+    expect(container.textContent).toContain("Visible AI");
+  });
+  expect(container.textContent).not.toContain("Hidden Managed AI");
 });

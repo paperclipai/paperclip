@@ -63,6 +63,7 @@ const mockBuiltInAgentService = vi.hoisted(() => ({
 const mockAccessService = vi.hoisted(() => ({
   canUser: vi.fn(),
   decide: vi.fn(),
+  decideReads: vi.fn(),
   hasPermission: vi.fn(),
   getMembership: vi.fn(),
   ensureMembership: vi.fn(),
@@ -699,6 +700,92 @@ describe("agent permission routes", () => {
     ]);
   });
 
+  it("checks board agent:read once per company instead of once per agent row", async () => {
+    const secondAgentId = "33333333-3333-4333-8333-333333333333";
+    const thirdAgentId = "44444444-4444-4444-8444-444444444444";
+    mockAgentService.list.mockResolvedValue([
+      { ...baseAgent, id: agentId, name: "Alpha" },
+      { ...baseAgent, id: secondAgentId, name: "Beta" },
+      { ...baseAgent, id: thirdAgentId, name: "Gamma" },
+    ]);
+    mockAccessService.decide.mockResolvedValue({
+      allowed: true,
+      reason: "allow_company_member",
+      explanation: "Allowed by company membership.",
+    });
+
+    const app = await createApp({
+      type: "board",
+      userId: "member-user",
+      source: "cloud_tenant",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+    });
+
+    const res = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/companies/${companyId}/agents`));
+
+    expect(res.status).toBe(200);
+    expect(res.body).toHaveLength(3);
+    const readCalls = mockAccessService.decide.mock.calls.filter(
+      ([arg]) => (arg as { action?: string })?.action === "agent:read",
+    );
+    expect(readCalls).toHaveLength(1);
+    expect(readCalls[0]?.[0]).toMatchObject({
+      action: "agent:read",
+      resource: { type: "company", companyId },
+    });
+
+    mockAccessService.decide.mockClear();
+    mockAccessService.decide.mockResolvedValue({
+      allowed: false,
+      reason: "deny_missing_membership",
+      explanation: "Denied.",
+    });
+    const deniedRes = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/companies/${companyId}/agents`));
+    expect(deniedRes.status).toBe(200);
+    expect(deniedRes.body).toEqual([]);
+  });
+
+  it("preserves per-agent read filtering and config restriction for agent actors", async () => {
+    const peerAgentId = "33333333-3333-4333-8333-333333333333";
+    mockAgentService.list.mockResolvedValue([
+      { ...baseAgent, id: agentId, adapterConfig: { model: "secret-model" }, runtimeConfig: { heartbeat: { enabled: true } } },
+      { ...baseAgent, id: peerAgentId, adapterConfig: { model: "peer-model" }, runtimeConfig: { heartbeat: { enabled: true } } },
+    ]);
+    mockAccessService.decide.mockImplementation(async (input: { action?: string; resource?: { agentId?: string } }) => {
+      if (input.action === "agent:read") {
+        return {
+          allowed: input.resource?.agentId === agentId,
+          reason: input.resource?.agentId === agentId ? "allow_self" : "deny_boundary",
+          explanation: "Filtered by agent boundary.",
+        };
+      }
+      return {
+        allowed: false,
+        reason: "deny_missing_grant",
+        explanation: "No config read grant.",
+      };
+    });
+
+    const app = await createApp({
+      type: "agent",
+      agentId,
+      companyId,
+      source: "agent_key",
+      runId: null,
+    });
+
+    const res = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/companies/${companyId}/agents`));
+
+    expect(res.status).toBe(200);
+    expect(res.body).toHaveLength(1);
+    expect(res.body[0]).toMatchObject({
+      id: agentId,
+      adapterConfig: {},
+      runtimeConfig: {},
+    });
+  });
+
   it.each([{ spentMonthlyCents: 0 }, { name: "Renamed", spentMonthlyCents: 0 }])(
     "rejects accounting fields before applying an agent update: %j", async payload => {
       const app = await createApp({ type: "board", userId: "board-user", source: "session", isInstanceAdmin: true, companyIds: [companyId] });
@@ -1293,7 +1380,7 @@ describe("agent permission routes", () => {
     expect(res.status, JSON.stringify(res.body)).toBe(403);
     expect(res.body.error).toContain("Missing permission: agents:create.");
     expect(res.body.error).toContain("no other route overrides this denial");
-    expect(res.body.error).toContain("A board user can hire the agent directly");
+    expect(res.body.error).toContain("A user can hire the agent directly");
     expect(mockAgentService.create).not.toHaveBeenCalled();
     expect(mockApprovalService.create).not.toHaveBeenCalled();
   });
@@ -1496,7 +1583,6 @@ describe("agent permission routes", () => {
           heartbeat: {
             enabled: false,
             intervalSec: 3600,
-            maxConcurrentRuns: 20,
           },
         },
       }),
@@ -1611,7 +1697,6 @@ describe("agent permission routes", () => {
           heartbeat: {
             enabled: false,
             intervalSec: 3600,
-            maxConcurrentRuns: 20,
           },
         },
       }),
@@ -1765,7 +1850,7 @@ describe("agent permission routes", () => {
     const res = await requestApp(app, send);
 
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain("only a board user can terminate an agent");
+    expect(res.body.error).toContain("only a user can terminate an agent");
     expect(res.body.error).toContain(`[the agent's profile](/PAP/agents/${agentId})`);
     expect(mockAgentService.terminate).not.toHaveBeenCalled();
     expect(mockAgentService.update).not.toHaveBeenCalled();
@@ -1809,7 +1894,7 @@ describe("agent permission routes", () => {
     const res = await requestApp(app, send);
 
     expect(res.status, JSON.stringify(res.body)).toBe(403);
-    expect(res.body.error).toBe("Board access required");
+    expect(res.body.error).toBe("User access required");
     expect(res.body.code).toBe("board_access_required");
     expect(res.body.remediation).toContain("this denial is final");
     expect(res.body.remediation).toContain(`[Open the agent's profile](/<prefix>/agents/${agentId})`);
@@ -2400,6 +2485,29 @@ describe("agent permission routes", () => {
     expect(mockAccessService.setPrincipalPermission).not.toHaveBeenCalled();
   });
 
+  it("returns only the inbox mine rows the agent may read", async () => {
+    mockIssueService.list.mockResolvedValue([
+      { id: "issue-open", companyId, identifier: "PAP-1", title: "Readable", status: "todo" },
+      { id: "issue-denied", companyId, identifier: "PAP-2", title: "Not readable", status: "todo" },
+    ]);
+    mockAccessService.decideReads.mockResolvedValue([{ allowed: true }, { allowed: false }]);
+    const app = await createApp({ type: "agent", agentId, companyId, runId: "run-1", source: "agent_key" });
+
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .get("/api/agents/me/inbox/mine")
+      .query({ userId: "board-user" }));
+
+    expect(res.status).toBe(200);
+    expect(res.body.map((row: { id: string }) => row.id)).toEqual(["issue-open"]);
+    expect(mockAccessService.decideReads).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "agent", agentId }),
+      [
+        expect.objectContaining({ type: "issue", companyId, issueId: "issue-open" }),
+        expect.objectContaining({ type: "issue", companyId, issueId: "issue-denied" }),
+      ],
+    );
+  });
+
   it("exposes a dedicated agent route for the inbox mine view", async () => {
     mockIssueService.list.mockResolvedValue([
       {
@@ -2409,6 +2517,7 @@ describe("agent permission routes", () => {
         status: "todo",
       },
     ]);
+    mockAccessService.decideReads.mockResolvedValue([{ allowed: true }]);
 
     const app = await createApp({
       type: "agent",
@@ -2432,6 +2541,7 @@ describe("agent permission routes", () => {
       },
     ]);
     expect(mockIssueService.list).toHaveBeenCalledWith(companyId, {
+      readCondition: expect.anything(),
       touchedByUserId: "board-user",
       inboxArchivedByUserId: "board-user",
       status: "backlog,todo,in_progress,in_review,blocked,done",
@@ -2703,7 +2813,7 @@ describe("agent permission routes", () => {
     expect(mockApprovalService.create).toHaveBeenCalledWith(companyId, expect.objectContaining({ payload: expect.objectContaining({ budgetMonthlyCents: 5000 }) }));
     expect(mockBudgetService.upsertPolicy).not.toHaveBeenCalled();
   });
-  it("budget authority: forwards the actual board identity on legacy updates", async () => {
+  it("budget authority: forwards the Paperclip instance identity on legacy updates", async () => {
     const app = createApp({ type: "board", userId: "operator-user", source: "session", companyIds: [companyId] });
     const response = await requestApp(app, url => request(url).patch(`/api/agents/${agentId}`).send({ budgetMonthlyCents: 5000 }));
     expect(response.status).toBe(200);

@@ -1,8 +1,9 @@
+import { finishCloudBootstrapDiagnostics, measureCloudBootstrapPhase } from "../services/cloud-bootstrap-diagnostics.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { idleApiActivity } from "../services/idle-api-activity.js";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { Request, RequestHandler } from "express";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, exists, isNull, sql, type Placeholder } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -13,6 +14,7 @@ import {
   companyMemberships,
   heartbeatRuns,
   instanceUserRoles,
+  principalPermissionGrants,
 } from "@paperclipai/db";
 import {
   MAX_ISSUE_PREFIX_ATTEMPTS,
@@ -23,13 +25,16 @@ import {
   rekeyCompanyIssueIdentifiers,
 } from "../services/issue-prefix.js";
 import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
-import { agentRunWritesRevoked } from "../agent-run-cancellation.js";
+import { agentRunSupersededByFreshContinuation, agentRunWritesRevoked } from "../agent-run-cancellation.js";
 import { loadAgentRunAuthentication } from "./agent-run-authentication.js";
 import { isUuidLike, normalizeAgentApiKeyScope, type DeploymentMode } from "@paperclipai/shared";
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
 import { logger } from "./logger.js";
-import { captureRunIdentity } from "../services/run-identity.js";
-import { boardAuthService } from "../services/board-auth.js";
+import { localAgentProcessBoundary, type LocalAgentProcessBoundary } from "./local-agent-process-boundary.js";
+import { localOperatorCredential, type LocalOperatorCredential } from "./local-operator-credential.js";
+import { resolveRequestRunIdentity } from "../services/run-identity.js";
+import { boardAuthService, createDebouncedKeyToucher } from "../services/board-auth.js";
+import { preparedStatement } from "../services/prepared-statements.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { beginIdleTrackedWork } from "../services/task-admission.js";
 import { notifyChatCompanyAuthorityChange } from "../services/chat-run-milestone-notifications.js";
@@ -42,10 +47,26 @@ export {
 import { syncCloudTenantWrites } from "./cloud-tenant-sync.js";
 import { resolveOwnerInstanceAdmin } from "../services/cloud-tenant-authority.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
+import { grantsForHumanRole, normalizeHumanRole } from "../services/company-member-roles.js";
+import {
+  invalidateInstanceAdminReadCache,
+  invalidateMembershipReadCache,
+  invalidatePermissionGrantReadCache,
+  readCachedActiveUserCompanyMemberships,
+  readCachedCloudTenantMembershipsWithStaleAdmin,
+  readCachedInstanceAdmin,
+  readCachedResponsibleUserMemberships,
+  withScopedMembershipCacheInvalidation,
+} from "../services/membership-read-cache.js";
 import { forbidden, unauthorized, unprocessable } from "../errors.js";
 
 export { isCloudManagedInstance } from "../services/cloud-instance.js";
-import { cloudTenantPrimaryCompanyId, isCloudManagedInstance } from "../services/cloud-instance.js";
+import {
+  cloudTenantPrimaryCompanyId,
+  cloudTenantStackIdAccepted,
+  isCloudManagedInstance,
+  presentedCloudTenantCredential,
+} from "../services/cloud-instance.js";
 
 function hashToken(token: string) {
   return createHash("sha256").update(token).digest("hex");
@@ -69,61 +90,46 @@ function invalidAgentTokenMessage(token: string) {
   return "Agent token did not verify; obtain fresh credentials and retry";
 }
 
-async function resolveLegacyRunResponsibleUserId(
-  db: Db,
-  input: { companyId: string; agentId: string; runId: string },
-) {
-  if (!isUuidLike(input.runId)) return null;
-  const run = await db
-    .select({ responsibleUserId: heartbeatRuns.responsibleUserId })
-    .from(heartbeatRuns)
-    .where(
-      and(
-        eq(heartbeatRuns.id, input.runId),
-        eq(heartbeatRuns.companyId, input.companyId),
-        eq(heartbeatRuns.agentId, input.agentId),
-      ),
-    )
-    .then((rows) => rows[0] ?? null);
-  return normalizeOptionalString(run?.responsibleUserId);
+const agentAuthenticationFields = {
+  companyId: agents.companyId,
+  status: agents.status,
+  lifecycleHolds: agents.lifecycleHolds,
+};
+
+type Bound<Value> = Value | Placeholder;
+
+export function agentAuthenticationQuery(db: Db, agentId: Bound<string>) {
+  return db.select(agentAuthenticationFields).from(agents).where(eq(agents.id, agentId));
 }
 
-async function loadResponsibleUserMemberships(
-  db: Db,
-  input: { companyId: string; userId: string | null },
-) {
-  if (!input.userId) return [];
-  const [user, memberships] = await Promise.all([
-    db
-      .select({ id: authUsers.id })
-      .from(authUsers)
-      .where(eq(authUsers.id, input.userId))
-      .then((rows) => rows[0] ?? null),
-    db
-      .select({
-        companyId: companyMemberships.companyId,
-        membershipRole: companyMemberships.membershipRole,
-        status: companyMemberships.status,
-      })
-      .from(companyMemberships)
-      .where(
-        and(
-          eq(companyMemberships.companyId, input.companyId),
-          eq(companyMemberships.principalType, "user"),
-          eq(companyMemberships.principalId, input.userId),
-          eq(companyMemberships.status, "active"),
-        ),
-      ),
-  ]);
-  return user ? memberships : [];
+const agentAuthenticationStatement = preparedStatement(db =>
+  agentAuthenticationQuery(db, sql.placeholder("agentId")).prepare("agent_authentication"));
+
+function loadAgentAuthentication(db: Db, agentId: string) {
+  return agentAuthenticationStatement(db).execute({ agentId }).then((rows) => rows[0] ?? null);
 }
 
-/**
- * The user's own active company memberships — the exact company scope a
- * locally authenticated session actor carries. Shared by the session path
- * and the Cloud trusted-header path so both resolve the same access set.
- */
-async function loadActiveUserCompanyMemberships(db: Db, userId: string) {
+export function agentApiKeyAuthenticationQuery(db: Db, keyHash: Bound<string>) {
+  return db
+    .select({
+      id: agentApiKeys.id,
+      agentId: agentApiKeys.agentId,
+      companyId: agentApiKeys.companyId,
+      responsibleUserId: agentApiKeys.responsibleUserId,
+      scopeConfig: agentApiKeys.scopeConfig,
+      expiresAt: agentApiKeys.expiresAt,
+      revokedAt: agentApiKeys.revokedAt,
+      agentRecord: sql<{ companyId: string; status: string; lifecycleHolds: string[] | null } | null>`(select jsonb_build_object('companyId', ${agents}."company_id", 'status', ${agents}."status", 'lifecycleHolds', ${agents}."lifecycle_holds") from ${agents} where ${agents}."id" = ${agentApiKeys}."agent_id")`,
+    })
+    .from(agentApiKeys)
+    .where(and(eq(agentApiKeys.keyHash, keyHash), isNull(agentApiKeys.revokedAt)));
+}
+
+const agentApiKeyAuthenticationStatement = preparedStatement((db) =>
+  agentApiKeyAuthenticationQuery(db, sql.placeholder("keyHash")).prepare("agent_api_key_authentication"),
+);
+
+export function responsibleUserMembershipsQuery(db: Db, input: { companyId: Bound<string>; userId: Bound<string> }) {
   return db
     .select({
       companyId: companyMemberships.companyId,
@@ -133,11 +139,98 @@ async function loadActiveUserCompanyMemberships(db: Db, userId: string) {
     .from(companyMemberships)
     .where(
       and(
+        eq(companyMemberships.companyId, input.companyId),
         eq(companyMemberships.principalType, "user"),
-        eq(companyMemberships.principalId, userId),
+        eq(companyMemberships.principalId, input.userId),
         eq(companyMemberships.status, "active"),
+        exists(db.select({ id: authUsers.id }).from(authUsers).where(eq(authUsers.id, input.userId))),
       ),
     );
+}
+
+const responsibleUserMembershipsStatement = preparedStatement(db => responsibleUserMembershipsQuery(db, {
+  companyId: sql.placeholder("companyId"),
+  userId: sql.placeholder("userId"),
+}).prepare("responsible_user_memberships"));
+
+async function loadResponsibleUserMemberships(
+  db: Db,
+  input: { companyId: string; userId: string | null },
+) {
+  if (!input.userId) return [];
+  const userId = input.userId;
+  return readCachedResponsibleUserMemberships(db, { companyId: input.companyId, userId }, () =>
+    responsibleUserMembershipsStatement(db).execute({ companyId: input.companyId, userId }));
+}
+
+function activeUserMembershipFilter(userId: string) {
+  return and(
+    eq(companyMemberships.principalType, "user"),
+    eq(companyMemberships.principalId, userId),
+    eq(companyMemberships.status, "active"),
+  );
+}
+
+async function loadActiveUserCompanyMemberships(db: Db, userId: string) {
+  return readCachedActiveUserCompanyMemberships(db, userId, () => db
+    .select({
+      companyId: companyMemberships.companyId,
+      membershipRole: companyMemberships.membershipRole,
+      status: companyMemberships.status,
+    })
+    .from(companyMemberships)
+    .where(activeUserMembershipFilter(userId)));
+}
+
+async function loadCloudTenantMembershipsWithStaleAdmin(db: Db, userId: string) {
+  return readCachedCloudTenantMembershipsWithStaleAdmin(db, userId, () => db
+    .select({
+      companyId: companyMemberships.companyId,
+      membershipRole: companyMemberships.membershipRole,
+      status: companyMemberships.status,
+      staleInstanceAdmin: sql<boolean>`exists (select 1 from ${instanceUserRoles}
+        where ${instanceUserRoles.userId} = ${userId} and ${instanceUserRoles.role} = 'instance_admin')`,
+      grantedPermissionKeys: sql<string[] | null>`(select array_agg(${principalPermissionGrants.permissionKey})
+        from ${principalPermissionGrants}
+        where ${principalPermissionGrants.companyId} = ${companyMemberships.companyId}
+          and ${principalPermissionGrants.principalType} = 'user'
+          and ${principalPermissionGrants.principalId} = ${userId})`,
+    })
+    .from(companyMemberships)
+    .where(activeUserMembershipFilter(userId)));
+}
+
+/** A lock held elsewhere fails the repair quickly instead of holding the request. */
+const CLOUD_TENANT_GRANT_REPAIR_LOCK_TIMEOUT_MS = 2_000;
+const CLOUD_TENANT_GRANT_REPAIR_STATEMENT_TIMEOUT_MS = 5_000;
+
+function missesDefaultGrants(grantedPermissionKeys: unknown, membershipRole: string) {
+  if (!Array.isArray(grantedPermissionKeys)) return true;
+  const granted = new Set(grantedPermissionKeys);
+  return grantsForHumanRole(normalizeHumanRole(membershipRole, "operator"))
+    .some((grant) => !granted.has(grant.permissionKey));
+}
+
+async function repairCloudTenantDefaultGrants(
+  db: Db,
+  input: { companyId: string; userId: string; membershipRole: string },
+) {
+  const scope = {
+    companyId: input.companyId,
+    principalType: "user" as const,
+    principalId: input.userId,
+  };
+  await withScopedMembershipCacheInvalidation(db, scope, () => db.transaction(async (tx) => {
+    await tx.execute(sql`select set_config('lock_timeout', ${`${CLOUD_TENANT_GRANT_REPAIR_LOCK_TIMEOUT_MS}ms`}, true),
+      set_config('statement_timeout', ${`${CLOUD_TENANT_GRANT_REPAIR_STATEMENT_TIMEOUT_MS}ms`}, true)`);
+    await ensureHumanRoleDefaultGrants(tx as unknown as Db, {
+      companyId: input.companyId,
+      principalId: input.userId,
+      membershipRole: input.membershipRole,
+      grantedByUserId: null,
+    });
+  }));
+  invalidatePermissionGrantReadCache(db, scope);
 }
 
 async function auditAgentJwtRunHeaderMismatch(
@@ -210,6 +303,8 @@ async function auditAgentKeyMissingResponsibleUser(
 interface ActorMiddlewareOptions {
   deploymentMode: DeploymentMode;
   resolveSession?: (req: Request) => Promise<BetterAuthSessionResult | null>;
+  localAgentProcessBoundary?: LocalAgentProcessBoundary | null;
+  localOperatorCredential?: LocalOperatorCredential | null;
 }
 
 const publicRoutineWebhookPath = /^\/api\/routine-triggers\/public\/[a-f0-9]{24}\/fire\/?$/i;
@@ -218,13 +313,42 @@ const publicMcpGatewayProtocolPath = /^\/mcp\/gateways\/gw_[a-f0-9]{32}\/?$/i;
 
 export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHandler {
   const boardAuth = boardAuthService(db);
+  const touchAgentApiKey = createDebouncedKeyToucher((keyId) =>
+    db
+      .update(agentApiKeys)
+      .set({ lastUsedAt: new Date() })
+      .where(eq(agentApiKeys.id, keyId)),
+  );
+  const touchAgentApiKeyInBackground = (keyId: string) => {
+    const finish = beginIdleTrackedWork();
+    void touchAgentApiKey(keyId)
+      .catch((err) => {
+        logger.warn({ err, keyId }, "Failed to update agent API key lastUsedAt");
+      })
+      .finally(finish);
+  };
+  const touchBoardApiKeyInBackground = (keyId: string) => {
+    const finish = beginIdleTrackedWork();
+    void boardAuth
+      .touchBoardApiKey(keyId)
+      .catch((err) => {
+        logger.warn({ err, keyId }, "Failed to update board API key lastUsedAt");
+      })
+      .finally(finish);
+  };
+  const localBoundary = opts.deploymentMode === "local_trusted"
+    ? opts.localAgentProcessBoundary === undefined ? localAgentProcessBoundary() : opts.localAgentProcessBoundary
+    : null;
+  const operatorCredential = opts.deploymentMode === "local_trusted"
+    ? opts.localOperatorCredential === undefined ? localOperatorCredential() : opts.localOperatorCredential
+    : null;
   const authenticate: RequestHandler = async (req, _res, next) => {
     req.actor =
       opts.deploymentMode === "local_trusted"
         ? {
             type: "board",
             userId: "local-board",
-            userName: "Local Board",
+            userName: "Local user",
             userEmail: null,
             isInstanceAdmin: true,
             source: "local_implicit",
@@ -279,12 +403,12 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         }
         if (session?.user?.id && session.session?.id) {
           const userId = session.user.id;
-          const [roleRow, memberships] = await Promise.all([
-            db
+          const [isInstanceAdmin, memberships] = await Promise.all([
+            readCachedInstanceAdmin(db, userId, () => db
               .select({ id: instanceUserRoles.id })
               .from(instanceUserRoles)
               .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
-              .then((rows) => rows[0] ?? null),
+              .then((rows) => rows.length > 0)),
             loadActiveUserCompanyMemberships(db, userId),
           ]);
           req.actor = {
@@ -295,13 +419,21 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
             userEmail: session.user.email ?? null,
             companyIds: memberships.map((row) => row.companyId),
             memberships,
-            isInstanceAdmin: Boolean(roleRow),
+            isInstanceAdmin,
             runId: runIdHeader ?? undefined,
             source: "session",
           };
           next();
           return;
         }
+      }
+      if (req.actor.source === "local_implicit") {
+        const operatorPresent = !operatorCredential?.required
+          || operatorCredential.hasOperatorHeader(req.headers)
+          || operatorCredential.hasSocketToken(req.method, req.headers, req.query as Record<string, unknown>)
+          || operatorCredential.hasDirectReadCookie(req.method, req.path, req.headers);
+        const granted = operatorPresent && (await localBoundary?.grantsImplicitBoard(req.socket)) === true;
+        if (!granted) req.actor = { type: "none", source: "none" };
       }
       if (runIdHeader) req.actor.runId = runIdHeader;
       next();
@@ -314,50 +446,66 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       return;
     }
 
-    const boardKey = await boardAuth.findBoardApiKeyByToken(token);
-    if (boardKey) {
-      const access = await boardAuth.resolveBoardAccess(boardKey.userId);
-      if (access.user) {
-        await boardAuth.touchBoardApiKey(boardKey.id);
-        req.actor = {
-          type: "board",
-          userId: boardKey.userId,
-          userName: access.user?.name ?? null,
-          userEmail: access.user?.email ?? null,
-          companyIds: access.companyIds,
-          memberships: access.memberships,
-          isInstanceAdmin: access.isInstanceAdmin,
-          keyId: boardKey.id,
-          runId: runIdHeader || undefined,
-          source: "board_key",
-        };
-        if (isCloudManagedInstance() && (access.isInstanceAdmin || access.companyIds.length)) {
-          _res.once("finish", () => { if (_res.statusCode >= 200 && _res.statusCode < 400) idleApiActivity.record(); });
-        }
-        next();
-        return;
+    const verifiedClaims = verifyLocalAgentJwt(token);
+    const authenticatedBoardKey = verifiedClaims ? null : await boardAuth.authenticateBoardApiKey(token);
+    if (authenticatedBoardKey) {
+      const { key: boardKey, access } = authenticatedBoardKey;
+      touchBoardApiKeyInBackground(boardKey.id);
+      const scopedCompanyIds = boardKey.companyId
+        ? access.companyIds.filter((id) => id === boardKey.companyId)
+        : access.companyIds;
+      const scopedMemberships = boardKey.companyId
+        ? access.memberships.filter((m) => m.companyId === boardKey.companyId)
+        : access.memberships;
+      const hasKeyRestriction = Boolean(
+        boardKey.companyId || boardKey.lockedProfile || boardKey.scopes,
+      );
+      req.actor = {
+        type: "board",
+        userId: boardKey.userId,
+        userName: access.user.name ?? null,
+        userEmail: access.user.email ?? null,
+        companyIds: scopedCompanyIds,
+        memberships: scopedMemberships,
+        isInstanceAdmin: hasKeyRestriction ? false : access.isInstanceAdmin,
+        ignoreInstanceAdmin: hasKeyRestriction ? true : undefined,
+        keyId: boardKey.id,
+        keyCompanyId: boardKey.companyId ?? null,
+        keyLockedProfile: boardKey.lockedProfile ?? null,
+        keyScopes: boardKey.scopes ?? null,
+        runId: runIdHeader || undefined,
+        source: "board_key",
+      };
+      if (isCloudManagedInstance() && (!hasKeyRestriction && access.isInstanceAdmin || scopedCompanyIds.length)) {
+        _res.once("finish", () => { if (_res.statusCode >= 200 && _res.statusCode < 400) idleApiActivity.record(); });
       }
+      next();
+      return;
     }
 
-    const tokenHash = hashToken(token);
-    const key = await db
-      .select()
-      .from(agentApiKeys)
-      .where(and(eq(agentApiKeys.keyHash, tokenHash), isNull(agentApiKeys.revokedAt)))
-      .then((rows) => rows[0] ?? null);
+    const key = verifiedClaims
+      ? null
+      : await agentApiKeyAuthenticationStatement(db)
+          .execute({ keyHash: hashToken(token) })
+          .then((rows) => rows.find((row) => !row.expiresAt || row.expiresAt.getTime() > Date.now()) ?? null);
 
     if (!key) {
-      const claims = verifyLocalAgentJwt(token);
+      const claims = verifiedClaims;
       if (!claims) {
         next(unauthorized(invalidAgentTokenMessage(token)));
         return;
       }
 
-      const agentRecord = await db
-        .select()
-        .from(agents)
-        .where(eq(agents.id, claims.sub))
-        .then((rows) => rows[0] ?? null);
+      const normalizedRunIdHeader = normalizeOptionalString(runIdHeader);
+      const runHeaderMismatch = Boolean(normalizedRunIdHeader && normalizedRunIdHeader !== claims.run_id);
+      const [agentRecord, [identityRun]] = await Promise.all([
+        loadAgentAuthentication(db, claims.sub),
+        runHeaderMismatch ? Promise.resolve([]) : loadAgentRunAuthentication(db, {
+          runId: claims.run_id,
+          companyId: claims.company_id,
+          agentId: claims.sub,
+        }),
+      ]);
 
       if (!agentRecord || agentRecord.companyId !== claims.company_id) {
         next(unauthorized("Agent record is missing or belongs to another company; obtain fresh credentials and retry"));
@@ -377,8 +525,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      const normalizedRunIdHeader = normalizeOptionalString(runIdHeader);
-      if (normalizedRunIdHeader && normalizedRunIdHeader !== claims.run_id) {
+      if (normalizedRunIdHeader && runHeaderMismatch) {
         await auditAgentJwtRunHeaderMismatch(db, {
           companyId: claims.company_id,
           agentId: claims.sub,
@@ -397,23 +544,20 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      const [identityRun] = await loadAgentRunAuthentication(db, {
-        runId: claims.run_id,
-        companyId: claims.company_id,
-        agentId: claims.sub,
-      });
       if (agentRunWritesRevoked(identityRun)
         && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
         const conversation = identityRun?.contextSnapshot?.conversationMode === true;
+        if (agentRunSupersededByFreshContinuation(identityRun)) {
+          _res.status(403).json({ error: "A newer run continues this task. End the turn.", code: "agent_run_superseded" });
+          return;
+        }
         _res.status(403).json({ error: conversation ? "This conversation turn was cancelled" : "This run was cancelled",
           code: conversation ? "conversation_turn_cancelled" : "agent_run_cancelled" });
         return;
       }
-      if (identityRun?.activeIdentityContextId && identityRun.status === "running") {
-        const captured = await captureRunIdentity(db, { companyId: claims.company_id, agentId: claims.sub, runId: claims.run_id },
-          { readScope: "request_authentication" });
-        identityRun.activeIdentityContextId = captured.context?.id ?? null;
-        identityRun.responsibleUserId = captured.context?.responsibleUserId ?? null;
+      if (identityRun) {
+        Object.assign(identityRun, await resolveRequestRunIdentity(db,
+          { companyId: claims.company_id, agentId: claims.sub, runId: claims.run_id }, identityRun));
       }
       if (claims.authorizing_user_id) {
         // This signed projection exists only for internal native tools. Recheck
@@ -442,11 +586,9 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         ? identityRun.responsibleUserId
         : claims.responsible_user_id !== undefined
         ? normalizeOptionalString(claims.responsible_user_id)
-        : await resolveLegacyRunResponsibleUserId(db, {
-            companyId: claims.company_id,
-            agentId: claims.sub,
-            runId: claims.run_id,
-          });
+        : isUuidLike(claims.run_id)
+        ? normalizeOptionalString(identityRun?.responsibleUserId)
+        : null;
       const onBehalfOfMemberships = await loadResponsibleUserMemberships(db, {
         companyId: claims.company_id,
         userId: onBehalfOfUserId,
@@ -469,16 +611,8 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       return;
     }
 
-    await db
-      .update(agentApiKeys)
-      .set({ lastUsedAt: new Date() })
-      .where(eq(agentApiKeys.id, key.id));
-
-    const agentRecord = await db
-      .select()
-      .from(agents)
-      .where(eq(agents.id, key.agentId))
-      .then((rows) => rows[0] ?? null);
+    const agentRecord = key.agentRecord;
+    touchAgentApiKeyInBackground(key.id);
 
     if (!agentRecord || agentRecord.companyId !== key.companyId) {
       next(unauthorized("Agent record is missing or belongs to another company; obtain fresh credentials and retry"));
@@ -540,8 +674,12 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
     let continueRequest: (() => void) | undefined;
     try {
       await authenticate(req, res, (error?: unknown) => {
+        if (error) finishCloudBootstrapDiagnostics("failed");
         continueRequest = () => next(error);
       });
+    } catch (error) {
+      finishCloudBootstrapDiagnostics("failed");
+      throw error;
     } finally {
       finish();
     }
@@ -583,22 +721,24 @@ export async function resolveCloudTenantActor(
   db: Db,
   req: CloudActorHeaderSource,
 ): Promise<Express.Request["actor"] | null> {
-  return retryIdempotentDatabaseOperation(() => resolveCloudTenantActorOnce(db, req));
+  return measureCloudBootstrapPhase("owner.authentication", () =>
+    retryIdempotentDatabaseOperation(() => resolveCloudTenantActorOnce(db, req)));
 }
 
 async function resolveCloudTenantActorOnce(
   db: Db,
   req: CloudActorHeaderSource,
 ): Promise<Express.Request["actor"] | null> {
-  const expectedToken = process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN?.trim();
-  if (!expectedToken) return null;
-
-  const token = req.header("x-paperclip-cloud-tenant-token")?.trim();
-  if (!token || !constantTimeStringEqual(token, expectedToken)) return null;
+  const credential = presentedCloudTenantCredential((name) => req.header(name));
+  if (!credential) return null;
 
   const userId = requiredCloudHeader(req, "x-paperclip-cloud-user-id");
   const userEmail = requiredCloudHeader(req, "x-paperclip-cloud-user-email").toLowerCase();
   const stackId = requiredCloudHeader(req, "x-paperclip-cloud-stack-id");
+  if (!cloudTenantStackIdAccepted(credential, stackId)) {
+    logger.warn("Rejected Cloud trusted headers that do not name this workspace");
+    return null;
+  }
   const stackRole = stackMembershipRole(req.header("x-paperclip-cloud-stack-role"));
   const userName = req.header("x-paperclip-cloud-user-name")?.trim() || userEmail;
   const paperclipCompanyId = req.header("x-paperclip-cloud-paperclip-company-id")?.trim();
@@ -623,60 +763,79 @@ async function resolveCloudTenantActorOnce(
   // service's own instanceUserRoles lookup — so actively purge them on every
   // trusted-header authentication instead of merely no longer inserting them.
   //
-  // Every request runs this path, static files included. The purge and the
-  // tenant sync stay ordered; the two reads below are independent of them, so
-  // they run concurrently. A loaded database then costs one round trip per
-  // request rather than three in a row.
-  const purgeAndSync = (async () => {
-    await db
-      .delete(instanceUserRoles)
-      .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")));
-
-    await syncCloudTenantWrites(db, userId, syncFingerprint, async () => {
-      const now = new Date();
+  // Every request runs this path, static files included. The membership read
+  // below reports whether such a row exists, so the purge runs only when one
+  // does, or when that read cannot tell. A loaded database then costs one
+  // round trip per request rather than three in a row.
+  const membershipRowsRead = measureCloudBootstrapPhase("owner.memberships_read", () => loadCloudTenantMembershipsWithStaleAdmin(db, userId));
+  const purgeStaleInstanceAdmin = () => measureCloudBootstrapPhase("owner.stale_admin_purge", async () => {
+    await withScopedMembershipCacheInvalidation(db, { userId }, async () => {
       await db
-        .insert(authUsers)
-        .values({
-          id: userId,
-          name: userName,
-          email: userEmail,
-          emailVerified: true,
-          image: null,
-          createdAt: now,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: authUsers.id,
-          set: { name: userName, email: userEmail, emailVerified: true, updatedAt: now },
-          setWhere: sql`${authUsers.name} is distinct from ${userName}
-            or ${authUsers.email} is distinct from ${userEmail}
-            or ${authUsers.emailVerified} is distinct from true`,
-        });
+        .delete(instanceUserRoles)
+        .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")));
+    });
+    invalidateInstanceAdminReadCache(db, userId);
+  });
+  const purge = membershipRowsRead.then(
+    (rows) => rows.length === 0 || rows.some((row) => row.staleInstanceAdmin) ? purgeStaleInstanceAdmin() : undefined,
+    () => purgeStaleInstanceAdmin(),
+  );
+  // The same promise for every request that shares one pending per-user sync.
+  const tenantSync = syncCloudTenantWrites(db, userId, syncFingerprint, async () => {
+    const now = new Date();
+    await measureCloudBootstrapPhase("owner.user_upsert", () => db
+      .insert(authUsers)
+      .values({
+        id: userId,
+        name: userName,
+        email: userEmail,
+        emailVerified: true,
+        image: null,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: authUsers.id,
+        set: { name: userName, email: userEmail, emailVerified: true, updatedAt: now },
+        setWhere: sql`${authUsers.name} is distinct from ${userName}
+          or ${authUsers.email} is distinct from ${userEmail}
+          or ${authUsers.emailVerified} is distinct from true`,
+      }));
 
-      await insertCloudTenantCompany(db, { companyId, companyName, now });
+    await measureCloudBootstrapPhase("owner.company_setup", async () => {
+      await measureCloudBootstrapPhase("owner.company_insert", () => insertCloudTenantCompany(db, { companyId, companyName, now }));
       if (paperclipCompanyName) {
-        await repairCloudTenantCompanyName(db, {
+        await measureCloudBootstrapPhase("owner.company_name_repair", () => repairCloudTenantCompanyName(db, {
           companyId,
           paperclipCompanyId,
           paperclipCompanyName,
           now,
-        });
+        }));
       }
       // Derive any legacy prefix from the repaired name, preserving the helper's
       // exact legacy-marker guards and the operator's own edits.
-      await repairCloudTenantCompanyProvisionDefaults(db, { companyId, stackId, now });
+      await measureCloudBootstrapPhase("owner.company_defaults_repair", () => repairCloudTenantCompanyProvisionDefaults(db, { companyId, stackId, now }));
+    });
 
-      effectiveMembership = await db.transaction(async tx => {
+    const userScope = { companyId, principalType: "user" as const, principalId: userId };
+    const membershipFilter = and(
+      eq(companyMemberships.companyId, companyId),
+      eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, userId),
+    );
+    effectiveMembership = await measureCloudBootstrapPhase("owner.membership_transaction", async () => {
+      const [current] = await db.select({
+        status: companyMemberships.status,
+        membershipRole: companyMemberships.membershipRole,
+      }).from(companyMemberships).where(membershipFilter).then(rows => rows, () => []);
+      if (current?.status === "active" && current.membershipRole === membershipRole) {
+        return { companyId, membershipRole, status: "active" };
+      }
+      return withScopedMembershipCacheInvalidation(db, userScope, () => db.transaction(async tx => {
         const [existing] = await tx.select({
           status: companyMemberships.status,
           membershipRole: companyMemberships.membershipRole,
-        }).from(companyMemberships).where(and(
-          eq(companyMemberships.companyId, companyId),
-          eq(companyMemberships.principalType, "user"),
-          eq(companyMemberships.principalId, userId),
-        )).for("update");
-        // Serialize authority restoration and its notice while retaining the
-        // guarded upsert that leaves unchanged memberships untouched.
+        }).from(companyMemberships).where(membershipFilter).for("update");
         if (!existing || existing.status !== "active" || existing.membershipRole === "viewer") {
           await notifyChatCompanyAuthorityChange(tx, { companyId });
           await notifyMuseContactVerification(tx, { companyId, operatorId: userId });
@@ -691,21 +850,47 @@ async function resolveCloudTenantActorOnce(
               or ${companyMemberships.membershipRole} is distinct from ${membershipRole}`,
           })
           .returning({ companyId: companyMemberships.companyId, membershipRole: companyMemberships.membershipRole, status: companyMemberships.status })
-          // PostgreSQL returns no row for an unchanged ON CONFLICT ... WHERE.
-          // That condition itself proves the existing role/status match the input.
           .then((rows) => rows[0] ?? { companyId, membershipRole, status: "active" });
-      });
+      }));
+    });
+    invalidateMembershipReadCache(db, userScope);
 
-      // An unchanged membership can still lack default grants after a partial
-      // sync or an older deployment; keep this repair inside every actual sync.
-      await ensureHumanRoleDefaultGrants(db, {
+    await measureCloudBootstrapPhase("owner.permission_grants", () =>
+      withScopedMembershipCacheInvalidation(db, userScope, () => ensureHumanRoleDefaultGrants(db, {
         companyId,
         principalId: userId,
         membershipRole: effectiveMembership.membershipRole ?? membershipRole,
         grantedByUserId: null,
-      });
-    });
-  })();
+      })));
+    invalidatePermissionGrantReadCache(db, userScope);
+  });
+  // Handled at once: the decision below attaches its handler only after the
+  // membership read returns.
+  tenantSync.catch(() => {});
+  // A request waits for the sync only when its authority depends on it: a new
+  // user, or a role or status change. When the stored primary membership
+  // already grants exactly this authority, the sync cannot change the actor,
+  // so it finishes in the background. Otherwise one open transaction holding
+  // this user's rows queues every request of the user, static files included,
+  // behind the shared per-user sync.
+  const tenantSyncForRequest = membershipRowsRead.then(
+    (rows) => {
+      const primary = rows.find((row) => row.companyId === companyId && row.status === "active"
+        && row.membershipRole === membershipRole);
+      if (!primary) return tenantSync;
+      finishCloudTenantSyncInBackground(tenantSync, { userId, stackId });
+      // Missing default grants deny the user, so this request waits for the
+      // grant insert alone, bounded, and never for the rest of the sync.
+      // A failed repair never fails the request: authorization still denies
+      // what a missing grant covers, and the background sync retries it.
+      return missesDefaultGrants(primary.grantedPermissionKeys, membershipRole)
+        ? repairCloudTenantDefaultGrants(db, { companyId, userId, membershipRole }).catch((err) => {
+          logger.warn({ err, userId, stackId }, "Cloud tenant default grant repair failed; the sync retries it");
+        })
+        : undefined;
+    },
+    () => tenantSync,
+  );
 
   // The stack's seeded company is only where Cloud provisioned this user.
   // Companies created afterwards on the instance (imports, in-app company
@@ -719,8 +904,10 @@ async function resolveCloudTenantActorOnce(
   // blocking authentication, mirroring the fail-closed owner-elevation
   // resolution below.
   const additionalMembershipsRead: Promise<{ companyId: string; membershipRole: string | null; status: string }[]> =
-    loadActiveUserCompanyMemberships(db, userId).then(
-      (rows) => rows.filter((row) => row.companyId !== companyId),
+    membershipRowsRead.then(
+      (rows) => rows
+        .filter((row) => row.companyId !== companyId)
+        .map((row) => ({ companyId: row.companyId, membershipRole: row.membershipRole, status: row.status })),
       (err) => {
         logger.warn(
           { err, userId, stackId },
@@ -734,16 +921,18 @@ async function resolveCloudTenantActorOnce(
   // `enableOwnerInstanceAdmin` flag is on. Non-owner stack roles stay
   // company-scoped. Turning the flag off de-elevates on the next request —
   // there is no role row to clean up.
-  const ownerInstanceAdminRead = resolveOwnerInstanceAdmin(db, stackRole);
+  const ownerInstanceAdminRead = measureCloudBootstrapPhase("owner.settings_read", () => resolveOwnerInstanceAdmin(db, stackRole));
 
   // Settle every started statement before an error leaves: the caller stops
   // counting authentication work for idle and drain checks when this throws,
   // and the owner-settings read can insert the missing settings row.
-  const [synced, membershipsRead, ownerRead] = await Promise.allSettled([
-    purgeAndSync,
+  const [purged, synced, membershipsRead, ownerRead] = await Promise.allSettled([
+    purge,
+    measureCloudBootstrapPhase("owner.sync_wait", () => tenantSyncForRequest),
     additionalMembershipsRead,
     ownerInstanceAdminRead,
   ]);
+  if (purged.status === "rejected") throw purged.reason;
   if (synced.status === "rejected") throw synced.reason;
   if (membershipsRead.status === "rejected") throw membershipsRead.reason;
   if (ownerRead.status === "rejected") throw ownerRead.reason;
@@ -767,7 +956,25 @@ async function resolveCloudTenantActorOnce(
     isInstanceAdmin,
     canManageExperimentalSettings: stackRole === "admin",
     source: "cloud_tenant",
+    // Paperclip staff entering through Cloud's audited admin stack login.
+    // Trusted only on this path: the marker rides with the verified tenant
+    // token, and Cloud drops browser-supplied `x-paperclip-cloud-*` headers.
+    ...(req.header("x-paperclip-cloud-support-session")?.trim() === "1" ? { supportSession: true } : {}),
   };
+}
+
+// Requests of one user share one sync promise. Track and report each shared
+// sync once, so a long-blocked sync does not gain a handler per request.
+const backgroundCloudTenantSyncs = new WeakSet<Promise<void>>();
+
+function finishCloudTenantSyncInBackground(sync: Promise<void>, context: { userId: string; stackId: string }) {
+  if (backgroundCloudTenantSyncs.has(sync)) return;
+  backgroundCloudTenantSyncs.add(sync);
+  // Idle and drain checks still count the writes until they settle.
+  const finish = beginIdleTrackedWork();
+  sync
+    .catch((err) => logger.warn({ err, ...context }, "Cloud tenant sync failed; the next request retries it"))
+    .finally(finish);
 }
 
 function requiredCloudHeader(req: CloudActorHeaderSource, name: string): string {
@@ -783,12 +990,6 @@ function stackMembershipRole(value: string | undefined): "owner" | "admin" | "me
     return value;
   }
   throw new Error("Invalid trusted Cloud tenant stack role");
-}
-
-function constantTimeStringEqual(left: string, right: string): boolean {
-  const leftBuffer = Buffer.from(left);
-  const rightBuffer = Buffer.from(right);
-  return leftBuffer.length === rightBuffer.length && timingSafeEqual(leftBuffer, rightBuffer);
 }
 
 function cloudTenantCompanyId(stackId: string): string {
@@ -942,7 +1143,7 @@ const LEGACY_PROVISIONED_DESCRIPTION_PREFIX = "Provisioned by Paperclip Cloud fo
  *
  * Those companies carry an opaque hash prefix and a placeholder description
  * that the operator never chose. Re-derive the prefix from the company's
- * current name, re-key the stored issue and case identifiers onto it, and drop
+ * current name, re-key the stored issue identifiers onto it, and drop
  * the placeholder. Both guards stop matching once the repair lands, so a later
  * pass is a no-op.
  */
@@ -1020,7 +1221,6 @@ async function repairCloudTenantCompanyProvisionDefaults(
           issuePrefix: candidate,
           descriptionCleared: legacyDescription !== null,
           issuesRekeyed: rekeyed.issues,
-          casesRekeyed: rekeyed.cases,
         },
       });
     });

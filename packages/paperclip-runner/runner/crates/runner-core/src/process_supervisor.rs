@@ -1078,6 +1078,15 @@ impl SupervisedProcess {
             "TEMP",
             "TMP",
             "TZ",
+            // Certificate-trust names flow to every supervised process so
+            // execution-side injected values survive the cleared environment.
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "GIT_SSL_CAINFO",
+            "NODE_EXTRA_CA_CERTS",
+            "DENO_CERT",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
         ]
         .into_iter()
         .chain(additional_environment_keys.iter().copied())
@@ -2057,7 +2066,14 @@ mod tests {
         ));
         fs::create_dir_all(&directory).unwrap();
         let shell = fs::canonicalize(directory.join(".")).unwrap().join("sh");
-        fs::copy(fs::canonicalize("/bin/sh").unwrap(), &shell).unwrap();
+        // Copy in a child process so this multi-threaded test binary never
+        // holds a writable FD that sibling `fork()`s could inherit (`ETXTBSY`).
+        let copy_status = Command::new("cp")
+            .arg(fs::canonicalize("/bin/sh").unwrap())
+            .arg(&shell)
+            .status()
+            .unwrap();
+        assert!(copy_status.success(), "cp failed: {copy_status}");
         let program = VerifiedProcessArtifact::in_place_on_trusted_root(
             shell.clone(),
             File::open(&shell).unwrap(),

@@ -1,9 +1,10 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
+import { createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
+import { decryptFileOffThread, digestFileOffThread, encryptFileOffThread, type FileDecryption } from "../storage/file-crypto-pool.js";
 import { isStorageUnavailableError, sendThroughStorageOutage, storageOutageWaitFor, waitOutStorageOutages } from "../storage/storage-unavailable.js";
 import { measureRunPhase, type ExecutionPhase } from "./execution-preparation-timing.js";
 import { collectStorageRequestStats, newStorageRequestStats, type StorageRequestStats } from "../storage/request-stats.js";
-import { constants, createReadStream, createWriteStream } from "node:fs";
-import { link, lstat, mkdtemp, open, realpath, rm } from "node:fs/promises";
+import { constants, createReadStream, createWriteStream, rmSync } from "node:fs";
+import { link, lstat, mkdtemp, open, realpath, rename, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -15,7 +16,7 @@ import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import type { StorageService } from "../storage/types.js";
 import { abortSnapshotAttemptUploads, notifyRemoteWorkspaceSnapshots, snapshotAttemptKeys, REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS } from "./remote-workspace-snapshot-retention.js";
-import { WORKSPACE_ARCHIVE_IO_BUFFER_BYTES } from "./remote-workspace-archive-io.js";
+import { REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH, WORKSPACE_ARCHIVE_IO_BUFFER_BYTES } from "./remote-workspace-archive-io.js";
 
 const SCHEMA = "paperclip.workspace-snapshot.v1";
 const KEY_SCHEMA = "paperclip.workspace-snapshot-key.v1";
@@ -56,11 +57,6 @@ function validateReference(ref: WorkspaceSnapshotRef) {
     || !/^[a-f0-9]{64}$/.test(ref.sha256) || !/^[a-f0-9]{64}$/.test(ref.manifestDigest)
     || !Number.isSafeInteger(ref.byteSize) || ref.byteSize < MAGIC.length + 12 + 16
     || !ref.key || typeof ref.key !== "object") failure("reference_invalid");
-}
-async function digestFile(file: string, signal?: AbortSignal) {
-  const digest = createHash("sha256"); let byteSize = 0;
-  for await (const part of createReadStream(file, { signal, highWaterMark: WORKSPACE_ARCHIVE_IO_BUFFER_BYTES })) { digest.update(part); byteSize += part.length; }
-  return { sha256: digest.digest("hex"), byteSize };
 }
 async function verifyStoredSize(storage: StorageService, ref: WorkspaceSnapshotRef, signal?: AbortSignal) {
   const head = await storage.headObject(ref.companyId, ref.objectKey, { signal });
@@ -203,6 +199,7 @@ type WorkspaceSnapshotUpload = {
   /** Receives per-step durations and storage request counts. */
   timing?: WorkspaceSnapshotStorageTiming;
   verification?: "readback" | "upload";
+  expectedArchive?: { sha256: string; byteSize: number };
 };
 
 /** Upload attempts are journaled before remote I/O. The caller owns publication. */
@@ -235,7 +232,7 @@ async function uploadWorkspaceSnapshotTimed(input: WorkspaceSnapshotUpload): Pro
     if (verified.some(saved => isDeepStrictEqual(saved.ref, ref))) return;
     const file = path.join(scratch, `${randomUUID()}.pcws`);
     await loadWorkspaceSnapshotArchive({ storage: input.storage, reference: ref, targetPath: file,
-      signal: input.signal, temporaryParent: scratch });
+      signal: input.signal, temporaryParent: scratch, bypassCache: true });
     verified.push({ ref: structuredClone(ref), file });
   };
   try {
@@ -245,17 +242,16 @@ async function uploadWorkspaceSnapshotTimed(input: WorkspaceSnapshotUpload): Pro
     const file = verified.find(saved => isDeepStrictEqual(saved.ref, ref))!.file;
     const wrapped = await snapshotKey(ref), handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
-      const before = await handle.stat(), digest = createHash("sha256"); let bytes = 0;
+      const before = await handle.stat();
       if (!before.isFile() || (before.mode & 0o777) !== 0o600 || before.nlink !== 1
         || typeof process.getuid === "function" && before.uid !== process.getuid()) failure("readback_file_changed");
-      for await (const chunk of createReadStream(file, { fd: handle.fd, autoClose: false, signal: input.signal, highWaterMark: WORKSPACE_ARCHIVE_IO_BUFFER_BYTES })) {
-        digest.update(chunk); bytes += chunk.length;
-      }
+      // Digested through this open descriptor, off the server's thread.
+      const kept = await digestFileOffThread({ fd: handle.fd, algorithm: "sha256" }, input.signal);
       const after = await handle.stat(), named = await lstat(file);
       if (!named.isFile() || named.isSymbolicLink() || named.dev !== before.dev || named.ino !== before.ino
         || named.nlink !== 1 || named.mode !== before.mode || after.size !== before.size
         || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs
-        || bytes !== wrapped.plaintextBytes || digest.digest("hex") !== wrapped.plaintextSha256) failure("readback_file_changed");
+        || kept.bytes !== wrapped.plaintextBytes || kept.hex !== wrapped.plaintextSha256) failure("readback_file_changed");
       await assertParent(); input.signal?.throwIfAborted();
       await link(file, target);
     } finally { await handle.close(); }
@@ -321,32 +317,24 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
   const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-encrypt-"));
   try {
     const encrypted = path.join(scratch, "archive.encrypted"), dataKey = randomBytes(32), iv = randomBytes(12);
-    const ciphertextDigest = createHash("sha256"), prefix = Buffer.concat([MAGIC, iv]);
-    let ciphertextBytes = prefix.length;
-    ciphertextDigest.update(prefix);
-    const cipher = createCipheriv("aes-256-gcm", dataKey, iv); cipher.setAAD(aad(identity));
-    const header = await open(encrypted, "wx", 0o600);
-    try { await header.writeFile(prefix); } finally { await header.close(); }
-    // One read of the archive both digests and encrypts it. An unchanged file
-    // identity across that read replaces the separate digest pass.
+    // One read of the archive digests it, encrypts it and digests the stored
+    // bytes, on a worker thread so the server's thread stays free. An unchanged
+    // file identity across that read replaces the separate digest pass.
     const before = await lstat(input.archivePath);
-    const incomingDigest = createHash("sha256"); let incomingBytes = 0;
-    const observed = new Transform({ transform(bytes, _encoding, callback) { incomingDigest.update(bytes); incomingBytes += bytes.length; callback(null, bytes); } });
-    const encryptedDigest = new Transform({ transform(bytes, _encoding, callback) {
-      ciphertextDigest.update(bytes); ciphertextBytes += bytes.length; callback(null, bytes);
-    } });
-    await timedStep(input.timing, "encryptMs", "storage.snapshot.encrypt", () => pipeline(createReadStream(input.archivePath, { signal: input.signal, highWaterMark: WORKSPACE_ARCHIVE_IO_BUFFER_BYTES }), observed, cipher, encryptedDigest, createWriteStream(encrypted, { flags: "a", mode: 0o600, highWaterMark: WORKSPACE_ARCHIVE_IO_BUFFER_BYTES }), { signal: input.signal }));
+    const sealed = await timedStep(input.timing, "encryptMs", "storage.snapshot.encrypt", () => encryptFileOffThread({
+      source: input.archivePath, target: encrypted, prefix: Buffer.concat([MAGIC, iv]), key: dataKey, iv, aad: aad(identity),
+    }, input.signal));
     const after = await lstat(input.archivePath);
-    if (!before.isFile() || before.isSymbolicLink() || incomingBytes !== before.size || after.dev !== before.dev || after.ino !== before.ino
+    if (!before.isFile() || before.isSymbolicLink() || sealed.plaintextBytes !== before.size || after.dev !== before.dev || after.ino !== before.ino
       || after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) failure("archive_changed");
-    const plaintext = { sha256: incomingDigest.digest("hex"), byteSize: incomingBytes };
-    const tag = cipher.getAuthTag(); ciphertextDigest.update(tag); ciphertextBytes += tag.length;
-    const footer = await open(encrypted, "a"); try { await footer.writeFile(tag); } finally { await footer.close(); }
+    if (input.expectedArchive && (sealed.plaintextSha256 !== input.expectedArchive.sha256
+      || sealed.plaintextBytes !== input.expectedArchive.byteSize)) throw new Error(REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH);
+    const plaintext = { sha256: sealed.plaintextSha256, byteSize: sealed.plaintextBytes };
     const { material } = await localEncryptedProvider.createVersion({ value: JSON.stringify({ schema: KEY_SCHEMA,
       ...identity, dataKey: dataKey.toString("base64"), plaintextSha256: plaintext.sha256, plaintextBytes: plaintext.byteSize }) });
     dataKey.fill(0);
     const content = await timedStep(input.timing, "digestMs", "storage.snapshot.digest", async () => ({
-      sha256: ciphertextDigest.digest("hex"), byteSize: ciphertextBytes,
+      sha256: sealed.sha256, byteSize: sealed.byteSize,
     }));
     if (input.timing) input.timing.bytes = content.byteSize;
     const attempt: UploadAttempt = { objectKey: `${identity.companyId}/workspace-snapshots/${identity.workspaceId}/${identity.id}/${randomUUID()}.pcws`,
@@ -416,23 +404,247 @@ export async function assertWorkspaceSnapshotKeyReadable(reference: WorkspaceSna
   await snapshotKey(reference);
 }
 
-/** Authentication finishes in private scratch before any plaintext is published. */
-export async function loadWorkspaceSnapshotArchive(input: {
-  storage: StorageService; reference: WorkspaceSnapshotRef; targetPath: string; signal?: AbortSignal; temporaryParent?: string;
-  /** Receives per-step durations and storage request counts. */
-  timing?: WorkspaceSnapshotStorageTiming;
-}): Promise<void> {
-  return withRequestStats(input.timing, () => waitOutStorageOutages(() => storageOutageWaitFor("restoring the workspace", () => loadWorkspaceSnapshotArchiveTimed(input))));
+const SNAPSHOT_ARCHIVE_CACHE_MAX_BYTES = 512 * 1024 * 1024;
+const SNAPSHOT_ARCHIVE_CACHE_MAX_ENTRY_BYTES = 256 * 1024 * 1024;
+
+interface CachedSnapshotArchive {
+  key: string; filePath: string; dev: number; ino: number; plaintextBytes: number; plaintextSha256: string;
+}
+interface InFlightSnapshotDownload {
+  promise: Promise<void>; waiters: number; controller: AbortController;
+}
+interface SnapshotArchiveCache {
+  dirPromise: Promise<string> | null; dirPath: string | null;
+  entries: Map<string, CachedSnapshotArchive>; inFlight: Map<string, InFlightSnapshotDownload>;
+  totalBytes: number; maxBytes: number; maxEntryBytes: number;
 }
 
-async function loadWorkspaceSnapshotArchiveTimed(input: Parameters<typeof loadWorkspaceSnapshotArchive>[0]): Promise<void> {
-  input.signal?.throwIfAborted();
-  const ref = input.reference, wrapped = await snapshotKey(ref);
+const snapshotArchiveCaches = new WeakMap<StorageService, SnapshotArchiveCache>();
+const activeSnapshotCacheDirs = new Set<string>();
+let snapshotCacheExitHookRegistered = false;
+
+function registerSnapshotCacheExitCleanup(): void {
+  if (snapshotCacheExitHookRegistered) return;
+  snapshotCacheExitHookRegistered = true;
+  process.once("exit", () => {
+    for (const dir of activeSnapshotCacheDirs) { try { rmSync(dir, { recursive: true, force: true }); } catch {} }
+    activeSnapshotCacheDirs.clear();
+  });
+}
+
+function getSnapshotArchiveCache(storage: StorageService): SnapshotArchiveCache {
+  let cache = snapshotArchiveCaches.get(storage);
+  if (!cache) {
+    cache = {
+      dirPromise: null, dirPath: null, entries: new Map(), inFlight: new Map(), totalBytes: 0,
+      maxBytes: SNAPSHOT_ARCHIVE_CACHE_MAX_BYTES, maxEntryBytes: SNAPSHOT_ARCHIVE_CACHE_MAX_ENTRY_BYTES,
+    };
+    snapshotArchiveCaches.set(storage, cache);
+  }
+  return cache;
+}
+
+async function ensureSnapshotCacheDir(cache: SnapshotArchiveCache): Promise<string> {
+  if (cache.dirPath) return cache.dirPath;
+  if (!cache.dirPromise) {
+    registerSnapshotCacheExitCleanup();
+    cache.dirPromise = mkdtemp(path.join(os.tmpdir(), "pc-workspace-snapshot-cache-")).then((dir) => {
+      cache.dirPath = dir; activeSnapshotCacheDirs.add(dir); return dir;
+    }).catch((error) => { cache.dirPromise = null; throw error; });
+  }
+  return cache.dirPromise;
+}
+
+function snapshotArchiveCacheKey(ref: WorkspaceSnapshotRef, wrapped: { plaintextSha256: string; plaintextBytes: number }): string {
+  return JSON.stringify([
+    ref.companyId, ref.workspaceId, ref.id, ref.generation, ref.objectKey,
+    ref.sha256, ref.byteSize, wrapped.plaintextSha256, wrapped.plaintextBytes,
+  ]);
+}
+
+async function evictSnapshotCacheEntry(cache: SnapshotArchiveCache, key: string): Promise<void> {
+  const entry = cache.entries.get(key);
+  if (!entry) return;
+  cache.entries.delete(key);
+  cache.totalBytes = Math.max(0, cache.totalBytes - entry.plaintextBytes);
+  await rm(entry.filePath, { force: true }).catch(() => undefined);
+}
+
+async function storeSnapshotCacheEntry(cache: SnapshotArchiveCache, entry: CachedSnapshotArchive): Promise<void> {
+  const existing = cache.entries.get(entry.key);
+  if (existing) {
+    cache.entries.delete(entry.key);
+    cache.totalBytes = Math.max(0, cache.totalBytes - existing.plaintextBytes);
+    if (existing.filePath !== entry.filePath) await rm(existing.filePath, { force: true }).catch(() => undefined);
+  }
+  while (cache.entries.size > 0 && cache.totalBytes + entry.plaintextBytes > cache.maxBytes) {
+    const oldestKey = cache.entries.keys().next().value;
+    if (!oldestKey) break;
+    await evictSnapshotCacheEntry(cache, oldestKey);
+  }
+  cache.entries.set(entry.key, entry);
+  cache.totalBytes += entry.plaintextBytes;
+}
+
+export async function configureWorkspaceSnapshotArchiveCacheForTests(
+  storage: StorageService,
+  options: { maxBytes?: number; maxEntryBytes?: number; clear?: boolean },
+): Promise<{ cacheDir: string | null; entries: number; totalBytes: number; inFlightWaiters: number }> {
+  const cache = getSnapshotArchiveCache(storage);
+  if (options.clear) {
+    for (const key of [...cache.entries.keys()]) await evictSnapshotCacheEntry(cache, key);
+    if (cache.dirPath) {
+      const dir = cache.dirPath; cache.dirPath = null; cache.dirPromise = null;
+      activeSnapshotCacheDirs.delete(dir);
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+  if (options.maxBytes !== undefined) cache.maxBytes = options.maxBytes;
+  if (options.maxEntryBytes !== undefined) cache.maxEntryBytes = options.maxEntryBytes;
+  let inFlightWaiters = 0;
+  for (const flight of cache.inFlight.values()) inFlightWaiters += flight.waiters;
+  return { cacheDir: cache.dirPath, entries: cache.entries.size, totalBytes: cache.totalBytes, inFlightWaiters };
+}
+
+function createAbortError(signal: AbortSignal): Error {
+  return Object.assign(new Error("The operation was aborted", { cause: signal.reason }), { name: "AbortError", code: "ABORT_ERR" });
+}
+
+async function awaitInFlightSnapshotDownload(
+  cache: SnapshotArchiveCache, cacheKey: string, flight: InFlightSnapshotDownload, signal: AbortSignal | undefined,
+): Promise<void> {
+  if (signal?.aborted) throw createAbortError(signal);
+  flight.waiters += 1;
+  let decremented = false;
+  const releaseWaiter = (aborted: boolean): boolean => {
+    if (decremented) return false;
+    decremented = true;
+    flight.waiters = Math.max(0, flight.waiters - 1);
+    if (aborted && flight.waiters === 0) {
+      if (cache.inFlight.get(cacheKey) === flight) cache.inFlight.delete(cacheKey);
+      flight.controller.abort(signal?.reason);
+      return true;
+    }
+    return false;
+  };
+  if (!signal) {
+    try { await flight.promise; } finally { releaseWaiter(false); }
+    return;
+  }
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let pendingAbortError: Error | null = null;
+    const settleResolve = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const settleReject = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    const onAbort = () => {
+      const abortedFlight = releaseWaiter(true);
+      pendingAbortError = createAbortError(signal);
+      if (!abortedFlight) {
+        settleReject(pendingAbortError);
+      }
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    flight.promise.then(
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        releaseWaiter(false);
+        if (pendingAbortError) settleReject(pendingAbortError);
+        else settleResolve();
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        releaseWaiter(false);
+        settleReject(pendingAbortError ?? error);
+      },
+    );
+  });
+}
+
+async function tryMaterializeFromSnapshotCache(input: {
+  cache: SnapshotArchiveCache;
+  cacheKey: string;
+  ref: WorkspaceSnapshotRef;
+  wrapped: { plaintextSha256: string; plaintextBytes: number };
+  targetPath: string;
+  signal?: AbortSignal;
+  timing?: WorkspaceSnapshotStorageTiming;
+}): Promise<boolean> {
+  const entry = input.cache.entries.get(input.cacheKey);
+  if (!entry) return false;
+  input.cache.entries.delete(input.cacheKey);
+  input.cache.entries.set(input.cacheKey, entry);
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(entry.filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch {
+    await evictSnapshotCacheEntry(input.cache, input.cacheKey);
+    return false;
+  }
+  const staged = path.join(path.dirname(input.targetPath), `.workspace-snapshot-${randomUUID()}.tmp`);
+  try {
+    const stat = await handle.stat();
+    if (
+      !stat.isFile()
+      || (stat.mode & 0o777) !== 0o600
+      || stat.nlink !== 1
+      || stat.dev !== entry.dev
+      || stat.ino !== entry.ino
+      || stat.size !== entry.plaintextBytes
+      || (typeof process.getuid === "function" && stat.uid !== process.getuid())
+    ) {
+      await evictSnapshotCacheEntry(input.cache, input.cacheKey);
+      return false;
+    }
+    const actual = await timedStep(input.timing, "plaintextVerifyMs", "storage.snapshot.verify_plaintext", () =>
+      digestFileOffThread({ fd: handle.fd, algorithm: "sha256", copyTo: staged }, input.signal));
+    if (actual.hex !== input.wrapped.plaintextSha256 || actual.bytes !== input.wrapped.plaintextBytes) {
+      await evictSnapshotCacheEntry(input.cache, input.cacheKey);
+      return false;
+    }
+    if (input.timing) {
+      input.timing.downloadMs ??= 0;
+      input.timing.decryptMs ??= 0;
+      input.timing.plaintextVerifyMs ??= 0;
+      input.timing.bytes = input.ref.byteSize;
+    }
+    await timedStep(input.timing, "publishMs", "storage.snapshot.publish", async () => {
+      input.signal?.throwIfAborted();
+      await link(staged, input.targetPath);
+    });
+    return true;
+  } finally {
+    await handle.close();
+    await rm(staged, { force: true });
+  }
+}
+
+async function downloadDecryptAndVerifyToFile(input: {
+  storage: StorageService;
+  ref: WorkspaceSnapshotRef;
+  wrapped: { dataKey: string; plaintextSha256: string; plaintextBytes: number };
+  outputPath: string;
+  signal?: AbortSignal;
+  temporaryParent?: string;
+  timing?: WorkspaceSnapshotStorageTiming;
+}): Promise<void> {
+  const { ref, wrapped } = input;
   const scratch = await mkdtemp(path.join(input.temporaryParent ?? os.tmpdir(), "pc-workspace-decrypt-"));
   try {
     input.signal?.throwIfAborted();
-    const ciphertext = path.join(scratch, "ciphertext"), plaintext = path.join(scratch, "plaintext");
-    let received = 0, digest = createHash("sha256");
+    const ciphertext = path.join(scratch, "ciphertext");
+    let received = 0;
+    let ciphertextHash = createHash("sha256");
+    let headerFilled = 0;
+    const header = Buffer.alloc(GCM_HEADER_BYTES);
+    let tail: Buffer<ArrayBufferLike> = Buffer.alloc(0);
     const stalled = new DOMException("remote_workspace_snapshot_download_stalled", "TimeoutError");
     const idle = new AbortController();
     const signal = input.signal ? AbortSignal.any([input.signal, idle.signal]) : idle.signal;
@@ -443,47 +655,221 @@ async function loadWorkspaceSnapshotArchiveTimed(input: Parameters<typeof loadWo
       await timedStep(input.timing, "downloadMs", "storage.snapshot.download", () => sendThroughStorageOutage(async () => {
         if (attempts++ > 0) {
           timer.refresh();
-          received = 0; digest = createHash("sha256");
+          received = 0;
+          ciphertextHash = createHash("sha256");
+          headerFilled = 0;
+          header.fill(0);
+          tail = Buffer.alloc(0);
           await rm(ciphertext, { force: true });
         }
         const object = await input.storage.getObject(ref.companyId, ref.objectKey, { signal });
-        const bounded = new Transform({ transform(bytes, _encoding, callback) {
-          if (bytes.length > 0) timer.refresh();
-          received += bytes.length; digest.update(bytes);
-          callback(received > ref.byteSize ? new Error("remote_workspace_snapshot_object_size_mismatch") : null, bytes);
-        } });
-        try { await pipeline(object.stream, bounded, createWriteStream(ciphertext, { flags: "wx", mode: 0o600, highWaterMark: WORKSPACE_ARCHIVE_IO_BUFFER_BYTES }), { signal }); }
-        finally { object.stream.destroy(); }
+        const bounded = new Transform({
+          transform(bytes, _encoding, callback) {
+            const chunk = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+            if (chunk.length > 0) timer.refresh();
+            received += chunk.length;
+            if (received > ref.byteSize) {
+              callback(new Error("remote_workspace_snapshot_object_size_mismatch"));
+              return;
+            }
+            ciphertextHash.update(chunk);
+            if (headerFilled < GCM_HEADER_BYTES) {
+              const take = Math.min(chunk.length, GCM_HEADER_BYTES - headerFilled);
+              chunk.copy(header, headerFilled, 0, take);
+              headerFilled += take;
+            }
+            if (chunk.length >= GCM_TAG_BYTES) {
+              tail = Buffer.from(chunk.subarray(chunk.length - GCM_TAG_BYTES));
+            } else if (chunk.length > 0) {
+              const combined = Buffer.concat([tail, chunk]);
+              tail = combined.length > GCM_TAG_BYTES ? combined.subarray(combined.length - GCM_TAG_BYTES) : combined;
+            }
+            callback(null, chunk);
+          },
+        });
+        try {
+          await pipeline(
+            object.stream,
+            bounded,
+            createWriteStream(ciphertext, { flags: "wx", mode: 0o600, highWaterMark: WORKSPACE_ARCHIVE_IO_BUFFER_BYTES }),
+            { signal },
+          );
+        } finally {
+          object.stream.destroy();
+        }
       }, signal));
       if (input.timing) input.timing.bytes = received;
     } catch (error) {
-      if (signal.aborted && signal.reason === stalled) throw isStorageUnavailableError(error)
-        ? Object.assign(new DOMException(stalled.message, stalled.name), { cause: error }) : stalled;
+      if (signal.aborted && signal.reason === stalled) {
+        throw isStorageUnavailableError(error)
+          ? Object.assign(new DOMException(stalled.message, stalled.name), { cause: error })
+          : stalled;
+      }
       throw error;
-    } finally { clearTimeout(timer); }
-    if (received !== ref.byteSize || digest.digest("hex") !== ref.sha256) failure("object_hash_mismatch");
-    const file = await open(ciphertext, "r"), header = Buffer.alloc(MAGIC.length + 12), tag = Buffer.alloc(16);
-    try { await file.read(header, 0, header.length, 0); await file.read(tag, 0, tag.length, ref.byteSize - tag.length); } finally { await file.close(); }
+    } finally {
+      clearTimeout(timer);
+    }
+    if (received !== ref.byteSize || ciphertextHash.digest("hex") !== ref.sha256) failure("object_hash_mismatch");
     if (!header.subarray(0, MAGIC.length).equals(MAGIC)) failure("ciphertext_header_invalid");
-    const key = Buffer.from(wrapped.dataKey, "base64"); if (key.length !== 32) failure("key_invalid");
-    const decipher = createDecipheriv("aes-256-gcm", key, header.subarray(MAGIC.length));
-    decipher.setAAD(aad(ref)); decipher.setAuthTag(tag);
+    const key = Buffer.from(wrapped.dataKey, "base64");
+    let opened: FileDecryption;
     try {
-      await timedStep(input.timing, "decryptMs", "storage.snapshot.decrypt", () => pipeline(createReadStream(ciphertext, { start: header.length, end: ref.byteSize - tag.length - 1, signal: input.signal, highWaterMark: WORKSPACE_ARCHIVE_IO_BUFFER_BYTES }),
-        decipher, createWriteStream(plaintext, { flags: "wx", mode: 0o600, highWaterMark: WORKSPACE_ARCHIVE_IO_BUFFER_BYTES }), { signal: input.signal }));
-    } finally { key.fill(0); }
-    const actual = await timedStep(input.timing, "plaintextVerifyMs", "storage.snapshot.verify_plaintext", () => digestFile(plaintext, input.signal));
-    if (actual.sha256 !== wrapped.plaintextSha256 || actual.byteSize !== wrapped.plaintextBytes) failure("plaintext_hash_mismatch");
-    // Publish a complete file without replacing an existing destination. A
-    // failed/cancelled relay cannot leave a plaintext cache that looks complete.
-    const staged = path.join(path.dirname(input.targetPath), `.workspace-snapshot-${randomUUID()}.tmp`);
-    try {
-      await timedStep(input.timing, "publishMs", "storage.snapshot.publish", async () => {
-        await pipeline(createReadStream(plaintext, { signal: input.signal, highWaterMark: WORKSPACE_ARCHIVE_IO_BUFFER_BYTES }), createWriteStream(staged, { flags: "wx", mode: 0o600, highWaterMark: WORKSPACE_ARCHIVE_IO_BUFFER_BYTES }), { signal: input.signal });
-        input.signal?.throwIfAborted(); await link(staged, input.targetPath);
-      });
-    } finally { await rm(staged, { force: true }); }
-  } finally { await rm(scratch, { recursive: true, force: true }); }
+      if (key.length !== 32) failure("key_invalid");
+      opened = await timedStep(input.timing, "decryptMs", "storage.snapshot.decrypt", () =>
+        decryptFileOffThread({
+          source: ciphertext,
+          target: input.outputPath,
+          start: GCM_HEADER_BYTES,
+          end: ref.byteSize - GCM_TAG_BYTES,
+          key,
+          iv: header.subarray(MAGIC.length),
+          aad: aad(ref),
+          authTag: tail,
+        }, input.signal));
+    } finally {
+      key.fill(0);
+    }
+    if (opened.authenticationFailure) {
+      throw Object.assign(
+        new Error(opened.authenticationFailure.message),
+        opened.authenticationFailure.code ? { code: opened.authenticationFailure.code } : {},
+      );
+    }
+    const actual = await timedStep(input.timing, "plaintextVerifyMs", "storage.snapshot.verify_plaintext", () =>
+      digestFileOffThread({ file: input.outputPath, algorithm: "sha256" }, input.signal));
+    if (actual.hex !== wrapped.plaintextSha256 || actual.bytes !== wrapped.plaintextBytes) {
+      failure("plaintext_hash_mismatch");
+    }
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+/** Authentication finishes in private scratch before any plaintext is published. */
+export async function loadWorkspaceSnapshotArchive(input: {
+  storage: StorageService; reference: WorkspaceSnapshotRef; targetPath: string; signal?: AbortSignal; temporaryParent?: string;
+  /** Receives per-step durations and storage request counts. */
+  timing?: WorkspaceSnapshotStorageTiming;
+  bypassCache?: boolean;
+}): Promise<void> {
+  return withRequestStats(input.timing, () => waitOutStorageOutages(() => storageOutageWaitFor("restoring the workspace", () => loadWorkspaceSnapshotArchiveTimed(input))));
+}
+
+async function loadWorkspaceSnapshotArchiveTimed(input: Parameters<typeof loadWorkspaceSnapshotArchive>[0]): Promise<void> {
+  input.signal?.throwIfAborted();
+  const ref = input.reference, wrapped = await snapshotKey(ref);
+  const cache = getSnapshotArchiveCache(input.storage);
+  const cacheable = !input.bypassCache && wrapped.plaintextBytes <= cache.maxEntryBytes && cache.maxBytes >= wrapped.plaintextBytes;
+  if (cacheable) {
+    const cacheKey = snapshotArchiveCacheKey(ref, wrapped);
+    if (await tryMaterializeFromSnapshotCache({
+      cache,
+      cacheKey,
+      ref,
+      wrapped,
+      targetPath: input.targetPath,
+      signal: input.signal,
+      timing: input.timing,
+    })) {
+      return;
+    }
+    input.signal?.throwIfAborted();
+    const existingFlight = cache.inFlight.get(cacheKey);
+    if (existingFlight && !existingFlight.controller.signal.aborted) {
+      await awaitInFlightSnapshotDownload(cache, cacheKey, existingFlight, input.signal);
+      if (await tryMaterializeFromSnapshotCache({
+        cache,
+        cacheKey,
+        ref,
+        wrapped,
+        targetPath: input.targetPath,
+        signal: input.signal,
+        timing: input.timing,
+      })) {
+        return;
+      }
+    } else {
+      const controller = new AbortController();
+      const flight: InFlightSnapshotDownload = {
+        controller,
+        waiters: 0,
+        promise: Promise.resolve(),
+      };
+      flight.promise = (async () => {
+        let cacheTemp: string | null = null;
+        let cacheFinal: string | null = null;
+        try {
+          const cacheDir = await ensureSnapshotCacheDir(cache);
+          cacheTemp = path.join(cacheDir, `.incoming-${randomUUID()}.pcws`);
+          cacheFinal = path.join(cacheDir, `${randomUUID()}.pcws`);
+          await downloadDecryptAndVerifyToFile({
+            storage: input.storage,
+            ref,
+            wrapped,
+            outputPath: cacheTemp,
+            signal: controller.signal,
+            temporaryParent: cacheDir,
+            timing: input.timing,
+          });
+          await rename(cacheTemp, cacheFinal);
+          const stat = await lstat(cacheFinal);
+          await storeSnapshotCacheEntry(cache, {
+            key: cacheKey,
+            filePath: cacheFinal,
+            dev: stat.dev,
+            ino: stat.ino,
+            plaintextBytes: wrapped.plaintextBytes,
+            plaintextSha256: wrapped.plaintextSha256,
+          });
+        } catch (error) {
+          if (cacheTemp) await rm(cacheTemp, { force: true }).catch(() => undefined);
+          if (cacheFinal) await rm(cacheFinal, { force: true }).catch(() => undefined);
+          throw error;
+        } finally {
+          if (cache.inFlight.get(cacheKey) === flight) cache.inFlight.delete(cacheKey);
+          if (cache.entries.size === 0 && cache.inFlight.size === 0 && cache.dirPath) {
+            const dir = cache.dirPath;
+            cache.dirPath = null;
+            cache.dirPromise = null;
+            activeSnapshotCacheDirs.delete(dir);
+            await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+          }
+        }
+      })();
+      flight.promise.catch(() => undefined);
+      cache.inFlight.set(cacheKey, flight);
+      await awaitInFlightSnapshotDownload(cache, cacheKey, flight, input.signal);
+      if (await tryMaterializeFromSnapshotCache({
+        cache,
+        cacheKey,
+        ref,
+        wrapped,
+        targetPath: input.targetPath,
+        signal: input.signal,
+        timing: input.timing,
+      })) {
+        return;
+      }
+    }
+  }
+  const staged = path.join(path.dirname(input.targetPath), `.workspace-snapshot-${randomUUID()}.tmp`);
+  try {
+    await downloadDecryptAndVerifyToFile({
+      storage: input.storage,
+      ref,
+      wrapped,
+      outputPath: staged,
+      signal: input.signal,
+      temporaryParent: input.temporaryParent,
+      timing: input.timing,
+    });
+    await timedStep(input.timing, "publishMs", "storage.snapshot.publish", async () => {
+      input.signal?.throwIfAborted();
+      await link(staged, input.targetPath);
+    });
+  } finally {
+    await rm(staged, { force: true });
+  }
 }
 
 const GCM_HEADER_BYTES = MAGIC.length + 12;

@@ -1,3 +1,7 @@
+import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
+import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
+import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
+import { settleReattachRun } from "./run-admission.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
@@ -23,9 +27,9 @@ import {
   shouldRequireIssueCommentForWake,
 } from "./queue.js";
 import {
-  HEARTBEAT_RUN_TERMINAL_STATUSES,
   DETACHED_PROCESS_ERROR_CODE,
 } from "./recovery.js";
+import { isHeartbeatRunTerminalStatus } from "./terminal-status.js";
 import { normalizeAgentNameKey } from "./retries.js";
 import {
   type RunSessionOutcome,
@@ -46,16 +50,23 @@ import { cancellationResultJson } from "../run-cancellation.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
 import { isWaitingConversation } from "../agent-conversations.js";
 import { PROCESS_IDENTITY_RECORDED } from "../native-local-process-stop.js";
+import { trackRunIntake } from "../run-intake-stall-watch.js";
 import {
+  acknowledgedNativeGitHubSupersessionStopSql,
+  hasAcknowledgedNativeGitHubSupersessionStopIntent,
   hasAcknowledgedNativeReassignmentStopIntent,
+  hasAcknowledgedNativeLifecycleStopIntent,
   hasAcknowledgedNativeStopIntent,
+  hasRecordedUserStopRequest,
+  recordedUserStopRequestSql,
 } from "../acknowledged-native-stop.js";
 import { connectionIntentService } from "../connection-intents.js";
 import {
   CONVERSATION_CONTINUATION_POLICY,
-  isConversationAdapter,
+  isConversationContinuationEligible,
 } from "../conversation-continuation.js";
 import { terminalizeLegacyExecution } from "../legacy-execution-recovery.js";
+import { retryTransientLockContention } from "../transient-lock-contention.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
 import { randomUUID } from "node:crypto";
@@ -104,6 +115,7 @@ import { logger } from "../../middleware/logger.js";
 import { publishLiveEvent } from "../live-events.js";
 import {
   appendHeartbeatRunEvent,
+  appendHeartbeatRunEventBatch,
   type AppendHeartbeatRunEventInput,
 } from "../heartbeat-run-events.js";
 import type { AdapterExecutionResult } from "../../adapters/index.js";
@@ -196,6 +208,8 @@ import {
   MAX_HEARTBEAT_RUN_RUNTIME_TOOL_NAME_CHARS,
   setHeartbeatRunRuntimeStatus,
 } from "../heartbeat-run-runtime-status.js";
+import { clearRunStartupStage, getRunStartupStage } from "../run-startup-stage.js";
+import type { RunStartupStage } from "@paperclipai/shared";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { currentProcessSpaceHash } from "../controller-process-identity.js";
 
@@ -260,19 +274,26 @@ const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
   "lifecycle",
   "adapter.invoke",
   "error",
-  "legacy.case_handoff_cleanup_intent",
-  "legacy.case_handoff_cleanup_verified",
 ];
 
 export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   "project_access_denied",
+  "permission_denied",
+  "github_repo_not_accessible",
+  "github_auth_required",
+  "task_workspace_binding_unavailable",
+  "plugin_workspace_owner_mismatch",
   "low_trust_isolation_unavailable",
   "low_trust_requires_isolated_workspace",
   "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment",
   "low_trust_runtime_services_denied",
+  "binding_not_allowed",
+  ...TRUST_PRESET_DENY_REASONS,
   "chat_failed_run_retry_not_authorized",
   CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
+  // A requested /swarm that cannot run waits for the user (send /swarm again or Retry).
+  ANTIGRAVITY_SWARM_UNAVAILABLE,
 ]);
 
 // Error codes that mark a pre-dispatch setup failure. The adapter process never
@@ -285,6 +306,9 @@ const PRE_ADAPTER_SETUP_FAILURE_CODES = new Set<string>([
   WORKSPACE_VALIDATION_FAILURE_CODE,
   ...NON_RETRYABLE_PREFLIGHT_FAILURE_CODES,
 ]);
+
+/** Each attempt waits at most the 1s task-row lock_timeout, so a Stop stays prompt. */
+const LEGACY_TERMINALIZATION_LOCK_ATTEMPTS = 3;
 
 const MAX_TURN_CONTINUATION_DEFAULT_MAX_ATTEMPTS = 2;
 
@@ -300,13 +324,7 @@ interface MaxTurnContinuationPolicy {
   delayMs: number;
 }
 
-export function isHeartbeatRunTerminalStatus(
-  status: string | null | undefined,
-): status is (typeof HEARTBEAT_RUN_TERMINAL_STATUSES)[number] {
-  return HEARTBEAT_RUN_TERMINAL_STATUSES.includes(
-    status as (typeof HEARTBEAT_RUN_TERMINAL_STATUSES)[number],
-  );
-}
+export { isHeartbeatRunTerminalStatus };
 
 export function isHeartbeatRunRuntimeStatusActive(
   status: string | null | undefined,
@@ -348,9 +366,12 @@ export function decorateHeartbeatRunRuntimeStatus<
   currentToolName: string | null;
   lastAssistantSnippet: string | null;
   lastEventAt: Date | null;
+  startupStage: RunStartupStage | null;
+  startupSessionResumed: boolean;
 } {
   if (isHeartbeatRunTerminalStatus(run.status)) {
     clearHeartbeatRunRuntimeStatus(run.id);
+    clearRunStartupStage(run.id);
   }
 
   const companyId = expected.companyId ?? run.companyId ?? null;
@@ -367,6 +388,10 @@ export function decorateHeartbeatRunRuntimeStatus<
           ...(issueId !== undefined ? { issueId } : {}),
         })
       : null;
+  const startup =
+    isHeartbeatRunRuntimeStatusActive(run.status)
+      ? getRunStartupStage(run.id, { companyId, agentId })
+      : null;
 
   return {
     ...run,
@@ -377,6 +402,8 @@ export function decorateHeartbeatRunRuntimeStatus<
     currentToolName: currentStatus?.currentToolName ?? null,
     lastAssistantSnippet: currentStatus?.lastAssistantSnippet ?? null,
     lastEventAt: currentStatus?.lastEventAt ?? null,
+    startupStage: startup?.stage ?? null,
+    startupSessionResumed: startup?.sessionResumed ?? false,
   };
 }
 
@@ -616,7 +643,7 @@ export async function persistHeartbeatRunProcessMetadata(
   );
   const startedAt = new Date(observedStartedAt ?? meta.startedAt);
   const processStartedAt = Number.isNaN(startedAt.getTime()) ? new Date() : startedAt;
-  return db.transaction(async tx => {
+  return trackRunIntake(runId, "process_identity", PROCESS_IDENTITY_RECORDED, () => db.transaction(async tx => {
     const [binding] = await tx
       .select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId })
       .from(heartbeatRuns)
@@ -645,7 +672,7 @@ export async function persistHeartbeatRunProcessMetadata(
     });
     return tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))
       .then((rows) => rows[0] ?? null);
-  });
+  }));
 }
 
 type SkillTestHeartbeatCompletion = {
@@ -1114,6 +1141,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       if (previous && isHeartbeatRunTerminalStatus(status))
         await notifyRetainedNativeSessionCleanup(tx, { companyId: previous.companyId, runId: previous.id });
       if (isHeartbeatRunTerminalStatus(status)) await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
+      const runIssueId = previous ? previous.nativeIssueId ?? previous.issueId ?? readNonEmptyString(parseObject(previous.contextSnapshot).issueId) : null;
+      if (previous && isHeartbeatRunTerminalStatus(status) && runIssueId) await notifyTerminalWorkspaceWork(tx, `issue:${runIssueId}`);
       await notifyExecutionRunWork(tx, previous ? { companyId: previous.companyId, runId: previous.id,
         issueId: previous.nativeIssueId ?? previous.issueId ?? readNonEmptyString(parseObject(previous.contextSnapshot).issueId) ?? undefined } : undefined);
       if (previous) await notifyChatRunMilestones(tx, { companyId: previous.companyId, runId: previous.id,
@@ -1206,7 +1235,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     status: string,
     patch?: Partial<typeof heartbeatRuns.$inferInsert>,
     failureReport?: RunFailureReportOptions,
-    options?: { setupFailure: true },
+    options?: { setupFailure?: true; deferLiveStatusBroadcast?: true },
   ) {
     return setRunStatusFromLive(runId, status, ["running"], patch, failureReport, undefined, options);
   }
@@ -1225,6 +1254,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     cancellationCondition?: ReturnType<typeof nativeRetryCancellationCommitCondition>,
     options?: {
       setupFailure?: true;
+      deferLiveStatusBroadcast?: true;
       /**
        * Write only while no native executor lease on the run is live. Locks the
        * coordinator row first, the order the owner takes back a lapsed lease in
@@ -1260,23 +1290,61 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
 
     // Cancelling a queued run that never acquired provider execution is
     // positive bootstrap evidence. It must not hold unrelated queued messages.
-    if (
+    const unstartedWaitingCancel =
       status === "cancelled" &&
-      previousStatus?.status === "queued" &&
+      (previousStatus?.status === "queued" || previousStatus?.status === "scheduled_retry") &&
       previousStatus.runtimeMode !== "native" &&
       !previousStatus.startedAt &&
-      !previousStatus.processPid
-    ) {
+      !previousStatus.processPid &&
+      !previousStatus.processGroupId;
+    let unstartedCancelCondition: ReturnType<typeof and> | undefined;
+    if (unstartedWaitingCancel) {
+      const mergedResult = {
+        ...previousStatus.resultJson,
+        ...patch?.resultJson,
+      };
+      const executionCancellation = parseObject(mergedResult.executionCancellation);
+      const acknowledgeBeforeStart = executionCancellation.state === "requested";
+      if (acknowledgeBeforeStart) {
+        unstartedCancelCondition = and(
+          inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]),
+          isNull(heartbeatRuns.startedAt),
+          isNull(heartbeatRuns.processPid),
+          isNull(heartbeatRuns.processGroupId),
+          eq(heartbeatRuns.runtimeMode, "legacy"),
+        );
+      }
       patch = {
         ...patch,
         resultJson: {
-          ...previousStatus.resultJson,
-          ...patch?.resultJson,
+          ...mergedResult,
           executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+          ...(acknowledgeBeforeStart
+            ? {
+                executionCancellation: {
+                  ...executionCancellation,
+                  state: "acknowledged",
+                  acknowledgedAt: (patch?.finishedAt instanceof Date ? patch.finishedAt : new Date()).toISOString(),
+                  proof: "cancelled_before_start",
+                },
+              }
+            : {}),
         },
       };
     }
-    const updated = await writeRunStatus(status, previousStatus, async writer => {
+    if (options?.deferLiveStatusBroadcast) {
+      patch = {
+        ...patch,
+        resultJson: {
+          ...(patch?.resultJson !== undefined
+            ? patch.resultJson
+            : previousStatus?.resultJson),
+          autoRetryDecisionPending: true,
+        },
+      };
+    }
+    const legacyTerminalization = previousStatus?.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status);
+    const write = () => writeRunStatus(status, previousStatus, async writer => {
       if (options?.setupFailure && previousStatus?.runtimeMode === "native" && previousStatus.nativeIssueId) {
         await writer.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
           .where(and(eq(nativeRunFinalizations.runId, runId),
@@ -1289,7 +1357,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             eq(nativeRunFinalizations.companyId, previousStatus.companyId)))
           .for("update");
       }
-      return previousStatus && previousStatus.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status)
+      return previousStatus && legacyTerminalization
         ? terminalizeLegacyExecution({
             db: writer,
             run: previousStatus,
@@ -1297,7 +1365,11 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             patch,
             fromStatuses,
             reconcileIfNeeded: true,
-            writeConditions: [nativeRunnerOwnershipNotHeldCondition(), ...(cancellationCondition ? [cancellationCondition] : [])],
+            writeConditions: [
+              nativeRunnerOwnershipNotHeldCondition(),
+              ...(cancellationCondition ? [cancellationCondition] : []),
+              ...(unstartedCancelCondition ? [unstartedCancelCondition] : []),
+            ],
           })
         : writer
             .update(heartbeatRuns)
@@ -1327,6 +1399,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
                   ]
                   : []),
                 ...(cancellationCondition ? [cancellationCondition] : []),
+                ...(unstartedCancelCondition ? [unstartedCancelCondition] : []),
                 ...(isHeartbeatRunTerminalStatus(status)
                   ? [nativeRunnerOwnershipNotHeldCondition()]
                   : []),
@@ -1344,13 +1417,21 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
               throw error;
             });
     });
+    // Legacy terminalization takes the task row under a short lock_timeout so
+    // it never queues behind a slow task writer. Losing that race rolls back
+    // the whole transaction, so a bounded fresh attempt is safe.
+    const updated = legacyTerminalization
+      ? await retryTransientLockContention(write, LEGACY_TERMINALIZATION_LOCK_ATTEMPTS)
+      : await write();
 
     if (updated) {
-      publishLiveEvent({
-        companyId: updated.companyId,
-        type: "heartbeat.run.status",
-        payload: buildHeartbeatRunStatusLiveEventPayload(updated),
-      });
+      if (!options?.deferLiveStatusBroadcast) {
+        publishLiveEvent({
+          companyId: updated.companyId,
+          type: "heartbeat.run.status",
+          payload: buildHeartbeatRunStatusLiveEventPayload(updated),
+        });
+      }
       publishRunLifecyclePluginEvent(updated);
       emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null, failureReport);
       return { run: updated, updated: true as const };
@@ -1375,53 +1456,75 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
   // released. It never overwrites a status that another path already made
   // terminal.
   async function terminalizeRunOnLeaseRelease(
-    run: typeof heartbeatRuns.$inferSelect,
+    staleRun: typeof heartbeatRuns.$inferSelect,
   ): Promise<typeof heartbeatRuns.$inferSelect> {
-    if (isNativeRunnerOwnershipHeld(run)) return run;
-    if (isHeartbeatRunTerminalStatus(run.status)) return run;
-    if (run.status !== "running" && run.status !== "queued") return run;
+    if (isNativeRunnerOwnershipHeld(staleRun)) return staleRun;
+    if (isHeartbeatRunTerminalStatus(staleRun.status)) return staleRun;
+    if (staleRun.status !== "running" && staleRun.status !== "queued") return staleRun;
+    let run = staleRun;
+    let write: Awaited<ReturnType<typeof setRunStatusFromLive>> | null = null;
+    let terminalStatus: "succeeded" | "cancelled" | "interrupted" = "interrupted";
+    let issueId: string | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const current = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id))
+        .then((rows) => rows[0] ?? null);
+      if (!current) return run;
+      run = current;
+      if (isNativeRunnerOwnershipHeld(run)) return run;
+      if (isHeartbeatRunTerminalStatus(run.status)) return run;
+      if (run.status !== "running" && run.status !== "queued") return run;
 
-    // Choose the terminal status that reflects the true outcome. When the issue
-    // already reached a terminal status, the run reached its goal, so use the
-    // matching terminal run status. Otherwise the teardown cut the run short,
-    // so use "interrupted".
-    const issueId = readNonEmptyString(
-      parseObject(run.contextSnapshot).issueId,
-    );
-    let terminalStatus: "succeeded" | "cancelled" | "interrupted" =
-      "interrupted";
-    if (issueId) {
-      const issueStatus = await db
-        .select({ status: issues.status })
-        .from(issues)
-        .where(eq(issues.id, issueId))
-        .then((rows) => rows[0]?.status ?? null);
-      if (issueStatus === "done") terminalStatus = "succeeded";
-      else if (issueStatus === "cancelled") terminalStatus = "cancelled";
+      // Choose the terminal status that reflects the true outcome. When the issue
+      // already reached a terminal status, the run reached its goal, so use the
+      // matching terminal run status. Otherwise the teardown cut the run short,
+      // so use "interrupted".
+      issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+      terminalStatus = "interrupted";
+      if (issueId) {
+        const issueStatus = await db
+          .select({ status: issues.status })
+          .from(issues)
+          .where(eq(issues.id, issueId))
+          .then((rows) => rows[0]?.status ?? null);
+        if (issueStatus === "done") terminalStatus = "succeeded";
+        else if (issueStatus === "cancelled") terminalStatus = "cancelled";
+      }
+
+      // Teardown can beat the cancellation finalizer. Preserve the acknowledged
+      // user intent instead of reporting an infrastructure interruption.
+      const acknowledgedGitHubSupersession = hasAcknowledgedNativeGitHubSupersessionStopIntent(run);
+      if (hasRecordedUserStopRequest(run) || hasAcknowledgedNativeStopIntent(run) || hasAcknowledgedNativeReassignmentStopIntent(run)
+        || hasAcknowledgedNativeLifecycleStopIntent(run) || acknowledgedGitHubSupersession) terminalStatus = "cancelled";
+
+      // Match both "running" and "queued". A queued run has released its lease but
+      // never reached "running", so a running-only update would miss it and leave
+      // a phantom live run behind.
+      write = await setRunStatusFromLive(
+        run.id,
+        terminalStatus,
+        ["running", "queued"],
+        {
+          finishedAt: run.finishedAt ?? new Date(),
+          error: run.error ?? (terminalStatus === "interrupted"
+            ? `run terminalized on environment lease release: heartbeat_runs.status was still ${run.status} at teardown` : null),
+          errorCode:
+            run.errorCode ??
+            (acknowledgedGitHubSupersession
+              ? "github_review_superseded"
+              : terminalStatus === "interrupted"
+                ? "lease_released_before_terminal"
+                : null),
+        },
+        undefined,
+        terminalStatus === "cancelled"
+          ? undefined
+          : and(not(recordedUserStopRequestSql()), not(acknowledgedNativeGitHubSupersessionStopSql())),
+      );
+      if (write.updated) break;
+      if (!write.run || isHeartbeatRunTerminalStatus(write.run.status)) break;
     }
-
-    // Teardown can beat the cancellation finalizer. Preserve the acknowledged
-    // user intent instead of reporting an infrastructure interruption.
-    if (hasAcknowledgedNativeStopIntent(run) || hasAcknowledgedNativeReassignmentStopIntent(run)) terminalStatus = "cancelled";
-
+    if (!write) return run;
     const message = `run terminalized on environment lease release: heartbeat_runs.status was still ${run.status} at teardown`;
-    // Match both "running" and "queued". A queued run has released its lease but
-    // never reached "running", so a running-only update would miss it and leave
-    // a phantom live run behind.
-    const write = await setRunStatusFromLive(
-      run.id,
-      terminalStatus,
-      ["running", "queued"],
-      {
-        finishedAt: run.finishedAt ?? new Date(),
-        error: run.error ?? (terminalStatus === "interrupted" ? message : null),
-        errorCode:
-          run.errorCode ??
-          (terminalStatus === "interrupted"
-            ? "lease_released_before_terminal"
-            : null),
-      },
-    );
     if (!write.updated) {
       // Another path already finalized the run. Keep that terminal outcome.
       return write.run ?? run;
@@ -1525,11 +1628,15 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
   ) {
     if (!wakeupRequestId) return;
     await db.transaction(async tx => {
-      const [current] = await tx.select({ companyId: agentWakeupRequests.companyId, agentId: agentWakeupRequests.agentId, status: agentWakeupRequests.status })
+      const [current] = await tx.select({ companyId: agentWakeupRequests.companyId, agentId: agentWakeupRequests.agentId, status: agentWakeupRequests.status,
+        runId: agentWakeupRequests.runId, issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'` })
         .from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeupRequestId)).for("update");
       if (!current || current.status === "cancelled") return;
       if (current.status !== (patch?.status ?? status) || patch?.payload !== undefined || patch?.runId !== undefined) {
-        await notifyExternalConversationSettlement(tx, { companyId: current.companyId });
+        const runId = patch?.runId ?? current.runId;
+        const issueId = current.issueId && /^[0-9a-f-]{36}$/i.test(current.issueId) ? current.issueId : undefined;
+        await notifyExternalConversationSettlement(tx, issueId || runId
+          ? { companyId: current.companyId, issueId, runId: runId ?? undefined } : { companyId: current.companyId });
       }
       await notifyStrandedAgentStatus(tx, { companyId: current.companyId, agentId: current.agentId });
       await tx.update(agentWakeupRequests)
@@ -2203,20 +2310,21 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     });
   }
 
-  async function appendRunEvent(
-    run: typeof heartbeatRuns.$inferSelect,
-    event: {
-      eventType: string;
-      stream?: "system" | "stdout" | "stderr";
-      level?: "info" | "warn" | "error";
-      color?: string;
-      message?: string;
-      payload?: Record<string, unknown>;
-      retryExhaustion?: AppendHeartbeatRunEventInput["retryExhaustion"];
-    },
+  type AppendRunEventInput = {
+    eventType: string;
+    stream?: "system" | "stdout" | "stderr";
+    level?: "info" | "warn" | "error";
+    color?: string;
+    message?: string;
+    payload?: Record<string, unknown>;
+    retryExhaustion?: AppendHeartbeatRunEventInput["retryExhaustion"];
+  };
+
+  function prepareRunEvent(
+    event: AppendRunEventInput,
+    currentUserRedactionOptions: Awaited<ReturnType<typeof getCurrentUserRedactionOptions>>,
+    eventAt: Date,
   ) {
-    const eventAt = new Date();
-    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const sanitizedMessage = event.message
       ? redactSensitiveText(
           redactCurrentUserText(event.message, currentUserRedactionOptions),
@@ -2234,28 +2342,23 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
           currentUserRedactionOptions,
         )
       : secretSanitizedPayload;
-    const issueId = readRuntimeStatusIssueIdCandidate(run) ?? null;
     const progress = buildRunEventRuntimeProgress({
       eventType: event.eventType,
       message: sanitizedMessage ?? null,
       payload: sanitizedPayload ?? null,
       at: eventAt,
     });
-    const persistedEvent = await appendHeartbeatRunEvent(db, {
-      companyId: run.companyId,
-      runId: run.id,
-      agentId: run.agentId,
-      eventType: event.eventType,
-      stream: event.stream,
-      level: event.level,
-      color: event.color,
-      message: sanitizedMessage,
-      payload: sanitizedPayload,
-      retryExhaustion: event.retryExhaustion,
-    });
-    if (persistedEvent.disposition === "duplicate") return;
-    const seq = persistedEvent.row.seq;
+    return { event, sanitizedMessage, sanitizedPayload, progress };
+  }
 
+  function publishPersistedRunEvent(
+    run: typeof heartbeatRuns.$inferSelect,
+    issueId: string | null,
+    eventAt: Date,
+    prepared: ReturnType<typeof prepareRunEvent>,
+    seq: number,
+  ) {
+    const { event, sanitizedMessage, sanitizedPayload, progress } = prepared;
     publishLiveEvent({
       companyId: run.companyId,
       type: "heartbeat.run.event",
@@ -2292,11 +2395,100 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     }
   }
 
+  async function appendRunEvent(
+    run: typeof heartbeatRuns.$inferSelect,
+    event: AppendRunEventInput,
+  ) {
+    const eventAt = new Date();
+    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
+    const prepared = prepareRunEvent(event, currentUserRedactionOptions, eventAt);
+    const issueId = readRuntimeStatusIssueIdCandidate(run) ?? null;
+    const persistedEvent = await appendHeartbeatRunEvent(db, {
+      companyId: run.companyId,
+      runId: run.id,
+      agentId: run.agentId,
+      eventType: event.eventType,
+      stream: event.stream,
+      level: event.level,
+      color: event.color,
+      message: prepared.sanitizedMessage,
+      payload: prepared.sanitizedPayload,
+      retryExhaustion: event.retryExhaustion,
+    });
+    if (persistedEvent.disposition === "duplicate") return;
+    publishPersistedRunEvent(run, issueId, eventAt, prepared, persistedEvent.row.seq);
+  }
+
+  async function appendRunEventBatch(
+    run: typeof heartbeatRuns.$inferSelect,
+    events: readonly AppendRunEventInput[],
+  ) {
+    if (events.length === 0) return;
+    if (events.length === 1) {
+      await appendRunEvent(run, events[0]!);
+      return;
+    }
+    const eventAt = new Date();
+    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
+    const prepared = events.map((event) =>
+      prepareRunEvent(event, currentUserRedactionOptions, eventAt),
+    );
+    const issueId = readRuntimeStatusIssueIdCandidate(run) ?? null;
+    const batchInputs: AppendHeartbeatRunEventInput[] = prepared.map((item) => ({
+      companyId: run.companyId,
+      runId: run.id,
+      agentId: run.agentId,
+      eventType: item.event.eventType,
+      stream: item.event.stream,
+      level: item.event.level,
+      color: item.event.color,
+      message: item.sanitizedMessage,
+      payload: item.sanitizedPayload,
+      retryExhaustion: item.event.retryExhaustion,
+    }));
+    const MAX_RUN_EVENT_BATCH_SIZE = 500;
+    for (let offset = 0; offset < batchInputs.length; offset += MAX_RUN_EVENT_BATCH_SIZE) {
+      const chunkInputs = batchInputs.slice(offset, offset + MAX_RUN_EVENT_BATCH_SIZE);
+      const chunkPrepared = prepared.slice(offset, offset + MAX_RUN_EVENT_BATCH_SIZE);
+      try {
+        const persistedEvents = await appendHeartbeatRunEventBatch(db, chunkInputs);
+        for (let index = 0; index < persistedEvents.length; index += 1) {
+          const persistedEvent = persistedEvents[index]!;
+          if (persistedEvent.disposition === "duplicate") continue;
+          publishPersistedRunEvent(
+            run,
+            issueId,
+            eventAt,
+            chunkPrepared[index]!,
+            persistedEvent.row.seq,
+          );
+        }
+      } catch (error) {
+        if (!(error instanceof Error && error.message === "heartbeat_run_event_batch_unsupported")) {
+          throw error;
+        }
+        for (let index = 0; index < chunkInputs.length; index += 1) {
+          const persistedEvent = await appendHeartbeatRunEvent(db, chunkInputs[index]!);
+          if (persistedEvent.disposition === "duplicate") continue;
+          publishPersistedRunEvent(
+            run,
+            issueId,
+            eventAt,
+            chunkPrepared[index]!,
+            persistedEvent.row.seq,
+          );
+        }
+      }
+    }
+  }
+
   async function persistRunProcessMetadata(
     runId: string,
     meta: { pid: number; processGroupId: number | null; startedAt: string; targetKind: "local" | "remote" },
   ) {
-    return retryTransientRunWrite(() => persistHeartbeatRunProcessMetadata(db, runId, meta));
+    const persisted = await retryTransientRunWrite(() => persistHeartbeatRunProcessMetadata(db, runId, meta));
+    settleReattachRun(runId, "reached");
+    return persisted;
   }
 
   async function clearDetachedRunWarning(runId: string) {
@@ -2571,7 +2763,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         .returning()
         .then((rows) => rows[0]);
 
-      await notifyRunDispatch(tx, { companyId: run.companyId });
+      await notifyRunDispatch(tx, { companyId: run.companyId, issueId });
       const queuedRun = await tx
         .insert(heartbeatRuns)
         .values({
@@ -2912,7 +3104,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       parseObject(result?.executionCancellation).state === "acknowledged";
     return options?.conversationContinuationEligible !== false && outcome !== "succeeded" &&
       (outcome !== "cancelled" || cancellationAcknowledged) &&
-      isConversationAdapter(agent.adapterType)
+      isConversationContinuationEligible(agent.adapterType, result)
       ? { ...result, conversationContinuation: CONVERSATION_CONTINUATION_POLICY }
       : result;
   }
@@ -3129,9 +3321,16 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
           return null;
         })
       : null;
+    const githubConnectionRequest = !authRepair?.interactionId && (run.status === "failed" || run.status === "succeeded")
+      ? await connectionIntentService(db).requestForRunGitHubAuthFailure(run.id, resultJson).catch(() => {
+          logger.warn({ runId: run.id }, "Could not attach GitHub connection request after unconfigured git auth failure");
+          return null;
+        })
+      : null;
     const classification = classifyRunLiveness({
       ...await buildRunLivenessInput(run, resultJson),
       authenticationRepairRequested: Boolean(authRepair?.interactionId),
+      githubConnectionRequested: Boolean(githubConnectionRequest?.interactionId),
     });
     return db
       .update(heartbeatRuns)
@@ -3172,6 +3371,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
 
   return {
     appendRunEvent,
+    appendRunEventBatch,
     escalatePlanApprovalResumeFailureNeedsAttention,
     recordPlanApprovalResumeFailureRetry,
     setRunStatusIfRunning,

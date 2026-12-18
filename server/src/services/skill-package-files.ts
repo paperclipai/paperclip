@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { constants, createReadStream, createWriteStream, promises as fs } from "node:fs";
 import path from "node:path";
-import { Transform } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip, createGunzip } from "node:zlib";
 import { extract, pack } from "tar-stream";
@@ -118,11 +118,11 @@ export async function writeSkillPackageArchive(filename: string, files: CompanyS
   }
 }
 
-export async function extractSkillPackageArchive(filename: string, directory: string, manifest: SkillPackageManifest, signal?: AbortSignal) {
+export async function extractSkillPackageArchive(filename: string | Buffer, directory: string, manifest: SkillPackageManifest, signal?: AbortSignal) {
   const archive = extract();
   const expected = new Map(manifest.files.map(file => [`files/${file.path}`, file]));
   const expanded = boundedHashStream(MAX_SKILL_PACKAGE_BYTES + MAX_SKILL_PACKAGE_FILES * 8192);
-  const reading = pipeline(createReadStream(filename), createGunzip(), expanded.stream, archive, { signal });
+  const reading = pipeline(typeof filename === "string" ? createReadStream(filename) : Readable.from([filename]), createGunzip(), expanded.stream, archive, { signal });
   void reading.catch(() => {});
   try {
     for await (const entry of archive) {
@@ -134,7 +134,13 @@ export async function extractSkillPackageArchive(filename: string, directory: st
       const target = path.join(directory, file.path);
       await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
       const digest = boundedHashStream(file.size);
-      const output = await fs.open(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, file.executable ? 0o555 : 0o444);
+      const mode = file.executable ? 0o555 : 0o444;
+      const output = await fs.open(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, mode);
+      // Direct publication has no later copy step to restore umask-filtered bits.
+      if (mode & process.umask()) {
+        try { await output.chmod(mode); }
+        catch (error) { await output.close(); throw error; }
+      }
       await pipeline(entry, digest.stream, output.createWriteStream(), { signal });
       const actual = digest.result();
       if (actual.bytes !== file.size || actual.sha256 !== file.sha256) throw new Error("Skill package file checksum mismatch");

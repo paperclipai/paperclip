@@ -54,8 +54,16 @@ exactly one authorized `artifactId` or task-workspace `path`, and an optional
 multipart `field`. No arbitrary URL, headers, authentication, or remote file URL
 can be supplied. Routes still validate payloads and enforce permissions.
 
-For lossless input to a local helper, set `saveResponse: true` on an authorized
-non-sensitive GET. This saves the complete response bytes as an immutable artifact
+Writes put every request field in `body`. A POST or PUT whose request schema
+names required fields, or a PATCH with a required body, is refused before it is
+sent when `body` (and `files`) are missing; the error names the received
+arguments and the shape to resend. `query` and the read-only options never carry
+request fields.
+
+For lossless input to a local helper, call the separate `save_api_response`
+tool with an authorized non-sensitive GET `operationId`, `pathParams` and
+`query`. It has no request body and cannot run a write, so `call_api`'s write
+path carries no read-only save option. This saves the complete response bytes as an immutable artifact
 even below the inline threshold. A zero-byte successful response instead returns
 `empty: true`, `byteSize: 0` and `data: null`, without an asset or storage
 reservation. JSON empty results such as `[]` are nonempty bytes and export normally.
@@ -69,8 +77,10 @@ to the helper instead of recreating JSON in model output. Pagination metadata re
 artifact contains one complete HTTP response, not all pages of a list. Continue
 list pagination explicitly. The file remains untrusted data.
 
-`saveResponse` cannot be combined with `responseText`, and is rejected before
-dispatch for mutations and sensitive endpoints. Denied or partial HTTP responses
+Sensitive endpoints are rejected before dispatch. Older saved `call_api` calls
+that carry `saveResponse: true` remain valid for recovery and follow the same
+rules; `saveResponse` cannot be combined with `responseText`, and is rejected
+before dispatch for mutations. Denied or partial HTTP responses
 are not exported. Failed response receipts include the full `byteSize` and a
 `truncated` flag when their inline diagnostic body is incomplete. It uses the same capture limits, storage admission, actor access
 and integrity validation as automatic large-response artifacts. The original
@@ -99,9 +109,12 @@ failed/interrupted captures retain the full reservation to bound retry loops.
 A process restart does not reset that budget. Small inline responses without explicit export and reads
 of existing assets need no reservation. Concurrent large captures are limited
 to **two per company and four per server process**, including the storage upload
-and temporary-file cleanup. Budget exhaustion returns `api_response_capture_limit`;
-concurrency exhaustion returns `api_response_capture_busy` without queuing more
-large transfers. A **20 GiB company-wide quota** counts all stored `runner-api` snapshots plus
+and temporary-file cleanup. Budget exhaustion returns `api_response_capture_limit`.
+Successful REST reads can wait up to two seconds for a slot, with at most two
+waiting reads per company and eight per server process. A release lets an eligible
+read finish its existing response. If the queue is full or the wait expires, the
+read returns `api_response_capture_busy` with `retryAfter` in seconds. Mutation
+responses still fail immediately at slot contention. A **20 GiB company-wide quota** counts all stored `runner-api` snapshots plus
 unattached reservations. Admission uses a company database lock, so runs and
 server processes share the same quota. Existing snapshots from before this
 change count too. Attaching an asset converts its reservation to actual stored
@@ -139,7 +152,13 @@ The result contains `data` as text (including JSON), plus `responseText` with
 until it is null. Windows end at UTF-8 boundaries. The limit defaults to 24 KiB
 and accepts 4–24,576 bytes. The server rejects binary content, invalid UTF-8,
 and offsets inside a code point or beyond the response. This option only works
-with GET; never repeat a mutation to retrieve another part of its response.
+with GET; never repeat a mutation to retrieve another part of its response. On
+a write, an empty or default `responseText` (`{}` or `offsetBytes: 0`) and
+`saveResponse: false` change nothing, so they are dropped and the write is sent
+once. A new write whose `responseText` sets a window (`limitBytes` or a later
+offset) is refused before it is sent: it never carries request fields, so resend
+the write once without it and with its fields in `body`. Older saved calls stay
+valid for recovery.
 Read the saved artifact for a stable snapshot instead of paging a changing live
 response. A text-window call against a live response above 24 KiB also returns
 that snapshot's artifact reference; continue on its content operation. A saved
@@ -327,7 +346,7 @@ idempotent redaction projection. Repeated projection preserves the original
 payload digest. Provider recovery uses the same projection to compare saved
 completion results with provider history. Changed private bodies still conflict.
 Restart preparation preserves the run's admitted REST credential scope, even
-when the task mode changes. See [the run-log guide](run-log-events.md) for stored fields.
+when the task mode changes. The stored fields are defined where the run-log event is written.
 
 The server-issued REST credential for the bound run is never returned to the model.
 Streaming, WebSocket, MCP and authentication

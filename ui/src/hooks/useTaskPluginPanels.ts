@@ -10,6 +10,7 @@ import { QueryNotReadyError } from "@/lib/query-client";
 import { queryKeys } from "@/lib/queryKeys";
 import { useAgentEnvironmentSlots } from "@/plugins/useAgentEnvironmentSlots";
 import { usePluginSlots, type ResolvedPluginSlot } from "@/plugins/slots";
+import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 
 export interface TaskPluginPanel {
   entityId: string;
@@ -28,10 +29,23 @@ export function taskPluginPanelActivationKey(panel: TaskPluginPanel, accountScop
   return JSON.stringify([accountScope, issue.companyId, issue.id, panel.runId, taskPluginPanelId(panel)]);
 }
 
+export function notifyTaskPluginPanelClosed(panel: TaskPluginPanel, issueId: string) {
+  const closePath = panel.slot.taskSidePanel?.closePath;
+  if (!closePath) return;
+  const query = new URLSearchParams({ ...(panel.runId ? { runId: panel.runId } : {}), issueId });
+  void api.post(`/plugins/${encodeURIComponent(panel.slot.pluginId)}/api${closePath.replace(":entityId", encodeURIComponent(panel.entityId))}?${query}`, {})
+    .catch((error: unknown) => console.warn("Plugin panel close notification failed", error));
+}
+
 /** Plugins own their views; activity controls automatic opening. */
-export function useTaskPluginPanels(issue: Issue | null | undefined, enabled = true): { panels: TaskPluginPanel[]; isLoading: boolean } {
+export function useTaskPluginPanels(
+  issue: Issue | null | undefined,
+  enabled = true,
+  issueQueryRef?: string | null,
+): { panels: TaskPluginPanel[]; isLoading: boolean } {
   const queryClient = useQueryClient();
   const savedTask = enabled && !!issue && !issue.id.startsWith("chat:");
+  const resolvedQueryRef = issueQueryRef || issue?.id || "pending";
   const { slots: declaredSlots, errorMessage, isLoading } = usePluginSlots({
     slotTypes: ["detailTab"], entityType: "agent", taskSidePanel: true,
     companyId: issue?.companyId, enabled: savedTask,
@@ -39,11 +53,19 @@ export function useTaskPluginPanels(issue: Issue | null | undefined, enabled = t
   const declaredPanels = useMemo(() => declaredSlots.filter(slot => slot.taskSidePanel), [declaredSlots]);
   const connected = useTaskRunLiveUpdates({
     companyId: savedTask && declaredPanels.length > 0 && !errorMessage ? issue?.companyId : null,
-    issueId: issue?.id, issueQueryRef: issue?.id ?? "pending", assigneeAgentId: issue?.assigneeAgentId,
+    issueId: issue?.id, issueQueryRef: resolvedQueryRef, assigneeAgentId: issue?.assigneeAgentId,
   });
   const { data: runs, isError: runsError, isPending: runsPending } = useQuery({
-    queryKey: queryKeys.issues.liveRuns(issue?.id ?? "pending"),
-    queryFn: () => heartbeatsApi.liveRunsForIssue(issue!.id),
+    queryKey: queryKeys.issues.liveRuns(resolvedQueryRef),
+    queryFn: ({ signal }) =>
+      readFromIssueChatBootstrap(
+        queryClient,
+        queryKeys.issues.liveRuns(resolvedQueryRef),
+        resolvedQueryRef,
+        (item) => item.liveRuns,
+        (readOptions) => heartbeatsApi.liveRunsForIssue(resolvedQueryRef, readOptions),
+        { signal },
+      ),
     enabled: savedTask && declaredPanels.length > 0 && !errorMessage,
     refetchInterval: connected ? false : 3000,
     retry: (failures: number, error: Error) => failures < 2 && !(error instanceof ApiError && error.status >= 400 && error.status < 500),
@@ -140,7 +162,7 @@ export function useTaskPluginPanels(issue: Issue | null | undefined, enabled = t
   const manualPanels = useMemo(() => savedTask && !errorMessage && agentId ? panels.map(slot => ({
     entityId: agentId,
     ...(!runsError && run ? { runId: run.id } : {}),
-    autoOpen: active && available[slots.indexOf(slot)] === true,
+    autoOpen: active && available[slots.indexOf(slot)] === true && !slot.chatEmbed?.preferInline,
     slot,
   })) : EMPTY_PANELS,
   [savedTask, errorMessage, agentId, panels, run?.id, runsError, active, slots, availableKey]);

@@ -3,6 +3,8 @@ import { constants } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { unprocessable } from "../errors.js";
+import { runAdapterExecutionTargetShellCommand, type AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import { RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError } from "./remote-workspace-transport.js";
 
 export const MAX_INSTRUCTION_BYTES = 1024 * 1024;
 export function instructionPath(value: string): string {
@@ -168,11 +170,43 @@ const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypt
 const cwd=fs.realpathSync(process.argv[1]);
 const root=path.join(cwd,'.paperclip-runtime'),filename=path.join(root,'.gitignore');
 const stat=(name)=>{try{return fs.lstatSync(name)}catch(e){if(e.code==='ENOENT')return null;throw e}};
+const assertSafeDir=(entry)=>{if(!entry || entry.isSymbolicLink() || !entry.isDirectory())throw Error('Unsafe runtime exclusion directory')};
 const directory=stat(root);
-if(directory && (directory.isSymbolicLink() || !directory.isDirectory()))throw Error('Unsafe runtime exclusion directory');
-if(!directory)fs.mkdirSync(root,{mode:0o700});
+if(directory)assertSafeDir(directory);
+else{try{fs.mkdirSync(root,{mode:0o700})}catch(e){if(e.code!=='EEXIST')throw e;assertSafeDir(stat(root))}}
 const existing=stat(filename);
 if(existing && (existing.isSymbolicLink() || !existing.isFile()))throw Error('Unsafe runtime exclusion file');
 const temporary=path.join(root,'.ignore-'+crypto.randomUUID()+'.tmp');
 try{fs.writeFileSync(temporary,'*\n',{flag:'wx',mode:0o600});fs.renameSync(temporary,filename)}finally{fs.rmSync(temporary,{force:true})}
 `;
+
+export function instructionGitExcludeFailureReason(result: {
+  exitCode: number | null; timedOut: boolean; signal?: string | null; stderr?: string | null;
+}): string {
+  if (result.timedOut) return "timed_out";
+  const stderr = result.stderr ?? "";
+  if (stderr.includes("Unsafe runtime exclusion directory")) return "unsafe_directory";
+  if (stderr.includes("Unsafe runtime exclusion file")) return "unsafe_file";
+  const nodeCode = /\b(E[A-Z]{2,15})\b(?::| )/.exec(stderr)?.[1];
+  if (nodeCode) return nodeCode.toLowerCase();
+  if (result.exitCode === 127) return "node_unavailable";
+  if (result.signal && /^SIG[A-Z0-9]{1,10}$/.test(result.signal)) return `signal_${result.signal.toLowerCase()}`;
+  return Number.isSafeInteger(result.exitCode) ? `exit_${result.exitCode}` : "unknown";
+}
+
+const REMOTE_GIT_EXCLUDE_ATTEMPTS = 3;
+const REMOTE_GIT_EXCLUDE_TIMEOUT_SEC = 30;
+
+export async function excludeRuntimeFromRemoteGit(runId: string, target: Exclude<AdapterExecutionTarget, { kind: "local" }>, failure: string) {
+  const quote = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
+  for (let attempt = 1; ; attempt++) {
+    const result = await runAdapterExecutionTargetShellCommand(runId, target,
+      `node -e ${quote(instructionGitExcludeProgram)} ${quote(target.remoteCwd)}`,
+      { cwd: target.remoteCwd, env: {}, timeoutSec: REMOTE_GIT_EXCLUDE_TIMEOUT_SEC });
+    if (result.exitCode === 0 && !result.timedOut) return;
+    const message = `${failure} (reason=${instructionGitExcludeFailureReason(result)})`;
+    if (!result.timedOut) throw new Error(message);
+    if (attempt === REMOTE_GIT_EXCLUDE_ATTEMPTS) throw new RemoteWorkspacePreparationTimeoutError(
+      new RemoteWorkspaceOperationTimeoutError("prepare", REMOTE_GIT_EXCLUDE_TIMEOUT_SEC * 1000), message);
+  }
+}

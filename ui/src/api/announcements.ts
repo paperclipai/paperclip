@@ -11,8 +11,9 @@ async function request(path: string, init: RequestInit) {
 
 export const announcementsApi = {
   // Deliberately not coalesced by URL across account changes.
-  async current(signal: AbortSignal): Promise<Announcement | null> {
-    const response = await request("current", { signal });
+  async current(signal: AbortSignal, companyId?: string): Promise<Announcement | null> {
+    const path = companyId ? `current?${new URLSearchParams({ companyId })}` : "current";
+    const response = await request(path, { signal });
     const payload = await response.json();
     return payload === null ? null : announcementSchema.parse(payload);
   },

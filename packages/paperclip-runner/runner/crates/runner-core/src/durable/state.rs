@@ -2,6 +2,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
@@ -12,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::attachment_download::{DOWNLOAD_COMMAND, DOWNLOAD_RESULT_EVENT};
 use crate::provider_bridge::{semantic_value_digest, MAX_COMPLETION_SUMMARY_CHARS};
 
 use super::{DurableRunnerConfig, DurableRunnerError, PROTOCOL, PROTOCOL_VERSION};
@@ -90,6 +94,11 @@ impl Command {
                 "external provider operations require PRP v3",
             ));
         }
+        if self.command_type == DOWNLOAD_COMMAND && schema_version < 3 {
+            return Err(DurableRunnerError::invalid(
+                "attachment downloads require PRP v3",
+            ));
+        }
         if schema_version == 1 && self.command_type.starts_with("session.goal.") {
             return Err(DurableRunnerError::invalid(
                 "session goal commands require the paperclip.prp.command.v2 schema",
@@ -157,6 +166,7 @@ impl Command {
                 | "session.goal.set"
                 | "session.goal.clear"
                 | "external_provider.operation"
+                | DOWNLOAD_COMMAND
         ) {
             return Err(DurableRunnerError::invalid(format!(
                 "command type is not supported by PRP v{schema_version}"
@@ -307,6 +317,8 @@ pub(crate) struct PendingWarmRunTransition {
 struct ExecutorEventReceipt {
     fingerprint: String,
     source_seq: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    full_assignment_text: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -314,6 +326,16 @@ pub enum CommandDisposition {
     Execute,
     Replay(StoredCommandResult),
     Reject(StoredCommandResult),
+}
+
+fn listener_address_from_connect_url(connect_url: &str) -> Option<String> {
+    let remainder = connect_url.strip_prefix("listen://")?;
+    let (authority, _) = remainder.split_once('/')?;
+    if authority.is_empty() {
+        None
+    } else {
+        Some(authority.to_owned())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -363,6 +385,8 @@ pub struct DurableState {
     pub diagnostics: Vec<String>,
     pub backpressure: bool,
     pub recoverable_failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener_address: Option<String>,
 }
 
 impl DurableState {
@@ -416,6 +440,7 @@ impl DurableState {
             diagnostics: Vec::new(),
             backpressure: false,
             recoverable_failure: None,
+            listener_address: listener_address_from_connect_url(&config.connect_url),
         }
     }
 
@@ -496,7 +521,14 @@ impl DurableState {
         let Some(existing) = self.executor_event_receipts.get(executor_event_id) else {
             return Ok(false);
         };
-        if existing.fingerprint != executor_event_fingerprint(event_type, priority, payload) {
+        if existing.fingerprint
+            != executor_event_fingerprint(
+                event_type,
+                priority,
+                payload,
+                existing.full_assignment_text,
+            )
+        {
             return Err(DurableRunnerError::invalid(
                 "executor event identity was reused with different event data",
             ));
@@ -518,7 +550,9 @@ impl DurableState {
             ));
         }
         let source_event_id = self.source_event_id_for_executor(&executor_event_id)?;
-        let fingerprint = executor_event_fingerprint(&event_type, priority, &payload);
+        let full_assignment_text = is_external_assignment(&event_type, &payload);
+        let fingerprint =
+            executor_event_fingerprint(&event_type, priority, &payload, full_assignment_text);
         let source_seq = self.enqueue_event_with_source_event_id(
             config,
             source_event_id,
@@ -531,6 +565,7 @@ impl DurableState {
             ExecutorEventReceipt {
                 fingerprint,
                 source_seq,
+                full_assignment_text,
             },
         );
         self.compact_executor_event_receipts();
@@ -601,10 +636,11 @@ impl DurableState {
             payload
         };
 
+        let is_assignment = is_external_assignment(&event_type, &payload);
         let sanitized_payload = preserve_bounded_display_content(
             event_type.as_str(),
             &payload,
-            sanitize_value(&payload),
+            sanitize_event_payload(&payload, is_assignment),
         )?;
         let sanitized_payload = preserve_final_agent_message_text(
             event_type.as_str(),
@@ -624,7 +660,9 @@ impl DurableState {
 
         let source_seq = self.next_source_seq;
         let emitted_at = current_timestamp()?;
-        let schema_version = if event_type.starts_with("external_provider.") {
+        let schema_version = if event_type.starts_with("external_provider.")
+            || event_type == DOWNLOAD_RESULT_EVENT
+        {
             3
         } else if matches!(
             event_type.as_str(),
@@ -822,9 +860,18 @@ impl DurableState {
             .checked_add(1)
             .ok_or_else(|| DurableRunnerError::invalid("controller sequence exhausted"))?;
         if command.controller_seq != expected {
-            return Err(DurableRunnerError::invalid(format!(
-                "controller sequence must be contiguous: expected {expected}, received {}",
-                command.controller_seq
+            return Ok(CommandDisposition::Reject(command_result(
+                command,
+                "rejected",
+                json!({
+                    "code": "controller_sequence_mismatch",
+                    "message": format!(
+                        "controller sequence must be contiguous: expected {expected}, received {}",
+                        command.controller_seq
+                    ),
+                    "expectedControllerSeq": expected,
+                    "receivedControllerSeq": command.controller_seq,
+                }),
             )));
         }
 
@@ -1051,11 +1098,12 @@ fn executor_event_fingerprint(
     event_type: &str,
     priority: EventPriority,
     payload: &Value,
+    full_assignment_text: bool,
 ) -> String {
     let identity = json!({
         "eventType": event_type,
         "priority": priority.number(),
-        "payload": sanitize_value(payload),
+        "payload": sanitize_event_payload(payload, full_assignment_text),
     });
     format!("{:x}", Sha256::digest(canonical_json(&identity).as_bytes()))
 }
@@ -1089,12 +1137,30 @@ fn canonical_json(value: &Value) -> String {
     }
 }
 
+type StateDigest = [u8; 32];
+
+fn state_digest(bytes: &[u8]) -> StateDigest {
+    Sha256::digest(bytes).into()
+}
+
+fn lock_digest(digest: &Mutex<Option<StateDigest>>) -> MutexGuard<'_, Option<StateDigest>> {
+    digest.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[derive(Clone, Debug)]
 pub struct DurableStateStore {
     path: PathBuf,
+    /// Content this process last read from or wrote to `path`.
+    owned: Arc<Mutex<Option<StateDigest>>>,
+    #[cfg(test)]
+    saves: Arc<AtomicUsize>,
 }
 
 impl DurableStateStore {
+    pub fn exists(&self) -> bool {
+        fs::symlink_metadata(&self.path).is_ok()
+    }
+
     pub fn new(state_dir: &Path) -> Result<Self, DurableRunnerError> {
         if let Ok(metadata) = fs::symlink_metadata(state_dir) {
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -1120,7 +1186,15 @@ impl DurableStateStore {
         verify_private_directory(state_dir)?;
         Ok(Self {
             path: state_dir.join(STATE_FILE),
+            owned: Arc::default(),
+            #[cfg(test)]
+            saves: Arc::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_count(&self) -> usize {
+        self.saves.load(Ordering::Acquire)
     }
 
     pub fn path(&self) -> &Path {
@@ -1173,6 +1247,7 @@ impl DurableStateStore {
         })?;
         let has_legacy_command_journal = state.has_legacy_command_journal();
         validate_binding(&state, config, has_legacy_command_journal)?;
+        *lock_digest(&self.owned) = Some(state_digest(&bytes));
         let mut changed = false;
         if has_legacy_command_journal {
             state.compact_legacy_command_journal();
@@ -1182,13 +1257,68 @@ impl DurableStateStore {
         if state.reconcile_pending_commands() {
             changed = true;
         }
+        let current_listener_address = listener_address_from_connect_url(&config.connect_url);
+        if state.listener_address != current_listener_address {
+            state.listener_address = current_listener_address;
+            changed = true;
+        }
         if changed {
             self.save(&state)?;
         }
         Ok((state, true))
     }
 
+    /// Notes why the Runner ended with an error. Its stderr does not reach the
+    /// controller on every host; the saved state does. Best effort: the error
+    /// itself is what the caller reports.
+    ///
+    /// No lock keeps another Runner out of this directory, and a Runner can end
+    /// because another one replaced it. So the note goes only onto the exact
+    /// bytes this Runner last read or wrote, and never onto a warm transition,
+    /// whose bytes its recovery fingerprints.
+    pub(crate) fn record_exit_reason(&self, error: &DurableRunnerError) {
+        let Some(owned) = *lock_digest(&self.owned) else {
+            return;
+        };
+        let Some(bytes) = self.read_if_owned(&owned) else {
+            return;
+        };
+        let Ok(mut state) = serde_json::from_slice::<DurableState>(&bytes) else {
+            return;
+        };
+        if state.warm_transition.is_some() {
+            return;
+        }
+        state.record_diagnostic(format!("runner stopped after an error: {error}"));
+        let _ = self.replace(&state, Some(&owned));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_over_owned(&self, state: &DurableState) -> Result<(), DurableRunnerError> {
+        let owned = (*lock_digest(&self.owned)).expect("the store read or wrote a state");
+        self.replace(state, Some(&owned))
+    }
+
+    fn read_if_owned(&self, owned: &StateDigest) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        open_private_regular_file(&self.path)
+            .ok()?
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (state_digest(&bytes) == *owned).then_some(bytes)
+    }
+
     pub fn save(&self, state: &DurableState) -> Result<(), DurableRunnerError> {
+        self.replace(state, None)
+    }
+
+    /// With `only_over`, replaces the saved state only while it still has that
+    /// content.
+    fn replace(
+        &self,
+        state: &DurableState,
+        only_over: Option<&StateDigest>,
+    ) -> Result<(), DurableRunnerError> {
         let bytes = serde_json::to_vec_pretty(state).map_err(|error| {
             DurableRunnerError::invalid(format!("failed to serialize durable state: {error}"))
         })?;
@@ -1205,11 +1335,17 @@ impl DurableStateStore {
                     DurableRunnerError::invalid(format!("failed to commit durable state: {error}"))
                 })?;
             drop(file);
+            if only_over.is_some_and(|owned| self.read_if_owned(owned).is_none()) {
+                return Err(DurableRunnerError::invalid(
+                    "durable state now belongs to another writer",
+                ));
+            }
             fs::rename(&temporary, &self.path).map_err(|error| {
                 DurableRunnerError::invalid(format!(
                     "failed to atomically replace durable state: {error}"
                 ))
             })?;
+            *lock_digest(&self.owned) = Some(state_digest(&bytes));
             #[cfg(unix)]
             if let Some(parent) = self.path.parent() {
                 File::open(parent)
@@ -1224,6 +1360,9 @@ impl DurableStateStore {
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
+        } else {
+            #[cfg(test)]
+            self.saves.fetch_add(1, Ordering::AcqRel);
         }
         result
     }
@@ -1917,6 +2056,40 @@ pub(crate) fn sanitize_value(value: &Value) -> Value {
     }
 }
 
+fn is_external_assignment(event_type: &str, payload: &Value) -> bool {
+    event_type == "external_provider.dispatch_requested"
+        && payload.get("text").is_some_and(Value::is_string)
+}
+
+fn sanitize_event_payload(payload: &Value, full_assignment_text: bool) -> Value {
+    let mut sanitized = sanitize_value(payload);
+    if full_assignment_text {
+        for field in ["text", "instructions"] {
+            if let Some(text) = payload.get(field).and_then(Value::as_str) {
+                sanitized[field] = Value::String(redact_sensitive_text_values(text));
+            }
+        }
+    }
+    sanitized
+}
+
+pub(crate) fn validate_external_assignment_payload(
+    payload: &Value,
+    max_frame_bytes: usize,
+) -> Result<(), DurableRunnerError> {
+    let redacted = sanitize_event_payload(payload, true);
+    let bytes = serde_json::to_vec(&redacted)
+        .map_err(|error| DurableRunnerError::invalid(error.to_string()))?
+        .len();
+    let budget = (max_frame_bytes / 2).saturating_sub(SECURE_EVENT_FRAME_HEADROOM_BYTES);
+    if bytes > budget {
+        return Err(DurableRunnerError::invalid(
+            "External assignment exceeds the secure transport frame limit",
+        ));
+    }
+    Ok(())
+}
+
 fn sanitize_bounded_display_value(value: &Value) -> Value {
     match value {
         Value::Object(object) => Value::Object(
@@ -2031,16 +2204,15 @@ fn preserve_final_agent_message_text(
     let Ok(serialized_bytes) = serde_json::to_vec(&candidate).map(|bytes| bytes.len()) else {
         return sanitized;
     };
-    let budget = (max_frame_bytes / 2).saturating_sub(FINAL_AGENT_MESSAGE_FRAME_HEADROOM_BYTES);
+    let budget = (max_frame_bytes / 2).saturating_sub(SECURE_EVENT_FRAME_HEADROOM_BYTES);
     if serialized_bytes > budget {
         return sanitized;
     }
     candidate
 }
 
-/// Plaintext reserved for the event envelope fields around a final answer
-/// payload and for the secure-frame wrapper.
-const FINAL_AGENT_MESSAGE_FRAME_HEADROOM_BYTES: usize = 4_096;
+/// Plaintext reserved for event envelope fields and the secure-frame wrapper.
+const SECURE_EVENT_FRAME_HEADROOM_BYTES: usize = 4_096;
 
 pub(crate) fn validate_semantic_tool_input(
     operation_id: &str,
@@ -2321,9 +2493,48 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
             .filter(|_| !unsafe_after_provisional)
             .unwrap_or(scan_end)
     };
-    let is_redaction_marker = |start: usize| {
-        normalized[start..].starts_with("[redacted]")
-            || normalized[start..].starts_with("***redacted***")
+    let is_redaction_marker = |start: usize, quote: Option<(u8, usize)>| {
+        let marker_len = if normalized[start..].starts_with("[redacted]") {
+            "[redacted]".len()
+        } else if normalized[start..].starts_with("***redacted***") {
+            "***redacted***".len()
+        } else {
+            return false;
+        };
+        let after = start + marker_len;
+        if after == bytes.len() {
+            return true;
+        }
+        match quote {
+            Some((delimiter, backslashes)) => {
+                let quote_pos = after.saturating_add(backslashes);
+                quote_pos < bytes.len()
+                    && bytes[after..quote_pos].iter().all(|value| *value == b'\\')
+                    && bytes[quote_pos] == delimiter
+                    && bytes
+                        .get(quote_pos + 1)
+                        .is_none_or(|value| is_value_end(*value))
+            }
+            None => {
+                if is_value_end(bytes[after])
+                    || (bytes[after] == b'.'
+                        && bytes
+                            .get(after + 1)
+                            .is_none_or(|next| next.is_ascii_whitespace()))
+                {
+                    return true;
+                }
+                let mut quote_pos = after;
+                while quote_pos < bytes.len() && bytes[quote_pos] == b'\\' {
+                    quote_pos += 1;
+                }
+                quote_pos < bytes.len()
+                    && matches!(bytes[quote_pos], b'\'' | b'"')
+                    && bytes
+                        .get(quote_pos + 1)
+                        .is_none_or(|value| is_value_end(*value))
+            }
+        }
     };
 
     // PEM private keys are multiline values, so the ordinary assignment scanner
@@ -2433,7 +2644,7 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
             value_start += 1;
         }
         let (value_start, quote) = quoted_value_start(value_start);
-        if is_redaction_marker(value_start) {
+        if is_redaction_marker(value_start, quote) {
             continue;
         }
         let end = quote.map_or_else(
@@ -2631,7 +2842,7 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
                 break;
             }
         }
-        if is_redaction_marker(value_start) {
+        if is_redaction_marker(value_start, quote) {
             continue;
         }
         let end = if let Some(quote) = quote {
@@ -2864,6 +3075,7 @@ mod tests {
             reconnect_grace: None,
             max_runtime: Duration::from_secs(1),
             turn_scoped: false,
+            controller_silence: crate::durable::DEFAULT_CONTROLLER_SILENCE,
         }
     }
 
@@ -2878,6 +3090,57 @@ mod tests {
             precondition: None,
             payload: json!({}),
         }
+    }
+
+    #[test]
+    fn external_assignment_text_is_redacted_and_bound_to_its_event_receipt() {
+        let config = config(PathBuf::from("unused"));
+        let mut state = DurableState::new(&config);
+        let event_type = "external_provider.dispatch_requested";
+        let payload = json!({
+            "text": format!("{}\nCurrent request.", "Previous message. ".repeat(300)),
+            "instructions": format!("{}\nAuthorization: Bearer synthetic-provider-secret\nFinish the assignment.", "Background. ".repeat(420)),
+        });
+        state
+            .enqueue_executor_event(
+                &config,
+                "offer-1".to_owned(),
+                event_type.to_owned(),
+                EventPriority::P0,
+                payload.clone(),
+            )
+            .unwrap();
+
+        let saved = &state.outbox[0].envelope["payload"]["payload"];
+        assert_eq!(saved["text"], payload["text"]);
+        assert!(saved["instructions"]
+            .as_str()
+            .unwrap()
+            .ends_with("Authorization: Bearer [REDACTED]\nFinish the assignment."));
+        assert!(state
+            .has_executor_event_receipt("offer-1", event_type, EventPriority::P0, &payload)
+            .unwrap());
+
+        let mut changed = payload.clone();
+        changed["text"] = json!(format!(
+            "{}\nDifferent request.",
+            "Previous message. ".repeat(300)
+        ));
+        assert!(state
+            .has_executor_event_receipt("offer-1", event_type, EventPriority::P0, &changed)
+            .is_err());
+
+        let legacy = json!({
+            "fingerprint": executor_event_fingerprint(event_type, EventPriority::P0, &payload, false),
+            "sourceSeq": 1,
+        });
+        state.executor_event_receipts.insert(
+            "offer-1".to_owned(),
+            serde_json::from_value(legacy).unwrap(),
+        );
+        assert!(state
+            .has_executor_event_receipt("offer-1", event_type, EventPriority::P0, &payload)
+            .unwrap());
     }
 
     // Section G: every runner event carries the runner process generation, so
@@ -3287,7 +3550,11 @@ mod tests {
         let mut unknown = command("command_unknown", 1);
         unknown.command_type = "future.required.command".to_owned();
         assert!(state.begin_command(&unknown).is_err());
-        assert!(state.begin_command(&command("command_2", 2)).is_err());
+        assert!(matches!(
+            state.begin_command(&command("command_2", 2)).unwrap(),
+            CommandDisposition::Reject(result) if result.result["code"] == "controller_sequence_mismatch"
+        ));
+        assert_eq!(state.last_controller_command_seq, 0);
         let first = command("command_1", 1);
         state.begin_command(&first).unwrap();
         state.complete_command(&first, json!({})).unwrap();
@@ -4507,6 +4774,33 @@ mod tests {
             redact_text("Missing bearer [REDACTED]"),
             "Missing bearer [REDACTED]"
         );
+        for already_redacted in [
+            r#"{"upload_headers":{"authorization":"***REDACTED***"}}"#,
+            r#"{\"upload_headers\":{\"authorization\":\"***REDACTED***\"}}"#,
+            "{\n  \"upload_headers\": {\n    \"authorization\": \"***REDACTED***\"\n  }\n}",
+            "Authorization: Bearer ***REDACTED***; retry",
+        ] {
+            assert_eq!(redact_text(already_redacted), already_redacted);
+            assert!(!redact_text(already_redacted).contains("[REDACTED]***"));
+        }
+        let smuggled = r#"{"authorization":"***REDACTED***real-secret"}"#;
+        assert_eq!(redact_text(smuggled), r#"{"authorization":"[REDACTED]"}"#);
+    }
+
+    #[test]
+    fn durable_sanitization_keeps_short_lived_upload_grants_redacted() {
+        let upload_token = "notion_file_upload_grant_0123456789abcdef";
+        let payload = json!({
+            "upload_url": "https://api.notion.com/v1/mcp/file_uploads/12345678-1234-4123-8123-123456789abc/send",
+            "upload_headers": { "authorization": format!("Bearer {upload_token}") },
+            "gcs_url": "https://storage.googleapis.com/bucket/file.pdf?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=uploader%40proj.iam.gserviceaccount.com%2F20261204%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Signature=0123456789abcdef",
+            "text": format!(r#"{{"upload_headers":{{"authorization":"Bearer {upload_token}"}}}}"#),
+        });
+        let sanitized = sanitize_value(&payload);
+        let serialized = sanitized.to_string();
+        assert!(!serialized.contains(upload_token));
+        assert!(!serialized.contains("uploader%40proj"));
+        assert_eq!(sanitized["upload_headers"]["authorization"], "[REDACTED]");
     }
 
     #[test]
@@ -4680,6 +4974,120 @@ mod tests {
             )
             .is_err());
         assert!(state.outbox.is_empty());
+    }
+
+    #[test]
+    fn durable_state_persists_listener_address_only_for_listen_transports() {
+        let dir = temporary_directory("listener-address-listen");
+        let store = DurableStateStore::new(&dir).unwrap();
+        let mut listen_config = config(dir.clone());
+        listen_config.connect_url =
+            "listen://127.0.0.1:43210/api/runner/v1/connect/run_1".to_owned();
+        let (created, recovered) = store.load_or_create(&listen_config).unwrap();
+        assert!(!recovered);
+        assert_eq!(created.listener_address.as_deref(), Some("127.0.0.1:43210"));
+        let saved: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+        assert_eq!(saved["listenerAddress"], json!("127.0.0.1:43210"));
+
+        let mut replacement = listen_config.clone();
+        replacement.connect_url = "listen://127.0.0.1:43211/api/runner/v1/connect/run_1".to_owned();
+        let (reloaded, recovered) = store.load_or_create(&replacement).unwrap();
+        assert!(recovered);
+        assert_eq!(
+            reloaded.listener_address.as_deref(),
+            Some("127.0.0.1:43211")
+        );
+        let resaved: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+        assert_eq!(resaved["listenerAddress"], json!("127.0.0.1:43211"));
+
+        let dial_dir = temporary_directory("listener-address-dial");
+        let dial_store = DurableStateStore::new(&dial_dir).unwrap();
+        let dial_config = config(dial_dir.clone());
+        let (dial_state, _) = dial_store.load_or_create(&dial_config).unwrap();
+        assert_eq!(dial_state.listener_address, None);
+        let dial_saved: Value =
+            serde_json::from_slice(&fs::read(dial_store.path()).unwrap()).unwrap();
+        assert!(dial_saved.get("listenerAddress").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dial_dir);
+    }
+
+    #[test]
+    fn previous_release_runner_state_without_listener_address_resumes_cleanly() {
+        let legacy_json = |cfg: &DurableRunnerConfig| {
+            serde_json::to_vec_pretty(&json!({
+                "schema": STATE_SCHEMA,
+                "runnerInstanceId": cfg.runner_instance_id,
+                "environmentLeaseId": cfg.environment_lease_id,
+                "runId": cfg.run_id,
+                "normalizedSessionId": cfg.normalized_session_id,
+                "turnId": cfg.turn_id,
+                "itemId": cfg.item_id,
+                "lifecycle": "suspended",
+                "nextSourceSeq": 4,
+                "ackedSourceSeq": 3,
+                "lastControllerCommandSeq": 2,
+                "compactedThroughControllerSeq": 2,
+                "reconnectCount": 2,
+                "maxOutboxBytes": cfg.max_outbox_bytes,
+                "p0ReserveBytes": cfg.p0_reserve_bytes,
+                "peakOutboxBytes": 128,
+                "outbox": [],
+                "processedCommands": {},
+                "processedCommandFingerprints": {},
+                "pendingTerminalDelivery": null,
+                "executorEventReceipts": {},
+                "v2ReplayEvents": {},
+                "lastConnectionProtocolVersion": 3,
+                "generation": 1,
+                "diagnostics": [],
+                "backpressure": false,
+                "recoverableFailure": null
+            }))
+            .unwrap()
+        };
+
+        let listen_dir = temporary_directory("legacy-resume-listen");
+        let listen_store = DurableStateStore::new(&listen_dir).unwrap();
+        let mut listen_config = config(listen_dir.clone());
+        listen_config.connect_url =
+            "listen://127.0.0.1:43215/api/runner/v1/connect/run_1".to_owned();
+        fs::write(listen_store.path(), legacy_json(&listen_config)).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(listen_store.path(), fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (resumed_listen, recovered) = listen_store.load_or_create(&listen_config).unwrap();
+        assert!(recovered);
+        assert_eq!(resumed_listen.next_source_seq, 4);
+        assert_eq!(resumed_listen.acked_source_seq, 3);
+        assert_eq!(resumed_listen.reconnect_count, 2);
+        assert_eq!(
+            resumed_listen.listener_address.as_deref(),
+            Some("127.0.0.1:43215")
+        );
+        let saved_listen: Value =
+            serde_json::from_slice(&fs::read(listen_store.path()).unwrap()).unwrap();
+        assert_eq!(saved_listen["listenerAddress"], json!("127.0.0.1:43215"));
+
+        let dial_dir = temporary_directory("legacy-resume-dial");
+        let dial_store = DurableStateStore::new(&dial_dir).unwrap();
+        let dial_config = config(dial_dir.clone());
+        fs::write(dial_store.path(), legacy_json(&dial_config)).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(dial_store.path(), fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (resumed_dial, recovered) = dial_store.load_or_create(&dial_config).unwrap();
+        assert!(recovered);
+        assert_eq!(resumed_dial.next_source_seq, 4);
+        assert_eq!(resumed_dial.acked_source_seq, 3);
+        assert_eq!(resumed_dial.listener_address, None);
+        let saved_dial: Value =
+            serde_json::from_slice(&fs::read(dial_store.path()).unwrap()).unwrap();
+        assert!(saved_dial.get("listenerAddress").is_none());
+
+        let _ = fs::remove_dir_all(&listen_dir);
+        let _ = fs::remove_dir_all(&dial_dir);
     }
 
     include!("tests/redaction_display_bounds.rs");

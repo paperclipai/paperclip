@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -49,7 +50,8 @@ const {
   prepareRuntimeMock,
 } = mocks;
 
-vi.mock("@paperclipai/adapter-utils/execution-target", () => ({
+vi.mock("@paperclipai/adapter-utils/execution-target", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@paperclipai/adapter-utils/execution-target")>(),
   adapterExecutionTargetIsRemote: () => mocks.state.isRemote,
   adapterExecutionTargetRemoteCwd: (_target: unknown, cwd: string) =>
     mocks.state.isRemote ? "/remote/workspace" : cwd,
@@ -64,7 +66,10 @@ vi.mock("@paperclipai/adapter-utils/execution-target", () => ({
   prepareAdapterExecutionTargetRuntime: (...args: unknown[]) =>
     (mocks.prepareRuntimeMock as (...args: unknown[]) => unknown)(...args),
   readAdapterExecutionTarget: (input: { executionTarget?: unknown }) => input.executionTarget ??
-    (mocks.state.isRemote ? { kind: "remote", transport: "ssh" } : { kind: "local" }),
+    (mocks.state.isRemote ? { kind: "remote", transport: "ssh", remoteCwd: "/remote/workspace", spec: {
+      host: "fixture.invalid", port: 22, username: "fixture", remoteCwd: "/remote/workspace", remoteWorkspacePath: "/remote/workspace",
+      privateKey: null, knownHosts: null, strictHostKeyChecking: true,
+    } } : { kind: "local" }),
   resolveAdapterExecutionTargetCommandForLogs: (...args: unknown[]) =>
     (mocks.resolveCommandForLogsMock as (...args: unknown[]) => unknown)(...args),
   resolveAdapterExecutionTargetTimeoutSec: (_target: unknown, timeoutSec: number) => timeoutSec,
@@ -76,6 +81,7 @@ import { execute } from "./execute.js";
 import { resolveManagedGrokHomeDir } from "./grok-home.js";
 
 const tempRoots: string[] = [];
+const IGNORES_CASE = existsSync(import.meta.filename.toUpperCase());
 
 async function makeTempRoot() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-grok-local-"));
@@ -318,6 +324,93 @@ describe("grok_local execute", () => {
     expect(await execute(f.ctx)).toMatchObject({ exitCode: 0 });
     f.controller.abort();
     expect(f.ctx.stopRemoteStartup).not.toHaveBeenCalled();
+  });
+
+  describe("in a workspace with links to a folder outside it", () => {
+    let cwd: string;
+    let outside: string;
+    let skillSource: string;
+    let logs: string[];
+    const snapshot = async () => {
+      const names = (await fs.readdir(outside, { recursive: true })).sort();
+      return Promise.all(names.map(async (name) => {
+        const stat = await fs.stat(path.join(outside, name));
+        return [name, stat.isDirectory() ? null : await fs.readFile(path.join(outside, name), "utf8")];
+      }));
+    };
+    const run = async (config: Record<string, unknown> = {}) => {
+      const during: Record<string, string | null> = {};
+      runProcessMock.mockImplementation(async (_runId, _target, _command, args: string[]) => {
+        const isCopy = (await fs.readdir(cwd)).includes("Agents.md") && !(await fs.lstat(path.join(cwd, "Agents.md"))).isSymbolicLink();
+        during.agents = isCopy ? await fs.readFile(path.join(cwd, "Agents.md"), "utf8") : null;
+        during.linked = (await fs.readdir(path.join(outside, "skills")).catch(() => [])).join();
+        during.args = args.join(" ");
+        return makeSuccessfulRunResult();
+      });
+      const ctx = await makeCtx("links", cwd);
+      Object.assign(ctx.config, config);
+      ctx.onLog = async (_stream, chunk) => { logs.push(chunk); };
+      const result = await execute(ctx);
+      expect(result.exitCode).toBe(0);
+      return during;
+    };
+    const skills = () => ({
+      paperclipRuntimeSkills: [{ key: "paperclip", runtimeName: "paperclip", source: skillSource, required: false }],
+      paperclipSkillSync: { desiredSkills: ["paperclip"] },
+    });
+
+    beforeEach(async () => {
+      const root = await makeTempRoot();
+      cwd = path.join(root, "workspace");
+      outside = path.join(root, "outside");
+      skillSource = path.join(root, "skill");
+      logs = [];
+      for (const folder of [cwd, path.join(outside, "skills/paperclip"), skillSource]) await fs.mkdir(folder, { recursive: true });
+      await fs.writeFile(path.join(outside, "note.md"), "MADE-UP OUTSIDE TEXT");
+      await fs.writeFile(path.join(skillSource, "SKILL.md"), "---\nname: paperclip\ndescription: test\n---\n");
+    });
+
+    it("leaves out AGENTS.md when it leads outside, and says so", async () => {
+      await fs.symlink(path.join(outside, "note.md"), path.join(cwd, "AGENTS.md"));
+      const { agents } = await run();
+      expect(agents).toBeNull();
+      expect(logs.join("")).toContain("AGENTS.md points outside the workspace");
+    });
+
+    it("uses AGENTS.md through a link inside the workspace", async () => {
+      await fs.mkdir(path.join(cwd, "docs"));
+      await fs.writeFile(path.join(cwd, "docs/agents.md"), "inside");
+      await fs.symlink("docs/agents.md", path.join(cwd, "AGENTS.md"));
+      expect((await run()).agents).toBe(IGNORES_CASE ? null : "inside");
+      expect(await fs.readFile(path.join(cwd, "docs/agents.md"), "utf8")).toBe("inside");
+    });
+
+    it("writes nothing through Agents.md and passes the instructions with --rules", async () => {
+      await fs.symlink(path.join(outside, "new.md"), path.join(cwd, "Agents.md"));
+      const instructionsFilePath = path.join(path.dirname(cwd), "instructions.md");
+      await fs.writeFile(instructionsFilePath, "managed");
+      const before = await snapshot();
+      expect((await run({ instructionsFilePath })).args).toContain(instructionsFilePath);
+      expect(await snapshot()).toEqual(before);
+    });
+
+    it("sends the instructions to a remote target when Agents.md is a link to the outside", async () => {
+      remoteState.isRemote = true;
+      await fs.symlink(path.join(outside, "note.md"), path.join(cwd, "Agents.md"));
+      const instructionsFilePath = path.join(path.dirname(cwd), "instructions.md");
+      await fs.writeFile(instructionsFilePath, "managed");
+      expect((await run({ instructionsFilePath, env: { XAI_API_KEY: "made-up" } })).args).toContain("--rules @/remote/workspace/.paperclip-runtime/grok/rules/Agents.md");
+    });
+
+    it.each([[".claude", ""], [".claude/skills", "skills"]])("changes nothing outside when %s leads outside, and names the skill it leaves out", async (name, target) => {
+      await fs.rm(path.join(outside, "skills/paperclip"), { recursive: true });
+      await fs.mkdir(path.dirname(path.join(cwd, name)), { recursive: true });
+      await fs.symlink(path.join(outside, target), path.join(cwd, name));
+      const before = await snapshot();
+      expect((await run(skills())).linked).toBe("");
+      expect(await snapshot()).toEqual(before);
+      expect(logs.join("")).toMatch(/paperclip.*link/);
+    });
   });
 
   it("stages Grok-native instructions and skills into the workspace for the run and cleans them up afterward", async () => {

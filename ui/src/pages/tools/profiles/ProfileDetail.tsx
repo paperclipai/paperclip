@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArchiveRestore, Copy, Pencil, PlugZap, ShieldCheck, Trash2, UserMinus } from "lucide-react";
@@ -33,6 +34,7 @@ import { LoadingState, RelativeTime, ToolsPageHeader } from "../shared";
 import { ProfileActionDialog, type ProfileActionDialogKind } from "./ProfileActionDialog";
 import { allowsLabel, STATUS_LABEL } from "./profile-summary";
 import { useProfilesData } from "./useProfilesData";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 type DialogKind = "edit" | "duplicate" | "archive" | "delete" | "restore" | null;
 
@@ -246,7 +248,7 @@ export function ProfileDetail({
       ) : null}
 
       {archived ? (
-        <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+        <div className={uiStyle("rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950", "rounded-lg border border-warning/30 bg-warning-surface px-4 py-3 text-sm text-warning")}>
           This profile is archived. It does not apply to agents until it is restored.
         </div>
       ) : null}
@@ -353,12 +355,12 @@ function NewToolsReviewBanner({
 }) {
   const appLabel = newToolsAppLabel(tools);
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+    <div className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border ${uiStyle("border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950", "border-warning/30 bg-warning-surface px-4 py-3 text-sm text-warning")}`}>
       <div>
         <p className="font-medium">
           {loading ? "New tools need review" : `${appLabel} added ${count} new ${count === 1 ? "tool" : "tools"} since your last review`}
         </p>
-        <p className="text-amber-900/80">Choose which ones this profile should allow.</p>
+        <p className={uiStyle("text-amber-900/80", "text-warning")}>Choose which ones this profile should allow.</p>
       </div>
       <Button size="sm" onClick={onReview}>Review</Button>
     </div>
@@ -422,7 +424,7 @@ function NewToolsReviewDialog({
                   {tool.description ? (
                     <p className="mt-1 text-sm text-muted-foreground">{tool.description}</p>
                   ) : null}
-                  <p className="mt-1 text-xs text-muted-foreground">
+                  <p className={cn("mt-1 text-xs text-muted-foreground", ANALYTICS_MASK_CLASS)}>
                     {tool.applicationName ?? tool.connectionName ?? "App tool"} · added {formatShortDate(tool.addedAt)}
                   </p>
                 </div>
@@ -464,14 +466,15 @@ function NewToolsReviewDialog({
 function AllowList({ rows, total }: { rows: AllowRow[]; total: number }) {
   if (rows.length === 0) {
     return (
-      <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+      <div className={uiStyle("rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950", "rounded-lg border border-warning/30 bg-warning-surface px-4 py-3 text-sm text-warning")}>
         This profile allows 0 tools. Agents with only this profile will not be able to use app tools.
       </div>
     );
   }
   return (
     <div className="overflow-hidden rounded-lg border border-border">
-      <table className="w-full text-sm">
+      <div className="max-w-full overflow-x-auto">
+        <table className="w-full text-sm">
         <thead>
           <tr className="border-b border-border bg-muted/40 text-left text-xs font-medium text-muted-foreground">
             <th className="px-3 py-2 font-medium">Tool</th>
@@ -501,7 +504,7 @@ function AllowList({ rows, total }: { rows: AllowRow[]; total: number }) {
               <td className="px-3 py-2 text-muted-foreground">{row.capabilities}</td>
               <td className="px-3 py-2">
                 {row.source.startsWith("added by rule") ? (
-                  <span className="rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-950">{row.source}</span>
+                  <span className={uiStyle("rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-950", "rounded bg-warning-surface px-1.5 py-0.5 text-xs text-warning")}>{row.source}</span>
                 ) : (
                   <span className="text-muted-foreground">{row.source}</span>
                 )}
@@ -515,6 +518,7 @@ function AllowList({ rows, total }: { rows: AllowRow[]; total: number }) {
           ))}
         </tbody>
       </table>
+      </div>
       {rows.length > 80 ? (
         <p className="border-t border-border px-3 py-2 text-xs text-muted-foreground">
           Showing 80 of {rows.length} allowed tools.
