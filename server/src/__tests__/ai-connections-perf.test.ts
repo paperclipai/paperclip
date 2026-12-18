@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import type { SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -648,10 +650,13 @@ describe("GET /api/companies/:companyId/ai-connections performance & dedup", () 
       "../services/ai-connections.js",
     );
     let grantMembersSelectCount = 0;
+    let capturedGrantMembersWhere: SQL | undefined;
     const orgConnAllowed = randomUUID();
     const orgGrantAllowed = randomUUID();
     const orgConnDenied = randomUUID();
     const orgGrantDenied = randomUUID();
+    const personalConnId = randomUUID();
+    const personalGrantId = randomUUID();
     const rows = [
       {
         connection: {
@@ -693,6 +698,26 @@ describe("GET /api/companies/:companyId/ai-connections performance & dedup", () 
           providerTenant: null,
         },
       },
+      {
+        connection: {
+          id: personalConnId,
+          companyId,
+          name: "Personal OpenAI",
+          enabled: true,
+          status: "active",
+          healthStatus: "ok",
+          config: { ai: { provider: "openai", method: "api_key" } },
+        },
+        grant: {
+          id: personalGrantId,
+          companyId,
+          connectionId: personalConnId,
+          kind: "user",
+          subjectUserId: userId,
+          status: "active",
+          providerTenant: null,
+        },
+      },
     ];
     const db = {
       select: () => ({
@@ -709,9 +734,12 @@ describe("GET /api/companies/:companyId/ai-connections performance & dedup", () 
           if (table === connectionGrantMembers) {
             grantMembersSelectCount += 1;
             return {
-              where: async () => [
-                { grantId: orgGrantDenied, subjectType: "user", subjectId: "other-user" },
-              ],
+              where: async (whereExpr: SQL) => {
+                capturedGrantMembersWhere = whereExpr;
+                return [
+                  { grantId: orgGrantDenied, subjectType: "user", subjectId: "other-user" },
+                ];
+              },
             };
           }
           throw new Error("Unexpected table queried");
@@ -722,7 +750,14 @@ describe("GET /api/companies/:companyId/ai-connections performance & dedup", () 
     const listed = await actualAiConnections.aiConnectionService(db).list(companyId, userId);
 
     expect(grantMembersSelectCount).toBe(1);
-    expect(listed.map((item) => item.id)).toEqual([orgConnAllowed]);
+    expect(capturedGrantMembersWhere).toBeDefined();
+    const compiled = new PgDialect().sqlToQuery(capturedGrantMembersWhere!);
+    expect(compiled.sql.toLowerCase()).toContain('"grant_id" in');
+    expect(compiled.params).toContain(companyId);
+    expect(compiled.params).toContain(orgGrantAllowed);
+    expect(compiled.params).toContain(orgGrantDenied);
+    expect(compiled.params).not.toContain(personalGrantId);
+    expect(listed.map((item) => item.id).sort()).toEqual([orgConnAllowed, personalConnId].sort());
   });
 
   it("batches connection_grant_members and tool_connection_installs in parallel across managed plugins in listProviders", async () => {
