@@ -428,7 +428,8 @@ describe.skipIf(!support.supported)("attentionService.taskQuestions fast-path", 
     const sqlText = queries.map((q) => q.query).join("\n");
     expect(sqlText).not.toMatch(/\bfrom\s+"decision_training_examples"\b/i);
     expect(sqlText).not.toMatch(/\binsert\s+into\s+"decision_queues"\b/i);
-    expect(sqlText).not.toMatch(/\binsert\s+into\s+"decision_queue_memberships"\b/i);
+    expect(sqlText).not.toMatch(/\binsert\s+into\s+"decision_queue_items"\b/i);
+    expect(sqlText).not.toMatch(/\binsert\s+into\s+"decision_triage_events"\b/i);
     expect(sqlText).not.toMatch(/\binsert\s+into\s+"decision_retention"\b/i);
     expect(sqlText).not.toMatch(/\binsert\s+into\s+"activity_log"\b/i);
   });

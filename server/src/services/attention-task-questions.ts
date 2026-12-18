@@ -481,14 +481,8 @@ export async function loadTaskQuestions<TDismissal, TAudienceCtx extends { issue
     now,
     { queueRows, triageRows, retentionBySource },
   );
-  const visibleItems = enrichedCandidates.filter((item) => {
-    if (Boolean(item.archivedAt)) return false;
-    if (item.snoozedUntil && deps.timestamp(item.snoozedUntil) > now) return false;
-    return true;
-  });
-  if (visibleItems.length === 0) return [];
 
-  const items = visibleItems
+  const items = enrichedCandidates
     .sort(deps.compareAttentionItems)
     .map((item, index) => ({ ...item, rank: index + 1 }));
 
