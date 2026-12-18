@@ -111,41 +111,34 @@ export function aiConnectionService(db: Db) {
     userId: string,
     _agentId?: string,
   ): Promise<AiManagedConnectionSummary[]> {
-    const [accounts, defaults, members, owners] =
-      await Promise.all([
-        rows(companyId),
-        db
-          .select()
-          .from(aiProviderDefaults)
-          .where(
-            and(
-              eq(aiProviderDefaults.companyId, companyId),
-              eq(aiProviderDefaults.userId, userId),
-            ),
-          ),
-        db
-          .select()
+    const [accounts, defaults, owners] = await Promise.all([
+      rows(companyId),
+      db.select({ grantId: aiProviderDefaults.grantId }).from(aiProviderDefaults)
+        .where(and(eq(aiProviderDefaults.companyId, companyId), eq(aiProviderDefaults.userId, userId))),
+      db.select({ id: authUsers.id, name: authUsers.name }).from(authUsers)
+        .innerJoin(companyMemberships, and(eq(companyMemberships.principalId, authUsers.id), eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"))),
+    ]);
+    const orgGrantIds = [...new Set(accounts.filter(({ grant }) => grant.kind === "organization").map(({ grant }) => grant.id))];
+    const members = orgGrantIds.length
+      ? await db.select({ grantId: connectionGrantMembers.grantId, subjectType: connectionGrantMembers.subjectType, subjectId: connectionGrantMembers.subjectId })
           .from(connectionGrantMembers)
-          .where(eq(connectionGrantMembers.companyId, companyId)),
-        db
-          .select({ id: authUsers.id, name: authUsers.name })
-          .from(authUsers)
-          .innerJoin(
-            companyMemberships,
-            and(
-              eq(companyMemberships.principalId, authUsers.id),
-              eq(companyMemberships.companyId, companyId),
-              eq(companyMemberships.principalType, "user"),
-            ),
-          ),
-      ]);
+          .where(and(eq(connectionGrantMembers.companyId, companyId), inArray(connectionGrantMembers.grantId, orgGrantIds)))
+      : [];
+    const membersByGrantId = new Map<string, Array<{ subjectType: string; subjectId: string }>>();
+    for (const member of members) {
+      const bucket = membersByGrantId.get(member.grantId);
+      if (bucket) bucket.push(member);
+      else membersByGrantId.set(member.grantId, [member]);
+    }
+    const defaultGrantIds = new Set(defaults.map((d) => d.grantId));
+    const ownerNames = new Map(owners.map((owner) => [owner.id, owner.name]));
     return accounts.flatMap(({ connection, grant }) => {
       const metadata = aiConnectionMetadataSchema.safeParse(
         connection.config.ai,
       );
       if (!metadata.success) return [];
       const needsReconnect = aiSubscriptionNeedsIsolatedLogin(connection.config);
-      if (!canUseCredential(grant, userId, members.filter((m) => m.grantId === grant.id)))
+      if (!canUseCredential(grant, userId, membersByGrantId.get(grant.id) ?? []))
         return [];
       return [
         {
@@ -164,9 +157,9 @@ export function aiConnectionService(db: Db) {
             grant.kind === "user" ? ("personal" as const) : ("shared" as const),
           ownerUserId: grant.subjectUserId ?? undefined,
           ownerName:
-            owners.find((owner) => owner.id === grant.subjectUserId)?.name ??
+            (grant.subjectUserId ? ownerNames.get(grant.subjectUserId) : undefined) ??
             (grant.subjectUserId === userId ? "You" : "Account owner"),
-          isDefault: defaults.some((d) => d.grantId === grant.id),
+          isDefault: defaultGrantIds.has(grant.id),
           status:
             grant.status === "revoked"
               ? ("revoked" as const)
