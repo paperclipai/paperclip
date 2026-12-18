@@ -40,6 +40,7 @@ const state = vi.hoisted(() => ({
   companyStats: vi.fn(),
   responsibilitiesOverview: vi.fn(),
   getResponsibility: vi.fn(),
+  getCoordinationOverview: vi.fn(),
   getExperimental: vi.fn(),
 }));
 
@@ -130,6 +131,9 @@ vi.mock("@/api/responsibilities", () => ({
     unlink: vi.fn(),
   },
 }));
+vi.mock("@/api/coordination", () => ({
+  coordinationApi: { getResponsibilityOverview: state.getCoordinationOverview },
+}));
 vi.mock("@/api/instanceSettings", () => ({ instanceSettingsApi: { getExperimental: state.getExperimental } }));
 
 vi.mock("@/lib/router", async () => {
@@ -167,9 +171,6 @@ vi.mock("@/components/responsibilities/ResponsibilityOneScreenV2", () => ({
   ResponsibilityOneScreenV2: ({ responsibility }: { responsibility: { title: string } }) => (
     <div data-testid="responsibility-detail-body">{responsibility.title}</div>
   ),
-}));
-vi.mock("@/components/coordination/ResponsibilityCoordinationView", () => ({
-  ResponsibilityCoordinationView: () => <div data-testid="coordination-view">Coordination View</div>,
 }));
 vi.mock("@/components/responsibilities/AreaDialogs", () => ({
   AddAreaDialog: () => null,
@@ -230,6 +231,7 @@ describe("Search, Approvals, ApprovalDetail, Companies, BoardChat, Responsibilit
     state.companyStats.mockReset().mockReturnValue(never());
     state.responsibilitiesOverview.mockReset().mockReturnValue(never());
     state.getResponsibility.mockReset().mockReturnValue(never());
+    state.getCoordinationOverview.mockReset().mockReturnValue(never());
     state.getExperimental.mockReset().mockReturnValue(never());
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -250,6 +252,12 @@ describe("Search, Approvals, ApprovalDetail, Companies, BoardChat, Responsibilit
   };
 
   it("marks Search ready on empty query and gates active search on results or error UI", async () => {
+    state.selectedCompanyId = null;
+    state.companiesLoading = true;
+    await renderPage(<MemoryRouter initialEntries={["/search"]}><Search /></MemoryRouter>);
+    expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
+    state.companiesLoading = false;
+    state.selectedCompanyId = "company-1";
     await renderPage(<MemoryRouter initialEntries={["/search"]}><Search /></MemoryRouter>);
     expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
 
@@ -319,6 +327,10 @@ describe("Search, Approvals, ApprovalDetail, Companies, BoardChat, Responsibilit
     });
 
     state.selectedCompanyId = null;
+    state.companiesLoading = true;
+    await renderPage(<MemoryRouter initialEntries={["/approvals/pending"]}><Approvals /></MemoryRouter>);
+    expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
+    state.companiesLoading = false;
     await renderPage(<MemoryRouter initialEntries={["/approvals/pending"]}><Approvals /></MemoryRouter>);
     expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
   });
@@ -425,12 +437,29 @@ describe("Search, Approvals, ApprovalDetail, Companies, BoardChat, Responsibilit
     expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
 
     await act(async () => {
-      commentsReq.resolve([]);
+      commentsReq.resolve([{ id: "c-1", body: "Hello", authorUserId: "user-1", authorAgentId: null, createdAt: "2026-01-01T00:00:00Z" }]);
       await commentsReq.promise;
     });
     await vi.waitFor(() => {
       expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
     });
+
+    vi.useFakeTimers();
+    try {
+      state.listAgents.mockResolvedValue([{ id: "ceo-1", name: "CEO", role: "ceo", status: "active" }]);
+      state.listCompactIssues.mockResolvedValue([]);
+      queryClient.clear();
+      await act(async () => root.unmount());
+      root = createRoot(container);
+      await renderPage(<TooltipProvider><BoardChat /></TooltipProvider>);
+      await act(async () => { await Promise.resolve(); });
+      expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      expect(container.textContent).toContain("Welcome to");
+      expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
 
     state.listAgents.mockResolvedValue([]);
     state.listCompactIssues.mockRejectedValue(new Error("issues failed"));
@@ -444,6 +473,10 @@ describe("Search, Approvals, ApprovalDetail, Companies, BoardChat, Responsibilit
     });
 
     state.selectedCompanyId = null;
+    state.companiesLoading = true;
+    await renderPage(<TooltipProvider><BoardChat /></TooltipProvider>);
+    expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
+    state.companiesLoading = false;
     await renderPage(<TooltipProvider><BoardChat /></TooltipProvider>);
     expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
   });
@@ -516,7 +549,9 @@ describe("Search, Approvals, ApprovalDetail, Companies, BoardChat, Responsibilit
       expect(state.usePageContentReady.mock.calls.filter((c) => c[2]?.enabled !== false).at(-1)?.[0]).toBe(true);
     });
 
+    const coordinationReq = deferred<Record<string, unknown>>();
     state.getExperimental.mockResolvedValue({ enableRecords: true });
+    state.getCoordinationOverview.mockReturnValue(coordinationReq.promise);
     queryClient.clear();
     await act(async () => root.unmount());
     root = createRoot(container);
@@ -525,9 +560,38 @@ describe("Search, Approvals, ApprovalDetail, Companies, BoardChat, Responsibilit
         <Routes><Route path="/responsibilities/:responsibilityId" element={<ResponsibilityDetail />} /></Routes>
       </MemoryRouter>,
     );
+    await vi.waitFor(() => expect(state.getCoordinationOverview).toHaveBeenCalledWith("resp-1"));
+    expect(state.usePageContentReady.mock.calls.some((c) => c[2]?.enabled === false)).toBe(true);
+    expect(state.usePageContentReady.mock.calls.filter((c) => c[2]?.enabled !== false).at(-1)?.[0]).toBe(false);
+
+    await act(async () => {
+      coordinationReq.resolve({
+        responsibility: {
+          id: "resp-1",
+          companyId: "company-1",
+          title: "Release Ops",
+          status: "active",
+          description: "",
+          accessMode: "private",
+          primaryAgentId: null,
+          supportingAgentIds: [],
+          standardsMarkdown: "",
+          effectivePermissions: { view: true, edit: true, manage: true },
+        },
+        health: { state: "on_track", summary: "On track" },
+        metrics: [],
+        databases: [],
+        routines: [],
+        requirements: [],
+        skills: [],
+        pendingReviews: [],
+        tasks: [],
+      });
+      await coordinationReq.promise;
+    });
     await vi.waitFor(() => {
-      expect(container.querySelector('[data-testid="coordination-view"]')).not.toBeNull();
-      expect(state.usePageContentReady.mock.calls.at(-1)?.[2]).toEqual({ enabled: false });
+      expect(container.textContent).toContain("Release Ops");
+      expect(state.usePageContentReady.mock.calls.filter((c) => c[2]?.enabled !== false).at(-1)?.[0]).toBe(true);
     });
   });
 });

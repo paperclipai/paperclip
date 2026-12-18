@@ -146,7 +146,7 @@ function shapeError(error: unknown): { message: string; status?: number } {
 }
 
 export function Search() {
-  const { selectedCompanyId } = useCompany();
+  const { selectedCompanyId, loading: companiesLoading } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { openNewIssue } = useDialogActions();
   const navigate = useNavigate();
@@ -561,7 +561,7 @@ export function Search() {
   // Loaded results stay on screen through a failed refetch (`stale`); an
   // outage before the first result shows the search skeleton (`reconnecting`).
   const isLoading = queryEnabled && !isQueryViewSettled(searchView.kind);
-  usePageContentReady(!isLoading);
+  usePageContentReady((Boolean(selectedCompanyId) || !companiesLoading) && !isLoading);
   const hasResults = !!data && totalResults > 0;
   const isEmpty = !!data && !isFetching && totalResults === 0;
   const hasError = queryEnabled && searchView.kind === "error";

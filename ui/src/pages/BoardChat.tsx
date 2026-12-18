@@ -18,7 +18,7 @@ import { Activity, ArrowDown, History, MessageSquarePlus, X } from "lucide-react
 import { ActivityFeed } from "../components/ActivityFeed";
 import { ChatComposer, type ChatComposerHandle } from "../components/ChatComposer";
 import { AgentBubbleActionRow, agentBubbleDateLabel } from "../components/AgentBubbleActionRow";
-import { QueryErrorState, isQueryViewSettled, useQueryView } from "../components/QueryView";
+import { QueryErrorState, isQueryViewSettled, useQueryView, type QueryViewState } from "../components/QueryView";
 import { cn, formatDateTime } from "../lib/utils";
 import type { FeedbackVoteValue } from "@paperclipai/shared";
 import { Sheet, SheetContent, SheetTrigger } from "@/components/ui/sheet";
@@ -76,8 +76,29 @@ function TypingBubble() {
   );
 }
 
+function resolveBoardChatPrimaryState(
+  selectedCompanyId: string | null,
+  companiesLoading: boolean,
+  boardIssueId: string | null,
+  agentsView: QueryViewState<unknown>,
+  issuesView: QueryViewState<unknown>,
+  commentsView: QueryViewState<unknown>,
+  waitingForWelcome: boolean,
+) {
+  if (!selectedCompanyId) return { ready: !companiesLoading, primaryError: null };
+  const primaryError = issuesView.kind === "error"
+    ? { view: issuesView, action: "load Conference Room" }
+    : boardIssueId && commentsView.kind === "error"
+      ? { view: commentsView, action: "load Conference Room messages" }
+      : agentsView.kind === "error"
+        ? { view: agentsView, action: "load agents" }
+        : null;
+  const settled = isQueryViewSettled(agentsView.kind) && isQueryViewSettled(issuesView.kind) && (!boardIssueId || isQueryViewSettled(commentsView.kind));
+  return { ready: settled && (Boolean(primaryError) || !waitingForWelcome), primaryError };
+}
+
 export function BoardChat() {
-  const { selectedCompanyId, selectedCompany } = useCompany();
+  const { selectedCompanyId, selectedCompany, loading: companiesLoading } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
 
@@ -105,16 +126,13 @@ export function BoardChat() {
   const innerWidth = Math.max(0, containerWidth - SPLIT_DIVIDER_PX);
   const splitLowerPx = SPLIT_MIN_PANE_PX;
   const splitUpperPx = innerWidth - SPLIT_MIN_PANE_PX;
-  const minChatFraction =
-    innerWidth > 0 ? Math.min(1, SPLIT_MIN_PANE_PX / innerWidth) : 0;
-  const maxChatFraction =
-    innerWidth > 0 ? Math.max(0, 1 - SPLIT_MIN_PANE_PX / innerWidth) : 1;
-  const leftPaneWidth =
-    innerWidth > 0
-      ? splitUpperPx < splitLowerPx
-        ? Math.max(0, Math.round(innerWidth / 2))
-        : Math.round(innerWidth * Math.min(maxChatFraction, Math.max(minChatFraction, chatPaneFraction)))
-      : 0;
+  const minChatFraction = innerWidth > 0 ? Math.min(1, SPLIT_MIN_PANE_PX / innerWidth) : 0;
+  const maxChatFraction = innerWidth > 0 ? Math.max(0, 1 - SPLIT_MIN_PANE_PX / innerWidth) : 1;
+  const leftPaneWidth = innerWidth > 0
+    ? splitUpperPx < splitLowerPx
+      ? Math.max(0, Math.round(innerWidth / 2))
+      : Math.round(innerWidth * Math.min(maxChatFraction, Math.max(minChatFraction, chatPaneFraction)))
+    : 0;
 
   const handleSplitDragStart = useCallback(
     (e: React.MouseEvent) => {
@@ -159,7 +177,7 @@ export function BoardChat() {
   const [streamingText, setStreamingText] = useState("");
   const [statusText, setStatusText] = useState("");
   const [errorText, setErrorText] = useState("");
-  const [boardIssueId, setBoardIssueId] = useState<string | null>(null);
+  const [streamedBoardIssue, setStreamedBoardIssue] = useState<{ companyId: string; issueId: string } | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [optimisticMessage, setOptimisticMessage] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -199,17 +217,17 @@ export function BoardChat() {
   const prevCompanyRef = useRef(selectedCompanyId);
   useEffect(() => {
     if (prevCompanyRef.current !== selectedCompanyId) {
-      if (boardIssueId) {
-        queryClient.removeQueries({ queryKey: queryKeys.issues.comments(boardIssueId) });
+      if (streamedBoardIssue) {
+        queryClient.removeQueries({ queryKey: queryKeys.issues.comments(streamedBoardIssue.issueId) });
       }
-      setBoardIssueId(null);
+      setStreamedBoardIssue(null);
       setStreamingText("");
       setStatusText("");
       setSending(false);
       setOptimisticMessage(null);
       prevCompanyRef.current = selectedCompanyId;
     }
-  }, [selectedCompanyId, boardIssueId, queryClient]);
+  }, [selectedCompanyId, streamedBoardIssue, queryClient]);
 
   // Load a saved composer draft (if any) whenever the active company
   // changes — runs on first mount too.
@@ -279,7 +297,7 @@ export function BoardChat() {
     () => issues?.find((i) => (i.title === "Conference Room Operations" || i.title === "Board Operations") && i.status !== "done" && i.status !== "cancelled")?.id ?? null,
     [issues],
   );
-  useEffect(() => { setBoardIssueId(matchingBoardIssueId); }, [matchingBoardIssueId]);
+  const boardIssueId = (streamedBoardIssue?.companyId === selectedCompanyId ? streamedBoardIssue.issueId : null) ?? matchingBoardIssueId;
   const commentsQuery = useQuery({
     queryKey: queryKeys.issues.comments(boardIssueId ?? ""),
     queryFn: () => issuesApi.listComments(boardIssueId!),
@@ -288,17 +306,6 @@ export function BoardChat() {
   });
   const comments = commentsQuery.data;
   const commentsView = useQueryView(commentsQuery);
-  const resolvedBoardIssueId = boardIssueId ?? matchingBoardIssueId;
-  usePageContentReady(
-    !selectedCompanyId || (isQueryViewSettled(agentsView.kind) && isQueryViewSettled(issuesView.kind) && (!resolvedBoardIssueId || (Boolean(boardIssueId) && isQueryViewSettled(commentsView.kind)))),
-  );
-  const primaryErrorView = issuesView.kind === "error"
-    ? { view: issuesView, action: "load Conference Room" }
-    : boardIssueId && commentsView.kind === "error"
-      ? { view: commentsView, action: "load Conference Room messages" }
-      : agentsView.kind === "error"
-        ? { view: agentsView, action: "load agents" }
-        : null;
 
   const sortedComments = (comments ?? [])
     .slice()
@@ -327,11 +334,7 @@ export function BoardChat() {
   }, [feedbackVotes]);
 
   const handleCommentVote = useCallback(
-    async (
-      commentId: string,
-      vote: FeedbackVoteValue,
-      options?: { allowSharing?: boolean; reason?: string },
-    ) => {
+    async (commentId: string, vote: FeedbackVoteValue, options?: { allowSharing?: boolean; reason?: string }) => {
       if (!boardIssueId) return;
       await issuesApi.upsertFeedbackVote(boardIssueId, {
         targetType: "issue_comment",
@@ -340,9 +343,7 @@ export function BoardChat() {
         reason: options?.reason,
         allowSharing: options?.allowSharing,
       });
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.issues.feedbackVotes(boardIssueId),
-      });
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.feedbackVotes(boardIssueId) });
     },
     [boardIssueId, queryClient],
   );
@@ -381,6 +382,11 @@ export function BoardChat() {
   // visible at the moment the user arrives, even if agent/goal queries
   // take a beat to resolve.
   const canRenderWelcome = !!ceoAgent && !!selectedCompany;
+  const { ready: boardChatReady, primaryError: primaryErrorView } = resolveBoardChatPrimaryState(
+    selectedCompanyId, companiesLoading, boardIssueId, agentsView, issuesView, commentsView,
+    canRenderWelcome && !welcomeRevealed && !onboardingOpen && sortedComments.length === 0,
+  );
+  usePageContentReady(boardChatReady);
   useEffect(() => {
     if (!canRenderWelcome) return;
     if (welcomeRevealed) return;
@@ -579,7 +585,7 @@ export function BoardChat() {
               } else if (event.type === "status" && event.text) {
                 setStatusText(event.text);
               } else if (event.type === "start" && event.issueId) {
-                setBoardIssueId(event.issueId);
+                setStreamedBoardIssue({ companyId: selectedCompanyId, issueId: event.issueId });
               } else if (event.type === "error") {
                 setErrorText(
                   event.message ||

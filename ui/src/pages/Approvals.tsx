@@ -21,7 +21,7 @@ import { Badge } from "@/components/ui/badge";
 type StatusFilter = "pending" | "all";
 
 export function Approvals() {
-  const { selectedCompanyId } = useCompany();
+  const { selectedCompanyId, loading: companiesLoading } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -47,7 +47,9 @@ export function Approvals() {
     enabled: !!selectedCompanyId,
   });
 
-  usePageContentReady(!selectedCompanyId || isQueryViewSettled(approvalsView.kind));
+  usePageContentReady(
+    (!selectedCompanyId && !companiesLoading) || (Boolean(selectedCompanyId) && isQueryViewSettled(approvalsView.kind)),
+  );
 
   const approveMutation = useMutation({
     mutationFn: (id: string) => approvalsApi.approve(id),

@@ -322,7 +322,7 @@ function LegacyResponsibilityDetail({
 /** One responsibility: renders the workflow coordination view when experimental Records are enabled, otherwise the classic view. */
 export function ResponsibilityDetail() {
   const { responsibilityId } = useParams<{ responsibilityId: string }>();
-  const { selectedCompanyId } = useCompany();
+  const { selectedCompanyId, loading: companiesLoading } = useCompany();
   const experimentalQuery = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
@@ -330,7 +330,7 @@ export function ResponsibilityDetail() {
   const experimentalView = useQueryView(experimentalQuery);
   const experimentalSettled = isQueryViewSettled(experimentalView.kind);
   const delegatesToChild = Boolean(selectedCompanyId && responsibilityId && experimentalSettled);
-  usePageContentReady(!selectedCompanyId || !responsibilityId, null, {
+  usePageContentReady((!selectedCompanyId && !companiesLoading) || !responsibilityId, null, {
     enabled: !delegatesToChild,
   });
 
