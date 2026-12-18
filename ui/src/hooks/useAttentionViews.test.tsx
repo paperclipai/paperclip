@@ -24,6 +24,7 @@ const fixture = vi.hoisted(() => ({
   list: vi.fn(),
   summary: vi.fn(),
   close: vi.fn(),
+  restore: vi.fn(),
   claim: vi.fn(),
   transfer: vi.fn(),
   pushToast: vi.fn(),
@@ -40,7 +41,7 @@ vi.mock("@/api/attention", () => ({
   },
 }));
 vi.mock("@/lib/router", () => ({ useLocation: () => fixture.location }));
-vi.mock("@/api/inboxDismissals", () => ({ inboxDismissalsApi: { restore: vi.fn() } }));
+vi.mock("@/api/inboxDismissals", () => ({ inboxDismissalsApi: { restore: fixture.restore } }));
 vi.mock("@/context/ToastContext", () => ({ useOptionalToastActions: () => ({ pushToast: fixture.pushToast }) }));
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
   useCoordinatorWorkspaceEnabled: () => ({ enabled: fixture.coordinatorWorkspaceEnabled, userId: "scott" }),
@@ -57,9 +58,22 @@ let container: HTMLDivElement;
 let client: QueryClient;
 let actions: ReturnType<typeof useAttentionCloseActions> | null = null;
 let claim: ReturnType<typeof useClaimAttentionItem> | null = null;
+const onCloseStart = vi.fn();
 const onClosed = vi.fn();
+const onCloseFailed = vi.fn();
+const onRestoreStart = vi.fn();
+const onRestored = vi.fn();
+const onRestoreFailed = vi.fn();
 function Harness() {
-  actions = useAttentionCloseActions("company", { userLabelMap: new Map([["dotta", "Dotta"]]), onClosed });
+  actions = useAttentionCloseActions("company", {
+    userLabelMap: new Map([["dotta", "Dotta"]]),
+    onCloseStart,
+    onClosed,
+    onCloseFailed,
+    onRestoreStart,
+    onRestored,
+    onRestoreFailed,
+  });
   claim = useClaimAttentionItem("company");
   return null;
 }
@@ -67,12 +81,18 @@ beforeEach(async () => {
   fixture.list.mockReset();
   fixture.summary.mockReset();
   fixture.close.mockReset();
+  fixture.restore.mockReset();
   fixture.claim.mockReset();
   fixture.transfer.mockReset();
   fixture.pushToast.mockReset();
   fixture.location = { pathname: "/DEMO/decisions", search: "" };
   fixture.coordinatorWorkspaceEnabled = true;
+  onCloseStart.mockReset();
   onClosed.mockReset();
+  onCloseFailed.mockReset();
+  onRestoreStart.mockReset();
+  onRestored.mockReset();
+  onRestoreFailed.mockReset();
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -117,6 +137,119 @@ describe("useAttentionCloseActions (PAP-749 task 2c)", () => {
       body: "Already answered by @Dotta",
     }));
     expect(onClosed).not.toHaveBeenCalled();
+  });
+
+  it("serializes close -> restore -> close per card and suppresses superseded callbacks", async () => {
+    const events: string[] = [];
+    let resolveArchive1!: () => void;
+    let resolveRestore1!: () => void;
+    let resolveArchive2!: () => void;
+    let closeCount = 0;
+
+    fixture.close.mockImplementation(() => {
+      closeCount += 1;
+      const n = closeCount;
+      events.push(`close:${n}:start`);
+      return new Promise((resolve) => {
+        if (n === 1) {
+          resolveArchive1 = () => {
+            events.push("close:1:end");
+            resolve({ until: null });
+          };
+        } else {
+          resolveArchive2 = () => {
+            events.push("close:2:end");
+            resolve({ until: null });
+          };
+        }
+      });
+    });
+    fixture.restore.mockImplementation(() => {
+      events.push("restore:1:start");
+      return new Promise((resolve) => {
+        resolveRestore1 = () => {
+          events.push("restore:1:end");
+          resolve({});
+        };
+      });
+    });
+
+    const card = item("a");
+    let restorePromise!: Promise<boolean>;
+
+    await act(async () => {
+      actions!.close({ item: card, mode: "archive" });
+      restorePromise = actions!.restore(card);
+      actions!.close({ item: card, mode: "archive" });
+    });
+
+    // Only the first close should be in flight; restore and second close must wait in order.
+    expect(events).toEqual(["close:1:start"]);
+    expect(onCloseStart).toHaveBeenCalledTimes(2);
+    expect(onRestoreStart).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveArchive1();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // Superseded archive1 must not fire onClosed; restore1 starts next, archive2 still waits.
+    expect(onClosed).not.toHaveBeenCalled();
+    expect(events).toEqual(["close:1:start", "close:1:end", "restore:1:start"]);
+
+    await act(async () => {
+      resolveRestore1();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // Superseded restore1 must not fire onRestored or onRestoreFailed; archive2 starts only after restore1 ends.
+    expect(onRestored).not.toHaveBeenCalled();
+    expect(onRestoreFailed).not.toHaveBeenCalled();
+    expect(await restorePromise).toBe(true);
+    expect(events).toEqual([
+      "close:1:start",
+      "close:1:end",
+      "restore:1:start",
+      "restore:1:end",
+      "close:2:start",
+    ]);
+
+    await act(async () => {
+      resolveArchive2();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(onClosed).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([
+      "close:1:start",
+      "close:1:end",
+      "restore:1:start",
+      "restore:1:end",
+      "close:2:start",
+      "close:2:end",
+    ]);
+  });
+
+  it("ignores a superseded close failure when restore is already queued behind it", async () => {
+    let rejectArchive1!: (err: Error) => void;
+    fixture.close.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectArchive1 = reject; }),
+    );
+
+    const card = item("a");
+    let restorePromise!: Promise<boolean>;
+    await act(async () => {
+      actions!.close({ item: card, mode: "archive" });
+      restorePromise = actions!.restore(card);
+    });
+
+    await act(async () => {
+      rejectArchive1(new Error("transient network error"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    // Superseded close failure must not invoke onCloseFailed or push an error toast.
+    expect(onCloseFailed).not.toHaveBeenCalled();
+    expect(fixture.restore).not.toHaveBeenCalled();
+    expect(onRestored).toHaveBeenCalledTimes(1);
+    expect(await restorePromise).toBe(true);
   });
 });
 

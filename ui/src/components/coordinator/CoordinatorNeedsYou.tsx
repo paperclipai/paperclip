@@ -45,6 +45,7 @@ import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { parseCssTimeMs } from "@/components/task-chat/motion-tokens";
+import { motionNumber } from "@/lib/onboarding-motion-tokens";
 import { timeAgo } from "@/lib/timeAgo";
 import { CoordinatorDecisionReceipt as Receipt } from "./CoordinatorDecisionReceipt";
 import { CoordinatorTaskMotion } from "./CoordinatorTaskCommitment";
@@ -207,9 +208,11 @@ export function CoordinatorNeedsYou() {
   const activeCompanyIdRef = useRef(selectedCompanyId);
   activeCompanyIdRef.current = selectedCompanyId;
   const optimisticResolvedKeysRef = useRef<Set<string>>(new Set());
+  const settledMotionIdsRef = useRef<Set<string>>(new Set());
   const toasts = useOptionalToastActions();
   useEffect(() => {
     optimisticResolvedKeysRef.current.clear();
+    settledMotionIdsRef.current.clear();
     setSettling([]); setOptimisticReceipts(new Map()); setSavedIds(new Map()); setRestoredItems(new Map()); setStaleOpen(false); setSnoozedOpen(true);
   }, [selectedCompanyId, userId, view, folder]);
   useEffect(() => { setWaitingFilters({ agentId: "", projectId: "" }); }, [selectedCompanyId, userId, folder]);
@@ -295,15 +298,19 @@ export function CoordinatorNeedsYou() {
   }, [archivedView, hideCard]);
   const onCardClosed = useCallback((item: AttentionItem, mode: AttentionCloseMode) => {
     if (archivedView && mode !== "withdraw") return;
-    settleHiddenCard(item, mode === "withdraw");
-  }, [archivedView, settleHiddenCard]);
+    hideCard(item, mode === "withdraw", false);
+  }, [archivedView, hideCard]);
   const onCardCloseFailed = useCallback((item: AttentionItem, mode: AttentionCloseMode) => {
     if (archivedView && mode !== "withdraw") return;
     if (mode === "archive") {
       markCardRestoredRef.current(item);
     }
     showCard(item);
-  }, [archivedView, showCard]);
+    if (!archivedView) {
+      const key = `${item.sourceKind}:${item.subject.id}`;
+      setRestoredItems(current => new Map(current).set(key, { item, version: feed.dataUpdatedAt, pending: false }));
+    }
+  }, [archivedView, feed.dataUpdatedAt, showCard]);
   const onCardRestoreStart = useCallback((item: AttentionItem) => {
     markCardRestoredRef.current(item);
     if (archivedView) {
@@ -515,9 +522,19 @@ export function CoordinatorNeedsYou() {
     const timer = window.setTimeout(() => setNow(Date.now()), Math.max(0, next - Date.now()) + 1);
     return () => window.clearTimeout(timer);
   }, [recentItems]);
+  const clearSettlingCard = useCallback((id: string) => {
+    setSettling(current => current.filter(entry => `${entry.sourceKind}:${entry.subject.id}` !== id));
+    setOptimisticReceipts(current => {
+      if (!current.has(id)) return current;
+      const next = new Map(current);
+      next.delete(id);
+      return next;
+    });
+  }, []);
   const onResolving = useCallback((item: AttentionItem, originCompanyId: string | null, optimistic?: { label?: string; outcome?: string }) => {
     if (activeCompanyIdRef.current !== originCompanyId) return;
     const id = `${item.sourceKind}:${item.subject.id}`;
+    settledMotionIdsRef.current.delete(id);
     optimisticResolvedKeysRef.current.add(id);
     hideCard(item, true, true);
     setOptimisticReceipts(current => new Map(current).set(id, buildOptimisticReceipt(item, userId, optimistic)));
@@ -527,14 +544,9 @@ export function CoordinatorNeedsYou() {
     if (activeCompanyIdRef.current !== originCompanyId) return;
     const id = `${item.sourceKind}:${item.subject.id}`;
     optimisticResolvedKeysRef.current.delete(id);
+    settledMotionIdsRef.current.delete(id);
     showCard(item);
-    setSettling(current => current.filter(entry => `${entry.sourceKind}:${entry.subject.id}` !== id));
-    setOptimisticReceipts(current => {
-      if (!current.has(id)) return current;
-      const next = new Map(current);
-      next.delete(id);
-      return next;
-    });
+    clearSettlingCard(id);
     if (error !== undefined) {
       toasts?.pushToast({
         title: "Could not save your decision",
@@ -542,18 +554,26 @@ export function CoordinatorNeedsYou() {
         tone: "error",
       });
     }
-  }, [showCard, toasts]);
-  const onResolved = (item: AttentionItem, originCompanyId: string | null) => {
-    if (activeCompanyIdRef.current !== originCompanyId) return;
+  }, [clearSettlingCard, showCard, toasts]);
+  const finishOptimisticResolve = useCallback((item: AttentionItem, originCompanyId: string | null) => {
+    if (activeCompanyIdRef.current !== originCompanyId) return false;
     const id = `${item.sourceKind}:${item.subject.id}`;
     if (optimisticResolvedKeysRef.current.delete(id)) {
       settleHiddenCard(item, true);
+      if (settledMotionIdsRef.current.delete(id)) {
+        clearSettlingCard(id);
+      }
     } else {
       hideCard(item, true, false);
       setSettling(current => current.some(entry => entry.id === item.id) ? current : [...current, item]);
     }
+    return true;
+  }, [clearSettlingCard, hideCard, settleHiddenCard]);
+  const onResolved = (item: AttentionItem, originCompanyId: string | null) => {
+    if (!finishOptimisticResolve(item, originCompanyId)) return;
+    const id = `${item.sourceKind}:${item.subject.id}`;
     void recent.refetch().then(result => {
-      if (result.isError) setSettling(current => current.filter(entry => `${entry.sourceKind}:${entry.subject.id}` !== id));
+      if (result.isError) clearSettlingCard(id);
     });
     void feed.refetch();
   };
@@ -608,6 +628,9 @@ export function CoordinatorNeedsYou() {
     setSearchParams(current => { const next = new URLSearchParams(current); next.delete("decisionId"); return next; }, { replace: true });
   }, [deepLinkDecisionId, selectedCompanyId, pendingItems, currentItems, staleItems, feedWaiting, feed.isPlaceholderData, everyone, view, query, toolbar.agentId, projectFilter, forUserId, setView, clearToolbarFilters, renderLimit, reducedMotion, setSearchParams, setSelectedCardId]);
   const duration = typeof document === "undefined" ? 0 : parseCssTimeMs(getComputedStyle(document.documentElement).getPropertyValue("--motion-duration-base")) / 1_000;
+  const cardMotionTravel = motionNumber("--decision-card-motion-travel");
+  const cardMotionEnterScale = motionNumber("--decision-card-motion-enter-scale");
+  const cardMotionExitScale = motionNumber("--decision-card-motion-exit-scale");
   const renderCard = (item: AttentionItem) => {
     const issueId = item.relatedIssue?.id ?? String(item.subject.metadata?.issueId ?? "");
     const interaction = item.sourceKind === "issue_thread_interaction" && isInlineResolvable(item) && issueId;
@@ -689,23 +712,25 @@ export function CoordinatorNeedsYou() {
           onRestore={archivedView || item.dismissal?.isActive ? entry => void closeActions.restore(entry) : undefined} />
       </div>
     );
-    return <motion.div id={item.sourceKind === "decision" ? `coordinator-decision-${item.subject.id}` : undefined} tabIndex={item.sourceKind === "decision" ? -1 : undefined} layout={reducedMotion ? false : "position"} layoutId={reducedMotion ? undefined : id} initial={reducedMotion ? false : { opacity: 0, y: -6, scale: 0.99 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={reducedMotion ? undefined : { opacity: 0, y: -6, scale: 0.98 }} transition={{ duration }} key={id}>
+    return <motion.div id={item.sourceKind === "decision" ? `coordinator-decision-${item.subject.id}` : undefined} tabIndex={item.sourceKind === "decision" ? -1 : undefined} layout={reducedMotion ? false : "position"} layoutId={reducedMotion ? undefined : id} initial={reducedMotion ? false : { opacity: 0, y: cardMotionTravel, scale: cardMotionEnterScale }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={reducedMotion ? undefined : { opacity: 0, y: cardMotionTravel, scale: cardMotionExitScale }} transition={{ duration }} key={id}>
     <CoordinatorTaskMotion eventId={`decision:${selectedCompanyId}:${userId}:${id}`} phase={phase} createdAt={item.activityAt} className="coordinator-decision-motion"
       onSettled={() => {
-        setSettling(current => current.filter(entry => `${entry.sourceKind}:${entry.subject.id}` !== id));
-        setOptimisticReceipts(current => {
-          if (!current.has(id)) return current;
-          const next = new Map(current);
-          next.delete(id);
-          return next;
-        });
+        if (optimisticResolvedKeysRef.current.has(id)) {
+          settledMotionIdsRef.current.add(id);
+          return;
+        }
+        clearSettlingCard(id);
       }}>
-    {receipt ? <Receipt item={receipt} userLabelMap={userLabelMap} /> : <article onClickCapture={openMentionedDocument}
+    {receipt ? <Receipt item={receipt} userLabelMap={userLabelMap} /> : null}
+    <article
+      hidden={Boolean(receipt)}
+      aria-hidden={receipt ? true : undefined}
+      onClickCapture={openMentionedDocument}
       onMouseDownCapture={() => setSelectedCardId(item.id)}
       tabIndex={-1}
-      className="coordinator-decision-card space-y-3 focus:outline-none"
-      data-attention-card={item.id} data-card-type={type} data-card-kind={needsYouSection(item) === "problems" ? "problem" : "decision"} data-reviewing={reviewing || undefined}
-      data-keyboard-selected={selectedCardId === item.id ? "true" : undefined}>
+      className={cn("coordinator-decision-card space-y-3 focus:outline-none", receipt && "hidden")}
+      data-attention-card={receipt ? undefined : item.id} data-card-type={type} data-card-kind={needsYouSection(item) === "problems" ? "problem" : "decision"} data-reviewing={reviewing || undefined}
+      data-keyboard-selected={!receipt && selectedCardId === item.id ? "true" : undefined}>
       <div className={cn("flex", isMobile ? "flex-col" : "flex-wrap items-center justify-between gap-3")}>
         {isMobile ? [ownershipContext, requestContext] : [requestContext, ownershipContext]}
       </div>
@@ -716,9 +741,9 @@ export function CoordinatorNeedsYou() {
         onResolved(item, selectedCompanyId);
       }} />
         : decision ? <DecisionResolver companyId={selectedCompanyId!} decisionId={item.subject.id} originIssue={item.relatedIssue} agentMap={agentMap} leading={strictMaskTaskLink} onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={(err) => onResolveFailed(item, selectedCompanyId, err)} onResolved={() => onResolved(item, selectedCompanyId)} />
-        : stalledReview ? <><div className="space-y-1.5"><h2>Choose how this task continues</h2><p className="text-sm text-muted-foreground">This task is still in review with no active reviewer or continuation. Return it to work, request changes, or mark the task done.</p></div><BlockedTaskCardBody item={item} companyId={selectedCompanyId!} agentMap={agentMap} userLabelMap={userLabelMap} leading={taskLink} footerContext={footerContext} onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={() => onResolveFailed(item, selectedCompanyId)} onResolved={() => { if (activeCompanyIdRef.current !== selectedCompanyId) return; optimisticResolvedKeysRef.current.delete(id); settleHiddenCard(item, true); refetchAll(); }} /></>
-        : failedRun ? <>{heading}<FailedRunActions item={item} companyId={selectedCompanyId!} leading={taskLink} footerContext={footerContext} presentation="card" onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={() => onResolveFailed(item, selectedCompanyId)} onResolved={() => { if (activeCompanyIdRef.current !== selectedCompanyId) return; optimisticResolvedKeysRef.current.delete(id); settleHiddenCard(item, true); refetchAll(); }} /></>
-        : budget ? <>{heading}<BudgetAlertActions item={item} companyId={selectedCompanyId!} leading={taskLink} footerContext={footerContext} presentation="card" onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={() => onResolveFailed(item, selectedCompanyId)} onResolved={() => { if (activeCompanyIdRef.current !== selectedCompanyId) return; optimisticResolvedKeysRef.current.delete(id); settleHiddenCard(item, true); refetchAll(); }} /></>
+        : stalledReview ? <><div className="space-y-1.5"><h2>Choose how this task continues</h2><p className="text-sm text-muted-foreground">This task is still in review with no active reviewer or continuation. Return it to work, request changes, or mark the task done.</p></div><BlockedTaskCardBody item={item} companyId={selectedCompanyId!} agentMap={agentMap} userLabelMap={userLabelMap} leading={taskLink} footerContext={footerContext} onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={() => onResolveFailed(item, selectedCompanyId)} onResolved={() => { if (finishOptimisticResolve(item, selectedCompanyId)) refetchAll(); }} /></>
+        : failedRun ? <>{heading}<FailedRunActions item={item} companyId={selectedCompanyId!} leading={taskLink} footerContext={footerContext} presentation="card" onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={() => onResolveFailed(item, selectedCompanyId)} onResolved={() => { if (finishOptimisticResolve(item, selectedCompanyId)) refetchAll(); }} /></>
+        : budget ? <>{heading}<BudgetAlertActions item={item} companyId={selectedCompanyId!} leading={taskLink} footerContext={footerContext} presentation="card" onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={() => onResolveFailed(item, selectedCompanyId)} onResolved={() => { if (finishOptimisticResolve(item, selectedCompanyId)) refetchAll(); }} /></>
         : approval ? <>{heading}<ApprovalResolver item={item} companyId={selectedCompanyId!} toggle={taskLink} footerContext={footerContext} presentation="card" onViewDetails={() => showReview(item)} shareDraft onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={(err) => onResolveFailed(item, selectedCompanyId, err)} onResolved={() => onResolved(item, selectedCompanyId)} /></>
         : joinRequest ? <>{heading}<JoinRequestResolver item={item} companyId={selectedCompanyId!} toggle={taskLink} presentation="card" onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={(err) => onResolveFailed(item, selectedCompanyId, err)} onResolved={() => onResolved(item, selectedCompanyId)} /></>
         : type === "review_task" ? <>{heading}<ReviewTaskCardBody item={item} companyId={selectedCompanyId!} agentMap={agentMap} userLabelMap={userLabelMap} leading={taskLink} footerContext={footerContext} onResolved={refetchAll} /></>
@@ -726,7 +751,7 @@ export function CoordinatorNeedsYou() {
         : type === "recovery" ? <>{heading}<RecoveryCardBody item={item} companyId={selectedCompanyId!} leading={taskLink} footerContext={footerContext} onResolved={refetchAll} /></>
         : <>{heading}{footerContext}<DecisionCardFooter leading={taskLink}>{item.subject.href ? <Button asChild><NeedsYouAnchor href={item.subject.href}>{openLabel(item)}<ArrowUpRight className="size-4" /></NeedsYouAnchor></Button> : <Button disabled>{openLabel(item)}<ArrowUpRight className="size-4" /></Button>}</DecisionCardFooter></>}
       </AttentionForOtherGate>
-    </article>}
+    </article>
     </CoordinatorTaskMotion>
     </motion.div>;
   };
