@@ -57,7 +57,7 @@ const mockDbSelectWhere = vi.hoisted(() => vi.fn(() => ({
       permissions: null,
     }]).then(onFulfilled, onRejected),
 })));
-const mockDbSelectFrom = vi.hoisted(() => vi.fn((_table: unknown): { where: (...args: never[]) => unknown } => ({ where: mockDbSelectWhere })));
+const mockDbSelectFrom = vi.hoisted(() => vi.fn((_table: unknown): any => ({ where: mockDbSelectWhere })));
 const mockDbSelect = vi.hoisted(() => vi.fn(() => ({ from: mockDbSelectFrom })));
 const mockDbInsertValues = vi.hoisted(() => vi.fn(async (_row: unknown) => []));
 const mockDb = vi.hoisted(() => ({
@@ -232,6 +232,8 @@ describe("issue execution policy routes", () => {
     mockDbSelect.mockImplementation(() => ({ from: mockDbSelectFrom }));
     mockDbSelectFrom.mockImplementation((table) => {
       const name = getTableName(table as Parameters<typeof getTableName>[0]);
+      if (name === "chat_conversations") return { where: () => ({ limit: () => Promise.resolve([]) }) };
+      if (name === "issue_relations") return { innerJoin: () => ({ where: () => Promise.resolve([]) }) };
       if (name !== "issues" && name !== "agents") return { where: mockDbSelectWhere };
       return { where: (condition: SQL) => {
         const ids = [...new Set(new PgDialect().sqlToQuery(condition).params

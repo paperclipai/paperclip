@@ -205,6 +205,7 @@ vi.mock("../services/instance-settings.js", () => ({
 
 vi.mock("../services/issues.js", () => ({
   issueService: () => mockIssueService,
+  assertIssueReassignmentAllowed: async () => undefined,
 }));
 
 vi.mock("../services/routines.js", () => ({
