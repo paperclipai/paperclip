@@ -71,10 +71,14 @@ function createTranscriptEntry(path: string) {
 
 const TranscriptEntryFocus = createContext<ReturnType<typeof createTranscriptEntry> | null>(null);
 
-export function TranscriptEntryFocusProvider({ pathname, children }: { pathname: string; children: ReactNode }) {
+export function TranscriptEntryFocusProvider({ pathname, openedWithShortcut = false, children }: {
+  pathname: string;
+  openedWithShortcut?: boolean;
+  children: ReactNode;
+}) {
   const path = transcriptPath(pathname);
   const entry = useMemo(() => path ? createTranscriptEntry(path) : null, [path]);
-  const keyboardOpen = useRef<{ source: string; destination: string | null; timestamp: number } | null>(null);
+  const keyboardOpen = useRef<{ destination: string; timestamp: number } | null>(null);
 
   useLayoutEffect(() => {
     const clear = () => { keyboardOpen.current = null; };
@@ -82,13 +86,10 @@ export function TranscriptEntryFocusProvider({ pathname, children }: { pathname:
       clear();
       if (event.key !== "Enter" || event.repeat || event.isComposing || event.altKey || event.ctrlKey
         || event.metaKey || event.shiftKey || isKeyboardShortcutTextInputTarget(event.target)) return;
-      const source = window.location.pathname;
       const link = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>("a[href]") : null;
       const destination = link?.origin === window.location.origin && (!link.target || link.target === "_self")
         ? transcriptPath(link.pathname) : null;
-      if (destination || (!link && /^\/[^/]+\/issues\/?$/i.test(source))) {
-        keyboardOpen.current = { source, destination, timestamp: performance.now() };
-      }
+      if (destination) keyboardOpen.current = { destination, timestamp: performance.now() };
     };
     const controller = new AbortController();
     const options = { capture: true, signal: controller.signal };
@@ -102,10 +103,10 @@ export function TranscriptEntryFocusProvider({ pathname, children }: { pathname:
   useLayoutEffect(() => {
     const intent = keyboardOpen.current;
     keyboardOpen.current = null;
-    const showKeyboardFocus = !!(path && intent && intent.source !== pathname
-      && (!intent.destination || intent.destination === path) && performance.now() - intent.timestamp < 2_000);
+    const showKeyboardFocus = openedWithShortcut || !!(intent && intent.destination === path
+      && performance.now() - intent.timestamp < 2_000);
     return entry?.activate(showKeyboardFocus);
-  }, [entry, path, pathname]);
+  }, [entry, openedWithShortcut, path, pathname]);
   return <TranscriptEntryFocus.Provider value={entry}>{children}</TranscriptEntryFocus.Provider>;
 }
 

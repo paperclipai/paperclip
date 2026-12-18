@@ -31,10 +31,10 @@ describe("task transcript focus", () => {
   function render(
     kind: boolean | "agent",
     scrollingHistory?: ScrollingHistory,
-    entry?: { pathname: string; ready: boolean; visiblePath?: string; blocked?: boolean },
+    entry?: { pathname: string; ready: boolean; visiblePath?: string; blocked?: boolean; openedWithShortcut?: boolean },
   ) {
     act(() => root.render(
-      <TranscriptEntryFocusProvider pathname={entry?.pathname ?? "/PAP/issues"}>
+      <TranscriptEntryFocusProvider pathname={entry?.pathname ?? "/PAP/issues"} openedWithShortcut={entry?.openedWithShortcut}>
         <TaskChatScrollNavigation.Provider value={entry ? { key: "entry", hash: "", restore: false, pathname: entry.visiblePath ?? entry.pathname } : null}>
           <TaskChatScrollReady.Provider value={entry?.ready ?? true}>
             <TaskMessageScroller contentKey="fixture" transcriptKind={kind === true ? "task" : kind === "agent" ? "agent" : undefined} entryFocusBlocked={entry?.blocked} scrollingHistory={scrollingHistory}>
@@ -156,20 +156,21 @@ describe("task transcript focus", () => {
     expect(scroller.dataset.silentTaskFocus).toBe("true");
   });
 
-  it.each(["task link", "task list shortcut", "agent link"])("shows the outline only after a deliberate Enter on a %s", kind => {
+  it.each(["task link", "task list shortcut", "inbox shortcut", "agent link"])("shows the outline only after a deliberate Enter on a %s", kind => {
     vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(100);
-    const source = kind === "agent link" ? "/PAP/chats" : "/PAP/issues";
+    const shortcut = kind.endsWith("shortcut");
+    const source = kind === "agent link" ? "/PAP/chats" : kind === "inbox shortcut" ? "/PAP/inbox/mine" : "/PAP/issues";
     const pathname = kind === "agent link" ? "/PAP/chats/avery" : "/PAP/issues/PAP-7";
     window.history.replaceState(null, "", source);
     render(false, undefined, { pathname: source, ready: true });
     const link = document.createElement("a");
     link.href = pathname;
     container.append(link);
-    const target = kind === "task list shortcut" ? document.body : link;
+    const target = shortcut ? document.body : link;
     if (target === link) link.focus();
     target.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     window.history.replaceState(null, "", pathname);
-    const scroller = render(kind === "agent link" ? "agent" : true, undefined, { pathname, ready: true });
+    const scroller = render(kind === "agent link" ? "agent" : true, undefined, { pathname, ready: true, openedWithShortcut: shortcut });
     expect(document.activeElement).toBe(scroller);
     expect(scroller.dataset.keyboardEntryFocus).toBe("true");
     expect(scroller.dataset.silentTaskFocus).toBeUndefined();
