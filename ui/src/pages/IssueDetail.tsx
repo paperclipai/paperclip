@@ -382,7 +382,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { formatIssueActivityAction } from "@/lib/activity-format";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { buildIssuePropertiesPanelKey } from "../lib/issue-properties-panel-key";
-import { openSkillPanelState, shouldSuppressTaskPanelUntilPlan } from "../lib/task-side-panel-state";
+import { openSkillPanelState, readTaskSidePanelDismissals, shouldSuppressTaskPanelUntilPlan } from "../lib/task-side-panel-state";
 import {
   interactionReadinessRefetchInterval,
   isDeferredConversationInteraction,
@@ -4352,7 +4352,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     return () => { observer.disconnect(); window.clearTimeout(timeout); };
   }, [coordinatorWorkspaceEnabled, issue?.id, location.hash, location.key]);
   const taskPanelAccountScope = coordinatorWorkspaceEnabled ? `coordinator:${currentUserId ?? "anonymous"}` : currentUserId ?? "anonymous";
-  const { panels: pluginPanels, isLoading: pluginPanelsLoading } = useTaskPluginPanels(issue, taskChatShellEnabled && postPaintReady, issueId);
+  const { panels: pluginPanels, isLoading: pluginPanelsLoading } = useTaskPluginPanels(issue, taskChatShellEnabled && sessionResolved && postPaintReady, issueId);
   const dockablePluginPanelIds = useMemo(
     () => new Set(pluginPanels.map((panel) => taskPluginPanelId(panel))),
     [pluginPanels],
@@ -4385,12 +4385,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const openedPluginPanelKeys = useRef(new Set<string>());
   const dismissedPluginPanelKeys = useRef(new Set<string>());
   useEffect(() => {
+    if (!issue) return;
+    const { pluginRuns } = readTaskSidePanelDismissals(taskPanelAccountScope, issue.companyId, issue.id);
     for (const panel of pluginPanels) {
       if (!panel.autoOpen || !panel.runId) continue;
-      const key = taskPluginPanelActivationKey(panel, taskPanelAccountScope, issue!);
+      const key = taskPluginPanelActivationKey(panel, taskPanelAccountScope, issue);
       if (revealedPluginPanels.current.has(key)) continue;
       revealedPluginPanels.current.add(key);
-      if (dismissedPluginPanelKeys.current.has(key)) continue;
+      if (dismissedPluginPanelKeys.current.has(key) || pluginRuns?.[taskPluginPanelId(panel)] === panel.runId) continue;
       openTaskSidePanel();
       if (isMobile) setMobilePropsOpen(true);
     }

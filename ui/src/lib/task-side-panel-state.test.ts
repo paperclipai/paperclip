@@ -2,6 +2,7 @@
 
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  readTaskSidePanelDismissals,
   readTaskSidePanelState,
   taskPanelDocumentTab,
   taskPanelPluginTab,
@@ -16,6 +17,31 @@ import {
 
 describe("task side-panel persistence", () => {
   beforeEach(() => window.localStorage.clear());
+
+  it("keeps explicit dismissals scoped and preserves them during ordinary tab and scroll writes", () => {
+    const tabId = "plugin:fixture:view:agent";
+    const entry = {
+      state: { tabs: [taskPanelPropertiesTab()], activeTabId: "properties" },
+      launcherOpen: false, userInteracted: true, autoPlanHandled: false, updatedAt: 1,
+    };
+    writeTaskSidePanelState("person", "company", "task", entry, dismissals => {
+      dismissals.subtasks = true;
+      dismissals.pluginRuns = { [tabId]: "run", unrelated: "run" };
+    });
+    writeTaskSidePanelState("person", "company", "task", { ...entry, updatedAt: 2 });
+    expect(readTaskSidePanelState("person", "company", "task", true)?.dismissals).toEqual({
+      subtasks: true, pluginRuns: { [tabId]: "run" },
+    });
+    expect(readTaskSidePanelDismissals("person", "company", "task").pluginRuns).toEqual({ [tabId]: "run" });
+    expect(readTaskSidePanelDismissals("other", "company", "task")).toEqual({});
+    expect(readTaskSidePanelDismissals("person", "other", "task")).toEqual({});
+    expect(readTaskSidePanelDismissals("person", "company", "other")).toEqual({});
+    writeTaskSidePanelState("person", "company", "task", entry, dismissals => {
+      delete dismissals.subtasks;
+      delete dismissals.pluginRuns?.[tabId];
+    });
+    expect(readTaskSidePanelState("person", "company", "task", true)?.dismissals).toBeUndefined();
+  });
 
   it("preserves a reviewed document owner separately from the task conversation", () => {
     const remote = taskPanelDocumentTab("plan", "Reviewed plan", "v1", "task-b");

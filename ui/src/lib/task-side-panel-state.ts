@@ -56,12 +56,18 @@ export type TaskSidePanelTabPayload =
       column: number | null;
     };
 
+export interface TaskSidePanelDismissals {
+  subtasks?: true;
+  pluginRuns?: Record<string, string>;
+}
+
 export interface StoredTaskSidePanelState {
   state: SidePanelTabsState<TaskSidePanelTabPayload>;
   launcherOpen: boolean;
   userInteracted: boolean;
   autoPlanHandled: boolean;
   updatedAt: number;
+  dismissals?: TaskSidePanelDismissals;
 }
 
 interface TaskSidePanelStore {
@@ -156,6 +162,19 @@ function parseTab(value: unknown, fileTabsEnabled: boolean): SidePanelTabRecord<
   };
 }
 
+function parseDismissals(value: unknown): TaskSidePanelDismissals {
+  const input = record(value);
+  const pluginRuns = Object.fromEntries(
+    Object.entries(record(input?.pluginRuns) ?? {}).filter(
+      ([tabId, runId]) => tabId.startsWith("plugin:") && typeof runId === "string" && runId.length > 0,
+    ),
+  ) as Record<string, string>;
+  return {
+    ...(input?.subtasks === true ? { subtasks: true } : {}),
+    ...(Object.keys(pluginRuns).length ? { pluginRuns } : {}),
+  };
+}
+
 function parseEntry(value: unknown, fileTabsEnabled: boolean): StoredTaskSidePanelState | null {
   const input = record(value);
   const rawState = record(input?.state);
@@ -167,12 +186,14 @@ function parseEntry(value: unknown, fileTabsEnabled: boolean): StoredTaskSidePan
     seen.add(tab.id);
     return [tab];
   });
+  const dismissals = parseDismissals(input.dismissals);
   const requestedActive = typeof rawState.activeTabId === "string" ? rawState.activeTabId : null;
   return {
     state: {
       tabs,
       activeTabId: requestedActive && seen.has(requestedActive) ? requestedActive : tabs[0]?.id ?? null,
     },
+    ...(Object.keys(dismissals).length ? { dismissals } : {}),
     launcherOpen: input.launcherOpen === true,
     userInteracted: input.userInteracted === true,
     autoPlanHandled: input.autoPlanHandled === true,
@@ -200,16 +221,27 @@ export function readTaskSidePanelState(
   return parseEntry(readStore(accountScope, companyId).tasks[taskId], fileTabsEnabled);
 }
 
+export function readTaskSidePanelDismissals(accountScope: string, companyId: string, taskId: string) {
+  return parseDismissals(readStore(accountScope, companyId).tasks[taskId]?.dismissals);
+}
+
 export function writeTaskSidePanelState(
   accountScope: string,
   companyId: string,
   taskId: string,
-  entry: StoredTaskSidePanelState,
+  entry: Omit<StoredTaskSidePanelState, "dismissals">,
+  updateDismissals?: (dismissals: TaskSidePanelDismissals) => void,
 ) {
   if (typeof window === "undefined") return;
   try {
     const store = readStore(accountScope, companyId);
-    const tasks = { ...store.tasks, [taskId]: entry };
+    const dismissals = parseDismissals(store.tasks[taskId]?.dismissals);
+    updateDismissals?.(dismissals);
+    if (dismissals.pluginRuns && Object.keys(dismissals.pluginRuns).length === 0) delete dismissals.pluginRuns;
+    const tasks = {
+      ...store.tasks,
+      [taskId]: { ...entry, ...(Object.keys(dismissals).length ? { dismissals } : {}) },
+    };
     const retained = Object.entries(tasks)
       .sort((left, right) => (right[1].updatedAt ?? 0) - (left[1].updatedAt ?? 0))
       .slice(0, MAX_TASK_STATES);
