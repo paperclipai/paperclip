@@ -138,7 +138,7 @@ const meta: Meta = {
       implementation: "production",
       boundary: "fixtures",
       notes:
-        "12-archetype Decision View Design Kit & Eval Lab comparing unguided PAP-11720 output against Paperclip's pre-injected .pv-* micro-kit and 5 Hard Rules.",
+        "12-archetype Decision View Design Kit & Eval Lab comparing an unguided double-boxed agent form against Paperclip's pre-injected .pv-* micro-kit and 5 Hard Rules.",
     },
   },
 };
@@ -167,7 +167,7 @@ export const BeforeVsAfter: Story = {
           <div className="flex items-center justify-between gap-2">
             <div>
               <div className="text-sm font-semibold text-foreground">
-                Before — Unguided agent (PAP-11720 style)
+                Before — Unguided agent (double-boxed form)
               </div>
               <div className="text-xs text-muted-foreground">
                 Double header, nested boxes, ALL-CAPS labels, raw textarea/range, hardcoded hexes, duplicate Submit

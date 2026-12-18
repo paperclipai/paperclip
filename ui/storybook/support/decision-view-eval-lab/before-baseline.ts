@@ -1,7 +1,7 @@
 import type { DecisionViewArchetype } from "./types";
 
 /**
- * Intentionally unguided baseline modeled on the live staging test (PAP-11720):
+ * Intentionally unguided baseline modeled on an unguided agent form:
  * - Duplicates Paperclip's card header (second title + subtitle + second summary badge)
  * - Stacks nested bordered boxes inside an already-bordered card
  * - Uses ALL-CAPS SaaS form labels, raw <textarea> resize handles, raw <input type="range">
@@ -11,7 +11,7 @@ export const BEFORE_UNGUIDED_BASELINE: DecisionViewArchetype = {
   id: "00-before-unguided",
   number: 0,
   slug: "before-unguided-baseline",
-  name: "Before: Unguided PAP-11720-Style Form",
+  name: "Before: Unguided Double-Boxed Form",
   shortName: "Before (Unguided)",
   category: "Baseline",
   title: "Review Wave 1 launch copy",
