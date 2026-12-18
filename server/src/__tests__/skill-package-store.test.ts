@@ -110,6 +110,26 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     return { companyId, id, store, skills, service, resolve };
   }
 
+  it("queues historical versions one page at a time and resumes at the next ID", async () => {
+    const { companyId, skills } = await fixture();
+    const { id: _id, ...version } = skills[0]!.version;
+    await db.insert(companySkillVersions).values([2, 3, 4].map(revisionNumber => ({ ...version, revisionNumber })));
+    const worker = skillPackageWork(db, storage);
+    const register = vi.fn<Parameters<typeof worker.start>[0]["register"]>();
+    worker.start({ register });
+    const task = register.mock.calls[0]![1];
+    const read = () => db.select().from(companySkillVersions).where(eq(companySkillVersions.companyId, companyId))
+      .orderBy(companySkillVersions.id);
+    const signal = new AbortController().signal;
+    await task.run(signal);
+    const first = await read();
+    expect(first.slice(0, 4).every(row => row.repositoryWrapper != null)).toBe(true);
+    expect(first[4]).toMatchObject({ migrationAt: null, repositoryWrapper: null });
+    expect(task.nextRunAt!()).not.toBeNull();
+    await task.run(signal);
+    expect((await read()).every(row => row.repositoryWrapper != null && row.migrationAt == null)).toBe(true);
+  });
+
   it("keeps unchanged linked-local execution on the verified manifest path with complete metadata indexes", async () => {
     const companyId = await company();
     vi.spyOn(storageModule, "getStorageService").mockReturnValue(storage);

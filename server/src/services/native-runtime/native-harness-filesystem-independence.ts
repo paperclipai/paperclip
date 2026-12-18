@@ -152,13 +152,13 @@ async function databaseFacts(db: Db, input: Scope, lock: boolean, webOnly = fals
   return { anchor, execution, source, factsDigest, runs };
 }
 
-// Older v1 proofs predate the wrapper column and the conversion deadline.
-// The admitted runtime digest still checks the projected bytes.
+// Conversion deadlines are mutable, even at first preservation. Older v1
+// proofs omit the wrapper. The runtime digest still checks projected bytes.
 function versionDigest(version: typeof companySkillVersions.$inferSelect, previous?: string) {
   const { repositoryWrapper, ...row } = version;
-  if (previous && (repositoryWrapper != null || row.migrationAt != null)
-    && previous === digest({ ...row, migrationAt: null })) return previous;
-  return digest(repositoryWrapper == null ? row : version);
+  const stable = { ...row, migrationAt: null };
+  const original = digest(stable);
+  return repositoryWrapper == null || previous === original ? original : digest({ ...stable, repositoryWrapper });
 }
 
 async function assetBindings(db: Db, anchor: Run, sourceRunId: string) {

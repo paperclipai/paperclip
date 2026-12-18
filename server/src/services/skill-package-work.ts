@@ -1,6 +1,6 @@
 import { readPaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { promises as fs } from "node:fs";
-import { and, eq, isNotNull, isNull, lte, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import { companySkillRepositorySnapshots as snapshots, companySkillVersions as versions,
   skillPackageDeletions, agents, type Db } from "@paperclipai/db";
 import { getStorageService, type StorageService } from "../storage/index.js";
@@ -162,14 +162,14 @@ export function skillPackageWork(db: Db, storage?: StorageService) {
   function start(coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>, "register">) {
     let requested = 0, completed = -1, next: number | null = null;
     let recovered = false;
+    // Undefined starts at the first ID, null ends this startup's scan.
+    let cursor: string | null | undefined;
     return coordinator.register(DELIVERY_QUEUES.skillPackages, {
       retryMs: 5_000, pausePassiveMaintenance: true,
       onSettled: () => { requested++; },
       async run(signal) {
         const generation = requested;
         if (!recovered && skillPackageStorageEnabled()) {
-          await db.update(versions).set({ migrationAt: new Date() })
-            .where(and(isNull(versions.migrationAt), missingSkillRepresentation));
           // A package previously protected by a run/pin may now be unused.
           // Reconsider it once on restart, not on an idle polling interval.
           await db.update(snapshots).set({ maintenanceAt: new Date() }).where(and(isNull(snapshots.maintenanceAt),
@@ -178,8 +178,17 @@ export function skillPackageWork(db: Db, storage?: StorageService) {
             lte(snapshots.createdAt, new Date(Date.now() - SKILL_PACKAGE_RETENTION_MS))));
           recovered = true;
         }
+        if (cursor !== null && skillPackageStorageEnabled()) {
+          const missing = and(isNull(versions.migrationAt), missingSkillRepresentation);
+          const page = await db.select({ id: versions.id }).from(versions)
+            .where(and(missing, cursor ? gt(versions.id, cursor) : undefined)).orderBy(versions.id).limit(PAGE_SIZE);
+          signal.throwIfAborted();
+          if (page.length) await db.update(versions).set({ migrationAt: new Date() })
+            .where(and(inArray(versions.id, page.map(row => row.id)), missing));
+          cursor = page.length === PAGE_SIZE ? page.at(-1)!.id : null;
+        }
         await tick(signal);
-        next = await deadline();
+        next = cursor && skillPackageStorageEnabled() ? Date.now() : await deadline();
         if (next !== null) next = Math.max(Date.now() + 1_000, next);
         completed = generation;
       },

@@ -67,7 +67,9 @@ for release validation and compatibility with older servers.
 
 The nullable `repository_wrapper` column supports rolling upgrades. At worker
 startup, Core schedules versions with missing representations on the existing
-migration queue. It fills wrappers from the verified pinned archive and
+migration queue. Each pass queues at most four versions in primary key order
+and resumes after the last ID. It leaves deferred retries on their existing
+deadlines. It fills wrappers from the verified pinned archive and
 leaves labels, authorship, IDs and run pins intact. A missing version body
 or repository entrypoint causes a reported failure and retry. Conversion
 never substitutes the current head. Older publishers can still write versions

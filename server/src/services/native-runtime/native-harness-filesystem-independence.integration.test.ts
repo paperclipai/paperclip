@@ -62,6 +62,10 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
   afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllEnvs(); await db.delete(agentTaskSessions); for (const root of roots.splice(0)) await removeRuntimeAssetTree(root); });
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await database?.cleanup(); });
 
+  function readLeases(companyId: string) {
+    return db.select().from(environmentLeases).where(eq(environmentLeases.companyId, companyId)).orderBy(environmentLeases.id);
+  }
+
   async function fixture(kind: "unversioned" | "repository" | "release" | "package" | "deleted" | "none" | "many-web-files" = "unversioned", managedWorkspace = false) {
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "61".repeat(32));
     const mount = await realpath(await mkdtemp(join(tmpdir(), "native-harness-original-"))); roots.push(mount);
@@ -339,7 +343,7 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
     const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, f.leaseId));
     const metadata = { ...lease!.metadata }; delete metadata.remoteExecutionTermination;
     await db.update(environmentLeases).set({ metadata }).where(eq(environmentLeases.id, f.leaseId));
-    const beforeLeases = await db.select().from(environmentLeases).where(eq(environmentLeases.companyId, f.input.companyId));
+    const beforeLeases = await readLeases(f.input.companyId);
     const beforeRuns = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.input.companyId));
     await expect(preserveNativeHarnessFilesystemIndependence(db, f.input)).rejects.toThrow("unverified");
     const result = await preserveNativeHarnessFilesystemIndependence(db, { ...f.input, mode: "web_evidence" });
@@ -360,7 +364,7 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
     expect((await readFile(restored)).length).toBe(281);
     expect(await db.select().from(companySkillVersions).where(eq(companySkillVersions.id, versionId))).toEqual([]);
     expect(await db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.input.scopeDigest))).toEqual([]);
-    expect(await db.select().from(environmentLeases).where(eq(environmentLeases.companyId, f.input.companyId))).toEqual(beforeLeases);
+    expect(await readLeases(f.input.companyId)).toEqual(beforeLeases);
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.input.companyId))).toEqual(beforeRuns.map(r => ({ ...r,
       runnerProfileJson: { ...r.runnerProfileJson, nativeHarnessFilesystemIndependence: run!.runnerProfileJson!.nativeHarnessFilesystemIndependence } })));
     vi.stubEnv("PAPERCLIP_HOME", join(f.mount, "absent-web")); vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(f.mount, "absent-web/state"));
@@ -383,7 +387,7 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
     const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, f.leaseId));
     const metadata = { ...lease!.metadata }; delete metadata.remoteExecutionTermination;
     await db.update(environmentLeases).set({ metadata }).where(eq(environmentLeases.id, f.leaseId));
-    const originalLeases = await db.select().from(environmentLeases).where(eq(environmentLeases.companyId, f.input.companyId));
+    const originalLeases = await readLeases(f.input.companyId);
     const result = await preserveNativeHarnessFilesystemIndependence(db, { ...f.input, mode: "web_evidence" });
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
     const receipt = run!.runnerProfileJson!.nativeHarnessFilesystemIndependence as {
@@ -414,7 +418,7 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
         expect(stat.mode & 0o777).toBe(0o444);
       }));
     }
-    expect(await db.select().from(environmentLeases).where(eq(environmentLeases.companyId, f.input.companyId))).toEqual(originalLeases);
+    expect(await readLeases(f.input.companyId)).toEqual(originalLeases);
     vi.stubEnv("PAPERCLIP_HOME", join(f.mount, "absent-many-web-files"));
     vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(f.mount, "absent-many-web-files/state")); vi.stubEnv("RAILWAY_VOLUME_ID", "");
     vi.spyOn(f.storage, "getObject").mockRejectedValue(new Error("database validation must not read storage"));
@@ -541,7 +545,7 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
   it("reproves stale native facts after a legacy migration marker without replacing preserved evidence", async () => {
     const f = await staleNativeFixture(453), { first, previous } = f;
     const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.input.companyId));
-    const leases = await db.select().from(environmentLeases).where(eq(environmentLeases.companyId, f.input.companyId));
+    const leases = await readLeases(f.input.companyId);
     const finalizers = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.companyId, f.input.companyId));
     const results = await db.select().from(nativeRunResults).where(eq(nativeRunResults.companyId, f.input.companyId));
     const parts = await db.select().from(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.runId, f.runId));
@@ -563,7 +567,7 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
     expect(await db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.companyId, f.input.companyId))).toEqual(backups);
     expect(await db.select().from(companySkillRepositorySnapshots).where(eq(companySkillRepositorySnapshots.companyId, f.input.companyId))).toEqual(packages);
     expect(await db.select().from(companySkillVersions).where(eq(companySkillVersions.companyId, f.input.companyId))).toEqual(versions);
-    expect(await db.select().from(environmentLeases).where(eq(environmentLeases.companyId, f.input.companyId))).toEqual(leases);
+    expect(await readLeases(f.input.companyId)).toEqual(leases);
     expect(await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.companyId, f.input.companyId))).toEqual(finalizers);
     expect(await db.select().from(nativeRunResults).where(eq(nativeRunResults.companyId, f.input.companyId))).toEqual(results);
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.input.companyId)))
@@ -598,13 +602,13 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
           nativeHarnessFilesystemIndependence: receipt } }).where(eq(heartbeatRuns.id, f.runId));
       }
       const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.input.companyId));
-      const leases = await db.select().from(environmentLeases).where(eq(environmentLeases.companyId, f.input.companyId));
+      const leases = await readLeases(f.input.companyId);
       const backups = await db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.companyId, f.input.companyId));
       const put = vi.spyOn(f.storage, "putFile");
       await expect(preserveNativeHarnessFilesystemIndependence(db, f.input)).rejects.toThrow("unverified");
       expect(put).not.toHaveBeenCalled();
       expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.input.companyId))).toEqual(runs);
-      expect(await db.select().from(environmentLeases).where(eq(environmentLeases.companyId, f.input.companyId))).toEqual(leases);
+      expect(await readLeases(f.input.companyId)).toEqual(leases);
       expect(await db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.companyId, f.input.companyId))).toEqual(backups);
       expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.input.companyId),
         eq(activityLog.action, "native_harness_filesystem_independence_verified")))).toHaveLength(1);
@@ -662,7 +666,7 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
     const f = await staleWebFixture();
     if (touched) { const stat = await lstat(f.supervisorPath); await utimes(f.supervisorPath, stat.atime, new Date(stat.mtimeMs + 5_000)); }
     const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.input.companyId));
-    const leases = await db.select().from(environmentLeases).where(eq(environmentLeases.companyId, f.input.companyId));
+    const leases = await readLeases(f.input.companyId);
     const finalizers = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.companyId, f.input.companyId));
     const backups = await db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.companyId, f.input.companyId));
     const put = vi.spyOn(f.storage, "putFile");
@@ -681,7 +685,7 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
     expect(await hasValidNativeHarnessFilesystemIndependence(db, f.input)).toBe(true);
     expect(put).not.toHaveBeenCalled(); expect(get).toHaveBeenCalled();
     expect(await db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.companyId, f.input.companyId))).toEqual(backups);
-    expect(await db.select().from(environmentLeases).where(eq(environmentLeases.companyId, f.input.companyId))).toEqual(leases);
+    expect(await readLeases(f.input.companyId)).toEqual(leases);
     expect(await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.companyId, f.input.companyId))).toEqual(finalizers);
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.input.companyId)))
       .toEqual(runs.map(row => ({ ...row, runnerProfileJson: { ...row.runnerProfileJson, nativeHarnessFilesystemIndependence: receipt } })));
@@ -1014,7 +1018,7 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
   it.each([false, true])("preserves a four-run session's three authority epochs with suspended Runner state %s and validates without the original volume", async includeRunnerState => {
     const f = await historyFixture(false, includeRunnerState);
     const beforeRuns = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.input.companyId));
-    const beforeLeases = await db.select().from(environmentLeases).where(eq(environmentLeases.companyId, f.input.companyId));
+    const beforeLeases = await readLeases(f.input.companyId);
     for (const entry of f.entries) expect(await db.select().from(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.runId, entry.runId))).toEqual([]);
     const result = await preserveNativeHarnessFilesystemIndependence(db, f.input);
     expect(await hasValidNativeHarnessFilesystemIndependence(db, f.input)).toBe(true);
@@ -1036,7 +1040,7 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.input.companyId))).sort((a, b) => a.id.localeCompare(b.id)))
       .toEqual(beforeRuns.map(run => run.id === f.runId ? { ...run, runnerProfileJson: { ...run.runnerProfileJson,
         nativeHarnessFilesystemIndependence: anchor!.runnerProfileJson!.nativeHarnessFilesystemIndependence } } : run).sort((a, b) => a.id.localeCompare(b.id)));
-    expect(await db.select().from(environmentLeases).where(eq(environmentLeases.companyId, f.input.companyId))).toEqual(beforeLeases);
+    expect(await readLeases(f.input.companyId)).toEqual(beforeLeases);
     vi.stubEnv("PAPERCLIP_HOME", join(f.mount, "absent-replacement")); vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(f.mount, "absent-replacement/state"));
     vi.stubEnv("RAILWAY_VOLUME_ID", ""); vi.spyOn(f.storage, "getObject").mockRejectedValue(new Error("replacement must not read storage"));
     expect(await hasValidNativeHarnessFilesystemIndependence(db, f.input)).toBe(true);
@@ -1244,8 +1248,12 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
     }
     expect(await hasValidNativeHarnessFilesystemIndependence(db, f.input)).toBe(false);
   });
-  it.each(["repository", "release", "package"] as const)("uses the exact retained %s version rather than today's head", async kind => {
+  it.each([
+    ["repository", false], ["repository", true], ["release", false], ["release", true], ["package", false],
+  ] as const)("uses the exact retained %s version rather than today's head (already queued: %s)", async (kind, queued) => {
     const f = await fixture(kind);
+    if (queued) await db.update(companySkillVersions).set({ migrationAt: new Date() })
+      .where(eq(companySkillVersions.companyId, f.input.companyId));
     await preserveNativeHarnessFilesystemIndependence(db, f.input);
     expect(await hasValidNativeHarnessFilesystemIndependence(db, f.input)).toBe(true);
     if (kind !== "package") {
