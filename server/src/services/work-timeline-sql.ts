@@ -141,6 +141,20 @@ export function runOverlapsWindow(from: Date, to: Date) {
   );
 }
 
+const LIVE_RUN_STATUSES_SQL = sql.raw("'queued', 'running', 'scheduled_retry'");
+
+function overlappingUnfinishedRunCondition(companyId: string, from: Date, to: Date) {
+  return and(
+    eq(heartbeatRuns.companyId, companyId),
+    isNull(heartbeatRuns.finishedAt),
+    runOverlapsWindow(from, to),
+    or(
+      sql`${heartbeatRuns.status} in (${LIVE_RUN_STATUSES_SQL})`,
+      and(gte(heartbeatRuns.createdAt, from), lte(heartbeatRuns.createdAt, to)),
+    ),
+  )!;
+}
+
 /**
  * Pairwise-disjoint 3-arm predicates for heartbeat_runs overlapping [from, to]:
  * 1. Finished runs (uses heartbeat_runs_company_finished_idx, stopping at finished_at < from)
@@ -159,13 +173,13 @@ export function overlappingRunArmConditions(companyId: string, from: Date, to: D
     )!,
     and(
       eq(heartbeatRuns.companyId, companyId),
-      sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')`,
+      sql`${heartbeatRuns.status} in (${LIVE_RUN_STATUSES_SQL})`,
       isNull(heartbeatRuns.finishedAt),
       runOverlapsWindow(from, to),
     )!,
     and(
       eq(heartbeatRuns.companyId, companyId),
-      sql`${heartbeatRuns.status} not in ('queued', 'running', 'scheduled_retry')`,
+      sql`${heartbeatRuns.status} not in (${LIVE_RUN_STATUSES_SQL})`,
       isNull(heartbeatRuns.finishedAt),
       gte(heartbeatRuns.createdAt, from),
       lte(heartbeatRuns.createdAt, to),
@@ -439,15 +453,7 @@ export async function loadScopedStraddlingActivityPairs(
 export function loadOverlappingRuns(db: Db, companyId: string, from: Date, to: Date, issueIds: string[]) {
   if (issueIds.length === 0) return Promise.resolve([] as OverlappingRunRow[]);
   const [finishedRunArm] = overlappingRunArmConditions(companyId, from, to);
-  const unfinishedRunArm = and(
-    eq(heartbeatRuns.companyId, companyId),
-    isNull(heartbeatRuns.finishedAt),
-    runOverlapsWindow(from, to),
-    or(
-      sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')`,
-      and(gte(heartbeatRuns.createdAt, from), lte(heartbeatRuns.createdAt, to)),
-    ),
-  )!;
+  const unfinishedRunArm = overlappingUnfinishedRunCondition(companyId, from, to);
   const usage = runUsageProjection();
   const selectRunArm = (issueIdExpr: SQL<string | null>, condition: SQL) =>
     db
