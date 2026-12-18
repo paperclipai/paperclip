@@ -156,6 +156,36 @@ describe.skipIf(!postgres.supported)("heartbeat scheduling database boundary", (
     expect(await readIssue(f.issue.id)).toMatchObject({ monitorNextCheckAt: null, monitorAttemptCount: 1 });
   });
 
+  describe.each(["scheduled", "manual"] as const)("%s monitor finalization admission", mode => {
+    it.each(["committed", "terminal_failure", "applied"])("claims a due monitor after finalization becomes %s", async phase => {
+      const f = await fixture();
+      const [run] = await db.insert(heartbeatRuns).values({
+        companyId: f.company.id, agentId: f.agent.id, nativeIssueId: f.issue.id,
+        runtimeMode: "native", status: "succeeded", finishedAt: now,
+      }).returning();
+      await db.insert(nativeRunFinalizations).values({
+        companyId: f.company.id, issueId: f.issue.id, runId: run!.id, phase: "arbitrating",
+      });
+      if (mode === "scheduled") {
+        expect(await f.scheduler.tickIssueMonitors(now)).toEqual({ checked: 0, triggered: 0, skipped: 0 });
+      } else {
+        await expect(f.scheduler.triggerIssueMonitor(f.issue.id, { now })).rejects.toThrow();
+      }
+      expect(f.deps.enqueueWakeup).not.toHaveBeenCalled();
+      expect(await readIssue(f.issue.id)).toMatchObject({ monitorNextCheckAt: dueAt, monitorWakeRequestedAt: null });
+      expect(await f.scheduler.nextIssueMonitorAt()).toBeNull();
+      await db.update(nativeRunFinalizations).set({ phase }).where(eq(nativeRunFinalizations.runId, run!.id));
+      expect(await f.scheduler.nextIssueMonitorAt()).toBe(dueAt.getTime());
+      if (mode === "scheduled") {
+        expect(await f.scheduler.tickIssueMonitors(now)).toEqual({ checked: 1, triggered: 1, skipped: 0 });
+      } else {
+        await expect(f.scheduler.triggerIssueMonitor(f.issue.id, { now })).resolves.toMatchObject({ outcome: "triggered" });
+      }
+      expect(f.deps.enqueueWakeup).toHaveBeenCalledOnce();
+      expect(await readIssue(f.issue.id)).toMatchObject({ monitorNextCheckAt: null, monitorAttemptCount: 1 });
+    });
+  });
+
   it("restores the reported future deadline and claims monitor delivery exactly once", async () => {
     const f = await fixture();
     const at = new Date(now.getTime() + 600_000);
