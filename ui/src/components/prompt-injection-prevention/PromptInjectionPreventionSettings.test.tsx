@@ -109,8 +109,15 @@ it("starts fetching models synchronously on the first render with saved settings
   client.setQueryData(["prompt-injection-prevention", empty.companyId], { canManage: true, settings: configured, choices: all });
   api.settings.mockResolvedValue({ canManage: true, settings: configured, choices: all });
   api.models.mockResolvedValue([{ id: PROMPT_INJECTION_DEFAULT_MODEL }]);
+  const addedModelKeys: unknown[][] = [];
+  const unsubscribe = client.getQueryCache().subscribe(event => {
+    if (event.type === "added" && event.query.queryKey[0] === "prompt-injection-models") {
+      addedModelKeys.push([...event.query.queryKey]);
+    }
+  });
   try {
     await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter><PromptInjectionPreventionSettingsSection companyId={empty.companyId} /></MemoryRouter></QueryClientProvider>));
+    expect(addedModelKeys).toEqual([["prompt-injection-models", empty.companyId, configured.connectionId]]);
     expect(api.models).toHaveBeenCalledTimes(1);
     expect(api.models).toHaveBeenCalledWith(empty.companyId, configured.connectionId);
 
@@ -124,7 +131,7 @@ it("starts fetching models synchronously on the first render with saved settings
     const callsBeforeClear = api.models.mock.calls.length;
     await click("Clear selection");
     expect(api.models).toHaveBeenCalledTimes(callsBeforeClear);
-  } finally { act(() => root.unmount()); client.clear(); }
+  } finally { unsubscribe(); act(() => root.unmount()); client.clear(); }
 });
 
 it("does not fetch models for empty settings or non-managers, and isolates selection across company switches", async () => {

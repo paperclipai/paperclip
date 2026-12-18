@@ -8410,8 +8410,11 @@ export function issueRoutes(
     const identifier = normalizeIssueReferenceIdentifier(rawId);
     if (identifier) {
       if (
-        req.method === "GET"
-        && /^\/issues\/[^/]+\/(?:comments|work-products|attachments|interactions|feedback-votes|feedback-traces|runner-goal)\/?$/.test(req.path)
+        (
+          (req.method === "GET"
+            && /^\/issues\/[^/]+\/(?:comments|work-products|attachments|interactions|feedback-votes|feedback-traces|runner-goal)\/?$/.test(req.path))
+          || (req.method === "POST" && /^\/issues\/[^/]+\/read\/?$/.test(req.path))
+        )
         && typeof svc.getReadAccessContextById === "function"
       ) {
         const context = await memoizeIssueReadAccessContext(
@@ -14039,23 +14042,7 @@ export function issueRoutes(
 
   router.post("/issues/:id/read", async (req, res) => {
     const id = req.params.id as string;
-    const rawId = id.trim();
-    const identifier = normalizeIssueReferenceIdentifier(rawId);
-    const lookup = typeof (db as { select?: unknown })?.select === "function"
-      ? (identifier || isUuidLike(rawId)
-        ? db.select({
-            id: issueRows.id,
-            companyId: issueRows.companyId,
-            originKind: issueRows.originKind,
-            originId: issueRows.originId,
-            responsibleUserId: issueRows.responsibleUserId,
-            assigneeAgentId: issueRows.assigneeAgentId,
-            conversationAgentId: issueRows.conversationAgentId,
-            conversationUserId: issueRows.conversationUserId,
-          }).from(issueRows).where(identifier ? eq(issueRows.identifier, identifier.toUpperCase()) : eq(issueRows.id, rawId)).limit(1).then((rows) => rows[0] ?? null)
-        : Promise.resolve(null))
-      : svc.getById(id);
-    const issue = await getAccessibleResource(req, res, lookup, "Issue not found");
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, id), "Issue not found");
     if (!issue) return;
     if (req.actor.type !== "board") { res.status(403).json({ error: "User authentication required" }); return; }
     if (!req.actor.userId) { res.status(403).json({ error: "User context required" }); return; }

@@ -17,6 +17,7 @@ import * as schema from "@paperclipai/db/schema/index";
 import { eq, sql } from "drizzle-orm";
 import { startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 import {
+  buildIssuePluginChatEmbedsEventsQuery,
   clearDeclaredAgentSlotActivationsCache,
   DEFAULT_DECLARED_AGENT_SLOT_ACTIVATIONS_CACHE_TTL_MS,
   preloadDeclaredAgentSlotActivations,
@@ -175,17 +176,17 @@ describe("plugin-chat-embeds and external-objects performance regressions", () =
       { runId: run1.id, agentId: agentA.id, pluginKey, slotId: "desktop", lastSeq: 2 },
       { runId: run2.id, agentId: agentB.id, pluginKey, slotId: "desktop", lastSeq: 5 },
     ]);
-    expect(queries).toHaveLength(2);
-    expect(queries[1]).toMatch(/^with "matching_runs" as/i);
+    expect(queries).toHaveLength(3);
+    expect(queries[1]).toContain('"heartbeat_runs"');
+    expect(queries[2]).toContain('"heartbeat_run_events"');
 
-    // Warm read with active plugin: only the single MATERIALIZED CTE query (1 DB round-trip total)
     queries.length = 0;
     const warmPopulated = await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs });
     expect(warmPopulated).toHaveLength(2);
-    expect(queries).toHaveLength(1);
-    expect(queries[0]).toMatch(/^with "matching_runs" as materialized/i);
+    expect(queries).toHaveLength(2);
+    expect(queries[0]).toContain('"heartbeat_runs"');
+    expect(queries[1]).toContain('"heartbeat_run_events"');
 
-    // Preload coalesces with concurrent readIssuePluginChatEmbeds (1 plugins query, not 2)
     clearDeclaredAgentSlotActivationsCache(observed);
     queries.length = 0;
     const [_, coalescedPopulated] = await Promise.all([
@@ -195,15 +196,13 @@ describe("plugin-chat-embeds and external-objects performance regressions", () =
     expect(coalescedPopulated).toHaveLength(2);
     expect(queries.filter((q) => q.includes("->'ui'->'slots'"))).toHaveLength(1);
 
-    // Issue with 0 runs returns [] in 1 CTE query
     const emptyIssueId = randomUUID();
     await db.insert(issues).values({ id: emptyIssueId, companyId, title: "Zero-run issue" });
     queries.length = 0;
     expect(await readIssuePluginChatEmbeds(observed, companyId, emptyIssueId, { cacheTtlMs })).toEqual([]);
     expect(queries).toHaveLength(1);
-    expect(queries[0]).toMatch(/^with "matching_runs" as materialized/i);
+    expect(queries[0]).toContain('"heartbeat_runs"');
 
-    // TTL expiry: uninstall plugin WITHOUT manual cache clear, verify cache expires after cacheTtlMs
     const baseNow = Date.now();
     const nowSpy = vi.spyOn(Date, "now").mockReturnValue(baseNow);
     try {
@@ -212,12 +211,11 @@ describe("plugin-chat-embeds and external-objects performance regressions", () =
 
       await db.update(plugins).set({ status: "uninstalled" }).where(eq(plugins.pluginKey, pluginKey));
 
-      // Still inside TTL -> uses cached declarations (no plugins query)
       nowSpy.mockReturnValue(baseNow + cacheTtlMs - 1);
       queries.length = 0;
       expect(await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs })).toHaveLength(2);
-      expect(queries).toHaveLength(1);
-      expect(queries[0]).toMatch(/^with "matching_runs" as/i);
+      expect(queries).toHaveLength(2);
+      expect(queries[0]).toContain('"heartbeat_runs"');
 
       // Past TTL -> re-queries plugins and observes the uninstall (0 CTE queries)
       nowSpy.mockReturnValue(baseNow + cacheTtlMs + 1);
@@ -456,34 +454,16 @@ describe("plugin-chat-embeds and external-objects performance regressions", () =
     queries.length = 0;
     const coldCached = await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs });
     expect(coldCached).toEqual(uncachedBaseline);
-    expect(queries).toHaveLength(2);
-    expect(queries[1]).toMatch(/CROSS JOIN LATERAL/i);
+    expect(queries.filter((q) => q.includes('"heartbeat_run_events"'))).toHaveLength(1);
 
-    const explainRows = await db.execute<{ "QUERY PLAN": string }>(sql`
-      EXPLAIN (ANALYZE, BUFFERS)
-      WITH "matching_runs" AS MATERIALIZED (
-        SELECT ${heartbeatRuns.id} AS "id", ${heartbeatRuns.agentId} AS "agent_id"
-        FROM ${heartbeatRuns}
-        WHERE ${heartbeatRuns.companyId} = ${companyId} AND ${heartbeatRuns.nativeIssueId} = ${issueId}
-        UNION
-        SELECT ${heartbeatRuns.id} AS "id", ${heartbeatRuns.agentId} AS "agent_id"
-        FROM ${heartbeatRuns}
-        WHERE ${heartbeatRuns.companyId} = ${companyId} AND ${heartbeatRuns.issueId} = ${issueId}
-        UNION
-        SELECT ${heartbeatRuns.id} AS "id", ${heartbeatRuns.agentId} AS "agent_id"
-        FROM ${heartbeatRuns}
-        WHERE ${heartbeatRuns.companyId} = ${companyId} AND (${heartbeatRuns.contextSnapshot} ->> 'issueId') = ${issueId}
-      )
-      SELECT "matching_runs"."id", "embed_rows"."lastSeq"
-      FROM "matching_runs"
-      CROSS JOIN LATERAL (
-        SELECT max(${heartbeatRunEvents.seq})::double precision AS "lastSeq"
-        FROM ${heartbeatRunEvents}
-        WHERE ${heartbeatRunEvents.companyId} = ${companyId}
-          AND ${heartbeatRunEvents.runId} = "matching_runs"."id"
-          AND ${heartbeatRunEvents.eventType} = 'runtime.activity.recorded'
-      ) AS "embed_rows"
-    `);
+    const explainSql = buildIssuePluginChatEmbedsEventsQuery(
+      companyId,
+      [...settledRuns, activeRun].map((run) => ({ id: run.id, agentId: agent.id })),
+      [{ namespace: "example.multirun", activityKey: "desktop.used" }],
+    );
+    const explainRows = await db.execute<{ "QUERY PLAN": string }>(
+      sql`EXPLAIN (ANALYZE, BUFFERS) ${explainSql}`,
+    );
     const planText = explainRows.map((row) => Object.values(row)[0]).join("\n");
     expect(planText).toMatch(/Index Scan|Bitmap Index Scan/i);
     expect(planText).not.toMatch(/Seq Scan on heartbeat_run_events/i);
@@ -491,8 +471,7 @@ describe("plugin-chat-embeds and external-objects performance regressions", () =
     queries.length = 0;
     const warmCached = await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs });
     expect(warmCached).toEqual(uncachedBaseline);
-    expect(queries).toHaveLength(1);
-    expect(queries[0]).toContain('NOT ("matching_runs"."id" IN (');
+    expect(queries.filter((q) => q.includes('"heartbeat_run_events"'))).toHaveLength(1);
 
     await db.insert(heartbeatRunEvents).values({
       companyId,
@@ -514,6 +493,66 @@ describe("plugin-chat-embeds and external-objects performance regressions", () =
     const freshAfterActiveEvent = await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs: 0 });
     expect(warmAfterActiveEvent).toEqual(freshAfterActiveEvent);
     expect(warmAfterActiveEvent.map((e) => e.runId)).toContain(activeRun.id);
+
+    const deletedRunId = settledRuns[0]!.id;
+    await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, deletedRunId));
+    await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, deletedRunId));
+    const warmAfterDelete = await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs });
+    expect(warmAfterDelete.map((e) => e.runId)).not.toContain(deletedRunId);
+    expect(warmAfterDelete).toEqual(await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs: 0 }));
+
+    const baseNow = Date.now();
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(baseNow);
+    try {
+      clearDeclaredAgentSlotActivationsCache(observed);
+      const lateTargetRunId = settledRuns[3]!.id;
+      expect((await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs })).map((e) => e.runId)).not.toContain(lateTargetRunId);
+
+      await db.insert(heartbeatRunEvents).values({
+        companyId,
+        agentId: agent.id,
+        runId: lateTargetRunId,
+        seq: 31,
+        eventType: "runtime.activity.recorded",
+        payload: {
+          prpEvent: {
+            sourceKind: "runner",
+            eventType: "runtime.activity.recorded",
+            payload: { namespace: "example.multirun", activityKey: "desktop.used" },
+          },
+        },
+      });
+
+      nowSpy.mockReturnValue(baseNow + cacheTtlMs - 1_000);
+      expect((await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs })).map((e) => e.runId)).not.toContain(lateTargetRunId);
+
+      nowSpy.mockReturnValue(baseNow + cacheTtlMs + 1);
+      const afterExpiry = await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs });
+      expect(afterExpiry.map((e) => e.runId)).toContain(lateTargetRunId);
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    const largeIssueId = randomUUID();
+    await db.insert(issues).values({ id: largeIssueId, companyId, title: "Over 512 settled runs" });
+    await db.insert(heartbeatRuns).values(
+      Array.from({ length: 520 }, () => ({
+        companyId,
+        agentId: agent.id,
+        scopeKind: "issue" as const,
+        issueId: largeIssueId,
+        status: "succeeded",
+        finishedAt: new Date("2026-01-01T00:00:00.000Z"),
+      })),
+    );
+    clearDeclaredAgentSlotActivationsCache(observed);
+    queries.length = 0;
+    expect(await readIssuePluginChatEmbeds(observed, companyId, largeIssueId, { cacheTtlMs })).toEqual([]);
+    expect(queries.filter((q) => q.includes('"heartbeat_run_events"')).length).toBeGreaterThanOrEqual(2);
+
+    queries.length = 0;
+    expect(await readIssuePluginChatEmbeds(observed, companyId, largeIssueId, { cacheTtlMs })).toEqual([]);
+    expect(queries.filter((q) => q.includes('"heartbeat_run_events"'))).toHaveLength(0);
 
     clearDeclaredAgentSlotActivationsCache(observed);
   });

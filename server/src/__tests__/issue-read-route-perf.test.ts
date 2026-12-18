@@ -14,6 +14,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
+import { issueService } from "../services/issues.js";
 import { errorHandler } from "../middleware/index.js";
 import {
   describeEmbeddedPostgres,
@@ -41,7 +42,7 @@ describeEmbeddedPostgres("POST /api/issues/:id/read narrow lookup", () => {
   function createApp(
     db: Db,
     actor: BoardActor | Express.Request["actor"],
-    overrides?: { getById?: ReturnType<typeof vi.fn> },
+    overrides?: { getById?: ReturnType<typeof vi.fn>; getByIdentifier?: ReturnType<typeof vi.fn> },
   ) {
     const app = express();
     app.use(express.json());
@@ -49,16 +50,12 @@ describeEmbeddedPostgres("POST /api/issues/:id/read narrow lookup", () => {
       req.actor = actor as Express.Request["actor"];
       next();
     });
-    const services = overrides?.getById
+    const services = overrides
       ? {
           issueService: {
-            getById: overrides.getById,
-            markRead: async (companyId: string, issueId: string, userId: string) => ({
-              companyId,
-              issueId,
-              userId,
-              lastReadAt: new Date(),
-            }),
+            ...issueService(db),
+            ...(overrides.getById ? { getById: overrides.getById } : {}),
+            ...(overrides.getByIdentifier ? { getByIdentifier: overrides.getByIdentifier } : {}),
           },
         }
       : undefined;
@@ -67,7 +64,7 @@ describeEmbeddedPostgres("POST /api/issues/:id/read narrow lookup", () => {
     return app;
   }
 
-  it("reads only narrow access columns without invoking svc.getById, TOAST description, or labels", async () => {
+  it("reads only narrow access columns via getReadAccessContextById for UUID and identifier without invoking svc.getById or svc.getByIdentifier", async () => {
     const company = await seedCompanyWithBoardAccess(ctx.db, "ReadPerf");
     const [task] = await ctx.db
       .insert(issues)
@@ -84,7 +81,14 @@ describeEmbeddedPostgres("POST /api/issues/:id/read narrow lookup", () => {
     const getByIdSpy = vi.fn(() => {
       throw new Error("svc.getById must not be called on POST /issues/:id/read");
     });
-    const app = createApp(observed, { ...company.actor, source: "session" as const }, { getById: getByIdSpy });
+    const getByIdentifierSpy = vi.fn(() => {
+      throw new Error("svc.getByIdentifier must not be called on POST /issues/:id/read");
+    });
+    const app = createApp(
+      observed,
+      { ...company.actor, source: "session" as const },
+      { getById: getByIdSpy, getByIdentifier: getByIdentifierSpy },
+    );
 
     queries.length = 0;
     const res = await request(app)
@@ -95,19 +99,38 @@ describeEmbeddedPostgres("POST /api/issues/:id/read narrow lookup", () => {
     expect(res.body.issueId).toBe(task.id);
     expect(res.body.userId).toBe(company.actor.userId);
     expect(getByIdSpy).not.toHaveBeenCalled();
+    expect(getByIdentifierSpy).not.toHaveBeenCalled();
 
-    const issueSelects = queries.filter((q) => /select\b/i.test(q) && /\bfrom\s+"issues"/i.test(q));
-    expect(issueSelects).toHaveLength(1);
-    expect(issueSelects[0]).not.toContain('"description"');
-    expect(issueSelects[0]).not.toContain("issue_labels");
-    expect(issueSelects[0]).not.toContain("chat_message_links");
-    expect(issueSelects[0]).not.toContain("issue_thread_interactions");
+    const uuidIssueSelects = queries.filter((q) => /select\b/i.test(q) && /\bfrom\s+"issues"/i.test(q));
+    expect(uuidIssueSelects).toHaveLength(1);
+    expect(uuidIssueSelects[0]).not.toContain('"description"');
+    expect(uuidIssueSelects[0]).not.toContain("issue_labels");
+    expect(uuidIssueSelects[0]).not.toContain("chat_message_links");
+    expect(uuidIssueSelects[0]).not.toContain("issue_thread_interactions");
+
+    queries.length = 0;
+    const byIdRes = await request(app)
+      .post(`/api/issues/${task.identifier}/read`)
+      .send({});
+    expect(byIdRes.status).toBe(200);
+    expect(byIdRes.body.issueId).toBe(task.id);
+    expect(getByIdSpy).not.toHaveBeenCalled();
+    expect(getByIdentifierSpy).not.toHaveBeenCalled();
+
+    const identIssueSelects = queries.filter((q) => /select\b/i.test(q) && /\bfrom\s+"issues"/i.test(q));
+    expect(identIssueSelects.length).toBeGreaterThanOrEqual(1);
+    for (const selectSql of identIssueSelects) {
+      expect(selectSql).not.toContain('"description"');
+      expect(selectSql).not.toContain("issue_labels");
+      expect(selectSql).not.toContain("chat_message_links");
+      expect(selectSql).not.toContain("issue_thread_interactions");
+    }
 
     const activities = await ctx.db
       .select()
       .from(activityLog)
       .where(and(eq(activityLog.entityId, task.id), eq(activityLog.action, "issue.read_marked")));
-    expect(activities).toHaveLength(1);
+    expect(activities).toHaveLength(2);
     expect(activities[0]?.actorId).toBe(company.actor.userId);
   });
 
