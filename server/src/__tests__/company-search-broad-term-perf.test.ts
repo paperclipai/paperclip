@@ -25,7 +25,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
-import { captureClientQueries, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
+import { captureClientQueries, captureTransactionQueries, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
 import { companySearchService } from "../services/company-search.js";
 import { issueDisplayStatusSql } from "../services/issue-display-status.js";
 
@@ -391,9 +391,10 @@ describeEmbeddedPostgres("companySearchService broad-term performance and parity
   });
 
   it("avoids correlated display-status subplans, double recovery scans, and label facet sorts on broad-term search while preserving exact parity", async () => {
-    const svc = companySearchService(db);
     const query = companySearchQuerySchema.parse({ q: "agent", scope: "all", limit: 20 });
-    const { result, queries } = await captureClientQueries(db, () => svc.search(companyId, query));
+    const { result, queries } = await captureTransactionQueries(db, (txDb) =>
+      companySearchService(txDb).search(companyId, query),
+    );
 
     expect(result.countsByType.comment).toBe(totalIssues);
     expect(result.countsByType.document).toBe(600);

@@ -176,7 +176,7 @@ export type TaskSearchCtesOptions = {
 };
 
 export async function probeBroadTaskSearchContext(
-  db: Db,
+  db: Pick<Db, "execute">,
   companyId: string,
   search: TaskSearch,
   includeContext: boolean,
@@ -253,6 +253,27 @@ export async function probeBroadTaskSearchContext(
 
   if (sampleTasks.length > 0) await Promise.all(sampleTasks);
   return probe;
+}
+
+export async function runWithTaskSearchContextProbe<T>(
+  db: Db,
+  companyId: string,
+  search: TaskSearch,
+  includeContext: boolean,
+  runQuery: (execDb: Pick<Db, "execute">, contextProbe: TaskSearchContextProbe | undefined) => Promise<T>,
+): Promise<T> {
+  if (!includeContext || search.tokens.length !== 1) return runQuery(db, undefined);
+  if (typeof db.transaction !== "function") {
+    const contextProbe = await probeBroadTaskSearchContext(db, companyId, search, includeContext);
+    return runQuery(db, contextProbe);
+  }
+  return db.transaction(
+    async (tx) => {
+      const contextProbe = await probeBroadTaskSearchContext(tx, companyId, search, includeContext);
+      return runQuery(tx, contextProbe);
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
 }
 
 export function taskSearchIssueBitmask(search: TaskSearch): SQL<number> {

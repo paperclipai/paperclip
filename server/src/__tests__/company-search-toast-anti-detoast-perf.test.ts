@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
@@ -17,8 +17,9 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
-import { captureClientQueries } from "./helpers/query-plan.js";
+import { captureClientQueries, captureTransactionQueries } from "./helpers/query-plan.js";
 import { companySearchService } from "../services/company-search.js";
+import { parseTaskSearch, runWithTaskSearchContextProbe, taskSearchCtes } from "../services/task-search.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_COMPANY_SEARCH_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -206,9 +207,12 @@ describeEmbeddedPostgres("companySearchService TOAST anti-detoast performance an
       expect(Number(row.toast_bytes)).toBeGreaterThan(500_000);
     }
 
-    const svc = companySearchService(db);
     const query = companySearchQuerySchema.parse({ q: "agent", scope: "all", limit: 20 });
-    const { result, queries } = await captureClientQueries(db, () => svc.search(companyId, query));
+    const captured = await captureClientQueries(db, () =>
+      captureTransactionQueries(db, (txDb) => companySearchService(txDb).search(companyId, query)),
+    );
+    const result = captured.result.result;
+    const queries = [...captured.queries, ...captured.result.queries];
 
     expect(result.countsByType.issue).toBe(totalIssues);
     expect(result.countsByType.comment).toBe(totalIssues);
@@ -223,12 +227,32 @@ describeEmbeddedPostgres("companySearchService TOAST anti-detoast performance an
     expect(mainSearchQuery!.query).toContain("CROSS JOIN LATERAL");
     expect(mainSearchQuery!.query).toContain("doc_title_hits AS MATERIALIZED");
 
-    const optimizedMain = await explainBlocks(mainSearchQuery!.query, mainSearchQuery!.params);
-    const legacyCommentGroupBy = await explainBlocks(
-      `SELECT c.issue_id, 1::int AS mask FROM issue_comments c WHERE c.company_id = $1 AND c.deleted_at IS NULL AND c.body ILIKE $2 GROUP BY c.issue_id`,
-      [companyId, "%agent%"],
+    const taskSearchQueries = queries.filter(
+      (q) =>
+        q === mainSearchQuery ||
+        /LIMIT\s+(256|128|32)\b/i.test(q.query),
     );
-    expect(optimizedMain.blocks).toBeLessThan(legacyCommentGroupBy.blocks);
+    expect(taskSearchQueries.length).toBeGreaterThanOrEqual(5);
+    let optimizedTaskSearchTotalBlocks = 0;
+    for (const q of taskSearchQueries) {
+      optimizedTaskSearchTotalBlocks += (await explainBlocks(q.query, q.params)).blocks;
+    }
+
+    const unprobedCapture = await captureClientQueries(db, () =>
+      db.execute(sql`
+        ${taskSearchCtes(companyId, parseTaskSearch("agent"), true, undefined, undefined, {
+          includeDisplayStatus: true,
+          includeFieldMatchFlags: false,
+        })}
+        SELECT count(*)::int AS total FROM matched m
+      `),
+    );
+    expect(unprobedCapture.queries).toHaveLength(1);
+    const legacyUnprobedMain = await explainBlocks(
+      unprobedCapture.queries[0]!.query,
+      unprobedCapture.queries[0]!.params,
+    );
+    expect(optimizedTaskSearchTotalBlocks).toBeLessThan(legacyUnprobedMain.blocks);
 
     const artifactDocQuery = queries.find(
       (q) => q.query.includes("count(*) OVER()::int") && /\bfrom\s+"issue_documents"/i.test(q.query),
@@ -253,7 +277,7 @@ describeEmbeddedPostgres("companySearchService TOAST anti-detoast performance an
     );
     expect(optimizedArtifact.blocks).toBeLessThan(legacyArtifactUnion.blocks);
 
-    const aclResult = await svc.search(companyId, query, {
+    const aclResult = await companySearchService(db).search(companyId, query, {
       issueReadCondition: sql<boolean>`${issues.id} <> ${restrictedIssueId}`,
     });
     expect(aclResult.countsByType.issue).toBe(totalIssues - 1);
@@ -265,9 +289,15 @@ describeEmbeddedPostgres("companySearchService TOAST anti-detoast performance an
 
   it("reuses precomputed context issue IDs on selective single-token search and preserves multi-token parity", async () => {
     const svc = companySearchService(db);
-    const selective = await captureClientQueries(db, () =>
-      svc.search(companyId, companySearchQuerySchema.parse({ q: "quantumflux", scope: "all", limit: 20 })),
+    const selectiveCaptured = await captureClientQueries(db, () =>
+      captureTransactionQueries(db, (txDb) =>
+        companySearchService(txDb).search(companyId, companySearchQuerySchema.parse({ q: "quantumflux", scope: "all", limit: 20 })),
+      ),
     );
+    const selective = {
+      result: selectiveCaptured.result.result,
+      queries: [...selectiveCaptured.queries, ...selectiveCaptured.result.queries],
+    };
 
     expect(selective.result.countsByType.issue).toBe(1);
     expect(selective.result.countsByType.comment).toBe(1);
@@ -296,5 +326,41 @@ describeEmbeddedPostgres("companySearchService TOAST anti-detoast performance an
     expect(new Set(multiIssueIds)).toEqual(
       new Set([selectiveDescIssueId, selectiveDocIssueId, selectiveCommentIssueId]),
     );
+  }, 60_000);
+
+  it("keeps probe and main search on one REPEATABLE READ snapshot when a comment is deleted mid-search", async () => {
+    const token = "snapshotprobeonlytoken";
+    const commentId = randomUUID();
+    await db.insert(issueComments).values({
+      id: commentId,
+      companyId,
+      issueId: selectiveCommentIssueId,
+      authorAgentId: agentId,
+      body: `Concurrent deletion test for ${token}`,
+    });
+
+    const search = parseTaskSearch(token);
+    const snapshotResult = await runWithTaskSearchContextProbe(db, companyId, search, true, async (execDb, contextProbe) => {
+      expect(contextProbe?.precomputedCommentIssueIds).toEqual([selectiveCommentIssueId]);
+      await db.delete(issueComments).where(eq(issueComments.id, commentId));
+      const [liveCommentRows, matchedRows] = await Promise.all([
+        execDb.execute(sql`SELECT id FROM issue_comments WHERE id = ${commentId}`) as unknown as Promise<Array<{ id: string }>>,
+        execDb.execute(sql`
+          ${taskSearchCtes(companyId, search, true, undefined, undefined, { contextProbe })}
+          SELECT m.id, m.comment_match FROM matched m
+        `) as unknown as Promise<Array<{ id: string; comment_match: boolean }>>,
+      ]);
+      return { liveCommentRows, matchedRows };
+    });
+
+    expect(snapshotResult.liveCommentRows).toHaveLength(1);
+    expect(snapshotResult.matchedRows).toEqual([{ id: selectiveCommentIssueId, comment_match: true }]);
+
+    const afterDelete = await companySearchService(db).search(
+      companyId,
+      companySearchQuerySchema.parse({ q: token, scope: "all", limit: 20 }),
+    );
+    expect(afterDelete.countsByType.comment).toBe(0);
+    expect(afterDelete.results).toHaveLength(0);
   }, 60_000);
 });
