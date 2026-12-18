@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RoutineListItem } from "@paperclipai/shared";
@@ -10,11 +10,14 @@ import { Routines } from "./Routines";
 
 const state = vi.hoisted(() => ({
   selectedCompanyId: "company-1" as string | null,
+  streamlinedUiEnabled: true,
   listRoutines: vi.fn(),
   listFolders: vi.fn(),
   listAgents: vi.fn(),
   listProjects: vi.fn(),
   listUsers: vi.fn(),
+  listIssues: vi.fn(),
+  listLiveRuns: vi.fn(),
   usePageContentReady: vi.fn(),
 }));
 
@@ -46,7 +49,7 @@ vi.mock("../context/ToastContext", () => ({
 }));
 
 vi.mock("../hooks/useStreamlinedUiEnabled", () => ({
-  useStreamlinedUiEnabled: () => ({ enabled: true }),
+  useStreamlinedUiEnabled: () => ({ enabled: state.streamlinedUiEnabled }),
 }));
 
 vi.mock("@/hooks/useRecordRoutineRunInRecents", () => ({
@@ -106,6 +109,30 @@ vi.mock("../api/access", () => ({
   },
 }));
 
+vi.mock("../api/issues", () => ({
+  issuesApi: {
+    list: state.listIssues,
+  },
+}));
+
+vi.mock("../api/heartbeats", () => ({
+  heartbeatsApi: {
+    liveRunsForCompany: state.listLiveRuns,
+  },
+}));
+
+vi.mock("../components/PageTabBar", () => ({
+  PageTabBar: () => null,
+}));
+
+vi.mock("../components/IssuesList", () => ({
+  IssuesList: ({ isLoading, issues }: { isLoading?: boolean; issues: Array<{ title: string }> }) => (
+    <div data-testid="issues-list" data-loading={String(Boolean(isLoading))}>
+      {issues.map((issue) => issue.title).join(",")}
+    </div>
+  ),
+}));
+
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 function deferred<T>() {
@@ -148,11 +175,14 @@ describe("Routines page content readiness and warm agents cache reuse", () => {
   beforeEach(() => {
     window.localStorage.clear();
     state.selectedCompanyId = "company-1";
+    state.streamlinedUiEnabled = true;
     state.listRoutines.mockReset();
     state.listFolders.mockReset().mockReturnValue(new Promise(() => {}));
     state.listAgents.mockReset().mockReturnValue(new Promise(() => {}));
     state.listProjects.mockReset().mockReturnValue(new Promise(() => {}));
     state.listUsers.mockReset().mockReturnValue(new Promise(() => {}));
+    state.listIssues.mockReset().mockReturnValue(new Promise(() => {}));
+    state.listLiveRuns.mockReset().mockReturnValue(new Promise(() => {}));
     state.usePageContentReady.mockReset();
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -259,5 +289,60 @@ describe("Routines page content readiness and warm agents cache reuse", () => {
     });
     expect((cachedAgentsQuery?.options as { staleTime?: number })?.staleTime).toBe(60_000);
     expect((cachedAgentsQuery?.options as { refetchOnWindowFocus?: boolean })?.refetchOnWindowFocus).toBe(false);
+  });
+
+  it("waits for recentRunsReady on the legacy runs tab when streamlined UI is disabled", async () => {
+    state.streamlinedUiEnabled = false;
+    state.listRoutines.mockResolvedValue([routineFixture]);
+    const recentRunsRequest = deferred<Array<{ id: string; title: string }>>();
+    state.listIssues.mockReturnValue(recentRunsRequest.promise);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/routines?tab=runs"]}>
+            <Routines />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="issues-list"]')).not.toBeNull();
+    });
+    expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
+    expect(state.usePageContentReady.mock.calls.at(-1)?.[2]).toEqual({ enabled: true });
+
+    await act(async () => {
+      recentRunsRequest.resolve([{ id: "issue-run-1", title: "Routine run #1" }]);
+      await recentRunsRequest.promise;
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Routine run #1");
+      expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
+    });
+  });
+
+  it("disables the readiness gate while redirecting legacy runs tab under streamlined UI", async () => {
+    state.streamlinedUiEnabled = true;
+    state.listRoutines.mockReturnValue(new Promise(() => {}));
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/routines?tab=runs"]}>
+            <Routes>
+              <Route path="/routines" element={<Routines />} />
+              <Route path="*" element={<div data-testid="redirected" />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(state.usePageContentReady).toHaveBeenCalled();
+    expect(state.usePageContentReady.mock.calls.at(-1)?.[2]).toEqual({ enabled: false });
+    expect(container.querySelector('[data-testid="redirected"]')).not.toBeNull();
   });
 });
