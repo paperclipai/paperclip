@@ -408,7 +408,14 @@ async function approvePendingDistributionPlugin(
   deps: BundledPluginProvisionerDeps,
 ): Promise<void> {
   try {
-    if (await deps.registry.wasOperatorDisabled?.(existing.id)) {
+    if (!deps.registry.wasOperatorDisabled) {
+      deps.logger.warn(
+        { pluginId: existing.id, pluginKey: install.pluginKey },
+        "operator disable history lookup is unavailable; leaving managed distribution plugin upgrade_pending",
+      );
+      return;
+    }
+    if (await deps.registry.wasOperatorDisabled(existing.id)) {
       deps.logger.info(
         { pluginId: existing.id, pluginKey: install.pluginKey },
         "managed distribution plugin was previously disabled by an operator; leaving upgrade_pending",

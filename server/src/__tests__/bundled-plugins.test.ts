@@ -699,6 +699,19 @@ describe("ensureBundledPlugins", () => {
     expect(auditedDisabled.updateStatus).not.toHaveBeenCalled();
     expect(auditedDisabled.deps.logger.error).not.toHaveBeenCalled();
 
+    const missingAuditCheck = makeDeps({
+      rows: { "acme.widget": { id: "row-widget", pluginKey: "acme.widget", status: "upgrade_pending", version: "0.1.4", packagePath: localPath, manifestJson: upgraded } },
+    });
+    missingAuditCheck.loadManifest.mockResolvedValue(upgraded);
+    await ensureBundledPlugins([{ ...distribution, distribution }], missingAuditCheck.deps, {
+      reinstallUninstalled: true,
+      preservePackagePath: true,
+      autoApproveDistributionCapabilities: true,
+      recoverUpgradePendingDistributionPlugins: true,
+    });
+    expect(missingAuditCheck.updateStatus).not.toHaveBeenCalled();
+    expect(missingAuditCheck.deps.logger.warn).toHaveBeenCalled();
+
     const auditError = makeDeps({
       rows: { "acme.widget": { id: "row-widget", pluginKey: "acme.widget", status: "upgrade_pending", version: "0.1.4", packagePath: localPath, manifestJson: upgraded } },
     });
@@ -769,6 +782,7 @@ describe("ensureBundledPlugins", () => {
     const { deps, loadManifest, updateStatus } = makeDeps({
       rows: { "acme.widget": { id: "row-widget", pluginKey: "acme.widget", status: "upgrade_pending", version: "0.1.4", packagePath: localPath, manifestJson: manifest } },
     });
+    deps.registry.wasOperatorDisabled = vi.fn(async () => false);
     loadManifest.mockResolvedValue(manifest);
     updateStatus.mockRejectedValueOnce(new Error("db down"));
     await expect(
