@@ -100,6 +100,21 @@ export function agentOverviewRecentIssuesQueryOptions(input: {
   };
 }
 
+export function agentDetailCompanyAgentsQueryOptions(input: {
+  companyId: string | null | undefined;
+  enabled: boolean;
+  listAgents?: typeof agentsApi.list;
+}) {
+  const listAgents = input.listAgents ?? agentsApi.list;
+  return {
+    queryKey: queryKeys.agents.list(input.companyId ?? "__none__"),
+    queryFn: () => listAgents(input.companyId!),
+    enabled: Boolean(input.companyId && input.enabled),
+    staleTime: OVERVIEW_QUERY_STALE_TIME_MS,
+    refetchOnWindowFocus: false as const,
+  };
+}
+
 export function agentDetailHeartbeatsQueryOptions(input: {
   companyId: string | null | undefined;
   agentId: string | null | undefined;

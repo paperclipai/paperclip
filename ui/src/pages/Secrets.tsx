@@ -61,6 +61,7 @@ import type {
 import { hidesCompanySection, secretRuntimeBindingPath } from "@paperclipai/shared";
 import { useCompany } from "../context/CompanyContext";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useToastActions } from "../context/ToastContext";
 import {
@@ -69,6 +70,7 @@ import {
   type CreateSecretProviderConfigInput,
   type SecretProviderHealthResponse,
   type UpdateSecretProviderConfigInput,
+  type UserSecretDefinitionWithCoverage,
 } from "../api/secrets";
 import { ApiError } from "../api/client";
 import { accessApi, type CompanyUserDirectoryEntry } from "../api/access";
@@ -82,6 +84,11 @@ import {
   deliveryModeLabel,
 } from "../lib/secret-delivery";
 import { queryKeys } from "../lib/queryKeys";
+import {
+  companySecretsQueryOptions,
+  SECRETS_READ_QUERY_OPTIONS,
+  userSecretDefinitionsWithCoverageQueryOptions,
+} from "../lib/secrets-queries";
 import { EmptyState } from "../components/EmptyState";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
@@ -185,7 +192,7 @@ function formatSecretPathCounts(secretCount: number, folderCount: number): strin
 
 type UnifiedSecretRow =
   | { id: string; kind: "company"; secret: CompanySecret }
-  | { id: string; kind: "user"; definition: UserSecretDefinition };
+  | { id: string; kind: "user"; definition: UserSecretDefinitionWithCoverage };
 
 type ProviderVaultForm = {
   provider: SecretProvider;
@@ -221,7 +228,7 @@ type SafeProviderErrorDetails = {
 
 const EMPTY_SECRETS: CompanySecret[] = [];
 const EMPTY_AGENTS: Agent[] = [];
-const EMPTY_USER_SECRET_DEFINITIONS: UserSecretDefinition[] = [];
+const EMPTY_USER_SECRET_DEFINITIONS: UserSecretDefinitionWithCoverage[] = [];
 const EMPTY_MY_USER_SECRETS: MyUserSecretEntry[] = [];
 const EMPTY_SECRET_PROVIDERS: SecretProviderDescriptor[] = [];
 const EMPTY_PROVIDER_CONFIGS: CompanySecretProviderConfig[] = [];
@@ -726,11 +733,6 @@ export function getAwsManagedPathPreview(input: {
   return `${prefix}/${deploymentId}/${input.companyId}/${secretKey}`;
 }
 
-const SECRETS_READ_QUERY_OPTIONS = {
-  staleTime: 30_000,
-  refetchOnWindowFocus: false,
-} as const;
-
 export function Secrets() {
   const queryClient = useQueryClient();
   const { selectedCompanyId } = useCompany();
@@ -821,23 +823,9 @@ export function Secrets() {
     setBreadcrumbs([{ label: "Secrets" }]);
   }, [setBreadcrumbs]);
 
-  const secretsQuery = useQuery({
-    queryKey: selectedCompanyId
-      ? queryKeys.secrets.list(selectedCompanyId)
-      : ["secrets", "__disabled__"],
-    queryFn: () => secretsApi.list(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
-    ...SECRETS_READ_QUERY_OPTIONS,
-  });
+  const secretsQuery = useQuery(companySecretsQueryOptions(selectedCompanyId));
 
-  const userDefinitionsQuery = useQuery({
-    queryKey: selectedCompanyId
-      ? queryKeys.secrets.userDefinitions(selectedCompanyId)
-      : ["user-secret-definitions", "__disabled__"],
-    queryFn: () => secretsApi.listUserSecretDefinitions(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
-    ...SECRETS_READ_QUERY_OPTIONS,
-  });
+  const userDefinitionsQuery = useQuery(userSecretDefinitionsWithCoverageQueryOptions(selectedCompanyId));
 
   const myUserSecretsQuery = useQuery({
     queryKey: selectedCompanyId
@@ -904,6 +892,7 @@ export function Secrets() {
     userDefinitionsQuery.isPending ||
     secretsView.kind === "reconnecting" ||
     userDefinitionsView.kind === "reconnecting";
+  usePageContentReady(!selectedCompanyId || !secretsListLoading);
 
   const secrets = secretsQuery.data ?? EMPTY_SECRETS;
   const userDefinitions = userDefinitionsQuery.data ?? EMPTY_USER_SECRET_DEFINITIONS;
@@ -2137,7 +2126,7 @@ export function Secrets() {
         perUser={row.kind === "user"}
         coverage={
           row.kind === "user" ? (
-            <CoverageInline companyId={selectedCompanyId!} definitionId={row.definition.id} compact />
+            <CoverageInline companyId={selectedCompanyId!} definitionId={row.definition.id} coverage={row.definition.coverage} compact />
           ) : undefined
         }
       />
@@ -2815,6 +2804,7 @@ export function Secrets() {
                   <UserSecretCoverageTab
                     companyId={selectedCompanyId}
                     definitionId={selectedDefinition.id}
+                    coverage={selectedDefinition.coverage}
                   />
                 </DetailSection>
                 <DetailSection title="Details">
@@ -4497,23 +4487,26 @@ function TextField({
 function CoverageInline({
   companyId,
   definitionId,
+  coverage,
   compact = false,
 }: {
   companyId: string;
   definitionId: string;
+  coverage?: UserSecretCoverageSummary;
   compact?: boolean;
 }) {
   const coverageQuery = useQuery({
     queryKey: queryKeys.secrets.userDefinitionCoverage(companyId, definitionId),
     queryFn: () => secretsApi.userSecretDefinitionCoverage(companyId, definitionId),
-    staleTime: 30_000,
+    enabled: coverage === undefined,
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
   const coverageView = useQueryView(coverageQuery);
-  const summary = coverageQuery.data;
-  if (coverageQuery.isPending || coverageView.kind === "reconnecting") {
+  const summary = coverage ?? coverageQuery.data;
+  if (!summary && (coverageQuery.isPending || coverageView.kind === "reconnecting")) {
     return compact ? null : <span className="text-muted-foreground">Loading…</span>;
   }
-  if (coverageView.kind === "error") return compact ? null : <span className="text-destructive">Coverage unavailable</span>;
+  if (!summary && coverageView.kind === "error") return compact ? null : <span className="text-destructive">Coverage unavailable</span>;
   if (compact) {
     if (!summary) return null;
     const total = summary.configuredCount + summary.missingCount + summary.inactiveCount;
@@ -4564,23 +4557,26 @@ function UserSecretDetailsTab({ definition }: { definition: UserSecretDefinition
 function UserSecretCoverageTab({
   companyId,
   definitionId,
+  coverage,
 }: {
   companyId: string;
   definitionId: string;
+  coverage?: UserSecretCoverageSummary;
 }) {
   const coverageQuery = useQuery({
     queryKey: queryKeys.secrets.userDefinitionCoverage(companyId, definitionId),
     queryFn: () => secretsApi.userSecretDefinitionCoverage(companyId, definitionId),
-    staleTime: 30_000,
+    enabled: coverage === undefined,
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
   const coverageView = useQueryView(coverageQuery);
-  if (coverageQuery.isPending || coverageView.kind === "reconnecting") {
+  const summary = coverage ?? coverageQuery.data;
+  if (!summary && (coverageQuery.isPending || coverageView.kind === "reconnecting")) {
     return <p className="text-sm text-muted-foreground">Loading…</p>;
   }
-  if (coverageView.kind === "error" || !coverageQuery.data) {
+  if (!summary || (coverage === undefined && coverageView.kind === "error")) {
     return <p className="text-sm text-muted-foreground">Member counts are unavailable right now.</p>;
   }
-  const summary: UserSecretCoverageSummary = coverageQuery.data;
   const total = summary.configuredCount + summary.missingCount + summary.inactiveCount;
   return (
     <div className="flex flex-col gap-1 text-sm">
