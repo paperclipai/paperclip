@@ -299,26 +299,29 @@ async function reconcileBundledPluginManifest(
   bundleManifestExists: (localPath: string) => boolean,
   verifiedManifest?: PaperclipPluginManifestV1,
   preservePackagePath = false,
-): Promise<"upgrade_pending" | undefined> {
+  autoApproveDistributionCapabilities = false,
+): Promise<"ok" | "upgrade_pending" | "failed"> {
   try {
     // Managed reinstalls take the install path instead; this branch means the
     // operator's uninstall must be retained, including its status.
-    if (install.distribution && existing.status === "uninstalled") return;
-    if (!verifiedManifest && !bundleManifestExists(install.localPath)) return;
+    if (install.distribution && existing.status === "uninstalled") return "ok";
+    if (!verifiedManifest && !bundleManifestExists(install.localPath)) return "ok";
     const bundleManifest = verifiedManifest ?? await deps.loader.loadManifest(install.localPath);
-    if (!bundleManifest) return;
+    if (!bundleManifest) return "ok";
     let requiresApproval = false;
     if (install.distribution) {
       assertDistributionManifestCapabilities(bundleManifest);
-      const approved = new Set(existing.manifestJson.capabilities ?? []);
-      requiresApproval = bundleManifest.capabilities.some((capability) => !approved.has(capability));
+      if (!autoApproveDistributionCapabilities) {
+        const approved = new Set(existing.manifestJson.capabilities ?? []);
+        requiresApproval = bundleManifest.capabilities.some((capability) => !approved.has(capability));
+      }
     }
     const rebindPackage = !preservePackagePath && install.distribution && existing.packagePath !== install.localPath && existing.status !== "uninstalled";
     const refreshDistribution = install.distribution && !isDeepStrictEqual(bundleManifest, existing.manifestJson);
     const refreshDescriptions = !install.distribution && !["uninstalled", "upgrade_pending"].includes(existing.status) &&
       !isDeepStrictEqual(pluginManifestJson(bundleManifest), pluginManifestJson(existing.manifestJson)) &&
       isDeepStrictEqual(withoutDisplayDescriptions(bundleManifest), withoutDisplayDescriptions(existing.manifestJson));
-    if (bundleManifest.version === existing.version && !rebindPackage && !requiresApproval && !refreshDistribution && !refreshDescriptions) return;
+    if (bundleManifest.version === existing.version && !rebindPackage && !requiresApproval && !refreshDistribution && !refreshDescriptions) return "ok";
     await deps.registry.update(existing.id, {
       version: bundleManifest.version,
       manifest: bundleManifest,
@@ -336,12 +339,13 @@ async function reconcileBundledPluginManifest(
       },
       "reconciled bundled plugin manifest to the shipped bundle version",
     );
-    if (requiresApproval) return "upgrade_pending";
+    return requiresApproval ? "upgrade_pending" : "ok";
   } catch (err) {
     deps.logger.error(
       { err, pluginKey: install.pluginKey },
       "Failed to reconcile bundled plugin manifest; continuing boot with the stored manifest",
     );
+    return "failed";
   }
 }
 
@@ -398,6 +402,40 @@ async function reenableErroredBundledPlugin(
 }
 
 /**
+ * Promote a control-plane-managed distribution plugin that an earlier release
+ * left in `upgrade_pending` back to `ready` once its manifest matches the
+ * digest-verified image bundle. Only called when
+ * `autoApproveDistributionCapabilities` is enabled and reconciliation succeeded;
+ * fail-safe like `reenableErroredBundledPlugin`.
+ */
+async function approvePendingDistributionPlugin(
+  existing: RegistryPluginRow,
+  install: ResolvedBundledPlugin,
+  deps: BundledPluginProvisionerDeps,
+): Promise<void> {
+  deps.logger.info(
+    {
+      pluginId: existing.id,
+      pluginKey: install.pluginKey,
+      version: install.distribution?.version ?? existing.version,
+    },
+    "managed distribution plugin is upgrade_pending; auto-approving to ready for this boot",
+  );
+  try {
+    await deps.registry.updateStatus(existing.id, { status: "ready", lastError: null });
+    deps.logger.info(
+      { pluginId: existing.id, pluginKey: install.pluginKey },
+      "managed distribution plugin promoted to ready; the startup loader will activate it",
+    );
+  } catch (err) {
+    deps.logger.error(
+      { err, pluginId: existing.id, pluginKey: install.pluginKey },
+      "Failed to auto-approve managed distribution plugin; continuing boot (degraded: plugin unavailable)",
+    );
+  }
+}
+
+/**
  * Ensure each resolved bundled plugin is installed and loaded.
  *
  * Same mechanism the kubernetes bundle has always used: in-process
@@ -410,10 +448,17 @@ async function reenableErroredBundledPlugin(
  *   operator-disabled plugin is not silently re-enabled on reboot. Before the
  *   skip, the persisted manifest is reconciled to the shipped bundle version
  *   (see `reconcileBundledPluginManifest`).
- * - The one exception is `error`, which the loader sets when an activation
- *   fails and which no automatic path ever clears. A bundled plugin in
- *   `error` is moved back to `ready` once per boot so `loadAll()` gets a
+ * - The one general exception is `error`, which the loader sets when an
+ *   activation fails and which no automatic path ever clears. A bundled plugin
+ *   in `error` is moved back to `ready` once per boot so `loadAll()` gets a
  *   fresh attempt (see `reenableErroredBundledPlugin`).
+ * - When `autoApproveDistributionCapabilities` is set (managed mode, where the
+ *   control plane selects digest-verified image distribution bundles and fresh
+ *   installs already activate them with their full manifest capabilities),
+ *   capability additions on a verified distribution bundle are auto-approved
+ *   and any previously stranded `upgrade_pending` distribution row is promoted
+ *   back to `ready` once reconciliation succeeds. Disabled plugins stay
+ *   disabled.
  * - A soft-uninstalled plugin is reinstalled only when
  *   `reinstallUninstalled` is set (managed mode, where the control plane
  *   owns provisioning). Self-hosted keeps the pre-refactor behavior of
@@ -422,7 +467,11 @@ async function reenableErroredBundledPlugin(
 export async function ensureBundledPlugins(
   installs: readonly ResolvedBundledPlugin[],
   deps: BundledPluginProvisionerDeps,
-  opts: { reinstallUninstalled: boolean; preservePackagePath?: boolean },
+  opts: {
+    reinstallUninstalled: boolean;
+    preservePackagePath?: boolean;
+    autoApproveDistributionCapabilities?: boolean;
+  },
 ): Promise<void> {
   const bundleManifestExists = deps.bundleManifestExists ?? defaultBundleManifestExists;
   for (const install of installs) {
@@ -444,10 +493,22 @@ export async function ensureBundledPlugins(
         // existing install, because the auto-install below skips a present
         // plugin. Distribution entries also replace a legacy/npm package path
         // before loadAll resolves the worker. Configuration and status stay put.
-        const reconciledStatus = await reconcileBundledPluginManifest(existing, install, deps, bundleManifestExists, verifiedManifest, opts.preservePackagePath);
-        if (reconciledStatus === "upgrade_pending") continue;
+        const reconciledStatus = await reconcileBundledPluginManifest(
+          existing,
+          install,
+          deps,
+          bundleManifestExists,
+          verifiedManifest,
+          opts.preservePackagePath,
+          opts.autoApproveDistributionCapabilities,
+        );
+        if (reconciledStatus === "upgrade_pending" || reconciledStatus === "failed") continue;
         if (existing.status === "error") {
           await reenableErroredBundledPlugin(existing, install, deps);
+          continue;
+        }
+        if (opts.autoApproveDistributionCapabilities && install.distribution && existing.status === "upgrade_pending") {
+          await approvePendingDistributionPlugin(existing, install, deps);
           continue;
         }
         deps.logger.info(

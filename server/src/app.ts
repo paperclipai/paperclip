@@ -1602,11 +1602,17 @@ export async function createApp(
   }).then(() => ensureBundledPlugins(
     bundledPluginInstalls,
     { registry: pluginRegistry, loader, lifecycle, logger },
-    // Managed mode reinstalls soft-uninstalled bundles (the control plane
-    // owns provisioning); self-hosted leaves an operator's uninstall alone.
-    // Disabled plugins never start automatically. Added distribution permissions
-    // still enter upgrade_pending so enabling them requires an operator decision.
-    { reinstallUninstalled: managedAutoInstallKeys !== null, preservePackagePath: managedAutoInstallKeys !== null },
+    // Managed mode reinstalls soft-uninstalled bundles and auto-approves
+    // capability changes on digest-verified distribution bundles selected by
+    // the control plane (matching fresh installs so existing managed stacks
+    // are not stranded in upgrade_pending); self-hosted leaves operator
+    // uninstalls and capability approvals alone. Disabled plugins never start
+    // automatically.
+    {
+      reinstallUninstalled: managedAutoInstallKeys !== null,
+      preservePackagePath: managedAutoInstallKeys !== null,
+      autoApproveDistributionCapabilities: managedAutoInstallKeys !== null,
+    },
   ));
   app.locals.bundledPluginManifestsReady = trackIdleWork(bundledPluginManifestsReady);
   const bundledPluginsStartup = bundledPluginManifestsReady
