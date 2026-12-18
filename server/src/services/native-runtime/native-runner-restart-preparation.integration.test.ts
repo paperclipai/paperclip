@@ -111,12 +111,12 @@ describeEmbeddedPostgres("native runner restart recovery: preparation", () => {
       if (mode === "cancelled task") {
         await fixture.db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, fixture.issueId));
       }
-      const claims = (await Promise.all(["successor-a", "successor-b"].map(runnerInstanceId =>
+      const claims = (await Promise.all(["successor-a", "successor-b"].map(name =>
         claimNativeRestartRecoveries({
           db: fixture.db,
-          runnerInstanceId,
           runIds: [fixture.runId],
-          controllerIdentity: { bootId: `next-${runnerInstanceId}`, pid: process.pid, processStartedAt: new Date() },
+          restartKind: "graceful",
+          controller: { bootId: `next-${name}`, pid: process.pid, processStartedAt: new Date() },
         }),
       ))).flat();
       const runnableClaims = claims.filter(claim => claim.kind === "bootstrap_incomplete");
