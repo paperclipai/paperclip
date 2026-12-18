@@ -20,8 +20,6 @@ export const providerAdmissionLanes = pgTable(
     laneKey: text("lane_key").notNull(),
     selectorJson: jsonb("selector_json").$type<{
       adapterType: string;
-      envName?: string;
-      envValue?: string;
     }>(),
     enabled: boolean("enabled").notNull().default(true),
     reserveBasisPoints: integer("reserve_basis_points").notNull().default(1_000),

@@ -61,19 +61,10 @@ export function providerAdmissionPaceIntervalMs(input: {
 export function providerAdmissionService(db: Db) {
   function matchesSelector(
     lane: typeof providerAdmissionLanes.$inferSelect,
-    agent: Pick<typeof agents.$inferSelect, "adapterType" | "adapterConfig">,
+    agent: Pick<typeof agents.$inferSelect, "adapterType">,
   ) {
     const selector = lane.selectorJson;
-    if (!selector || selector.adapterType !== agent.adapterType) return false;
-    if (!selector.envName) return true;
-    const raw = (agent.adapterConfig as Record<string, unknown> | null)?.env;
-    const env = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-    const configured = env[selector.envName];
-    const value =
-      configured && typeof configured === "object"
-        ? (configured as Record<string, unknown>).value
-        : configured;
-    return value === selector.envValue;
+    return selector?.adapterType === agent.adapterType;
   }
 
   async function reconcileReleasedReservations(
@@ -135,7 +126,7 @@ export function providerAdmissionService(db: Db) {
       let selectedLane = binding;
       if (!selectedLane) {
         const agent = await tx
-          .select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig })
+          .select({ adapterType: agents.adapterType })
           .from(agents)
           .where(eq(agents.id, run.agentId))
           .limit(1)

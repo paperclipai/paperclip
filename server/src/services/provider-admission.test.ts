@@ -133,8 +133,6 @@ const support = await getEmbeddedPostgresTestSupport();
           selectorJson: input?.selector
             ? {
                 adapterType: "codex_local",
-                envName: "CODEX_HOME",
-                envValue: "/home/egor/.codex",
               }
             : null,
           reserveBasisPoints: input?.reserveBasisPoints ?? 1_000,
@@ -281,7 +279,7 @@ const support = await getEmbeddedPostgresTestSupport();
       );
       await db
         .update(agents)
-        .set({ adapterType: "claude_local", adapterConfig: {} })
+        .set({ adapterType: "claude_local" })
         .where(eq(agents.id, agentId));
       const claudeRun = await createRun(companyId, agentId);
       expect(await providerAdmissionService(db).admitRun(claudeRun, now)).toEqual({

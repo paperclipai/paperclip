@@ -28,12 +28,8 @@ export const putProviderAdmissionLaneSchema = z
     selector: z
       .object({
         adapterType: z.string().trim().min(1).max(80),
-        envName: z.string().trim().min(1).max(120).optional(),
-        envValue: z.string().min(1).max(500).optional(),
       })
-      .refine((value) => Boolean(value.envName) === Boolean(value.envValue), {
-        message: "envName and envValue must be supplied together",
-      })
+      .strict()
       .nullable(),
     reserveBasisPoints: z.number().int().min(0).max(9_999),
     reservationBasisPoints: z.number().int().min(1).max(10_000),
@@ -49,6 +45,31 @@ export const putProviderAdmissionLaneSchema = z
       .nullable(),
   })
   .strict();
+
+export function providerAdmissionLaneResponse(
+  lane: typeof providerAdmissionLanes.$inferSelect,
+  agentIds: string[],
+) {
+  return {
+    id: lane.id,
+    laneKey: lane.laneKey,
+    selector: lane.selectorJson
+      ? { adapterType: lane.selectorJson.adapterType }
+      : null,
+    enabled: lane.enabled,
+    reserveBasisPoints: lane.reserveBasisPoints,
+    reservationBasisPoints: lane.reservationBasisPoints,
+    snapshotMaxAgeSeconds: lane.snapshotMaxAgeSeconds,
+    windowId: lane.windowId,
+    providerUsedBasisPoints: lane.providerUsedBasisPoints,
+    observedAt: lane.observedAt,
+    resetAt: lane.resetAt,
+    nextAdmissibleAt: lane.nextAdmissibleAt,
+    createdAt: lane.createdAt,
+    updatedAt: lane.updatedAt,
+    agentIds,
+  };
+}
 
 function assertCanManageProviderAdmission(req: Request) {
   if (
@@ -72,13 +93,23 @@ export function providerAdmissionRoutes(db: Db) {
         providerAdmissionBindings,
         eq(providerAdmissionBindings.laneId, providerAdmissionLanes.id),
       );
-    const lanes = new Map<string, Record<string, unknown> & { agentIds: string[] }>();
+    const lanes = new Map<
+      string,
+      {
+        lane: typeof providerAdmissionLanes.$inferSelect;
+        agentIds: string[];
+      }
+    >();
     for (const row of rows) {
-      const current = lanes.get(row.lane.id) ?? { ...row.lane, agentIds: [] };
+      const current = lanes.get(row.lane.id) ?? { lane: row.lane, agentIds: [] };
       if (row.agentId) current.agentIds.push(row.agentId);
       lanes.set(row.lane.id, current);
     }
-    res.json([...lanes.values()]);
+    res.json(
+      [...lanes.values()].map(({ lane, agentIds }) =>
+        providerAdmissionLaneResponse(lane, agentIds),
+      ),
+    );
   });
 
   router.put(
@@ -214,7 +245,7 @@ export function providerAdmissionRoutes(db: Db) {
         ...input.agentIds,
         ...dueAgents.map((agent) => agent.agentId),
       ]);
-      res.json({ ...updated, agentIds: input.agentIds });
+      res.json(providerAdmissionLaneResponse(updated, input.agentIds));
     },
   );
 
