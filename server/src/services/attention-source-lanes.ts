@@ -604,7 +604,7 @@ export async function loadCompanyAgents(readDb: Db, companyId: string) {
   }).from(agents).where(eq(agents.companyId, companyId));
 }
 
-async function loadCompanyPendingOrRevisionApprovals(readDb: Db, companyId: string, issueIds?: readonly string[]) {
+async function loadCompanyPendingOrRevisionApprovals(readDb: Db, companyId: string) {
   return readDb.select({
     issueId: issueApprovals.issueId, approvalId: approvals.id,
     status: approvals.status, createdAt: approvals.createdAt,
@@ -613,7 +613,6 @@ async function loadCompanyPendingOrRevisionApprovals(readDb: Db, companyId: stri
     .where(and(
       eq(approvals.companyId, companyId),
       sql`${approvals.status} IN ('pending', 'revision_requested')`,
-      issueIds ? inUuidArray(issueApprovals.issueId, [...issueIds]) : undefined,
     ))
     .orderBy(asc(approvals.createdAt), asc(approvals.id));
 }
@@ -635,12 +634,7 @@ async function loadReviewAndInteractionPreLane(
     return companyAgentsPromise;
   };
   const companyPendingOrRevisionApprovalsPromise = includeAllSources
-    ? fastBlockedRootsPromise.then(async (blocked) => {
-        if (blocked.length > 0) return loadCompanyPendingOrRevisionApprovals(readDb, companyId);
-        const reviews = await reviewsPromise;
-        if (reviews.length === 0) return [];
-        return loadCompanyPendingOrRevisionApprovals(readDb, companyId, reviews.map((row) => row.id));
-      })
+    ? loadCompanyPendingOrRevisionApprovals(readDb, companyId)
     : Promise.resolve([] as Array<{ issueId: string; approvalId: string; status: string; createdAt: Date }>);
   void companyPendingOrRevisionApprovalsPromise.catch(() => undefined);
   const interactionNeedsAgents = (rows: Awaited<ReturnType<typeof loadInteractionLane>>["feedInteractionRows"]) =>
