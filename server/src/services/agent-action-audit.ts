@@ -6,6 +6,7 @@ import { activityLog, heartbeatRuns, issueComments, issueDocuments, issues } fro
 import { createActivityDetailsRedactor } from "./activity-log.js";
 import { badRequest } from "../errors.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
+import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 
 export interface AgentActionAuditFilters {
   companyId: string;
@@ -104,9 +105,12 @@ export function agentActionAuditService(db: Db) {
       }).from(activityLog).leftJoin(heartbeatRuns, and(
         eq(heartbeatRuns.companyId, activityLog.companyId),
         eq(heartbeatRuns.id, activityLog.runId),
-      )).where(and(...conditions)).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(filters.limit + 1);
+      )).where(and(...conditions)).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(sqlPositiveIntLiteral(filters.limit + 1) as unknown as number);
 
       const page = rows.slice(0, filters.limit);
+      if (page.length === 0) {
+        return { items: [], nextCursor: null };
+      }
       const commentEntityIds = [...new Set(page
         .filter((row) => row.entityType === "issue_comment")
         .map((row) => row.entityId))];
@@ -116,37 +120,40 @@ export function agentActionAuditService(db: Db) {
       const documentEntityIds = [...new Set(page
         .filter((row) => row.entityType === "issue_document")
         .map((row) => row.entityId))];
-      const commentRows = commentEntityIds.length === 0 ? [] : await db.select({
-        id: issueComments.id, body: issueComments.body, issueId: issues.id, identifier: issues.identifier, title: issues.title,
-      }).from(issueComments).innerJoin(issues, and(
-        eq(issues.id, issueComments.issueId),
-        eq(issues.companyId, filters.companyId),
-        visibleIssueCondition(),
-      )).where(and(
-        eq(issueComments.companyId, filters.companyId),
-        inArray(issueComments.id, commentEntityIds),
-      ));
-      const issueRows = issueEntityIds.length === 0 ? [] : await db.select({
-        id: issues.id, identifier: issues.identifier, title: issues.title,
-      }).from(issues).where(and(
-        eq(issues.companyId, filters.companyId),
-        visibleIssueCondition(),
-        inArray(issues.id, issueEntityIds),
-      ));
-      const documentRows = documentEntityIds.length === 0 ? [] : await db.select({
-        id: issueDocuments.id, documentId: issueDocuments.documentId, key: issueDocuments.key,
-        issueId: issues.id, identifier: issues.identifier, title: issues.title,
-      }).from(issueDocuments).innerJoin(issues, and(
-        eq(issues.id, issueDocuments.issueId),
-        eq(issues.companyId, filters.companyId),
-        visibleIssueCondition(),
-      )).where(and(
-        eq(issueDocuments.companyId, filters.companyId),
-        or(
-          inArray(issueDocuments.id, documentEntityIds),
-          inArray(issueDocuments.documentId, documentEntityIds),
-        ),
-      ));
+      const [commentRows, issueRows, documentRows, redactDetails] = await Promise.all([
+        commentEntityIds.length === 0 ? Promise.resolve([]) : db.select({
+          id: issueComments.id, body: issueComments.body, issueId: issues.id, identifier: issues.identifier, title: issues.title,
+        }).from(issueComments).innerJoin(issues, and(
+          eq(issues.id, issueComments.issueId),
+          eq(issues.companyId, filters.companyId),
+          visibleIssueCondition(),
+        )).where(and(
+          eq(issueComments.companyId, filters.companyId),
+          inArray(issueComments.id, commentEntityIds),
+        )),
+        issueEntityIds.length === 0 ? Promise.resolve([]) : db.select({
+          id: issues.id, identifier: issues.identifier, title: issues.title,
+        }).from(issues).where(and(
+          eq(issues.companyId, filters.companyId),
+          visibleIssueCondition(),
+          inArray(issues.id, issueEntityIds),
+        )),
+        documentEntityIds.length === 0 ? Promise.resolve([]) : db.select({
+          id: issueDocuments.id, documentId: issueDocuments.documentId, key: issueDocuments.key,
+          issueId: issues.id, identifier: issues.identifier, title: issues.title,
+        }).from(issueDocuments).innerJoin(issues, and(
+          eq(issues.id, issueDocuments.issueId),
+          eq(issues.companyId, filters.companyId),
+          visibleIssueCondition(),
+        )).where(and(
+          eq(issueDocuments.companyId, filters.companyId),
+          or(
+            inArray(issueDocuments.id, documentEntityIds),
+            inArray(issueDocuments.documentId, documentEntityIds),
+          ),
+        )),
+        createActivityDetailsRedactor(db),
+      ]);
 
       const comments = new Map(commentRows.map((row) => [row.id, row]));
       const issueMap = new Map(issueRows.map((row) => [row.id, row]));
@@ -156,7 +163,6 @@ export function agentActionAuditService(db: Db) {
         documents.set(row.documentId, row);
       }
 
-      const redactDetails = await createActivityDetailsRedactor(db);
       const items = page.map((row) => {
         const comment = row.entityType === "issue_comment" ? comments.get(row.entityId) : undefined;
         const issue = row.entityType === "issue" ? issueMap.get(row.entityId) : undefined;
