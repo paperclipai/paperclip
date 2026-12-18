@@ -1,0 +1,341 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AttentionSummary } from "@paperclipai/shared";
+import {
+  idleWorkSnapshot,
+  startTaskDrain,
+  stopTaskDrain,
+} from "../services/task-admission.js";
+import {
+  DEFAULT_ATTENTION_SUMMARY_CACHE_TTL_MS,
+  DEFAULT_ATTENTION_SUMMARY_SWR_ERROR_BACKOFF_MS,
+  DEFAULT_ATTENTION_SUMMARY_SWR_WINDOW_MS,
+  invalidateAttentionSummaryCache,
+  readAttentionSummaryWithSwr,
+} from "../services/attention-summary-cache.js";
+
+function makeSummary(totalCount: number, nextSnoozeAt: string | null = null): AttentionSummary {
+  return {
+    companyId: "company-test",
+    generatedAt: "2026-12-01T00:00:00.000Z",
+    totalCount,
+    deskBadgeCount: totalCount,
+    countsBySourceKind: {
+      approval: totalCount,
+      decision: 0,
+      issue_thread_interaction: 0,
+      join_request: 0,
+      recovery_action: 0,
+      productivity_review: 0,
+      blocker_attention: 0,
+      review: 0,
+      failed_run: 0,
+      budget_alert: 0,
+      agent_error_alert: 0,
+    },
+    viewCounts: {
+      mine: totalCount,
+      company: 0,
+      unassigned: 0,
+      all: totalCount,
+      archived: 0,
+    },
+    nextSnoozeAt,
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe("attention summary SWR cache", () => {
+  afterEach(() => {
+    stopTaskDrain();
+  });
+
+  it("returns cached summary immediately on same-generation stale hit and runs one trackIdleWork refresh", async () => {
+    const fakeDb = {};
+    const companyId = "company-swr-1";
+    let nowMs = 1_000_000;
+    let loadCount = 0;
+    const bgGate = deferred<AttentionSummary>();
+
+    const loadCold = vi.fn(async ({ background }: { background: boolean }) => {
+      loadCount += 1;
+      if (loadCount === 1) {
+        expect(background).toBe(false);
+        return makeSummary(2);
+      }
+      expect(background).toBe(true);
+      return bgGate.promise;
+    });
+
+    const first = await readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs,
+      loadColdSummary: loadCold,
+    });
+    expect(first.totalCount).toBe(2);
+    expect(loadCount).toBe(1);
+
+    nowMs += DEFAULT_ATTENTION_SUMMARY_CACHE_TTL_MS + 1;
+    const beforeIdle = idleWorkSnapshot();
+
+    const staleHit1 = await readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs,
+      loadColdSummary: loadCold,
+    });
+    const staleHit2 = await readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs + 100,
+      loadColdSummary: loadCold,
+    });
+
+    expect(staleHit1.totalCount).toBe(2);
+    expect(staleHit2.totalCount).toBe(2);
+    expect(loadCount).toBe(2);
+    expect(idleWorkSnapshot().active).toBe(beforeIdle.active + 1);
+
+    bgGate.resolve(makeSummary(5));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(idleWorkSnapshot().active).toBe(beforeIdle.active);
+
+    const refreshed = await readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs + 200,
+      loadColdSummary: loadCold,
+    });
+    expect(refreshed.totalCount).toBe(5);
+    expect(loadCount).toBe(2);
+  });
+
+  it("suppresses background refresh when isIdleTaskDrainActive is true", async () => {
+    const fakeDb = {};
+    const companyId = "company-swr-drain";
+    let nowMs = 2_000_000;
+    const loadCold = vi.fn(async () => makeSummary(3));
+
+    await readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs,
+      loadColdSummary: loadCold,
+    });
+    expect(loadCold).toHaveBeenCalledTimes(1);
+
+    startTaskDrain({ ttlMs: 60_000, purpose: "idle" });
+    nowMs += DEFAULT_ATTENTION_SUMMARY_CACHE_TTL_MS + 500;
+
+    const drainedHit = await readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs,
+      loadColdSummary: loadCold,
+    });
+    expect(drainedHit.totalCount).toBe(3);
+    expect(loadCold).toHaveBeenCalledTimes(1);
+  });
+
+  it("applies error backoff after a failed background refresh without unhandled rejections", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const fakeDb = {};
+      const companyId = "company-swr-backoff";
+      let nowMs = 3_000_000;
+      let calls = 0;
+
+      const loadCold = vi.fn(async () => {
+        calls += 1;
+        if (calls === 1) return makeSummary(1);
+        if (calls === 2) throw new Error("transient db timeout");
+        return makeSummary(4);
+      });
+
+      await readAttentionSummaryWithSwr({
+        db: fakeDb,
+        companyId,
+        options: { userId: "user-1" },
+        now: () => nowMs,
+        loadColdSummary: loadCold,
+      });
+
+      nowMs += DEFAULT_ATTENTION_SUMMARY_CACHE_TTL_MS + 1;
+      const stale1 = await readAttentionSummaryWithSwr({
+        db: fakeDb,
+        companyId,
+        options: { userId: "user-1" },
+        now: () => nowMs,
+        loadColdSummary: loadCold,
+      });
+      expect(stale1.totalCount).toBe(1);
+      expect(calls).toBe(2);
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+
+      nowMs += DEFAULT_ATTENTION_SUMMARY_SWR_ERROR_BACKOFF_MS - 1_000;
+      const duringBackoff = await readAttentionSummaryWithSwr({
+        db: fakeDb,
+        companyId,
+        options: { userId: "user-1" },
+        now: () => nowMs,
+        loadColdSummary: loadCold,
+      });
+      expect(duringBackoff.totalCount).toBe(1);
+      expect(calls).toBe(2);
+
+      nowMs += 1_500;
+      const afterBackoff = await readAttentionSummaryWithSwr({
+        db: fakeDb,
+        companyId,
+        options: { userId: "user-1" },
+        now: () => nowMs,
+        loadColdSummary: loadCold,
+      });
+      expect(afterBackoff.totalCount).toBe(1);
+      expect(calls).toBe(3);
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const updated = await readAttentionSummaryWithSwr({
+        db: fakeDb,
+        companyId,
+        options: { userId: "user-1" },
+        now: () => nowMs + 100,
+        loadColdSummary: loadCold,
+      });
+      expect(updated.totalCount).toBe(4);
+      expect(calls).toBe(3);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("bypasses SWR immediately on invalidation and discards older-generation background writes", async () => {
+    const fakeDb = {};
+    const companyId = "company-swr-invalidation";
+    let nowMs = 4_000_000;
+    let calls = 0;
+    const bgGate = deferred<AttentionSummary>();
+
+    const loadCold = vi.fn(async ({ background }: { background: boolean }) => {
+      calls += 1;
+      if (calls === 1) return makeSummary(1);
+      if (calls === 2) {
+        expect(background).toBe(true);
+        return bgGate.promise;
+      }
+      expect(background).toBe(false);
+      return makeSummary(9);
+    });
+
+    await readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs,
+      loadColdSummary: loadCold,
+    });
+
+    nowMs += DEFAULT_ATTENTION_SUMMARY_CACHE_TTL_MS + 1;
+    const staleHit = await readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs,
+      loadColdSummary: loadCold,
+    });
+    expect(staleHit.totalCount).toBe(1);
+    expect(calls).toBe(2);
+
+    invalidateAttentionSummaryCache(fakeDb, companyId);
+
+    const postMutation = await readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs,
+      loadColdSummary: loadCold,
+    });
+    expect(postMutation.totalCount).toBe(9);
+    expect(calls).toBe(3);
+
+    bgGate.resolve(makeSummary(1));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const stillFresh = await readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs + 100,
+      loadColdSummary: loadCold,
+    });
+    expect(stillFresh.totalCount).toBe(9);
+    expect(calls).toBe(3);
+  });
+
+  it("bypasses SWR after staleUntilMs or nextSnoozeAt expires", async () => {
+    const fakeDb = {};
+    const companyId = "company-swr-expiry";
+    let nowMs = 5_000_000;
+    let calls = 0;
+
+    const loadCold = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) return makeSummary(1, new Date(nowMs + 10_000).toISOString());
+      if (calls === 2) return makeSummary(2, null);
+      return makeSummary(3, null);
+    });
+
+    const first = await readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs,
+      loadColdSummary: loadCold,
+    });
+    expect(first.totalCount).toBe(1);
+
+    nowMs += 10_001;
+    const afterSnooze = await readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs,
+      loadColdSummary: loadCold,
+    });
+    expect(afterSnooze.totalCount).toBe(2);
+    expect(calls).toBe(2);
+
+    nowMs += DEFAULT_ATTENTION_SUMMARY_CACHE_TTL_MS + DEFAULT_ATTENTION_SUMMARY_SWR_WINDOW_MS + 1;
+    const afterStaleWindow = await readAttentionSummaryWithSwr({
+      db: fakeDb,
+      companyId,
+      options: { userId: "user-1" },
+      now: () => nowMs,
+      loadColdSummary: loadCold,
+    });
+    expect(afterStaleWindow.totalCount).toBe(3);
+    expect(calls).toBe(3);
+  });
+});

@@ -618,4 +618,136 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       { loadActiveChatEndpoints: true, loadReviewFacts: false },
     );
   });
+
+  it("overlaps company agents and pending/revision approvals before reviews and blocked roots settle", async () => {
+    const idleChatGate = deferred<readonly string[]>();
+    const blockedGate = deferred<Array<Record<string, unknown>>>();
+    const interactionsGate = deferred<Array<Record<string, unknown>>>();
+    const recoveryGate = deferred<Array<Record<string, unknown>>>();
+    let agentsQueryStarted = false;
+    let approvalsQueryStarted = false;
+
+    mocks.loadIdleExternalChatIssueIds.mockReturnValue(idleChatGate.promise);
+    mocks.loadBlockedAttentionRootsFast.mockReturnValue(blockedGate.promise);
+
+    const readDb = {
+      select: (fields?: Record<string, unknown>) => {
+        let promise: Promise<unknown[]> = Promise.resolve([]);
+        if (fields && "isDashboardIssue" in fields) {
+          promise = interactionsGate.promise;
+        } else if (fields && "sourceIssueId" in fields) {
+          promise = recoveryGate.promise;
+        } else if (fields && "reportsTo" in fields) {
+          agentsQueryStarted = true;
+        } else if (fields && "approvalId" in fields && "issueId" in fields && "status" in fields) {
+          approvalsQueryStarted = true;
+        }
+        const builder: Record<string, unknown> = {
+          from: () => builder,
+          innerJoin: () => builder,
+          leftJoin: () => builder,
+          where: () => builder,
+          orderBy: () => builder,
+          limit: () => builder,
+          then: promise.then.bind(promise),
+          catch: promise.catch.bind(promise),
+          finally: promise.finally.bind(promise),
+        };
+        return builder;
+      },
+      selectDistinct: () => createFakeReadDb().selectDistinct(),
+    } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+
+    const runPromise = loadAttentionSourceLanes({
+      readDb,
+      companyId: "company-1",
+      readCondition: sql`true`,
+      dismissals: new Map(),
+      timing: createAttentionReadTiming(),
+      summaryOnly: true,
+      countsOnly: true,
+      includeQueues: false,
+      includeApprovals: true,
+      includeAllSources: true,
+      includeJoins: true,
+      openDecisionLimit: 50,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(agentsQueryStarted).toBe(true);
+    expect(approvalsQueryStarted).toBe(true);
+
+    idleChatGate.resolve([]);
+    blockedGate.resolve([]);
+    interactionsGate.resolve([]);
+    recoveryGate.resolve([]);
+    await runPromise;
+  });
+
+  it("bounds overlapping readDb statements to ATTENTION_READ_CONCURRENCY", async () => {
+    const { ATTENTION_READ_CONCURRENCY, createStatementLimitedDb } = await import(
+      "../services/attention-summary-enrichment.js"
+    );
+    let activeStatements = 0;
+    let maxActiveStatements = 0;
+    let totalStatements = 0;
+
+    const baseSession = {
+      prepareQuery: () => ({
+        execute: async () => {
+          totalStatements += 1;
+          activeStatements += 1;
+          maxActiveStatements = Math.max(maxActiveStatements, activeStatements);
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          activeStatements -= 1;
+          return [];
+        },
+      }),
+    };
+
+    const makeBuilder = (session: typeof baseSession) => {
+      const exec = () => session.prepareQuery().execute();
+      const builder: Record<string, unknown> = {
+        from: () => builder,
+        innerJoin: () => builder,
+        leftJoin: () => builder,
+        where: () => builder,
+        orderBy: () => builder,
+        limit: () => builder,
+        then: (onFulfilled?: (v: unknown) => unknown, onRejected?: (e: unknown) => unknown) =>
+          exec().then(onFulfilled, onRejected),
+      };
+      return builder;
+    };
+
+    const rawDb = {
+      session: baseSession,
+      select: function (this: { session: typeof baseSession }) {
+        return makeBuilder(this.session);
+      },
+      selectDistinct: function (this: { session: typeof baseSession }) {
+        return makeBuilder(this.session);
+      },
+    } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+
+    const limitedDb = createStatementLimitedDb(rawDb, ATTENTION_READ_CONCURRENCY);
+    await loadAttentionSourceLanes({
+      readDb: limitedDb,
+      companyId: "company-1",
+      readCondition: sql`true`,
+      dismissals: new Map(),
+      timing: createAttentionReadTiming(),
+      summaryOnly: true,
+      countsOnly: true,
+      includeQueues: false,
+      includeApprovals: true,
+      includeAllSources: true,
+      includeJoins: true,
+      openDecisionLimit: 50,
+    });
+
+    expect(totalStatements).toBeGreaterThan(ATTENTION_READ_CONCURRENCY);
+    expect(maxActiveStatements).toBeLessThanOrEqual(ATTENTION_READ_CONCURRENCY);
+  });
 });
