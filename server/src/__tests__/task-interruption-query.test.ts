@@ -652,6 +652,25 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     for (const n of [6, 8]) expect(result.get(input[n]!.id)?.responsibility).toBe("user");
   });
 
+  it("does not report a cancelled blocker-stall recovery run as a failed attempt", async () => {
+    const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Blocker stall resolved", issuePrefix: `B${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "process" });
+    const [issue] = await db.insert(issues).values({ companyId, title: "Blocker resolved", status: "in_progress",
+      assigneeAgentId: agentId }).returning();
+    // A blocker-stall system recovery run whose stall no longer exists when its
+    // queued wake reached admission is cancelled, not failed.
+    await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: issue!.id,
+      status: "cancelled", runtimeMode: "native", errorCode: "blocker_stall_no_longer_current",
+      error: "The dependency stall no longer exists when its queued wake reached admission.",
+      finishedAt: new Date(), startedAt: new Date(Date.now() - 60_000),
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+    captureTaskInterruptionFailure.mockClear();
+    const presentation = await taskInterruptionPresentation(db, issue!);
+    expect(presentation).toMatchObject({ state: "working", canRetry: false, responsibility: "system" });
+    expect(captureTaskInterruptionFailure).not.toHaveBeenCalled();
+  });
+
   it("reports a retained failure once at its state change, not on every later process's read", async () => {
     const companyId = randomUUID(), agentId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Retained failures", issuePrefix: `R${companyId.slice(0, 7)}` });

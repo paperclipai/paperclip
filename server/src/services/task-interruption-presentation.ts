@@ -358,6 +358,12 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       && now - waiting.queuedAt >= WAITING_CONTINUATION_MOVE_FORWARD_MS)
     return { ...base, state: "working", canRetry: true, retryAction: "move_forward" };
   if (["running", "queued"].includes(run.status)) return { ...base, state: "working" };
+  // A blocker-stall system recovery run whose stall resolved before its queued
+  // wake reached admission is cancelled, not failed: the dependency no longer
+  // exists and the task continues through normal dispatch. Do not present it
+  // as a failed attempt or report it as a task-interruption failure.
+  if (run.status === "cancelled" && run.errorCode === "blocker_stall_no_longer_current")
+    return { ...base, state: "working", canRetry: false };
   // Paperclip is continuing the task by itself: no failed attempt and no Retry.
   if (input.freshContinuation?.state === "continuing") {
     const pendingSince = input.freshContinuation.pendingSince;
