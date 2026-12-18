@@ -155,6 +155,23 @@ describe("git workspace sync", () => {
     expect(ignoredArgs).toEqual(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]);
   });
 
+  it("reports a git command timeout in the rejection message without changing the error fields", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-git-timeout-message-"));
+    cleanupDirs.push(rootDir);
+    const repo = await createRepo(rootDir);
+
+    const error = await runLocalGit(repo, ["-c", "alias.slow=!sleep 2", "slow"], { timeout: 100 })
+      .catch((error: unknown) => error);
+    expect(error).toBeInstanceOf(Error);
+    const failure = error as Error & { code?: unknown; killed?: boolean; signal?: string | null; stderr?: string; cmd?: string };
+    expect(failure.message.startsWith("Command timed out after 100 ms (signal SIGTERM): git -C")).toBe(true);
+    expect(failure.message.startsWith(`Command timed out after 100 ms (signal SIGTERM): git -C ${repo} -c alias.slow=!sleep 2 slow\n`)).toBe(true);
+    expect(failure.killed).toBe(true);
+    expect(failure.signal).toBe("SIGTERM");
+    expect(failure.stderr).toBe("");
+    expect(failure.cmd).toBe(`git -C ${repo} -c alias.slow=!sleep 2 slow`);
+  });
+
   it("snapshots a generated directory with more than 1 MiB of filenames", async () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-git-large-untracked-"));
     cleanupDirs.push(rootDir);
