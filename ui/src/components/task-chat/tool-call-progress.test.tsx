@@ -5,7 +5,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mcpAppsApi } from "@/api/mcpApps";
-import { ToolCallProgressProvider, useToolCallProgress } from "./tool-call-progress";
+import { directAppToolName } from "@paperclipai/shared";
+import { rowShowsTool, ToolCallProgressProvider, useToolCallProgress } from "./tool-call-progress";
 import type { TaskChatToolItem } from "./task-chat-model";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -13,6 +14,14 @@ import type { TaskChatToolItem } from "./task-chat-model";
 vi.mock("@/context/LiveUpdatesProvider", () => ({
   useCompanyLiveEvent: vi.fn(),
 }));
+
+it("matches live and saved progress to a direct app revision by its stable name", () => {
+  const entry = { nativeToolName: "app_linear_1234567890ab", toolName: "mcp.linear-1234abcd:list-issues" };
+  const name = directAppToolName(entry.nativeToolName, "a".repeat(64));
+  const row = { name, rawName: "mcp__paperclip__" + name };
+  expect(rowShowsTool(row, entry)).toBe(true);
+  expect(rowShowsTool(row, { ...entry, nativeToolName: "app_linear_1234567890ac" })).toBe(false);
+});
 
 let container: HTMLDivElement;
 let root: Root;

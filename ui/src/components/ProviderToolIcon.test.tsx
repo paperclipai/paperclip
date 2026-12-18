@@ -5,7 +5,8 @@ import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toolsApi } from "@/api/tools";
 import { queryKeys } from "@/lib/queryKeys";
-import { ProviderToolIconsProvider, useProviderToolIcons } from "./ProviderToolIcon";
+import { directAppToolName } from "@paperclipai/shared";
+import { providerToolIconLookup, ProviderToolIconsProvider, useProviderToolIcons } from "./ProviderToolIcon";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
@@ -19,6 +20,18 @@ function IconConsumer({ toolName }: { toolName: string }) {
   const icons = useProviderToolIcons(toolName);
   return <div data-testid="icon-src">{icons?.[0]?.src ?? "none"}</div>;
 }
+
+it("finds provider icons for legacy names and each live operation revision", () => {
+  const nativeToolName = "app_long_application_key_action_name_with_a_long_suffix_1234567890ab";
+  const icons = [{ src: "https://cdn.example.com/linear.png" }];
+  const lookup = providerToolIconLookup([{ gatewayToolName: "mcp.linear-1234abcd:list-issues", nativeToolName, icons }]);
+  expect(lookup(nativeToolName)).toEqual(icons);
+  for (const revision of ["a", "b"]) {
+    const name = directAppToolName(nativeToolName, revision.repeat(64));
+    expect(name.length).toBeLessThanOrEqual(64);
+    expect(lookup("mcp__paperclip__" + name)).toEqual(icons);
+  }
+});
 
 describe("ProviderToolIconsProvider", () => {
   let host: HTMLDivElement;

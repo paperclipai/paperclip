@@ -1,3 +1,4 @@
+import { LIVE_APP_CONTRACT, needsLegacyGateway } from "./app-tool-contract.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import {
@@ -254,6 +255,26 @@ function previousRun(overrides: Record<string, unknown> = {}) {
 }
 
 describe("capability-gated connection tool refresh", () => {
+  it("refreshes live declarations without reinterpreting old sessions in either direction", () => {
+    const current = execution(currentRunId);
+    const prior = execution(previousRunId);
+    expect(needsLegacyGateway(prior)).toBe(true);
+    for (const run of [prior, current]) {
+      run.runtimeContext.mcp.assignmentSetId = LIVE_APP_CONTRACT;
+      run.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(run.runtimeContext);
+      expect(needsLegacyGateway(run)).toBe(false);
+    }
+    const live = previousRun({
+      nativeExecutionInput: prior,
+      nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("local", "codex", { liveApps: true }),
+    });
+    const args = { previousRun: live, currentExecution: current, toolRefreshOnResume: true };
+    expect(rebindNativeSessionCheckpoint(args)?.sessionId).toBe("provider-thread-123");
+    expect(rebindNativeSessionCheckpoint({ ...args, toolRefreshOnResume: false })).toBeNull();
+    expect(rebindNativeSessionCheckpoint({ ...args, previousRun: previousRun() })).toBeNull();
+    expect(rebindNativeSessionCheckpoint({ ...args, currentExecution: execution(currentRunId) })).toBeNull();
+  });
+
   it("retains the exact provider session for an MCP-only change when the harness supports it", () => {
     const current = execution(currentRunId);
     current.runtimeContext.mcp.digest = "b".repeat(64);
@@ -1612,25 +1633,24 @@ const recoveryFakeCodex = resolve(
         ),
         previousDriverSessionId: checkpoint.sessionId,
       });
-      const [epoch] = await readdir(join(root, "authority-epochs"));
+      // A replacement must retire the whole authority, including prior epochs.
+      expect(await readdir(root)).not.toContain("authority-epochs");
+      const [continuityArchive] = await readdir(join(root, "continuity-breaks"));
+      const retired = join(root, "continuity-breaks", continuityArchive!);
+      const [epoch] = await readdir(join(retired, "authority-epochs"));
       const digest = (value: Buffer) =>
         createHash("sha256").update(value).digest("hex");
       expect(
         digest(
           await readFile(
-            join(root, "authority-epochs", epoch!, "runner-state.json"),
+            join(retired, "authority-epochs", epoch!, "runner-state.json"),
           ),
         ),
       ).toBe(digest(damagedRunnerBytes));
-      const [continuityArchive] = await readdir(
-        join(root, "continuity-breaks"),
-      );
       const archivedProvider = JSON.parse(
         await readFile(
           join(
-            root,
-            "continuity-breaks",
-            continuityArchive!,
+            retired,
             "runner",
             "codex-provider-state.json",
           ),

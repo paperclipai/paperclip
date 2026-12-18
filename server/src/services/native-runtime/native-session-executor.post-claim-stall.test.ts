@@ -28,7 +28,8 @@ vi.mock("../../vendor/paperclip-runner/index.js", async (importOriginal) => {
   };
 });
 
-vi.mock("./assigned-mcp-tools.js", () => ({
+vi.mock("./assigned-mcp-tools.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./assigned-mcp-tools.js")>(),
   getAssignedMcpGateway: () => ({}),
   createAssignedMcpTools: vi.fn(async () => ({
     tools: [],

@@ -588,6 +588,7 @@ async function loadAssignedCatalog(input: {
 export interface AssignedMcpTools {
   readonly directToolNames?: readonly string[];
   readonly catalogDigest?: string;
+  readonly reservedDefinitions?: readonly ToolDefinition[];
   deferDirectTools?(): void;
   prepareDirectTools?(reserved: readonly ToolDefinition[]): Promise<void>;
   isReadOnlyCall?(call: { tool: string; arguments: unknown }): Promise<boolean>;
