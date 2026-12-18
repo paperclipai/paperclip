@@ -6,6 +6,7 @@ import {
   agents,
   companies,
   createDb,
+  type Db,
   heartbeatRuns,
   providerAdmissionBindings,
   providerAdmissionLanes,
@@ -342,6 +343,121 @@ const support = await getEmbeddedPostgresTestSupport();
         .where(eq(heartbeatRuns.id, running.id));
       expect(await service.nextQueuedAdmissionAt()).toBeLessThanOrEqual(now.getTime());
       expect(queued.status).toBe("queued");
+    });
+
+    /** covers: AC-3 (spec: SOL-23440 design-note §2/§5) */
+    it("AC-3: serializes two claimants with failed-claim release", async () => {
+      const { companyId, agentId, lane, now } = await seedLane({
+        providerUsedBasisPoints: 8_800,
+      });
+      const service = providerAdmissionService(db);
+      const run = await createRun(companyId, agentId);
+      expect(await service.admitRun(run, now)).toEqual({ outcome: "reserved" });
+      expect(await service.admitRun(run, now)).toEqual({ outcome: "already_reserved" });
+
+      // The first claimant fails after the second has observed the existing
+      // reservation. The second must revalidate instead of starting bare.
+      await service.releaseRun(run.id, now);
+      const claimedAfterRelease = await db.transaction(async (tx) => {
+        const claimDb = tx as unknown as Db;
+        if (!await service.confirmRunReservationForClaim(claimDb, run.id)) return null;
+        return claimDb.update(heartbeatRuns).set({ status: "running" })
+          .where(eq(heartbeatRuns.id, run.id)).returning()
+          .then((rows) => rows[0] ?? null);
+      });
+      expect(claimedAfterRelease).toBeNull();
+
+      // Re-admission gives the queued run a fresh reservation. Hold the claim's
+      // run lock while a failed claimant tries to release it: release must wait,
+      // observe running, and preserve both reservation and pacing.
+      expect(await service.admitRun(run, now)).toEqual({ outcome: "reserved" });
+      let continueClaim!: () => void;
+      let claimLocked!: () => void;
+      const claimGate = new Promise<void>((resolve) => { continueClaim = resolve; });
+      const claimLockedPromise = new Promise<void>((resolve) => { claimLocked = resolve; });
+      const claimPromise = db.transaction(async (tx) => {
+        const claimDb = tx as unknown as Db;
+        expect(await service.confirmRunReservationForClaim(claimDb, run.id)).toBe(true);
+        claimLocked();
+        await claimGate;
+        return claimDb.update(heartbeatRuns).set({ status: "running" })
+          .where(eq(heartbeatRuns.id, run.id)).returning()
+          .then((rows) => rows[0] ?? null);
+      });
+      await claimLockedPromise;
+      const concurrentRelease = service.releaseRun(run.id, now);
+      continueClaim();
+      expect(await claimPromise).toMatchObject({ status: "running" });
+      await concurrentRelease;
+
+      expect(
+        await db.select({ status: providerAdmissionReservations.status })
+          .from(providerAdmissionReservations)
+          .where(eq(providerAdmissionReservations.runId, run.id)),
+      ).toEqual([{ status: "reserved" }]);
+      expect(
+        await db.select({ nextAdmissibleAt: providerAdmissionLanes.nextAdmissibleAt })
+          .from(providerAdmissionLanes)
+          .where(eq(providerAdmissionLanes.id, lane.id)),
+      ).toEqual([{ nextAdmissibleAt: expect.any(Date) }]);
+    });
+
+    /** covers: AC-3 (spec: SOL-23440 design-note §2/§5) */
+    it("AC-3: admission and release use one deadlock-free lock order", async () => {
+      const { companyId, agentId, lane, now } = await seedLane({
+        providerUsedBasisPoints: 8_800,
+      });
+      const service = providerAdmissionService(db);
+      const run = await createRun(companyId, agentId);
+      expect(await service.admitRun(run, now)).toEqual({ outcome: "reserved" });
+
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("provider lock-order replay timed out")), 5_000);
+      });
+      await expect(Promise.race([
+        Promise.all([service.admitRun(run, now), service.releaseRun(run.id, now)]),
+        timeout,
+      ])).resolves.toBeDefined();
+      if (timer) clearTimeout(timer);
+
+      const [reservation] = await db
+        .select({ status: providerAdmissionReservations.status })
+        .from(providerAdmissionReservations)
+        .where(eq(providerAdmissionReservations.runId, run.id));
+      const [laneState] = await db
+        .select({ nextAdmissibleAt: providerAdmissionLanes.nextAdmissibleAt })
+        .from(providerAdmissionLanes)
+        .where(eq(providerAdmissionLanes.id, lane.id));
+      expect(
+        reservation.status === "reserved"
+          ? laneState.nextAdmissibleAt instanceof Date
+          : laneState.nextAdmissibleAt === null,
+      ).toBe(true);
+    });
+
+    /** covers: AC-3 (spec: SOL-23440 design-note §2/§5) */
+    it("AC-3: ignores paused-agent deadlines until resume", async () => {
+      const { companyId, agentId, lane, now } = await seedLane({
+        providerUsedBasisPoints: 8_800,
+      });
+      const service = providerAdmissionService(db);
+      await createRun(companyId, agentId);
+      await db.update(providerAdmissionLanes)
+        .set({ enabled: false })
+        .where(ne(providerAdmissionLanes.id, lane.id));
+      await db.update(providerAdmissionLanes)
+        .set({ nextAdmissibleAt: new Date(now.getTime() - 1_000) })
+        .where(eq(providerAdmissionLanes.id, lane.id));
+      await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+
+      expect(await service.listDueAgentIds(now, { includeUnscheduled: false })).toEqual([]);
+      expect(await service.nextQueuedAdmissionAt()).toBeNull();
+
+      await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
+      expect(await service.listDueAgentIds(now, { includeUnscheduled: false }))
+        .toEqual([{ agentId }]);
+      expect(await service.nextQueuedAdmissionAt()).toBeLessThanOrEqual(now.getTime());
     });
 
     /** covers: AC-5 (spec: SOL-23440 design-note §1/§5) */

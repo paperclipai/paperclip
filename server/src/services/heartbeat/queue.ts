@@ -1532,6 +1532,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       run,
       claimedAt,
     );
+    if (providerAdmissionDecision.outcome === "stale") return null;
     if (providerAdmissionDecision.outcome === "deferred") {
       await db.transaction(async (tx) => {
         const [current] = await tx
@@ -1567,6 +1568,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       });
       return null;
     }
+    const providerReservationRequired =
+      providerAdmissionDecision.outcome === "reserved" ||
+      providerAdmissionDecision.outcome === "already_reserved";
     let hadPredecessorExecutionRun = false;
     // All ordinary and comment claims use the same company-scoped issue
     // lock. A batch may claim several runs before executeRun tracks any owner.
@@ -1828,6 +1832,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 adapterDispatch: { adapterType: agent.adapterType },
               });
               if (authoritativeIds.length === 0) {
+                if (
+                  providerReservationRequired &&
+                  !(await providerAdmission.confirmRunReservationForClaim(
+                    tx as unknown as Db,
+                    lockedRun.id,
+                  ))
+                ) return { kind: "stale" as const, run: null };
                 await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
                   await Promise.all([
                     assertNoExternalOverlap(tx, run.companyId, run.agentId),
@@ -1916,6 +1927,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 };
               }
 
+              if (
+                providerReservationRequired &&
+                !(await providerAdmission.confirmRunReservationForClaim(
+                  tx as unknown as Db,
+                  lockedRun.id,
+                ))
+              ) return { kind: "stale" as const, run: null };
               await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
                 await Promise.all([
                   assertNoExternalOverlap(tx, run.companyId, run.agentId),
@@ -2030,6 +2048,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               const reviewClaim = await claimQueuedNativeReviewRun(reviewTx as unknown as Db, {
                 run, claimedAt, claimValues,
                 agentNameKey: normalizeAgentNameKey(agent.name),
+                confirmProviderReservation: providerReservationRequired
+                  ? (claimDb, runId) => providerAdmission.confirmRunReservationForClaim(claimDb, runId)
+                  : undefined,
               });
               confirmRunAdmissionStillOpen(reviewClaim);
               return reviewClaim;
@@ -2045,6 +2066,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
             )).for("update");
             if (!lockedRun || lockedRun.status !== "queued") return null;
+            if (
+              providerReservationRequired &&
+              !(await providerAdmission.confirmRunReservationForClaim(
+                claimTx as unknown as Db,
+                lockedRun.id,
+              ))
+            ) return null;
             await withExternalAdmissionGuard(claimTx, run.companyId, run.agentId, async () => {
               await Promise.all([
                 assertNoExternalOverlap(claimTx, run.companyId, run.agentId),

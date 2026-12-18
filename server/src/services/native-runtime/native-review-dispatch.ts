@@ -12,6 +12,7 @@ export async function claimQueuedNativeReviewRun(db: Db, input: {
   agentNameKey: string | null;
   claimedAt: Date;
   claimValues: PgUpdateSetSource<typeof heartbeatRuns>;
+  confirmProviderReservation?: (db: Db, runId: string) => Promise<boolean>;
 }): Promise<typeof heartbeatRuns.$inferSelect | null> {
   const context = input.run.contextSnapshot as Record<string, unknown> | null;
   const issueId = context?.issueId;
@@ -36,6 +37,8 @@ export async function claimQueuedNativeReviewRun(db: Db, input: {
     )).for("update");
     if (!run || run.status !== "queued" || run.wakeupRequestId !== input.run.wakeupRequestId) return null;
     if ((run.contextSnapshot as Record<string, unknown> | null)?.issueId !== issueId) return null;
+    if (input.confirmProviderReservation &&
+        !await input.confirmProviderReservation(tx as unknown as Db, run.id)) return null;
     await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
       await assertNoExternalOverlap(tx, run.companyId, run.agentId);
       await assertAgentRunSlotFree(tx, run);

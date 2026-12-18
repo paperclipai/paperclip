@@ -17,7 +17,7 @@ import {
 const BASIS_POINTS_TOTAL = 10_000;
 
 export type ProviderAdmissionDecision =
-  | { outcome: "unscoped" | "disabled" | "owner_exempt" | "reserved" | "already_reserved" }
+  | { outcome: "unscoped" | "disabled" | "owner_exempt" | "reserved" | "already_reserved" | "stale" }
   | { outcome: "deferred"; reason: string; retryAt: Date | null; laneKey: string };
 
 export function providerAdmissionWindowError(input: {
@@ -134,6 +134,18 @@ export function providerAdmissionService(db: Db) {
   async function admitRun(run: typeof heartbeatRuns.$inferSelect, now = new Date()): Promise<ProviderAdmissionDecision> {
     return db.transaction(async (transaction) => {
       const tx = transaction as unknown as Db;
+      // The run is the serialization point shared with queue claims and
+      // release. Keep every provider lock in run -> lane -> reservation order.
+      const currentRun = await tx
+        .select({ status: heartbeatRuns.status })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, run.id))
+        .for("update")
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (!currentRun || currentRun.status !== "queued") {
+        return { outcome: "stale" as const };
+      }
       const binding = await tx
         .select({ lane: providerAdmissionLanes })
         .from(providerAdmissionBindings)
@@ -241,6 +253,7 @@ export function providerAdmissionService(db: Db) {
         })
         .from(providerAdmissionReservations)
         .where(eq(providerAdmissionReservations.runId, run.id))
+        .for("update")
         .limit(1)
         .then((rows) => rows[0] ?? null);
       if (
@@ -335,11 +348,76 @@ export function providerAdmissionService(db: Db) {
     });
   }
 
+  /**
+   * Revalidate the provider state while the queued-to-running claim owns the
+   * run lock. A successful claim must never outlive the reservation that made
+   * it admissible.
+   */
+  async function confirmRunReservationForClaim(tx: Db, runId: string) {
+    const currentRun = await tx
+      .select({ status: heartbeatRuns.status })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, runId))
+      .for("update")
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (!currentRun || currentRun.status !== "queued") return false;
+
+    // Read the lane identity without a row lock, then acquire locks in the
+    // canonical lane -> reservation order and recheck the reservation.
+    const identity = await tx
+      .select({ laneId: providerAdmissionReservations.laneId })
+      .from(providerAdmissionReservations)
+      .where(eq(providerAdmissionReservations.runId, runId))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (!identity) return false;
+    const lane = await tx
+      .select({
+        id: providerAdmissionLanes.id,
+        windowId: providerAdmissionLanes.windowId,
+        nextAdmissibleAt: providerAdmissionLanes.nextAdmissibleAt,
+      })
+      .from(providerAdmissionLanes)
+      .where(eq(providerAdmissionLanes.id, identity.laneId))
+      .for("update")
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (!lane) return false;
+    const reservation = await tx
+      .select({
+        laneId: providerAdmissionReservations.laneId,
+        windowId: providerAdmissionReservations.windowId,
+        status: providerAdmissionReservations.status,
+      })
+      .from(providerAdmissionReservations)
+      .where(eq(providerAdmissionReservations.runId, runId))
+      .for("update")
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    return Boolean(
+      reservation?.status === "reserved" &&
+        reservation.laneId === lane.id &&
+        reservation.windowId === lane.windowId &&
+        lane.nextAdmissibleAt,
+    );
+  }
+
   async function releaseRun(runId: string, now = new Date()) {
     await db.transaction(async (transaction) => {
       const tx = transaction as unknown as Db;
-      const reservation = await tx
-        .select()
+      const currentRun = await tx
+        .select({ status: heartbeatRuns.status })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, runId))
+        .for("update")
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      // A committed start owns its reservation until completion. Failed
+      // claims and pre-start cancellations may release theirs.
+      if (!currentRun || currentRun.status === "running") return;
+      const identity = await tx
+        .select({ laneId: providerAdmissionReservations.laneId })
         .from(providerAdmissionReservations)
         .where(
           and(
@@ -347,17 +425,30 @@ export function providerAdmissionService(db: Db) {
             eq(providerAdmissionReservations.status, "reserved"),
           ),
         )
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (!identity) return;
+      const lane = await tx
+        .select({ windowId: providerAdmissionLanes.windowId })
+        .from(providerAdmissionLanes)
+        .where(eq(providerAdmissionLanes.id, identity.laneId))
+        .for("update")
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      const reservation = await tx
+        .select()
+        .from(providerAdmissionReservations)
+        .where(
+          and(
+            eq(providerAdmissionReservations.runId, runId),
+            eq(providerAdmissionReservations.laneId, identity.laneId),
+            eq(providerAdmissionReservations.status, "reserved"),
+          ),
+        )
         .for("update")
         .limit(1)
         .then((rows) => rows[0] ?? null);
       if (!reservation) return;
-      const lane = await tx
-        .select({ windowId: providerAdmissionLanes.windowId })
-        .from(providerAdmissionLanes)
-        .where(eq(providerAdmissionLanes.id, reservation.laneId))
-        .for("update")
-        .limit(1)
-        .then((rows) => rows[0] ?? null);
       await tx
         .update(providerAdmissionReservations)
         .set({ status: "released", releasedAt: now, updatedAt: now })
@@ -439,7 +530,7 @@ export function providerAdmissionService(db: Db) {
         providerAdmissionBindings,
         eq(providerAdmissionBindings.agentId, agents.id),
       )
-      .where(eq(heartbeatRuns.status, "queued"));
+      .where(and(eq(heartbeatRuns.status, "queued"), ne(agents.status, "paused")));
     return queuedAgents
       .filter((agent) =>
         dueLanes.some(
@@ -481,7 +572,7 @@ export function providerAdmissionService(db: Db) {
         providerAdmissionBindings,
         eq(providerAdmissionBindings.agentId, agents.id),
       )
-      .where(eq(heartbeatRuns.status, "queued"));
+      .where(and(eq(heartbeatRuns.status, "queued"), ne(agents.status, "paused")));
     for (const lane of lanes) {
       if (
         queuedAgents.some(
@@ -498,6 +589,7 @@ export function providerAdmissionService(db: Db) {
 
   return {
     admitRun,
+    confirmRunReservationForClaim,
     releaseRun,
     completeRun,
     listDueAgentIds,
