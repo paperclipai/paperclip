@@ -23,13 +23,8 @@ function stripInlineComment(value: string): string {
 
 function unquote(raw: string): string {
   const trimmed = raw.trim();
-  if (trimmed.length >= 2) {
-    const first = trimmed[0];
-    const last = trimmed[trimmed.length - 1];
-    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
-      return trimmed.slice(1, -1);
-    }
-  }
+  const quoted = /^(["'])(.*?)\1(?:\s+#.*)?$/.exec(trimmed);
+  if (quoted) return quoted[2];
   return stripInlineComment(trimmed).trim();
 }
 
