@@ -51,9 +51,9 @@ test.beforeAll(async () => {
 test.afterAll(async () => { await server?.close(); });
 
 for (const { mode, textValidation } of [
-  { mode: "text" },
+  { mode: "text", textValidation: undefined },
   { mode: "text", textValidation: { minLength: 1, maxLength: 120 } },
-  { mode: "single_select" },
+  { mode: "single_select", textValidation: undefined },
   { mode: "single_select", textValidation: { minLength: 1, maxLength: 120 } },
 ] as const) {
   test(`submits an exact typed reference through the real ${mode} QuestionForm ${textValidation ? "textarea" : "rich editor"}`, async ({ page }) => {
@@ -66,6 +66,12 @@ for (const { mode, textValidation } of [
     await page.evaluate(set => (window as any).showQuestion(set), card.payload.questionSet);
     if (mode === "single_select") await page.getByRole("radio", { name: "No reference", exact: true }).click();
     await answerResumeQuestionThroughUi(page, card, { text: "Use AMBERwritten.", allowProviderCustomAnswer: true });
+    const composer = page.getByTestId(mode === "text" ? "question-text-answer-composer" : "question-other-answer-composer");
+    if (textValidation) {
+      await expect(composer.and(page.locator("textarea"))).toBeVisible();
+    } else {
+      await expect(composer.locator('[contenteditable="true"]')).toBeVisible();
+    }
     expect(await page.evaluate(() => (window as any).submitted)).toEqual({
       schema: "paperclip.question_response.v1", answers: { reference: mode === "text"
         ? { text: "Use AMBERwritten." } : { selectedOptionIds: [], customText: "Use AMBERwritten." } },
