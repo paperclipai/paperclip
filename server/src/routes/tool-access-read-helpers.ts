@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, type connectionGrants } from "@paperclipai/db";
 import { notFound } from "../errors.js";
+import { createConcurrencyLimiter } from "../services/attention-summary-enrichment.js";
 import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import { connectionManagementService } from "../services/connection-management.js";
 import { dedicatedIdentityAgentIds } from "../services/tool-access/connections/agent-grant.js";
@@ -25,35 +26,11 @@ export type ToolMembershipRoleSummary = {
   isActive: boolean;
 };
 
-export function createConcurrencyLimiter(maxConcurrency: number): ConcurrencyScheduler {
-  let active = 0;
-  const queue: Array<() => void> = [];
-  const release = () => {
-    active -= 1;
-    const next = queue.shift();
-    if (next) next();
-  };
-  return async <T>(task: () => Promise<T>): Promise<T> => {
-    if (active >= maxConcurrency) {
-      await new Promise<void>((resolve) => {
-        queue.push(resolve);
-      });
-    }
-    active += 1;
-    try {
-      return await task();
-    } finally {
-      release();
-    }
-  };
-}
-
-export function resolveAuthorizedConnectionRef(req: Request): AuthorizedConnectionRef | null {
+export function resolveAuthorizedConnectionRef(req: Request): AuthorizedConnectionRef {
   const context = connectionRequestContext(req);
   const connectionId = context?.resource.connectionId;
   const companyId = context?.resource.companyId;
-  if (!connectionId || !companyId) return null;
-  if (!hasCompanyAccess(req, companyId)) {
+  if (!connectionId || !companyId || !hasCompanyAccess(req, companyId)) {
     throw notFound("Tool connection not found");
   }
   assertCompanyAccess(req, companyId);
@@ -180,7 +157,6 @@ export async function loadConnectionGrantsPayload<
   connectionId: string;
   companyId: string;
   createdByUserId: string | null;
-  fallbackConnection: TConnection | null;
   membership: ToolMembershipRoleSummary;
   getConnectionRow: (connectionId: string, companyId: string) => Promise<TConnection>;
   listConnectionGrants: (
@@ -202,16 +178,14 @@ export async function loadConnectionGrantsPayload<
   ) => TGrantCapabilities;
   canShareDedicatedAccount: (req: Request, companyId: string, grant: TListed["grants"][number]) => boolean;
 }) {
-  const { req, connectionId, companyId, createdByUserId, fallbackConnection, membership } = params;
+  const { req, connectionId, companyId, createdByUserId, membership } = params;
   const likelyCanConfigure =
     membership.unrestricted
     || (membership.isActive && (membership.role === "owner" || membership.role === "admin"));
   const limit = createConcurrencyLimiter(4);
   const isManagerPromise = limit(() => params.isToolConnectionManagerQuiet(req, companyId));
   const [connection, listed, capabilities, isManager, prefetchedAudienceMembers] = await Promise.all([
-    fallbackConnection
-      ? Promise.resolve(fallbackConnection)
-      : limit(() => params.getConnectionRow(connectionId, companyId)),
+    limit(() => params.getConnectionRow(connectionId, companyId)),
     params.listConnectionGrants(connectionId, companyId, { id: connectionId, companyId }, { schedule: limit }),
     params.describeConnectionCapabilities(
       req,

@@ -45,13 +45,6 @@ export function createToolCatalogReader(db: Db, options: { catalogCacheTtlMs?: n
           getConnectionRow(connectionId, companyId),
           catalogPromise,
         ]);
-        if (connection.id !== connectionId) {
-          rows = await db
-            .select()
-            .from(toolCatalogEntries)
-            .where(eq(toolCatalogEntries.connectionId, connection.id))
-            .orderBy(desc(toolCatalogEntries.updatedAt));
-        }
       } else {
         connection =
           existingConnection

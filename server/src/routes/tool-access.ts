@@ -2423,19 +2423,12 @@ function connectorEnrollmentPrincipal(req: Request): string {
   router.get("/tool-connections/:connectionId/grants", managementGuard("connections:read", "GET /tool-connections/:connectionId/grants", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
     const ref = resolveAuthorizedConnectionRef(req);
-    const fallbackConnection = ref
-      ? null
-      : await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
-    if (!ref && !fallbackConnection) return;
-    const connectionId = ref ? ref.connectionId : fallbackConnection!.id;
-    const companyId = ref ? ref.companyId : fallbackConnection!.companyId;
     res.json(await loadConnectionGrantsPayload({
       req,
-      connectionId,
-      companyId,
-      createdByUserId: ref ? ref.selfServiceUserId : fallbackConnection!.createdByUserId,
-      fallbackConnection,
-      membership: toolMembershipRole(req, companyId),
+      connectionId: ref.connectionId,
+      companyId: ref.companyId,
+      createdByUserId: ref.selfServiceUserId,
+      membership: toolMembershipRole(req, ref.companyId),
       getConnectionRow: (id, cid) => svc.getConnectionRow(id, cid),
       listConnectionGrants: (id, cid, existing, readOptions) => svc.listConnectionGrants(id, cid, existing, readOptions),
       listConnectionAudienceMembers: (cid) => svc.listConnectionAudienceMembers(cid),
@@ -2625,15 +2618,8 @@ function connectorEnrollmentPrincipal(req: Request): string {
   router.get("/tool-connections/:connectionId/installs", managementGuard("connections:profiles", "GET /tool-connections/:connectionId/installs", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
     const ref = resolveAuthorizedConnectionRef(req);
-    if (ref) {
-      const installs = await svc.listConnectionInstalls(ref.connectionId, ref.companyId, { id: ref.connectionId, companyId: ref.companyId });
-      res.json({ connectionId: ref.connectionId, installs });
-      return;
-    }
-    const connection = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
-    if (!connection) return;
-    const installs = await svc.listConnectionInstalls(connection.id, connection.companyId, connection);
-    res.json({ connectionId: connection.id, installs });
+    const installs = await svc.listConnectionInstalls(ref.connectionId, ref.companyId, { id: ref.connectionId, companyId: ref.companyId });
+    res.json({ connectionId: ref.connectionId, installs });
   });
 
   router.put(
@@ -3148,20 +3134,10 @@ function connectorEnrollmentPrincipal(req: Request): string {
   router.get("/tool-connections/:connectionId/catalog", managementGuard("connections:read", "GET /tool-connections/:connectionId/catalog", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
     const ref = resolveAuthorizedConnectionRef(req);
-    if (ref) {
-      res.json({
-        catalog: await svc.listCatalog(ref.connectionId, ref.companyId, getActorInfo(req), undefined, {
-          staleWhileRevalidate: true,
-          prefetchCatalog: true,
-        }),
-      });
-      return;
-    }
-    const existing = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
-    if (!existing) return;
     res.json({
-      catalog: await svc.listCatalog(existing.id, existing.companyId, getActorInfo(req), existing, {
+      catalog: await svc.listCatalog(ref.connectionId, ref.companyId, getActorInfo(req), undefined, {
         staleWhileRevalidate: true,
+        prefetchCatalog: true,
       }),
     });
   });
@@ -3218,15 +3194,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
   router.get("/tool-connections/:connectionId/profile-configuration", managementGuard("connections:profiles", "GET /tool-connections/:connectionId/profile-configuration", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
     const ref = resolveAuthorizedConnectionRef(req);
-    if (ref) {
-      const profiles = await svc.listConnectionProfileConfiguration(ref.companyId, ref.connectionId,
-        rows => filterConnectionManagementRows(db, req, "connections:profiles", rows, row => ({ profileId: row.id })));
-      res.json({ profiles });
-      return;
-    }
-    const existing = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
-    if (!existing) return;
-    const profiles = await svc.listConnectionProfileConfiguration(existing.companyId, existing.id,
+    const profiles = await svc.listConnectionProfileConfiguration(ref.companyId, ref.connectionId,
       rows => filterConnectionManagementRows(db, req, "connections:profiles", rows, row => ({ profileId: row.id })));
     res.json({ profiles });
   });
