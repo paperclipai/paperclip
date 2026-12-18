@@ -34,6 +34,7 @@ const state = vi.hoisted(() => ({
   }>,
   pluginSlotsLoading: false,
   pluginSlotsError: null as string | null,
+  pluginSlotsErrorObj: null as Error | null,
   listJoinRequests: vi.fn(),
   listStatusCards: vi.fn(),
   getStatusCard: vi.fn(),
@@ -108,6 +109,8 @@ vi.mock("@/plugins/slots", () => ({
     slots: state.pluginSlots,
     isLoading: state.pluginSlotsLoading,
     errorMessage: state.pluginSlotsError,
+    error: state.pluginSlotsErrorObj,
+    retry: vi.fn(),
   }),
   PluginSlotMount: () => <div data-testid="plugin-slot-mount" />,
 }));
@@ -174,6 +177,10 @@ vi.mock("@/lib/analytics/skills-analytics", () => ({
 
 vi.mock("@/components/skill-studio/SkillsNavigationTabs", () => ({
   SkillsPageNavigation: () => <div data-testid="skills-nav" />,
+}));
+
+vi.mock("@/components/skill-studio/ForkSkillDialog", () => ({
+  ForkSkillDialog: () => null,
 }));
 
 vi.mock("@/api/companySkills", () => ({
@@ -244,6 +251,12 @@ vi.mock("@/components/ui/resizable", () => ({
   ResizablePanelGroup: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   ResizablePanel: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   ResizableHandle: () => null,
+}));
+
+vi.mock("react-resizable-panels", () => ({
+  Group: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+  Panel: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+  Separator: () => null,
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -363,6 +376,7 @@ describe("Secondary pages content readiness", () => {
     state.pluginSlots = [];
     state.pluginSlotsLoading = false;
     state.pluginSlotsError = null;
+    state.pluginSlotsErrorObj = null;
     state.listJoinRequests.mockReset().mockResolvedValue([]);
     state.listStatusCards.mockReset().mockResolvedValue([]);
     state.getStatusCard.mockReset().mockResolvedValue(null);
@@ -388,6 +402,7 @@ describe("Secondary pages content readiness", () => {
       name: "Demo Skill",
       slug: "demo-skill",
       fileInventory: [{ path: "SKILL.md" }],
+      usedByAgents: [],
       metadata: null,
     });
     state.fileCompanySkill.mockReset().mockResolvedValue({
@@ -547,6 +562,19 @@ describe("Secondary pages content readiness", () => {
     await flushFrames();
     expect(readPageContentGates().pendingContentCount).toBe(0);
 
+    state.pluginSlotsLoading = true;
+    await renderElement(<PluginSettings />);
+    expect(readPageContentGates().pendingContentCount).toBe(1);
+
+    state.pluginSlotsErrorObj = new Error("slots failed");
+    await renderElement(<PluginSettings />);
+    expect(readPageContentGates().pendingContentCount).toBe(0);
+    expect(container.querySelectorAll('[data-query-view="error"]').length).toBeGreaterThanOrEqual(2);
+
+    state.pluginSlotsLoading = false;
+    state.pluginSlotsErrorObj = null;
+    await renderElement(<PluginSettings />);
+
     const statusTab = Array.from(container.querySelectorAll("button")).find((btn) =>
       btn.textContent?.includes("Status"),
     );
@@ -643,6 +671,43 @@ describe("Secondary pages content readiness", () => {
     await flushFrames();
     expect(readPageContentGates().pendingContentCount).toBe(0);
     expect(container.querySelector('[data-query-view="error"]')).not.toBeNull();
+
+    const fileReq = deferred<unknown>();
+    queryClient.clear();
+    state.params = { skillId: "skill-2" };
+    state.location = { pathname: "/skills/studio/skill-2", search: "", state: null };
+    state.detailCompanySkill.mockResolvedValue({
+      id: "skill-2",
+      name: "With File",
+      slug: "with-file",
+      fileInventory: [{ path: "SKILL.md" }],
+      usedByAgents: [],
+      metadata: null,
+    });
+    state.fileCompanySkill.mockReturnValue(fileReq.promise);
+    await renderElement(<SkillStudio />);
+    await flushFrames();
+    expect(readPageContentGates().pendingContentCount).toBe(1);
+
+    fileReq.resolve({ path: "SKILL.md", content: "# Hi", versionId: "v1", markdown: true, editable: true });
+    await flushFrames();
+    expect(readPageContentGates().pendingContentCount).toBe(0);
+
+    queryClient.clear();
+    state.params = { skillId: "skill-empty" };
+    state.location = { pathname: "/skills/studio/skill-empty", search: "", state: null };
+    state.detailCompanySkill.mockResolvedValue({
+      id: "skill-empty",
+      name: "No Files",
+      slug: "no-files",
+      fileInventory: [],
+      usedByAgents: [],
+      metadata: null,
+    });
+    state.fileCompanySkill.mockReturnValue(new Promise(() => {}));
+    await renderElement(<SkillStudio />);
+    await flushFrames();
+    expect(readPageContentGates().pendingContentCount).toBe(0);
   });
 
   it("ProjectWorkspaceDetail waits for companiesLoading on slug routes, project query, and plugin tab slots", async () => {
@@ -659,6 +724,7 @@ describe("Secondary pages content readiness", () => {
     const projectReq = deferred<ReturnType<typeof makeProject>>();
     state.selectedCompanyId = "company-1";
     state.location = { pathname: "/projects/acme-app/workspaces/ws-1", search: "?tab=plugin:acme:tab1", state: null };
+    state.pluginSlots = [{ id: "tab1", pluginId: "plugin-1", pluginKey: "acme", displayName: "Tab 1" }];
     state.pluginSlotsLoading = true;
     state.getProject.mockReturnValue(projectReq.promise);
     await renderElement(<ProjectWorkspaceDetail />);

@@ -109,28 +109,24 @@ export function PluginSettings() {
   const { data: configData, isSuccess: configLoaded } = configQuery;
   const configView = useQueryView(configQuery);
 
-  const { slots } = usePluginSlots({
+  const { slots, isLoading: slotsLoading, error: slotsError, retry: retrySlots } = usePluginSlots({
     slotTypes: ["settingsPage"],
     companyId: selectedCompanyId,
     enabled: !!selectedCompanyId,
   });
 
-  // Filter slots to only show settings pages for this specific plugin. The route
-  // segment can be the plugin's id or its key, so match either.
   const pluginSlots = slots.filter((slot) => slot.pluginId === pluginId || slot.pluginKey === pluginId);
-
-  // If the plugin has a custom settingsPage slot, prefer that over auto-generated form
   const hasCustomSettingsPage = pluginSlots.length > 0;
   const localFolderDeclarations = plugin?.manifestJson?.localFolders ?? [];
   const hasLocalFolders = localFolderDeclarations.length > 0 && !hideHostPaths;
   const pluginSettled = !pluginId || isQueryViewSettled(pluginView.kind);
+  const slotsReady = selectedCompanyId ? (!slotsLoading || Boolean(slotsError)) : !companiesLoading;
   const tabReady =
     !plugin || pluginView.kind === "error"
       ? true
       : activeTab === "status"
         ? isQueryViewSettled(dashboardView.kind) && (plugin.status !== "ready" || isQueryViewSettled(healthView.kind))
-        : (Boolean(selectedCompanyId) || !companiesLoading || (!hasLocalFolders && (hasCustomSettingsPage || !hasConfigSchema))) &&
-          (hasCustomSettingsPage || !hasConfigSchema || !selectedCompanyId || isQueryViewSettled(configView.kind));
+        : slotsReady && (hasCustomSettingsPage || !hasConfigSchema || !selectedCompanyId || isQueryViewSettled(configView.kind));
   usePageContentReady(pluginSettled && tabReady);
 
   useEffect(() => {
@@ -253,6 +249,9 @@ export function PluginSettings() {
                   companyId={selectedCompanyId}
                   declarations={localFolderDeclarations}
                 />
+              ) : null}
+              {slotsError ? (
+                <QueryErrorState size="panel" error={slotsError} action="load plugin settings page" onRetry={retrySlots} retrying={slotsLoading} />
               ) : null}
               {hasCustomSettingsPage ? (
                 <div className="space-y-3">

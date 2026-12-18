@@ -313,8 +313,8 @@ export function ProjectWorkspaceDetail() {
     !isProjectWorkspacePluginTab(activeTab)
     || !project
     || !workspace
-    || Boolean(activePluginTab)
-    || !pluginDetailSlotsLoading;
+    || !pluginDetailSlotsLoading
+    || Boolean(pluginDetailSlotsError);
   usePageContentReady(projectReady && pluginTabReady);
 
   useEffect(() => {

@@ -1327,6 +1327,8 @@ function SkillPane({
     queryFn: () => companySkillsApi.file(companyId, skillId, selectedFile),
     enabled: Boolean(companyId && skillId && selectedFile),
   });
+  const fileView = useQueryView(fileQuery);
+  usePageContentReady(paths.length === 0 || isQueryViewSettled(fileView.kind));
 
   useEffect(() => {
     if (fileQuery.data) {
@@ -1610,7 +1612,9 @@ function SkillPane({
           onPasteCapture={markBodyInteracted}
           onPointerDownCapture={markBodyInteracted}
         >
-          {fileQuery.data?.encoding === "base64" ? <SkillBinaryFile file={fileQuery.data} /> : isMarkdown && markdownBlock ? (
+          {fileView.kind === "error" ? (
+            <QueryErrorState size="panel" error={fileView.error} action="load this file" onRetry={fileView.retry} retrying={fileView.isFetching} />
+          ) : fileQuery.data?.encoding === "base64" ? <SkillBinaryFile file={fileQuery.data} /> : isMarkdown && markdownBlock ? (
             <MarkdownEditor
               key={`body:${selectedFile}`}
               value={markdownBlock.body}
