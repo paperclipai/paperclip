@@ -15,16 +15,21 @@ Design stance: **calm, crisp, editorial, dense without chrome.** Hierarchy comes
    - Maximum **1 border depth** inside the iframe. Never wrap sections inside bordered cards inside bordered containers.
    - Prefer hairline dividers (`.pv-list` / `.pv-row`, `.pv-tabs`) and quiet metadata (`.pv-meta`, `.pv-muted`) over boxes.
    - Use sentence-case labels (`.pv-label`), never ALL-CAPS SaaS field labels.
-3. **Match the real medium.**
-   - Tweets look like tweets (avatar, handle, inline-editable text, live `/280` `.pv-mono` meter).
-   - Emails look like emails (`To` / `Subject` hairline header rows, borderless editable body).
-   - Diffs look like diffs (`.pv-diff` hunks with per-hunk toggles).
-   - Visual picks are full-bleed gallery cards (`.pv-grid-3` + `.pv-card--selected`).
-   - Triage and release lists are dense hairline tables (`.pv-list` / `.pv-row`).
-   - Specs and plans are pure editorial outlines (no boxes!).
-4. **Make tweaks effortless.**
-   - Use borderless inline-editable prose (`.pv-prose`, no raw `<textarea>` resize handles), compact segmented controls (`.pv-seg` / `.pv-seg-btn`), toggleable modifier pills (`.pv-chip`), custom sliders (`.pv-slider`, never raw browser range inputs), and `.pv-mono` for all numbers, counts, percentages, costs, and IDs.
-   - Always call `window.paperclip.setDraft({ value, summary, valid })` on initial load (when a sensible default exists) and on every edit, with a crisp human-readable `summary` (e.g. `"Approve 3 · Tweak X Thread · 1 inline edit"`).
+3. **Match the real medium — never turn every decision into the same row + pill table.**
+   - Tweets look like a connected `.pv-thread` (avatar + continuous vertical rail, live `/280` `.pv-mono` meter, borderless `.pv-prose`).
+   - Emails look like Superhuman/Linear emails (`To` avatar pill, muted `Cc`, editable `Subject`, borderless prose).
+   - Diffs look like one unified `.pv-diff` file with `+N −M` diffstat, line numbers, human-readable hunk titles, and dimmed skipped hunks.
+   - Visual picks are full-bleed 16:9 gallery cards (`.pv-grid-3` + `.pv-card--selected` + top-right checkmark).
+   - Schedules are connected `.pv-timeline` nodes with monospace time columns.
+   - Batch cleanup lists use grouped sections + `.pv-check` checkboxes (never repeat `Keep | Archive` buttons on every row!).
+   - Release scope uses `.pv-switch` toggles + a stepped canary milestone rail.
+   - Budget allocations use a proportional color-coded `.pv-stacked-bar` + filled-track `.pv-slider`s + icon-only lock `.pv-icon-btn`s.
+   - Specs are pure editorial outlines with left mono section numbers, quiet `.pv-icon-btn` approve/comment icons, and `.pv-callout` only where commented.
+4. **Make tweaks effortless and keep quiet controls out of the way.**
+   - Use progressive disclosure (`.pv-ghost-btn` `+ Add note` or `.pv-callout` only when active — **never** leave a lonely empty text input sitting at the bottom of a card).
+   - Dim and/or strike through skipped, ignored, cut, held, or archived rows (`.pv-row--dimmed`, `.pv-strike`) so the reviewer immediately feels the list clearing out.
+   - Use filled-track sliders (`.pv-slider` with `--pv-pct`), `.pv-prose` without resize grips, and `.pv-mono` (tabular numerals) for all numbers, counts, percentages, costs, and IDs.
+   - Always call `window.paperclip.setDraft({ value, summary, valid })` on initial load (when a sensible default exists) and on every edit, with a crisp human-readable `summary`.
    - Respect `window.paperclip.readOnly` by disabling inputs/buttons when settled.
 5. **Always use the pre-injected `.pv-*` primitives & `var(--pv-*)` / `var(--color-*)` tokens.**
    - Paperclip automatically injects the `.pv-*` stylesheet and live light/dark tokens before your HTML.
@@ -46,11 +51,16 @@ Every `request_decision_view` iframe receives these classes and live CSS variabl
 | `.pv-seg` / `.pv-seg-btn` | Compact segmented toggle (`[aria-pressed="true"]`, optional `data-tone="ok\|warn\|danger"`) | `<div class="pv-seg"><button class="pv-seg-btn" aria-pressed="true" data-tone="ok">Approve</button></div>` |
 | `.pv-prose` (`.pv-prose--framed`) | Borderless editorial `<textarea>` with no resize handle | `<textarea class="pv-prose" rows="4">...</textarea>` |
 | `.pv-input` | Minimal 32px single-line note input | `<input class="pv-input" placeholder="Optional tweak note…">` |
-| `.pv-list` / `.pv-row` (`.pv-row--interactive`) | Hairline-divided scannable rows (zero nested boxes) | `<div class="pv-list"><div class="pv-row">...</div></div>` |
-| `.pv-card` (`.pv-card--clickable`, `.pv-card--selected`) | Max-1-depth card for gallery tiles or channel mockups | `<button class="pv-card pv-card--clickable pv-card--selected">...</button>` |
+| `.pv-list` / `.pv-row` (`.pv-row--dimmed`, `.pv-strike`) | Hairline-divided rows; dim/strikethrough skipped, ignored, or archived items | `<div class="pv-row pv-row--dimmed">...</div>` |
+| `.pv-check` / `.pv-switch` | Custom checkbox (`[aria-checked]`) for batch cleanup; tactile switch for Ship/Hold | `<button class="pv-check" aria-checked="true">✓</button>` |
+| `.pv-ghost-btn` / `.pv-icon-btn` | Progressive-disclosure `+ Add note` or icon-only Lock / Approve / Comment triggers | `<button class="pv-ghost-btn">+ Add revision note</button>` |
+| `.pv-thread` / `.pv-timeline` | Connected vertical avatar+rail for X threads; node+rail for schedules | `<div class="pv-thread"><div class="pv-thread-item">...</div></div>` |
+| `.pv-stacked-bar` / `.pv-stacked-seg` | Proportional multi-segment allocation bar | `<div class="pv-stacked-bar"><div class="pv-stacked-seg" style="width:40%"></div></div>` |
+| `.pv-callout` / `.pv-avatar` / `.pv-stat` | Left-accent inline comment callout, circular identity avatar, metric pair | `<div class="pv-callout"><input class="pv-input"></div>` |
+| `.pv-card` (`.pv-card--clickable`, `.pv-card--selected`) | Max-1-depth card for gallery tiles or option columns with hover lift | `<button class="pv-card pv-card--clickable pv-card--selected">...</button>` |
 | `.pv-chip` | Compact toggleable pill (`[aria-pressed="true"]`) | `<button class="pv-chip" aria-pressed="true">Shorter</button>` |
 | `.pv-badge` (`--ok`, `--warn`, `--danger`, `--info`) | Quiet inline metadata tag | `<span class="pv-badge pv-badge--warn">P1</span>` |
-| `.pv-slider` | Custom hairline `<input type="range">` with circular thumb | `<input type="range" class="pv-slider" min="0" max="100" step="5">` |
+| `.pv-slider` | Filled-track `<input type="range">` (`--pv-pct`, `--pv-slider-color`) | `<input type="range" class="pv-slider" style="--pv-pct:60%">` |
 | `.pv-bar` / `.pv-bar-fill` (`--ok`, `--warn`, `--danger`, `--info`) | 6px horizontal meter / allocation bar | `<div class="pv-bar"><div class="pv-bar-fill pv-bar-fill--ok" style="width:72%"></div></div>` |
 | `.pv-diff` / `.pv-diff-hunk` / `.pv-diff-line` (`-add`, `-del`) | Unified hunk diff surface | `<div class="pv-diff"><div class="pv-diff-line pv-diff-add">+ new line</div></div>` |
 | `.pv-title`, `.pv-label`, `.pv-muted`, `.pv-meta`, `.pv-mono`, `.pv-divider` | Typography, tabular numerals, and hairline divider | `<span class="pv-mono">198/280</span>` |

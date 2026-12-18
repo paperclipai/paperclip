@@ -11,11 +11,12 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
     title: "Approve follow-up email to Acme Corp",
     prompt: "Edit the subject or body directly and select any quick tone tweaks before sending.",
     submitLabel: "Send email",
-    defaultHeight: 370,
+    defaultHeight: 350,
     whatMakesItGood:
-      "Real email medium: hairline To/Subject rows, borderless inline-editable body, and tone/CTA modifier chips without any stacked form boxes.",
+      "Superhuman-style email layout with recipient avatar pill, quiet Cc line, crisp editable Subject, natural editorial prose, and checkmark tone chips.",
     data: {
-      to: "maya.chen@acme.dev",
+      toName: "Maya Chen",
+      toEmail: "maya.chen@acme.dev",
       cc: "founders@paperclip.ing",
       subject: "Paperclip Cloud workspace is ready + 15m onboarding",
       body: "Hi Maya,\n\nYour dedicated Paperclip Cloud workspace is provisioned and connected to your GitHub org. We pre-loaded the PR Review and Release Triage routines we discussed yesterday.\n\nIf you want to walk through your first live run together, reply with two times that work Thursday or Friday.",
@@ -24,8 +25,10 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
     },
     html: `<div class="pv-root" id="app"></div>
 <style>
-  .em-row{display:grid;grid-template-columns:56px minmax(0,1fr);align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--pv-border)}
-  .em-sub{width:100%;border:0;background:transparent;color:var(--pv-fg);font-weight:550;font-size:13px;padding:2px 0;outline:none}
+  .em-row{display:grid;grid-template-columns:54px minmax(0,1fr);align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid var(--pv-border)}
+  .em-pill{display:inline-flex;align-items:center;gap:6px;padding:2px 9px 2px 3px;border-radius:999px;background:color-mix(in srgb,var(--pv-surface) 90%,transparent);border:1px solid var(--pv-border);width:fit-content}
+  .em-av{width:20px;height:20px;border-radius:999px;background:color-mix(in srgb,var(--pv-interactive) 18%,transparent);color:var(--pv-interactive);font-size:10px;font-weight:650;display:inline-grid;place-items:center}
+  .em-sub{width:100%;border:0;background:transparent;color:var(--pv-fg);font-weight:600;font-size:13.5px;letter-spacing:-0.01em;padding:2px 0;outline:none}
 </style>
 <script>
 (function(){
@@ -33,9 +36,10 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
   var ro=Boolean(api.readOnly);
   var state=JSON.parse(JSON.stringify((api.initialDraft&&api.initialDraft.value)||api.data));
   var app=document.getElementById("app");
+  var CHECK_SVG='<svg width="11" height="11" viewBox="0 0 12 12" fill="none"><path d="M2.2 6.3L4.8 8.9L9.8 3.4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
   function emit(){
-    var s="Send to "+state.to;
+    var s="Send to "+state.toName;
     if(state.activeTweaks.length)s+=" · "+state.activeTweaks.join(", ");
     api.setDraft({value:state,summary:s,valid:Boolean(state.subject.trim()&&state.body.trim())});
   }
@@ -45,7 +49,7 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
     var hdr=document.createElement("div");
     hdr.className="pv-list";
     hdr.innerHTML=
-      '<div class="em-row"><span class="pv-label">To</span><span class="pv-mono">'+state.to+'</span></div>'+
+      '<div class="em-row"><span class="pv-label">To</span><span class="em-pill"><span class="em-av">MC</span><span style="font-weight:500;font-size:12.5px">'+state.toName+'</span><span class="pv-mono pv-muted" style="font-size:11.5px">'+state.toEmail+'</span></span></div>'+
       '<div class="em-row"><span class="pv-label">Cc</span><span class="pv-mono pv-muted">'+state.cc+'</span></div>';
     var subRow=document.createElement("div");
     subRow.className="em-row";
@@ -79,10 +83,6 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
 
     var chips=document.createElement("div");
     chips.className="pv-inline";
-    var lbl=document.createElement("span");
-    lbl.className="pv-label";
-    lbl.textContent="Quick tweaks";
-    chips.appendChild(lbl);
     state.tweaks.forEach(function(t){
       var on=state.activeTweaks.indexOf(t)>=0;
       var c=document.createElement("button");
@@ -90,7 +90,7 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
       c.className="pv-chip";
       c.disabled=ro;
       c.setAttribute("aria-pressed",String(on));
-      c.textContent=t;
+      c.innerHTML=(on?CHECK_SVG:"")+"<span>"+t+"</span>";
       c.onclick=function(){
         var idx=state.activeTweaks.indexOf(t);
         if(idx>=0)state.activeTweaks.splice(idx,1); else state.activeTweaks.push(t);
@@ -116,25 +116,32 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
     title: "Allocate Q1 engineering & launch budget",
     prompt: "Tune monthly caps per workstream against the $50,000 ceiling. Lock any fixed line.",
     submitLabel: "Save Q1 allocation",
-    defaultHeight: 370,
+    defaultHeight: 310,
     whatMakesItGood:
-      "Live .pv-mono cap meter with .pv-bar that shifts to warning/danger if over budget, paired with hairline slider rows and Lock .pv-chip toggles.",
+      "Color-coded proportional stacked bar against the $50k ceiling, filled-track .pv-slider bars tinted per stream, right-aligned tabular figures, and icon-only lock buttons.",
     data: {
       cap: 50000,
       streams: [
-        { id: "runner", name: "Cloud Runner Compute", amount: 20000, locked: true },
-        { id: "evals", name: "Eval & Benchmark Harness", amount: 11000, locked: false },
-        { id: "launch", name: "Launch Creative & Video", amount: 9000, locked: false },
-        { id: "security", name: "External Security Audit", amount: 7500, locked: false },
+        { id: "runner", name: "Cloud Runner Compute", color: "var(--pv-interactive)", amount: 20000, locked: true },
+        { id: "evals", name: "Eval & Benchmark Harness", color: "var(--pv-violet)", amount: 11000, locked: false },
+        { id: "launch", name: "Launch Creative & Video", color: "var(--pv-ok)", amount: 9000, locked: false },
+        { id: "security", name: "External Security Audit", color: "var(--pv-warn)", amount: 7500, locked: false },
       ],
     },
     html: `<div class="pv-root" id="app"></div>
+<style>
+  .b-row{display:grid;grid-template-columns:minmax(0,1fr) 150px 72px 28px;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--pv-border)}
+  .b-row:last-child{border-bottom:0}
+  @media(max-width:520px){.b-row{grid-template-columns:minmax(0,1fr) 72px 28px}}
+</style>
 <script>
 (function(){
   var api=window.paperclip;
   var ro=Boolean(api.readOnly);
   var state=JSON.parse(JSON.stringify((api.initialDraft&&api.initialDraft.value)||api.data));
   var app=document.getElementById("app");
+  var LOCK_ON='<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.5"/><path d="M5.5 7V5a2.5 2.5 0 015 0v2" stroke="currentColor" stroke-width="1.5"/></svg>';
+  var LOCK_OFF='<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5" stroke="currentColor" stroke-width="1.5"/><path d="M5.5 7V5a2.5 2.5 0 014.8-1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
 
   function fmt(n){return "$"+n.toLocaleString("en-US");}
   function total(){return state.streams.reduce(function(s,x){return s+x.amount;},0);}
@@ -149,43 +156,39 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
   function render(){
     app.innerHTML="";
     var t=total();
-    var pct=Math.min(100,Math.round((t/state.cap)*100));
     var over=t>state.cap;
+    var denom=Math.max(state.cap,t);
+
     var meter=document.createElement("div");
     meter.className="pv-stack";
-    meter.style.gap="6px";
-    meter.innerHTML=
-      '<div class="pv-between"><span class="pv-label">Monthly allocation</span><span class="pv-mono" style="font-weight:600;color:'+(over?"var(--pv-danger)":"var(--pv-fg)")+'">'+fmt(t)+' / '+fmt(state.cap)+'</span></div>'+
-      '<div class="pv-bar"><div class="pv-bar-fill '+(over?"pv-bar-fill--danger":pct>85?"pv-bar-fill--warn":"pv-bar-fill--ok")+'" style="width:'+pct+'%"></div></div>';
+    meter.style.gap="7px";
+    var top=document.createElement("div");
+    top.className="pv-between";
+    top.innerHTML=
+      '<span class="pv-label">Monthly allocation</span>'+
+      '<span class="pv-mono" style="font-weight:600;color:'+(over?"var(--pv-danger)":"var(--pv-fg)")+'">'+fmt(t)+' <span class="pv-muted" style="font-weight:400">/ '+fmt(state.cap)+'</span></span>';
+    var bar=document.createElement("div");
+    bar.className="pv-stacked-bar";
+    state.streams.forEach(function(st){
+      var seg=document.createElement("div");
+      seg.className="pv-stacked-seg";
+      seg.style.width=((st.amount/denom)*100)+"%";
+      seg.style.background=over?"var(--pv-danger)":st.color;
+      bar.appendChild(seg);
+    });
+    meter.appendChild(top);
+    meter.appendChild(bar);
     app.appendChild(meter);
 
     var list=document.createElement("div");
     list.className="pv-list";
     state.streams.forEach(function(st){
       var row=document.createElement("div");
-      row.className="pv-row";
-      row.style.flexDirection="column";
-      row.style.alignItems="stretch";
-      row.style.gap="6px";
-
-      var top=document.createElement("div");
-      top.className="pv-between";
-      top.innerHTML='<span style="font-weight:500">'+st.name+'</span>';
-      var right=document.createElement("div");
-      right.className="pv-inline";
-      var amt=document.createElement("span");
-      amt.className="pv-mono";
-      amt.textContent=fmt(st.amount);
-      var lock=document.createElement("button");
-      lock.type="button";
-      lock.className="pv-chip";
-      lock.disabled=ro;
-      lock.setAttribute("aria-pressed",String(st.locked));
-      lock.textContent=st.locked?"Locked":"Lock";
-      lock.onclick=function(){st.locked=!st.locked;emit();render();};
-      right.appendChild(amt);
-      right.appendChild(lock);
-      top.appendChild(right);
+      row.className="b-row";
+      var name=document.createElement("div");
+      name.className="pv-inline";
+      name.style.gap="8px";
+      name.innerHTML='<span class="pv-dot" style="background:'+st.color+'"></span><span style="font-weight:500">'+st.name+'</span>';
 
       var sl=document.createElement("input");
       sl.type="range";
@@ -195,14 +198,34 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
       sl.step="500";
       sl.disabled=ro||st.locked;
       sl.value=String(st.amount);
+      sl.style.setProperty("--pv-pct",Math.round((st.amount/30000)*100)+"%");
+      sl.style.setProperty("--pv-slider-color",st.color);
       sl.oninput=function(){
         st.amount=Number(sl.value);
         emit();
         render();
       };
 
-      row.appendChild(top);
+      var amt=document.createElement("span");
+      amt.className="pv-mono";
+      amt.style.textAlign="right";
+      amt.style.fontWeight="500";
+      amt.textContent=fmt(st.amount);
+
+      var lock=document.createElement("button");
+      lock.type="button";
+      lock.className="pv-icon-btn";
+      lock.disabled=ro;
+      lock.setAttribute("aria-pressed",String(st.locked));
+      lock.setAttribute("aria-label",(st.locked?"Unlock ":"Lock ")+st.name);
+      lock.title=st.locked?"Locked — click to unlock":"Lock budget line";
+      lock.innerHTML=st.locked?LOCK_ON:LOCK_OFF;
+      lock.onclick=function(){st.locked=!st.locked;emit();render();};
+
+      row.appendChild(name);
       row.appendChild(sl);
+      row.appendChild(amt);
+      row.appendChild(lock);
       list.appendChild(row);
     });
     app.appendChild(list);
@@ -220,15 +243,16 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
     name: "Hiring / Candidate Debrief",
     shortName: "07 · Hiring Debrief",
     category: "People & Recruiting",
-    title: "Hiring debrief: Jordan Park — Staff Systems Engineer",
+    title: "Hiring debrief: Jordan Park",
     prompt: "Review panel signals, choose Advance / Hold / Pass, and capture next-step guidance.",
     submitLabel: "Record hiring decision",
-    defaultHeight: 360,
+    defaultHeight: 320,
     whatMakesItGood:
-      "Quiet scorecard strip in .pv-mono, two-column Strengths/Risks without heavy boxes, Advance/Hold/Pass segmented bar, and borderless next-step note.",
+      "Candidate identity header with color-tinted signal chips, two-column Signals (check icons) vs. Watch-outs (amber icons), Advance/Hold/Pass segmented bar, and clean next-step prose.",
     data: {
       candidate: "Jordan Park",
-      role: "Staff Systems Engineer",
+      initials: "JP",
+      role: "Staff Systems Engineer · San Francisco",
       signals: [
         { area: "Systems", score: "4/4", tone: "ok" },
         { area: "Coding", score: "4/4", tone: "ok" },
@@ -249,8 +273,10 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
     },
     html: `<div class="pv-root" id="app"></div>
 <style>
-  .col-rule{border-top:1px solid var(--pv-border);padding-top:8px}
-  .bul{margin:6px 0 0;padding-left:16px;display:flex;flex-direction:column;gap:4px;font-size:12.5px}
+  .hd-col{border-top:1px solid var(--pv-border);padding-top:10px}
+  .hd-list{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:7px;font-size:12.5px;line-height:1.45}
+  .hd-li{display:flex;align-items:flex-start;gap:7px}
+  .hd-ic{margin-top:2px;flex-shrink:0}
 </style>
 <script>
 (function(){
@@ -258,6 +284,8 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
   var ro=Boolean(api.readOnly);
   var state=JSON.parse(JSON.stringify((api.initialDraft&&api.initialDraft.value)||api.data));
   var app=document.getElementById("app");
+  var OK_IC='<svg class="hd-ic" width="13" height="13" viewBox="0 0 16 16" fill="none" style="color:var(--pv-ok)"><path d="M3.2 8.4L6.4 11.6L12.8 4.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  var WARN_IC='<svg class="hd-ic" width="13" height="13" viewBox="0 0 16 16" fill="none" style="color:var(--pv-warn)"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.5"/><path d="M8 5.2v3.3M8 10.6h.01" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
 
   function emit(){
     var label={advance:"Advance",hold:"Hold",pass:"Pass"}[state.verdict]||state.verdict;
@@ -267,16 +295,14 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
 
   function render(){
     app.innerHTML="";
-    var strip=document.createElement("div");
-    strip.className="pv-between";
-    var sigs=document.createElement("div");
-    sigs.className="pv-inline";
-    state.signals.forEach(function(s){
-      var b=document.createElement("span");
-      b.className="pv-badge pv-badge--"+s.tone+" pv-mono";
-      b.textContent=s.area+" "+s.score;
-      sigs.appendChild(b);
-    });
+    var hdr=document.createElement("div");
+    hdr.className="pv-between";
+    hdr.innerHTML=
+      '<div class="pv-inline" style="gap:10px">'+
+        '<div class="pv-avatar">'+state.initials+'</div>'+
+        '<div><div style="font-weight:600;font-size:13.5px">'+state.candidate+'</div><div class="pv-muted" style="font-size:12px">'+state.role+'</div></div>'+
+      '</div>';
+
     var seg=document.createElement("div");
     seg.className="pv-seg";
     [["advance","Advance","ok"],["hold","Hold","warn"],["pass","Pass","danger"]].forEach(function(opt){
@@ -290,18 +316,27 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
       btn.onclick=function(){state.verdict=opt[0];emit();render();};
       seg.appendChild(btn);
     });
-    strip.appendChild(sigs);
-    strip.appendChild(seg);
-    app.appendChild(strip);
+    hdr.appendChild(seg);
+    app.appendChild(hdr);
+
+    var sigs=document.createElement("div");
+    sigs.className="pv-inline";
+    state.signals.forEach(function(s){
+      var b=document.createElement("span");
+      b.className="pv-badge pv-badge--"+s.tone+" pv-mono";
+      b.textContent=s.area+" "+s.score;
+      sigs.appendChild(b);
+    });
+    app.appendChild(sigs);
 
     var grid=document.createElement("div");
     grid.className="pv-grid-2";
     grid.innerHTML=
-      '<div class="col-rule"><div class="pv-label">Strengths</div><ul class="bul">'+
-        state.strengths.map(function(x){return '<li>'+x+'</li>';}).join("")+
+      '<div class="hd-col"><div class="pv-label">Signals</div><ul class="hd-list">'+
+        state.strengths.map(function(x){return '<li class="hd-li">'+OK_IC+'<span>'+x+'</span></li>';}).join("")+
       '</ul></div>'+
-      '<div class="col-rule"><div class="pv-label">Risks to probe</div><ul class="bul">'+
-        state.risks.map(function(x){return '<li>'+x+'</li>';}).join("")+
+      '<div class="hd-col"><div class="pv-label">Watch-outs</div><ul class="hd-list">'+
+        state.risks.map(function(x){return '<li class="hd-li">'+WARN_IC+'<span>'+x+'</span></li>';}).join("")+
       '</ul></div>';
     app.appendChild(grid);
 
@@ -334,12 +369,12 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
     name: "Incident / Bug Triage Batch",
     shortName: "08 · Bug Triage",
     category: "Engineering & Ops",
-    title: "Triage 6 Sentry & Discord bugs from the last 24h",
-    prompt: "Mark each issue Fix now, Backlog, or Ignore to route child tasks automatically.",
+    title: "Triage 6 Sentry & Discord bugs (last 24h)",
+    prompt: "Route each issue to Fix now, Backlog, or Ignore.",
     submitLabel: "Apply triage routing",
-    defaultHeight: 380,
+    defaultHeight: 350,
     whatMakesItGood:
-      "High-density hairline table of 6 real bugs with severity dots, mono 24h event counts, and per-row Fix/Backlog/Ignore segmented pills.",
+      "Crisp P0/P1/P2 severity dots, source tag, right-aligned tabular event counts, and smooth dimming + strikethrough on ignored bugs.",
     data: {
       bugs: [
         { id: "SEN-412", sev: "P0", title: "Deadlock 40P01 on concurrent routine wake", events: "1,420", src: "Sentry", action: "fix" },
@@ -351,6 +386,10 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
       ],
     },
     html: `<div class="pv-root" id="app"></div>
+<style>
+  .bg-row{display:grid;grid-template-columns:minmax(0,1fr) 74px auto;align-items:center;gap:12px;padding:8px 0;border-bottom:1px solid var(--pv-border);transition:opacity var(--pv-ease)}
+  .bg-row:last-child{border-bottom:0}
+</style>
 <script>
 (function(){
   var api=window.paperclip;
@@ -375,16 +414,24 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
     var list=document.createElement("div");
     list.className="pv-list";
     state.bugs.forEach(function(b){
+      var ignored=b.action==="ignore";
       var row=document.createElement("div");
-      row.className="pv-row";
+      row.className="bg-row"+(ignored?" pv-row--dimmed":"");
       var left=document.createElement("div");
       left.style.minWidth="0";
       left.innerHTML=
-        '<div class="pv-inline" style="gap:6px"><span class="pv-dot '+dotTone(b.sev)+'"></span><span style="font-weight:500">'+b.title+'</span></div>'+
-        '<div class="pv-meta" style="margin-top:2px"><span class="pv-mono">'+b.id+'</span><span>'+b.sev+'</span><span>'+b.src+'</span><span class="pv-mono">'+b.events+' events/24h</span></div>';
+        '<div class="pv-inline" style="gap:7px;flex-wrap:nowrap"><span class="pv-dot '+dotTone(b.sev)+'"></span><span class="'+(ignored?"pv-strike":"")+'" style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+b.title+'</span></div>'+
+        '<div class="pv-meta" style="margin-top:2px;padding-left:13px"><span class="pv-mono">'+b.id+'</span><span class="pv-badge '+(b.sev==="P0"?"pv-badge--danger":b.sev==="P1"?"pv-badge--warn":"")+' pv-mono">'+b.sev+'</span><span>'+b.src+'</span></div>';
+
+      var cnt=document.createElement("div");
+      cnt.className="pv-mono pv-muted";
+      cnt.style.textAlign="right";
+      cnt.style.fontSize="11.5px";
+      cnt.textContent=b.events+"/24h";
+
       var seg=document.createElement("div");
       seg.className="pv-seg";
-      [["fix","Fix now","danger"],["backlog","Backlog","warn"],["ignore","Ignore",""]].forEach(function(opt){
+      [["fix","Fix","danger"],["backlog","Backlog","warn"],["ignore","Ignore",""]].forEach(function(opt){
         var btn=document.createElement("button");
         btn.type="button";
         btn.className="pv-seg-btn";
@@ -396,6 +443,7 @@ export const ARCHETYPES_5_TO_8: DecisionViewArchetype[] = [
         seg.appendChild(btn);
       });
       row.appendChild(left);
+      row.appendChild(cnt);
       row.appendChild(seg);
       list.appendChild(row);
     });

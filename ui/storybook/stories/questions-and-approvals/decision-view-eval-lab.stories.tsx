@@ -60,29 +60,10 @@ function ArchetypeStage({
 
   return (
     <div
-      className="mx-auto flex w-full flex-col gap-3 p-4"
+      className="mx-auto flex w-full flex-col gap-3 p-5"
       style={{ maxWidth }}
       data-testid={`archetype-stage-${archetype.id}`}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-        <div className="flex items-center gap-2">
-          <span className="font-mono font-medium text-foreground">
-            {archetype.shortName}
-          </span>
-          <span>·</span>
-          <span>{archetype.category}</span>
-        </div>
-        <span
-          className={
-            lint.pass
-              ? "rounded px-1.5 py-0.5 font-mono text-[11px] bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-              : "rounded px-1.5 py-0.5 font-mono text-[11px] bg-destructive/15 text-destructive"
-          }
-        >
-          {lint.pass ? "LINT PASS" : "LINT FAIL"} · {lint.score}/100
-        </span>
-      </div>
-
       <DecisionViewCard
         interaction={interaction}
         onSubmitDecision={async (current, decision) => {
@@ -110,6 +91,15 @@ function ArchetypeStage({
           });
         }}
       />
+
+      <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-muted-foreground/75">
+        <span>
+          <span className="font-mono">{archetype.shortName}</span> · {archetype.category}
+        </span>
+        <span className="font-mono">
+          {lint.pass ? `lint ${lint.score}/100` : `lint fail ${lint.score}/100`}
+        </span>
+      </div>
 
       {lastPayload ? (
         <div className="rounded-md border border-border bg-muted/30 p-3 text-xs">

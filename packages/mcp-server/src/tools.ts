@@ -631,9 +631,9 @@ export function createToolDefinitions(
         "Follow the 5 Hard Rules for HTML:",
         "1) Never duplicate Paperclip's chrome (no outer h1/h2 title, subtitle, summary banner, or Submit/Cancel buttons — Paperclip renders the header and trusted footer).",
         "2) Hierarchy through typography & spacing, not nested boxes (max 1 border depth; use hairline .pv-list/.pv-row, never card-in-card or ALL-CAPS labels).",
-        "3) Match the real medium (tweets as tweets, emails as emails, diffs as .pv-diff, visual picks as .pv-grid-3 gallery cards, specs as editorial outlines).",
-        "4) Make tweaks effortless (inline .pv-prose, .pv-seg/.pv-seg-btn toggles, .pv-chip modifiers, .pv-slider, .pv-mono for numbers/IDs; always call window.paperclip.setDraft({ value, summary, valid }) and honor window.paperclip.readOnly).",
-        "5) Always use the pre-injected .pv-* micro-kit (.pv-root, .pv-tabs/.pv-tab, .pv-seg/.pv-seg-btn, .pv-prose, .pv-input, .pv-list/.pv-row, .pv-card, .pv-chip, .pv-slider, .pv-diff, .pv-bar, .pv-mono, .pv-badge, .pv-dot) and var(--pv-*)/var(--color-*) tokens — never hardcode light/dark hex backgrounds or text colors.",
+        "3) Match the real medium (connected .pv-thread for X threads, Superhuman-style email headers, unified .pv-diff with line numbers, .pv-grid-3 gallery cards, .pv-timeline for schedules, .pv-check checkboxes for batch cleanup, .pv-stacked-bar for budgets, editorial outlines with .pv-icon-btn + .pv-callout for specs).",
+        "4) Make tweaks effortless and quiet (progressive-disclosure .pv-ghost-btn instead of lonely empty note inputs, .pv-row--dimmed/.pv-strike for skipped/ignored/archived rows, borderless .pv-prose, filled-track .pv-slider with --pv-pct, .pv-switch, .pv-mono for numbers/IDs; always call window.paperclip.setDraft({ value, summary, valid }) and honor window.paperclip.readOnly).",
+        "5) Always use the pre-injected .pv-* micro-kit and var(--pv-*)/var(--color-*) tokens — never hardcode light/dark hex backgrounds or text colors.",
       ].join(" "),
       createRequestDecisionViewToolSchema,
       async ({ issueId, ...body }) =>
