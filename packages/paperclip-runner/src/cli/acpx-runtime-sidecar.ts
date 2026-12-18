@@ -943,6 +943,62 @@ function createRuntimeEventStep(
 /** Turns whose native plan approval was declined after capturing the proposal. */
 const planProposalTurns = new Set<string>();
 
+function observeSidecarCompactionEvent(
+  guard: ReturnType<typeof createClaudeCompactionLoopGuard> | null,
+  event: AcpRuntimeEvent,
+  activeHost: AcpxRuntimeHost,
+  state: { interrupted: boolean },
+): void {
+  if (!guard) return;
+  if (event.type === "tool_call") {
+    guard.observeProgress();
+    return;
+  }
+  if (event.type === "text_delta" && event.stream !== "thought") {
+    const banner = classifyClaudeStatusBanner(
+      event.text,
+      typeof event.messageId === "string" && event.messageId ? event.messageId : null,
+    );
+    if (banner) {
+      const trip = guard.observeBanner(banner);
+      if (trip && !state.interrupted) {
+        state.interrupted = true;
+        void activeHost.interruptActiveTurn(trip.code).catch(() => undefined);
+      }
+    } else if (event.text.trim().length > 0) {
+      guard.observeProgress();
+    }
+  }
+}
+
+function applySidecarCompactionTerminal(
+  terminal: Record<string, unknown>,
+  guard: ReturnType<typeof createClaudeCompactionLoopGuard> | null,
+  agent: string | undefined,
+): Record<string, unknown> {
+  if (guard?.tripped) {
+    return {
+      status: "failed",
+      error: {
+        code: guard.tripped.code,
+        message: guard.tripped.message,
+        retryable: false,
+      },
+    };
+  }
+  if (agent === "claude" && terminal.status === "failed") {
+    const err = record(terminal.error);
+    const msg = text(err.message);
+    if (msg && isClaudeContextWindowExhaustedText(msg)) {
+      return {
+        ...terminal,
+        error: { ...err, code: CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE, retryable: false },
+      };
+    }
+  }
+  return terminal;
+}
+
 async function pumpTurn(
   currentTurnId: string,
   runtimeTurn: AcpxRuntimeTurn,
@@ -955,29 +1011,11 @@ async function pumpTurn(
 ): Promise<void> {
   let terminal: Record<string, unknown>;
   const compactionGuard = openParams?.agent === "claude" ? createClaudeCompactionLoopGuard() : null;
-  let compactionInterrupted = false;
+  const compactionState = { interrupted: false };
   try {
     const step = createRuntimeEventStep(currentTurnId, toolEvidence);
     for await (const event of runtimeTurn.events) {
-      if (compactionGuard) {
-        if (event.type === "tool_call") {
-          compactionGuard.observeProgress();
-        } else if (event.type === "text_delta" && event.stream !== "thought") {
-          const banner = classifyClaudeStatusBanner(
-            event.text,
-            typeof event.messageId === "string" && event.messageId ? event.messageId : null,
-          );
-          if (banner) {
-            const trip = compactionGuard.observeBanner(banner);
-            if (trip && !compactionInterrupted) {
-              compactionInterrupted = true;
-              void activeHost.interruptActiveTurn(trip.code).catch(() => undefined);
-            }
-          } else if (event.text.trim().length > 0) {
-            compactionGuard.observeProgress();
-          }
-        }
-      }
+      observeSidecarCompactionEvent(compactionGuard, event, activeHost, compactionState);
       step.accept(event);
     }
     const result = await runtimeTurn.result;
@@ -1012,25 +1050,7 @@ async function pumpTurn(
       diagnostic("acpx_terminal_usage_unavailable", safeMessage(error));
     }
     terminal = openParams ? acpxTerminalResult(result, openParams.agent, process.env, sessionFailure.value) : boundedSidecarValue(result);
-    if (compactionGuard?.tripped) {
-      terminal = {
-        status: "failed",
-        error: {
-          code: compactionGuard.tripped.code,
-          message: compactionGuard.tripped.message,
-          retryable: false,
-        },
-      };
-    } else if (openParams?.agent === "claude" && terminal.status === "failed") {
-      const err = record(terminal.error);
-      const msg = text(err.message);
-      if (msg && isClaudeContextWindowExhaustedText(msg)) {
-        terminal = {
-          ...terminal,
-          error: { ...err, code: CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE, retryable: false },
-        };
-      }
-    }
+    terminal = applySidecarCompactionTerminal(terminal, compactionGuard, openParams?.agent);
   } catch (error) {
     terminal = {
       status: "failed",
@@ -1159,10 +1179,15 @@ function disarmProviderTurn(): void {
 
 async function pumpProviderTurn(currentTurnId: string, cycles: AcpxProviderCycleStream, activeHost: AcpxRuntimeHost): Promise<void> {
   let terminal: Record<string, unknown>;
+  const compactionGuard = openParams?.agent === "claude" ? createClaudeCompactionLoopGuard() : null;
+  const compactionState = { interrupted: false };
   try {
     const step = createRuntimeEventStep(currentTurnId);
     let item = await cycles.next();
-    for (; item?.type === "event"; item = await cycles.next()) step.accept(item.event);
+    for (; item?.type === "event"; item = await cycles.next()) {
+      observeSidecarCompactionEvent(compactionGuard, item.event, activeHost, compactionState);
+      step.accept(item.event);
+    }
     const result = item?.type === "ended" ? item.result
       : { status: "failed" as const, error: { code: CLAUDE_PROVIDER_TURN_CLOSED, message: "Claude's own turn ended without its result.", retryable: false } };
     if (result.status === "completed") {
@@ -1174,6 +1199,7 @@ async function pumpProviderTurn(currentTurnId: string, cycles: AcpxProviderCycle
     } else {
       terminal = { status: "failed", error: result.error };
     }
+    terminal = applySidecarCompactionTerminal(terminal, compactionGuard, openParams?.agent);
   } catch (error) {
     terminal = { status: "failed", error: { message: safeMessage(error), retryable: false } };
   } finally {

@@ -53,7 +53,10 @@ export function createClaudeCompactionLoopGuard(options?: { maxUnproductiveCompa
     observeBanner(banner: ClaudeStatusBanner): ClaudeCompactionLoopTrip | null {
       if (tripped || banner.category !== "context_compaction") return null;
       if (banner.phase === "failed") {
-        if (TRANSIENT_COMPACTION_ABORT_RE.test(banner.summary)) return null;
+        if (TRANSIENT_COMPACTION_ABORT_RE.test(banner.summary)) {
+          compactionsWithoutProgress = Math.max(0, compactionsWithoutProgress - 1);
+          return null;
+        }
         tripped = {
           code: CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE,
           reason: "compaction_failed",

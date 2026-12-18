@@ -78,6 +78,16 @@ describe("createClaudeCompactionLoopGuard", () => {
       detail: "Conversation too long",
     });
   });
+
+  it("resets the compaction count after a transient compaction abort so a retry does not false-trip", () => {
+    const aborted = classifyClaudeStatusBanner("\n\nCompacting failed: aborted", null)!;
+    const guard = createClaudeCompactionLoopGuard();
+    expect(guard.observeBanner(running)).toBeNull();
+    expect(guard.observeBanner(aborted)).toBeNull();
+    expect(guard.observeBanner(running)).toBeNull();
+    expect(guard.observeBanner(completed)).toBeNull();
+    expect(guard.tripped).toBeNull();
+  });
 });
 
 describe("isClaudeContextWindowExhaustedText", () => {

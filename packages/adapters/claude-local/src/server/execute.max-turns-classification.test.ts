@@ -211,4 +211,60 @@ describe("claude_local failure classification precedence", () => {
     expect(result.clearSession).toBe(true);
     expect(result.resultJson).toMatchObject({ stopReason: "context_window_exhausted" });
   });
+
+  it("retries once in a fresh session when a resumed CLI session exhausts context before tool work", async () => {
+    let call = 0;
+    runAdapterExecutionTargetProcess.mockImplementation(async (_runId: string, _target: unknown, _command: string, args: string[]) => {
+      if (args.includes("--version")) {
+        return { exitCode: 0, signal: null, timedOut: false, stdout: "2.1.284 (Claude Code)", stderr: "", pid: 1, startedAt: new Date().toISOString() };
+      }
+      call += 1;
+      if (call === 1) {
+        return buildProcResult({ subtype: "error", is_error: true, result: "Prompt is too long" });
+      }
+      return {
+        ...buildProcResult({ subtype: "success", is_error: false, session_id: "claude-session-fresh", result: "Recovered in fresh session." }),
+        exitCode: 0,
+      };
+    });
+
+    const ctx = buildContext();
+    ctx.runtime.sessionId = "11111111-1111-4111-8111-111111111111" as never;
+    const result = await execute(ctx as never);
+
+    expect(call).toBe(2);
+    expect(result.exitCode).toBe(0);
+    expect(result.sessionId).toBe("claude-session-fresh");
+  });
+
+  it("does not replay a resumed CLI session that exhausted context after tool work already ran", async () => {
+    let call = 0;
+    runAdapterExecutionTargetProcess.mockImplementation(async (_runId: string, _target: unknown, _command: string, args: string[]) => {
+      if (args.includes("--version")) {
+        return { exitCode: 0, signal: null, timedOut: false, stdout: "2.1.284 (Claude Code)", stderr: "", pid: 1, startedAt: new Date().toISOString() };
+      }
+      call += 1;
+      return {
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        stdout: [
+          JSON.stringify({ type: "system", subtype: "init", session_id: "claude-session-1", model: "claude-sonnet" }),
+          JSON.stringify({ type: "assistant", session_id: "claude-session-1", message: { content: [{ type: "tool_use", id: "tu-1", name: "Figma", input: {} }] } }),
+          JSON.stringify({ type: "result", session_id: "claude-session-1", subtype: "error", is_error: true, result: "Prompt is too long" }),
+        ].join("\n"),
+        stderr: "",
+        pid: 321,
+        startedAt: new Date().toISOString(),
+      };
+    });
+
+    const ctx = buildContext();
+    ctx.runtime.sessionId = "11111111-1111-4111-8111-111111111111" as never;
+    const result = await execute(ctx as never);
+
+    expect(call).toBe(1);
+    expect(result.errorCode).toBe("context_window_exhausted");
+    expect(result.clearSession).toBe(true);
+  });
 });

@@ -84,6 +84,7 @@ import {
   isClaudeUnknownSessionError,
   isClaudePoisonedPreviousMessageIdError,
   isClaudeContextWindowExhaustedError,
+  claudeStreamHasToolUse,
   isClaudeImageProcessingError,
   isClaudeModelNotFoundError,
 } from "./parse.js";
@@ -1437,6 +1438,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ? "poisoned"
           : isClaudeImageProcessingError(initial.parsed)
           ? "image"
+          : isClaudeContextWindowExhaustedError(initial.parsed) && !claudeStreamHasToolUse(initial.proc.stdout)
+          ? "context_exhausted"
           : null
         : null;
 
@@ -1446,6 +1449,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ? "returned a poisoned message-id"
           : sessionErrorKind === "image"
           ? "contains an unprocessable image"
+          : sessionErrorKind === "context_exhausted"
+          ? "exhausted its context window before tool work"
           : "is unavailable";
       await onLog(
         "stdout",

@@ -4426,6 +4426,8 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
     let stalledToolTimer: ReturnType<typeof setInterval> | undefined;
     let compactionExhausted: { reason: "compaction_loop" | "compaction_failed"; message: string } | null = null;
     let compactionsWithoutProgress = 0;
+    let attemptedResumeWithNoTools = false;
+    let attemptResult: AdapterExecutionResult | null = null;
     let armTurnCancelDeadline: (() => void) | null = null;
     let forcedStop = false;
     let runtimeStopConfirmed = false;
@@ -5513,7 +5515,9 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
                   }
                 } else if (!messageId && trimmed.startsWith("Compacting failed")) {
                   const detail = trimmed.slice("Compacting failed".length).replace(/^[:.]\s*/, "");
-                  if (!ACPX_TRANSIENT_COMPACTION_ABORT_RE.test(detail)) {
+                  if (ACPX_TRANSIENT_COMPACTION_ABORT_RE.test(detail)) {
+                    compactionsWithoutProgress = Math.max(0, compactionsWithoutProgress - 1);
+                  } else {
                     compactionExhausted = {
                       reason: "compaction_failed",
                       message:
@@ -5730,6 +5734,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         if (contextWindowExhausted) {
           clearSession = true;
           runtimeSettlement = { ...runtimeSettlement, discardPersistentState: true };
+          attemptedResumeWithNoTools = resumedSession && interruptionTools.size === 0 && !incompleteToolInventory;
         }
         const terminalStopReason = compactionLoopTripped
           ? ACPX_CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE
@@ -6243,11 +6248,12 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       if (asString(previousSession.acpSessionId, "") && result.sessionParams?.configFingerprint
         && (previousSession.configFingerprint !== result.sessionParams.configFingerprint
           || previousSession.sessionKey !== result.sessionParams.sessionKey)) {
-        return { ...result, resultJson: { ...result.resultJson,
+        attemptResult = { ...result, resultJson: { ...result.resultJson,
           sessionReset: { code: "acpx_session_identity_changed", reason: "The agent configuration or execution identity changed." },
         } };
+        return attemptResult;
       }
-      return result;
+      attemptResult = result;
     } finally {
       // Record the in-memory evidence synchronously, but never let diagnostic
       // persistence hold the staging lease or delay the completed run's return.
@@ -6282,6 +6288,25 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         void emitRunPhaseTiming(ctx, "release_staging_lease", now() - leaseStart, "ok");
       }
     }
+    if (
+      attemptResult &&
+      attemptResult.errorCode === ACPX_CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE &&
+      attemptResult.clearSession &&
+      attemptedResumeWithNoTools &&
+      !ctx.signal?.aborted &&
+      ctx.context?.paperclipContextExhaustedFreshRetry !== true
+    ) {
+      await ctx.onLog(
+        "stdout",
+        "[paperclip] ACPX resume session exhausted its context window before tool work; retrying once with a fresh session.\n",
+      );
+      return executeAcpxEngine({
+        ...ctx,
+        runtime: { ...ctx.runtime, sessionId: null, sessionParams: null, sessionDisplayId: null },
+        context: { ...ctx.context, paperclipContextExhaustedFreshRetry: true },
+      });
+    }
+    return attemptResult!;
   };
 }
 

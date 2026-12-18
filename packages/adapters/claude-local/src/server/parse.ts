@@ -406,6 +406,23 @@ export function isClaudeContextWindowExhaustedError(parsed: Record<string, unkno
   return allMessages.some((msg) => CLAUDE_CONTEXT_WINDOW_EXHAUSTED_RE.test(msg));
 }
 
+export function claudeStreamHasToolUse(stdout: string): boolean {
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith("{")) continue;
+    const event = parseJson(line);
+    if (!event || asString(event.type, "") !== "assistant") continue;
+    const message = parseObject(event.message);
+    const content = Array.isArray(message.content) ? message.content : [];
+    for (const entry of content) {
+      if (typeof entry === "object" && entry !== null && !Array.isArray(entry) && asString((entry as Record<string, unknown>).type, "") === "tool_use") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function buildClaudeTransientHaystack(input: {
   parsed?: Record<string, unknown> | null;
   stdout?: string | null;
