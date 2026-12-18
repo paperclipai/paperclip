@@ -250,6 +250,15 @@ describe("MarkdownBody", () => {
     expect(html).not.toContain("javascript:");
   });
 
+  it("renders an absolute local file path link as a copyable path instead of a same-origin link", () => {
+    const html = renderMarkdown("[Report](</Volumes/Example/Project Files/report.md>)");
+
+    expect(html).not.toContain('href="/Volumes/');
+    expect(html).toContain("Report");
+    expect(html).toContain("/Volumes/Example/Project Files/report.md");
+    expect(html).not.toContain("%20");
+  });
+
   it("uses the current company agent appearance for an old saved mention", () => {
     mockUseOptionalCompany.mockReturnValue({ companies: [{ issuePrefix: "PAP" }], selectedCompanyId: "company-1" });
     const client = new QueryClient();

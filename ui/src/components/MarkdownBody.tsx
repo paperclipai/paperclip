@@ -50,6 +50,7 @@ import {
   externalObjectProviderLabel,
 } from "../lib/external-objects";
 import { normalizeExternalObjectHref } from "../lib/external-object-href";
+import { decodeLocalFilePath, isLocalAbsoluteFilePath } from "../lib/local-file-path";
 import { safeNavigableUrl } from "../lib/safe-url";
 import { copyTextToClipboard } from "../lib/clipboard";
 import type {
@@ -463,6 +464,7 @@ function remarkSchemaCodeBlocks() {
 
 function safeMarkdownUrlTransform(url: string): string {
   if (url.startsWith(WORKSPACE_FILE_HREF_PREFIX)) return url;
+  if (isLocalAbsoluteFilePath(url)) return url;
   const mention = parseMentionChipHref(url);
   if (!mention) return defaultUrlTransform(url);
   if (mention.kind === "issue") return safeNavigableUrl(url) ?? "";
@@ -880,6 +882,13 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({
     knownPrefixSet,
   } = useContext(MarkdownRenderContext);
   const href = companyPathFromProtocolRelativeHref(rawHref, knownPrefixes);
+  if (isLocalAbsoluteFilePath(href)) {
+    return (
+      <span title="Local file path. It cannot be opened from the browser; attach the file to the task to share it with reviewers.">
+        {linkChildren} <code>{decodeLocalFilePath(href ?? "")}</code>
+      </span>
+    );
+  }
   const workspaceFileRef = parseWorkspaceFileHref(href);
   if (workspaceFileRef) {
     return (
