@@ -9654,4 +9654,252 @@ describe("classifyAcpxTurnFailureErrorFamily", () => {
     ).toBeNull();
     expect(classifyAcpxTurnFailureErrorFamily({ message: "" })).toBeNull();
   });
+
+  it("classifies Connection dropped without an explicit errno as transient_upstream", () => {
+    expect(
+      classifyAcpxTurnFailureErrorFamily({ message: "API Error: Connection dropped" }),
+    ).toBe("transient_upstream");
+  });
+});
+
+describe("ACPX issue #26122 regressions", () => {
+  it("prepares a fresh persistent session when sessionParams are cleared so acpx does not silently reuse a stale record", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const callOrder: string[] = [];
+    const staleHandle = {
+      sessionKey: "stale-key",
+      backend: "acpx",
+      runtimeSessionName: "stale-name",
+      backendSessionId: "old-session-id",
+    };
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({
+        ...buildRuntime(),
+        findSession: async () => {
+          callOrder.push("findSession");
+          return staleHandle;
+        },
+        prepareFreshSession: async ({ handle }: { handle: unknown }) => {
+          expect(handle).toBe(staleHandle);
+          callOrder.push("prepareFreshSession");
+        },
+        ensureSession: async (input: { sessionKey: string }) => {
+          callOrder.push("ensureSession");
+          return {
+            sessionKey: input.sessionKey,
+            backend: "acpx",
+            runtimeSessionName: input.sessionKey,
+            backendSessionId: "fresh-session-id",
+          };
+        },
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "fresh-after-reset",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: { sessionParams: null },
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+
+    expect(result.exitCode).toBe(0);
+    expect(callOrder).toEqual(["findSession", "prepareFreshSession", "ensureSession"]);
+  });
+
+  it("prepares a fresh persistent session before retrying when resume fails", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const callOrder: string[] = [];
+    const staleHandle = {
+      sessionKey: "stale-key",
+      backend: "acpx",
+      runtimeSessionName: "stale-name",
+      backendSessionId: "broken-session-id",
+    };
+    let failNextResume = false;
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({
+        ...buildRuntime(),
+        findSession: async () => {
+          callOrder.push("findSession");
+          return staleHandle;
+        },
+        prepareFreshSession: async () => {
+          callOrder.push("prepareFreshSession");
+        },
+        ensureSession: async (input: { sessionKey: string; resumeSessionId?: string }) => {
+          callOrder.push(`ensureSession:${input.resumeSessionId ?? "fresh"}`);
+          if (failNextResume) {
+            failNextResume = false;
+            throw new Error("Session not found: broken-session-id");
+          }
+          return {
+            sessionKey: input.sessionKey,
+            backend: "acpx",
+            runtimeSessionName: input.sessionKey,
+            backendSessionId: "fresh-after-retry",
+          };
+        },
+      }) as never,
+    });
+
+    const first = await execute({
+      runId: "seed-for-resume-retry",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+    callOrder.length = 0;
+    failNextResume = true;
+
+    const second = await execute({
+      runId: "resume-retry",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: { sessionParams: first.sessionParams },
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+
+    expect(second.exitCode).toBe(0);
+    expect(second.clearSession).toBe(true);
+    expect(callOrder).toEqual([
+      `ensureSession:${first.sessionId}`,
+      "findSession",
+      "prepareFreshSession",
+      "ensureSession:fresh",
+    ]);
+  });
+
+  it("acknowledges a graceful Stop when the local provider process exits shortly after runtime.close()", async () => {
+    const { spawn } = await import("node:child_process");
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const abort = new AbortController();
+    let child: ReturnType<typeof spawn> | null = null;
+    const killChild = () => {
+      try { child?.kill("SIGKILL"); } catch { /* already exited */ }
+    };
+
+    const execute = createAcpxEngineExecutor({
+      createRuntime: (options: { onAgentSpawn?: (meta: { pid: number; startedAt: string }) => Promise<void> }) => ({
+        ...buildRuntime(),
+        ensureSession: async (input: { sessionKey: string }) => {
+          const spawned = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { stdio: "ignore" });
+          child = spawned;
+          await new Promise<void>((resolve, reject) => {
+            spawned.once("spawn", resolve);
+            spawned.once("error", reject);
+          });
+          await options.onAgentSpawn?.({ pid: spawned.pid!, startedAt: new Date().toISOString() });
+          return {
+            sessionKey: input.sessionKey,
+            backend: "acpx",
+            runtimeSessionName: input.sessionKey,
+            backendSessionId: "graceful-stop-session",
+          };
+        },
+        startTurn: () => ({
+          events: (async function* () {
+            abort.abort(new Error("Operator Stop"));
+          })(),
+          cancel: async () => {},
+          result: Promise.resolve({ status: "cancelled", stopReason: "cancelled" }),
+        }),
+        close: async () => {
+          // Simulate a child process that finishes exiting ~80ms after runtime.close() resolves.
+          setTimeout(killChild, 80);
+        },
+      }) as never,
+    });
+
+    try {
+      const result = await execute({
+        runId: "graceful-delayed-exit",
+        agent: { id: "agent-1", companyId: "company-1" },
+        runtime: {},
+        config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), cwd, graceSec: 5 },
+        context: {},
+        signal: abort.signal,
+        onMeta: async () => {},
+        onLog: async () => {},
+      } as never);
+
+      expect(result.resultJson?.executionCancellation).toMatchObject({
+        state: "acknowledged",
+        forced: false,
+      });
+    } finally {
+      killChild();
+    }
+  });
+
+  it("surfaces compaction and API error lines from output when typed AIR sessionFailure only has a generic fallback title", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({
+        ...buildRuntime(),
+        startTurn: () => ({
+          events: (async function* () {
+            yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+            yield { type: "text_delta", text: "\n\nCompacting failed: aborted", tag: "agent_message_chunk" };
+            yield {
+              type: "text_delta",
+              text: "\nAPI Error: Connection dropped (ECONNRESET). A VPN, firewall, or security software can cause this.",
+              tag: "agent_message_chunk",
+            };
+          })(),
+          cancel: async () => {},
+          result: Promise.resolve({
+            status: "completed",
+            stopReason: "end_turn",
+            _meta: {
+              jetbrains: {
+                air: {
+                  version: 1,
+                  sessionFailure: {
+                    severity: "error",
+                    category: "service",
+                    title: "The model provider reported an error.",
+                  },
+                },
+              },
+            },
+          }),
+        }),
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "generic-service-failure",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+
+    expect(result.errorCode).toBe("acpx_turn_failed");
+    expect(result.errorFamily).toBe("transient_upstream");
+    expect(result.errorMessage).toContain("API Error: Connection dropped (ECONNRESET)");
+    expect(result.errorMessage).toContain("Compacting failed: aborted");
+    expect(result.resultJson?.terminalSessionFailure).toMatchObject({
+      category: "service",
+      details: expect.stringContaining("API Error: Connection dropped (ECONNRESET)"),
+    });
+  });
 });

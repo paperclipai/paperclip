@@ -3499,7 +3499,31 @@ const ACPX_CAPACITY_CAP_RE =
 // reset. It is very likely to succeed on a later attempt, which is exactly
 // what the server's bounded transient-retry ladder exists for.
 const ACPX_TRANSPORT_STALL_RE =
-  /(?:response[\s_-]?stalled|stalled[\s_-]?mid[\s_-]?stream|mid[\s_-]?stream[\s_-]?stall|(?:stream|response|turn)[\s_-]?stalled|stream[\s_-]?(?:stall|idle)|idle[\s_-]?timeout|no ping ack|stalled ping|transport[\s_-]?(?:stall|lost|closed|reset)|connection[\s_-]?reset|connection[\s_-]?closed?\b|econnreset|socket hang ?up|premature[\s_-]?(?:close|end)|unexpected end of (?:stream|json|data|input)|stream[\s_-]?(?:closed|ended)[\s_-]?(?:unexpectedly|prematurely)|\bgoaway\b)/i;
+  /(?:response[\s_-]?stalled|stalled[\s_-]?mid[\s_-]?stream|mid[\s_-]?stream[\s_-]?stall|(?:stream|response|turn)[\s_-]?stalled|stream[\s_-]?(?:stall|idle)|idle[\s_-]?timeout|no ping ack|stalled ping|transport[\s_-]?(?:stall|lost|closed|reset)|connection[\s_-]?reset|connection[\s_-]?dropped|connection[\s_-]?closed?\b|econnreset|socket hang ?up|premature[\s_-]?(?:close|end)|unexpected end of (?:stream|json|data|input)|stream[\s_-]?(?:closed|ended)[\s_-]?(?:unexpectedly|prematurely)|\bgoaway\b)/i;
+
+const GENERIC_TERMINAL_SESSION_FAILURE_TITLE_RE =
+  /^(?:The model provider reported an error\.|Claude Agent encountered an internal error\.|ACP agent reported a terminal [a-z_]+ failure\.)$/i;
+
+const PROVIDER_OUTPUT_ERROR_LINE_RE = /^(?:API Error:\s*\S|Compacting failed\b)/i;
+
+function isGenericTerminalSessionFailureTitle(title?: string): boolean {
+  const trimmed = title?.trim() ?? "";
+  return trimmed.length === 0 || GENERIC_TERMINAL_SESSION_FAILURE_TITLE_RE.test(trimmed);
+}
+
+function extractProviderErrorFromOutput(outputSegments: string[]): string | null {
+  const lines: string[] = [];
+  const seen = new Set<string>();
+  for (const segment of outputSegments) {
+    for (const rawLine of segment.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || !PROVIDER_OUTPUT_ERROR_LINE_RE.test(line) || seen.has(line)) continue;
+      seen.add(line);
+      lines.push(line);
+    }
+  }
+  return lines.length > 0 ? lines.join("\n") : null;
+}
 
 // Terminal-session categories that already have their own recovery contract
 // (sign-in, quota/context/budget limits). A stall-ish word in their text must
@@ -4825,6 +4849,18 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             .catch(() => {});
         };
 
+        const prepareFreshPersistentSessionIfNeeded = async (): Promise<void> => {
+          if (prepared.mode !== "persistent") return;
+          if (typeof runtime.findSession !== "function" || typeof runtime.prepareFreshSession !== "function") return;
+          const existing = await runtime.findSession({
+            sessionKey: prepared.sessionKey,
+            agent: prepared.acpxAgent,
+          });
+          if (existing) {
+            await runtime.prepareFreshSession({ handle: existing });
+          }
+        };
+
         try {
           if (!handle) {
             try {
@@ -4835,6 +4871,9 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               let ensureSessionMs: number | undefined;
               handle = await measureStartupStep(ctx, now, "acp.handshake", async () => {
                 const ensureSessionStart = now();
+                if (!resumeSessionId) {
+                  await prepareFreshPersistentSessionIfNeeded();
+                }
                 const established = await guardEnsureSession({
                   call: () =>
                     runtime.ensureSession({
@@ -4874,6 +4913,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               let retryEnsureSessionMs: number | undefined;
               handle = await measureStartupStep(ctx, now, "acp.handshake", async () => {
                 const ensureSessionStart = now();
+                await prepareFreshPersistentSessionIfNeeded();
                 const established = await guardEnsureSession({
                   call: () =>
                     runtime.ensureSession({
@@ -5604,9 +5644,24 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           skipRemoteClose: channelLost,
         };
 
-        const failureDiagnostic = !timedOut && !channelLost && !toolStalled && terminal.status === "failed"
+        let failureDiagnostic = !timedOut && !channelLost && !toolStalled && terminal.status === "failed"
           ? terminalSessionFailure
           : null;
+        if (
+          failureDiagnostic &&
+          !failureDiagnostic.details &&
+          isGenericTerminalSessionFailureTitle(failureDiagnostic.title)
+        ) {
+          const outputError = extractProviderErrorFromOutput(outputSegments);
+          if (outputError) {
+            failureDiagnostic = sanitizeTerminalSessionFailure(
+              { ...failureDiagnostic, details: outputError },
+              prepared.env,
+              ctx.authToken,
+              parseObject(ctx.config.env),
+            );
+          }
+        }
         const errorMessage = timedOut
           ? formatAdapterExecutionTimeoutErrorMessage(prepared.timeoutResolution)
           : channelLost
@@ -5619,7 +5674,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // fallback only labels a failure nothing else claimed.
         const classifiedFailure: AcpxTerminalFailureClassification | null =
           !timedOut && !channelLost && !toolStalled && terminal.status === "failed"
-            ? terminalFailureClassification ?? classifyTransportStallFallback(terminal.error, terminalSessionFailure)
+            ? terminalFailureClassification ?? classifyTransportStallFallback(terminal.error, failureDiagnostic)
             : null;
         await emitAcpxLog(ctx, {
           type: turnSucceeded ? "acpx.result" : "acpx.error",
@@ -6068,7 +6123,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           if (ctx.signal?.aborted && providerPid && !prepared.processSessionBridge) {
             for (let attempt = 0; attempt < 40; attempt += 1) {
               providerExited = capturedProcessExited(processIdentitySink.localProcess);
-              if (providerExited || !forcedStop) break;
+              if (providerExited || (!forcedStop && !runtimeStopConfirmed)) break;
               await new Promise((resolve) => setTimeout(resolve, 25));
             }
           }
