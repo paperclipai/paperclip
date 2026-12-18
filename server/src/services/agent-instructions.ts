@@ -1,5 +1,5 @@
 import { adoptAgentFiles, inspectAgentFile, fileHash, agentFilePath, isAgentFilesMigrationRequired, AgentFileLimitError, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
-import { invalidateAgentFileProjection, persistDurableAgentFiles, readDurableAgentFileBytes, resolveDurableAgentFileEntry, restoreDurableAgentFiles, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead, type DurableAgentFileHead } from "./agent-file-durability.js";
+import { getObservedDurableGeneration, invalidateAgentFileProjection, persistDurableAgentFiles, readDurableAgentFileBytes, resolveDurableAgentFileEntry, restoreDurableAgentFiles, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead, type DurableAgentFileHead } from "./agent-file-durability.js";
 import fs from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import path from "node:path";
@@ -766,7 +766,7 @@ export function agentInstructionsService(db?: Db) {
     if (!state.rootPath) return {};
     const filename = await assertInstructionPathSafe(state.rootPath, relativePath);
     if (connection && contentHash) {
-      const dates = await lookupManagedFileDates(agent, relativePath, contentHash, connection, generation);
+      const dates = await lookupManagedFileDates(agent, relativePath, contentHash, connection, generation ?? getObservedDurableGeneration(agent.companyId, agent.id));
       if (dates.createdAt || dates.updatedAt) return dates;
     }
     if (db && state.mode !== "external") return {};
@@ -797,6 +797,7 @@ export function agentInstructionsService(db?: Db) {
     return { rootPath: state.rootPath, entryFile: state.entryFile };
   }
   async function getBundle(agent: AgentLike, connection?: Pick<Db, "select">, prefetchedHead?: DurableAgentFileHead): Promise<AgentInstructionsBundle> {
+    if (prefetchedHead && agentInstructionsBundleMode(agent) !== "external") return (await readDurableBundle(agent, connection ?? db!, prefetchedHead))();
     const state = await resolveBundleState(agent);
     if (!state.rootPath) return toBundle(agent, state, []);
     await assertInstructionPathSafe(state.rootPath, state.entryFile);
@@ -809,13 +810,11 @@ export function agentInstructionsService(db?: Db) {
     }
     const [files, durableHead] = await Promise.all([
       listFilesRecursive(state.rootPath, { legacyExcludes: state.mode === "external" }),
-      prefetchedHead
-        ? Promise.resolve(prefetchedHead)
-        : connection && state.mode === "managed"
-          ? connection.select({ entries: agentFileRoots.entries }).from(agentFileRoots)
-            .where(and(eq(agentFileRoots.companyId, agent.companyId), eq(agentFileRoots.agentId, agent.id)))
-            .then((rows) => rows[0] ?? null)
-          : Promise.resolve(null),
+      connection && state.mode === "managed"
+        ? connection.select({ entries: agentFileRoots.entries }).from(agentFileRoots)
+          .where(and(eq(agentFileRoots.companyId, agent.companyId), eq(agentFileRoots.agentId, agent.id)))
+          .then((rows) => rows[0] ?? null)
+        : Promise.resolve(null),
     ]);
     const durableByPath = new Map((durableHead?.entries ?? []).flatMap((e) => (e.kind === "file" ? [[e.path, { size: e.size, sha256: e.sha256 }] as const] : [])));
     const summaries: AgentInstructionsFileSummary[] = [];

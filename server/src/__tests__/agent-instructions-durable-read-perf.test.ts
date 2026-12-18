@@ -19,6 +19,7 @@ import {
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentFileStore, fileHash } from "../services/agent-file-store.js";
 import { readDurableAgentFileBytes } from "../services/agent-file-durability.js";
+import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { agentInstructionsService, resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
 
 const objects = vi.hoisted(() => ({
@@ -282,5 +283,97 @@ describe("agent instructions durable read performance caches and coalescing", ()
     await readDurableAgentFileBytes({ companyId }, largeEntry);
     await readDurableAgentFileBytes({ companyId }, largeEntry);
     expect(objects.downloads).toHaveLength(2);
+  });
+
+  it("serves warm managed getBundle directly from the current durable head without walking or hashing local files", async () => {
+    const instructions = agentInstructionsService(db);
+    const [agentRow] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    expect(agentRow).toBeDefined();
+
+    const readdirSpy = vi.spyOn(fs, "readdir");
+    const openSpy = vi.spyOn(fs, "open");
+    try {
+      const { result: warmBundle, queries } = await captureQueries(() => instructions.getBundle(agentRow!));
+      expect(warmBundle.files.map((f) => f.path)).toEqual([entryFile, "docs/TOOLS.md"]);
+      expect(warmBundle.files.find((f) => f.path === entryFile)?.isEntryFile).toBe(true);
+      expect(queries.filter((q) => /agent_file_roots/i.test(q))).toHaveLength(1);
+      expect(readdirSpy).not.toHaveBeenCalled();
+      expect(openSpy).not.toHaveBeenCalled();
+    } finally {
+      readdirSpy.mockRestore();
+      openSpy.mockRestore();
+    }
+  });
+
+  it("caches findSaveRecord and getFileDates per durable generation and invalidates on commit or revert", async () => {
+    const revisions = agentInstructionRevisionService(db);
+    const instructions = agentInstructionsService(db);
+    const [agentRow] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    expect(agentRow).toBeDefined();
+    const target = { companyId, agentId };
+
+    const initial = await revisions.readCurrentAuthorized(target, board());
+    expect(initial).not.toBeNull();
+
+    const committedV1 = await revisions.commit(
+      { ...target, entryFile, content: "# Identity v1\n", baseRevisionId: initial!.revision.id, source: "board" },
+      board(),
+    );
+    expect(committedV1.changed).toBe(true);
+
+    const { result: firstRead, queries: firstReadQueries } = await captureQueries(() =>
+      revisions.readCurrentAuthorized(target, board()),
+    );
+    expect(firstRead?.content).toBe("# Identity v1\n");
+    expect(firstRead?.revision.actorUserId).toBe(userId);
+    expect(firstReadQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(1);
+
+    const { result: warmRepeat, queries: warmRepeatQueries } = await captureQueries(() =>
+      revisions.readCurrentAuthorized(target, board()),
+    );
+    expect(warmRepeat).toEqual(firstRead);
+    expect(warmRepeatQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(0);
+
+    const { result: firstDates, queries: firstDatesQueries } = await captureQueries(() =>
+      instructions.getFileDates(agentRow!, entryFile, firstRead!.revision.contentHash),
+    );
+    expect(firstDates.updatedAt ?? firstDates.createdAt).toBeTruthy();
+    expect(firstDatesQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(1);
+
+    const { result: cachedDates, queries: cachedDatesQueries } = await captureQueries(() =>
+      instructions.getFileDates(agentRow!, entryFile, firstRead!.revision.contentHash),
+    );
+    expect(cachedDates).toEqual(firstDates);
+    expect(cachedDatesQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(0);
+
+    await loseLocalProjection();
+    const { result: coldRepeat, queries: coldRepeatQueries } = await captureQueries(() =>
+      revisions.readCurrentAuthorized(target, board()),
+    );
+    expect(coldRepeat).toEqual(firstRead);
+    expect(coldRepeatQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(0);
+
+    const committedV2 = await revisions.commit(
+      { ...target, entryFile, content: "# Identity v2\n", baseRevisionId: committedV1.revision.id, source: "board" },
+      board(),
+    );
+    const revertedToV1 = await revisions.commit(
+      { ...target, entryFile, content: "# Identity v1\n", baseRevisionId: committedV2.revision.id, source: "board" },
+      board(),
+    );
+    expect(revertedToV1.changed).toBe(true);
+
+    const { result: afterRevert, queries: afterRevertQueries } = await captureQueries(() =>
+      revisions.readCurrentAuthorized(target, board()),
+    );
+    expect(afterRevert?.content).toBe("# Identity v1\n");
+    expect(afterRevert?.revision.createdAt).toBe(revertedToV1.revision.createdAt);
+    expect(afterRevertQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(1);
+
+    const { result: revertedDates, queries: revertedDatesQueries } = await captureQueries(() =>
+      instructions.getFileDates(agentRow!, entryFile, afterRevert!.revision.contentHash),
+    );
+    expect(revertedDates.updatedAt).toBe(revertedToV1.revision.createdAt);
+    expect(revertedDatesQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(1);
   });
 });

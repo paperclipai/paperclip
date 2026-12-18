@@ -87,8 +87,83 @@ function headOwner(target: InstructionTarget, entryFile: string) {
   );
 }
 
+type SaveRecord = typeof activityLog.$inferSelect;
+type CachedSaveRecord = {
+  record: SaveRecord | undefined;
+  expiresAt: number;
+};
+const SAVE_RECORD_CACHE_MAX_ENTRIES = 512;
+const SAVE_RECORD_CACHE_TTL_MS = 300_000;
+const SAVE_RECORD_EMPTY_TTL_MS = 30_000;
+const saveRecordCaches = new WeakMap<Db, Map<string, CachedSaveRecord>>();
+
+function getSaveRecordCache(db: Db): Map<string, CachedSaveRecord> {
+  let cache = saveRecordCaches.get(db);
+  if (!cache) {
+    cache = new Map();
+    saveRecordCaches.set(db, cache);
+  }
+  return cache;
+}
+
+function saveRecordCacheKey(
+  companyId: string,
+  agentId: string,
+  generation: string,
+  entryFile: string,
+  contentHash: string,
+): string {
+  return `${companyId}\0${agentId}\0${generation}\0${entryFile}\0${contentHash}`;
+}
+
+function readCachedSaveRecord(
+  cache: Map<string, CachedSaveRecord>,
+  key: string,
+  now = Date.now(),
+): { hit: true; record: SaveRecord | undefined } | { hit: false } {
+  const entry = cache.get(key);
+  if (!entry) return { hit: false };
+  if (entry.expiresAt <= now) {
+    cache.delete(key);
+    return { hit: false };
+  }
+  cache.delete(key);
+  cache.set(key, entry);
+  return { hit: true, record: entry.record };
+}
+
+function writeCachedSaveRecord(
+  cache: Map<string, CachedSaveRecord>,
+  key: string,
+  record: SaveRecord | undefined,
+  now = Date.now(),
+): void {
+  const ttl = record ? SAVE_RECORD_CACHE_TTL_MS : SAVE_RECORD_EMPTY_TTL_MS;
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= SAVE_RECORD_CACHE_MAX_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, { record, expiresAt: now + ttl });
+}
+
+function invalidateSaveRecordCache(
+  cache: Map<string, CachedSaveRecord>,
+  companyId: string,
+  agentId: string,
+): void {
+  const prefix = `${companyId}\0${agentId}\0`;
+  for (const key of cache.keys()) {
+    if (key.startsWith(prefix)) {
+      cache.delete(key);
+    }
+  }
+}
+
 export function agentInstructionRevisionService(db: Db) {
   db = fileStorageDb(db);
+  const saveRecordCache = getSaveRecordCache(db);
   async function lockTarget(
     tx: Tx,
     target: InstructionTarget,
@@ -196,7 +271,6 @@ export function agentInstructionRevisionService(db: Db) {
       sql`${activityLog.details}->>'source' is distinct from 'adopted'`,
     );
   }
-  type SaveRecord = typeof activityLog.$inferSelect;
   function saveSource(source: unknown): AgentInstructionSource {
     if (source === "legacy_restore") return "restore";
     return source === "board" || source === "api" || source === "tool" || source === "cleanup" ? source : "api";
@@ -211,10 +285,20 @@ export function agentInstructionRevisionService(db: Db) {
       actorUserId: save.actorType === "user" ? save.actorId : null,
       responsibleUserId: save.responsibleUserId, sourceRunId: save.runId, createdAt: save.createdAt };
   }
-  async function findSaveRecord(tx: Pick<Db, "select">, target: InstructionTarget, entryFile: string, contentHash: string): Promise<SaveRecord | undefined> {
+  async function findSaveRecord(tx: Pick<Db, "select">, target: InstructionTarget, entryFile: string, contentHash: string, generation?: string): Promise<SaveRecord | undefined> {
+    const cacheKey = generation
+      ? saveRecordCacheKey(target.companyId, target.agentId, generation, entryFile, contentHash)
+      : null;
+    if (cacheKey) {
+      const cached = readCachedSaveRecord(saveRecordCache, cacheKey);
+      if (cached.hit) return cached.record;
+    }
     const [saved] = await tx.select().from(activityLog)
       .where(and(saveRecords(target, entryFile), eq(sql<string>`${activityLog.details}->>'contentHash'`, contentHash)))
       .orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
+    if (cacheKey) {
+      writeCachedSaveRecord(saveRecordCache, cacheKey, saved);
+    }
     return saved;
   }
   function applySaveRecord(row: Revision, saved: SaveRecord | undefined): Revision {
@@ -224,8 +308,8 @@ export function agentInstructionRevisionService(db: Db) {
   }
   // The content ETag carries no history. Its writer is the latest save of these
   // exact bytes, never the reader; bytes with no recorded save have no writer.
-  async function withSaveRecord(tx: Pick<Db, "select">, row: Revision): Promise<Revision> {
-    return applySaveRecord(row, await findSaveRecord(tx, row, row.entryFile, row.contentHash));
+  async function withSaveRecord(tx: Pick<Db, "select">, row: Revision, generation?: string): Promise<Revision> {
+    return applySaveRecord(row, await findSaveRecord(tx, row, row.entryFile, row.contentHash, generation));
   }
   // A history ID is a legacy revision, a save record, or the current content
   // ETag. A save's bytes are kept only while they are still current.
@@ -261,14 +345,14 @@ export function agentInstructionRevisionService(db: Db) {
         }
         return resolveManagedInstructionsRoot(agent);
       },
-      async (tx, agent, root) => {
+      async (tx, agent, root, _head, headGeneration) => {
         if (enforceReadAuthz) {
           await authorizeRead(tx, actor, target);
         }
         const entryFile = instructionPath(deriveBundleState(agent).entryFile);
         const bytes = await readInstructionBytes(root, entryFile);
         if (bytes === null) return null;
-        return snapshot(await withSaveRecord(tx, currentRow(target, entryFile, bytes)));
+        return snapshot(await withSaveRecord(tx, currentRow(target, entryFile, bytes), headGeneration));
       },
       () => withAgentFilesRestoredBeforeLock(() => db.transaction(async (tx) => {
         const lockedState = await lockTarget(tx, target, actor);
@@ -294,7 +378,7 @@ export function agentInstructionRevisionService(db: Db) {
         return async () => {
           const [raw, saved] = await Promise.all([
             readDurableAgentFileBytes(agent, entry, { maxBytes: MAX_INSTRUCTION_BYTES }),
-            findSaveRecord(db, target, entryFile, entry.sha256),
+            findSaveRecord(db, target, entryFile, entry.sha256, durableHead.generation),
           ]);
           const bytes = instructionBytes(raw);
           return snapshot(applySaveRecord(currentRow(target, entryFile, bytes), saved));
@@ -455,6 +539,9 @@ export function agentInstructionRevisionService(db: Db) {
       await bindEntry();
       return { row, changed: true };
     });
+    if (result.changed) {
+      invalidateSaveRecordCache(saveRecordCache, input.companyId, input.agentId);
+    }
     return { ...snapshot(result.row), changed: result.changed, materialization: "current" };
   }
 
