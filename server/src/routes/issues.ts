@@ -3875,22 +3875,8 @@ async function recordAgentChildTaskRead(
     statusVersion?: number | null;
   },
 ) {
-  if (req.actor.type !== "agent" || !req.actor.agentId || !req.actor.runId || issue.status !== "done") return;
-  let updatedAt = issue.updatedAt instanceof Date ? issue.updatedAt : null;
-  let lastStatusDecisionId = issue.lastStatusDecisionId;
-  let statusVersion = issue.statusVersion;
-  if (!updatedAt && typeof (db as { select?: unknown })?.select === "function") {
-    const [row] = await db
-      .select({ updatedAt: issueRows.updatedAt, lastStatusDecisionId: issueRows.lastStatusDecisionId, statusVersion: issueRows.statusVersion })
-      .from(issueRows)
-      .where(eq(issueRows.id, issue.id));
-    if (!row) return;
-    updatedAt = row.updatedAt;
-    lastStatusDecisionId = row.lastStatusDecisionId;
-    statusVersion = row.statusVersion;
-  }
-  if (!updatedAt) return;
-  const task = { ...issue, updatedAt, lastStatusDecisionId, statusVersion };
+  if (req.actor.type !== "agent" || !req.actor.agentId || !req.actor.runId || issue.status !== "done" || !(issue.updatedAt instanceof Date)) return;
+  const task = { ...issue, updatedAt: issue.updatedAt };
   await recordCompletedHandoffRead(db, { companyId: task.companyId, agentId: req.actor.agentId, runId: req.actor.runId, task })
     .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the completed handoff a run read"));
   if (!task.parentId) return;
@@ -12375,13 +12361,11 @@ export function issueRoutes(
   router.get("/issues/:id/documents", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
     if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
-    const [docs] = await Promise.all([
-      documentsSvc.listIssueDocuments(issue.id, {
-        companyId: issue.companyId,
-        includeSystem: req.query.includeSystem === "true",
-      }),
-      recordAgentChildTaskRead(db, req, issue),
-    ]);
+    const docs = await documentsSvc.listIssueDocuments(issue.id, {
+      companyId: issue.companyId,
+      includeSystem: req.query.includeSystem === "true",
+    });
+    await recordAgentChildTaskRead(db, req, issue);
     res.json(docs);
   });
 
@@ -12403,14 +12387,12 @@ export function issueRoutes(
       res.json(doc);
       return;
     }
-    const [, annotations] = await Promise.all([
-      recordAgentChildTaskRead(db, req, issue),
-      documentAnnotationsSvc.listThreadsForIssueDocument(issue.id, keyParsed.data, {
-        status: "open",
-        includeComments: shouldIncludeDocumentAnnotationComments(req),
-        viewer: annotationReactionViewer(req),
-      }),
-    ]);
+    const annotations = await documentAnnotationsSvc.listThreadsForIssueDocument(issue.id, keyParsed.data, {
+      status: "open",
+      includeComments: shouldIncludeDocumentAnnotationComments(req),
+      viewer: annotationReactionViewer(req),
+    });
+    await recordAgentChildTaskRead(db, req, issue);
     res.json({ ...doc, annotations });
   });
 
@@ -15196,7 +15178,7 @@ export function issueRoutes(
 
   router.get("/issues/:id/accepted-plan-decompositions", async (req, res) => {
     const sourceIssue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
-    if (!sourceIssue) return;
+    if (!sourceIssue || !(await assertIssueReadAllowed(req, res, sourceIssue))) return;
     res.json(await svc.listAcceptedPlanDecompositions(sourceIssue.id));
   });
 

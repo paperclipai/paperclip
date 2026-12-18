@@ -224,6 +224,7 @@ describeEmbeddedPostgres("GET /api/issues/:id subroutes narrow read-access looku
       "/watchdog",
       "/external-objects",
       "/external-object-summary",
+      "/accepted-plan-decompositions",
       `/comments/${randomUUID()}`,
     ];
 
