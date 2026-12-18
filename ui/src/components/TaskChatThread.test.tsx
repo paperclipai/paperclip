@@ -5910,6 +5910,10 @@ describe("TaskChatThread Paperclip Runner queue", () => {
     expect(container.textContent).toContain(action === "steer"
       ? "Couldn’t steer. Message is still queued." : "Couldn’t interrupt. Message is still queued.");
     expect(occurrenceCount(queuedComment.body)).toBe(1);
+    await act(async () => { render(<TaskChatThread {...props} queuedCommentQueue={null} />); });
+    expect(container.querySelector('[data-testid="task-chat-queued-messages"]')).toBeNull();
+    expect(container.textContent).not.toContain(action === "steer"
+      ? "Couldn’t steer. Message is still queued." : "Couldn’t interrupt. Message is still queued.");
   });
 
   it.each([
