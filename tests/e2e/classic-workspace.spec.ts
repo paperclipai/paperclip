@@ -1,6 +1,44 @@
 import { expect, test } from "@playwright/test";
 import { json, setup } from "./agent-chat.shared";
 
+test("opens the current document revision when the sidebar list is stale", async ({ page, request }) => {
+  const company = await json(await request.post("/api/companies", { data: { name: "Document revision refresh" } }));
+  try {
+    const issue = await json(await request.post(`/api/companies/${company.id}/issues`, {
+      data: { title: "Document revision refresh", status: "backlog" },
+    }));
+    const endpoint = `/api/issues/${issue.id}/documents`;
+    const original = await json(await request.put(`${endpoint}/spec`, {
+      data: { title: "Specification", format: "markdown", body: "Original revision", baseRevisionId: null },
+    }));
+    await json(await request.post(`/api/issues/${issue.id}/comments`, {
+      data: { body: "[Open specification](#document-spec)" },
+    }));
+    const initialList = await json(await request.get(endpoint));
+    let listReads = 0;
+    await page.route(url => url.pathname === endpoint, async route => {
+      listReads++;
+      await route.fulfill({ json: initialList });
+    });
+    await page.setViewportSize({ width: 1560, height: 960 });
+    await page.goto(`/${company.issuePrefix}/issues/${issue.identifier}`);
+    const chat = page.getByTestId("task-chat-thread");
+    await expect(chat.getByRole("link", { name: "Open specification", exact: true }).first()).toBeVisible();
+    await json(await request.put(`${endpoint}/spec`, {
+      data: { title: "Specification", format: "markdown", body: "New revision", baseRevisionId: original.latestRevisionId },
+    }));
+    const writes: string[] = [];
+    page.on("request", sent => { if (sent.method() === "PUT" && sent.url().endsWith(`${endpoint}/spec`)) writes.push(sent.url()); });
+    await chat.getByRole("link", { name: "Open specification", exact: true }).first().click();
+    const panel = page.locator("[data-side-panel-content-viewport]");
+    await expect(panel.getByRole("textbox", { name: "editable markdown" })).toContainText("New revision");
+    expect(listReads).toBeGreaterThan(0);
+    expect(writes).toEqual([]);
+  } finally {
+    await request.delete(`/api/companies/${company.id}`);
+  }
+});
+
 test("expanding an already visible plan briefly highlights it and preserves keyboard focus", async ({ page, request }) => {
   const company = await json(await request.post("/api/companies", { data: { name: "Plan focus" } }));
   const preference = await json(await request.get("/api/workspace-preferences/me"));

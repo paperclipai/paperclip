@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
+  assets,
+  issueAttachments,
   companies,
   createDb,
   documentRevisions,
@@ -41,7 +44,9 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
     await db.delete(documentRevisions);
     await db.delete(issueDocuments);
     await db.delete(documents);
+    await db.delete(issueAttachments);
     await db.delete(issues);
+    await db.delete(assets);
     await db.delete(heartbeatRuns);
     await db.delete(agents);
     await db.delete(companies);
@@ -90,6 +95,66 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
 
     return { issueId, companyId };
   }
+
+  async function attachmentInput() {
+    const { companyId, issueId } = await createIssueWithDocuments();
+    const [asset] = await db.insert(assets).values({
+      companyId, provider: "local_disk", objectKey: "notes.md", contentType: "text/markdown",
+      byteSize: 7, sha256: "fixture", originalFilename: "notes.md",
+    }).returning();
+    const [attachment] = await db.insert(issueAttachments).values({
+      companyId, issueId, assetId: asset!.id,
+    }).returning();
+    const key = `attachment-${attachment!.id}`;
+    const attachmentSource = { companyId, id: attachment!.id, assetId: asset!.id };
+    const input = { issueId, key, format: "markdown" as const, body: "# Notes", baseRevisionId: null, attachmentSource };
+    return input;
+  }
+
+  it("rejects a mismatched attachment key or a supplied base revision", async () => {
+    const input = await attachmentInput();
+    for (const change of [{ key: "another" }, { baseRevisionId: randomUUID() }]) {
+      await expect(svc.upsertIssueDocument({ ...input, ...change })).rejects.toMatchObject({
+        status: 422, details: { code: "invalid_attachment_creation" },
+      });
+    }
+  });
+
+  it("does not create a document after the source attachment is deleted", async () => {
+    const input = await attachmentInput();
+    await db.delete(issueAttachments).where(eq(issueAttachments.id, input.attachmentSource.id));
+    await expect(svc.upsertIssueDocument(input)).rejects.toMatchObject({ status: 404, message: "Attachment not found" });
+    expect(await svc.getIssueDocumentByKey(input.issueId, input.key)).toBeNull();
+  });
+
+  it("reports a busy document when the source attachment is locked", async () => {
+    const input = await attachmentInput();
+    await db.transaction(async tx => {
+      await tx.select().from(issueAttachments).where(eq(issueAttachments.id, input.attachmentSource.id)).for("update");
+      await expect(svc.upsertIssueDocument(input)).rejects.toMatchObject({
+        status: 409, details: { code: "attachment_document_busy" },
+      });
+    });
+  });
+
+  it("binds one document to a Markdown attachment and preserves its origin on later edits", async () => {
+    const input = await attachmentInput();
+    const { issueId, key, attachmentSource } = input;
+    const results = await Promise.allSettled([svc.upsertIssueDocument(input), svc.upsertIssueDocument(input)]);
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.find((result) => result.status === "rejected")).toMatchObject({
+      reason: { status: 409 },
+    });
+    const original = await svc.getIssueDocumentByKey(issueId, key, { includeAttachmentSource: true });
+    expect(original).toMatchObject({ sourceAttachmentId: attachmentSource.id, body: "# Notes", latestRevisionNumber: 1 });
+
+    await svc.upsertIssueDocument({
+      issueId, key, format: "markdown", body: "# Updated", baseRevisionId: original!.latestRevisionId,
+    });
+    expect(await svc.getIssueDocumentByKey(issueId, key, { includeAttachmentSource: true })).toMatchObject({
+      sourceAttachmentId: attachmentSource.id, body: "# Updated", latestRevisionNumber: 2,
+    });
+  });
 
   it("filters continuation summaries from default document lists and issue payload summaries", async () => {
     const { issueId } = await createIssueWithDocuments();
