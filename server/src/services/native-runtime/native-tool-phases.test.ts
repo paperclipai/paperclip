@@ -107,6 +107,33 @@ describe("concurrent phases within one tool.execute", () => {
     // authorize for 5 ms (charged to receipt), then 3 more authorize ms.
     expect(execute).toMatchObject({ durationMs: 20, authorizeMs: 13, receiptMs: 5, handlerMs: 2 });
   });
+
+  it("keeps attributing phases after a detached phase starts under a closed parent", async () => {
+    const { spans, tick, timing } = phaseFixture({ slowToolMs: 0 });
+    await timing.execute({ callId: "d", tool: "run_paperclip_script" }, async () => {
+      let detached!: Promise<void>;
+      let release: (() => void) | undefined;
+      let open!: () => void;
+      const opened = new Promise<void>((resolve) => { open = resolve; });
+      await measureToolPhase("receipt", async () => {
+        tick(2);
+        // Work that outlives its receipt frame and starts a phase after it closes.
+        detached = (async () => {
+          await opened;
+          await measureToolPhase("authorize", () => new Promise<void>((resolve) => { release = resolve; }));
+        })();
+      });
+      open();
+      while (!release) await Promise.resolve();
+      tick(4);
+      release!();
+      await detached;
+      // A later receipt is still charged as receipt.
+      await measureToolPhase("receipt", async () => { tick(3); });
+    });
+    const execute = spans.find((span) => span.span === "tool.execute");
+    expect(execute).toMatchObject({ durationMs: 9, receiptMs: 5, authorizeMs: 4, handlerMs: 0 });
+  });
 });
 
 describe("tool operation attribution", () => {

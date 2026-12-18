@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
-import { companySkills, companySkillSources, documents, issueDocuments, issues } from "@paperclipai/db";
+import { companies, companySkills, companySkillSources, documents, issueDocuments, issues } from "@paperclipai/db";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
 import { documentService } from "../documents.js";
@@ -108,10 +108,29 @@ describe("runner tool query budget", () => {
     expect(result).toMatchObject({ result: [true, true, "notes"] });
     // The script's own bind plus one per nested call; the stop-state checks
     // before each nested call read only the run's status and the task's mode.
-    const stopState = (query: string) => /^select "heartbeat_runs"\."status", "heartbeat_runs"\."runtime_mode", "heartbeat_runs"\."result_json", "issues"\."work_mode" from/.test(query);
+    const stopState = (query: string) => /^select "heartbeat_runs"\."status", "heartbeat_runs"\."runtime_mode", "heartbeat_runs"\."result_json", "issues"\."work_mode"/.test(query);
     expect(queries.filter(query => RUN_BIND.test(query) && !stopState(query))).toHaveLength(4);
     expect(queries.filter(stopState).length).toBeGreaterThanOrEqual(3);
   });
+
+  it("stops a script that makes no tool calls when its company is paused", async () => {
+    const { f, execute } = await measuredAuthority({ codeModeEnabled: true });
+    const started = Date.now();
+    let paused: Promise<unknown> = Promise.resolve();
+    const pause = setTimeout(() => {
+      // Drizzle builders run only when awaited.
+      paused = server.db.update(companies).set({ status: "paused" }).where(eq(companies.id, f.companyId)).then(() => undefined);
+    }, 300);
+    try {
+      await expect(execute("run_paperclip_script", { readOnly: true, timeoutMs: 20_000, code: "while (true) {}" }))
+        .rejects.toThrow("Company or budget authority unavailable");
+      expect(Date.now() - started).toBeLessThan(10_000);
+    } finally {
+      clearTimeout(pause);
+      await paused;
+      await server.db.update(companies).set({ status: "active" }).where(eq(companies.id, f.companyId));
+    }
+  }, 30_000);
 
   it("does not re-bind a read API call before its pre-dispatch authority check", async () => {
     const { f, execute } = await measuredAuthority();

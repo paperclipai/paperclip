@@ -81,8 +81,9 @@ export async function measureToolPhase<T>(phase: NativeToolPhase, work: () => Pr
   }
   const frame: ToolPhaseFrame = { state, phase, openChildren: 0, parent, closed: false };
   advancePhaseClock(state, startedAtMs);
-  // The parent stops being innermost while its first open child runs.
-  if (parent.openChildren++ === 0) adjustInnermost(state, parent, -1);
+  // The parent stops being innermost while its first open child runs. A closed
+  // parent (a detached phase started after it ended) is already not innermost.
+  if (parent.openChildren++ === 0 && !parent.closed) adjustInnermost(state, parent, -1);
   state.innermost[phase] += 1;
   let outcome: "ok" | "failed" = "ok";
   try {

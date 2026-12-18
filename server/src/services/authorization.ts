@@ -1220,54 +1220,94 @@ export function authorizationDeniedDetails(decision: AuthorizationDecision) {
 }
 
 type ReadAuthorizationSnapshot = {
-  /** `readable` is absent when the caller did not evaluate the actor's privacy predicate; decide() then reads it. */
+  /** `readable` is absent when the actor's privacy predicate was not evaluated; decide() then reads it. */
   issues: Map<string, IssueAuthorizationRow & IssuePrivacyRow & { readable?: boolean }>;
   projects: Map<string, ProjectAuthorizationRow & Partial<ProjectPrivacyRow> & { readable?: boolean }>;
   runs: Map<string, { companyId: string; agentId: string; contextSnapshot: Record<string, unknown> } | null>;
   memo: Map<string, Promise<unknown>>;
   /** Whether a user row exists, read in the same request. */
   users?: Map<string, boolean>;
+  /** A task privacy result evaluated in the caller's read; used only for the same task and privacy actor. */
+  issuePrivacy?: { issueId: string; actorKey: string; readable: boolean };
 };
 
+/** The parts of an actor that the issue privacy predicate reads. */
+function issuePrivacyActorKey(actor: AuthorizationActor): string {
+  const agent = actor.type === "agent";
+  return JSON.stringify([actor.type, issuePrivacyPrincipal(actor)?.id ?? null,
+    agent ? actor.onBehalfOfUserId ?? null : null, agent ? actor.authorizingUserId ?? null : null]);
+}
+
 /**
- * Rows a caller already read in the same request (for example the native
- * runner's run/issue/agent binding), so decide() does not read them again.
+ * A column that evaluates decide()'s task privacy predicate for one actor in
+ * the caller's own read of an `issues` row. Only this module creates it; see
+ * `issueReadPrivacySelection`.
+ */
+export type IssueReadPrivacySelection = {
+  readonly column: SQL<boolean>;
+  readonly actorKey: string;
+};
+const issuedPrivacySelections = new WeakSet<IssueReadPrivacySelection>();
+
+/**
+ * The task privacy column for `actor`, to select with the `issues` row (it
+ * references the unaliased `issues` table), or null when decide() would not
+ * use it. Pass the selection and its value as `RetainedAuthorizationRows.issuePrivacy`.
+ * decide() uses the value only for the same task and an actor with the same
+ * privacy identity; otherwise it reads privacy itself.
+ */
+export function issueReadPrivacySelection(actor: AuthorizationActor): IssueReadPrivacySelection | null {
+  if (!actor.authorizingUserId && issuePrivacyMode() === "off") return null;
+  const selection: IssueReadPrivacySelection = Object.freeze({
+    column: sql<boolean>`(${issuePrivacyCondition(actor)})`.mapWith((value) => value === true || value === "t"),
+    actorKey: issuePrivacyActorKey(actor),
+  });
+  issuedPrivacySelections.add(selection);
+  return selection;
+}
+
+/**
+ * Raw rows a caller already read in the same request (for example the native
+ * runner's run/task/agent binding), so decide() does not read them again.
  * Every row must be the current row for its id; decide() applies its usual
  * company, status, policy, privacy and membership rules to them unchanged.
- * Membership, grants and anything not supplied are still read as usual.
+ * Membership, grants, project privacy, and anything not supplied are still read.
  */
 export type RetainedAuthorizationRows = {
   agent?: AgentAuthorizationRow;
-  /** `readable` is the result of `issueReadPrivacyCondition(actor)` for the actor being decided, when evaluated. */
-  issue?: IssueAuthorizationRow & IssuePrivacyRow & { readable?: boolean };
-  /** The issue's project row, without privacy: project privacy is still read when needed. */
+  issue?: IssueAuthorizationRow & IssuePrivacyRow;
+  /** The issue's project row. Project privacy is still read when needed. */
   project?: ProjectAuthorizationRow;
   run?: { id: string; companyId: string; agentId: string; contextSnapshot: unknown };
   /** The responsible or authorizing user's id and whether its user row exists. */
   user?: { id: string; exists: boolean };
+  /** The value of an `issueReadPrivacySelection` column read with `issue`. */
+  issuePrivacy?: { selection: IssueReadPrivacySelection; readable: unknown };
 };
 
 /** An authorization service that uses rows the caller already read in this request. */
 export function authorizationServiceWithRetainedRows(db: Db | DbTransaction, retained: RetainedAuthorizationRows) {
   const snapshot: ReadAuthorizationSnapshot = { issues: new Map(), projects: new Map(), runs: new Map(), memo: new Map(), users: new Map() };
   if (retained.agent) snapshot.memo.set(`agent:${retained.agent.id}`, Promise.resolve(retained.agent));
-  if (retained.issue) snapshot.issues.set(retained.issue.id, retained.issue);
-  if (retained.project) snapshot.projects.set(retained.project.id, retained.project);
+  if (retained.issue) {
+    // Raw rows only: a privacy verdict reaches decide() only through issuePrivacy.
+    const { readable: _readable, ...issue } = retained.issue as typeof retained.issue & { readable?: unknown };
+    snapshot.issues.set(issue.id, issue);
+    const privacy = retained.issuePrivacy;
+    if (privacy && issuedPrivacySelections.has(privacy.selection) && typeof privacy.readable === "boolean") {
+      snapshot.issuePrivacy = { issueId: issue.id, actorKey: privacy.selection.actorKey, readable: privacy.readable };
+    }
+  }
+  if (retained.project) {
+    const { id, companyId, executionWorkspacePolicy } = retained.project;
+    snapshot.projects.set(id, { id, companyId, executionWorkspacePolicy });
+  }
   if (retained.run) {
     snapshot.runs.set(retained.run.id, { companyId: retained.run.companyId, agentId: retained.run.agentId,
       contextSnapshot: isPlainRecord(retained.run.contextSnapshot) ? retained.run.contextSnapshot : {} });
   }
   if (retained.user) snapshot.users!.set(retained.user.id, retained.user.exists);
   return createAuthorizationService(db, snapshot);
-}
-
-/**
- * The issue privacy predicate decide() evaluates for `issue:read`, for a
- * caller that selects it with the issue row and passes the result as
- * `RetainedAuthorizationRows.issue.readable`. It references the `issues` table.
- */
-export function issueReadPrivacyCondition(actor: AuthorizationActor): SQL<boolean> {
-  return issuePrivacyCondition(actor);
 }
 
 type ReadAuthorizationResource = Extract<AuthorizationResource, { type: "issue" | "project" | "company" }>;
@@ -3658,11 +3698,17 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           explanation: "This personal dashboard conversation is private.",
         });
       }
-      const readable = typeof issue?.readable === "boolean"
-        ? issue.readable
-        : issue
-          ? await canActorReadIssuePrivacy(db, input.actor, issue)
-          : true;
+      const retainedPrivacy = readSnapshot?.issuePrivacy;
+      const retainedReadable = retainedPrivacy && retainedIssue?.companyId === resource.companyId
+        && retainedPrivacy.issueId === resource.issueId && retainedPrivacy.actorKey === issuePrivacyActorKey(input.actor)
+        ? retainedPrivacy.readable : undefined;
+      const readable = typeof retainedReadable === "boolean"
+        ? retainedReadable
+        : typeof issue?.readable === "boolean"
+          ? issue.readable
+          : issue
+            ? await canActorReadIssuePrivacy(db, input.actor, issue)
+            : true;
       if (!issue || readable) return intersectedDecision;
 
       const denied = deny({

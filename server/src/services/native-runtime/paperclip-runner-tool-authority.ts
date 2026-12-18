@@ -60,7 +60,7 @@ import { sendAgentChatMessage } from "../agent-chat-messages.js";
 import { formatAssignedToolGatewayError, type createAssignedMcpTools } from "./assigned-mcp-tools.js";
 import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunnerToolResultPage, READ_TOOL_RESULT, READ_TOOL_RESULT_DEFINITION, readToolResultSchema, RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 import { assertAssignableAgent } from "../agent-assignability.js";
-import { approvalReadSqlCondition, canActorReadApproval, authorizationService, authorizationServiceWithRetainedRows, issuePrivacyMode, issueReadPrivacyCondition, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
+import { approvalReadSqlCondition, canActorReadApproval, authorizationService, authorizationServiceWithRetainedRows, issueReadPrivacySelection, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { normalizeIssueExecutionPolicy, redactIssueMonitorExternalRef } from "../issue-execution-policy.js";
 import { buildLowTrustSourceTrust, isLowTrustQuarantined, isPositivelyLowTrustReaderForIssue, LOW_TRUST_QUARANTINED_BODY, redactQuarantinedBodyForHigherTrust, resolveActorSourceTrustForIssue, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
@@ -2549,12 +2549,11 @@ export class PaperclipRunnerToolAuthority {
 
   async #boundContextUntimed(options: { includeChatWake?: boolean; tool?: string; omitTaskText?: boolean } = {}) {
     if (this.binding.museRuntime && !this.binding.externalAuthorizingUserId) throw forbidden("Muse authorizer is unavailable");
-    // The task privacy predicate depends on the run's responsible user, which
-    // this read returns. It is evaluated here for the responsible user the
-    // previous bind saw (stable for a run), and used only when it matches.
-    const privacyGuess = this.#boundResponsibleUserId ?? null;
-    const privacyGuessActor = this.#privacyActor({ responsibleUserId: privacyGuess });
-    const evaluatePrivacy = Boolean(privacyGuessActor.authorizingUserId) || issuePrivacyMode() !== "off";
+    // Task privacy depends on the run's responsible user, which this read
+    // returns. Authorization supplies a privacy column for the responsible
+    // user the previous bind saw, and uses its value only if the actor it
+    // decides has the same privacy identity; otherwise it reads privacy itself.
+    const privacySelection = issueReadPrivacySelection(this.#privacyActor({ responsibleUserId: this.#boundResponsibleUserId ?? null }));
     const [row] = await this.db.select({ issue: { ...getTableColumns(issues),
       description: options.omitTaskText ? sql<string | null>`null` : issues.description,
     }, actor: agents, run: {
@@ -2577,9 +2576,7 @@ export class PaperclipRunnerToolAuthority {
     // Rows authorization reads for this decision, retained so it does not re-read them.
     project: { id: projects.id, companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy },
     responsibleUser: { id: authUsers.id },
-    issueReadable: evaluatePrivacy
-      ? sql<boolean>`(${issueReadPrivacyCondition(privacyGuessActor)})`.mapWith((value) => value === true || value === "t")
-      : sql<boolean | null>`null` })
+    issueReadable: privacySelection?.column ?? sql<boolean | null>`null` })
       .from(heartbeatRuns)
       .innerJoin(issues, eq(issues.id, this.binding.issueId))
       .innerJoin(agents, eq(agents.id, this.binding.agentId))
@@ -2622,8 +2619,8 @@ export class PaperclipRunnerToolAuthority {
     const responsibleUserId = context.run.responsibleUserId;
     const privacyDecision = settle(authorizationServiceWithRetainedRows(this.db, {
       agent: context.actor,
-      issue: typeof issueReadable === "boolean" && responsibleUserId === privacyGuess
-        ? { ...context.issue, readable: issueReadable } : context.issue,
+      issue: context.issue,
+      ...(privacySelection ? { issuePrivacy: { selection: privacySelection, readable: issueReadable } } : {}),
       ...(project?.id ? { project } : {}),
       run: { id: context.run.id, companyId: context.run.companyId, agentId: context.run.agentId, contextSnapshot: context.run.contextSnapshot },
       ...(responsibleUserId ? { user: { id: responsibleUserId, exists: Boolean(responsibleUser?.id) } } : {}),
@@ -4514,15 +4511,19 @@ export class PaperclipRunnerToolAuthority {
 
   /**
    * The stop and work-mode state a running script polls. One read of the bound
-   * run and task: it refuses a run that is no longer running or bound, or that
-   * was asked to stop. It is not a full bind; every nested tool call binds
-   * with full authority itself before it has any effect.
+   * run, task, agent, and company: it refuses a run that is no longer running
+   * or bound, an agent or company the bind would refuse, and a run asked to
+   * stop (a budget hard stop or pause cancels the run, so it is seen here). It
+   * is not a full bind; every nested tool call binds with full authority
+   * (privacy, budget admission) before it has any effect.
    */
   async #scriptRunState(): Promise<{ workMode: string }> {
     const [row] = await this.db.select({ status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode,
-      resultJson: heartbeatRuns.resultJson, workMode: issues.workMode })
+      resultJson: heartbeatRuns.resultJson, workMode: issues.workMode, agentStatus: agents.status, companyStatus: companies.status })
       .from(heartbeatRuns)
       .innerJoin(issues, eq(issues.id, this.binding.issueId))
+      .innerJoin(agents, eq(agents.id, this.binding.agentId))
+      .leftJoin(companies, eq(companies.id, this.binding.companyId))
       .where(and(
         eq(heartbeatRuns.id, this.binding.runId),
         eq(heartbeatRuns.companyId, this.binding.companyId),
@@ -4533,11 +4534,14 @@ export class PaperclipRunnerToolAuthority {
           eq(issues.assigneeAgentId, this.binding.agentId),
           eq(issues.executionRunId, this.binding.runId),
         ]),
+        eq(agents.companyId, this.binding.companyId),
       ))
       .limit(1);
-    if (!row || row.runtimeMode !== "native" || row.status !== "running") {
+    if (!row || row.runtimeMode !== "native" || row.status !== "running"
+      || ["paused", "terminated", "pending_approval", "error"].includes(row.agentStatus)) {
       throw new Error("paperclip_runner_tool_binding_not_authorized");
     }
+    if (row.companyStatus !== "active") throw forbidden("Company or budget authority unavailable");
     if (nativeRunHasStopRequest(row.resultJson as Record<string, unknown> | null)) {
       throw forbidden("paperclip_runner_script_run_stopped: The run was requested to stop.");
     }

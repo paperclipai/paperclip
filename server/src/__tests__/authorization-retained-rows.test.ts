@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
-  authorizationService, authorizationServiceWithRetainedRows, issueReadPrivacyCondition,
+  authorizationService, authorizationServiceWithRetainedRows, issueReadPrivacySelection,
   type AuthorizationActor, type RetainedAuthorizationRows,
 } from "../services/authorization.js";
 import { clearMembershipReadCacheForDb } from "../services/membership-read-cache.js";
@@ -46,9 +46,11 @@ const support = await getEmbeddedPostgresTestSupport();
   }
 
   /** The rows a caller like the native runner binding reads in one statement. */
-  async function retainedRows(fixture: Awaited<ReturnType<typeof seed>>, withReadable: boolean): Promise<RetainedAuthorizationRows> {
+  async function retainedRows(fixture: Awaited<ReturnType<typeof seed>>, withReadable: boolean,
+    privacyActor: AuthorizationActor = fixture.actor): Promise<RetainedAuthorizationRows> {
+    const selection = withReadable ? issueReadPrivacySelection(privacyActor)! : null;
     const [row] = await db.select({ issue: issues, agent: agents, run: heartbeatRuns, project: projects, user: { id: authUsers.id },
-      readable: issueReadPrivacyCondition(fixture.actor) })
+      readable: selection ? selection.column : sql<boolean | null>`null` })
       .from(heartbeatRuns)
       .innerJoin(issues, eq(issues.id, fixture.issueId))
       .innerJoin(agents, eq(agents.id, fixture.agentId))
@@ -57,7 +59,8 @@ const support = await getEmbeddedPostgresTestSupport();
       .where(and(eq(heartbeatRuns.id, fixture.runId), eq(heartbeatRuns.companyId, fixture.companyId)));
     return {
       agent: row!.agent,
-      issue: withReadable ? { ...row!.issue, readable: row!.readable === true || (row!.readable as unknown) === "t" } : row!.issue,
+      issue: row!.issue,
+      ...(selection ? { issuePrivacy: { selection, readable: row!.readable } } : {}),
       ...(row!.project ? { project: row!.project } : {}),
       run: row!.run,
       ...(fixture.userId ? { user: { id: fixture.userId, exists: Boolean(row!.user?.id) } } : {}),
@@ -102,6 +105,26 @@ const support = await getEmbeddedPostgresTestSupport();
     const { loaded, results } = await compare(fixture);
     expect(loaded).toMatchObject({ allowed: false, reason: "deny_issue_private" });
     for (const { decision } of results) expect(decision).toEqual(loaded);
+  });
+
+  it("accepts a privacy verdict only from its own selection for the same privacy actor", async () => {
+    const fixture = await seed({ privateIssue: true, responsibleUser: "member" });
+    const input = { actor: fixture.actor, action: "issue:read" as const,
+      resource: { type: "issue" as const, companyId: fixture.companyId, issueId: fixture.issueId } };
+    const base = await retainedRows(fixture, false);
+    // A verdict on the raw row is not a privacy result.
+    expect(await authorizationServiceWithRetainedRows(db, { ...base, issue: { ...base.issue!, readable: true } as never }).decide(input))
+      .toMatchObject({ allowed: false, reason: "deny_issue_private" });
+    // A forged selection is ignored.
+    const forged = { column: sql<boolean>`true`, actorKey: JSON.stringify(["agent", fixture.agentId, fixture.userId, null]) };
+    expect(await authorizationServiceWithRetainedRows(db, { ...base, issuePrivacy: { selection: forged, readable: true } }).decide(input))
+      .toMatchObject({ allowed: false, reason: "deny_issue_private" });
+    // A result evaluated for another responsible user (here: none, so the
+    // assignee agent alone can read it) is not used for this actor.
+    const otherActor = await retainedRows(fixture, true, { ...fixture.actor, onBehalfOfUserId: null });
+    expect(otherActor.issuePrivacy?.readable).toBe(true);
+    expect(await authorizationServiceWithRetainedRows(db, otherActor).decide(input))
+      .toMatchObject({ allowed: false, reason: "deny_issue_private" });
   });
 
   it("still refuses when the responsible user no longer exists", async () => {
