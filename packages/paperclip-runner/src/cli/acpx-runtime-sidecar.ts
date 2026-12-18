@@ -801,9 +801,32 @@ function createRuntimeEventStep(
     ? createCursorTaskSubagentTracker()
     : null;
   const emitDelegationRichEvents = (
-    lineageEvent: AcpRuntimeEventShape & { paperclipSubagent?: { delegationId?: string } },
+    lineageEvent: AcpRuntimeEventShape & {
+      paperclipSubagent?: { delegationId?: string };
+      paperclipSubagents?: readonly { delegationId?: string }[];
+    },
     fallbackToolCallId: string,
   ): void => {
+    if (lineageEvent.paperclipSubagents?.length) {
+      for (const subagent of lineageEvent.paperclipSubagents) {
+        const delegationId = acpxOpaqueToolItemId(String(subagent.delegationId ?? fallbackToolCallId));
+        for (const mapped of canonicalProviderEventsFromAcpxRuntimeEvent(
+          { ...lineageEvent, paperclipSubagent: subagent as never, paperclipSubagents: undefined },
+          `${currentTurnId}:subagent`,
+          currentTurnId,
+        )) {
+          if (mapped.payload.schema !== "paperclip.delegation.v1") continue;
+          const rich = withDelegationIdentity(mapped, delegationId);
+          try {
+            validateAcpxRichEvent(rich);
+            emit("runtime.rich_event", { ...rich }, currentTurnId);
+          } catch {
+            // Display-only lineage must never fail the provider turn.
+          }
+        }
+      }
+      return;
+    }
     if (!lineageEvent.paperclipSubagent) return;
     // Rust names the tool call (and each child's parentItemId) with
     // acpx_opaque_item_id; the delegation must use the same identity.
@@ -863,7 +886,7 @@ function createRuntimeEventStep(
       : null;
     if (lineage?.paperclipParentToolCallId) sanitized.parentToolCallId = lineage.paperclipParentToolCallId;
     emit("runtime.event", sanitized, currentTurnId);
-    if (lineage?.paperclipSubagent) {
+    if (lineage?.paperclipSubagent || lineage?.paperclipSubagents?.length) {
       emitDelegationRichEvents(lineage, String(sanitized.toolCallId));
     }
     if (lineage?.paperclipSettledSubagents?.length) {

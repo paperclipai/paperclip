@@ -44,6 +44,7 @@ import { StatusGlyph } from "./StatusGlyph";
 import { Button } from "./ui/button";
 import { Collapsible, CollapsibleContent } from "./ui/collapsible";
 import { Textarea } from "./ui/textarea";
+import type { CompanyUserProfile } from "../lib/company-members";
 import { AttentionCloseMenu, AttentionForOtherGate, AttentionHiddenChip, AttentionStaleChip } from "./AttentionCloseMenu";
 import { BudgetAlertActions, FailedRunActions } from "./AttentionInlineVerbs";
 import { AttentionInteractionResolver } from "./AttentionInteractionResolver";
@@ -89,6 +90,7 @@ interface AttentionQueueRowProps {
   showTriage?: boolean;
   currentUserId?: string | null;
   userLabelMap?: ReadonlyMap<string, string> | null;
+  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   /** Claim an ownerless card (PAP-749). Pass one stable callback for every row. */
   onClaim?: (item: AttentionItem) => void;
   claiming?: boolean;
@@ -123,6 +125,7 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
   showTriage = false,
   currentUserId,
   userLabelMap,
+  userProfileMap,
   onClaim,
   claiming = false,
   selected = false,
@@ -307,6 +310,7 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
             item={item}
             currentUserId={currentUserId}
             userLabelMap={userLabelMap}
+            userProfileMap={userProfileMap}
             onWithdraw={onWithdraw}
             onArchive={onDismiss}
             onSnooze={onSnooze}

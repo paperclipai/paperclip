@@ -1926,6 +1926,12 @@ export function canonicalProviderEventsFromAcpxRuntimeEvent(
   }
   if (event.type === "tool_call") {
     const status = canonicalStatus(event.status, "running");
+    const subagents = (event as AcpxSubagentAnnotations).paperclipSubagents;
+    if (subagents?.length) {
+      return subagents.map((entry) =>
+        acpxSubagentDelegationEvent(event, entry, status, itemId),
+      );
+    }
     const subagent = (event as AcpxSubagentAnnotations).paperclipSubagent;
     const settlesSeparateDelegation =
       subagent?.delegationId !== undefined &&

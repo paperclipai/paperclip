@@ -970,7 +970,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     );
     expect(ownershipLogQuery).toBeDefined();
     const whereClause = ownershipLogQuery!.query.slice(ownershipLogQuery!.query.toLowerCase().lastIndexOf(" where "));
-    expect(whereClause).toMatch(/"activity_log"\."action"\s+in\s*\(/i);
-    expect(whereClause).toMatch(/position\('assign'\s+in\s+"activity_log"\."action"\)\s*>\s*0/i);
+    expect(whereClause).toMatch(/"(activity_log|scoped_activity)"\."action"\s+in\s*\(/i);
+    expect(whereClause).toMatch(/position\('assign'\s+in\s+"(activity_log|scoped_activity)"\."action"\)\s*>\s*0/i);
   });
 });

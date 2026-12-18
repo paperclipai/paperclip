@@ -17,6 +17,10 @@ import {
   type ParticipationSortDir,
   type ParticipationSortField,
 } from "./issue-participation-candidates.js";
+import {
+  nonNegativeIntSqlLiteral,
+  positiveIntSqlLiteral,
+} from "./issue-participation-cutoff.js";
 import { parseSqlTimestamp, toArray } from "./issue-comment-stats.js";
 import {
   compareDescUpdated,
@@ -44,11 +48,28 @@ function buildAdaptiveRemainingProbedCtes(
   options?: { includePriorityRank?: boolean },
 ): SQL {
   const prioritySelect = options?.includePriorityRank ? sql`e.priority_rank,` : sql``;
-  const adaptiveGate = sql`((SELECT cnt FROM remaining_stats) <= ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD} OR (SELECT t_cutoff FROM cutoff) IS NULL)`;
+  const adaptiveThresholdSql = positiveIntSqlLiteral(PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD);
+  const minRemainingSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING);
+  const deferAdaptiveExpr = sql`(
+    (SELECT t_cutoff FROM cutoff) IS NOT NULL
+    AND (
+      (SELECT cnt FROM remaining_stats) > ${adaptiveThresholdSql}
+      OR (
+        (SELECT cnt FROM remaining_stats) > ${minRemainingSql}
+        AND (
+          NOT (SELECT use_recent_comments FROM recent_cutoff_flags)
+          OR NOT (SELECT use_recent_logs FROM recent_cutoff_flags)
+        )
+      )
+    )
+  )`;
   return sql`
     ${buildBoundedRecentCutoffCtes(companyId, canonicalLogFilter, {
       scanCap: PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP,
     })},
+    adaptive_dispatch AS MATERIALIZED (
+      SELECT ${deferAdaptiveExpr} AS defer_adaptive
+    ),
     remaining_probed AS (
       SELECT
         e.id,
@@ -70,11 +91,11 @@ function buildAdaptiveRemainingProbedCtes(
         ON (SELECT use_recent_logs FROM recent_cutoff_flags)
         AND rl.entity_id = e.id::text
       ${buildLatestActivityLaterals(companyId, canonicalLogFilter, {
-        commentGateSql: sql`${adaptiveGate} AND NOT (SELECT use_recent_comments FROM recent_cutoff_flags)`,
-        logGateSql: sql`${adaptiveGate} AND NOT (SELECT use_recent_logs FROM recent_cutoff_flags)`,
+        commentGateSql: sql`NOT (SELECT defer_adaptive FROM adaptive_dispatch) AND NOT (SELECT use_recent_comments FROM recent_cutoff_flags)`,
+        logGateSql: sql`NOT (SELECT defer_adaptive FROM adaptive_dispatch) AND NOT (SELECT use_recent_logs FROM recent_cutoff_flags)`,
         minCreatedAtSql: sql`COALESCE((SELECT t_cutoff FROM cutoff), '-infinity'::timestamptz)`,
       })}
-      WHERE ${adaptiveGate}
+      WHERE NOT (SELECT defer_adaptive FROM adaptive_dispatch)
         AND (
           (SELECT t_cutoff FROM cutoff) IS NULL
           OR GREATEST(e.updated_at, to_timestamp(0)) >= (SELECT t_cutoff FROM cutoff)
@@ -269,7 +290,16 @@ export async function selectAgentParticipationCandidates(
   } = params;
   const usePgInputIsValid = await supportsPgInputIsValid(db);
   const orderSpec = buildParticipationOrderSpec(sortField, sortDir);
-  const limitOffsetClause = sql`${limit !== undefined ? sql`LIMIT ${limit}` : sql``} ${offset > 0 ? sql`OFFSET ${offset}` : sql``}`;
+  if (limit !== undefined && limit <= 0) {
+    return {
+      ids: [],
+      parentIdByIssueId: new Map(),
+      lastActivityByIssueId: orderSpec.needsCanonicalActivity ? new Map() : null,
+    };
+  }
+  const limitClause = limit !== undefined ? sql`LIMIT ${positiveIntSqlLiteral(limit)}` : sql``;
+  const offsetClause = offset > 0 ? sql`OFFSET ${nonNegativeIntSqlLiteral(offset)}` : sql``;
+  const limitOffsetClause = sql`${limitClause} ${offsetClause}`;
   const baseCtes = buildAgentParticipantCtes(
     companyId,
     participantAgentId,
@@ -297,9 +327,17 @@ export async function selectAgentParticipationCandidates(
   }
 
   if (sortField === "updated" && sortDir !== "asc" && limit !== undefined) {
-    const pageWindow = offset + limit;
+    const pageWindow = Math.max(0, Math.trunc(offset + limit));
+    if (pageWindow <= 0) {
+      return {
+        ids: [],
+        parentIdByIssueId: new Map(),
+        lastActivityByIssueId: new Map(),
+      };
+    }
+    const pageWindowSql = positiveIntSqlLiteral(pageWindow);
     const rows = toArray<{
-      remaining_cnt: number | string;
+      defer_adaptive: boolean;
       t_cutoff_iso: string | null;
       id: string;
       parent_id: string | null;
@@ -312,11 +350,11 @@ export async function selectAgentParticipationCandidates(
         WITH
           ${baseCtes},
           seed_top AS MATERIALIZED (
-            ${buildSeedTopSelect(companyId, canonicalLogFilter, sql`eligible`, sql`${pageWindow}`)}
+            ${buildSeedTopSelect(companyId, canonicalLogFilter, sql`eligible`, pageWindowSql)}
           ),
           cutoff AS MATERIALIZED (
             SELECT CASE
-              WHEN s.cnt >= ${pageWindow} AND s.min_at > to_timestamp(0)
+              WHEN s.cnt >= ${pageWindowSql} AND s.min_at > to_timestamp(0)
               THEN s.min_at
               ELSE NULL
             END AS t_cutoff
@@ -328,7 +366,8 @@ export async function selectAgentParticipationCandidates(
           remaining_eligible AS MATERIALIZED (
             SELECT e.id, e.parent_id, e.updated_at
             FROM eligible e
-            WHERE e.id NOT IN (SELECT s.id FROM seed_top s WHERE s.id IS NOT NULL)
+            LEFT JOIN seed_top s ON s.id = e.id
+            WHERE s.id IS NULL
           ),
           ${buildAdaptiveRemainingProbedCtes(companyId, canonicalLogFilter)},
           combined AS (
@@ -339,7 +378,7 @@ export async function selectAgentParticipationCandidates(
             FROM remaining_probed
           )
         SELECT
-          (SELECT cnt FROM remaining_stats) AS remaining_cnt,
+          (SELECT defer_adaptive FROM adaptive_dispatch) AS defer_adaptive,
           (SELECT t_cutoff::text FROM cutoff) AS t_cutoff_iso,
           c.id::text AS id,
           c.parent_id::text AS parent_id,
@@ -361,10 +400,10 @@ export async function selectAgentParticipationCandidates(
       };
     }
 
-    const remainingCnt = Number(rows[0]!.remaining_cnt ?? 0);
+    const deferAdaptive = rows[0]!.defer_adaptive === true;
     const tCutoffIso = rows[0]!.t_cutoff_iso;
 
-    if (remainingCnt > PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD && tCutoffIso) {
+    if (deferAdaptive && tCutoffIso) {
       const seedRows: RankedUpdatedRow[] =
         offset === 0
           ? rows.map(toRankedRow)
@@ -373,7 +412,7 @@ export async function selectAgentParticipationCandidates(
                 WITH
                   ${baseCtes},
                   seed_top AS (
-                    ${buildSeedTopSelect(companyId, canonicalLogFilter, sql`eligible`, sql`${pageWindow}`)}
+                    ${buildSeedTopSelect(companyId, canonicalLogFilter, sql`eligible`, pageWindowSql)}
                   )
                 SELECT
                   id::text AS id,
@@ -419,10 +458,18 @@ export async function selectAgentParticipationCandidates(
   }
 
   if (sortField === undefined && limit !== undefined) {
-    const pageWindow = offset + limit;
+    const pageWindow = Math.max(0, Math.trunc(offset + limit));
+    if (pageWindow <= 0) {
+      return {
+        ids: [],
+        parentIdByIssueId: new Map(),
+        lastActivityByIssueId: new Map(),
+      };
+    }
+    const pageWindowSql = positiveIntSqlLiteral(pageWindow);
     const rows = toArray<
       RawRankedActivityRow & {
-        remaining_cnt: number | string;
+        defer_adaptive: boolean;
         t_cutoff_iso: string | null;
         max_priority_rank: number | string;
         higher_cnt: number | string;
@@ -436,7 +483,7 @@ export async function selectAgentParticipationCandidates(
               (SELECT priority_rank FROM (
                 SELECT priority_rank, row_number() OVER (ORDER BY priority_rank ASC) AS rn
                 FROM eligible
-              ) rp WHERE rn = ${pageWindow}),
+              ) rp WHERE rn = ${pageWindowSql}),
               4
             ) AS max_priority_rank
           ),
@@ -470,12 +517,12 @@ export async function selectAgentParticipationCandidates(
               companyId,
               canonicalLogFilter,
               sql`boundary_bucket`,
-              sql`GREATEST(${pageWindow} - (SELECT cnt FROM higher_stats), 0)`,
+              sql`GREATEST(${pageWindowSql} - (SELECT cnt FROM higher_stats), 0)`,
             )}
           ),
           cutoff AS MATERIALIZED (
             SELECT CASE
-              WHEN s.cnt >= GREATEST(${pageWindow} - (SELECT cnt FROM higher_stats), 0)
+              WHEN s.cnt >= GREATEST(${pageWindowSql} - (SELECT cnt FROM higher_stats), 0)
                 AND s.min_at > to_timestamp(0)
               THEN s.min_at
               ELSE NULL
@@ -488,7 +535,8 @@ export async function selectAgentParticipationCandidates(
           remaining_eligible AS MATERIALIZED (
             SELECT e.id, e.parent_id, e.updated_at, e.priority_rank
             FROM boundary_bucket e
-            WHERE e.id NOT IN (SELECT s.id FROM boundary_seed s WHERE s.id IS NOT NULL)
+            LEFT JOIN boundary_seed s ON s.id = e.id
+            WHERE s.id IS NULL
           ),
           ${buildAdaptiveRemainingProbedCtes(companyId, canonicalLogFilter, {
             includePriorityRank: true,
@@ -504,7 +552,7 @@ export async function selectAgentParticipationCandidates(
             FROM remaining_probed
           )
         SELECT
-          (SELECT cnt FROM remaining_stats) AS remaining_cnt,
+          (SELECT defer_adaptive FROM adaptive_dispatch) AS defer_adaptive,
           (SELECT t_cutoff::text FROM cutoff) AS t_cutoff_iso,
           (SELECT max_priority_rank FROM priority_cutoff) AS max_priority_rank,
           (SELECT cnt FROM higher_stats) AS higher_cnt,
@@ -529,12 +577,13 @@ export async function selectAgentParticipationCandidates(
       };
     }
 
-    const remainingCnt = Number(rows[0]!.remaining_cnt ?? 0);
+    const deferAdaptive = rows[0]!.defer_adaptive === true;
     const tCutoffIso = rows[0]!.t_cutoff_iso;
     const maxPriorityRank = Number(rows[0]!.max_priority_rank ?? 4);
     const higherCnt = Number(rows[0]!.higher_cnt ?? 0);
 
-    if (remainingCnt > PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD && tCutoffIso) {
+    if (deferAdaptive && tCutoffIso) {
+      const boundarySeedLimitSql = nonNegativeIntSqlLiteral(Math.max(pageWindow - higherCnt, 0));
       const seedRows: RankedUpdatedRow[] =
         offset === 0
           ? rows.map(toRankedRow)
@@ -569,7 +618,7 @@ export async function selectAgentParticipationCandidates(
                       companyId,
                       canonicalLogFilter,
                       sql`boundary_bucket`,
-                      sql`${Math.max(pageWindow - higherCnt, 0)}`,
+                      boundarySeedLimitSql,
                     )}
                   )
                 SELECT
@@ -627,6 +676,7 @@ export async function selectAgentParticipationCandidates(
     return mapSelectionWithActivity(rows);
   }
 
+  const minRemainingSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING);
   const rows = toArray<{
     id: string;
     parent_id: string | null;
@@ -648,7 +698,7 @@ export async function selectAgentParticipationCandidates(
             MAX(${issueComments.createdAt}) AS latest_comment_at
           FROM ${issueComments}
           INNER JOIN eligible e ON e.id = ${issueComments.issueId}
-          WHERE (SELECT cnt FROM eligible_stats) > ${PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING}
+          WHERE (SELECT cnt FROM eligible_stats) > ${minRemainingSql}
             AND ${issueComments.companyId} = ${companyId}
             AND ${issueComments.createdAt} > (SELECT min_updated_at FROM eligible_stats)
             AND ${issueComments.createdAt} > e.updated_at
@@ -660,7 +710,7 @@ export async function selectAgentParticipationCandidates(
             MAX(${activityLog.createdAt}) AS latest_log_at
           FROM ${activityLog}
           INNER JOIN eligible e ON e.id::text = ${activityLog.entityId}
-          WHERE (SELECT cnt FROM eligible_stats) > ${PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING}
+          WHERE (SELECT cnt FROM eligible_stats) > ${minRemainingSql}
             AND ${canonicalLogFilter}
             AND ${activityLog.createdAt} > (SELECT min_updated_at FROM eligible_stats)
             AND ${activityLog.createdAt} > e.updated_at
@@ -682,14 +732,14 @@ export async function selectAgentParticipationCandidates(
             ) AS canonical_at
           FROM eligible e
           LEFT JOIN unbounded_comments_agg uc
-            ON (SELECT cnt FROM eligible_stats) > ${PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING}
+            ON (SELECT cnt FROM eligible_stats) > ${minRemainingSql}
             AND uc.issue_id = e.id
           LEFT JOIN unbounded_logs_agg ul
-            ON (SELECT cnt FROM eligible_stats) > ${PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING}
+            ON (SELECT cnt FROM eligible_stats) > ${minRemainingSql}
             AND ul.entity_id = e.id::text
           ${buildLatestActivityLaterals(companyId, canonicalLogFilter, {
-            commentGateSql: sql`(SELECT cnt FROM eligible_stats) <= ${PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING}`,
-            logGateSql: sql`(SELECT cnt FROM eligible_stats) <= ${PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING}`,
+            commentGateSql: sql`(SELECT cnt FROM eligible_stats) <= ${minRemainingSql}`,
+            logGateSql: sql`(SELECT cnt FROM eligible_stats) <= ${minRemainingSql}`,
             afterUpdatedAt: true,
           })}
         )
