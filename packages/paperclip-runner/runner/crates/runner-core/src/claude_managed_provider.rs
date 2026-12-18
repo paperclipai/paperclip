@@ -29,7 +29,7 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 const QUALIFIED_BETA: &str = "managed-agents-2026-04-01";
 const MAX_REMOTE_EVENT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REMOTE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_REMOTE_TOOLS: usize = 128;
+pub(crate) const MAX_REMOTE_TOOLS: usize = 128;
 const MAX_HISTORY_EVENTS: usize = 10_000;
 const MAX_HISTORY_PAGES: usize = 100;
 // Managed Agents supports at most 500 deduplicated skills in a session.

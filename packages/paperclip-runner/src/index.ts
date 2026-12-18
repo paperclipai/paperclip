@@ -114,6 +114,7 @@ export {
   NativeEnvironmentProbeCleanupError,
   NativeEnvironmentProbeInterruptedError,
   runnerCodexDynamicToolsFit,
+  rejectedInitialCatalogCommand,
   defaultCapabilityRunnerdBinary,
   defaultCapabilityRunnerdBinaryAsync,
   readRunnerdArtifactBinding,

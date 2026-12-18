@@ -118,6 +118,7 @@ export const acpxProfileSupportsHostParking = runner.acpxProfileSupportsHostPark
 export const runnerHarnessSupportsHostParking = runner.runnerHarnessSupportsHostParking;
 export const runnerProviderSupportsHostParking = runner.runnerProviderSupportsHostParking;
 export type AcpxHostParkingProfileInput = import("@paperclipai/paperclip-runner").AcpxHostParkingProfileInput;
+export const rejectedInitialCatalogCommand = runner.rejectedInitialCatalogCommand;
 export const selectRunnerDirectTools = runner.selectRunnerDirectTools;
 export const runnerCodexDynamicToolsFit = runner.runnerCodexDynamicToolsFit;
 export const nativeRunAttachReservedBytes = runner.nativeRunAttachReservedBytes;
