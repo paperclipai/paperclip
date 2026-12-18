@@ -25,6 +25,7 @@ type RecentTasksUpdatedDetail = {
 };
 
 const RECENT_TASK_ORDER_DEBOUNCE_MS = 1_000;
+const RECENT_TASK_SUMMARY_STALE_TIME_MS = 30_000;
 const NO_PINNED_TASK_IDS: readonly string[] = [];
 const NO_PINNED_TASKS: readonly IssueSummary[] = [];
 /** Summary chunks in flight at once for a history longer than one request. */
@@ -87,6 +88,7 @@ export function useRecentTasks({
     },
     enabled: Boolean(companyId),
     staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const serverList = listQuery.data;
   useEffect(() => {
@@ -112,7 +114,7 @@ export function useRecentTasks({
   const initialListSettled =
     !companyId
     || listQuery.isError
-    || (listQuery.isFetched && (!serverList || (appliedServerList.storageKey === storageKey && appliedServerList.serverList === serverList)));
+    || (listQuery.isFetched && (!serverList || appliedServerList.storageKey === storageKey));
 
   const [hydrationExpansion, setHydrationExpansion] = useState<{ storageKey: string | null; extra: number }>({
     storageKey,
@@ -154,33 +156,73 @@ export function useRecentTasks({
       extra: (previous.storageKey === storageKey ? previous.extra : 0) + ISSUE_SUMMARIES_MAX_IDS,
     }));
   };
+  const summaryScopeUserId = userId ?? "__local_board__";
   const summaryKey = queryKeys.issues.summaryBatch(companyId ?? "__none__", userId, queryIds);
+  const forceFreshSummaryRef = useRef(false);
   const summaryQuery = useQuery({
     queryKey: summaryKey,
     queryFn: async ({ signal }) => {
-      // One request covers a typical list. Longer lists fetch their chunks a
-      // few at a time rather than one after another or all at once.
-      const chunks: string[][] = [];
-      for (let offset = 0; offset < queryIds.length; offset += ISSUE_SUMMARIES_MAX_IDS) {
-        chunks.push(queryIds.slice(offset, offset + ISSUE_SUMMARIES_MAX_IDS));
-      }
-      const results: IssueSummary[][] = new Array(chunks.length);
-      let next = 0;
-      const worker = async () => {
-        while (next < chunks.length) {
-          const index = next++;
-          results[index] = await issuesApi.summaries(companyId!, chunks[index]!, { signal, navigation: true });
+      const forceFresh = forceFreshSummaryRef.current;
+      forceFreshSummaryRef.current = false;
+      const warmById = new Map<string, { summary: IssueSummary; updatedAt: number }>();
+      if (!forceFresh) {
+        const now = Date.now();
+        const cachedQueries = queryClient.getQueryCache().findAll({
+          queryKey: queryKeys.issues.summaries(companyId!),
+        });
+        for (const query of cachedQueries) {
+          const key = query.queryKey;
+          if (key[1] !== companyId || key[3] !== summaryScopeUserId) continue;
+          if (query.state.fetchStatus === "fetching") continue;
+          if (query.state.status !== "success" || query.state.isInvalidated) continue;
+          if (query.state.dataUpdatedAt <= 0 || now - query.state.dataUpdatedAt >= RECENT_TASK_SUMMARY_STALE_TIME_MS) continue;
+          const rows = query.state.data as IssueSummary[] | undefined;
+          if (!Array.isArray(rows)) continue;
+          for (const row of rows) {
+            if (row.companyId !== companyId) continue;
+            const existing = warmById.get(row.id);
+            if (!existing || query.state.dataUpdatedAt > existing.updatedAt) {
+              warmById.set(row.id, { summary: row, updatedAt: query.state.dataUpdatedAt });
+            }
+          }
         }
-      };
-      await Promise.all(Array.from({ length: Math.min(RECENT_TASK_SUMMARY_CONCURRENCY, chunks.length) }, worker));
-      return results.flat();
+      }
+      const missingIds = queryIds.filter((id) => !warmById.has(id));
+      let fetched: IssueSummary[] = [];
+      if (missingIds.length > 0) {
+        const chunks: string[][] = [];
+        for (let offset = 0; offset < missingIds.length; offset += ISSUE_SUMMARIES_MAX_IDS) {
+          chunks.push(missingIds.slice(offset, offset + ISSUE_SUMMARIES_MAX_IDS));
+        }
+        const results: IssueSummary[][] = new Array(chunks.length);
+        let next = 0;
+        const worker = async () => {
+          while (next < chunks.length) {
+            const index = next++;
+            results[index] = await issuesApi.summaries(companyId!, chunks[index]!, { signal, navigation: true });
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(RECENT_TASK_SUMMARY_CONCURRENCY, chunks.length) }, worker));
+        fetched = results.flat();
+      }
+      if (warmById.size === 0) return fetched;
+      const merged = new Map<string, IssueSummary>();
+      for (const id of queryIds) {
+        const warm = warmById.get(id);
+        if (warm) merged.set(id, warm.summary);
+      }
+      for (const row of fetched) {
+        merged.set(row.id, row);
+      }
+      return [...merged.values()];
     },
     enabled: Boolean(companyId && queryIds.length && initialListSettled),
-    staleTime: 30_000,
+    staleTime: RECENT_TASK_SUMMARY_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     // Membership changes can keep already verified personal rows visible while
     // the new candidates load. Never carry facts across account/company scopes.
     placeholderData: (previous, previousQuery) => previousQuery?.queryKey[1] === companyId
-      && previousQuery?.queryKey[3] === (userId ?? "__local_board__") ? previous : undefined,
+      && previousQuery?.queryKey[3] === summaryScopeUserId ? previous : undefined,
   });
   const summaries = summaryQuery.isSuccess ? summaryQuery.data : undefined;
   const [lastConfirmed, setLastConfirmed] = useState<{
@@ -227,7 +269,10 @@ export function useRecentTasks({
       const issue = loaded.get(entry.id);
       return !issue || recentEligibility(issue) !== true;
     });
-    if (needsFreshBatch) void summaryQuery.refetch({ cancelRefetch: false });
+    if (needsFreshBatch) {
+      forceFreshSummaryRef.current = true;
+      void summaryQuery.refetch({ cancelRefetch: false });
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hydratedEntries, storageKey]);
 
