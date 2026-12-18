@@ -143,7 +143,10 @@ function addSeconds(date: Date, seconds: number) {
   return new Date(date.getTime() + Math.max(1, seconds) * 1000);
 }
 
-function visibleLiveness(object: ExternalObjectRecord, now = new Date()): ExternalObjectLivenessState {
+function visibleLiveness(
+  object: Pick<ExternalObjectRecord, "isTerminal" | "liveness" | "nextRefreshAt">,
+  now = new Date(),
+): ExternalObjectLivenessState {
   // Terminal objects are never refreshed again, so "stale" (refresh overdue) is
   // misleading — their resolved status is final. Keep the last liveness as-is.
   if (object.isTerminal) return object.liveness;
@@ -749,7 +752,45 @@ export function externalObjectService(
     return [...grouped.values()];
   }
 
-  function summarizeObjects(objects: Array<ReturnType<typeof toObjectPayload>>) {
+  type SummaryExternalObjectRow = Pick<
+    ExternalObjectRecord,
+    | "id"
+    | "providerKey"
+    | "objectType"
+    | "displayKey"
+    | "iconKey"
+    | "displayTitle"
+    | "statusIconKey"
+    | "statusCategory"
+    | "statusTone"
+    | "liveness"
+    | "isTerminal"
+    | "nextRefreshAt"
+  >;
+
+  const summaryObjectColumns = {
+    id: externalObjects.id,
+    providerKey: externalObjects.providerKey,
+    objectType: externalObjects.objectType,
+    displayKey: externalObjects.displayKey,
+    iconKey: externalObjects.iconKey,
+    displayTitle: externalObjects.displayTitle,
+    statusIconKey: externalObjects.statusIconKey,
+    statusCategory: externalObjects.statusCategory,
+    statusTone: externalObjects.statusTone,
+    liveness: externalObjects.liveness,
+    isTerminal: externalObjects.isTerminal,
+    nextRefreshAt: externalObjects.nextRefreshAt,
+  };
+
+  function toSummaryObjectPayload(object: SummaryExternalObjectRow, now = new Date()) {
+    return {
+      ...object,
+      liveness: visibleLiveness(object, now),
+    };
+  }
+
+  function summarizeObjects(objects: Array<Pick<ReturnType<typeof toSummaryObjectPayload>, "statusCategory" | "statusTone" | "liveness">>) {
     const byStatusCategory: Record<string, number> = {};
     const byLiveness: Record<string, number> = {};
     let highestSeverity: ExternalObjectStatusTone = "neutral";
@@ -782,7 +823,7 @@ export function externalObjectService(
     };
   }
 
-  function summarizeObjectPayloads(objects: Array<ReturnType<typeof toObjectPayload>>, objectLimit = objects.length) {
+  function summarizeObjectPayloads(objects: Array<ReturnType<typeof toSummaryObjectPayload>>, objectLimit = objects.length) {
     return {
       ...summarizeObjects(objects),
       objects: objects.slice(0, objectLimit).map((object) => ({
@@ -817,7 +858,7 @@ export function externalObjectService(
     const rows = await db
       .select({
         issueId: externalObjectMentions.sourceIssueId,
-        object: externalObjects,
+        object: summaryObjectColumns,
       })
       .from(externalObjectMentions)
       .innerJoin(externalObjects, eq(externalObjectMentions.objectId, externalObjects.id))
@@ -827,10 +868,10 @@ export function externalObjectService(
       ));
 
     const now = new Date();
-    const objectsByIssueId = new Map<string, Map<string, ReturnType<typeof toObjectPayload>>>();
+    const objectsByIssueId = new Map<string, Map<string, ReturnType<typeof toSummaryObjectPayload>>>();
     for (const row of rows) {
-      const issueObjects = objectsByIssueId.get(row.issueId) ?? new Map<string, ReturnType<typeof toObjectPayload>>();
-      issueObjects.set(row.object.id, toObjectPayload(row.object, now));
+      const issueObjects = objectsByIssueId.get(row.issueId) ?? new Map<string, ReturnType<typeof toSummaryObjectPayload>>();
+      issueObjects.set(row.object.id, toSummaryObjectPayload(row.object, now));
       objectsByIssueId.set(row.issueId, issueObjects);
     }
 
@@ -852,7 +893,7 @@ export function externalObjectService(
     if (companyIds.size !== 1) return { ...summarizeObjects([]), objects: [] };
     const issueIds = projectIssues.map((issue) => issue.id);
     const rows = await db
-      .select({ object: externalObjects })
+      .select({ object: summaryObjectColumns })
       .from(externalObjectMentions)
       .innerJoin(externalObjects, eq(externalObjectMentions.objectId, externalObjects.id))
       .where(and(
@@ -860,8 +901,8 @@ export function externalObjectService(
         inArray(externalObjectMentions.sourceIssueId, issueIds),
       ));
     const now = new Date();
-    const objectsById = new Map<string, ReturnType<typeof toObjectPayload>>();
-    for (const row of rows) objectsById.set(row.object.id, toObjectPayload(row.object, now));
+    const objectsById = new Map<string, ReturnType<typeof toSummaryObjectPayload>>();
+    for (const row of rows) objectsById.set(row.object.id, toSummaryObjectPayload(row.object, now));
     const objects = [...objectsById.values()];
     return summarizeObjectPayloads(objects, 25);
   }
@@ -1196,14 +1237,24 @@ export function externalObjectService(
         const current = await load({ companyId: entry.companyId, objectId: entry.id });
         const scheduled = Array.isArray(current) ? current[0] : current.rows[0];
         if (!scheduled || scheduled.dueAt > Date.now()) return scheduled ?? null;
-        await refreshObject(entry.id, {
+        const outcome = await refreshObject(entry.id, {
           companyId: entry.companyId,
           scheduled: true,
           signal,
           actor: { actorType: "system", actorId: "external-object-resolver", agentId: null, runId: null },
         });
-        const updated = await load({ companyId: entry.companyId, objectId: entry.id });
-        return (Array.isArray(updated) ? updated[0] : updated.rows[0]) ?? null;
+        const refreshed = outcome.object;
+        const stillRefreshable = (!refreshed.isTerminal
+          || (refreshed.providerKey === "github"
+            && refreshed.statusKey === "not_found"
+            && refreshed.data?.probeVerified !== true))
+          && refreshed.nextRefreshAt !== null;
+        if (!stillRefreshable) return null;
+        const nextEntry = deadline(refreshed);
+        // Guard against a tight spin loop when a refresh could not advance
+        // nextRefreshAt (e.g. superseded/unclaimed race) while minimumPassIntervalMs is 0.
+        const nowMs = Date.now();
+        return nextEntry.dueAt > nowMs ? nextEntry : { ...nextEntry, dueAt: nowMs + 5_000 };
       },
     }, canRun);
   }
