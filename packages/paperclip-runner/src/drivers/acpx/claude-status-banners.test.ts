@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { classifyClaudeStatusBanner } from "./claude-status-banners.js";
+import {
+  classifyClaudeStatusBanner,
+  createClaudeCompactionLoopGuard,
+  isClaudeContextWindowExhaustedText,
+} from "./claude-status-banners.js";
 
 describe("classifyClaudeStatusBanner", () => {
   it("classifies the claude-agent-acp compaction banners", () => {
@@ -38,5 +42,56 @@ describe("classifyClaudeStatusBanner", () => {
     expect(classifyClaudeStatusBanner("**Warning:** this API is deprecated", "msg_01")).toBeNull();
     expect(classifyClaudeStatusBanner("Compacting the bundle now.", null)).toBeNull();
     expect(classifyClaudeStatusBanner("Done.", null)).toBeNull();
+  });
+});
+
+describe("createClaudeCompactionLoopGuard", () => {
+  const running = classifyClaudeStatusBanner("Compacting...", null)!;
+  const completed = classifyClaudeStatusBanner("\n\nCompacting completed.", null)!;
+  const failed = classifyClaudeStatusBanner("\n\nCompacting failed: Conversation too long", null)!;
+
+  it("allows a single compaction and repeated compactions separated by real progress", () => {
+    const guard = createClaudeCompactionLoopGuard();
+    expect(guard.observeBanner(running)).toBeNull();
+    expect(guard.observeBanner(completed)).toBeNull();
+    guard.observeProgress();
+    expect(guard.observeBanner(running)).toBeNull();
+    expect(guard.observeBanner(completed)).toBeNull();
+  });
+
+  it("trips on consecutive unproductive compactions without tool or assistant progress", () => {
+    const guard = createClaudeCompactionLoopGuard();
+    expect(guard.observeBanner(running)).toBeNull();
+    expect(guard.observeBanner(completed)).toBeNull();
+    expect(guard.observeBanner(running)).toMatchObject({
+      reason: "compaction_loop",
+      code: "context_window_exhausted",
+    });
+  });
+
+  it("trips immediately when Claude reports compaction failed", () => {
+    const guard = createClaudeCompactionLoopGuard();
+    expect(guard.observeBanner(running)).toBeNull();
+    expect(guard.observeBanner(failed)).toMatchObject({
+      reason: "compaction_failed",
+      code: "context_window_exhausted",
+      detail: "Conversation too long",
+    });
+  });
+});
+
+describe("isClaudeContextWindowExhaustedText", () => {
+  it("matches provider context-window overflow diagnostics", () => {
+    expect(isClaudeContextWindowExhaustedText("Prompt is too long")).toBe(true);
+    expect(isClaudeContextWindowExhaustedText("API Error: 400 input is too long for requested model")).toBe(true);
+    expect(isClaudeContextWindowExhaustedText("invalid_request_error: context_length_exceeded")).toBe(true);
+    expect(isClaudeContextWindowExhaustedText("Compacting failed: Conversation too long")).toBe(true);
+    expect(isClaudeContextWindowExhaustedText("maximum context length exceeded")).toBe(true);
+  });
+
+  it("ignores unrelated prose and other provider errors", () => {
+    expect(isClaudeContextWindowExhaustedText("The file is too long to review in one pass.")).toBe(false);
+    expect(isClaudeContextWindowExhaustedText("Rate limit exceeded. Try again later.")).toBe(false);
+    expect(isClaudeContextWindowExhaustedText("")).toBe(false);
   });
 });

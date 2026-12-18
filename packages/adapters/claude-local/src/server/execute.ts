@@ -83,6 +83,7 @@ import {
   isClaudeTransientUpstreamError,
   isClaudeUnknownSessionError,
   isClaudePoisonedPreviousMessageIdError,
+  isClaudeContextWindowExhaustedError,
   isClaudeImageProcessingError,
   isClaudeModelNotFoundError,
 } from "./parse.js";
@@ -1184,6 +1185,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         (asString(parsed.session_id, opts.fallbackSessionId ?? "") || opts.fallbackSessionId);
       const clearSessionForMaxTurns = isClaudeMaxTurnsResult(parsed);
       const poisonedPreviousMessageId = isClaudePoisonedPreviousMessageIdError(parsed);
+      const contextWindowExhausted = isClaudeContextWindowExhaustedError(parsed);
       // Fable 5 policy refusals exit cleanly (exitCode=0, is_error=false), so this
       // is intentionally independent of `failed` — otherwise a refusal looks like a
       // successful run to Paperclip and the heartbeat stalls silently. See RY-604.
@@ -1200,7 +1202,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       // /v1/messages and the issue is permanently unrecoverable until the
       // sessionId is dropped server-side. Drop here so resolveNextSessionState
       // calls clearTaskSessions on the next heartbeat. See RED-978 / RED-976.
-      const shouldDropSessionForPoison = poisonedPreviousMessageId;
+      const shouldDropSessionForPoison = poisonedPreviousMessageId || (failed && contextWindowExhausted);
       const resolvedSessionId = shouldDropSessionForPoison ? null : rawResolvedSessionId;
       const resolvedSessionParams = resolvedSessionId
         ? ({
@@ -1269,7 +1271,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         // error_max_turns run that merely *mentions* the phrase would otherwise
         // be sealed as model_not_found. Same guard the providerQuota and
         // transientUpstream branches above already apply.
-        : failed && !clearSessionForMaxTurns && !poisonedPreviousMessageId && isClaudeModelNotFoundError({
+        : failed && !clearSessionForMaxTurns && !poisonedPreviousMessageId && !contextWindowExhausted && isClaudeModelNotFoundError({
           parsed,
           stdout: proc.stdout,
           stderr: proc.stderr,
@@ -1280,6 +1282,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ? "max_turns_exhausted"
         : failed && poisonedPreviousMessageId
         ? "claude_poisoned_previous_message_id"
+        : failed && contextWindowExhausted
+        ? "context_window_exhausted"
         : providerQuota
         ? "provider_quota"
         : transientUpstream
@@ -1302,6 +1306,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ? { sessionReset: { code: "claude_ssh_session_state_unavailable" } } : {}),
         ...(failed && clearSessionForMaxTurns ? { stopReason: "max_turns_exhausted" } : {}),
         ...(failed && poisonedPreviousMessageId ? { stopReason: "claude_poisoned_previous_message_id" } : {}),
+        ...(failed && contextWindowExhausted ? { stopReason: "context_window_exhausted" } : {}),
         ...(claudeRefusal ? { stopReason: "refusal", errorFamily: "model_refusal" } : {}),
         ...(promptBlockedReason ? { result: null, stopReason: "prompt_blocked_by_hook" } : {}),
         ...(errorFamily ? { errorFamily } : {}),
@@ -1340,6 +1345,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           // state error. Force the server to drop persisted session state for
           // this issue so the next continuation starts from a clean slate.
           poisonedPreviousMessageId ||
+          (failed && contextWindowExhausted) ||
           Boolean(opts.clearSessionOnMissingSession && !resolvedSessionId),
       };
     };

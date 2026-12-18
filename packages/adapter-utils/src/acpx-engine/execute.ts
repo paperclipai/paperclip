@@ -3513,6 +3513,15 @@ const GENERIC_TERMINAL_SESSION_FAILURE_TITLE_RE =
   /^(?:The model provider reported an error\.|Claude Agent encountered an internal error\.|ACP agent reported a terminal [a-z_]+ failure\.)$/i;
 
 const PROVIDER_OUTPUT_ERROR_LINE_RE = /^(?:API Error:\s*\S|Compacting failed\b)/i;
+const ACPX_CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE = "context_window_exhausted" as const;
+const ACPX_TRANSIENT_COMPACTION_ABORT_RE =
+  /\b(?:aborted|cancel(?:led|ed)|interrupted|connection|network|timeout|econnreset)\b/i;
+const ACPX_CONTEXT_WINDOW_EXHAUSTED_RE =
+  /(?:\bprompt is too long\b|\binput is too long\b|\bcontext[_\s-]?length[_\s-]?exceeded\b|\bmaximum context length\b|\bcontext window(?: is)? (?:full|exceeded)\b|\bcompacting failed\b[^\n]*(?:too long|context|token|limit)|\bconversation(?: is)? too long\b)/i;
+
+function isAcpxContextWindowExhaustedMessage(message: string | null | undefined): boolean {
+  return typeof message === "string" && ACPX_CONTEXT_WINDOW_EXHAUSTED_RE.test(message);
+}
 
 function isGenericTerminalSessionFailureTitle(title?: string): boolean {
   const trimmed = title?.trim() ?? "";
@@ -4415,6 +4424,9 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       settledSameKindPermissionRequested: number;
     } | null = null;
     let stalledToolTimer: ReturnType<typeof setInterval> | undefined;
+    let compactionExhausted: { reason: "compaction_loop" | "compaction_failed"; message: string } | null = null;
+    let compactionsWithoutProgress = 0;
+    let armTurnCancelDeadline: (() => void) | null = null;
     let forcedStop = false;
     let runtimeStopConfirmed = false;
     let safeInterruptedSession = false;
@@ -5356,6 +5368,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             }, duplexLossCancelDeadlineMs);
           }
         };
+        armTurnCancelDeadline = armCancelDeadline;
         const bridge = prepared.paperclipBridge;
         if (bridge?.onLoss) {
           const cancelForLoss = (reason: DuplexLossReason) => {
@@ -5469,6 +5482,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             // into status text. They cannot establish complete action outcomes.
             if (event.type === "status" && /^(fs|terminal)\//.test(event.text)) incompleteToolInventory = true;
             if (event.type === "tool_call") {
+              compactionsWithoutProgress = 0;
               if (!event.toolCallId) incompleteToolInventory = true;
               else {
                 const previous = interruptionTools.get(event.toolCallId);
@@ -5482,6 +5496,37 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               }
             }
             if (event.type === "text_delta" && event.stream !== "thought") {
+              if (prepared.acpxAgent === "claude" && !compactionExhausted) {
+                const messageId = typeof event.messageId === "string" && event.messageId ? event.messageId : null;
+                const trimmed = event.text.trim();
+                if (!messageId && trimmed === "Compacting...") {
+                  compactionsWithoutProgress += 1;
+                  if (compactionsWithoutProgress >= 2) {
+                    compactionExhausted = {
+                      reason: "compaction_loop",
+                      message:
+                        "This session's context window is full and repeated compaction could not free enough space. "
+                        + "The session has been reset so the next run continues fresh with a summary of progress.",
+                    };
+                    armTurnCancelDeadline?.();
+                    void turn.cancel({ reason: "paperclip context compaction exhausted" }).catch(() => {});
+                  }
+                } else if (!messageId && trimmed.startsWith("Compacting failed")) {
+                  const detail = trimmed.slice("Compacting failed".length).replace(/^[:.]\s*/, "");
+                  if (!ACPX_TRANSIENT_COMPACTION_ABORT_RE.test(detail)) {
+                    compactionExhausted = {
+                      reason: "compaction_failed",
+                      message:
+                        "This session's context window is full and compaction could not free enough space. "
+                        + "The session has been reset so the next run continues fresh with a summary of progress.",
+                    };
+                    armTurnCancelDeadline?.();
+                    void turn.cancel({ reason: "paperclip context compaction exhausted" }).catch(() => {});
+                  }
+                } else if (trimmed.length > 0 && (messageId !== null || trimmed !== "Compacting completed.")) {
+                  compactionsWithoutProgress = 0;
+                }
+              }
               const notice = deps.classifyOutputSafetyNotice?.(event);
               if (notice) {
                 await emitAcpxLog(ctx, { type: "acpx.safety_notice", eventType: notice.eventType, title: notice.title, summary: event.text });
@@ -5590,10 +5635,11 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         const toolStalledMessage = stalledTool
           ? `A pending tool call (kind ${stalledTool.kind}) received no update for ${Math.round(stalledTool.silentMs / 60_000)} minutes, so Paperclip ended the turn instead of waiting for the execution timeout.`
           : null;
+        const compactionLoopTripped = compactionExhausted !== null && !timedOut && !channelLost;
         // A completed, non-timed-out turn whose channel stayed live is the one
         // success path. Every other outcome — a failed, cancelled, or timed-out
         // terminal, or a completed terminal with a lost channel — is a failure.
-        const turnSucceeded = terminal.status === "completed" && !timedOut && !channelLost;
+        const turnSucceeded = terminal.status === "completed" && !timedOut && !channelLost && !compactionLoopTripped;
         // Read usage before the settlement can discard runtime state.
         const postTurnStatus = await readRuntimeStatus(runtime, sessionHandle);
         accountingModel = acpxAccountingModel(prepared.requestedModel, preTurnStatus, postTurnStatus, { preferRequested: billingIdentity?.preferRequestedModel });
@@ -5652,7 +5698,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           skipRemoteClose: channelLost,
         };
 
-        let failureDiagnostic = !timedOut && !channelLost && !toolStalled && terminal.status === "failed"
+        let failureDiagnostic = !timedOut && !channelLost && !toolStalled && !compactionLoopTripped && terminal.status === "failed"
           ? terminalSessionFailure
           : null;
         if (
@@ -5676,17 +5722,33 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             ? channelLostMessage
             : toolStalled
               ? toolStalledMessage
-              : formatTerminalSessionFailure(resultErrorMessage(terminal), failureDiagnostic);
-        const terminalStopReason = terminal.status === "failed" ? terminal.error.message : terminal.stopReason;
+              : compactionLoopTripped
+                ? compactionExhausted!.message
+                : formatTerminalSessionFailure(resultErrorMessage(terminal), failureDiagnostic);
+        const contextWindowExhausted = compactionLoopTripped
+          || (!timedOut && !channelLost && !toolStalled && terminal.status === "failed" && isAcpxContextWindowExhaustedMessage(errorMessage));
+        if (contextWindowExhausted) {
+          clearSession = true;
+          runtimeSettlement = { ...runtimeSettlement, discardPersistentState: true };
+        }
+        const terminalStopReason = compactionLoopTripped
+          ? ACPX_CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE
+          : terminal.status === "failed" ? terminal.error.message : terminal.stopReason;
         // Adapter-specific classification wins; the engine-level transport-stall
         // fallback only labels a failure nothing else claimed.
         const classifiedFailure: AcpxTerminalFailureClassification | null =
-          !timedOut && !channelLost && !toolStalled && terminal.status === "failed"
+          !timedOut && !channelLost && !toolStalled && !contextWindowExhausted && terminal.status === "failed"
             ? terminalFailureClassification ?? classifyTransportStallFallback(terminal.error, failureDiagnostic)
             : null;
         await emitAcpxLog(ctx, {
           type: turnSucceeded ? "acpx.result" : "acpx.error",
-          summary: channelLost ? "duplex_channel_lost" : toolStalled ? "tool_stalled" : terminal.status,
+          summary: channelLost
+            ? "duplex_channel_lost"
+            : toolStalled
+              ? "tool_stalled"
+              : contextWindowExhausted
+                ? ACPX_CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE
+                : terminal.status,
           stopReason: terminalStopReason,
           message: errorMessage,
         });
@@ -5705,9 +5767,11 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               ? DUPLEX_CHANNEL_LOST_ERROR_CODE
               : toolStalled
                 ? ACPX_TOOL_STALLED_ERROR_CODE
-                : terminal.status === "failed"
-                  ? classifiedFailure?.errorCode ?? "acpx_turn_failed"
-                  : null,
+                : contextWindowExhausted
+                  ? ACPX_CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE
+                  : terminal.status === "failed"
+                    ? classifiedFailure?.errorCode ?? "acpx_turn_failed"
+                    : null,
           ...(classifiedFailure?.errorFamily ? { errorFamily: classifiedFailure.errorFamily } : {}),
           ...(classifiedFailure?.retryNotBefore ? { retryNotBefore: classifiedFailure.retryNotBefore } : {}),
           sessionId: sessionHandle.backendSessionId ?? sessionHandle.runtimeSessionName,
@@ -5720,7 +5784,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           costUsd: turnUsage.costUsd,
           usageComplete,
           resultJson: {
-            status: channelLost || toolStalled ? "failed" : terminal.status,
+            status: channelLost || toolStalled || contextWindowExhausted ? "failed" : terminal.status,
             ...activityDiagnostics,
             ...(toolStalled && stalledTool
               ? {

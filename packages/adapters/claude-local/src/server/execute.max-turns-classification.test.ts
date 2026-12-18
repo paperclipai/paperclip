@@ -197,4 +197,18 @@ describe("claude_local failure classification precedence", () => {
     expect(result.errorMessage).toContain("Unknown provider failure");
     expect(result.resultJson).not.toHaveProperty("stopReason", cleanup.stopReason);
   });
+
+  it.each([
+    "Prompt is too long",
+    "API Error: 400 input is too long for requested model",
+    "Compacting failed: Conversation too long",
+  ])("clears the session and reports context_window_exhausted on %s", async (providerError) => {
+    mockExecutionResult(
+      buildProcResult({ subtype: "error", is_error: true, result: providerError }),
+    );
+    const result = await execute(buildContext() as never);
+    expect(result.errorCode).toBe("context_window_exhausted");
+    expect(result.clearSession).toBe(true);
+    expect(result.resultJson).toMatchObject({ stopReason: "context_window_exhausted" });
+  });
 });

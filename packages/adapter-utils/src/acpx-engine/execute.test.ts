@@ -10006,4 +10006,90 @@ describe("ACPX issue #26122 regressions", () => {
       vi.useRealTimers();
     }
   });
+
+  it("breaks a Claude ACP compaction thrashing loop mid-turn and clears the persistent session", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const cancelSpy = vi.fn(async () => {});
+    const closeSpy = vi.fn(async () => {});
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({
+        ...buildRuntime(),
+        close: closeSpy,
+        startTurn: () => ({
+          events: (async function* () {
+            yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+            yield { type: "text_delta", text: "\n\nCompacting completed.", tag: "agent_message_chunk" };
+            yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+          })(),
+          cancel: cancelSpy,
+          closeStream: async () => {},
+          result: Promise.resolve({ status: "cancelled", stopReason: "cancelled" }),
+        }),
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "claude-compaction-loop",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "claude", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+
+    expect(cancelSpy).toHaveBeenCalled();
+    expect(result.errorCode).toBe("context_window_exhausted");
+    expect(result.clearSession).toBe(true);
+    expect(closeSpy).toHaveBeenCalledWith(expect.objectContaining({ discardPersistentState: true }));
+  });
+
+  it("clears the persistent session and classifies context_window_exhausted on Prompt is too long", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const closeSpy = vi.fn(async () => {});
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({
+        ...buildRuntime(),
+        close: closeSpy,
+        startTurn: () => ({
+          events: (async function* () {})(),
+          cancel: async () => {},
+          result: Promise.resolve({
+            status: "completed",
+            stopReason: "end_turn",
+            _meta: {
+              jetbrains: {
+                air: {
+                  version: 1,
+                  sessionFailure: {
+                    severity: "error",
+                    category: "request",
+                    title: "Prompt is too long",
+                  },
+                },
+              },
+            },
+          }),
+        }),
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "claude-prompt-too-long",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "claude", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+
+    expect(result.errorCode).toBe("context_window_exhausted");
+    expect(result.clearSession).toBe(true);
+    expect(closeSpy).toHaveBeenCalledWith(expect.objectContaining({ discardPersistentState: true }));
+  });
 });

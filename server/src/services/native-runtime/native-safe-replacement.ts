@@ -577,6 +577,15 @@ export async function reconcileSafeNativeReplacements(
         }),
       ])] : [];
       const unprovenAction = unconfirmedActions[0];
+      const isContextWindowExhausted =
+        coordinator.failureDetail?.originalFailureCode === "context_window_exhausted";
+      const contextWindowExhausted = isContextWindowExhausted
+        ? {
+            resumedPriorSession: Boolean(run.sessionIdBefore),
+            providerToolWorkStarted:
+              invocations.length > 0 || uncertainProviderActions.length > 0,
+          }
+        : undefined;
       const decision: NativeReplacementDecision = stopProofUnavailable ? unprovenAction ? { allowed: false,
         cause: "uncertain_external_action",
         nextAction: `Reconcile ${unprovenAction} and preserve its result before continuing. Do not repeat it automatically.` }
@@ -608,12 +617,15 @@ export async function reconcileSafeNativeReplacements(
           ))),
         historyComplete,
         effectInventoryComplete:
-          preClaim || Boolean(stoppedSession) || (record(run.runnerProfileJson).recoveryEventInventoryVersion === 1 &&
+          preClaim || Boolean(stoppedSession)
+          || Boolean(contextWindowExhausted && contextWindowExhausted.resumedPriorSession && !contextWindowExhausted.providerToolWorkStarted)
+          || (record(run.runnerProfileJson).recoveryEventInventoryVersion === 1 &&
           record(execution.provider).kind === "codex"),
         attempts: coordinator.attempt,
         invocations,
         apiReceipts: record(record(run.resultJson).apiToolReceipts),
         uncertainProviderActions,
+        ...(contextWindowExhausted ? { contextWindowExhausted } : {}),
       });
       if (!decision.allowed) {
         // Lack of containment can be temporary; do not prevent the next proof.

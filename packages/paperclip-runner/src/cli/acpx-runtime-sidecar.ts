@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 import { recordSidecarShutdownThenQueue, sidecarShutdownSnapshot } from "./acpx-sidecar-shutdown.js";
 import { RUNNER_TOOL_BRIDGE_DIAGNOSTIC_CODE } from "../drivers/tool-input-coercion.js";
-import { classifyClaudeStatusBanner } from "../drivers/acpx/claude-status-banners.js";
+import {
+  classifyClaudeStatusBanner,
+  CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE,
+  createClaudeCompactionLoopGuard,
+  isClaudeContextWindowExhaustedText,
+} from "../drivers/acpx/claude-status-banners.js";
 import { resolveGrokDisableWebSearch } from "../drivers/acpx/grok-web-search.js";
 import { toolFileChangesFromAcpContent, workspaceRootsFor, type ToolFileChange } from "../tool-file-changes.js";
 import { redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
@@ -949,9 +954,32 @@ async function pumpTurn(
   sessionFailure: { value?: AcpxTerminalSessionFailure } = {},
 ): Promise<void> {
   let terminal: Record<string, unknown>;
+  const compactionGuard = openParams?.agent === "claude" ? createClaudeCompactionLoopGuard() : null;
+  let compactionInterrupted = false;
   try {
     const step = createRuntimeEventStep(currentTurnId, toolEvidence);
-    for await (const event of runtimeTurn.events) step.accept(event);
+    for await (const event of runtimeTurn.events) {
+      if (compactionGuard) {
+        if (event.type === "tool_call") {
+          compactionGuard.observeProgress();
+        } else if (event.type === "text_delta" && event.stream !== "thought") {
+          const banner = classifyClaudeStatusBanner(
+            event.text,
+            typeof event.messageId === "string" && event.messageId ? event.messageId : null,
+          );
+          if (banner) {
+            const trip = compactionGuard.observeBanner(banner);
+            if (trip && !compactionInterrupted) {
+              compactionInterrupted = true;
+              void activeHost.interruptActiveTurn(trip.code).catch(() => undefined);
+            }
+          } else if (event.text.trim().length > 0) {
+            compactionGuard.observeProgress();
+          }
+        }
+      }
+      step.accept(event);
+    }
     const result = await runtimeTurn.result;
     if (result.status === "completed") step.settle();
     await drainExtensions();
@@ -984,6 +1012,25 @@ async function pumpTurn(
       diagnostic("acpx_terminal_usage_unavailable", safeMessage(error));
     }
     terminal = openParams ? acpxTerminalResult(result, openParams.agent, process.env, sessionFailure.value) : boundedSidecarValue(result);
+    if (compactionGuard?.tripped) {
+      terminal = {
+        status: "failed",
+        error: {
+          code: compactionGuard.tripped.code,
+          message: compactionGuard.tripped.message,
+          retryable: false,
+        },
+      };
+    } else if (openParams?.agent === "claude" && terminal.status === "failed") {
+      const err = record(terminal.error);
+      const msg = text(err.message);
+      if (msg && isClaudeContextWindowExhaustedText(msg)) {
+        terminal = {
+          ...terminal,
+          error: { ...err, code: CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE, retryable: false },
+        };
+      }
+    }
   } catch (error) {
     terminal = {
       status: "failed",
