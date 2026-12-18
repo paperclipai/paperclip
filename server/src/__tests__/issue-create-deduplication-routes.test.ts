@@ -385,6 +385,51 @@ describeEmbeddedPostgres("issue create deduplication routes", () => {
       ).toHaveLength(1);
     });
 
+    it("creates a new child when the idempotency key is past the retention window", async () => {
+      const companyId = await seedCompany();
+      const parent = await seedParent(companyId);
+      const app = createApp();
+      const oldChildId = randomUUID();
+      const idempotencyKey = "comment-4:expired-slice";
+      await db.insert(issues).values({
+        id: oldChildId,
+        companyId,
+        parentId: parent.id,
+        title: "Expired child target",
+        status: "todo",
+        priority: "medium",
+      });
+      await db.insert(issueCreateIdempotencyKeys).values({
+        companyId,
+        idempotencyKey,
+        issueId: oldChildId,
+        createdAt: new Date(
+          Date.now() - (ISSUE_CREATE_IDEMPOTENCY_KEY_RETENTION_DAYS + 1) * 24 * 60 * 60 * 1000,
+        ),
+      });
+
+      const recreated = await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: "Expired child creates new work", idempotencyKey })
+        .expect(201);
+
+      expect(recreated.body.id).not.toBe(oldChildId);
+      expect(recreated.body.deduplicated).toBeUndefined();
+      const rows = await db.select().from(issueCreateIdempotencyKeys);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ companyId, idempotencyKey, issueId: recreated.body.id });
+
+      const replay = await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: "Expired child creates new work (retry)", idempotencyKey })
+        .expect(200);
+      expect(replay.body).toMatchObject({
+        id: recreated.body.id,
+        deduplicated: true,
+        deduplicationReason: "idempotency_key",
+      });
+    });
+
     it("returns a recent open sibling with the same normalized title", async () => {
       const companyId = await seedCompany();
       const parent = await seedParent(companyId);
