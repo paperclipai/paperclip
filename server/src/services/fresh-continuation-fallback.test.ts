@@ -2290,4 +2290,158 @@ suite("fresh-continuation fallback", () => {
     const heldSuccessors = (await successors(stranded.f.runId)).filter(r => r.id !== stranded.runBId && r.id !== stranded.runCId);
     expect(heldSuccessors).toHaveLength(1);
   }, 60_000);
+
+  it("stops consecutive non-progressing fresh continuations spaced 15 minutes apart instead of looping indefinitely", async () => {
+    const now = new Date();
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted" });
+    // 8 prior fresh continuations spaced 15 minutes apart (4/hr — never trips FRESH_CONTINUATIONS_PER_HOUR = 6).
+    for (let index = 0; index < 8; index++) {
+      const recordedAt = new Date(now.getTime() - (index + 1) * 15 * 60_000);
+      await db.insert(issueRecoveryActions).values({
+        companyId,
+        sourceIssueId: f.issueId,
+        kind: "active_run_watchdog",
+        status: "resolved",
+        outcome: "restored",
+        ownerType: "system",
+        cause: "fresh_continuation",
+        fingerprint: `fresh-continuation:${randomUUID()}`,
+        nextAction: "continued",
+        evidence: {
+          runId: randomUUID(),
+          continuationDelivery: "delivered",
+          freshContinuation: {
+            schema: FRESH_CONTINUATION_SCHEMA,
+            sourceRunId: randomUUID(),
+            recordedAt: recordedAt.toISOString(),
+          },
+        },
+      });
+    }
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused", now }))
+      .toEqual({ kind: "person_owned", reason: "fresh_continuation_limit_reached" });
+
+    // Disposition settlement must block the task and schedule no further automatic recheck.
+    await settleUnrecoverableExecutions(db, now);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(issue?.status).toBe("blocked");
+    expect(await nextFreshContinuationCheckAt(db, now)).toBeNull();
+    expect(await continueHeldExecutions(db, new Date(now.getTime() + 2 * 60 * 60_000))).toMatchObject({ continued: 0 });
+  }, 60_000);
+
+  it("stops consecutive non-progressing fresh continuations across rolling hourly windows", async () => {
+    const now = new Date();
+    const f = await unfinishedRun({ runtime: "native", errorCode: "process_lost" });
+    // 6 attempts from 2 hours ago (aged out of the 1-hour rolling window) + 2 from 30 minutes ago = 8 total.
+    const offsetsMin = [140, 135, 130, 125, 120, 115, 35, 30];
+    for (const minsAgo of offsetsMin) {
+      const recordedAt = new Date(now.getTime() - minsAgo * 60_000);
+      await db.insert(issueRecoveryActions).values({
+        companyId,
+        sourceIssueId: f.issueId,
+        kind: "active_run_watchdog",
+        status: "resolved",
+        outcome: "restored",
+        ownerType: "system",
+        cause: "fresh_continuation",
+        fingerprint: `fresh-continuation:${randomUUID()}`,
+        nextAction: "continued",
+        evidence: {
+          runId: randomUUID(),
+          continuationDelivery: "delivered",
+          freshContinuation: {
+            schema: FRESH_CONTINUATION_SCHEMA,
+            sourceRunId: randomUUID(),
+            recordedAt: recordedAt.toISOString(),
+          },
+        },
+      });
+    }
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused", now }))
+      .toEqual({ kind: "person_owned", reason: "fresh_continuation_limit_reached" });
+  }, 60_000);
+
+  it("resets the consecutive fresh-continuation cap after real progress (succeeded run, human comment, or human retry)", async () => {
+    const now = new Date();
+    const seedEightPrior = async (issueId: string) => {
+      for (let index = 0; index < 8; index++) {
+        const recordedAt = new Date(now.getTime() - (index + 2) * 15 * 60_000);
+        await db.insert(issueRecoveryActions).values({
+          companyId,
+          sourceIssueId: issueId,
+          kind: "active_run_watchdog",
+          status: "resolved",
+          outcome: "restored",
+          ownerType: "system",
+          cause: "fresh_continuation",
+          fingerprint: `fresh-continuation:${randomUUID()}`,
+          nextAction: "continued",
+          evidence: {
+            runId: randomUUID(),
+            continuationDelivery: "delivered",
+            freshContinuation: {
+              schema: FRESH_CONTINUATION_SCHEMA,
+              sourceRunId: randomUUID(),
+              recordedAt: recordedAt.toISOString(),
+            },
+          },
+        });
+      }
+    };
+
+    // (a) A succeeded run after the failing streak resets the counter.
+    const fSuccess = await unfinishedRun({ runtime: "native", errorCode: "process_lost" });
+    await seedEightPrior(fSuccess.issueId);
+    await db.update(heartbeatRuns).set({
+      createdAt: new Date(now.getTime() - 2 * 60_000),
+      startedAt: new Date(now.getTime() - 2 * 60_000),
+      finishedAt: new Date(now.getTime() - 60_000),
+    }).where(eq(heartbeatRuns.id, fSuccess.runId));
+    await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId,
+      invocationSource: "automation",
+      issueId: fSuccess.issueId,
+      runtimeMode: "native",
+      status: "succeeded",
+      createdAt: new Date(now.getTime() - 10 * 60_000),
+      startedAt: new Date(now.getTime() - 10 * 60_000),
+      finishedAt: new Date(now.getTime() - 5 * 60_000),
+      contextSnapshot: { issueId: fSuccess.issueId },
+    });
+    expect(await ensureFreshContinuation(db, { companyId, runId: fSuccess.runId, trigger: "recovery_refused", now }))
+      .toMatchObject({ kind: "continued" });
+
+    // (b) An explicit human comment after the failing streak resets the counter.
+    const fComment = await unfinishedRun({ runtime: "native", errorCode: "process_lost" });
+    await seedEightPrior(fComment.issueId);
+    await db.insert(issueComments).values({
+      companyId,
+      issueId: fComment.issueId,
+      authorType: "user",
+      authorUserId: userId,
+      body: "Try again with the updated config",
+      createdAt: new Date(now.getTime() - 5 * 60_000),
+      updatedAt: new Date(now.getTime() - 5 * 60_000),
+    });
+    expect(await ensureFreshContinuation(db, { companyId, runId: fComment.runId, trigger: "recovery_refused", now }))
+      .toMatchObject({ kind: "continued" });
+
+    // (c) An explicit human retry request after the failing streak resets the counter.
+    const fRetry = await unfinishedRun({ runtime: "native", errorCode: "process_lost" });
+    await seedEightPrior(fRetry.issueId);
+    await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "on_demand",
+      reason: "task_retry",
+      status: "completed",
+      requestedByActorType: "user",
+      requestedByActorId: userId,
+      requestedAt: new Date(now.getTime() - 5 * 60_000),
+      payload: { issueId: fRetry.issueId, taskRetry: true },
+    });
+    expect(await ensureFreshContinuation(db, { companyId, runId: fRetry.runId, trigger: "recovery_refused", now }))
+      .toMatchObject({ kind: "continued" });
+  }, 60_000);
 });

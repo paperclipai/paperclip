@@ -31,7 +31,11 @@ import { readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
-import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
+import {
+  FRESH_CONTINUATION_SCHEMA,
+  consecutiveFreshContinuationCount,
+  sharedContinuationAttempts,
+} from "./recovery/continuation-ledger.js";
 import { isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
 import { BACKLOG_CONTINUATION_MAX_AGE_MS, endedBeforeStartingWorkSql, failureOwnsBlock, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
   liveDispositionHoldSql, recentInterruptionSourceSql, sourceRunKey } from "./fresh-continuation-eligibility.js";
@@ -68,20 +72,26 @@ export { AUTOMATIC_CONTINUATION_WAKE_REASONS, PERSON_OWNED_FAILURE_CODES, isPers
  * Idempotent per source run: the task row lock serializes callers on every
  * server, and the recorded `freshContinuation.sourceRunId` (or any newer run of
  * the task) makes later calls a no-op. Bounded per task, not per failure: at
- * most `FRESH_CONTINUATIONS_PER_HOUR` continuations in a rolling hour, then it
- * backs off and is checked again; it never charges the task's failure budget.
+ * most `FRESH_CONTINUATIONS_PER_HOUR` continuations in a rolling hour (then it
+ * backs off and is checked again), and at most
+ * `FRESH_CONTINUATION_MAX_CONSECUTIVE` consecutive non-progressing fresh
+ * continuations across hours until a run succeeds or a person intervenes.
  */
 
-export const FRESH_CONTINUATION_SCHEMA = "paperclip.fresh-continuation.v1" as const;
+export { FRESH_CONTINUATION_SCHEMA };
 export const FRESH_CONTINUATION_ACTOR = "fresh-continuation" as const;
 /** Cause of the record written when the run left no hold of its own. Not an execution blocker. */
 export const FRESH_CONTINUATION_CAUSE = "fresh_continuation" as const;
 /** Evidence key for the last check that did not continue (and when to check again). */
 export const FRESH_CONTINUATION_CHECK_KEY = "freshContinuationCheck" as const;
+/** Reason returned once consecutive non-progressing fresh continuations hit the circuit-breaker cap. */
+export const FRESH_CONTINUATION_LIMIT_REACHED_REASON = "fresh_continuation_limit_reached" as const;
 /** The restart lane's bound, reused: continuations per task per rolling hour. */
 // Literal values (an import would be undefined under the heartbeat module's
 // import cycle); a test pins them to SERVER_RESTART_RETRY_MAX_ATTEMPTS/_WINDOW_MS.
 export const FRESH_CONTINUATIONS_PER_HOUR = 6;
+/** Hard cap on consecutive non-progressing fresh continuations across hours/cadences. */
+export const FRESH_CONTINUATION_MAX_CONSECUTIVE = 8;
 export const FRESH_CONTINUATION_WINDOW_MS = 60 * 60_000;
 const PERSON_RECHECK_MS = 60 * 60_000;
 /** Consecutive pending checks (about 12 minutes) before the fallback stops waiting. */
@@ -582,7 +592,16 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     if (readiness.get(issue.id)?.isDependencyReady === false) return { kind: "dependency_wait" };
   }
 
-  // (c) Bounded per task: the restart lane's hourly cap, then back off.
+  // (c) Bounded per task: hard consecutive non-progressing cap across hours and
+  // cadences, plus the restart lane's rolling hourly cap with backoff.
+  const consecutive = await consecutiveFreshContinuationCount(tx, companyId, issue.id, FRESH_CONTINUATION_MAX_CONSECUTIVE);
+  if (consecutive >= FRESH_CONTINUATION_MAX_CONSECUTIVE) {
+    logger.warn(
+      { runId: run.id, issueId: issue.id, consecutive, limit: FRESH_CONTINUATION_MAX_CONSECUTIVE },
+      "Fresh continuation stopped: consecutive non-progressing continuation cap reached",
+    );
+    return { kind: "person_owned", reason: FRESH_CONTINUATION_LIMIT_REACHED_REASON };
+  }
   const attempts = await sharedContinuationAttempts(tx, companyId, issue.id, now);
   if (attempts.length >= FRESH_CONTINUATIONS_PER_HOUR) {
     return { kind: "backoff", retryAt: new Date(attempts[0]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) };
@@ -809,6 +828,7 @@ export async function recordFreshContinuationCheck(db: Db, input: { companyId: s
   result: FreshContinuationResult, now = new Date()) {
   if (result.kind === "continued" || result.kind === "already_continued") return;
   const nextCheckAt = result.kind === "backoff" || result.kind === "exact_recovery_pending" ? result.retryAt.getTime()
+    : result.kind === "person_owned" && result.reason === FRESH_CONTINUATION_LIMIT_REACHED_REASON ? null
     : result.kind === "person_owned" || result.kind === "dependency_wait" ? now.getTime() + PERSON_RECHECK_MS : null;
   const [row] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId)));
