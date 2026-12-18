@@ -339,7 +339,7 @@ describePostgres("bundled image registration in PostgreSQL", () => {
     await expect(loader.installPlugin({ localPath: image.packageRoot })).rejects.toThrow(/already installed/);
   });
 
-  it("tracks operator disable and re-enable audit history for upgrade_pending recovery", async () => {
+  it("keeps upgrade_pending plugins guarded against forged plugin.enabled activity rows after an operator disable", async () => {
     const image = fixture();
     await loaderFor(image).installPlugin({ localPath: image.packageRoot });
     const registry = pluginRegistryService(db);
@@ -350,24 +350,48 @@ describePostgres("bundled image registration in PostgreSQL", () => {
 
     await db.insert(activityLog).values({
       companyId: company!.id,
+      actorType: "plugin",
+      actorId: row.id,
+      action: "plugin.disabled",
+      entityType: "plugin",
+      entityId: row.id,
+      createdAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    expect(await registry.wasOperatorDisabled(row.id)).toBe(false);
+
+    await db.insert(activityLog).values({
+      companyId: company!.id,
       actorType: "user",
       actorId: "operator-1",
       action: "plugin.disabled",
       entityType: "plugin",
       entityId: row.id,
-      createdAt: new Date("2026-01-01T00:00:00Z"),
+      createdAt: new Date("2026-01-01T00:01:00Z"),
     });
     expect(await registry.wasOperatorDisabled(row.id)).toBe(true);
 
     await db.insert(activityLog).values({
       companyId: company!.id,
       actorType: "user",
-      actorId: "operator-1",
+      actorId: "board-member-2",
       action: "plugin.enabled",
       entityType: "plugin",
       entityId: row.id,
-      createdAt: new Date("2026-01-01T00:01:00Z"),
+      createdAt: new Date("2026-01-01T00:02:00Z"),
     });
-    expect(await registry.wasOperatorDisabled(row.id)).toBe(false);
+    expect(await registry.wasOperatorDisabled(row.id)).toBe(true);
+
+    await db.update(plugins).set({ status: "upgrade_pending" }).where(eq(plugins.id, row.id));
+    await ensureBundledPlugins(
+      image.installs,
+      { registry, loader: loaderFor(image), lifecycle: { load: vi.fn() }, logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } },
+      {
+        reinstallUninstalled: true,
+        preservePackagePath: true,
+        autoApproveDistributionCapabilities: true,
+        recoverUpgradePendingDistributionPlugins: true,
+      },
+    );
+    expect((await registry.getById(row.id))?.status).toBe("upgrade_pending");
   });
 });

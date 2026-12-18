@@ -384,6 +384,11 @@ export function activityRoutes(db: Db) {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    const normalizedEntityType = typeof req.body.entityType === "string" ? req.body.entityType.trim().toLowerCase() : "";
+    const normalizedAction = typeof req.body.action === "string" ? req.body.action.trim().toLowerCase() : "";
+    if (normalizedEntityType === "plugin" || normalizedAction.startsWith("plugin.")) {
+      throw forbidden("Plugin lifecycle activity events cannot be submitted directly");
+    }
     const event = await svc.create({
       companyId,
       ...req.body,

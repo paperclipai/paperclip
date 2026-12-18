@@ -2,7 +2,7 @@ import { notifyPluginAvailability } from "./delivery-work-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { isDeepStrictEqual } from "node:util";
 import { writePluginJobChange } from "./plugin-job-work-notifications.js";
-import { asc, desc, eq, inArray, isNull, ne, sql, and } from "drizzle-orm";
+import { asc, eq, inArray, isNull, ne, sql, and } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -307,19 +307,19 @@ export function pluginRegistryService(db: Db) {
     },
 
     wasOperatorDisabled: async (pluginId: string): Promise<boolean> => {
-      const [latest] = await db
-        .select({ action: activityLog.action })
+      const [disabled] = await db
+        .select({ id: activityLog.id })
         .from(activityLog)
         .where(
           and(
             eq(activityLog.entityType, "plugin"),
             eq(activityLog.entityId, pluginId),
-            inArray(activityLog.action, ["plugin.disabled", "plugin.enabled"]),
+            eq(activityLog.action, "plugin.disabled"),
+            inArray(activityLog.actorType, ["user", "system"]),
           ),
         )
-        .orderBy(desc(activityLog.createdAt), desc(activityLog.id))
         .limit(1);
-      return latest?.action === "plugin.disabled";
+      return Boolean(disabled);
     },
 
     // ----- Uninstall / Remove --------------------------------------------
