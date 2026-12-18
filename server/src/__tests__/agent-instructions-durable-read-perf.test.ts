@@ -285,7 +285,7 @@ describe("agent instructions durable read performance caches and coalescing", ()
     expect(objects.downloads).toHaveLength(2);
   });
 
-  it("serves warm managed getBundle from durable head with exact binary classification and zero repeat disk opens", async () => {
+  it("serves warm and cold managed getBundle from durable head with exact persisted binary flags and zero disk reads", async () => {
     const store = agentFileStore(db);
     await store.write({ companyId, agentId, path: "notes.bin", bytes: Buffer.from("plain utf8 text\n"), baseHash: null }, board());
     await store.write({ companyId, agentId, path: "corrupt.md", bytes: Buffer.from([0x23, 0x00, 0x62, 0x69, 0x6e]), baseHash: null }, board());
@@ -297,16 +297,19 @@ describe("agent instructions durable read performance caches and coalescing", ()
     const readdirSpy = vi.spyOn(fs, "readdir");
     const openSpy = vi.spyOn(fs, "open");
     try {
-      const { result: firstBundle, queries: firstQueries } = await captureQueries(() => instructions.getBundle(agentRow!));
-      expect(firstBundle.files.map((f) => f.path)).toEqual([entryFile, "corrupt.md", "docs/TOOLS.md", "notes.bin"]);
-      expect(firstBundle.files.find((f) => f.path === "notes.bin")).toMatchObject({ binary: false, editable: true });
-      expect(firstBundle.files.find((f) => f.path === "corrupt.md")).toMatchObject({ binary: true, editable: false });
-      expect(firstQueries.filter((q) => /agent_file_roots/i.test(q))).toHaveLength(1);
+      const { result: warmBundle, queries: warmQueries } = await captureQueries(() => instructions.getBundle(agentRow!));
+      expect(warmBundle.files.map((f) => f.path)).toEqual([entryFile, "corrupt.md", "docs/TOOLS.md", "notes.bin"]);
+      expect(warmBundle.files.find((f) => f.path === "notes.bin")).toMatchObject({ binary: false, editable: true });
+      expect(warmBundle.files.find((f) => f.path === "corrupt.md")).toMatchObject({ binary: true, editable: false });
+      expect(warmQueries.filter((q) => /agent_file_roots/i.test(q))).toHaveLength(1);
       expect(readdirSpy).not.toHaveBeenCalled();
+      expect(openSpy).not.toHaveBeenCalled();
 
-      openSpy.mockClear();
-      const { result: repeatBundle } = await captureQueries(() => instructions.getBundle(agentRow!));
-      expect(repeatBundle).toEqual(firstBundle);
+      await loseLocalProjection();
+      objects.downloads.length = 0;
+      const { result: coldBundle } = await captureQueries(() => instructions.getBundle(agentRow!));
+      expect(coldBundle).toEqual(warmBundle);
+      expect(objects.downloads).toEqual([]);
       expect(readdirSpy).not.toHaveBeenCalled();
       expect(openSpy).not.toHaveBeenCalled();
 

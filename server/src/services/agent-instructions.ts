@@ -315,9 +315,6 @@ const KNOWN_BINARY_EXTENSIONS = new Set([
   ".wasm", ".wav", ".webm", ".webp", ".woff", ".woff2", ".xls", ".xlsx", ".xz", ".zip",
 ]);
 
-const BINARY_CLASSIFICATION_CACHE_MAX_ENTRIES = 131_072;
-const binaryByContentHash = new Map<string, boolean>();
-
 function isBinaryBuffer(bytes: Buffer | null): boolean {
   if (bytes === null || bytes.includes(0)) return true;
   try {
@@ -328,39 +325,13 @@ function isBinaryBuffer(bytes: Buffer | null): boolean {
   }
 }
 
-function getCachedBinaryClassification(size: number, sha256: string): boolean | undefined {
-  const key = `${size}:${sha256}`;
-  const value = binaryByContentHash.get(key);
-  if (value === undefined) return undefined;
-  binaryByContentHash.delete(key);
-  binaryByContentHash.set(key, value);
-  return value;
-}
-
-function recordBinaryClassification(size: number, sha256: string, binary: boolean): void {
-  const key = `${size}:${sha256}`;
-  if (binaryByContentHash.has(key)) {
-    binaryByContentHash.delete(key);
-  } else if (binaryByContentHash.size >= BINARY_CLASSIFICATION_CACHE_MAX_ENTRIES) {
-    const oldestKey = binaryByContentHash.keys().next().value;
-    if (oldestKey !== undefined) binaryByContentHash.delete(oldestKey);
-  }
-  binaryByContentHash.set(key, binary);
-}
-
 function summarizeDurableEntry(
   relativePath: string,
   entryFile: string,
   entry: Extract<DurableAgentFileEntry, { kind: "file" }>,
-  binaryOverride?: boolean,
 ): AgentInstructionsFileSummary {
   const ext = path.posix.extname(relativePath).toLowerCase();
-  const binary = binaryOverride
-    ?? (entry.size === 0
-      ? false
-      : entry.size > MAX_INSTRUCTION_BYTES
-        ? true
-        : (getCachedBinaryClassification(entry.size, entry.sha256) ?? KNOWN_BINARY_EXTENSIONS.has(ext)));
+  const binary = entry.binary ?? (entry.size > MAX_INSTRUCTION_BYTES || (entry.size > 0 && KNOWN_BINARY_EXTENSIONS.has(ext)));
   return {
     path: relativePath,
     size: entry.size,
@@ -377,7 +348,6 @@ function summarizeDurableEntry(
 
 function summarizeFile(relativePath: string, entryFile: string, size: number, bytes: Buffer | null, hash?: string): AgentInstructionsFileSummary {
   const binary = isBinaryBuffer(bytes);
-  if (hash) recordBinaryClassification(size, hash, binary);
   return {
     path: relativePath,
     size,
@@ -761,31 +731,8 @@ export function agentInstructionsService(db?: Db) {
     if (state.rootPath) await assertInstructionPathSafe(state.rootPath, state.entryFile);
     return { rootPath: state.rootPath, entryFile: state.entryFile };
   }
-  async function readWarmDurableBundle(current: AgentLike, head: DurableAgentFileHead): Promise<AgentInstructionsBundle> {
-    const state = await resolveDurableBundleState(current, head.entries);
-    if (!state.rootPath) return toBundle(current, state, []);
-    instructionPath(state.entryFile);
-    const fileEntries = head.entries.filter((entry): entry is Extract<DurableAgentFileEntry, { kind: "file" }> => entry.kind === "file");
-    const summaries: AgentInstructionsFileSummary[] = [];
-    for (let index = 0; index < fileEntries.length; index += 8) {
-      summaries.push(...await Promise.all(fileEntries.slice(index, index + 8).map(async (entry) => {
-        const normalizedPath = instructionPath(entry.path);
-        if (entry.size === 0) return summarizeDurableEntry(normalizedPath, state.entryFile, entry, false);
-        if (entry.size > MAX_INSTRUCTION_BYTES) return summarizeDurableEntry(normalizedPath, state.entryFile, entry, true);
-        const cached = getCachedBinaryClassification(entry.size, entry.sha256);
-        if (cached !== undefined) return summarizeDurableEntry(normalizedPath, state.entryFile, entry, cached);
-        const inspected = await inspectAgentFile(state.rootPath!, normalizedPath);
-        const binary = inspected && inspected.size === entry.size && inspected.hash === entry.sha256
-          ? isBinaryBuffer(inspected.bytes)
-          : isBinaryBuffer(await readDurableAgentFileBytes(current, entry, { maxBytes: MAX_INSTRUCTION_BYTES }));
-        recordBinaryClassification(entry.size, entry.sha256, binary);
-        return summarizeDurableEntry(normalizedPath, state.entryFile, entry, binary);
-      })));
-    }
-    return toBundle(current, state, summaries);
-  }
   async function getBundle(agent: AgentLike, connection?: Pick<Db, "select">, prefetchedHead?: DurableAgentFileHead): Promise<AgentInstructionsBundle> {
-    if (prefetchedHead && agentInstructionsBundleMode(agent) !== "external") return readWarmDurableBundle(agent, prefetchedHead);
+    if (prefetchedHead && agentInstructionsBundleMode(agent) !== "external") return (await readDurableBundle(agent, connection ?? db!, prefetchedHead))();
     const state = await resolveBundleState(agent);
     if (!state.rootPath) return toBundle(agent, state, []);
     await assertInstructionPathSafe(state.rootPath, state.entryFile);

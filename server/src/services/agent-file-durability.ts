@@ -9,7 +9,7 @@ import { and, eq } from "drizzle-orm";
 import { agentFileRoots, agents, type Db, type DurableAgentFileEntry } from "@paperclipai/db";
 import { HttpError, notFound, unprocessable } from "../errors.js";
 import { getStorageService } from "../storage/index.js";
-import { assertInstructionPathSafe, instructionPath } from "./agent-instruction-files.js";
+import { assertInstructionPathSafe, instructionPath, MAX_INSTRUCTION_BYTES } from "./agent-instruction-files.js";
 import { cachedAgentFileManifest } from "./agent-file-checkpoints.js";
 import { AgentFileLimitError, MAX_AGENT_DIRECTORY_BYTES, MAX_AGENT_DIRECTORY_ENTRIES, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
 
@@ -658,6 +658,24 @@ export async function uploadAgentFilesBeforeCommit(db: Db, owner: { companyId: s
   return prepared;
 }
 
+async function isBinaryAgentFile(filename: string, size: number): Promise<boolean> {
+  if (size === 0) return false;
+  if (size > MAX_INSTRUCTION_BYTES) return true;
+  const handle = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const bytes = await handle.readFile();
+    if (bytes.length > MAX_INSTRUCTION_BYTES || bytes.includes(0)) return true;
+    try {
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      return false;
+    } catch {
+      return true;
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
 /** Publish immutable bytes before the database head. A failed/uncertain database
  * commit never removes uploaded bytes that may have become authoritative. */
 export async function persistDurableAgentFiles(tx: Tx, owner: Owner, root: string, importingLegacy = false,
@@ -684,12 +702,21 @@ export async function persistDurableAgentFiles(tx: Tx, owner: Owner, root: strin
     if (entry.kind !== "file") throw new Error("Agent files cannot contain symbolic links");
     if (entry.size === undefined || entry.mode === undefined || !entry.hash) throw new Error("Agent file metadata is incomplete");
     const old = before.get(relative);
-    let objectKey = old?.kind === "file" && old.sha256 === entry.hash && old.size === entry.size ? old.objectKey
-      : prepared.get(contentKey(entry.hash, entry.size)) ?? null;
+    const sameContent = old?.kind === "file" && old.sha256 === entry.hash && old.size === entry.size;
+    let objectKey = sameContent ? old.objectKey : prepared.get(contentKey(entry.hash, entry.size)) ?? null;
+    let safeFilename: string | null = null;
     if (!objectKey && entry.size !== 0) {
-      objectKey = await uploadAgentFile(service, owner, await assertInstructionPathSafe(root, relative), entry.size, entry.hash, signal);
+      safeFilename = await assertInstructionPathSafe(root, relative);
+      objectKey = await uploadAgentFile(service, owner, safeFilename, entry.size, entry.hash, signal);
     }
-    entries.push({ path: relative, kind: "file", mode: entry.mode, size: entry.size, sha256: entry.hash, objectKey });
+    const binary = sameContent && old.binary !== undefined
+      ? old.binary
+      : entry.size === 0
+        ? false
+        : entry.size > MAX_INSTRUCTION_BYTES
+          ? true
+          : await isBinaryAgentFile(safeFilename ?? await assertInstructionPathSafe(root, relative), entry.size);
+    entries.push({ path: relative, kind: "file", mode: entry.mode, size: entry.size, sha256: entry.hash, objectKey, binary });
   }
   if (previous && JSON.stringify(previous.entries) === JSON.stringify(entries)) {
     await mark(root, previous.generation);
