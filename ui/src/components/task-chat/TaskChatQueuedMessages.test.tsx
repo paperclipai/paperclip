@@ -432,3 +432,150 @@ describe("TaskChatQueuedMessages sender avatar", () => {
     expect(imgs[1]!.getAttribute("decoding")).toBe("async");
   });
 });
+
+describe("TaskChatQueuedMessages inline error lifecycle", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  function renderQueue(
+    queue: IssueQueuedCommentQueue,
+    handlers: Partial<{
+      onSteer: (commentId: string, revision: string) => Promise<void>;
+      onInterrupt: () => Promise<IssueQueuedCommentQueue | void>;
+      onDiscard: (commentId: string, revision: string) => Promise<void>;
+      onReorder: (orderedCommentIds: string[], revision: string) => Promise<void>;
+    }> = {},
+  ) {
+    root.render(
+      <ThemeProvider>
+        <TooltipProvider>
+          <TaskChatQueuedMessages
+            queue={queue}
+            currentUserId="user-me"
+            onEdit={vi.fn()}
+            onReorder={handlers.onReorder ?? vi.fn(async () => {})}
+            onSteer={handlers.onSteer ?? vi.fn(async () => {})}
+            onInterrupt={handlers.onInterrupt ?? vi.fn(async () => {})}
+            onDiscard={handlers.onDiscard ?? vi.fn(async () => {})}
+          />
+        </TooltipProvider>
+      </ThemeProvider>,
+    );
+  }
+
+  it("clears a steer error when the queue drains and does not re-show it for a later queued message", async () => {
+    const first = makeEntry({ id: "q-1", body: "First follow-up", authorUserId: "user-me" }, { canEdit: true });
+    const second = makeEntry({ id: "q-2", body: "Second follow-up", authorUserId: "user-me" }, { canEdit: true });
+    const onSteer = vi.fn(async () => {
+      throw new Error("Connection lost");
+    });
+
+    await act(async () => {
+      renderQueue(makeQueue([first], { steeringDisposition: "available" }), { onSteer });
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="task-chat-queued-steer-q-1"]')!.click();
+    });
+
+    expect(container.textContent).toContain("Couldn’t steer. Message is still queued.");
+
+    await act(async () => {
+      renderQueue(makeQueue([], { queueId: null, targetRunId: null, revision: "rev-2", steeringDisposition: "available" }), { onSteer });
+    });
+
+    expect(container.querySelector('[data-testid="task-chat-queued-messages"]')).toBeNull();
+    expect(container.textContent).not.toContain("Couldn’t steer. Message is still queued.");
+
+    await act(async () => {
+      renderQueue(makeQueue([second], { queueId: "queue-2", targetRunId: "run-2", revision: "rev-3", steeringDisposition: "available" }), { onSteer });
+    });
+
+    expect(container.querySelector('[data-testid="task-chat-queued-message-q-2"]')).not.toBeNull();
+    expect(container.textContent).not.toContain("Couldn’t steer. Message is still queued.");
+  });
+
+  it("clears a steer error when only the failed entry leaves the queue", async () => {
+    const first = makeEntry({ id: "q-1", body: "First follow-up", authorUserId: "user-me" }, { canEdit: true });
+    const second = makeEntry({ id: "q-2", body: "Second follow-up", authorUserId: "user-me" }, { canEdit: true });
+    const onSteer = vi.fn(async () => {
+      throw new Error("Steering timed out");
+    });
+
+    await act(async () => {
+      renderQueue(makeQueue([first, second], { steeringDisposition: "available" }), { onSteer });
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="task-chat-queued-steer-q-1"]')!.click();
+    });
+
+    expect(container.textContent).toContain("Couldn’t steer. Message is still queued.");
+
+    await act(async () => {
+      renderQueue(makeQueue([second], { revision: "rev-2", steeringDisposition: "available" }), { onSteer });
+    });
+
+    expect(container.querySelector('[data-testid="task-chat-queued-message-q-2"]')).not.toBeNull();
+    expect(container.textContent).not.toContain("Couldn’t steer. Message is still queued.");
+  });
+
+  it.each(["queued_comment_not_pending", "queued_comment_already_dispatching"] as const)(
+    "does not show a still-queued or discard error when steer fails with %s",
+    async (code) => {
+      const entry = makeEntry({ id: "q-race", body: "Steered right at turn end", authorUserId: "user-me" }, { canEdit: true });
+      const onSteer = vi.fn(async () => {
+        throw Object.assign(new Error("Conflict"), { body: { details: { code } } });
+      });
+
+      await act(async () => {
+        renderQueue(makeQueue([entry], { steeringDisposition: "available" }), { onSteer });
+      });
+
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-testid="task-chat-queued-steer-q-race"]')!.click();
+      });
+
+      expect(container.textContent).not.toContain("Couldn’t steer. Message is still queued.");
+      expect(container.textContent).not.toContain("Too late to discard");
+    },
+  );
+
+  it("shows the too-late-to-discard error only for discard and clears it once the entry leaves the queue", async () => {
+    const entry = makeEntry({ id: "q-discard", body: "Too late", authorUserId: "user-me" }, { canEdit: true });
+    const onDiscard = vi.fn(async () => {
+      throw Object.assign(new Error("Conflict"), {
+        body: { details: { code: "queued_comment_already_dispatching" } },
+      });
+    });
+
+    await act(async () => {
+      renderQueue(makeQueue([entry]), { onDiscard });
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="task-chat-queued-discard-q-discard"]')!.click();
+    });
+
+    expect(container.textContent).toContain("Too late to discard: this message is already being sent.");
+
+    await act(async () => {
+      renderQueue(makeQueue([], { queueId: null, targetRunId: null, revision: "rev-2" }), { onDiscard });
+    });
+
+    expect(container.querySelector('[data-testid="task-chat-queued-messages"]')).toBeNull();
+  });
+});
