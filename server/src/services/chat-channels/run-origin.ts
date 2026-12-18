@@ -15,6 +15,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 type RecursiveOriginOutcome =
   | "found"
   | "found_legacy"
+  | "inherited_foreign"
   | "none"
   | "provenance_changed"
   | "wrong_task"
@@ -39,6 +40,16 @@ const FORBIDDEN_REASON_MESSAGE: Record<
 
 export type ChatRunSourceMessage = { messageId: string | null } | { forbidden: HttpError };
 
+/**
+ * Soatrix: a message of a continued ancestor context (any row after the
+ * active one, so `visited` is non-empty) was verified for the ancestor's own
+ * run, not this one. When that message belongs to another task or is no longer
+ * a verified board message, it confers no chat authority here, but it does not
+ * change this run's provenance either: the walk ends as `inherited_foreign` and
+ * returns the legacy wake comment carried so far (see
+ * run-origin-cross-task.test.ts). The active context's own message still fails
+ * closed with `wrong_task` or `provenance_changed`.
+ */
 function buildRecursiveWalkTail(provider: ChatProvider | null, allowLegacy: boolean): SQL {
   const providerChecksSql = provider
     ? sql`
@@ -80,7 +91,8 @@ function buildRecursiveWalkTail(provider: ChatProvider | null, allowLegacy: bool
           case
             when w.message_id is not null and link.provider is not null then
               case
-                when w.bound_issue_id is null or link.issue_id::text is distinct from w.bound_issue_id then 'wrong_task'
+                when w.bound_issue_id is null or link.issue_id::text is distinct from w.bound_issue_id then
+                  case when cardinality(w.visited) > 0 then 'inherited_foreign' else 'wrong_task' end
                 when link.provider <> ${provider} then 'none'
                 else 'found'
               end
@@ -89,7 +101,7 @@ function buildRecursiveWalkTail(provider: ChatProvider | null, allowLegacy: bool
               or w.responsible_user_id = ''
               or board_msg.found is null
               or board_msg.author_user_id is distinct from w.responsible_user_id
-            ) then 'provenance_changed'
+            ) then case when cardinality(w.visited) > 0 then 'inherited_foreign' else 'provenance_changed' end
             when w.parent_context_id is null then 'found_legacy'
             when w.ctx_id = any(w.visited) then 'cycle'
             else null
@@ -154,6 +166,7 @@ function buildRecursiveWalkTail(provider: ChatProvider | null, allowLegacy: bool
         case
           when step.pre_outcome = 'found' then w.message_id::text
           when step.pre_outcome = 'found_legacy' then step.cleared_legacy_message_id
+          when step.pre_outcome = 'inherited_foreign' then w.legacy_message_id
           else null
         end as result_message_id
       from walk w
@@ -191,7 +204,7 @@ function buildRecursiveWalkTail(provider: ChatProvider | null, allowLegacy: bool
 }
 
 function decodeRecursiveOriginRow(row: RecursiveOriginRow): ChatRunSourceMessage {
-  if (row.outcome === "found" || row.outcome === "found_legacy") {
+  if (row.outcome === "found" || row.outcome === "found_legacy" || row.outcome === "inherited_foreign") {
     return { messageId: row.messageId ?? null };
   }
   if (row.outcome === "none") {
