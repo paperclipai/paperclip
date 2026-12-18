@@ -105,22 +105,32 @@ function rememberCodexDescendantThreads(
   state: CodexSessionState,
   method: string,
   threadId: string,
+  turnId: string,
   item: Record<string, unknown>,
 ): void {
   if (threadId !== state.opened.threadId) return;
   if (method !== "item/started" && method !== "item/completed") return;
+  const ownerTurnId = turnId || state.activeTurnId || "";
   const addDescendant = (id: unknown) => {
     if (
       typeof id !== "string" ||
       id.length === 0 ||
       id.length > 240 ||
-      id === state.opened.threadId ||
-      state.descendantThreadIds.has(id) ||
-      state.descendantThreadIds.size >= MAX_DESCENDANT_THREAD_IDS
+      id === state.opened.threadId
     ) {
       return;
     }
-    state.descendantThreadIds.add(id);
+    if (!state.descendantThreadIds.has(id)) {
+      if (state.descendantThreadIds.size >= MAX_DESCENDANT_THREAD_IDS) return;
+      state.descendantThreadIds.add(id);
+    }
+    if (
+      ownerTurnId &&
+      !state.descendantOwnerTurnByThread.has(id) &&
+      state.descendantOwnerTurnByThread.size < MAX_DESCENDANT_THREAD_IDS
+    ) {
+      state.descendantOwnerTurnByThread.set(id, ownerTurnId);
+    }
   };
   if (item.type === "subAgentActivity") {
     addDescendant(item.agentThreadId);
@@ -284,6 +294,12 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
       if (identity.classification === "descendant") {
         // Expected descendant progress does not consume the identity diagnostic
         // budget; forward bounded child tools, progress, and results instead.
+        // Bind each child's events to the root turn that spawned it so delayed
+        // child completions never leak into a later turn.
+        const ownerTurnId = identity.threadId
+          ? state.descendantOwnerTurnByThread.get(identity.threadId)
+          : undefined;
+        const targetTurnId = ownerTurnId ?? state.activeTurnId ?? undefined;
         for (const canonical of canonicalProviderEventsFromCodexDescendant(
           notification.method,
           notification.params,
@@ -293,7 +309,7 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
           },
         )) {
           state.emit(canonical.eventType, canonical.payload, {
-            turnId: state.activeTurnId ?? undefined,
+            turnId: targetTurnId,
             itemId: canonical.itemId,
           });
         }
@@ -388,7 +404,7 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
       if (notification.method === "item/started" && record(params.item).type === "contextCompaction") {
         state.compactionContext = { preTokens: state.lastContextUsedTokens, postTokens: null };
       }
-      rememberCodexDescendantThreads(state, notification.method, threadId, item);
+      rememberCodexDescendantThreads(state, notification.method, threadId, turnId, item);
       for (const canonical of canonicalProviderEventsFromCodex(
         notification.method,
         params,
@@ -436,6 +452,17 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
         return;
       }
       state.lineageByThread.set(lineage.threadId, lineage);
+      const inheritedOwnerTurn =
+        lineage.parentThreadId === state.opened.threadId
+          ? state.activeTurnId
+          : (state.descendantOwnerTurnByThread.get(lineage.parentThreadId) ?? state.activeTurnId);
+      if (
+        inheritedOwnerTurn &&
+        !state.descendantOwnerTurnByThread.has(lineage.threadId) &&
+        state.descendantOwnerTurnByThread.size < MAX_DESCENDANT_THREAD_IDS
+      ) {
+        state.descendantOwnerTurnByThread.set(lineage.threadId, inheritedOwnerTurn);
+      }
       state.emit(
         "item.started",
         {

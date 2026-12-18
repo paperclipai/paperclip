@@ -203,6 +203,7 @@ export abstract class CodexSessionState {
   notificationIdentityDiagnostics = 0;
   readonly lineageByThread = new Map<string, HarnessThreadLineageEntry>();
   readonly descendantThreadIds = new Set<string>();
+  readonly descendantOwnerTurnByThread = new Map<string, string>();
   readonly codexSubagents = new Map<string, CodexSubagentMetadata>();
   currentGoal: HarnessThreadGoal | null = null;
   interruptQueued = false;

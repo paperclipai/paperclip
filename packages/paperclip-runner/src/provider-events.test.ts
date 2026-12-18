@@ -1633,6 +1633,18 @@ describe("edit file changes", () => {
         status: "inProgress",
       },
     }, { codexSubagents });
+    const [cmdProgressed] = canonicalProviderEventsFromCodexDescendant("item/commandExecution/outputDelta", {
+      threadId: childThreadId,
+      turnId: "child-turn-1",
+      itemId: "cmd-1",
+      delta: "COBALT-",
+    }, { codexSubagents });
+    const [mcpProgressed] = canonicalProviderEventsFromCodexDescendant("item/mcpToolCall/progress", {
+      threadId: childThreadId,
+      turnId: "child-turn-1",
+      itemId: "mcp-1",
+      message: "Fetching docs",
+    }, { codexSubagents });
     const [cmdCompleted] = canonicalProviderEventsFromCodexDescendant("item/completed", {
       threadId: childThreadId,
       turnId: "child-turn-1",
@@ -1719,6 +1731,16 @@ describe("edit file changes", () => {
       itemId: "cmd-1",
       payload: { executionId: "cmd-1", parentItemId: childThreadId },
     });
+    expect(cmdProgressed).toMatchObject({
+      eventType: "tool.execution.progressed",
+      itemId: "cmd-1",
+      payload: { executionId: "cmd-1", parentItemId: childThreadId, progress: "COBALT-" },
+    });
+    expect(mcpProgressed).toMatchObject({
+      eventType: "tool.execution.progressed",
+      itemId: "mcp-1",
+      payload: { executionId: "mcp-1", parentItemId: childThreadId, progress: "Fetching docs" },
+    });
     expect(cmdCompleted).toMatchObject({
       eventType: "tool.execution.completed",
       itemId: "cmd-1",
@@ -1791,7 +1813,7 @@ describe("edit file changes", () => {
         }],
       },
     });
-    for (const event of [cmdStarted, cmdCompleted, fileCompleted, mcpCompleted, reasoningDelta, reasoningDone, commentary, finalAnswer, subagentCompleted]) {
+    for (const event of [cmdStarted, cmdProgressed, mcpProgressed, cmdCompleted, fileCompleted, mcpCompleted, reasoningDelta, reasoningDone, commentary, finalAnswer, subagentCompleted]) {
       expect(validatePrpEvent(envelope(event!)).ok).toBe(true);
     }
   });

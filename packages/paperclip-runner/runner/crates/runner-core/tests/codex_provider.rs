@@ -8620,8 +8620,9 @@ fn durable_descendant_lineage_survives_capacity_and_provider_restoration() {
     assert_eq!(persisted_children.len(), 300);
 
     let mut restored = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
-    let restore_deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
-    while std::time::Instant::now() < restore_deadline {
+    let deadline = event_deadline();
+    let mut child_seen = false;
+    while std::time::Instant::now() < deadline && !child_seen {
         for event in poll_and_ack(&mut restored).unwrap() {
             assert_ne!(event.event_type, "turn.failed");
             assert_ne!(
@@ -8632,9 +8633,16 @@ fn durable_descendant_lineage_survives_capacity_and_provider_restoration() {
                 event.payload["classification"], "descendant",
                 "expected descendant notifications must not flood harness.diagnostic"
             );
+            child_seen |= event.event_type == "delegation.completed"
+                && event.payload["delegationId"] == "descendant-299"
+                && event.payload["children"][0]["result"] == "restored descendant-299 result";
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+    assert!(
+        child_seen,
+        "restoration must recognize an existing child's frames without rediscovery"
+    );
     restored.shutdown().unwrap();
     drop(restored);
 

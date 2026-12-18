@@ -1243,8 +1243,10 @@ export function canonicalProviderEventsFromCodexDescendant(
   const type = text(item.type);
 
   if (
-    (method === "item/started" || method === "item/completed") &&
-    (type === "commandExecution" || type === "fileChange" || type === "mcpToolCall")
+    ((method === "item/started" || method === "item/completed") &&
+      (type === "commandExecution" || type === "fileChange" || type === "mcpToolCall")) ||
+    method === "item/commandExecution/outputDelta" ||
+    method === "item/mcpToolCall/progress"
   ) {
     return canonicalProviderEventsFromCodex(method, params, {
       workingDirectory: context.workingDirectory,

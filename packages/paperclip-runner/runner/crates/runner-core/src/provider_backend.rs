@@ -830,6 +830,42 @@ fn normalize_provider_notification(
         return Ok(events);
     }
     if method != "paperclip/runResult" {
+        if let Some(active_turn) = state.active_provider_turn_id.as_deref() {
+            let item = &params["item"];
+            if item["type"] == "subAgentActivity" {
+                if let Some(child_id) = item["agentThreadId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && id.len() <= 240)
+                {
+                    if state.descendant_owner_turns.len()
+                        < crate::codex_provider::MAX_DESCENDANT_THREAD_IDS
+                    {
+                        state
+                            .descendant_owner_turns
+                            .entry(child_id.to_owned())
+                            .or_insert_with(|| active_turn.to_owned());
+                    }
+                }
+            } else if item["type"] == "collabAgentToolCall" {
+                if let Some(receivers) = item["receiverThreadIds"].as_array() {
+                    for receiver in receivers {
+                        if let Some(child_id) = receiver
+                            .as_str()
+                            .filter(|id| !id.is_empty() && id.len() <= 240)
+                        {
+                            if state.descendant_owner_turns.len()
+                                < crate::codex_provider::MAX_DESCENDANT_THREAD_IDS
+                            {
+                                state
+                                    .descendant_owner_turns
+                                    .entry(child_id.to_owned())
+                                    .or_insert_with(|| active_turn.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return Ok(normalize_codex_notification_with_subagents(
             method,
             params,
@@ -1350,6 +1386,8 @@ struct CodexProviderState {
     #[serde(default)]
     descendant_thread_ids: std::collections::BTreeSet<String>,
     #[serde(skip)]
+    descendant_owner_turns: std::collections::BTreeMap<String, String>,
+    #[serde(skip)]
     codex_subagents: std::collections::BTreeMap<String, CodexSubagentMetadata>,
     #[serde(default)]
     settled_provider_turn_filter: DurableReplayFilter,
@@ -1456,6 +1494,7 @@ impl CodexProviderState {
             completed_provider_turn_id: None,
             settled_provider_turn_ids: std::collections::BTreeSet::new(),
             descendant_thread_ids: std::collections::BTreeSet::new(),
+            descendant_owner_turns: std::collections::BTreeMap::new(),
             codex_subagents: std::collections::BTreeMap::new(),
             settled_provider_turn_filter: DurableReplayFilter::default(),
             receipt_limit_diagnostic_emitted: false,
@@ -5648,9 +5687,35 @@ impl CodexCommandExecutor {
                     let newly_known = child
                         .as_ref()
                         .is_some_and(|id| state.descendant_thread_ids.insert(id.clone()));
+                    if newly_known {
+                        if let (Some(id), Some(active_turn)) =
+                            (child.as_ref(), state.active_provider_turn_id.as_deref())
+                        {
+                            if state.descendant_owner_turns.len()
+                                < crate::codex_provider::MAX_DESCENDANT_THREAD_IDS
+                            {
+                                state
+                                    .descendant_owner_turns
+                                    .entry(id.clone())
+                                    .or_insert_with(|| active_turn.to_owned());
+                            }
+                        }
+                    }
+                    // Never emit delayed child events from a settled root turn onto a later active turn.
+                    let belongs_to_other_turn = child
+                        .as_ref()
+                        .and_then(|id| state.descendant_owner_turns.get(id))
+                        .is_some_and(|owner_turn| {
+                            state
+                                .active_provider_turn_id
+                                .as_deref()
+                                .is_some_and(|active_turn| active_turn != owner_turn)
+                        });
                     let cwd = state.config.cwd.clone();
                     let provider_name = state.config.provider.clone();
-                    let descendant_events: Vec<NormalizedProviderEvent> =
+                    let descendant_events: Vec<NormalizedProviderEvent> = if belongs_to_other_turn {
+                        Vec::new()
+                    } else {
                         normalize_codex_descendant_notification_in(
                             &method,
                             &params,
@@ -5659,7 +5724,8 @@ impl CodexCommandExecutor {
                         )
                         .into_iter()
                         .map(|event| relabel_provider_event(event, &provider_name))
-                        .collect();
+                        .collect()
+                    };
                     let emitted = !descendant_events.is_empty();
                     if emitted {
                         state.extend_events(descendant_events)?;
@@ -8585,6 +8651,7 @@ done
             completed_provider_turn_id: None,
             settled_provider_turn_ids: std::collections::BTreeSet::new(),
             descendant_thread_ids: std::collections::BTreeSet::new(),
+            descendant_owner_turns: std::collections::BTreeMap::new(),
             codex_subagents: std::collections::BTreeMap::new(),
             settled_provider_turn_filter: DurableReplayFilter::default(),
             receipt_limit_diagnostic_emitted: false,

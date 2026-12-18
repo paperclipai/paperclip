@@ -1379,6 +1379,47 @@ pub fn normalize_codex_descendant_notification_in(
     let provider_item = item(params);
     let item_type = string(provider_item.get("type"));
 
+    if matches!(
+        method,
+        "item/commandExecution/outputDelta" | "item/mcpToolCall/progress"
+    ) {
+        let item_id = stable_id(
+            string(params.get("itemId").or_else(|| provider_item.get("id"))),
+            "codex-item",
+        );
+        let delta = string(params.get("delta").or_else(|| params.get("message")));
+        let progress = optional_bounded_string(
+            params.get("delta").or_else(|| params.get("message")),
+            MAX_TEXT_CHARS,
+        );
+        let is_mcp = method == "item/mcpToolCall/progress";
+        let mut payload = json!({
+            "schema": "paperclip.tool.execution.v1",
+            "executionId": item_id,
+            "transport": if is_mcp { "mcp" } else { "process" },
+            "operation": if is_mcp { "unknown" } else { "execute" },
+            "name": provider_item.get("tool").or_else(|| provider_item.get("command")).and_then(Value::as_str).map(|value| bounded_text(value, 240)),
+            "target": Value::Null,
+            "namespace": provider_item.get("server").and_then(Value::as_str).map(|value| bounded_text(value, 240)),
+            "readOnly": provider_item.get("readOnlyHint").and_then(Value::as_bool),
+            "status": "running",
+            "durationMs": Value::Null,
+            "exitCode": Value::Null,
+            "progress": progress,
+            "parentItemId": delegation_id,
+        });
+        if let (Some(object), Value::Object(output)) =
+            (payload.as_object_mut(), bounded_output(delta))
+        {
+            object.extend(output);
+        }
+        return vec![NormalizedProviderEvent {
+            event_type: "tool.execution.progressed".to_owned(),
+            priority: EventPriority::P2,
+            payload,
+        }];
+    }
+
     if matches!(method, "item/started" | "item/completed")
         && matches!(item_type, "commandExecution" | "fileChange" | "mcpToolCall")
     {
@@ -4455,6 +4496,40 @@ mod tests {
         assert_eq!(cmd_started[0].event_type, "tool.execution.started");
         assert_eq!(cmd_started[0].payload["executionId"], "cmd-1");
         assert_eq!(cmd_started[0].payload["parentItemId"], child_id);
+
+        let cmd_progressed = normalize_codex_descendant_notification_in(
+            "item/commandExecution/outputDelta",
+            &json!({
+                "threadId": child_id,
+                "turnId": "child-turn-1",
+                "itemId": "cmd-1",
+                "delta": "COBALT-"
+            }),
+            None,
+            Some(&mut subagents),
+        );
+        assert_eq!(cmd_progressed.len(), 1);
+        assert_eq!(cmd_progressed[0].event_type, "tool.execution.progressed");
+        assert_eq!(cmd_progressed[0].payload["executionId"], "cmd-1");
+        assert_eq!(cmd_progressed[0].payload["parentItemId"], child_id);
+        assert_eq!(cmd_progressed[0].payload["progress"], "COBALT-");
+
+        let mcp_progressed = normalize_codex_descendant_notification_in(
+            "item/mcpToolCall/progress",
+            &json!({
+                "threadId": child_id,
+                "turnId": "child-turn-1",
+                "itemId": "mcp-1",
+                "message": "Fetching docs"
+            }),
+            None,
+            Some(&mut subagents),
+        );
+        assert_eq!(mcp_progressed.len(), 1);
+        assert_eq!(mcp_progressed[0].event_type, "tool.execution.progressed");
+        assert_eq!(mcp_progressed[0].payload["executionId"], "mcp-1");
+        assert_eq!(mcp_progressed[0].payload["parentItemId"], child_id);
+        assert_eq!(mcp_progressed[0].payload["progress"], "Fetching docs");
 
         let file_completed = normalize_codex_descendant_notification_in(
             "item/completed",

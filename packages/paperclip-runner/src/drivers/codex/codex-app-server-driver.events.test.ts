@@ -1167,4 +1167,77 @@ describe("Codex app-server Codex driver", () => {
     await session.close({ reason: "fixture complete" });
   });
 
+  it("preserves the spawning root turnId on delayed descendant events after a later root turn starts", async () => {
+    const transport = new FakeCodexTransport();
+    const session = await makeDriver([transport], { conversationMode: "direct" }).openSession({
+      runId: "run-codex-subagent-turn-binding",
+      normalizedSessionId: "normalized-codex-subagent-turn-binding",
+      workingDirectory: WORKSPACE,
+    });
+    const turnA = await session.startTurn({
+      message: { role: "user", text: "Start turn A." },
+    });
+    const childA = "01a28640-cd7f-7762-82b1-0092c1a26169";
+
+    transport.push("turn/started", {
+      threadId: "thread-1",
+      turn: { id: turnA.turnId, status: "inProgress" },
+    });
+    transport.push("item/started", {
+      threadId: "thread-1",
+      turnId: turnA.turnId,
+      item: {
+        type: "subAgentActivity",
+        model: "gpt-5.6-sol",
+        id: "call_alpha",
+        kind: "started",
+        agentThreadId: childA,
+        agentPath: "/root/read_alpha",
+      },
+    });
+    transport.push("turn/completed", {
+      threadId: "thread-1",
+      turn: { id: turnA.turnId, status: "completed", items: [] },
+    });
+
+    const eventsA = await collectUntilTerminal(session.events());
+    expect(eventsA.at(-1)?.eventType).toBe("turn.completed");
+
+    transport.turnStartResponse = Promise.resolve({
+      turn: { id: "turn-2", status: "inProgress", items: [] },
+    });
+    const turnB = await session.startTurn({
+      message: { role: "user", text: "Start turn B." },
+    });
+    transport.push("turn/started", {
+      threadId: "thread-1",
+      turn: { id: turnB.turnId, status: "inProgress" },
+    });
+    // Delayed child final_answer from turn A arrives while turn B is active
+    transport.push("item/completed", {
+      threadId: childA,
+      turnId: "child-turn-a",
+      item: {
+        id: "msg-delayed",
+        type: "agentMessage",
+        phase: "final_answer",
+        text: "late result from turn A",
+      },
+    });
+    transport.push("turn/completed", {
+      threadId: "thread-1",
+      turn: { id: turnB.turnId, status: "completed", items: [] },
+    });
+
+    const eventsB = await collectUntilTerminal(session.events());
+    const delayed = eventsB.find(
+      (event) =>
+        event.eventType === "delegation.completed" &&
+        event.payload.delegationId === childA,
+    );
+    expect(delayed?.turnId).toBe(turnA.turnId);
+    expect(delayed?.turnId).not.toBe(turnB.turnId);
+    await session.close({ reason: "fixture complete" });
+  });
+
 });
