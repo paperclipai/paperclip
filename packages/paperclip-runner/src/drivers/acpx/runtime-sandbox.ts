@@ -470,7 +470,7 @@ export async function prepareAcpxRuntimeSandbox(input: {
       "[managed_mcps]", "enabled = false", "gateway_tools_enabled = false",
       "[toolset.bash]", "login_shell_capture = false",
       "[shell_environment_policy]", 'exclude = ["XAI_API_KEY"]',
-      "[subagents]", "enabled = false",
+      "[subagents]", "enabled = true",
       "[workflows]", "enabled = false",
       "[goal]", "enabled = false", "",
     ].join("\n"));

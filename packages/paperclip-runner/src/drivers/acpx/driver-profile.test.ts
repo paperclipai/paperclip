@@ -36,7 +36,8 @@ describe("ACPX driver profile", () => {
   it.each([
     ["claude", "available"],
     ["antigravity", "available"],
-    ["grok", "unsupported"],
+    ["grok", "available"],
+    ["pi", "unsupported"],
   ] as const)(
     "advertises structured delegation for %s as %s",
     (agent, availability) => {
