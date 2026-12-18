@@ -8,9 +8,9 @@ The skill/reference inventory and eval cases are the only normative behavior sou
 
 ## Baseline Counts
 
-- Skill/reference headings: 165
+- Skill/reference headings: 166
 - Eval cases: 103 across 16 groups
-- Total normative rows: 268
+- Total normative rows: 269
 - Legacy MCP aliases folded into normative rows: 43
 
 | Eval group | Cases |
@@ -45,19 +45,19 @@ The skill/reference inventory and eval cases are the only normative behavior sou
 | skill:skills/paperclip/SKILL.md:terminology:14 | optional_agent_tool | skills/paperclip/SKILL.md:14 |
 | skill:skills/paperclip/SKILL.md:authentication:20 | control_plane_owned | skills/paperclip/SKILL.md:20 |
 | skill:skills/paperclip/SKILL.md:less-common-workflows:32 | optional_agent_tool | skills/paperclip/SKILL.md:32 |
-| skill:skills/paperclip/SKILL.md:the-heartbeat-procedure:54 | optional_agent_tool | skills/paperclip/SKILL.md:54 |
-| skill:skills/paperclip/SKILL.md:generated-artifacts-and-work-products:167 | always_agent_tool | skills/paperclip/SKILL.md:167 |
-| skill:skills/paperclip/SKILL.md:status-quick-guide:213 | control_plane_owned | skills/paperclip/SKILL.md:213 |
-| skill:skills/paperclip/SKILL.md:monitors-and-watchers-say-only-what-you-actually-scheduled:223 | optional_agent_tool | skills/paperclip/SKILL.md:223 |
-| skill:skills/paperclip/SKILL.md:issue-dependencies-blockers:244 | control_plane_owned | skills/paperclip/SKILL.md:244 |
-| skill:skills/paperclip/SKILL.md:issue-thread-interactions:269 | optional_agent_tool | skills/paperclip/SKILL.md:269 |
-| skill:skills/paperclip/SKILL.md:critical-rules:303 | optional_agent_tool | skills/paperclip/SKILL.md:303 |
-| skill:skills/paperclip/SKILL.md:comment-style-required:324 | always_agent_tool | skills/paperclip/SKILL.md:324 |
-| skill:skills/paperclip/SKILL.md:update:360 | optional_agent_tool | skills/paperclip/SKILL.md:360 |
-| skill:skills/paperclip/SKILL.md:task-documents-and-deliverables:370 | always_agent_tool | skills/paperclip/SKILL.md:370 |
-| skill:skills/paperclip/SKILL.md:planning-required-when-planning-requested:384 | optional_agent_tool | skills/paperclip/SKILL.md:384 |
-| skill:skills/paperclip/SKILL.md:key-endpoints-hot-routes:415 | optional_agent_tool | skills/paperclip/SKILL.md:415 |
-| skill:skills/paperclip/SKILL.md:full-reference:445 | optional_agent_tool | skills/paperclip/SKILL.md:445 |
+| skill:skills/paperclip/SKILL.md:the-heartbeat-procedure:55 | optional_agent_tool | skills/paperclip/SKILL.md:55 |
+| skill:skills/paperclip/SKILL.md:generated-artifacts-and-work-products:168 | always_agent_tool | skills/paperclip/SKILL.md:168 |
+| skill:skills/paperclip/SKILL.md:status-quick-guide:214 | control_plane_owned | skills/paperclip/SKILL.md:214 |
+| skill:skills/paperclip/SKILL.md:monitors-and-watchers-say-only-what-you-actually-scheduled:224 | optional_agent_tool | skills/paperclip/SKILL.md:224 |
+| skill:skills/paperclip/SKILL.md:issue-dependencies-blockers:245 | control_plane_owned | skills/paperclip/SKILL.md:245 |
+| skill:skills/paperclip/SKILL.md:issue-thread-interactions:270 | optional_agent_tool | skills/paperclip/SKILL.md:270 |
+| skill:skills/paperclip/SKILL.md:critical-rules:304 | optional_agent_tool | skills/paperclip/SKILL.md:304 |
+| skill:skills/paperclip/SKILL.md:comment-style-required:325 | always_agent_tool | skills/paperclip/SKILL.md:325 |
+| skill:skills/paperclip/SKILL.md:update:361 | optional_agent_tool | skills/paperclip/SKILL.md:361 |
+| skill:skills/paperclip/SKILL.md:task-documents-and-deliverables:371 | always_agent_tool | skills/paperclip/SKILL.md:371 |
+| skill:skills/paperclip/SKILL.md:planning-required-when-planning-requested:385 | optional_agent_tool | skills/paperclip/SKILL.md:385 |
+| skill:skills/paperclip/SKILL.md:key-endpoints-hot-routes:416 | optional_agent_tool | skills/paperclip/SKILL.md:416 |
+| skill:skills/paperclip/SKILL.md:full-reference:446 | optional_agent_tool | skills/paperclip/SKILL.md:446 |
 | skill:skills/paperclip/references/api-reference.md:paperclip-api-reference:1 | optional_agent_tool | skills/paperclip/references/api-reference.md:1 |
 | skill:skills/paperclip/references/api-reference.md:response-schemas:9 | optional_agent_tool | skills/paperclip/references/api-reference.md:9 |
 | skill:skills/paperclip/references/api-reference.md:agent-record-get-api-agents-me-or-get-api-agents-agentid:11 | optional_agent_tool | skills/paperclip/references/api-reference.md:11 |
@@ -172,7 +172,8 @@ The skill/reference inventory and eval cases are the only normative behavior sou
 | skill:skills/paperclip/references/extended.md:searching-issues:321 | optional_agent_tool | skills/paperclip/references/extended.md:321 |
 | skill:skills/paperclip/references/extended.md:conversational-confirmation-answers:331 | always_agent_tool | skills/paperclip/references/extended.md:331 |
 | skill:skills/paperclip/references/extended.md:incidental-feedback:348 | optional_agent_tool | skills/paperclip/references/extended.md:348 |
-| skill:skills/paperclip/references/extended.md:checkbox-and-item-verdict-examples:375 | optional_agent_tool | skills/paperclip/references/extended.md:375 |
+| skill:skills/paperclip/references/extended.md:record-databases:375 | optional_agent_tool | skills/paperclip/references/extended.md:375 |
+| skill:skills/paperclip/references/extended.md:checkbox-and-item-verdict-examples:381 | optional_agent_tool | skills/paperclip/references/extended.md:381 |
 | skill:skills/paperclip/references/issue-documents.md:issue-documents-through-the-api:1 | always_agent_tool | skills/paperclip/references/issue-documents.md:1 |
 | skill:skills/paperclip/references/issue-documents.md:create-a-document:8 | always_agent_tool | skills/paperclip/references/issue-documents.md:8 |
 | skill:skills/paperclip/references/issue-documents.md:update-or-resolve-an-unclear-write:49 | optional_agent_tool | skills/paperclip/references/issue-documents.md:49 |
