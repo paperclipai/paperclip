@@ -239,6 +239,70 @@ describe("agentInstructionWorkingCopyService legacy remote prepare", () => {
     expect(excludeRemoteSpy).toHaveBeenCalledTimes(1);
     const stagedLocalFile = path.join(prepared!.localRoot, "AGENTS.md");
     expect(await fs.readFile(stagedLocalFile, "utf8")).toBe(content);
+
+    const stagingRunDir = path.dirname(prepared!.localRoot);
+    await svc.release(companyId, runId);
+    await expect(fs.stat(stagingRunDir)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("cleans up the managed staging directory when remote legacy preparation fails", async () => {
+    const instanceRoot = await makeTempDir("pc-inst-fail-root-");
+    process.env.PAPERCLIP_HOME = instanceRoot;
+
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const runId = randomUUID();
+    const userId = "user-1";
+    const revisionId = randomUUID();
+    const content = "# Agent Instructions\n";
+    const canonicalDir = resolveManagedInstructionsRoot({ id: agentId, companyId, name: "Test Agent", adapterConfig: {} });
+    await fs.mkdir(canonicalDir, { recursive: true });
+    await fs.writeFile(path.join(canonicalDir, "AGENTS.md"), content, "utf8");
+
+    vi.spyOn(instructionAuthModule, "authorizeInstructionRead").mockResolvedValue({
+      type: "agent",
+      agentId,
+      companyId,
+      runId,
+      source: "agent_jwt",
+      onBehalfOfUserId: userId,
+    });
+    vi.spyOn(executionTargetModule, "prepareAdapterExecutionTargetRuntime").mockRejectedValue(
+      new Error("remote staging upload failed"),
+    );
+
+    const db = makeMockDb({
+      companyId,
+      agentId,
+      runId,
+      userId,
+      canonicalDir,
+      revisionId,
+      content,
+      contentHash: "unused",
+    });
+    const svc = agentInstructionWorkingCopyService(db);
+
+    await expect(
+      svc.prepare({
+        companyId,
+        agentId,
+        runId,
+        cwd: "/nonexistent-remote-sandbox/paperclip-workspace/ws-fail",
+        legacy: true,
+        target: {
+          kind: "remote",
+          transport: "sandbox",
+          environmentId: "env-remote-1",
+          leaseId: "lease-remote-1",
+          remoteCwd: "/nonexistent-remote-sandbox/paperclip-workspace/ws-fail",
+          runner: { execute: vi.fn(), syncIn: vi.fn(), syncOut: vi.fn() },
+        } as never,
+      }),
+    ).rejects.toThrow("remote staging upload failed");
+
+    const stagingRunDir = path.join(path.dirname(canonicalDir), "instruction-edits", runId);
+    await expect(fs.stat(stagingRunDir)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("still fails with ENOENT for local targets when local cwd does not exist", async () => {
