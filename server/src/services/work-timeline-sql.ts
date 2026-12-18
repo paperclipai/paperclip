@@ -89,10 +89,11 @@ export function ownershipActivityActionCondition(actionColumn: SQLWrapper = acti
 }
 
 function runUsageTokenTextExpr(keys: readonly string[]) {
-  const candidates = keys.map(
-    (key) =>
-      sql`case when jsonb_typeof(${heartbeatRuns.usageJson} -> ${key}) = 'number' then ${heartbeatRuns.usageJson} ->> ${key} when jsonb_typeof(${heartbeatRuns.usageJson} -> ${key}) = 'string' and btrim(${heartbeatRuns.usageJson} ->> ${key}) ~ '^[+-]?([0-9]+(\\.[0-9]+)?|\\.[0-9]+)([eE][+-]?[0-9]+)?$' then btrim(${heartbeatRuns.usageJson} ->> ${key}) else null end`,
-  );
+  const candidates = keys.map((key) => {
+    const rawText = sql`${heartbeatRuns.usageJson} ->> ${key}`;
+    const trimmed = sql`btrim(${rawText}, E' \\t\\n\\r\\f\\v\\u00a0\\ufeff')`;
+    return sql`case when jsonb_typeof(${heartbeatRuns.usageJson} -> ${key}) = 'number' then case when abs((${rawText})::numeric) <= 1.7976931348623157e+308::numeric then ${rawText} else null end when jsonb_typeof(${heartbeatRuns.usageJson} -> ${key}) = 'string' then case when length(${trimmed}) <= 400 and ${trimmed} ~ '^[+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]{1,4})?$' then case when abs((${trimmed})::numeric) <= 1.7976931348623157e+308::numeric then ${trimmed} else null end else null end else null end`;
+  });
   return sql<string | null>`case when jsonb_typeof(${heartbeatRuns.usageJson}) = 'object' then coalesce(${sql.join(candidates, sql`, `)}) else null end`;
 }
 
@@ -710,6 +711,68 @@ export async function collectNonRunCandidateIssueIds(
       .limit(maxSourceRowsLimit),
   ).as("issue_candidates");
 
+  const interactionCandidates = unionAll(
+    db
+      .select({
+        issueId: sql<string | null>`${issueThreadInteractions.issueId}::text`.as("issue_id"),
+        createdAt: issueThreadInteractions.createdAt,
+      })
+      .from(issueThreadInteractions)
+      .where(
+        and(
+          eq(issueThreadInteractions.companyId, input.companyId),
+          gte(issueThreadInteractions.createdAt, from),
+          lte(issueThreadInteractions.createdAt, to),
+        ),
+      ),
+    db
+      .select({
+        issueId: sql<string | null>`${issueThreadInteractions.issueId}::text`.as("issue_id"),
+        createdAt: issueThreadInteractions.createdAt,
+      })
+      .from(issueThreadInteractions)
+      .where(
+        and(
+          eq(issueThreadInteractions.companyId, input.companyId),
+          gte(issueThreadInteractions.resolvedAt, from),
+          lte(issueThreadInteractions.resolvedAt, to),
+        ),
+      ),
+  ).as("interaction_candidates");
+
+  const approvalCandidates = unionAll(
+    db
+      .select({
+        issueId: sql<string | null>`${issueApprovals.issueId}::text`.as("issue_id"),
+        createdAt: approvals.createdAt,
+      })
+      .from(issueApprovals)
+      .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
+      .where(
+        and(
+          eq(issueApprovals.companyId, input.companyId),
+          eq(approvals.companyId, input.companyId),
+          gte(approvals.createdAt, from),
+          lte(approvals.createdAt, to),
+        ),
+      ),
+    db
+      .select({
+        issueId: sql<string | null>`${issueApprovals.issueId}::text`.as("issue_id"),
+        createdAt: approvals.createdAt,
+      })
+      .from(issueApprovals)
+      .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
+      .where(
+        and(
+          eq(issueApprovals.companyId, input.companyId),
+          eq(approvals.companyId, input.companyId),
+          gte(approvals.decidedAt, from),
+          lte(approvals.decidedAt, to),
+        ),
+      ),
+  ).as("approval_candidates");
+
   const allCandidates = unionAll(
     db
       .select({
@@ -756,71 +819,21 @@ export async function collectNonRunCandidateIssueIds(
       .limit(maxSourceRowsLimit),
     db
       .select({
-        issueId: sql<string | null>`${issueThreadInteractions.issueId}::text`.as("issue_id"),
-        createdAt: sql<Date>`max(${issueThreadInteractions.createdAt})`.as("created_at"),
+        issueId: interactionCandidates.issueId,
+        createdAt: sql<Date>`max(${interactionCandidates.createdAt})`.as("created_at"),
       })
-      .from(issueThreadInteractions)
-      .where(
-        and(
-          eq(issueThreadInteractions.companyId, input.companyId),
-          gte(issueThreadInteractions.createdAt, from),
-          lte(issueThreadInteractions.createdAt, to),
-        ),
-      )
-      .groupBy(issueThreadInteractions.issueId)
-      .orderBy(desc(sql`max(${issueThreadInteractions.createdAt})`))
+      .from(interactionCandidates)
+      .groupBy(interactionCandidates.issueId)
+      .orderBy(sql`"created_at" desc`)
       .limit(maxSourceRowsLimit),
     db
       .select({
-        issueId: sql<string | null>`${issueThreadInteractions.issueId}::text`.as("issue_id"),
-        createdAt: sql<Date>`max(${issueThreadInteractions.resolvedAt})`.as("created_at"),
+        issueId: approvalCandidates.issueId,
+        createdAt: sql<Date>`max(${approvalCandidates.createdAt})`.as("created_at"),
       })
-      .from(issueThreadInteractions)
-      .where(
-        and(
-          eq(issueThreadInteractions.companyId, input.companyId),
-          gte(issueThreadInteractions.resolvedAt, from),
-          lte(issueThreadInteractions.resolvedAt, to),
-        ),
-      )
-      .groupBy(issueThreadInteractions.issueId)
-      .orderBy(desc(sql`max(${issueThreadInteractions.resolvedAt})`))
-      .limit(maxSourceRowsLimit),
-    db
-      .select({
-        issueId: sql<string | null>`${issueApprovals.issueId}::text`.as("issue_id"),
-        createdAt: sql<Date>`max(${approvals.createdAt})`.as("created_at"),
-      })
-      .from(issueApprovals)
-      .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
-      .where(
-        and(
-          eq(issueApprovals.companyId, input.companyId),
-          eq(approvals.companyId, input.companyId),
-          gte(approvals.createdAt, from),
-          lte(approvals.createdAt, to),
-        ),
-      )
-      .groupBy(issueApprovals.issueId)
-      .orderBy(desc(sql`max(${approvals.createdAt})`))
-      .limit(maxSourceRowsLimit),
-    db
-      .select({
-        issueId: sql<string | null>`${issueApprovals.issueId}::text`.as("issue_id"),
-        createdAt: sql<Date>`max(${approvals.decidedAt})`.as("created_at"),
-      })
-      .from(issueApprovals)
-      .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
-      .where(
-        and(
-          eq(issueApprovals.companyId, input.companyId),
-          eq(approvals.companyId, input.companyId),
-          gte(approvals.decidedAt, from),
-          lte(approvals.decidedAt, to),
-        ),
-      )
-      .groupBy(issueApprovals.issueId)
-      .orderBy(desc(sql`max(${approvals.decidedAt})`))
+      .from(approvalCandidates)
+      .groupBy(approvalCandidates.issueId)
+      .orderBy(sql`"created_at" desc`)
       .limit(maxSourceRowsLimit),
   ).as("timeline_issue_candidates");
 
