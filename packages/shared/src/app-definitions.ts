@@ -54,6 +54,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "microsoft-teams",
   "telegram",
   "imessage-photon",
+  "zulip",
   "trello",
   "customer-io",
   "figma",

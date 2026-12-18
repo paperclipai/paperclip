@@ -1,6 +1,6 @@
 export interface PaperclipChatFilePreparationDelivery {
   readonly provider:
-    "slack" | "github" | "discord" | "microsoft-teams" | "telegram" | "imessage-photon" | "speko" | null;
+    "slack" | "github" | "discord" | "microsoft-teams" | "telegram" | "imessage-photon" | "speko" | "zulip" | null;
   readonly mode: "provider_attachment" | "paperclip_task_only" | "unknown";
   readonly preparationState: "prepared";
   readonly providerDeliveryConfirmed: false;
@@ -18,14 +18,25 @@ export function paperclipChatFilePreparationDelivery(
   if (
     authenticatedProvider === "github" ||
     authenticatedProvider === "microsoft-teams" ||
-    authenticatedProvider === "speko"
+    authenticatedProvider === "speko" ||
+    authenticatedProvider === "zulip"
   ) {
     const providerName =
-      authenticatedProvider === "github" ? "GitHub App" : authenticatedProvider === "speko" ? "Speko voice" : "Microsoft Teams";
+      authenticatedProvider === "github"
+        ? "GitHub App"
+        : authenticatedProvider === "speko"
+          ? "Speko voice"
+          : authenticatedProvider === "zulip"
+            ? "Zulip"
+            : "Microsoft Teams";
     const surface =
       authenticatedProvider === "github"
         ? "comments or review threads"
-        : authenticatedProvider === "speko" ? "voice conversations" : "chats";
+        : authenticatedProvider === "speko"
+          ? "voice conversations"
+          : authenticatedProvider === "zulip"
+            ? "streams or direct messages"
+            : "chats";
     return {
       ...common,
       provider: authenticatedProvider,

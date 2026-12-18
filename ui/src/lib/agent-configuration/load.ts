@@ -88,10 +88,10 @@ export async function loadAgentConfiguration(id: string, companyId: string) {
       },
       channels: channels.map(({ detail, resources }) => ({ id: detail.id, provider: detail.provider, settings: {
         executionDefaults: detail.executionDefaults ?? null,
-        ...(detail.provider === "slack" || detail.provider === "telegram" ? { communicationInstructions: detail.communicationInstructions ?? "" } : {}),
+        ...(detail.provider === "slack" || detail.provider === "telegram" || detail.provider === "zulip" ? { communicationInstructions: detail.communicationInstructions ?? "" } : {}),
         allowUnlinkedPeople: detail.allowUnlinkedPeople,
         ...(detail.allowDirectMessages !== undefined ? { allowDirectMessages: detail.allowDirectMessages } : {}),
-        ...(detail.provider === "slack" && detail.requireAtMention !== undefined ? { requireAtMention: detail.requireAtMention } : {}),
+        ...((detail.provider === "slack" || detail.provider === "zulip") && detail.requireAtMention !== undefined ? { requireAtMention: detail.requireAtMention } : {}),
         ...(detail.allowGroupChats !== undefined ? { allowGroupChats: detail.allowGroupChats } : {}),
         ...(detail.setup?.slackApp ? { slackApp: detail.setup.slackApp } : {}),
         ...(detail.setup?.slackSetupMethod ? { slackSetupMethod: detail.setup.slackSetupMethod } : {}),

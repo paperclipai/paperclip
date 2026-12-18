@@ -110,6 +110,8 @@ import {
   handleTelegramPollingFatalError,
   processAcceptedTelegramUpdate,
 } from "./chat-channels/telegram/polling.js";
+import { handleZulipFatalError } from "./zulip/receiver.js";
+import { notifyChatReceiver } from "./chat-channels/runtime/receiver-work-notifications.js";
 import { createOutboundAttachments } from "./chat-channels/outbound-attachments.js";
 export { hydrateOutboundAttachment } from "./chat-channels/outbound-attachments.js";
 
@@ -278,6 +280,7 @@ const REQUIRED_CREDENTIALS: Record<
   discord: ["botToken", "applicationId", "guildId"],
   "microsoft-teams": ["clientId", "tenantId", "clientSecret"],
   telegram: ["botToken"],
+  zulip: ["siteUrl", "botEmail", "apiKey"],
 };
 
 const SUPPORTED_GITHUB_WEBHOOK_EVENTS = new Set<string>([
@@ -298,6 +301,7 @@ const SUPPLIED_CREDENTIAL_KEYS: Record<ChatProvider, readonly string[]> = {
   discord: ["botToken", "applicationId", "guildId"],
   "microsoft-teams": ["clientId", "tenantId", "clientSecret"],
   telegram: ["botToken"],
+  zulip: ["siteUrl", "botEmail", "apiKey"],
 };
 
 const MAX_ERROR_TEXT = 2_000;
@@ -1257,6 +1261,23 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                         description,
                         context,
                         runtimeCallbackEndpoint,
+                        invalidateRuntime,
+                      })
+                  : undefined,
+              onZulipAssertOwned:
+                record.endpoint.provider === "zulip"
+                  ? () => ensureDiscordGatewayRuntimeIsCurrent(record.endpoint.id, context)
+                  : undefined,
+              onZulipFatalError:
+                record.endpoint.provider === "zulip"
+                  ? (status, description) =>
+                      handleZulipFatalError(db, {
+                        endpointId: record.endpoint.id,
+                        status,
+                        description,
+                        context,
+                        runtimeCallbackEndpoint,
+                        notifyChatReceiver,
                         invalidateRuntime,
                       })
                   : undefined,

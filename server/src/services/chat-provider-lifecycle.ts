@@ -512,5 +512,7 @@ export function parseChatProviderLifecycle(
       return parseTeamsLifecycle(input);
     case "telegram":
       return parseTelegramLifecycle(input);
+    case "zulip":
+      return [];
   }
 }

@@ -69,6 +69,7 @@ const providerNames: Record<ChatProvider, string> = {
   "microsoft-teams": "Microsoft Teams",
   telegram: "Telegram",
   "imessage-photon": "iMessage Photon",
+  zulip: "Zulip",
 };
 
 const knownProviders = new Set(Object.keys(providerNames));
@@ -892,6 +893,43 @@ function ProviderConnectStep({
   );
   if (provider === "speko") return <SpekoProviderSetup onSaveExit={() => navigate("/apps")} agentName={agentName} credentials={credentials} onChange={setCredentials} onConnect={(values) => onAction(repairing ? "reconnect" : "configure", values)} callbackUrl={endpoint.setup?.webhookUrl} pending={pending} repairing={repairing} signingSecretConfigured={endpoint.setup?.webhookSecretConfigured} />;
   if (provider === "imessage-photon") return <PhotonConnectStep endpoint={endpoint} agentName={agentName} repairing={repairing} pending={pending} onAction={onAction} />;
+  if (provider === "zulip") {
+    return (
+      <div className="space-y-5">
+        <div>
+          <h1 className="text-xl font-bold">Connect {agentName} to Zulip</h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {repairing
+              ? "Reconnect verifies this same Zulip bot and refreshes its subscribed stream list. Leave fields blank to reuse saved credentials."
+              : "Create a generic bot in Zulip, subscribe it to the streams it should monitor, and enter its credentials below."}
+          </p>
+        </div>
+        <ol className="list-decimal space-y-2 pl-5 text-sm">
+          <li>In Zulip, open Personal settings &rarr; Bots and add a Generic bot.</li>
+          <li>Subscribe the bot to any streams where people will talk to this agent.</li>
+          <li>Copy the Zulip server URL, bot email, and bot API key below.</li>
+        </ol>
+        {field("siteUrl", "Zulip server URL", "text")}
+        {field("botEmail", "Bot email", "text")}
+        {field("apiKey", "Bot API key")}
+        <Button
+          disabled={
+            (!repairing &&
+              (!credentials.siteUrl ||
+                !credentials.botEmail ||
+                !credentials.apiKey)) ||
+            pending
+          }
+          onClick={() =>
+            onAction(repairing ? "reconnect" : "configure", credentials)
+          }
+        >
+          {pending && <Loader2 className="h-4 w-4 animate-spin" />}
+          {repairing ? "Reconnect Zulip bot" : "Connect Zulip bot"}
+        </Button>
+      </div>
+    );
+  }
   if (provider === "discord") {
     const applicationId = credentials.applicationId?.trim() ?? "";
     const guildId = credentials.guildId?.trim() ?? "";
@@ -1862,7 +1900,13 @@ function TryStep({
                 `Mention ${botMention} in the post.`,
                 "Reply once beneath the post.",
               ]
-            : [
+            : provider === "zulip"
+              ? [
+                  "Open a subscribed Zulip stream topic or send a direct message to the bot.",
+                  `Mention @**${botLabel ?? agentName}** in a stream topic.`,
+                  "Reply once in that same topic to continue the conversation.",
+                ]
+              : [
                 `Open a channel and invite ${botMention} if needed.`,
                 `Mention ${botMention} in a new channel message.`,
                 `Reply once in ${agentName}'s thread.`,

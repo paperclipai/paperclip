@@ -87,6 +87,8 @@ function canonicalProviderResourceId(
   }
   if (provider === "telegram")
     return thread.channelId.replace(/^telegram:/, "");
+  if (provider === "zulip")
+    return thread.channelId.replace(/^zulip:stream:/, "");
   return thread.channelId;
 }
 

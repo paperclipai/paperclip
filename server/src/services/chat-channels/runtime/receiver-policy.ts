@@ -6,6 +6,7 @@ export const RECEIVER_LEASE_POLICIES = {
   discord: { alwaysLeased: true, leaseKey: "discord_gateway_runtime" },
   "imessage-photon": { alwaysLeased: true, leaseKey: "photon_receiver_runtime" },
   telegram: { alwaysLeased: false, leaseKey: "telegram_polling_runtime" },
+  zulip: { alwaysLeased: true, leaseKey: "zulip_queue_runtime" },
 } as const satisfies Partial<
   Record<ChatProvider, { alwaysLeased: boolean; leaseKey: string }>
 >;
@@ -14,6 +15,7 @@ export const RECEIVER_LEASE_KEYS = {
   discord: RECEIVER_LEASE_POLICIES.discord.leaseKey,
   "imessage-photon": RECEIVER_LEASE_POLICIES["imessage-photon"].leaseKey,
   telegram: RECEIVER_LEASE_POLICIES.telegram.leaseKey,
+  zulip: RECEIVER_LEASE_POLICIES.zulip.leaseKey,
 } as const satisfies Partial<Record<ChatProvider, string>>;
 
 const ALWAYS_LEASED_PROVIDERS = (

@@ -1,4 +1,5 @@
 import type { ChatProvider } from "@paperclipai/shared";
+import { zulipConversationUrl } from "./zulip/adapter.js";
 
 type ProviderLinkInput = {
   provider: ChatProvider;
@@ -189,5 +190,11 @@ export function chatProviderConversationUrl(
   }
   if (input.provider === "microsoft-teams") return teamsConversationLink(input);
   if (input.provider === "telegram") return telegramConversationLink(input);
+  if (input.provider === "zulip")
+    return zulipConversationUrl(
+      input.providerAccountId ?? "",
+      input.threadId,
+      input.providerMessageId,
+    );
   return null;
 }

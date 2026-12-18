@@ -18,6 +18,7 @@ const providerNames: Record<ChatProvider, string> = {
   telegram: "Telegram",
   "imessage-photon": "iMessage Photon",
   agentmail: "AgentMail",
+  zulip: "Zulip",
 };
 
 export function AgentChannelsPanel({

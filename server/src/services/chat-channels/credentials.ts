@@ -11,6 +11,7 @@ import { verifyGitHubCredentials } from "./github/credentials.js";
 import { verifySpekoCredentials } from "./speko/credentials.js";
 import { verifyTeamsCredentials } from "./microsoft-teams/credentials.js";
 import { createPhotonCredentialChecks } from "./imessage-photon/credentials.js";
+import { prepareZulipInventory, verifyZulipCredentials } from "../zulip/credentials.js";
 
 import type { EndpointRow, DbOrTransaction } from "./runtime-types.js";
 
@@ -129,6 +130,7 @@ export function createChatCredentials(db: Db, options: ChatCredentialsOptions) {
     if (provider === "telegram") return verifyTelegramCredentials(credentials, fetchImpl, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS);
     if (provider === "github") return verifyGitHubCredentials(credentials, fetchImpl, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS);
     if (provider === "speko") return verifySpekoCredentials(credentials, fetchImpl);
+    if (provider === "zulip") return verifyZulipCredentials(credentials, fetchImpl, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS);
     return verifyTeamsCredentials(credentials, fetchImpl, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS);
   }
 
@@ -558,6 +560,7 @@ export function createChatCredentials(db: Db, options: ChatCredentialsOptions) {
       if (endpoint.provider === "slack") return await prepareSlackInventory(credentials, fetchImpl);
       if (endpoint.provider === "github") return await prepareGitHubInventory(credentials, fetchImpl);
       if (endpoint.provider === "discord") return await prepareDiscordInventory(credentials, fetchImpl);
+      if (endpoint.provider === "zulip") return await prepareZulipInventory(credentials, fetchImpl);
       return { credentials, inventory: null };
     } catch (error) {
       throw unprocessable(redactError(error), {

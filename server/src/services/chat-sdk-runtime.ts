@@ -1,5 +1,8 @@
 import { isPassiveSlackAction, normalizeSlackSelectionAction, slackSelectionValues } from "./chat-channels/slack/cards.js";
 import { PhotonChatAdapter, parsePhotonThreadId } from "./photon/adapter.js";
+import { ZulipChatAdapter } from "./zulip/adapter.js";
+import { ZulipClient } from "./zulip/client.js";
+import { ZulipReceiver } from "./zulip/receiver.js";
 import { PhotonLineAuthentication } from "./photon/cloud.js";
 import { PhotonState } from "./photon/state.js";
 import { PhotonReceiver, type PhotonFailureResponsibility, type PhotonFailureCleanup } from "./photon/receiver.js";
@@ -143,8 +146,8 @@ const DISCORD_GATEWAY_HEALTHY_SESSION_MS = 60_000;
 
 /** Public Paperclip provider ids. The Teams SDK name remains an internal detail. */
 export type ChatSdkProvider =
-  "slack" | "github" | "discord" | "microsoft-teams" | "telegram" | "imessage-photon";
-type ChatSdkAdapterKey = "slack" | "github" | "discord" | "teams" | "telegram" | "imessage-photon";
+  "slack" | "github" | "discord" | "microsoft-teams" | "telegram" | "imessage-photon" | "zulip";
+type ChatSdkAdapterKey = "slack" | "github" | "discord" | "teams" | "telegram" | "imessage-photon" | "zulip";
 
 interface ProviderConfigBase {
   /** Agent-derived native bot display/mention name. */
@@ -219,13 +222,24 @@ export interface ResolvedPhotonChatConfig extends ProviderConfigBase {
   intakeAfter: number;
   credentials: { allocation?: "dedicated" | "shared"; projectId: string; projectSecret: string; lineId: string; phoneNumber: string };
 }
+export interface ResolvedZulipChatConfig extends ProviderConfigBase {
+  provider: "zulip";
+  credentials: {
+    siteUrl: string;
+    botEmail: string;
+    apiKey: string;
+    botUserId: string;
+    botFullName: string;
+  };
+}
 export type ResolvedChatSdkProviderConfig =
   | ResolvedPhotonChatConfig
   | ResolvedSlackChatConfig
   | ResolvedGitHubChatConfig
   | ResolvedDiscordChatConfig
   | ResolvedMicrosoftTeamsChatConfig
-  | ResolvedTelegramChatConfig;
+  | ResolvedTelegramChatConfig
+  | ResolvedZulipChatConfig;
 
 export type ChatSdkMessageTrigger =
   "direct_message" | "mention" | "subscribed_message" | "unaddressed_message";
@@ -496,6 +510,8 @@ export interface ChatSdkRuntimeCallbacks {
   onTelegramPolledUpdate?(update: TelegramPolledUpdate): Promise<boolean>;
   onTelegramAssertOwned?(): Promise<boolean>;
   onTelegramFatalError?(status: number, description: string): Promise<void> | void;
+  onZulipAssertOwned?(): Promise<boolean>;
+  onZulipFatalError?(status: number, description: string): Promise<void> | void;
   onTelegramGenerationStopped?(
     event: ChatSdkCallbackEvent<TelegramGenerationStoppedProof>,
   ): Promise<void> | void;
@@ -1603,6 +1619,18 @@ function createProviderAdapter(
       };
       return adapter;
     }
+    case "zulip": {
+      return new ZulipChatAdapter({
+        userName: config.userName,
+        botUserId: config.credentials.botUserId,
+        botFullName: config.credentials.botFullName,
+        client: new ZulipClient({
+          siteUrl: config.credentials.siteUrl,
+          botEmail: config.credentials.botEmail,
+          apiKey: config.credentials.apiKey,
+        }),
+      });
+    }
   }
 }
 
@@ -2127,6 +2155,7 @@ export class ChatSdkEndpointRuntime {
   private retired = false;
   private photonReceiver?: PhotonReceiver;
   private telegramPollingLoop?: TelegramPollingLoop;
+  private zulipReceiver?: ZulipReceiver;
   private readonly runtimeOptions: CreateChatSdkEndpointRuntimeOptions;
   private shutdownTask: Promise<void> | null = null;
   private shutdownCompleted = false;
@@ -2422,6 +2451,38 @@ export class ChatSdkEndpointRuntime {
       });
       this.telegramPollingLoop = pollingLoop;
       pollingLoop.start();
+    }
+    if (
+      this.adapter instanceof ZulipChatAdapter &&
+      this.discordGatewayEnabled &&
+      !this.zulipReceiver
+    ) {
+      const adapter = this.adapter;
+      const assertOwned = this.runtimeOptions.callbacks.onZulipAssertOwned;
+      const onFatalError = this.runtimeOptions.callbacks.onZulipFatalError;
+      const zulipReceiver = new ZulipReceiver({
+        client: adapter.client,
+        endpointId: this.endpointId,
+        botUserId: adapter.botUserId,
+        assertOwned: async () => {
+          if (this.retired) return false;
+          return assertOwned ? await assertOwned() : true;
+        },
+        onMessage: async (raw, flags) => {
+          await adapter.dispatchMessage(raw, flags);
+        },
+        onFatalError: async (status, description) => {
+          try {
+            await onFatalError?.(status, description);
+          } finally {
+            if (this.zulipReceiver === zulipReceiver) {
+              this.zulipReceiver = undefined;
+            }
+          }
+        },
+      });
+      this.zulipReceiver = zulipReceiver;
+      zulipReceiver.start();
     }
   }
 
@@ -3283,6 +3344,7 @@ export class ChatSdkEndpointRuntime {
       const failures: unknown[] = [];
       try { await this.photonReceiver?.close(); } catch (error) { failures.push(error); }
       try { await this.telegramPollingLoop?.stop(); } catch (error) { failures.push(error); }
+      try { await this.zulipReceiver?.stop(); } catch (error) { failures.push(error); }
       // Receiver admission has joined (including its failure path) before the
       // independently owned normal SDK/adapter teardown is attempted.
       try { await this.chat.shutdown(); } catch (error) { failures.push(error); }

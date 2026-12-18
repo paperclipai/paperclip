@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "slug": "zulip",
+  "name": "Zulip",
+  "description": "Let people start and continue Paperclip work with an agent from Zulip.",
+  "categories": [
+    "communication"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/zulip.svg"
+  },
+  "urlPatterns": [],
+  "methods": [
+    {
+      "key": "chat-agent",
+      "label": "Chat with an agent",
+      "purpose": "channel",
+      "provider": "zulip",
+      "transport": "chat_sdk",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Let people in Zulip start and continue work with one Paperclip agent.",
+      "credentialFields": [
+        {
+          "key": "siteUrl",
+          "label": "Zulip server URL",
+          "type": "text",
+          "required": true,
+          "placeholder": "https://zulip.example.com",
+          "secret": false
+        },
+        {
+          "key": "botEmail",
+          "label": "Bot email",
+          "type": "text",
+          "required": true,
+          "placeholder": "agent-bot@zulip.example.com",
+          "secret": false
+        },
+        {
+          "key": "apiKey",
+          "label": "Bot API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste the Zulip bot API key",
+          "secret": true
+        }
+      ],
+      "guidanceMd": "Create one dedicated generic bot in Zulip, subscribe it to the streams it should monitor, and connect its server URL, bot email, and API key. Paperclip connects over Zulip's event queue long-polling API with no public webhook URL required.",
+      "consoleLinks": {
+        "docs": "https://zulip.com/help/add-a-bot-or-integration"
+      },
+      "riskTier": "S3",
+      "requiredResourceFilters": [
+        "channel"
+      ]
+    }
+  ]
+}
