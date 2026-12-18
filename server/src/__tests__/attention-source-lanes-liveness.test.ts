@@ -615,7 +615,7 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
     expect(mocks.loadSharedAttentionLivenessFacts).toHaveBeenCalledWith(
       expect.anything(),
       "company-1",
-      { loadActiveChatEndpoints: true, loadReviewFacts: false },
+      { loadActiveChatEndpoints: false, loadReviewFacts: false },
     );
   });
 

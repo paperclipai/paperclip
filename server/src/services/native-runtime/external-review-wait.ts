@@ -50,6 +50,22 @@ export type ListExternalReviewWaitsOptions = {
   activeEndpoints?: readonly ExternalWaitActiveEndpointRow[];
 };
 
+export function listActiveChatEndpoints(
+  db: Db,
+  companyId: string,
+): Promise<ExternalWaitActiveEndpointRow[]> {
+  return db
+    .select({
+      id: chatEndpoints.id,
+      assignedAgentId: chatEndpoints.assignedAgentId,
+    })
+    .from(chatEndpoints)
+    .where(and(
+      eq(chatEndpoints.companyId, companyId),
+      sql`${chatEndpoints.status} = 'active'`,
+    ));
+}
+
 export async function listExternalReviewWaits(
   db: Db,
   companyId: string,
@@ -64,16 +80,7 @@ export async function listExternalReviewWaits(
   ) => (traceSubPhase ? traceSubPhase(subPhase, work) : work(() => undefined));
 
   const candidates = await runSubPhase("external_waits.candidates", async (setAttrs) => {
-    const activeEndpointRows = options?.activeEndpoints ?? await db
-      .select({
-        id: chatEndpoints.id,
-        assignedAgentId: chatEndpoints.assignedAgentId,
-      })
-      .from(chatEndpoints)
-      .where(and(
-        eq(chatEndpoints.companyId, companyId),
-        sql`${chatEndpoints.status} = 'active'`,
-      ));
+    const activeEndpointRows = options?.activeEndpoints ?? await listActiveChatEndpoints(db, companyId);
     if (activeEndpointRows.length === 0) {
       setAttrs({ "attention.read.review_liveness.row_count": 0 });
       return [];

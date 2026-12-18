@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   listOpenIncidents: vi.fn(),
   listReviewAttention: vi.fn(),
   listBlockerAttentionBatch: vi.fn(),
+  listActiveChatEndpoints: vi.fn(),
   listExternalReviewWaits: vi.fn(),
 }));
 
@@ -76,7 +77,11 @@ vi.mock("../services/native-runtime/external-review-wait.js", async () => {
   const actual = await vi.importActual<typeof import("../services/native-runtime/external-review-wait.js")>(
     "../services/native-runtime/external-review-wait.js",
   );
-  return { ...actual, listExternalReviewWaits: mocks.listExternalReviewWaits };
+  return {
+    ...actual,
+    listActiveChatEndpoints: mocks.listActiveChatEndpoints,
+    listExternalReviewWaits: mocks.listExternalReviewWaits,
+  };
 });
 
 import { loadAttentionSourceLanes } from "../services/attention-source-lanes.js";
@@ -149,6 +154,38 @@ const activeWorkerAgent = {
   status: "idle",
 };
 
+const activeEndpointRow = {
+  id: "00000000-0000-4000-8000-000000000501",
+  assignedAgentId: activeWorkerAgent.id,
+};
+
+const blockedRootRow = {
+  id: "00000000-0000-4000-8000-000000000401",
+  companyId: suspectReviewWithDecision.companyId,
+  identifier: "DEMO-401",
+  title: "Blocked task",
+  status: "blocked",
+  priority: "medium",
+  parentId: null,
+  reviewPolicy: null,
+  assigneeAgentId: null,
+  assigneeUserId: null,
+  createdByAgentId: null,
+  createdAt: new Date("2026-12-01T00:00:00Z"),
+  updatedAt: new Date("2026-12-01T00:00:00Z"),
+};
+
+const emptySharedFacts = {
+  activeRuns: [],
+  activeWakes: [],
+  livenessEscalationIssues: [],
+  strandedRecoveryIssues: [],
+  undeliveredToolDeliveries: [],
+  runLinkedToolWakes: [],
+  deliveredToolContinuationCandidates: [],
+  activeChatEndpoints: undefined,
+};
+
 describe("attention external review waits overlap", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -168,30 +205,13 @@ describe("attention external review waits overlap", () => {
       nodeCount: 0,
       edgeCount: 0,
     });
+    mocks.listActiveChatEndpoints.mockResolvedValue([activeEndpointRow]);
     mocks.listExternalReviewWaits.mockResolvedValue([]);
-    mocks.loadSharedAttentionLivenessFacts.mockResolvedValue({
-      activeRuns: [],
-      activeWakes: [],
-      livenessEscalationIssues: [],
-      strandedRecoveryIssues: [],
-      undeliveredToolDeliveries: [],
-      runLinkedToolWakes: [],
-      deliveredToolContinuationCandidates: [],
-      activeChatEndpoints: [],
-    });
+    mocks.loadSharedAttentionLivenessFacts.mockResolvedValue(emptySharedFacts);
   });
 
-  it("starts listExternalReviewWaits in parallel with loadSharedAttentionLivenessFacts instead of waiting serially", async () => {
-    const sharedGate = deferred<{
-      activeRuns: [];
-      activeWakes: [];
-      livenessEscalationIssues: [];
-      strandedRecoveryIssues: [];
-      undeliveredToolDeliveries: [];
-      runLinkedToolWakes: [];
-      deliveredToolContinuationCandidates: [];
-      activeChatEndpoints: undefined;
-    }>();
+  it("starts listExternalReviewWaits in parallel with loadSharedAttentionLivenessFacts inside lane_review_liveness timing", async () => {
+    const sharedGate = deferred<typeof emptySharedFacts>();
     const waitRow = {
       id: "00000000-0000-4000-8000-000000000301",
       companyId: suspectReviewWithDecision.companyId,
@@ -230,30 +250,26 @@ describe("attention external review waits overlap", () => {
         suspectReviewWithDecision.companyId,
         { loadActiveChatEndpoints: false, loadReviewFacts: true },
       );
+      expect(mocks.listActiveChatEndpoints).toHaveBeenCalledTimes(1);
       expect(mocks.listExternalReviewWaits).toHaveBeenCalledTimes(1);
       expect(mocks.listExternalReviewWaits).toHaveBeenCalledWith(
         readDb,
         suspectReviewWithDecision.companyId,
         [suspectReviewWithDecision.id],
-        expect.objectContaining({ traceSubPhase: expect.any(Function) }),
+        expect.objectContaining({
+          traceSubPhase: expect.any(Function),
+          activeEndpoints: [activeEndpointRow],
+        }),
       );
 
       fakeNow += 42.5;
       waitsGate.resolve([waitRow]);
-      sharedGate.resolve({
-        activeRuns: [],
-        activeWakes: [],
-        livenessEscalationIssues: [],
-        strandedRecoveryIssues: [],
-        undeliveredToolDeliveries: [],
-        runLinkedToolWakes: [],
-        deliveredToolContinuationCandidates: [],
-        activeChatEndpoints: undefined,
-      });
+      sharedGate.resolve(emptySharedFacts);
       await runPromise;
 
       expect(timing.header()).toContain("attention_lane_review_liveness;dur=42.5");
       const callOptions = mocks.listReviewAttention.mock.calls[0]?.[3];
+      expect(callOptions?.preloaded?.activeChatEndpoints).toEqual([activeEndpointRow]);
       expect(typeof callOptions?.readExternalReviewWaits).toBe("function");
       expect(await callOptions.readExternalReviewWaits([suspectReviewWithDecision.id])).toEqual([waitRow]);
       expect(await callOptions.readExternalReviewWaits(["00000000-0000-4000-8000-000000000999"])).toEqual([]);
@@ -262,26 +278,12 @@ describe("attention external review waits overlap", () => {
     }
   });
 
-  it("reuses settled shared activeChatEndpoints without calling listExternalReviewWaits when shared facts settle before reviews", async () => {
+  it("queries chat_endpoints strictly once and overlaps listExternalReviewWaits when blocked roots start shared facts first", async () => {
+    const sharedGate = deferred<typeof emptySharedFacts>();
     const idleChatGate = deferred<readonly string[]>();
     mocks.loadIdleExternalChatIssueIds.mockReturnValue(idleChatGate.promise);
-    mocks.loadBlockedAttentionRootsFast.mockResolvedValue([
-      {
-        id: "00000000-0000-4000-8000-000000000401",
-        companyId: suspectReviewWithDecision.companyId,
-        identifier: "DEMO-401",
-        title: "Blocked task",
-        status: "blocked",
-        priority: "medium",
-        parentId: null,
-        reviewPolicy: null,
-        assigneeAgentId: null,
-        assigneeUserId: null,
-        createdByAgentId: null,
-        createdAt: new Date("2026-12-01T00:00:00Z"),
-        updatedAt: new Date("2026-12-01T00:00:00Z"),
-      },
-    ]);
+    mocks.loadBlockedAttentionRootsFast.mockResolvedValue([blockedRootRow]);
+    mocks.loadSharedAttentionLivenessFacts.mockReturnValue(sharedGate.promise);
 
     const readDb = createReviewReadDb([suspectReviewWithDecision], [activeWorkerAgent]);
     const runPromise = loadAttentionSourceLanes({
@@ -300,16 +302,59 @@ describe("attention external review waits overlap", () => {
     });
 
     await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mocks.loadSharedAttentionLivenessFacts).toHaveBeenCalledWith(
+      readDb,
+      suspectReviewWithDecision.companyId,
+      { loadActiveChatEndpoints: false, loadReviewFacts: true },
+    );
+    expect(mocks.listActiveChatEndpoints).not.toHaveBeenCalled();
+
     idleChatGate.resolve([]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(mocks.listActiveChatEndpoints).toHaveBeenCalledTimes(1);
+    expect(mocks.listExternalReviewWaits).toHaveBeenCalledTimes(1);
+    expect(mocks.listExternalReviewWaits).toHaveBeenCalledWith(
+      readDb,
+      suspectReviewWithDecision.companyId,
+      [suspectReviewWithDecision.id],
+      expect.objectContaining({ activeEndpoints: [activeEndpointRow] }),
+    );
+
+    sharedGate.resolve(emptySharedFacts);
     await runPromise;
 
-    expect(mocks.listExternalReviewWaits).not.toHaveBeenCalled();
     const callOptions = mocks.listReviewAttention.mock.calls[0]?.[3];
-    expect(callOptions?.readExternalReviewWaits).toBeUndefined();
-    expect(callOptions?.preloaded?.activeChatEndpoints).toEqual([]);
+    expect(callOptions?.preloaded?.activeChatEndpoints).toEqual([activeEndpointRow]);
   });
 
-  it("does not emit unhandledRejection when both loadSharedAttentionLivenessFacts and prefetched listExternalReviewWaits reject", async () => {
+  it("skips listExternalReviewWaits when listActiveChatEndpoints returns empty", async () => {
+    mocks.listActiveChatEndpoints.mockResolvedValue([]);
+
+    const readDb = createReviewReadDb([suspectReviewWithDecision], [activeWorkerAgent]);
+    await loadAttentionSourceLanes({
+      readDb,
+      companyId: suspectReviewWithDecision.companyId,
+      readCondition: sql`true`,
+      dismissals: new Map(),
+      timing: createAttentionReadTiming(),
+      summaryOnly: true,
+      countsOnly: true,
+      includeQueues: false,
+      includeApprovals: true,
+      includeAllSources: true,
+      includeJoins: true,
+      openDecisionLimit: 50,
+    });
+
+    expect(mocks.listActiveChatEndpoints).toHaveBeenCalledTimes(1);
+    expect(mocks.listExternalReviewWaits).not.toHaveBeenCalled();
+    const callOptions = mocks.listReviewAttention.mock.calls[0]?.[3];
+    expect(callOptions?.preloaded?.activeChatEndpoints).toEqual([]);
+    expect(await callOptions?.readExternalReviewWaits([suspectReviewWithDecision.id])).toEqual([]);
+  });
+
+  it("does not emit unhandledRejection when both loadSharedAttentionLivenessFacts and listExternalReviewWaits reject", async () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => {
       unhandled.push(reason);
