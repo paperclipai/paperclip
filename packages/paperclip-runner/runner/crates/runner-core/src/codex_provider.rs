@@ -3551,29 +3551,18 @@ impl CodexProvider {
             if identity == NotificationThread::Descendant {
                 let id =
                     notification_thread_id(&params).expect("classified descendant has an identity");
-                let newly_known = match remember_descendant_thread(
-                    &mut self.descendant_thread_ids,
-                    id,
-                ) {
-                    Ok(newly_known) => newly_known,
-                    Err(code) => {
-                        return Ok(Some(CodexProviderEvent::ResourceLimit {
-                            diagnostic: json!({
-                                "code": code, "recoverable": false, "classification": "resource_capacity",
-                                "message": "Codex reached the child-thread inventory limit. Reconcile child work before continuing in a fresh provider session.",
-                                "method": bounded_method(method), "limit": MAX_DESCENDANT_THREAD_IDS,
-                                "expectedThreadId": self.thread_id, "receivedThreadId": id,
-                            }),
-                        }))
-                    }
-                };
-                // Retain each discovered child's effect inventory independently of
-                // the informational diagnostic budget, then bound repeated progress.
-                if !newly_known && self.notification_identity_diagnostics >= 32 {
-                    return Ok(None);
+                if let Err(code) = remember_descendant_thread(&mut self.descendant_thread_ids, id) {
+                    return Ok(Some(CodexProviderEvent::ResourceLimit {
+                        diagnostic: json!({
+                            "code": code, "recoverable": false, "classification": "resource_capacity",
+                            "message": "Codex reached the child-thread inventory limit. Reconcile child work before continuing in a fresh provider session.",
+                            "method": bounded_method(method), "limit": MAX_DESCENDANT_THREAD_IDS,
+                            "expectedThreadId": self.thread_id, "receivedThreadId": id,
+                        }),
+                    }));
                 }
-                self.notification_identity_diagnostics += 1;
-                // Descendant terminals are progress only. They never settle root authority.
+                // Descendant notifications carry child tools, progress, and results only.
+                // They never settle root authority and must not consume the identity diagnostic budget.
                 return Ok(Some(CodexProviderEvent::DescendantNotification {
                     method: method.to_owned(),
                     params,

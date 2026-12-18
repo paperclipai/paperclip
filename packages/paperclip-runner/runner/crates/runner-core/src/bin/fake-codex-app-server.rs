@@ -1498,6 +1498,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if descendant_notifications {
                     // Restoration must retain lineage without a replay of thread/started.
+                    send(json!({"method": "item/completed", "params": {
+                        "threadId": "descendant-299", "turnId": "child-turn",
+                        "item": {
+                            "id": "restored-child-answer",
+                            "type": "agentMessage",
+                            "phase": "final_answer",
+                            "text": "restored descendant-299 result"
+                        }
+                    }}))?;
                     send(json!({"method": "turn/completed", "params": {
                         "threadId": "descendant-299", "turnId": "child-turn", "status": "completed"
                     }}))?;
