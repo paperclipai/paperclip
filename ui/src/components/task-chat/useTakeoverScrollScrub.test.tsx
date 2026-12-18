@@ -33,7 +33,6 @@ interface HarnessProps {
   active?: boolean;
   mobile?: boolean;
   reducedMotion?: boolean;
-  resizeOnScroll?: boolean;
   manualCollapsed?: boolean;
   withThread?: boolean;
   takeoverKey?: string;
@@ -43,7 +42,6 @@ function ScrubHarness({
   active = true,
   mobile = false,
   reducedMotion = false,
-  resizeOnScroll,
   manualCollapsed = false,
   withThread = true,
   takeoverKey = "takeover-1",
@@ -55,7 +53,6 @@ function ScrubHarness({
     active,
     mobile,
     reducedMotion,
-    resizeOnScroll,
     manualCollapsed,
     takeoverKey,
     takeoverRef,
@@ -143,23 +140,6 @@ describe("useTakeoverScrollScrub", () => {
 
     return { thread, scroller, dock, takeover, body };
   }
-
-  it.each([false, true])("keeps a fixed card docked and interactive while the conversation scrolls (mobile=%s)", (mobile) => {
-    const { thread, scroller, takeover, body } = mountWithGeometry({ mobile, resizeOnScroll: false });
-    expect(thread?.dataset.takeoverScrollScrub).toBe("true");
-
-    for (const distance of [110, 600, 0]) {
-      act(() => {
-        scroller!.scrollTop = 1200 - distance;
-        scroller!.dispatchEvent(new Event("scroll"));
-      });
-      expect(takeover.dataset.scrubbedCompact).toBe("false");
-      expect(takeover.style.padding).toBe("");
-      expect(body.style.maxHeight).toBe("");
-      expect(body.style.opacity).toBe("");
-      expect(body.inert).toBe(false);
-    }
-  });
 
   it("activates overlay mode on thread and scrubs 1:1 on desktop scroll up and back down", () => {
     const { thread, scroller, takeover, body } = mountWithGeometry();
