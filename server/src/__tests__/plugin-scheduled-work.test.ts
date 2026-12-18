@@ -642,4 +642,124 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       await db.delete(controllerInstances).where(eq(controllerInstances.bootId, livePeerBootId));
     }
   });
+
+  it("does not prematurely reap a tagged run from an unrecorded or unfenced expired controller before the job execution window expires", async () => {
+    const unrecordedBootId = randomUUID();
+    const expiredUnfencedBootId = randomUUID();
+    await db.insert(controllerInstances).values({
+      bootId: expiredUnfencedBootId,
+      processSpace: "test-expired-unfenced-space",
+      pid: 999_995,
+      leaseExpiresAt: sql`now() - interval '5 minutes'`,
+    });
+    try {
+      const unrecordedJob = await due("unrecorded-owner");
+      const expiredJob = await due("expired-unfenced-owner");
+      const [unrecordedRun, expiredRun] = await db.insert(pluginJobRuns).values([
+        {
+          jobId: unrecordedJob.id,
+          pluginId,
+          trigger: "schedule",
+          status: "running",
+          createdAt: sql`now() - interval '150 seconds'`,
+          startedAt: sql`now() - interval '150 seconds'`,
+          logs: [`[controller:${unrecordedBootId}]`],
+        },
+        {
+          jobId: expiredJob.id,
+          pluginId,
+          trigger: "schedule",
+          status: "running",
+          createdAt: sql`now() - interval '150 seconds'`,
+          startedAt: sql`now() - interval '150 seconds'`,
+          logs: [`[controller:${expiredUnfencedBootId}]`],
+        },
+      ]).returning();
+
+      await start();
+      await settled();
+      await vi.advanceTimersByTimeAsync(31_000);
+      await settled();
+
+      const allRuns = await runs();
+      expect(allRuns).toHaveLength(2);
+      expect(allRuns.find((r) => r.id === unrecordedRun!.id)?.status).toBe("running");
+      expect(allRuns.find((r) => r.id === expiredRun!.id)?.status).toBe("running");
+      expect(rpc).not.toHaveBeenCalled();
+      expect(coordinator!.nextWakeAt()).not.toBeNull();
+    } finally {
+      await db.delete(controllerInstances).where(eq(controllerInstances.bootId, expiredUnfencedBootId));
+    }
+  });
+
+  it("does not block unrelated scheduled jobs when recovering a locked stranded run and retries once unlocked", async () => {
+    const deadBootId = randomUUID();
+    await db.insert(controllerInstances).values({
+      bootId: deadBootId,
+      processSpace: "test-locked-dead-space",
+      pid: 999_994,
+      leaseExpiresAt: sql`now() - interval '5 minutes'`,
+      stoppedAt: sql`now() - interval '1 minute'`,
+    });
+    let releaseLock!: () => void;
+    let lockAcquired!: () => void;
+    const lockGate = new Promise<void>((resolve) => { releaseLock = resolve; });
+    const lockReady = new Promise<void>((resolve) => { lockAcquired = resolve; });
+    let holder: Promise<void> | undefined;
+    try {
+      const lockedJob = await due("locked-stranded");
+      const unrelatedJob = await due("unrelated-due");
+      const [stranded] = await db.insert(pluginJobRuns).values({
+        jobId: lockedJob.id,
+        pluginId,
+        trigger: "schedule",
+        status: "running",
+        startedAt: sql`now() - interval '10 seconds'`,
+        logs: [`[controller:${deadBootId}]`],
+      }).returning();
+
+      holder = db.transaction(async (tx) => {
+        await tx.select().from(pluginJobRuns).where(eq(pluginJobRuns.id, stranded!.id)).for("update");
+        lockAcquired();
+        await lockGate;
+      });
+      await lockReady;
+
+      await start();
+      // Unrelated job must dispatch and succeed immediately despite the row lock on `stranded`.
+      await vi.waitFor(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(await runs()).toEqual(expect.arrayContaining([
+          expect.objectContaining({ jobId: unrelatedJob.id, status: "succeeded" }),
+        ]));
+      }, { timeout: 5000 });
+      expect(rpc).toHaveBeenCalledTimes(1);
+
+      // Locked stranded run stays intact with a bounded retry wake scheduled.
+      const midRuns = await runs();
+      expect(midRuns.find((r) => r.id === stranded!.id)?.status).toBe("running");
+      const retryAt = coordinator!.nextWakeAt();
+      expect(retryAt).not.toBeNull();
+      expect(retryAt! - Date.now()).toBeLessThanOrEqual(30_000);
+
+      // Once unlocked, the retry wake recovers the stranded run and dispatches its due tick.
+      releaseLock();
+      await holder;
+      holder = undefined;
+      await vi.advanceTimersByTimeAsync(Math.max(0, retryAt! - Date.now()) + 1_000);
+      await completed(3);
+
+      const finalRuns = await runs();
+      expect(finalRuns.find((r) => r.id === stranded!.id)).toMatchObject({
+        status: "failed",
+        error: "Plugin job owner terminated before completion",
+      });
+      expect(finalRuns.filter((r) => r.jobId === lockedJob.id && r.status === "succeeded")).toHaveLength(1);
+      expect(rpc).toHaveBeenCalledTimes(2);
+    } finally {
+      releaseLock?.();
+      await holder;
+      await db.delete(controllerInstances).where(eq(controllerInstances.bootId, deadBootId));
+    }
+  });
 });

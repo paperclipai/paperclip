@@ -157,43 +157,44 @@ export function pluginJobStore(db: PluginJobDatabase) {
           .from(pluginJobs)
           .where(eq(pluginJobs.pluginId, pluginId));
 
-        // Deduplicate and sort by jobKey so concurrent syncs acquire row locks
-        // in a deterministic order and never deadlock or fail on unique_idx.
+        // Deduplicate and process the sorted union of declared and existing keys
+        // in one pass so concurrent syncs (including mixed upsert + pause sets)
+        // acquire row locks in deterministic ascending jobKey order without deadlocks.
+        const existingByKey = new Map(existingJobs.map((j) => [j.jobKey, j]));
         const declaredByKey = new Map<string, string>();
         for (const decl of declarations) {
           declaredByKey.set(decl.jobKey, decl.schedule ?? "");
         }
-        const sortedDeclaredKeys = [...declaredByKey.keys()].sort();
+        const sortedAllKeys = [...new Set([...declaredByKey.keys(), ...existingByKey.keys()])].sort();
 
-        // Atomically upsert each declared job
-        for (const jobKey of sortedDeclaredKeys) {
-          const schedule = declaredByKey.get(jobKey)!;
-          await db
-            .insert(pluginJobs)
-            .values({
-              pluginId,
-              jobKey,
-              schedule,
-              status: "active",
-            })
-            .onConflictDoUpdate({
-              target: [pluginJobs.pluginId, pluginJobs.jobKey],
-              set: {
-                schedule,
-                nextRunAt: sql`case when ${pluginJobs.schedule} = ${schedule} then ${pluginJobs.nextRunAt} else null end`,
-                status: sql`case when ${pluginJobs.status} = 'paused' then 'active' else ${pluginJobs.status} end`,
-                updatedAt: new Date(),
-              },
-            });
-        }
-
-        // Pause jobs that are no longer declared in the manifest
-        for (const existing of existingJobs) {
-          if (!declaredByKey.has(existing.jobKey) && existing.status !== "paused") {
+        for (const jobKey of sortedAllKeys) {
+          const schedule = declaredByKey.get(jobKey);
+          if (schedule !== undefined) {
             await db
-              .update(pluginJobs)
-              .set({ status: "paused", updatedAt: new Date() })
-              .where(eq(pluginJobs.id, existing.id));
+              .insert(pluginJobs)
+              .values({
+                pluginId,
+                jobKey,
+                schedule,
+                status: "active",
+              })
+              .onConflictDoUpdate({
+                target: [pluginJobs.pluginId, pluginJobs.jobKey],
+                set: {
+                  schedule,
+                  nextRunAt: sql`case when ${pluginJobs.schedule} = ${schedule} then ${pluginJobs.nextRunAt} else null end`,
+                  status: sql`case when ${pluginJobs.status} = 'paused' then 'active' else ${pluginJobs.status} end`,
+                  updatedAt: new Date(),
+                },
+              });
+          } else {
+            const existing = existingByKey.get(jobKey);
+            if (existing && existing.status !== "paused") {
+              await db
+                .update(pluginJobs)
+                .set({ status: "paused", updatedAt: new Date() })
+                .where(eq(pluginJobs.id, existing.id));
+            }
           }
         }
       });
