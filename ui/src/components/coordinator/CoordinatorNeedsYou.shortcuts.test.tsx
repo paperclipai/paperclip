@@ -11,6 +11,7 @@ import { CoordinatorNeedsYou } from "./CoordinatorNeedsYou";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const fixture = vi.hoisted(() => ({
+  selectedCompanyId: "company",
   items: [] as AttentionItem[],
   primaryClicks: [] as string[],
   navigate: vi.fn(),
@@ -36,7 +37,7 @@ vi.mock("@/api/inboxDismissals", () => ({
     dismiss: vi.fn(async () => ({})),
   },
 }));
-vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: "company" }) }));
+vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: fixture.selectedCompanyId }) }));
 vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: fixture.breadcrumbs }) }));
 vi.mock("@/context/PanelContext", () => ({
   usePanel: () => ({
@@ -220,6 +221,7 @@ function LocationProbe() {
 }
 
 beforeEach(() => {
+  fixture.selectedCompanyId = "company";
   fixture.items = [makeCard("1", 1, { withArtifact: true }), makeCard("2", 2), makeCard("3", 3)];
   fixture.primaryClicks = [];
   fixture.closeCalls = [];
@@ -251,8 +253,7 @@ async function flush() {
   });
 }
 
-async function renderPage() {
-  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+async function rerenderPage() {
   await act(async () => {
     root.render(
       <QueryClientProvider client={client!}>
@@ -265,6 +266,11 @@ async function renderPage() {
   });
   await flush();
   await flush();
+}
+
+async function renderPage() {
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  await rerenderPage();
 }
 
 function selectedCardId(): string | null {
@@ -519,6 +525,41 @@ describe("CoordinatorNeedsYou keyboard shortcuts", () => {
     dispatchKey("Enter", { metaKey: true });
     expect(fixture.primaryClicks).toEqual([]);
     expect(container.querySelector("[data-attention-for-other-prompt]")).not.toBeNull();
+  });
+
+  it("ignores late archive callbacks after switching companies so u never restores into the wrong company", async () => {
+    fixture.selectedCompanyId = "company-a";
+    fixture.items = [makeCard("1", 1), makeCard("2", 2)];
+    let resolveArchive!: (value: { until: null }) => void;
+    fixture.closeHandler = () => new Promise<{ until: null }>((resolve) => {
+      resolveArchive = resolve;
+    });
+
+    await renderPage();
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("1");
+
+    // Start archiving card 1 in company-a, then switch to company-b before the request resolves.
+    dispatchKey("y");
+    await flush();
+    expect(fixture.closeCalls).toEqual([
+      { sourceKind: "issue_thread_interaction", sourceId: "1", mode: "archive" },
+    ]);
+
+    fixture.selectedCompanyId = "company-b";
+    fixture.items = [makeCard("b-1", 1)];
+    await rerenderPage();
+
+    // Now the late archive response from company-a arrives.
+    await act(async () => {
+      resolveArchive({ until: null });
+    });
+    await flush();
+
+    // Pressing u in company-b must NOT call restore for company-a's card against company-b.
+    dispatchKey("u");
+    await flush();
+    expect(fixture.restoreCalls).toEqual([]);
   });
 
   it("shows classic Decisions shortcuts (including x) when coordinator layout is disabled", async () => {

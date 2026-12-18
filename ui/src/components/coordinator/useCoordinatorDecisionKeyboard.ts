@@ -72,11 +72,13 @@ export function useCoordinatorDecisionKeyboard({
   const scrollSelectionRef = useRef(false);
   const focusSelectionRef = useRef(false);
   const undoInFlightRef = useRef(false);
+  const resetGenerationRef = useRef(0);
 
   const isMac = useMemo(() => isMacPlatform(), []);
   const cmdHeld = useCommandKeyHeld(!historyOpen && selectedCardId !== null);
 
   useEffect(() => {
+    resetGenerationRef.current += 1;
     setSelectedCardId(null);
     selectedIndexRef.current = -1;
     setLastArchivedItem(null);
@@ -190,13 +192,16 @@ export function useCoordinatorDecisionKeyboard({
         if (!st.lastArchivedItem || undoInFlightRef.current) return;
         event.preventDefault();
         const itemToRestore = st.lastArchivedItem;
+        const generation = resetGenerationRef.current;
         undoInFlightRef.current = true;
         void st.restoreCard(itemToRestore).then((restored) => {
-          if (restored) {
+          if (restored && resetGenerationRef.current === generation) {
             setLastArchivedItem((current) => (current?.id === itemToRestore.id ? null : current));
           }
         }).finally(() => {
-          undoInFlightRef.current = false;
+          if (resetGenerationRef.current === generation) {
+            undoInFlightRef.current = false;
+          }
         });
         return;
       }
