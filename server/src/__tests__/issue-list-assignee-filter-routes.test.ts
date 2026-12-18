@@ -15,6 +15,7 @@ import {
   ISSUE_LIST_SERVER_CACHE_MAX_ENTRIES,
   issueRoutes,
 } from "../routes/issues.js";
+import { createCompanySearchRateLimiter } from "../services/company-search-rate-limit.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
 import { resolveRequiredSuccessfulRunHandoffOnValidPath } from "../services/successful-run-handoff-state.js";
@@ -119,6 +120,48 @@ describeEmbeddedPostgres("issue list routes assigneeAgentId filter", () => {
       grantedByUserId: null,
     });
   }
+
+  it("shares the company search allowance across search and descendant counts", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Count limits", issuePrefix: uniqueIssuePrefix() });
+    await seedCloudTenantMember(companyId);
+    const app = createApp(companyId, {
+      searchRateLimiter: createCompanySearchRateLimiter({ maxRequests: 1, now: () => 0 }),
+    });
+    const path = `/api/companies/${companyId}/issues/count`;
+    await request(app).get(path).query({ q: "board" }).expect(200).expect("X-RateLimit-Remaining", "0");
+    await request(app).get(path).query({ descendantOf: randomUUID() }).expect(429).expect("Retry-After", "60");
+    await request(app).get(`/api/companies/${companyId}/search?q=board`).expect(429);
+    await request(app).get(path).query({ status: "done" }).expect(200);
+  });
+
+  it("shares the list concurrency cap and caches identical counts per board user", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Count cache", issuePrefix: uniqueIssuePrefix() });
+    await seedCloudTenantMember(companyId);
+    await seedCloudTenantMember(companyId, "cloud-user-2");
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const compute = vi.fn(() => gate);
+    const app = createApp(companyId, { issueListDiagnostics: { onComputeStart: compute } });
+    const path = `/api/companies/${companyId}/issues`;
+    const counts = Array.from({ length: 8 }, (_, i) =>
+      request(app).get(`${path}/count`).query({ originId: String(i) }).then((res) => res),
+    );
+    try {
+      await vi.waitFor(() => expect(compute).toHaveBeenCalledTimes(8), { timeout: 5000 });
+      await request(app).get(path).expect(429).expect("Retry-After", "1");
+      await request(app).get(`${path}/count`).query({ status: "done" }).expect(429);
+    } finally {
+      release();
+      await Promise.all(counts);
+    }
+    const first = await counts[0]!;
+    expect(first.body).toEqual({ count: 0 });
+    await request(app).get(`${path}/count?originId=0`).expect(200).expect("X-Paperclip-Request-Cache", "hit");
+    await request(app).get(`${path}/count?originId=0`).set("x-test-user-id", "cloud-user-2")
+      .expect(200).expect("X-Paperclip-Request-Cache", "miss");
+  });
 
   function createAgentApp(companyId: string) {
     const app = express();

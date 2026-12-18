@@ -39,6 +39,31 @@ it("keeps the last total and reports the error when a count refetch fails", asyn
   expect(result.cappedStatuses).toEqual(["done"]);
 });
 
+it("requests only capped columns and drops the cached count when a page becomes complete", async () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 0 } } });
+  let result!: ReturnType<typeof useBoardColumnCounts>;
+  function Harness({ done }: { done: number }) {
+    result = useBoardColumnCounts({
+      companyId: "company-1", enabled: true, filters: {}, viewState: defaultIssueFilterState,
+      statuses: ["todo", "in_progress", "done"], columnPageLengths: [undefined, 12, done], cardLimit: 200,
+    });
+    return null;
+  }
+  root = createRoot(document.createElement("div"));
+  count.mockResolvedValue({ count: 258 });
+  const render = (done: number) => act(async () => root!.render(
+    <QueryClientProvider client={queryClient}><Harness done={done} /></QueryClientProvider>,
+  ));
+  await render(200);
+  await vi.waitFor(() => expect(result.columnCounts).toEqual({ done: 258 }));
+  expect(count).toHaveBeenCalledTimes(1);
+  await render(199);
+  expect(result.columnCounts).toEqual({});
+  expect(result.cappedStatuses).toEqual([]);
+  expect(count).toHaveBeenCalledTimes(1);
+});
+
 it("does not present a server total as exact while the Updated filter narrows cards in the browser", async () => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 0 } } });

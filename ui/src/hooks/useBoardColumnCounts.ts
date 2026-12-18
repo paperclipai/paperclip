@@ -26,23 +26,27 @@ export function useBoardColumnCounts({
     || issueUpdatedTimeRange(viewState) !== null;
   const canCount = enabled && !!companyId && !hasClientOnlyFilters;
   const includesStatus = (status: IssueDisplayStatus) => viewState.statuses.length === 0 || viewState.statuses.includes(status);
+  // A full board already uses the list concurrency budget while cards load.
+  // Only request a total when the loaded cards can be a partial page.
+  const isCapped = (index: number) => suppliedPageIncomplete ?? (columnPageLengths[index] === cardLimit);
+  const needsCount = (status: IssueDisplayStatus, index: number) => canCount && includesStatus(status) && isCapped(index);
   const queries = useQueries({
-    queries: statuses.map((status) => ({
+    queries: statuses.map((status, index) => ({
       queryKey: [...queryKeys.issues.list(companyId ?? "__no-company__"), "board-column-count", filters, status],
       queryFn: ({ signal }: { signal: AbortSignal }) => issuesApi.count(companyId!, { ...filters, displayStatus: status }, { signal }),
-      enabled: canCount && includesStatus(status),
+      enabled: needsCount(status, index),
     })),
   });
   const columnCounts = Object.fromEntries(statuses.flatMap((status, index) => {
     if (!includesStatus(status)) return [[status, 0]];
     // A failed refetch keeps the last server total and reports the error; a missing total falls back to a lower bound.
     const count = queries[index]?.data?.count;
-    return canCount && count !== undefined ? [[status, count]] : [];
+    return canCount && isCapped(index) && count !== undefined ? [[status, count]] : [];
   })) as Partial<Record<IssueDisplayStatus, number>>;
   return {
     columnCounts,
     cappedStatuses: statuses.filter((status, index) =>
-      enabled && includesStatus(status) && (suppliedPageIncomplete ?? (columnPageLengths[index] === cardLimit))),
-    hasError: canCount && queries.some((query, index) => includesStatus(statuses[index]!) && query.isError),
+      enabled && includesStatus(status) && isCapped(index)),
+    hasError: queries.some((query, index) => needsCount(statuses[index]!, index) && query.isError),
   };
 }

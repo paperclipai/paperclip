@@ -117,6 +117,7 @@ The count applies the same company, visibility, creation, and search conditions 
 - The user filters accept `me` only with board authentication. Other callers get `403`.
 - `includeParticipatedTasks=true` requires board authentication, the same as List Issues.
 - `attention` is optional. When present, it must be `blocked`.
+- Counts share the issue list concurrency limit. Requests with `q` or `descendantOf` also consume the company search allowance for the caller. On `429`, wait for the number of seconds in `Retry-After` before retrying.
 - `limit`, `offset`, `ids`, `parentIds`, and `oneChildPerParent` are rejected with `400`.
 
 ## Get Issue
