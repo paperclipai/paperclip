@@ -631,7 +631,8 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     const receipt = row.storage;
     const paths = skillPackagePaths(row.companyId, row.id);
     const key = `${paths.manifest}:${receipt?.manifestSha256 ?? row.contentHash}`;
-    const map = version.packageFileMap;
+    // Repository installs consume the complete tree beneath .paperclip-repository.
+    const map = version.repositorySnapshotId ? null : version.packageFileMap;
     if (!receipt || receipt.totalBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES
       || receipt.archiveBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES
       || receipt.manifestBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES
@@ -930,7 +931,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
           if (restore && !existing.restorable && existing.storage?.manifestSha256 === packageSha256(skillPackageManifestBytes(manifest))) {
             await db.update(snapshots).set({ restore }).where(and(scope(companyId, existing.id), sql`${snapshots.restore} is null`));
           }
-          return { id: existing.id };
+          return { id: existing.id, durable: existing.storage?.durable === true };
         }
         // A stale claim (expired, or whose uploading process is proven dead/fenced/expired)
         // is replaced atomically; the DB trigger retains its exact keys in the deletion outbox.
@@ -991,7 +992,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
               .where(and(scope(companyId, existing.id), sql`${snapshots.upload}->>'token' = ${token}`)).returning({ id: snapshots.id });
           });
           if (!saved) throw conflict("Skill package upload ownership changed");
-          return { id: saved.id, verifiedManifest: manifest };
+          return { id: saved.id, verifiedManifest: manifest, durable: receipt.durable === true };
         } finally {
           await fs.rm(staging, { recursive: true, force: true });
         }
@@ -1000,7 +1001,9 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         throw error;
       });
     });
-    {
+    // An existing durable receipt needs no promotion. Rewriting it before
+    // locking the skill would invert the publisher's skill -> package order.
+    if (!prepared.durable) {
       const [retained] = await db.update(snapshots).set({ maintenanceAt: new Date(Date.now() + 24 * 60 * 60_000),
         ...(!restore ? { storage: sql`jsonb_set(${snapshots.storage}, '{durable}', 'true'::jsonb)` } : {}) })
         .where(and(scope(companyId, prepared.id), sql`${snapshots.storage} is not null`)).returning({ id: snapshots.id });

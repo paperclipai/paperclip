@@ -26,6 +26,7 @@ export type SkillContentPublication = {
 type Revision = {
   repositorySnapshotId?: string | null;
   repositorySkillPath?: string | null;
+  repositoryWrapper?: string | null;
   release?: { id: string; name: string; releasedAt: Date; check: (row: StoredSkillVersion) => void };
   updateCurrentVersion?: boolean;
 };
@@ -70,11 +71,10 @@ export function publicationAdapter(db: Db, packageDb: Db, storage: StorageServic
   async function prepareSnapshot(companyId: string, files: CompanySkillVersionFileInventoryEntry[], options: {
     packageSnapshotId?: string;
     packageFileMap?: PreparedSkillContent["packageFileMap"];
-    release?: { id: string };
     database?: Db | SkillContentTransaction;
   }): Promise<PreparedSkillContent> {
     if (!options.packageSnapshotId) {
-      if (options.release || !skillPackageStorageEnabled()) return { files, packageSnapshotId: null, packageFileMap: null };
+      if (!skillPackageStorageEnabled()) return { files, packageSnapshotId: null, packageFileMap: null };
       if (!options.database) return prepare(companyId, files);
       return withDedicatedDbConnection(packageDb, connection => prepare(companyId, files, undefined, skillPackageStore(connection, storage)));
     }
@@ -125,10 +125,12 @@ export function publicationAdapter(db: Db, packageDb: Db, storage: StorageServic
     const [version] = await tx.insert(companySkillVersions).values({
       companyId: skill.companyId, companySkillId: skill.id, revisionNumber: Number(counter!.next),
       label: options.label ?? null, packageSnapshotId: candidate.packageSnapshotId, packageFileMap: candidate.packageFileMap,
-      fileInventory: candidate.packageSnapshotId ? [] : candidate.files,
+      // Older servers validate bundled releases against the original inline inventory.
+      fileInventory: candidate.packageSnapshotId && !revision.release ? [] : candidate.files,
+      repositoryWrapper: revision.repositoryWrapper,
       repositorySnapshotId: revision.repositorySnapshotId, repositorySkillPath: revision.repositorySkillPath,
       releaseId: revision.release?.id, releaseName: revision.release?.name, releasedAt: revision.release?.releasedAt,
-      migrationAt: candidate.packageSnapshotId || revision.release ? null : new Date(),
+      migrationAt: candidate.packageSnapshotId && (!revision.repositorySnapshotId || revision.repositoryWrapper) ? null : new Date(),
       authorAgentId: actor?.type === "agent" ? actor.agentId : null,
       authorUserId: actor?.type === "user" ? actor.userId : null,
     }).returning();

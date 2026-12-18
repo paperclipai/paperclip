@@ -476,6 +476,7 @@ type CreateVersionOptions = {
   publication?: SkillContentPublication;
   repositorySnapshotId?: string;
   repositorySkillPath?: string;
+  repositoryWrapper?: string;
   packageSnapshotId?: string;
   packageFileMap?: SkillPackageFileMapping[] | null;
   fileInventory?: CompanySkillVersionFileInventoryEntry[];
@@ -2252,7 +2253,7 @@ function serializeVersionFileInventory(
 }
 
 function toCompanySkillVersion(row: CompanySkillVersionRow): CompanySkillVersion {
-  const { packageSnapshotId: _package, packageFileMap: _map, migrationAt: _migration, ...publicRow } = row;
+  const { packageSnapshotId: _package, packageFileMap: _map, migrationAt: _migration, repositoryWrapper: _wrapper, ...publicRow } = row;
   return {
     ...publicRow,
     label: row.label ?? null,
@@ -4729,11 +4730,17 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       return { ...toCompanySkillVersion(saved.version), fileInventory: inventory };
     }
     if (input.sourceVersionId) throw unprocessable("Only Paperclip-managed skills can restore a saved version.");
-    const fileInventory = serializeVersionFileInventory(
-      options.fileInventory ?? await collectVersionFileInventory(companyId, skill),
-    );
-    const previousVersion = options.fileInventory === undefined && skill.currentVersionId ? await readVersionMetadata(companyId, skill.id, skill.currentVersionId) : null;
-    const candidate = await publisher.prepareSnapshot(companyId, fileInventory, options);
+    const previousVersion = options.fileInventory === undefined && skill.currentVersionId
+      ? await readVersionMetadata(companyId, skill.id, skill.currentVersionId) : null;
+    // A checkpoint of an installed repository keeps the same authored view
+    // and archive. Only editable forks need a standalone portable copy.
+    const checkpoint = previousVersion?.repositorySnapshotId && previousVersion.repositoryWrapper
+      && previousVersion.packageSnapshotId === previousVersion.repositorySnapshotId ? previousVersion : null;
+    const fileInventory = serializeVersionFileInventory(checkpoint ? await packageReader.versionFiles(checkpoint)
+      : options.fileInventory ?? await collectVersionFileInventory(companyId, skill));
+    const candidate = await publisher.prepareSnapshot(companyId, fileInventory, checkpoint ? {
+      packageSnapshotId: checkpoint.repositorySnapshotId!, packageFileMap: checkpoint.packageFileMap,
+    } : options);
     const content = options.database ? publisherFor(options.database) : publisher;
     const release = options.release;
     const { version: versionRow } = await content.publish(skill, candidate, {}, actor, {
@@ -4743,6 +4750,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     }, {
       repositorySnapshotId: options.repositorySnapshotId ?? previousVersion?.repositorySnapshotId,
       repositorySkillPath: options.repositorySkillPath ?? previousVersion?.repositorySkillPath,
+      repositoryWrapper: options.repositoryWrapper ?? previousVersion?.repositoryWrapper,
       updateCurrentVersion: options.updateCurrentVersion,
       release: release && { ...release, check: existing =>
         assertBundledSkillReleaseInventory(release.id, bundledSkillReleaseInventoryHash(fileInventory), existing) },
@@ -5369,7 +5377,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       if (version) {
         file = await packageReader.readVersionFile(version, normalizedPath);
         if (!file && version.repositorySnapshotId && version.repositorySkillPath) {
-          file = (await runtimeVersionInventory(skill.companyId, toCompanySkillVersion(version))).find(file => file.path === normalizedPath);
+          file = await skillPackageRuntime(db).readFile(version, normalizedPath) ?? undefined;
         }
       }
       if (!file) throw notFound("Installed skill snapshot is missing a file.");
@@ -6837,12 +6845,11 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   }
 
   async function runtimeVersionInventory(companyId: string, version: CompanySkillVersionSummary) {
-    if (!version.repositorySnapshotId) {
-      const row = (await readVersionMetadata(companyId, version.companySkillId, version.id))!;
-      return packageReader.versionFiles(row);
-    }
-    if (!version.repositorySkillPath) throw unprocessable("Installed repository snapshot is unavailable.");
-    return repositorySkillProjection(await packageReader.files(companyId, version.repositorySnapshotId, true), version.repositorySkillPath);
+    const row = await readVersionMetadata(companyId, version.companySkillId, version.id);
+    if (!row) throw notFound("Skill version not found");
+    if (!row.repositorySnapshotId) return packageReader.versionFiles(row);
+    if (!row.repositorySkillPath) throw unprocessable("Installed repository snapshot is unavailable.");
+    return repositorySkillProjection(await packageReader.files(companyId, row.repositorySnapshotId, true), row.repositorySkillPath, row.repositoryWrapper);
   }
 
   async function materializeVersionSnapshot(companyId: string, skill: CompanySkill, version: StoredSkillVersion): Promise<string> {
@@ -7767,12 +7774,15 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     skill: CompanySkill,
     actor: SkillActor | null,
   ): Promise<CompanySkillVersion> {
+    const currentVersion = skill.currentVersionId ? await getVersion(companyId, skill.id, skill.currentVersionId) : null;
+    // A repository version's authored inventory intentionally differs from
+    // its portable runtime tree. The pinned repository already fixes both.
+    if (currentVersion?.repositorySnapshotId) return currentVersion;
     const currentSnapshot = serializeVersionFileInventory(await collectVersionFileInventory(companyId, skill));
     if (currentSnapshot.length === 0) {
       throw unprocessable("Cannot run a skill test for a skill with zero files.");
     }
 
-    const currentVersion = skill.currentVersionId ? await getVersion(companyId, skill.id, skill.currentVersionId) : null;
     if (!currentVersion || !versionInventorySnapshotEqual(currentVersion.fileInventory, currentSnapshot)) {
       return createVersion(companyId, skill.id, { label: "Auto version for test run" }, actor);
     }
