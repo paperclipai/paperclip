@@ -2830,4 +2830,32 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         .where(eq(heartbeatRuns.retryOfRunId, fCreateErr.run.id))).toEqual([]);
     }
   });
+
+  it("bounds oversized adapter stdout and stderr before persisting resultJson while passing full output to liveness", async () => {
+    const f = await fixture();
+    const hugeStdout = `prefix-${"x".repeat(50_000)}-tail`;
+    const hugeStderr = `err-${"y".repeat(20_000)}-tail`;
+    f.input.adapterResult = {
+      ...f.input.adapterResult,
+      summary: "Finished cleanly",
+      resultJson: {
+        stdout: hugeStdout,
+        stderr: hugeStderr,
+        finalResponse: { disposition: "final", text: "Answer stays intact" },
+      },
+    };
+    await f.completion.completeRun(f.input);
+    const completed = await read(f.run.id);
+    expect(completed.status).toBe("succeeded");
+    expect((completed.resultJson?.stdout as string).length).toBe(4_096);
+    expect((completed.resultJson?.stderr as string).length).toBe(4_096);
+    expect(completed.resultJson).toMatchObject({
+      summary: "Finished cleanly",
+      finalResponse: { disposition: "final", text: "Answer stays intact" },
+    });
+    expect(f.deps.classifyAndPersistRunLiveness).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id }),
+      expect.objectContaining({ stdout: hugeStdout, stderr: hugeStderr }),
+    );
+  });
 });
