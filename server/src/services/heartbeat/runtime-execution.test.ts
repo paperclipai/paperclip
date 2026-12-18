@@ -6,7 +6,7 @@ import { createNativeUsageDelivery } from "../native-runtime/native-usage-delive
 import { flushBudgetEvaluationWork } from "../budgets.js";
 import { NativeSessionCloseUnrecoverableError, type PrpEvent } from "../../vendor/paperclip-runner/index.js";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agents, budgetPolicies, companies, completionContracts, nativeRunResults, costEvents, agentWakeupRequests, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, issueRecoveryActions, issues, executionWorkspaces, nativeRunFinalizations, plugins, runUsageReceipts, statusDecisions, workspaceOperations, type Db } from "@paperclipai/db";
@@ -1028,4 +1028,40 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
       );
     },
   );
+
+  it("fails closed with codex_auth_required before entering executePaperclipNativeSession when plugin-task Codex auth.json is missing", async () => {
+    const { input } = await fixture(true);
+    const emptyHome = await mkdtemp(join(tmpdir(), "paperclip-codex-missing-auth-"));
+    try {
+      await mkdir(join(emptyHome, "provider"), { mode: 0o700 });
+      input.runtime.nativeExecution!.provider = { kind: "codex" } as never;
+      input.workspace.executionTarget = {
+        kind: "remote",
+        transport: "sandbox",
+        runnerTask: true,
+        remoteCwd: "/workspace",
+      } as never;
+      input.config.managedAiRuntime = {
+        identity: "grant-rev-1",
+        sessionIdentity: "account-1",
+        home: emptyHome,
+        config: { env: { OPENROUTER_API_KEY: "fixture-openrouter" } },
+        attribution: { provider: "openrouter", method: "api_key" },
+      } as never;
+      vi.mocked(executePaperclipNativeSession).mockClear();
+      const rejection = executeHeartbeatRuntime(db, input);
+      await expect(rejection).rejects.toMatchObject({
+        status: 422,
+        details: { code: "codex_auth_required" },
+      });
+      await rejection.catch((error: Error) => {
+        expect(error.message).not.toContain("/proc/self/fd");
+        expect(error.message).not.toContain(emptyHome);
+        expect(error.message).not.toContain("ENOENT");
+      });
+      expect(executePaperclipNativeSession).not.toHaveBeenCalled();
+    } finally {
+      await rm(emptyHome, { recursive: true, force: true });
+    }
+  });
 });
