@@ -14,6 +14,7 @@ permissions:
 jobs:
   ci:
     if: github.event.action != 'labeled' || github.event.label.name == 'profile-ci' || github.event.label.name == 'full-ci'
-    # Master requires CODEOWNERS review for .github/**, including this workflow.
-    # The AWS runner group permits pr-trusted.yml@refs/heads/master.
-    uses: paperclipai/paperclip/.github/workflows/pr-trusted.yml@master
+    # Soatrix: run this fork's own trusted CI from its master branch, so a PR
+    # cannot edit the checks it is judged by, and upstream workflow changes reach
+    # the fork only through a reviewed merge.
+    uses: Soatrix/paperclip/.github/workflows/pr-trusted.yml@master

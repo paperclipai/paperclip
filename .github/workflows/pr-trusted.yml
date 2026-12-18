@@ -24,8 +24,45 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  gate:
+  routing:
     uses: paperclipai/paperclip/.github/workflows/ci-routing.yml@master
+
+  # Soatrix: every job below reads the routing plan as an environment variable,
+  # and Linux caps one environment string at 128 KB. The plan lists every changed
+  # file, so a large PR (an upstream merge) would make each job fail to start with
+  # "Argument list too long". Above PLAN_LIMIT_BYTES this job publishes an empty
+  # plan instead, which every job treats as "run the full, unselected suite".
+  gate:
+    name: Guard CI plan size
+    needs: [routing]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      runner: ${{ needs.routing.outputs.runner }}
+      full_ci: ${{ needs.routing.outputs.full_ci }}
+      profile_ci: ${{ needs.routing.outputs.profile_ci }}
+      plan: ${{ steps.plan.outputs.plan }}
+    steps:
+      - name: Publish the plan, or an empty plan when it is too large
+        id: plan
+        shell: bash
+        env:
+          PLAN_LIMIT_BYTES: '65536'
+        # The plan is single-line JSON, so it can never end the quoted heredoc,
+        # and it reaches the script file rather than an environment string.
+        run: |
+          set -euo pipefail
+          plan="$(cat <<'SOATRIX_CI_PLAN_END'
+          ${{ needs.routing.outputs.plan }}
+          SOATRIX_CI_PLAN_END
+          )"
+          bytes="$(printf '%s' "$plan" | wc -c)"
+          if (( bytes > PLAN_LIMIT_BYTES )); then
+            echo "::notice title=CI plan::Plan is $bytes bytes (limit $PLAN_LIMIT_BYTES); running the full suite without file selection."
+            echo 'plan=' >> "$GITHUB_OUTPUT"
+          else
+            printf 'plan=%s\n' "$plan" >> "$GITHUB_OUTPUT"
+          fi
 
   test_selection:
     name: Select Vitest files
