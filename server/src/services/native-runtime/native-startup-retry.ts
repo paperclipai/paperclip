@@ -6,7 +6,7 @@ import { logger } from "../../middleware/logger.js";
 import { infrastructureRetryDelayMs, PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import { isProviderQuotaActionRequired, parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 import { ANTIGRAVITY_CLI_QUOTA_SCOPE } from "../antigravity-swarm-refusal.js";
-import { resolveRateLimitDeadline } from "./provider-rate-limit-deadline.js";
+import { rateLimitDefaultCooldownMs, resolveRateLimitDeadline } from "./provider-rate-limit-deadline.js";
 
 /** Categories that report an exhausted account or request allowance. */
 const PROVIDER_LIMIT_CATEGORIES = ["rate_limit", "quota_exhausted"];
@@ -25,7 +25,8 @@ function limitEvidence(failure: ProviderFailure | null, observedAt: Date, source
   // ACP harnesses report the reset only in the provider's own wording.
   const clockReset = Number.isFinite(retryAt) ? new Date(retryAt) : parseProviderQuotaClockReset(failure.message, observedAt);
   if (failure.category === "rate_limit") {
-    const deadline = resolveRateLimitDeadline(clockReset, observedAt, PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS);
+    // A per-minute gateway window clears in about a minute, not an hour.
+    const deadline = resolveRateLimitDeadline(clockReset, observedAt, rateLimitDefaultCooldownMs(failure.message, PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS));
     return { resetAt: deadline.resetAt.getTime(), resetReported: !deadline.estimated, category: failure.category, sourceRunId };
   }
   return clockReset

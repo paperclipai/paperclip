@@ -77,6 +77,20 @@ const NOISY_TOOLS = [
   toolResult("n3", GH_TEXT),
 ];
 
+// Tool output from a task whose own tests and fixtures name provider limits.
+const QUOTA_NOISY_TOOLS = [
+  toolUse("q1", "pnpm vitest run provider-limit"),
+  toolResult("q1", "✓ parks the run when Claude usage limit reached\n✓ weekly limit reached holds work\n✓ HTTP 429 Too Many Requests is transient"),
+  toolUse("q2", "grep -rn 'out of extra usage' src"),
+  toolResult("q2", "src/parse.ts: /out of extra usage|5-hour limit reached|rate_limit_error/"),
+];
+const syntheticError = (text: string, error: string): Event => ({
+  type: "assistant",
+  session_id: SESSION,
+  error,
+  message: { id: "msg_synthetic", model: "<synthetic>", content: [{ type: "text", text }] },
+});
+
 const LONG_TOOL_LINE = JSON.stringify(
   toolResult("t1", "HTTP 401 Unauthorized from internal service; please log in again. " + "x".repeat(400)),
 );
@@ -281,6 +295,54 @@ const cases: Case[] = [
     id: "T4",
     title: "usage limit, no noise (control)",
     stdout: jsonl(init, failure("Claude usage limit reached. Your limit will reset at 5pm.")),
+    exitCode: 1,
+    auth: false,
+    quota: true,
+    execute: { code: "provider_quota" },
+  },
+  {
+    id: "Q1",
+    title: "non-quota failure, quota and 429 words only in tool output",
+    stdout: jsonl(init, ...QUOTA_NOISY_TOOLS, failure("API Error: 500 Internal server error")),
+    exitCode: 1,
+    auth: false,
+    quota: false,
+    transient: false,
+    execute: { code: null },
+  },
+  {
+    id: "Q2",
+    title: "crash with no result, quota words only in tool output",
+    stdout: jsonl(init, ...QUOTA_NOISY_TOOLS),
+    exitCode: 1,
+    auth: false,
+    quota: false,
+    transient: false,
+    execute: { code: null },
+  },
+  {
+    id: "Q3",
+    title: "non-quota failure, quota words in assistant prose",
+    stdout: jsonl(init, assistantText("q3", "The test asserts the run is parked when Claude usage limit reached appears."), failure("API Error: 500 Internal server error")),
+    exitCode: 1,
+    auth: false,
+    quota: false,
+    execute: { code: null },
+  },
+  {
+    id: "Q4",
+    title: "genuine quota on a synthetic provider event, tool output noise too",
+    stdout: jsonl(init, ...QUOTA_NOISY_TOOLS, syntheticError("Claude AI usage limit reached · resets 5pm (UTC)", "rate_limit")),
+    exitCode: 1,
+    auth: false,
+    quota: true,
+    execute: { code: "provider_quota" },
+  },
+  {
+    id: "Q5",
+    title: "genuine quota on stderr, quota words also in tool output",
+    stdout: jsonl(init, ...QUOTA_NOISY_TOOLS),
+    stderr: "Error: Claude usage limit reached. Your limit will reset at 5pm.",
     exitCode: 1,
     auth: false,
     quota: true,
