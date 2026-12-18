@@ -18,7 +18,8 @@ import { useSidebar } from "@/context/SidebarContext";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { attentionSummaryQueryOptions, useAttentionCloseActions, useAttentionEveryoneAccess, useAttentionViewFeed, useClaimAttentionItem, useDismissAttentionReceipt } from "@/hooks/useAttentionViews";
-import { useNavigate, useSearchParams } from "@/lib/router";
+import { Link, useLocation, useNavigate, useSearchParams } from "@/lib/router";
+import { buildDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { queryKeys } from "@/lib/queryKeys";
 import { COORDINATOR_ASSIGNEE_PARAM, COORDINATOR_RECENT_DECISION_MS, DEFAULT_DECISION_HISTORY_SCOPE, coordinatorAssignee, coordinatorAssigneeNeedsEveryone, coordinatorAssigneeTarget, coordinatorAudienceKey, coordinatorCardDetail, coordinatorCardTitle, loadNeedsYouToolbar, needsYouToolbarStorageKey, openingCoordinatorAssignee, recentDecisionReceipts, saveNeedsYouToolbar, type CoordinatorAssignee, type NeedsYouGroup, type NeedsYouToolbar } from "@/lib/coordinator-attention";
 import { attentionDetailLine, isInlineResolvable } from "@/lib/attention";
@@ -47,7 +48,7 @@ import { CoordinatorDecisionReceipt as Receipt } from "./CoordinatorDecisionRece
 import { CoordinatorTaskMotion } from "./CoordinatorTaskCommitment";
 import { CoordinatorReviewPanel, needsYouArtifact, needsYouArtifactLabel, needsYouMentionedArtifact, type NeedsYouArtifact } from "./CoordinatorReviewPanel";
 import { BlockedTaskCardBody, RecoveryCardBody, ReviewTaskCardBody } from "./NeedsYouCardBodies";
-import { NEEDS_YOU_SECTIONS, NeedsYouPanelRow, needsYouSection, type NeedsYouSection } from "./NeedsYouCardKit";
+import { NEEDS_YOU_SECTIONS, NeedsYouAnchor, NeedsYouPanelRow, isPlainPrimaryClick, needsYouSection, type NeedsYouSection } from "./NeedsYouCardKit";
 import { NeedsYouAudience, NeedsYouReceiptCard, NeedsYouRequester, NeedsYouTaskLink, NeedsYouTypeLabel, needsYouTaskRef } from "./NeedsYouCardParts";
 import { CoordinatorNeedsYouSidePanel, needsYouReviewTab, needsYouReviewTabId, needsYouTabArtifact, type NeedsYouReviewPayload } from "./CoordinatorNeedsYouSidePanel";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -96,6 +97,7 @@ export function CoordinatorNeedsYou() {
   const { setBreadcrumbs } = useBreadcrumbs();
   const { openPanel, closePanel, panelVisible, setPanelVisible } = usePanel();
   const { isMobile } = useSidebar();
+  const location = useLocation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const deepLinkDecisionId = searchParams.get("decisionId");
@@ -134,15 +136,24 @@ export function CoordinatorNeedsYou() {
   const reducedMotion = useReducedMotion();
   const [query, setQuery] = useState("");
   const [waitingFilters, setWaitingFilters] = useState({ agentId: "", projectId: "" });
-  const changeFolder = (next: "needs" | "waiting" | "history") => {
+  const viewHref = useCallback((next: typeof view | null, person: string | null = null) => {
+    const params = new URLSearchParams(searchParams);
+    params.delete("folder");
+    if (next) params.set(ATTENTION_VIEW_PARAM, next); else params.delete(ATTENTION_VIEW_PARAM);
+    if (person) params.set(COORDINATOR_ASSIGNEE_PARAM, person); else params.delete(COORDINATOR_ASSIGNEE_PARAM);
+    const search = params.toString();
+    return search ? `${location.pathname}?${search}` : location.pathname;
+  }, [location.pathname, searchParams]);
+  const folderHref = useCallback((next: "needs" | "waiting" | "history") => {
+    const params = new URLSearchParams(searchParams);
+    params.delete(ATTENTION_VIEW_PARAM); params.delete(COORDINATOR_ASSIGNEE_PARAM);
+    if (next === "needs") params.delete("folder"); else params.set("folder", next);
+    const search = params.toString();
+    return search ? `${location.pathname}?${search}` : location.pathname;
+  }, [location.pathname, searchParams]);
+  const resetFolderSearch = () => {
     setQuery("");
     setWaitingFilters({ agentId: "", projectId: "" });
-    setSearchParams(current => {
-      const params = new URLSearchParams(current);
-      params.delete(ATTENTION_VIEW_PARAM); params.delete(COORDINATOR_ASSIGNEE_PARAM);
-      if (next === "needs") params.delete("folder"); else params.set("folder", next);
-      return params;
-    });
   };
   // Focus (PAP-770): documents a card asks about open as side-panel tabs, the
   // same chrome as task detail. Decision history is a main-pane view instead.
@@ -350,7 +361,6 @@ export function CoordinatorNeedsYou() {
     });
     if (assignee && assignee !== "me") setView("mine", null);
   };
-  const showHistory = () => changeFolder("history");
   // Cards whose artifact can open beside them: the + launcher lists these.
   const reviewable = useMemo(() => pendingItems.filter(item => !!needsYouArtifact(item)), [pendingItems]);
   const { openTab: openReviewTab, closeTab: closeReviewTab, selectTab: selectReviewTab, reorderTabs: reorderReviewTabs, resetTabs: resetReviewTabs } = reviewTabs;
@@ -379,8 +389,8 @@ export function CoordinatorNeedsYou() {
     openPanel(<CoordinatorNeedsYouSidePanel tabs={reviewTabs.tabs} activeTabId={reviewTabs.activeTabId} items={pendingItems} reviewable={reviewable}
       onSelectTab={selectReviewTab} onCloseTab={closeReviewTab} onReorderTabs={reorderReviewTabs} onOpenItem={item => showReview(item)}
       renderReview={(item, tab) => { const artifact = needsYouTabArtifact(item, tab.payload); return artifact ? <CoordinatorReviewPanel key={tab.id} companyId={selectedCompanyId} item={item} artifact={artifact}
-        agentMap={agentMap} currentUserId={userId} userLabelMap={userLabelMap} onOpenTask={navigate} onResolved={() => closeReviewTab(tab.id)} /> : null; }} />);
-  }, [reviewPanelOpen, reviewTabs.tabs, reviewTabs.activeTabId, pendingItems, reviewable, selectedCompanyId, isMobile, agentMap, userId, userLabelMap, navigate, openPanel, closePanel, selectReviewTab, closeReviewTab, reorderReviewTabs, showReview]);
+        agentMap={agentMap} currentUserId={userId} userLabelMap={userLabelMap} onResolved={() => closeReviewTab(tab.id)} /> : null; }} />);
+  }, [reviewPanelOpen, reviewTabs.tabs, reviewTabs.activeTabId, pendingItems, reviewable, selectedCompanyId, isMobile, agentMap, userId, userLabelMap, openPanel, closePanel, selectReviewTab, closeReviewTab, reorderReviewTabs, showReview]);
   useEffect(() => {
     const next = recentItems.reduce((earliest, item) => Math.min(earliest, Date.parse(item.resolvedAt) + COORDINATOR_RECENT_DECISION_MS), Infinity);
     if (!Number.isFinite(next)) return;
@@ -409,8 +419,8 @@ export function CoordinatorNeedsYou() {
     const joinRequest = item.sourceKind === "join_request" && isInlineResolvable(item);
     const taskRef = needsYouTaskRef(item);
     // null when there is no task, so the footer keeps its actions on the right (UI4).
-    const taskLink = taskRef?.href ? <NeedsYouTaskLink task={taskRef} onOpen={navigate} /> : null;
-    const strictMaskTaskLink = taskRef?.href ? <NeedsYouTaskLink task={taskRef} insideStrictMask onOpen={navigate} /> : null;
+    const taskLink = taskRef?.href ? <NeedsYouTaskLink task={taskRef} /> : null;
+    const strictMaskTaskLink = taskRef?.href ? <NeedsYouTaskLink task={taskRef} insideStrictMask /> : null;
     const id = `${item.sourceKind}:${item.subject.id}`;
     const receipt = settlingIds.has(id) ? recentItems.find(entry => entry.id === id) : undefined;
     const phase = !receipt ? "pending" : ["cancelled", "expired"].includes(receipt.outcome) ? "closed" : "resolved";
@@ -422,12 +432,19 @@ export function CoordinatorNeedsYou() {
     const activeTab = panelOpen ? reviewTabs.tabs.find(tab => tab.id === reviewTabs.activeTabId) : undefined;
     const reviewing = !!activeTab && activeTab.payload.itemId === item.id;
     const reviewingOwn = !!artifact && panelOpen && reviewTabs.activeTabId === needsYouReviewTabId(item);
+    const artifactPrefix = (taskRef?.href ?? item.subject.href ?? "").match(/^\/[^/]+/)?.[0] ?? "";
+    const artifactHref = !artifact || artifact.kind === "approval" ? undefined
+      : artifact.kind === "document"
+        ? `${taskRef?.href ?? `${artifactPrefix}/issues/${artifact.requestIssueId ?? artifact.issueId}`}${buildDocumentAnnotationHash(artifact.documentTarget ?? { documentKey: artifact.key, threadId: null, commentId: null })}`
+        : taskRef?.href ?? item.subject.href ?? undefined;
     // The artifact opens beside the card from the first row of its context panel (IA5).
     const artifactRow = artifact && artifact.kind !== "approval" ? <NeedsYouPanelRow
       icon={artifact.kind === "images" ? <ImageIcon /> : <FileText />}
       title={artifact.kind === "document" && !artifact.title ? (artifact.key === "plan" ? "Plan" : documentKeyLabel(artifact.key)) : needsYouArtifactLabel(artifact)}
       meta={isMobile ? (reviewingOwn ? "Showing details" : "View details") : (reviewingOwn ? "Open in sidebar · Showing" : "Open in sidebar")}
       label={isMobile ? `${reviewingOwn ? "Close" : "Open"} ${needsYouArtifactLabel(artifact)}` : `${reviewingOwn ? "Close" : "Open"} ${needsYouArtifactLabel(artifact)} in the sidebar`}
+      href={artifactHref}
+      data-artifact-row=""
       onOpen={() => reviewingOwn ? closeReviewTab(needsYouReviewTabId(item)) : showReview(item)} /> : null;
     // A plan, document, approval or attachment the card links to opens as a
     // side-panel tab beside the card, not a page change (PAP-775, IA5).
@@ -435,7 +452,8 @@ export function CoordinatorNeedsYou() {
     const openMentionedDocument = (event: ReactMouseEvent) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
       const link = (event.target as HTMLElement).closest<HTMLAnchorElement>("a[href]");
-      const mentioned = link ? needsYouMentionedArtifact(link.getAttribute("href")!, link.textContent) : null;
+      if (!link || link.hasAttribute("data-artifact-row")) return;
+      const mentioned = needsYouMentionedArtifact(link.getAttribute("href")!, link.textContent);
       if (!mentioned) return;
       event.preventDefault();
       showReview(item, mentioned);
@@ -470,7 +488,7 @@ export function CoordinatorNeedsYou() {
     return <motion.div id={item.sourceKind === "decision" ? `coordinator-decision-${item.subject.id}` : undefined} tabIndex={item.sourceKind === "decision" ? -1 : undefined} layout={reducedMotion ? false : "position"} layoutId={reducedMotion ? undefined : id} transition={{ duration }} key={id}>
     <CoordinatorTaskMotion eventId={`decision:${selectedCompanyId}:${userId}:${id}`} phase={phase} createdAt={item.activityAt} className="coordinator-decision-motion"
       onSettled={() => setSettling(current => current.filter(entry => `${entry.sourceKind}:${entry.subject.id}` !== id))}>
-    {receipt ? <Receipt item={receipt} onOpen={navigate} userLabelMap={userLabelMap} /> : <article onClickCapture={openMentionedDocument}
+    {receipt ? <Receipt item={receipt} userLabelMap={userLabelMap} /> : <article onClickCapture={openMentionedDocument}
       className="coordinator-decision-card space-y-3"
       data-attention-card={item.id} data-card-type={type} data-card-kind={needsYouSection(item) === "problems" ? "problem" : "decision"} data-reviewing={reviewing || undefined}>
       <div className={cn("flex", isMobile ? "flex-col" : "flex-wrap items-center justify-between gap-3")}>
@@ -483,15 +501,15 @@ export function CoordinatorNeedsYou() {
         onResolved(item);
       }} />
         : decision ? <DecisionResolver companyId={selectedCompanyId!} decisionId={item.subject.id} originIssue={item.relatedIssue} agentMap={agentMap} leading={strictMaskTaskLink} onResolved={() => onResolved(item)} />
-        : stalledReview ? <><div className="space-y-1.5"><h2>Choose how this task continues</h2><p className="text-sm text-muted-foreground">This task is still in review with no active reviewer or continuation. Return it to work, request changes, or mark the task done.</p></div><BlockedTaskCardBody item={item} companyId={selectedCompanyId!} agentMap={agentMap} userLabelMap={userLabelMap} leading={taskLink} footerContext={footerContext} onOpen={navigate} onResolved={refetchAll} /></>
+        : stalledReview ? <><div className="space-y-1.5"><h2>Choose how this task continues</h2><p className="text-sm text-muted-foreground">This task is still in review with no active reviewer or continuation. Return it to work, request changes, or mark the task done.</p></div><BlockedTaskCardBody item={item} companyId={selectedCompanyId!} agentMap={agentMap} userLabelMap={userLabelMap} leading={taskLink} footerContext={footerContext} onResolved={refetchAll} /></>
         : failedRun ? <>{heading}<FailedRunActions item={item} companyId={selectedCompanyId!} leading={taskLink} footerContext={footerContext} presentation="card" onResolved={refetchAll} /></>
         : budget ? <>{heading}<BudgetAlertActions item={item} companyId={selectedCompanyId!} leading={taskLink} footerContext={footerContext} presentation="card" onResolved={refetchAll} /></>
         : approval ? <>{heading}<ApprovalResolver item={item} companyId={selectedCompanyId!} toggle={taskLink} footerContext={footerContext} presentation="card" onViewDetails={() => showReview(item)} shareDraft onResolved={() => onResolved(item)} /></>
         : joinRequest ? <>{heading}<JoinRequestResolver item={item} companyId={selectedCompanyId!} toggle={taskLink} presentation="card" onResolved={() => onResolved(item)} /></>
-        : type === "review_task" ? <>{heading}<ReviewTaskCardBody item={item} companyId={selectedCompanyId!} agentMap={agentMap} userLabelMap={userLabelMap} leading={taskLink} footerContext={footerContext} onOpen={navigate} onResolved={refetchAll} /></>
-        : type === "blocked_task" ? <>{heading}<BlockedTaskCardBody item={item} companyId={selectedCompanyId!} agentMap={agentMap} userLabelMap={userLabelMap} leading={taskLink} footerContext={footerContext} onOpen={navigate} onResolved={refetchAll} /></>
-        : type === "recovery" ? <>{heading}<RecoveryCardBody item={item} companyId={selectedCompanyId!} leading={taskLink} footerContext={footerContext} onOpen={navigate} onResolved={refetchAll} /></>
-        : <>{heading}{footerContext}<DecisionCardFooter leading={taskLink}><Button disabled={!item.subject.href} onClick={() => { if (item.subject.href) navigate(item.subject.href); }}>{openLabel(item)}<ArrowUpRight className="size-4" /></Button></DecisionCardFooter></>}
+        : type === "review_task" ? <>{heading}<ReviewTaskCardBody item={item} companyId={selectedCompanyId!} agentMap={agentMap} userLabelMap={userLabelMap} leading={taskLink} footerContext={footerContext} onResolved={refetchAll} /></>
+        : type === "blocked_task" ? <>{heading}<BlockedTaskCardBody item={item} companyId={selectedCompanyId!} agentMap={agentMap} userLabelMap={userLabelMap} leading={taskLink} footerContext={footerContext} onResolved={refetchAll} /></>
+        : type === "recovery" ? <>{heading}<RecoveryCardBody item={item} companyId={selectedCompanyId!} leading={taskLink} footerContext={footerContext} onResolved={refetchAll} /></>
+        : <>{heading}{footerContext}<DecisionCardFooter leading={taskLink}>{item.subject.href ? <Button asChild><NeedsYouAnchor href={item.subject.href}>{openLabel(item)}<ArrowUpRight className="size-4" /></NeedsYouAnchor></Button> : <Button disabled>{openLabel(item)}<ArrowUpRight className="size-4" /></Button>}</DecisionCardFooter></>}
       </AttentionForOtherGate>
     </article>}
     </CoordinatorTaskMotion>
@@ -505,12 +523,13 @@ export function CoordinatorNeedsYou() {
   const folders = <div className="space-y-2" data-inbox-folders>
     <nav className="flex gap-1" aria-label="Inbox views">{inboxFolders.map(({ value, label }) => {
       const selected = value === activeFolder?.value;
-      return <Button key={value} size="sm" variant={selected ? "secondary" : "ghost"} aria-current={selected ? "page" : undefined}
-        onClick={() => changeFolder(value)}>
-        {label}
-        {value === "waiting" && waitingCount
-          ? uiRefresh ? <Badge variant="secondary">{waitingCount}</Badge> : ` · ${waitingCount}`
-          : null}
+      return <Button key={value} asChild size="sm" variant={selected ? "secondary" : "ghost"}>
+        <Link to={folderHref(value)} aria-current={selected ? "page" : undefined} onClick={(event) => { if (isPlainPrimaryClick(event)) resetFolderSearch(); }}>
+          {label}
+          {value === "waiting" && waitingCount
+            ? uiRefresh ? <Badge variant="secondary">{waitingCount}</Badge> : ` · ${waitingCount}`
+            : null}
+        </Link>
       </Button>;
     })}</nav>
     {activeFolder?.description && <p className="text-sm text-muted-foreground">{activeFolder.description}</p>}
@@ -519,7 +538,7 @@ export function CoordinatorNeedsYou() {
   if (historyOpen) return <section className="coordinator-needs-you w-full space-y-6" aria-label="Decision history" data-coordinator-decision-history>
     <DecisionHistoryPanel companyId={selectedCompanyId} agents={agentQuery.data ?? []} userLabelMap={userLabelMap} onReadyChange={handleHistoryReadyChange} afterControls={<>
       {folders}
-      {receipts.length > 0 && <section className="space-y-3"><h2>Updates</h2>{receipts.map(entry => <NeedsYouReceiptCard key={entry.id} receipt={entry} userLabelMap={userLabelMap} onOpen={navigate}
+      {receipts.length > 0 && <section className="space-y-3"><h2>Updates</h2>{receipts.map(entry => <NeedsYouReceiptCard key={entry.id} receipt={entry} userLabelMap={userLabelMap}
           onDismiss={receiptActions.dismiss} dismissing={receiptActions.dismissingId === entry.id} />)}</section>}
       <h1 className="text-2xl font-medium">Decision history</h1>
     </>} />
@@ -543,7 +562,7 @@ export function CoordinatorNeedsYou() {
     : null;
 
   return <LayoutGroup id="coordinator-decisions"><section className="coordinator-needs-you w-full space-y-6" aria-label="Inbox">
-    {archivedView ? <div className="flex items-center gap-2"><Button variant="ghost" size="icon-sm" aria-label="Back to Needs You" onClick={() => setView(null)}><ArrowLeft className="size-4" /></Button><h1 className="text-2xl font-medium">Archived</h1></div> : null}
+    {archivedView ? <div className="flex items-center gap-2"><Button asChild variant="ghost" size="icon-sm"><Link to={viewHref(null)} replace aria-label="Back to Needs You"><ArrowLeft className="size-4" /></Link></Button><h1 className="text-2xl font-medium">Archived</h1></div> : null}
     <div data-canonical-toolbar="inbox" className="design-page-toolbar" role="toolbar" aria-label="Decisions controls">
       <ToolbarSearch query={query} onQueryChange={setQuery} label="Search decisions" placeholder="Search…" />
       <div className="design-toolbar-actions">
@@ -569,8 +588,8 @@ export function CoordinatorNeedsYou() {
           <DropdownMenuTrigger asChild><Button variant="ghost" size="sm" data-attention-view-menu>View<ChevronDown className="size-4" /></Button></DropdownMenuTrigger>
           <DropdownMenuContent align="end" collisionPadding={8} className="w-(--sz-260px)">
             <DropdownMenuLabel>View</DropdownMenuLabel>
-            <DropdownMenuItem onSelect={() => setView("archived")}>Archived{viewCounts.archived ? ` · ${viewCounts.archived}` : ""}</DropdownMenuItem>
-            <DropdownMenuItem onSelect={showHistory}>Decision history</DropdownMenuItem>
+            <DropdownMenuItem asChild><Link to={viewHref("archived")} replace>Archived{viewCounts.archived ? ` · ${viewCounts.archived}` : ""}</Link></DropdownMenuItem>
+            <DropdownMenuItem asChild><Link to={folderHref("history")} onClick={(event) => { if (isPlainPrimaryClick(event)) resetFolderSearch(); }}>Decision history</Link></DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
