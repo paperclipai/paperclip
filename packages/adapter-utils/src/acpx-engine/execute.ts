@@ -3103,6 +3103,8 @@ class HandshakeAbandonmentFence {
  * orders, every later read still reports it, so a loss that happened before
  * this call started polling is still caught on the first tick.
  */
+const PREPARE_ABANDONED = Symbol("acpx_prepare_abandoned");
+
 function guardEnsureSession(params: {
   prepare?: (isAbandoned: () => boolean) => Promise<void>;
   call: () => Promise<AcpRuntimeHandle>;
@@ -3113,8 +3115,10 @@ function guardEnsureSession(params: {
 }): Promise<AcpRuntimeHandle> {
   let outcome: "pending" | "session" | "guard" = "pending";
   const isAbandoned = () => outcome === "guard";
-  const sessionPromise: Promise<AcpRuntimeHandle | null> = params.prepare
-    ? params.prepare(isAbandoned).then(() => (isAbandoned() ? null : params.call()))
+  const sessionPromise: Promise<AcpRuntimeHandle | typeof PREPARE_ABANDONED> = params.prepare
+    ? params.prepare(isAbandoned).then<AcpRuntimeHandle | typeof PREPARE_ABANDONED>(() =>
+        isAbandoned() ? PREPARE_ABANDONED : params.call(),
+      )
     : params.call();
 
   // Attached the moment the promise exists. A guard-won race still leaves
@@ -3122,7 +3126,7 @@ function guardEnsureSession(params: {
   // raise an unhandled rejection.
   sessionPromise.then(
     (handle) => {
-      if (outcome !== "guard" || !handle) return;
+      if (outcome !== "guard" || handle === PREPARE_ABANDONED) return;
       if (params.fence.isSealed) {
         params.onLateHandleAfterSeal(handle);
       } else {
@@ -3155,7 +3159,7 @@ function guardEnsureSession(params: {
     }, ACPX_HANDSHAKE_TRANSPORT_POLL_MS);
     sessionPromise.then(
       (handle) => {
-        if (settled || !handle) return;
+        if (settled || handle === PREPARE_ABANDONED) return;
         settled = true;
         outcome = "session";
         clearTimeout(timer);
