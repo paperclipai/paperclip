@@ -817,6 +817,10 @@ describeAttentionEmbeddedPostgres("attention review_liveness and failed_runs que
     const sharedSql = queries[sharedIdx]!;
     expect(sharedSql).toContain("_shared_undelivered_tool_deliveries as materialized");
     expect(sharedSql).toContain("_shared_delivered_tool_request_ids as materialized");
+    expect(sharedSql).toContain("= 'harness_liveness_escalation'");
+    expect(sharedSql).toContain("= 'stranded_issue_recovery'");
+    expect(sharedSql).not.toContain("IN ('harness_liveness_escalation', 'stranded_issue_recovery')");
+    expect(sharedSql).toContain("agent_wakeup_requests.run_id is not null");
 
     const consolidatedIdx = queries.findIndex(
       (q) => q.includes("_bundle") && q.includes("_undelivered_tool_deliveries as materialized"),
@@ -874,6 +878,10 @@ describeAttentionEmbeddedPostgres("attention review_liveness and failed_runs que
       }
     };
 
+    assertZeroExecutionsInSubplanForCte(sharedNodes, "_shared_live_runs", [
+      "agent_wakeup_requests",
+      "tool_action_requests",
+    ]);
     assertZeroExecutionsInSubplanForCte(sharedNodes, "_shared_undelivered_tool_deliveries", [
       "tool_action_requests",
       "issue_thread_interactions",
