@@ -328,7 +328,7 @@ function sameFileIdentity(left: Stats, right: Stats): boolean {
  */
 function remoteReadFailure(error: unknown, contentRef: string): Error {
   if (error instanceof Error && /^paperclip_runner_file_handoff_[a-z_]+(?::|$)/u.test(error.message)) return error;
-  if (contentRef.split("/").some(segment => segment.startsWith("."))) {
+  if (contentRef.split("/").some(segment => segment.startsWith(".") && segment !== "." && segment !== "..")) {
     return new Error("paperclip_runner_file_handoff_hidden_path_unreadable: The execution host could not read this file. Its path includes a hidden directory or file name starting with '.'. Copy the file to a visible workspace directory, for example deliverables/, and retry with that contentRef.", { cause: error });
   }
   return new Error("paperclip_runner_file_handoff_remote_read_failed: The execution host could not read this file. Check that contentRef names an existing regular file in the task workspace, then retry.", { cause: error });

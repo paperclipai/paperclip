@@ -1674,18 +1674,24 @@ export class PaperclipRunnerToolAuthority {
     };
     const bytes = await this.#readArtifactObject(await authorize());
     if (bytes.length !== input.byteSize || createHash("sha256").update(bytes).digest("hex") !== input.sha256) throw badRequest("Artifact content does not match its saved identity");
-    await authorize();
-    // The installer's opening check would repeat the check just made: only
-    // the local audit insert separates them. Later checks follow host I/O.
+    const details = { artifactId: input.artifactId, destination: input.destination, byteSize: input.byteSize, sha256: input.sha256 };
+    const audit = async (outcome: string) => { await logActivity(this.db, { companyId: this.binding.companyId, actorType: "agent", actorId: this.binding.agentId, runId: this.binding.runId,
+      action: "runner.artifact_install", entityType: "issue", entityId: this.binding.issueId, details: { ...details, outcome } }); };
+    await audit("started");
+    // This check follows the storage read and the audit insert and is the
+    // last one before the installer's first host write, so the installer's
+    // opening check reuses it. Later checks follow host I/O.
+    try {
+      await authorize();
+    } catch (error) {
+      await audit("refused").catch(() => undefined);
+      throw error;
+    }
     let verified = true;
     const installAuthorize = async () => {
       if (verified) { verified = false; return; }
       await authorize();
     };
-    const details = { artifactId: input.artifactId, destination: input.destination, byteSize: input.byteSize, sha256: input.sha256 };
-    const audit = async (outcome: string) => { await logActivity(this.db, { companyId: this.binding.companyId, actorType: "agent", actorId: this.binding.agentId, runId: this.binding.runId,
-      action: "runner.artifact_install", entityType: "issue", entityId: this.binding.issueId, details: { ...details, outcome } }); };
-    await audit("started");
     try {
       const install = this.binding.executionTargetKind === "remote" ? this.binding.installRemoteArtifact! : createArtifactInstaller(this.binding.workspaceRoot!);
       // Installers end with an authority check after their last host write.

@@ -22,6 +22,9 @@ describe("remote deliverable reads", () => {
   it("gives other host read failures a stable code and keeps coded failures", async () => {
     await expect(readVerifiedWorkspaceFile(binding(async () => { throw new Error("provider said no"); }), request("screenshots/shot.png")))
       .rejects.toThrow(/^paperclip_runner_file_handoff_remote_read_failed:/);
+    // "." is the current directory, not a hidden name.
+    await expect(readVerifiedWorkspaceFile(binding(async () => { throw new Error("provider said no"); }), request("./screenshots/shot.png")))
+      .rejects.toThrow(/^paperclip_runner_file_handoff_remote_read_failed:/);
     const missing = new Error("paperclip_runner_file_handoff_workspace_file_missing: Create or copy the file");
     await expect(readVerifiedWorkspaceFile(binding(async () => { throw missing; }), request(".hidden/shot.png"))).rejects.toBe(missing);
   });

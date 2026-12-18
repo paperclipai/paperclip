@@ -69,7 +69,7 @@ describe("runner tool query budget", () => {
     expect(queries.filter(query => RUN_BIND.test(query))).toHaveLength(1);
   });
 
-  it("searches skills with one visibility read when the actor is unchanged", async () => {
+  it("searches skills with one source read per visibility check", async () => {
     const { f, execute } = await measuredAuthority();
     const [boundSource] = await server.db.insert(companySkillSources).values({ companyId: f.companyId, repositoryUrl: "https://example.invalid/b",
       fullName: "fixture/bound", trackingRef: "main", accessScope: "projects" }).returning();
@@ -84,10 +84,12 @@ describe("runner tool query budget", () => {
     ]);
     const { result, queries } = await execute("search_skills", { query: "helper" });
     expect(result.skills.map((skill: { key: string }) => skill.key).sort()).toEqual(["fixture/bound-helper", "fixture/open-helper"]);
-    // The run is rechecked after the read; the same actor's visibility is not recomputed.
+    // Visibility is checked before and after the read. Each check reads the
+    // sources with their bound projects in one query.
     expect(queries.filter(query => RUN_BIND.test(query))).toHaveLength(2);
-    expect(queries.filter(query => /^select .* from "company_skills"/s.test(query))).toHaveLength(1);
-    expect(queries.filter(query => /^select .* from "company_skill_sources"/s.test(query))).toHaveLength(1);
+    expect(queries.filter(query => /^select .* from "company_skills"/s.test(query))).toHaveLength(2);
+    expect(queries.filter(query => /^select .* from "company_skill_sources"/s.test(query))).toHaveLength(2);
+    expect(queries.filter(query => /^select .* from "project_skill_sources" where/s.test(query))).toHaveLength(0);
   });
 
   it("downloads an artifact with four authority checks and two host commands", async () => {
@@ -104,7 +106,13 @@ describe("runner tool query budget", () => {
     expect(result).toMatchObject({ outcome: "completed", artifactId: f.artifactId });
     expect(phases).toEqual(["prepare", "commit"]);
     // Before the storage read, after it, and after each host command.
-    expect(queries.filter(query => RUN_BIND.test(query))).toHaveLength(4);
+    const binds = queries.flatMap((query, index) => RUN_BIND.test(query) ? [index] : []);
+    expect(binds).toHaveLength(4);
+    // The check the installer reuses follows the "started" audit insert, so
+    // no wait separates it from the installer's first host write.
+    const startedAudit = queries.findIndex(query => /^insert into "activity_log"/.test(query));
+    expect(startedAudit).toBeGreaterThan(binds[0]!);
+    expect(startedAudit).toBeLessThan(binds[1]!);
   });
 
   it("binds once for get_identity", async () => {
