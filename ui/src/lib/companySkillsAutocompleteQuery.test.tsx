@@ -7,7 +7,7 @@ import { queryKeys } from "@/lib/queryKeys";
 
 const apiGetMock = vi.hoisted(() => vi.fn());
 
-vi.mock("./client", () => ({
+vi.mock("@/api/client", () => ({
   api: {
     get: apiGetMock,
   },
@@ -16,7 +16,7 @@ vi.mock("./client", () => ({
 import {
   COMPANY_SKILLS_AUTOCOMPLETE_STALE_TIME_MS,
   companySkillsAutocompleteQueryOptions,
-} from "./companySkills";
+} from "./companySkillsAutocompleteQuery";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

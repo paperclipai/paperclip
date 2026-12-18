@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { buildRoutineMentionHref, buildSkillMentionHref } from "@paperclipai/shared";
-import { companySkillsAutocompleteQueryOptions } from "../api/companySkills";
+import { companySkillsAutocompleteQueryOptions } from "../lib/companySkillsAutocompleteQuery";
 import { routinesApi } from "../api/routines";
 import { useCompany } from "./CompanyContext";
 

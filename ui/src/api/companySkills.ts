@@ -43,17 +43,6 @@ import type {
 } from "@paperclipai/shared";
 import { api, type RequestOptions } from "./client";
 import { ApiError } from "./api-error";
-import { queryKeys } from "../lib/queryKeys";
-
-export interface CompanySkillAutocompleteItem {
-  id: string;
-  key: string;
-  name: string;
-  slug: string;
-  description: string | null;
-}
-
-export const COMPANY_SKILLS_AUTOCOMPLETE_STALE_TIME_MS = 5 * 60_000;
 
 const SKILL_FILE_LINK_CODES = ["skill_file_outside_project", "skill_file_is_link"];
 
@@ -87,10 +76,6 @@ export const companySkillsApi = {
       Object.keys(requestOptions).length > 0 ? requestOptions : undefined,
     );
   },
-  listAutocomplete: (companyId: string) =>
-    api.get<CompanySkillAutocompleteItem[]>(
-      `/companies/${encodeURIComponent(companyId)}/skills?view=autocomplete`,
-    ),
   categories: (companyId: string) =>
     api.get<CompanySkillCategoryCount[]>(`/companies/${encodeURIComponent(companyId)}/skills/categories`),
   detail: (companyId: string, skillId: string, options?: RequestOptions) =>
@@ -291,20 +276,3 @@ export const companySkillsApi = {
       payload,
     ),
 };
-
-export function companySkillsAutocompleteQueryOptions(companyId: string | null | undefined) {
-  return {
-    queryKey: companyId
-      ? ([...queryKeys.companySkills.list(companyId), "autocomplete"] as const)
-      : (["company-skills", "__none__", "autocomplete"] as const),
-    queryFn: () => {
-      if (!companyId) {
-        throw new Error("companyId required");
-      }
-      return companySkillsApi.listAutocomplete(companyId);
-    },
-    enabled: Boolean(companyId),
-    staleTime: COMPANY_SKILLS_AUTOCOMPLETE_STALE_TIME_MS,
-    refetchOnWindowFocus: false as const,
-  };
-}

@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Loader2, Package } from "lucide-react";
-import { companySkillsApi, companySkillsAutocompleteQueryOptions } from "@/api/companySkills";
+import { companySkillsApi } from "@/api/companySkills";
+import { companySkillsAutocompleteQueryOptions } from "@/lib/companySkillsAutocompleteQuery";
 import { mcpSkillsApi } from "@/api/mcpSkills";
 import { Button } from "@/components/ui/button";
 import { describeError } from "@/api/errors";
