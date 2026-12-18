@@ -559,31 +559,29 @@ export async function loadScopedActivityFacts(
   inWindowPairs: Array<{ runId: string | null; issueId: string }>;
   ownershipLogs: ScopedOwnershipLogRow[];
 }> {
-  const scopedActivity = db.$with("scoped_activity").as(
-    db
-      .select({
-        companyId: activityLog.companyId,
-        entityId: activityLog.entityId,
-        runId: activityLog.runId,
-        actorType: activityLog.actorType,
-        actorId: activityLog.actorId,
-        action: activityLog.action,
-        details: activityLog.details,
-        createdAt: activityLog.createdAt,
-      })
-      .from(activityLog)
-      .where(
-        and(
-          eq(activityLog.companyId, companyId),
-          eq(activityLog.entityType, "issue"),
-          inArray(activityLog.entityId, readableIssueIds),
-          gte(activityLog.createdAt, from),
-          lte(activityLog.createdAt, to),
-          or(isNotNull(activityLog.runId), ownershipActivityActionCondition()),
-        ),
+  const scopedActivitySelect = db
+    .select({
+      companyId: activityLog.companyId,
+      entityId: activityLog.entityId,
+      runId: activityLog.runId,
+      actorType: activityLog.actorType,
+      actorId: activityLog.actorId,
+      action: activityLog.action,
+      details: activityLog.details,
+      createdAt: activityLog.createdAt,
+    })
+    .from(activityLog)
+    .where(
+      and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.entityType, "issue"),
+        inArray(activityLog.entityId, readableIssueIds),
+        gte(activityLog.createdAt, from),
+        lte(activityLog.createdAt, to),
+        or(isNotNull(activityLog.runId), ownershipActivityActionCondition()),
       ),
-  );
-
+    );
+  const scopedActivity = db.$with("scoped_activity").as(scopedActivitySelect);
   const ownership = timelineOwnershipProjection(scopedActivity);
   const facts = unionAll(
     db
@@ -627,29 +625,44 @@ export async function loadScopedActivityFacts(
       })
       .from(scopedActivity)
       .where(ownershipActivityActionCondition(scopedActivity.action)),
-  ).as("scoped_activity_facts");
-
-  const rows = await db.with(scopedActivity).select().from(facts);
+  );
+  const rows = await db.execute<{
+    row_kind: string;
+    entity_id: string;
+    run_id: string | null;
+    actor_type: string | null;
+    actor_id: string | null;
+    action: string | null;
+    creation_recorded: boolean | null;
+    creation_parent_id: string | null;
+    creation_agent_id: string | null;
+    creation_user_id: string | null;
+    assignment_cleared: boolean | null;
+    assignment_recorded: boolean | null;
+    assignment_agent_id: string | null;
+    assignment_user_id: string | null;
+    created_at: Date | string | null;
+  }>(sql`with "scoped_activity" as materialized (${scopedActivitySelect}) ${facts}`);
   const inWindowPairs: Array<{ runId: string | null; issueId: string }> = [];
   const ownershipLogs: ScopedOwnershipLogRow[] = [];
   for (const row of rows) {
-    if (row.rowKind === "pair") {
-      inWindowPairs.push({ runId: row.runId, issueId: row.issueId });
-    } else if (row.actorType !== null && row.actorId !== null && row.action !== null && row.createdAt !== null) {
+    if (row.row_kind === "pair") {
+      inWindowPairs.push({ runId: row.run_id, issueId: row.entity_id });
+    } else if (row.actor_type !== null && row.actor_id !== null && row.action !== null && row.created_at !== null) {
       ownershipLogs.push({
-        issueId: row.issueId,
-        actorType: row.actorType,
-        actorId: row.actorId,
+        issueId: row.entity_id,
+        actorType: row.actor_type,
+        actorId: row.actor_id,
         action: row.action,
-        creationRecorded: Boolean(row.creationRecorded),
-        creationParentId: row.creationParentId,
-        creationAgentId: row.creationAgentId,
-        creationUserId: row.creationUserId,
-        assignmentCleared: Boolean(row.assignmentCleared),
-        assignmentRecorded: Boolean(row.assignmentRecorded),
-        assignmentAgentId: row.assignmentAgentId,
-        assignmentUserId: row.assignmentUserId,
-        createdAt: row.createdAt instanceof Date ? row.createdAt : new Date(row.createdAt),
+        creationRecorded: Boolean(row.creation_recorded),
+        creationParentId: row.creation_parent_id,
+        creationAgentId: row.creation_agent_id,
+        creationUserId: row.creation_user_id,
+        assignmentCleared: Boolean(row.assignment_cleared),
+        assignmentRecorded: Boolean(row.assignment_recorded),
+        assignmentAgentId: row.assignment_agent_id,
+        assignmentUserId: row.assignment_user_id,
+        createdAt: row.created_at instanceof Date ? row.created_at : new Date(row.created_at),
       });
     }
   }
@@ -724,7 +737,9 @@ export async function collectNonRunCandidateIssueIds(
           gte(issueThreadInteractions.createdAt, from),
           lte(issueThreadInteractions.createdAt, to),
         ),
-      ),
+      )
+      .orderBy(desc(issueThreadInteractions.createdAt))
+      .limit(maxSourceRowsLimit),
     db
       .select({
         issueId: sql<string | null>`${issueThreadInteractions.issueId}::text`.as("issue_id"),
@@ -737,7 +752,9 @@ export async function collectNonRunCandidateIssueIds(
           gte(issueThreadInteractions.resolvedAt, from),
           lte(issueThreadInteractions.resolvedAt, to),
         ),
-      ),
+      )
+      .orderBy(desc(issueThreadInteractions.createdAt))
+      .limit(maxSourceRowsLimit),
   ).as("interaction_candidates");
 
   const approvalCandidates = unionAll(
@@ -755,7 +772,9 @@ export async function collectNonRunCandidateIssueIds(
           gte(approvals.createdAt, from),
           lte(approvals.createdAt, to),
         ),
-      ),
+      )
+      .orderBy(desc(approvals.createdAt))
+      .limit(maxSourceRowsLimit),
     db
       .select({
         issueId: sql<string | null>`${issueApprovals.issueId}::text`.as("issue_id"),
@@ -770,7 +789,9 @@ export async function collectNonRunCandidateIssueIds(
           gte(approvals.decidedAt, from),
           lte(approvals.decidedAt, to),
         ),
-      ),
+      )
+      .orderBy(desc(approvals.createdAt))
+      .limit(maxSourceRowsLimit),
   ).as("approval_candidates");
 
   const allCandidates = unionAll(

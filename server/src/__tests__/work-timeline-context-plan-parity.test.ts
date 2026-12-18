@@ -309,16 +309,64 @@ describeEmbeddedPostgres("work timeline loadContext OR-split, single-pass activi
         && !/"activity_log"\."run_id"\s*=\s*any\(/i.test(entry.query),
     );
     expect(scopedActivityQueries).toHaveLength(1);
+    expect(scopedActivityQueries[0]!.query).toMatch(/with\s+"scoped_activity"\s+as\s+materialized\s*\(/i);
 
     const collectNodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(collectNodes)];
     const explainActivity = await db.$client.unsafe(
       `explain (analyze, format json) ${scopedActivityQueries[0]!.query}`,
       scopedActivityQueries[0]!.parameters as any[],
     );
-    const activityScanNodes = collectNodes(explainActivity[0]!["QUERY PLAN"][0].Plan).filter(
+    const activityPlanNodes = collectNodes(explainActivity[0]!["QUERY PLAN"][0].Plan);
+    const activityScanNodes = activityPlanNodes.filter(
       (node) => node["Relation Name"] === "activity_log",
     );
     expect(activityScanNodes).toHaveLength(1);
+    const scopedActivityCteScans = activityPlanNodes.filter(
+      (node) => node["Node Type"] === "CTE Scan" && node["CTE Name"] === "scoped_activity",
+    );
+    expect(scopedActivityCteScans).toHaveLength(2);
+
+    const candidateQuery = queries.find(
+      (entry) =>
+        entry.query.includes('"interaction_candidates"')
+        && entry.query.includes('"approval_candidates"')
+        && /\blimit\s+5000\b/i.test(entry.query),
+    );
+    expect(candidateQuery).toBeDefined();
+    expect(
+      candidateQuery!.query.match(/order by\s+"issue_thread_interactions"\."created_at"\s+desc\s+limit\s+5000\b/gi) ?? [],
+    ).toHaveLength(2);
+    expect(
+      candidateQuery!.query.match(/order by\s+"approvals"\."created_at"\s+desc\s+limit\s+5000\b/gi) ?? [],
+    ).toHaveLength(2);
+
+    const explainCandidates = await db.$client.unsafe(
+      `explain (analyze, format json) ${candidateQuery!.query}`,
+      candidateQuery!.parameters as any[],
+    );
+    const limitNodesWrappingTable = (plan: any, tableName: string): number => {
+      const isSubPlan = (node: any) =>
+        node["Parent Relationship"] === "SubPlan" || node["Parent Relationship"] === "InitPlan";
+      const hasTable = (node: any): boolean =>
+        !isSubPlan(node)
+        && (node["Relation Name"] === tableName || (node.Plans ?? []).some(hasTable));
+      let count = 0;
+      const walk = (node: any) => {
+        if (isSubPlan(node)) return;
+        if (node["Node Type"] === "Limit" && hasTable(node)) {
+          const childHasLimitWithTable = (node.Plans ?? []).some((child: any) => limitNodesWrappingTable(child, tableName) > 0);
+          if (!childHasLimitWithTable) {
+            count += 1;
+            return;
+          }
+        }
+        for (const child of node.Plans ?? []) walk(child);
+      };
+      walk(plan);
+      return count;
+    };
+    expect(limitNodesWrappingTable(explainCandidates[0]!["QUERY PLAN"][0].Plan, "issue_thread_interactions")).toBe(2);
+    expect(limitNodesWrappingTable(explainCandidates[0]!["QUERY PLAN"][0].Plan, "approvals")).toBe(2);
 
     for (const unionQuery of [scopedApprovalsQuery!, scopedInteractionsQuery!]) {
       const explained = await db.$client.unsafe(
