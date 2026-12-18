@@ -1993,9 +1993,6 @@ function readBoundedNativeFile(
   }
 }
 
-/** Host proxy and TLS trust settings describe the controller host. Local
- * provider processes may need them; remote runner tasks must not inherit
- * them, or a host-only CA path or localhost proxy breaks their connections. */
 const NATIVE_PROVIDER_HOST_TRANSPORT_ENV_KEYS = [
   "SSL_CERT_FILE",
   "SSL_CERT_DIR",
