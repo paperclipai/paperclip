@@ -61,6 +61,7 @@ import {
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useToast } from "@/context/ToastContext";
+import { companyEnvironmentsQuery } from "@/lib/company-environments-query";
 import { environmentConnectionDetail } from "@/lib/environment-connection-detail";
 import { environmentDisplayLabel, isPlatformManagedEnvironment } from "@/lib/managed-sandbox-environment";
 import { queryKeys } from "@/lib/queryKeys";
@@ -1376,11 +1377,9 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
   const environmentsEnabled = experimentalSettings?.enableEnvironments === true;
   const managedSandboxOnly = experimentalSettings?.enableManagedSandboxOnly === true;
 
-  const environmentsQuery = useQuery({
-    queryKey: selectedCompanyId ? queryKeys.environments.list(selectedCompanyId) : ["environments", "none"],
-    queryFn: () => environmentsApi.list(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId) && environmentsEnabled,
-  });
+  const environmentsQuery = useQuery(
+    companyEnvironmentsQuery(selectedCompanyId, { enabled: environmentsEnabled }),
+  );
   const { data: environments } = environmentsQuery;
   const environmentsView = useQueryView(environmentsQuery);
   usePageContentReady(!experimentalSettingsQuery.isPending && (!selectedCompanyId || !environmentsEnabled || (!environmentsQuery.isPending && environmentsView.kind !== "reconnecting")));

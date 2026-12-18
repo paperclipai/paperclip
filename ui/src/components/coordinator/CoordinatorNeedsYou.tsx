@@ -8,9 +8,9 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight, ChevronDown, FileText, Image as ImageIcon, Loader2, X } from "lucide-react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
 import { attentionCardType, type AttentionCloseMode, type AttentionItem, type AttentionPersonalView } from "@paperclipai/shared";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
 import { attentionApi } from "@/api/attention";
-import { agentsApi } from "@/api/agents";
 import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { usePanel } from "@/context/PanelContext";
@@ -25,8 +25,9 @@ import { COORDINATOR_ASSIGNEE_PARAM, COORDINATOR_RECENT_DECISION_MS, DEFAULT_DEC
 import { attentionDetailLine, isInlineResolvable } from "@/lib/attention";
 import { ATTENTION_VIEW_PARAM, EMPTY_ATTENTION_VIEW_COUNTS, attentionAudienceLineNamesResponders, parseAttentionView } from "@/lib/attention-views";
 import { splitArchivedAttentionItems, splitStaleAttentionItems } from "@/lib/attention-close";
+import { useCoordinatorDecisionKeyboard } from "./useCoordinatorDecisionKeyboard";
 import { attentionObligationEvidence, foldAttentionObligations, inboxCardMatchesFilters, inboxProjectOptions } from "@/lib/attention-obligations";
-import { buildCompanyUserLabelMap } from "@/lib/company-members";
+import { buildCompanyUserLabelMap, buildCompanyUserProfileMap } from "@/lib/company-members";
 import { AttentionCloseMenu, AttentionForOtherGate, AttentionHiddenChip, AttentionSnoozedGroup, AttentionStaleChip, AttentionStaleGroup } from "@/components/AttentionCloseMenu";
 import { BudgetAlertActions, FailedRunActions } from "@/components/AttentionInlineVerbs";
 import { AttentionInteractionResolver } from "@/components/AttentionInteractionResolver";
@@ -166,7 +167,12 @@ export function CoordinatorNeedsYou() {
   // Snoozed group starts open (PAP-749 plan §3).
   const [staleOpen, setStaleOpen] = useState(false);
   const [snoozedOpen, setSnoozedOpen] = useState(true);
-  useEffect(() => { setSettling([]); setSavedIds(new Map()); setStaleOpen(false); setSnoozedOpen(true); }, [selectedCompanyId, userId, view, folder]);
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const markCardArchivedRef = useRef<(item: AttentionItem) => void>(() => {});
+  const markCardRestoredRef = useRef<(item: AttentionItem) => void>(() => {});
+  useEffect(() => {
+    setSettling([]); setSavedIds(new Map()); setStaleOpen(false); setSnoozedOpen(true);
+  }, [selectedCompanyId, userId, view, folder]);
   useEffect(() => { setWaitingFilters({ agentId: "", projectId: "" }); }, [selectedCompanyId, userId, folder]);
   const archivedView = view === "archived";
   const [renderLimit, setRenderLimit] = useState(40);
@@ -212,6 +218,7 @@ export function CoordinatorNeedsYou() {
   const receiptActions = useDismissAttentionReceipt(selectedCompanyId);
   const directory = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId));
   const userLabelMap = useMemo(() => buildCompanyUserLabelMap(directory.data?.users), [directory.data?.users]);
+  const userProfileMap = useMemo(() => buildCompanyUserProfileMap(directory.data?.users), [directory.data?.users]);
   // A closed card leaves the list at once; a withdrawn one comes back as a
   // receipt in Recent Decisions after the history refetch. In the Archived
   // view a new snooze time keeps the card (it only changes group), and a
@@ -224,11 +231,17 @@ export function CoordinatorNeedsYou() {
   }, []);
   const onCardClosed = useCallback((item: AttentionItem, mode: AttentionCloseMode) => {
     if (archivedView && mode !== "withdraw") return;
+    if (mode === "archive") {
+      markCardArchivedRef.current(item);
+    }
     hideCard(item, mode === "withdraw");
   }, [archivedView, hideCard]);
-  const onCardRestored = useCallback((item: AttentionItem) => (archivedView ? hideCard : showCard)(item), [archivedView, hideCard, showCard]);
+  const onCardRestored = useCallback((item: AttentionItem) => {
+    markCardRestoredRef.current(item);
+    (archivedView ? hideCard : showCard)(item);
+  }, [archivedView, hideCard, showCard]);
   const closeActions = useAttentionCloseActions(selectedCompanyId, { userLabelMap, onClosed: onCardClosed, onRestored: onCardRestored });
-  const agentQuery = useQuery({ queryKey: queryKeys.agents.list(selectedCompanyId!), queryFn: () => agentsApi.list(selectedCompanyId!), enabled: !!selectedCompanyId });
+  const agentQuery = useQuery({ ...companyAgentsQuery(selectedCompanyId ?? ""), enabled: !!selectedCompanyId });
   const lastRecentSinceMsRef = useRef(0);
   // History has one home, the main-pane Decision history view (PAP-775, IA3/IA4).
   // The newest page is read here only so an answered card can turn into its
@@ -298,25 +311,15 @@ export function CoordinatorNeedsYou() {
     // By type, decisions come before problems (Paper "A · Compact cards").
     return groupBy === "type" ? [...result].sort(([a], [b]) => (a === "decisions" ? 0 : 1) - (b === "decisions" ? 0 : 1)) : [...result];
   }, [currentItems, groupBy, renderLimit]);
-  useEffect(() => {
-    if (!deepLinkDecisionId || !selectedCompanyId || feed.isPlaceholderData) return;
-    if (!pendingItems.some(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId)) {
-      if (!feedWaiting && everyone && view !== "all") setView("all");
-      return;
-    }
-    // A saved decision link takes precedence over local toolbar filters and the
-    // rendering window. Consume it only after its actual card has mounted.
-    if (query || toolbar.agentId || projectFilter) { setQuery(""); clearToolbarFilters(); return; }
-    if (forUserId) { setView("all"); return; }
-    if (staleItems.some(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId)) setStaleOpen(true);
-    const index = currentItems.findIndex(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId);
-    if (index >= renderLimit) { setRenderLimit(Math.ceil((index + 1) / 40) * 40); return; }
-    const card = document.getElementById(`coordinator-decision-${deepLinkDecisionId}`);
-    if (!card) return;
-    card.focus({ preventScroll: true });
-    card.scrollIntoView({ block: "center", behavior: reducedMotion ? "auto" : "smooth" });
-    setSearchParams(current => { const next = new URLSearchParams(current); next.delete("decisionId"); return next; }, { replace: true });
-  }, [deepLinkDecisionId, selectedCompanyId, pendingItems, currentItems, staleItems, feedWaiting, feed.isPlaceholderData, everyone, view, query, toolbar.agentId, projectFilter, forUserId, setView, clearToolbarFilters, renderLimit, reducedMotion, setSearchParams]);
+  const keyboardItems = useMemo(() => {
+    const list = groups.flatMap(([, items]) => items);
+    if (staleOpen) list.push(...staleItems);
+    if (snoozedOpen) list.push(...snoozedItems);
+    return list.filter((item) => !settlingIds.has(`${item.sourceKind}:${item.subject.id}`));
+  }, [groups, staleOpen, staleItems, snoozedOpen, snoozedItems, settlingIds]);
+  const archiveCard = useCallback((entry: AttentionItem) => {
+    closeActions.close({ item: entry, mode: "archive" });
+  }, [closeActions.close]);
   const keptProjectId = waitingOpen ? undefined : toolbar.project?.id;
   const keptProjectName = waitingOpen ? undefined : toolbar.project?.name;
   const projects = useMemo(() => {
@@ -406,6 +409,54 @@ export function CoordinatorNeedsYou() {
     });
     void feed.refetch();
   };
+  const {
+    selectedCardId,
+    setSelectedCardId,
+    isMac,
+    cmdHeld,
+    markCardArchived,
+    markCardRestored,
+  } = useCoordinatorDecisionKeyboard({
+    sectionRef,
+    keyboardItems,
+    historyOpen,
+    archivedView,
+    closingItemId: closeActions.closingItemId,
+    reviewPanelOpen,
+    panelVisible,
+    isMobile,
+    activeReviewTabId: reviewTabs.activeTabId,
+    reducedMotion: Boolean(reducedMotion),
+    resetKey: `${selectedCompanyId ?? ""}:${userId ?? ""}:${view}:${folder}`,
+    archiveCard,
+    restoreCard: closeActions.restore,
+    showReview,
+    closeReviewTab,
+    navigate,
+  });
+  markCardArchivedRef.current = markCardArchived;
+  markCardRestoredRef.current = markCardRestored;
+  useEffect(() => {
+    if (!deepLinkDecisionId || !selectedCompanyId || feed.isPlaceholderData) return;
+    if (!pendingItems.some(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId)) {
+      if (!feedWaiting && everyone && view !== "all") setView("all");
+      return;
+    }
+    // A saved decision link takes precedence over local toolbar filters and the
+    // rendering window. Consume it only after its actual card has mounted.
+    if (query || toolbar.agentId || projectFilter) { setQuery(""); clearToolbarFilters(); return; }
+    if (forUserId) { setView("all"); return; }
+    if (staleItems.some(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId)) setStaleOpen(true);
+    const index = currentItems.findIndex(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId);
+    if (index >= renderLimit) { setRenderLimit(Math.ceil((index + 1) / 40) * 40); return; }
+    const card = document.getElementById(`coordinator-decision-${deepLinkDecisionId}`);
+    if (!card) return;
+    const target = pendingItems.find(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId);
+    if (target) setSelectedCardId(target.id);
+    card.focus({ preventScroll: true });
+    card.scrollIntoView({ block: "center", behavior: reducedMotion ? "auto" : "smooth" });
+    setSearchParams(current => { const next = new URLSearchParams(current); next.delete("decisionId"); return next; }, { replace: true });
+  }, [deepLinkDecisionId, selectedCompanyId, pendingItems, currentItems, staleItems, feedWaiting, feed.isPlaceholderData, everyone, view, query, toolbar.agentId, projectFilter, forUserId, setView, clearToolbarFilters, renderLimit, reducedMotion, setSearchParams, setSelectedCardId]);
   const duration = typeof document === "undefined" ? 0 : parseCssTimeMs(getComputedStyle(document.documentElement).getPropertyValue("--motion-duration-base")) / 1_000;
   const renderCard = (item: AttentionItem) => {
     const issueId = item.relatedIssue?.id ?? String(item.subject.metadata?.issueId ?? "");
@@ -439,6 +490,7 @@ export function CoordinatorNeedsYou() {
         : taskRef?.href ?? item.subject.href ?? undefined;
     // The artifact opens beside the card from the first row of its context panel (IA5).
     const artifactRow = artifact && artifact.kind !== "approval" ? <NeedsYouPanelRow
+      artifactRow
       icon={artifact.kind === "images" ? <ImageIcon /> : <FileText />}
       title={artifact.kind === "document" && !artifact.title ? (artifact.key === "plan" ? "Plan" : documentKeyLabel(artifact.key)) : needsYouArtifactLabel(artifact)}
       meta={isMobile ? (reviewingOwn ? "Showing details" : "View details") : (reviewingOwn ? "Open in sidebar · Showing" : "Open in sidebar")}
@@ -476,10 +528,10 @@ export function CoordinatorNeedsYou() {
       <div key="ownership" className={cn("flex min-w-0 items-center", isMobile ? "w-full gap-2" : "ms-auto gap-3")} data-attention-context>
         <NeedsYouAudience compact={isMobile} item={item} currentUserId={userId} userLabelMap={userLabelMap} onClaim={entry => claim.mutate(entry)} claiming={claim.isPending && claim.variables?.id === item.id} />
         <time dateTime={item.activityAt} title={new Date(item.activityAt).toLocaleString()} className={cn("shrink-0 whitespace-nowrap text-xs leading-4.5 text-muted-foreground", isMobile && "ms-auto")}>{timeAgo(item.activityAt)}</time>
-        <AttentionCloseMenu className={isMobile ? "size-11 -me-2 text-muted-foreground" : undefined} item={item} currentUserId={userId} userLabelMap={userLabelMap}
+        <AttentionCloseMenu className={isMobile ? "size-11 -me-2 text-muted-foreground" : undefined} item={item} currentUserId={userId} userLabelMap={userLabelMap} userProfileMap={userProfileMap}
           busy={closeActions.closingItemId === item.id || closeActions.transferringItemId === item.id}
           onWithdraw={(entry, reason) => closeActions.close({ item: entry, mode: "withdraw", reason })}
-          onArchive={entry => closeActions.close({ item: entry, mode: "archive" })}
+          onArchive={archiveCard}
           onSnooze={(entry, until) => closeActions.close({ item: entry, mode: "snooze", until })}
           onTransfer={(entry, target) => closeActions.transfer({ item: entry, userId: target })}
           onRestore={archivedView || item.dismissal?.isActive ? entry => void closeActions.restore(entry) : undefined} />
@@ -489,8 +541,11 @@ export function CoordinatorNeedsYou() {
     <CoordinatorTaskMotion eventId={`decision:${selectedCompanyId}:${userId}:${id}`} phase={phase} createdAt={item.activityAt} className="coordinator-decision-motion"
       onSettled={() => setSettling(current => current.filter(entry => `${entry.sourceKind}:${entry.subject.id}` !== id))}>
     {receipt ? <Receipt item={receipt} userLabelMap={userLabelMap} /> : <article onClickCapture={openMentionedDocument}
-      className="coordinator-decision-card space-y-3"
-      data-attention-card={item.id} data-card-type={type} data-card-kind={needsYouSection(item) === "problems" ? "problem" : "decision"} data-reviewing={reviewing || undefined}>
+      onMouseDownCapture={() => setSelectedCardId(item.id)}
+      tabIndex={-1}
+      className="coordinator-decision-card space-y-3 focus:outline-none"
+      data-attention-card={item.id} data-card-type={type} data-card-kind={needsYouSection(item) === "problems" ? "problem" : "decision"} data-reviewing={reviewing || undefined}
+      data-keyboard-selected={selectedCardId === item.id ? "true" : undefined}>
       <div className={cn("flex", isMobile ? "flex-col" : "flex-wrap items-center justify-between gap-3")}>
         {isMobile ? [ownershipContext, requestContext] : [requestContext, ownershipContext]}
       </div>
@@ -561,7 +616,9 @@ export function CoordinatorNeedsYou() {
     ? needsYouTabArtifact(mobileActiveItem, mobileActiveTab.payload)
     : null;
 
-  return <LayoutGroup id="coordinator-decisions"><section className="coordinator-needs-you w-full space-y-6" aria-label="Inbox">
+  return <LayoutGroup id="coordinator-decisions"><section ref={sectionRef} className="coordinator-needs-you w-full space-y-6" aria-label="Inbox"
+    data-shortcut-hints={cmdHeld ? "cmd" : undefined}
+    data-shortcut-platform={isMac ? "mac" : "other"}>
     {archivedView ? <div className="flex items-center gap-2"><Button asChild variant="ghost" size="icon-sm"><Link to={viewHref(null)} replace aria-label="Back to Needs You"><ArrowLeft className="size-4" /></Link></Button><h1 className="text-2xl font-medium">Archived</h1></div> : null}
     <div data-canonical-toolbar="inbox" className="design-page-toolbar" role="toolbar" aria-label="Decisions controls">
       <ToolbarSearch query={query} onQueryChange={setQuery} label="Search decisions" placeholder="Search…" />

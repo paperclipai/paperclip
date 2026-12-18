@@ -651,32 +651,45 @@ export function environmentRunOrchestrator(
       if (!target || target.kind !== "remote" || (target.transport === "sandbox" && (!target.runner || target.runnerTask))) {
         throw new EnvironmentRunError("transport_resolution_failed", "Remote workspace storage requires a remote file transport");
       }
+      const buildWorkspaceRealization = (targetLease: EnvironmentLease, remoteRoot: string) => ({
+        version: 1, mode: "in_place", authoritativeRoot: remoteRoot,
+        pathAliases: [], outboundRestorePaths: [], provider: targetLease.provider,
+        environmentId: environment.id, leaseId: targetLease.id, providerLeaseId: targetLease.providerLeaseId,
+        additional: (remoteAuthority.source.repositories ?? []).filter(repository => repository.readOnly)
+          .map(repository => ({ path: remoteWorkspaceRepositoryPath(remoteRoot, repository),
+            projectId: repository.projectId ?? null, projectWorkspaceId: repository.projectWorkspaceId ?? null,
+            repoUrl: repository.repoUrl, repoRef: repository.ref })),
+      });
       const prepared = await measureRunPhase("environment.realize.remote_prepare", () => prepareRemoteWorkspace({
-        db, workspace: persistedExecutionWorkspace!, runId: heartbeatRunId, lease, target,
+        db, workspace: persistedExecutionWorkspace!, runId: heartbeatRunId, issueId, lease, target,
         source: remoteAuthority.source,
         assertOwned: input.assertOwned,
         provisionCommand: persistedExecutionWorkspace!.config?.provisionCommand,
         runtimeProvisionCommand: persistedExecutionWorkspace!.config?.runtimeProvisionCommand,
+        buildLeaseMetadata: ({ lease: lockedLease, remoteRoot }) => ({
+          workspaceRealization: buildWorkspaceRealization(lockedLease, remoteRoot),
+        }),
       }));
       lease = prepared.lease;
-      const workspaceRealization = {
-        version: 1, mode: "in_place", authoritativeRoot: prepared.remoteRoot,
-        pathAliases: [], outboundRestorePaths: [], provider: lease.provider,
-        environmentId: environment.id, leaseId: lease.id, providerLeaseId: lease.providerLeaseId,
-        additional: (remoteAuthority.source.repositories ?? []).filter(repository => repository.readOnly)
-          .map(repository => ({ path: remoteWorkspaceRepositoryPath(prepared.remoteRoot, repository),
-            projectId: repository.projectId ?? null, projectWorkspaceId: repository.projectWorkspaceId ?? null,
-            repoUrl: repository.repoUrl, repoRef: repository.ref })),
-      };
-      const [updatedLease, refreshedWorkspace] = await measureRunPhase("environment.realize.remote_persist", () => allSettledOrThrow([
-        environmentsSvc.updateLeaseMetadata(lease.id, {
-          ...lease.metadata, remoteCwd: prepared.remoteRoot, workspaceRealization,
-        }),
-        executionWorkspacesSvc.getStoredById(companyId, prepared.workspace.id),
-      ]));
-      if (!updatedLease) throw new Error("Remote workspace lease disappeared during preparation");
-      lease = updatedLease;
-      persistedExecutionWorkspace = refreshedWorkspace;
+      const workspaceRealization = buildWorkspaceRealization(lease, prepared.remoteRoot);
+      const leaseAlreadyPersisted = lease.metadata?.remoteCwd === prepared.remoteRoot
+        && lease.metadata?.workspaceRealization !== undefined;
+      if (!leaseAlreadyPersisted) {
+        const [updatedLease, refreshedWorkspace] = await measureRunPhase("environment.realize.remote_persist", () => allSettledOrThrow([
+          environmentsSvc.updateLeaseMetadata(lease.id, {
+            ...lease.metadata, remoteCwd: prepared.remoteRoot, workspaceRealization,
+          }),
+          executionWorkspacesSvc.getStoredById(companyId, prepared.workspace.id),
+        ]));
+        if (!updatedLease) throw new Error("Remote workspace lease disappeared during preparation");
+        lease = updatedLease;
+        persistedExecutionWorkspace = refreshedWorkspace;
+      } else {
+        persistedExecutionWorkspace = typeof executionWorkspacesSvc.fromStoredRow === "function"
+          ? executionWorkspacesSvc.fromStoredRow(prepared.workspace)
+          : await measureRunPhase("environment.realize.remote_persist", () =>
+            executionWorkspacesSvc.getStoredById(companyId, prepared.workspace.id));
+      }
       if (!persistedExecutionWorkspace) throw new Error("Remote workspace disappeared during preparation");
       input.executionWorkspace.cwd = prepared.remoteRoot;
       const executionTarget: AdapterExecutionTarget = {

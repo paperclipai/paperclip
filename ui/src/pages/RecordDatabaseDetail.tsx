@@ -1,11 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import {
-  useInfiniteQuery,
-  useMutation,
-  useQueries,
-  useQuery,
-  useQueryClient,
-} from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Database, Kanban, Lock } from "lucide-react";
 import {
   deriveRecordDatabaseFolders,
@@ -21,14 +15,10 @@ import {
 } from "@paperclipai/shared";
 import { describeError } from "@/api/errors";
 import { recordsApi } from "@/api/records";
-import {
-  recordAgentsDirectoryQueryOptions,
-  recordDatabaseQueryOptions,
-  recordMembersDirectoryQueryOptions,
-  recordsDatabasesQueryOptions,
-} from "./records/records-queries";
+import { recordAgentsDirectoryQueryOptions, recordDatabaseQueryOptions, recordMembersDirectoryQueryOptions, recordsDatabasesQueryOptions } from "./records/records-queries";
 import { EmptyState } from "@/components/EmptyState";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
@@ -91,7 +81,7 @@ export interface RecordDatabaseDetailProps {
 }
 
 export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps) {
-  const { selectedCompanyId } = useCompany();
+  const { selectedCompanyId, loading: companiesLoading } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -128,24 +118,11 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     return () => window.clearTimeout(timer);
   }, [search]);
 
-  const databaseQuery = useQuery(
-    recordDatabaseQueryOptions(selectedCompanyId, databasePath),
-  );
+  const databaseQuery = useQuery(recordDatabaseQueryOptions(selectedCompanyId, databasePath));
   const dbQueryView = useQueryView(databaseQuery);
-
-  const allDatabasesQuery = useQuery(
-    recordsDatabasesQueryOptions(selectedCompanyId, {
-      enabled: editDatabaseOpen,
-    }),
-  );
-
-  const agentsQuery = useQuery(
-    recordAgentsDirectoryQueryOptions(selectedCompanyId),
-  );
-
-  const membersQuery = useQuery(
-    recordMembersDirectoryQueryOptions(selectedCompanyId),
-  );
+  const allDatabasesQuery = useQuery(recordsDatabasesQueryOptions(selectedCompanyId, { enabled: editDatabaseOpen }));
+  const agentsQuery = useQuery(recordAgentsDirectoryQueryOptions(selectedCompanyId));
+  const membersQuery = useQuery(recordMembersDirectoryQueryOptions(selectedCompanyId));
 
   const agentLabels = useMemo(() => {
     const map = new Map<string, string>();
@@ -451,6 +428,11 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     refetchOnWindowFocus: false,
   });
   const recordsQueryView = useQueryView(recordsQuery);
+  usePageContentReady(
+    selectedCompanyId
+      ? dbQueryView.kind === "error" || (isQueryViewSettled(dbQueryView.kind) && (!isViewReady || isQueryViewSettled(recordsQueryView.kind)))
+      : !companiesLoading,
+  );
 
   const combinedRecords = useMemo(() => {
     const pages = recordsQuery.data?.pages ?? [];
@@ -998,7 +980,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     return (
       <QueryErrorState
         size="page"
-        error={databaseQuery.error}
+        error={dbQueryView.error}
         action="load record database"
         onRetry={dbQueryView.retry}
         retrying={dbQueryView.isFetching}
@@ -1170,12 +1152,12 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         relationLabels={relationFilterLabels}
       />
 
-      {!isViewReady || recordsQuery.isLoading ? (
+      {!isViewReady || !isQueryViewSettled(recordsQueryView.kind) ? (
         <Skeleton className="h-64 w-full" />
       ) : recordsQueryView.kind === "error" ? (
         <QueryErrorState
           size="panel"
-          error={recordsQuery.error}
+          error={recordsQueryView.error}
           action="load records"
           onRetry={recordsQueryView.retry}
           retrying={recordsQueryView.isFetching}

@@ -9,8 +9,10 @@ import { pluginDriverSupportedAdapters } from "./plugin-environment-driver.js";
 import {
   canReadStoppedPluginTaskCredential,
   readPluginTaskCredentialHandoffFailureReason,
+  readPluginTaskCredentialWritebackDiagnostic,
   settlePluginTaskCredentialHandoff,
   type PluginTaskCredentialHandoffFailureReason,
+  type PluginTaskCredentialWritebackDiagnostic,
 } from "./plugin-task-credential-writeback.js";
 import { logger } from "../middleware/logger.js";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
@@ -35,41 +37,31 @@ import { assertPluginTaskOwnershipDispatch, PluginTaskOwnershipPendingError, rea
 import { withoutReusableLeaseHandoff } from "./environment-lease-handoff.js";
 import { openPluginStartupWindow } from "./run-startup-stage.js";
 
+import {
+  classifyPluginTaskRpcError,
+  isNonRetryablePluginTaskError,
+  PLUGIN_TASK_ERROR_CAUSES,
+  PLUGIN_TASK_OPERATION_FAILED_CODE,
+  PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
+  pluginTaskOperationFailureMessage,
+  readPluginRpcErrorCodeName,
+  readPluginTaskError,
+  type PluginTaskErrorCause,
+  type PluginTaskOperationErrorMetadata,
+  type PluginTaskRpcErrorCodeName,
+} from "./plugin-task-error.js";
+export {
+  isNonRetryablePluginTaskError,
+  PLUGIN_TASK_ERROR_CAUSES,
+  PLUGIN_TASK_OPERATION_FAILED_CODE,
+  PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
+  readPluginTaskError,
+  type PluginTaskErrorCause,
+  type PluginTaskOperationErrorMetadata,
+  type PluginTaskRpcErrorCodeName,
+} from "./plugin-task-error.js";
+
 export type PluginTaskDescription = Extract<PluginEnvironmentTaskResult, { kind: "description" }>;
-
-const PLUGIN_RPC_ERROR_CODE_NAMES: Readonly<Record<number, PluginTaskRpcErrorCodeName>> = {
-  [PLUGIN_RPC_ERROR_CODES.WORKER_UNAVAILABLE]: "worker_unavailable",
-  [PLUGIN_RPC_ERROR_CODES.CAPABILITY_DENIED]: "capability_denied",
-  [PLUGIN_RPC_ERROR_CODES.WORKER_ERROR]: "worker_error",
-  [PLUGIN_RPC_ERROR_CODES.TIMEOUT]: "timeout",
-  [PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED]: "method_not_implemented",
-  [PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED]: "invocation_scope_denied",
-  [PLUGIN_RPC_ERROR_CODES.CROSS_TENANT_CONFIG]: "cross_tenant_config",
-  [PLUGIN_RPC_ERROR_CODES.UNKNOWN]: "unknown",
-};
-
-export type PluginTaskRpcErrorCodeName =
-  | "worker_unavailable"
-  | "capability_denied"
-  | "worker_error"
-  | "timeout"
-  | "method_not_implemented"
-  | "invocation_scope_denied"
-  | "cross_tenant_config"
-  | "unknown";
-
-const PLUGIN_RPC_ERROR_CODE_NAME_SET: ReadonlySet<string> = new Set(Object.values(PLUGIN_RPC_ERROR_CODE_NAMES));
-
-const PLUGIN_TASK_OPERATION_KINDS: ReadonlySet<string> = new Set(
-  environmentTaskOperationSchema.options.map(option => option.shape.kind.value),
-);
-
-export interface PluginTaskOperationErrorMetadata {
-  operation: PluginEnvironmentTaskOperation["kind"];
-  errorCode?: PluginEnvironmentTaskErrorCode;
-  rpcErrorCode?: PluginTaskRpcErrorCodeName;
-  workspaceFailureReason?: PluginWorkspaceOperationFailureReason;
-}
 
 export interface PluginTaskCheckpointStatusMetadata {
   executionStopped: boolean;
@@ -89,6 +81,7 @@ export interface PluginTaskCleanupDiagnostic {
   terminationConfirmed: boolean;
   reason: PluginTaskCleanupFailureReason;
   pluginTaskError?: PluginTaskOperationErrorMetadata;
+  credentialWritebackDiagnostic?: PluginTaskCredentialWritebackDiagnostic;
   recordedAt: string;
 }
 
@@ -118,47 +111,6 @@ export function isConfirmedStoppedUnavailablePluginCheckpoint(error: unknown): b
   if (!(error instanceof Error)) return false;
   const status = unconfirmedPluginCheckpointStatuses.get(error);
   return status?.executionStopped === true && status.sessionStateAvailable === false;
-}
-
-function readPluginRpcErrorCodeName(error: unknown): PluginTaskRpcErrorCodeName | null {
-  for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
-    if (current instanceof JsonRpcCallError && Object.prototype.hasOwnProperty.call(PLUGIN_RPC_ERROR_CODE_NAMES, current.code)) {
-      return PLUGIN_RPC_ERROR_CODE_NAMES[current.code]!;
-    }
-    current = typeof current === "object" ? (current as { cause?: unknown }).cause : undefined;
-  }
-  return null;
-}
-
-/** Reads only closed-enum plugin task error metadata; never forwards raw worker text. */
-export function readPluginTaskError(error: unknown): PluginTaskOperationErrorMetadata | null {
-  for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
-    const raw = typeof current === "object" ? (current as { pluginTaskError?: unknown }).pluginTaskError : undefined;
-    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-      const record = raw as Record<string, unknown>;
-      const operation = typeof record.operation === "string" && PLUGIN_TASK_OPERATION_KINDS.has(record.operation)
-        ? record.operation as PluginEnvironmentTaskOperation["kind"] : null;
-      if (operation) {
-        const errorCode = typeof record.errorCode === "string"
-          && (ENVIRONMENT_TASK_ERROR_CODES as readonly string[]).includes(record.errorCode)
-          ? record.errorCode as PluginEnvironmentTaskErrorCode : undefined;
-        const rpcErrorCode = typeof record.rpcErrorCode === "string"
-          && PLUGIN_RPC_ERROR_CODE_NAME_SET.has(record.rpcErrorCode)
-          ? record.rpcErrorCode as PluginTaskRpcErrorCodeName : undefined;
-        const workspaceFailureReason = typeof record.workspaceFailureReason === "string"
-          && (WORKSPACE_OPERATION_FAILURE_REASONS as readonly string[]).includes(record.workspaceFailureReason)
-          ? record.workspaceFailureReason as PluginWorkspaceOperationFailureReason : undefined;
-        return {
-          operation,
-          ...(errorCode ? { errorCode } : {}),
-          ...(rpcErrorCode ? { rpcErrorCode } : {}),
-          ...(workspaceFailureReason ? { workspaceFailureReason } : {}),
-        };
-      }
-    }
-    current = typeof current === "object" ? (current as { cause?: unknown }).cause : undefined;
-  }
-  return null;
 }
 
 export function isSettledReadyRunnerState(state: Record<string, unknown>): boolean {
@@ -856,19 +808,20 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     // Worker errors and schema diagnostics can contain request credentials.
     const innerPluginTaskError = readPluginTaskError(error);
     const credentialHandoffReason = readPluginTaskCredentialHandoffFailureReason(error);
+    const credentialWritebackDiagnostic = readPluginTaskCredentialWritebackDiagnostic(error);
     const code = readEnvironmentTaskErrorCode(error);
     const rpcErrorCode = readPluginRpcErrorCodeName(error);
     const workspaceFailureReason = readWorkspaceOperationFailureReason(error);
+    const classification = classifyPluginTaskRpcError(error, rpcErrorCode, code, workspaceFailureReason);
     const pluginTaskError: PluginTaskOperationErrorMetadata = innerPluginTaskError ?? {
       operation: operation.kind,
       ...(code ? { errorCode: code } : {}),
       ...(rpcErrorCode ? { rpcErrorCode } : {}),
       ...(workspaceFailureReason ? { workspaceFailureReason } : {}),
+      ...(classification.cause ? { cause: classification.cause } : {}),
+      ...(classification.retryable !== undefined ? { retryable: classification.retryable } : {}),
     };
-    const message = !code && workspaceFailureReason
-      ? (workspaceProviderFailureMessage(workspaceFailureReason)
-        ?? "Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying")
-      : "Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying";
+    const message = pluginTaskOperationFailureMessage(pluginTaskError, code, workspaceFailureReason);
     throw Object.assign(new Error(message),
       {
         ...(code
@@ -878,6 +831,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
             : {}),
         pluginTaskError,
         ...(credentialHandoffReason ? { credentialHandoffReason } : {}),
+        ...(credentialWritebackDiagnostic ? { credentialWritebackDiagnostic } : {}),
       });
   }
 }
@@ -900,6 +854,7 @@ export async function settleDispatchedEnvironmentTask(db: Db, workers: PluginWor
   ): Promise<never> => {
     const pluginTaskError = readPluginTaskError(error);
     const credentialHandoffReason = readPluginTaskCredentialHandoffFailureReason(error);
+    const credentialWritebackDiagnostic = readPluginTaskCredentialWritebackDiagnostic(error);
     const reason: PluginTaskCleanupFailureReason =
       !stateInfo.terminationConfirmed
         ? (pluginTaskError ? "task_operation_unavailable" : "termination_unconfirmed")
@@ -910,6 +865,7 @@ export async function settleDispatchedEnvironmentTask(db: Db, workers: PluginWor
       terminationConfirmed: stateInfo.terminationConfirmed,
       reason,
       ...(pluginTaskError ? { pluginTaskError } : {}),
+      ...(credentialWritebackDiagnostic ? { credentialWritebackDiagnostic } : {}),
       recordedAt: new Date().toISOString(),
     };
     await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({ status: "pending_cleanup", cleanupStatus: "failed",

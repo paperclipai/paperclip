@@ -3893,6 +3893,13 @@
       "when": 1797522212161,
       "tag": "0557_tearful_star_brand",
       "breakpoints": true
+    },
+    {
+      "idx": 558,
+      "version": "7",
+      "when": 1797604762861,
+      "tag": "0558_flat_night_thrasher",
+      "breakpoints": true
     }
   ]
 }

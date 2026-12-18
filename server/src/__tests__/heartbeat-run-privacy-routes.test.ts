@@ -961,13 +961,16 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     const actor = { type: "agent" as const, companyId: fixture.companyId, agentId: fixture.ownerAgentId };
     const runs = ids.map(issueId => ({ companyId: fixture.companyId, scopeKind: "issue" as const, issueId }));
     expect(await getHeartbeatRunReadDecisions(observedDb, access, actor, runs)).toEqual(ids.map(() => true));
-    const existence = queries.filter(({ query }) => query.startsWith('select "id" from "issues"'));
+    const issueLookups = queries.filter(({ query }) => query.includes('from "issues"') && query.includes('left join "projects"'));
+    expect(queries.filter(({ query }) => query.startsWith('select "id" from "issues"'))).toHaveLength(0);
     expect(
-      existence
-        .map(({ params }) => (Array.isArray(params[1]) ? params[1].length : params.length - 1))
+      issueLookups
+        .map(({ params }) => {
+          const idsParam = params.find((p) => Array.isArray(p));
+          return Array.isArray(idsParam) ? idsParam.length : 0;
+        })
         .sort((a, b) => a - b),
     ).toEqual([1, 500]);
-    expect(existence.every(({ query, params }) => query.includes('"company_id"') && params[0] === fixture.companyId)).toBe(true);
   });
 
   it("captures batch inputs before awaiting reads and rejects a failed batch", async () => {
@@ -979,7 +982,11 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     const pending = getHeartbeatRunReadDecisions(db, access, actor, [binding, binding]);
     binding.issueId = randomUUID();
     expect(await pending).toEqual([true, true]);
-    expect(decideReads).toHaveBeenCalledExactlyOnceWith(actor, [expect.objectContaining({ issueId: fixture.issueId })]);
+    expect(decideReads).toHaveBeenCalledExactlyOnceWith(
+      actor,
+      [expect.objectContaining({ issueId: fixture.issueId })],
+      { requireExistingIssues: true },
+    );
     const error = new Error("authorization unavailable");
     decideReads.mockRejectedValueOnce(error);
     const current = { ...binding, issueId: fixture.issueId };

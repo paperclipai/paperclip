@@ -226,7 +226,9 @@ fn remember_spawned_descendants(
     params: &Value,
 ) -> Result<(), &'static str> {
     let item = &params["item"];
-    if matches!(method, "item/started" | "item/completed") && item["type"] == "subAgentActivity" {
+    if matches!(method, "item/started" | "item/updated" | "item/completed")
+        && item["type"] == "subAgentActivity"
+    {
         if params["threadId"] != root {
             return Err("invalid_spawn_lineage");
         }
@@ -235,6 +237,9 @@ fn remember_spawned_descendants(
             .ok_or("invalid_spawn_lineage")?;
         if agent_thread_id.is_empty() || agent_thread_id.len() > 240 || agent_thread_id == root {
             return Err("invalid_spawn_lineage");
+        }
+        if item.get("displayOnly").and_then(Value::as_bool) == Some(true) {
+            return Ok(());
         }
         remember_descendant_thread(ids, agent_thread_id)?;
         return Ok(());
@@ -3551,29 +3556,18 @@ impl CodexProvider {
             if identity == NotificationThread::Descendant {
                 let id =
                     notification_thread_id(&params).expect("classified descendant has an identity");
-                let newly_known = match remember_descendant_thread(
-                    &mut self.descendant_thread_ids,
-                    id,
-                ) {
-                    Ok(newly_known) => newly_known,
-                    Err(code) => {
-                        return Ok(Some(CodexProviderEvent::ResourceLimit {
-                            diagnostic: json!({
-                                "code": code, "recoverable": false, "classification": "resource_capacity",
-                                "message": "Codex reached the child-thread inventory limit. Reconcile child work before continuing in a fresh provider session.",
-                                "method": bounded_method(method), "limit": MAX_DESCENDANT_THREAD_IDS,
-                                "expectedThreadId": self.thread_id, "receivedThreadId": id,
-                            }),
-                        }))
-                    }
-                };
-                // Retain each discovered child's effect inventory independently of
-                // the informational diagnostic budget, then bound repeated progress.
-                if !newly_known && self.notification_identity_diagnostics >= 32 {
-                    return Ok(None);
+                if let Err(code) = remember_descendant_thread(&mut self.descendant_thread_ids, id) {
+                    return Ok(Some(CodexProviderEvent::ResourceLimit {
+                        diagnostic: json!({
+                            "code": code, "recoverable": false, "classification": "resource_capacity",
+                            "message": "Codex reached the child-thread inventory limit. Reconcile child work before continuing in a fresh provider session.",
+                            "method": bounded_method(method), "limit": MAX_DESCENDANT_THREAD_IDS,
+                            "expectedThreadId": self.thread_id, "receivedThreadId": id,
+                        }),
+                    }));
                 }
-                self.notification_identity_diagnostics += 1;
-                // Descendant terminals are progress only. They never settle root authority.
+                // Descendant notifications carry child tools, progress, and results only.
+                // They never settle root authority and must not consume the identity diagnostic budget.
                 return Ok(Some(CodexProviderEvent::DescendantNotification {
                     method: method.to_owned(),
                     params,
@@ -7435,6 +7429,22 @@ mod notification_identity_tests {
         });
         remember_spawned_descendants(&mut ids, "root", "item/completed", &completed).unwrap();
         assert!(ids.contains("child-beta"));
+
+        // Display-only delegations (e.g., OpenCode proxy) stay out of descendant thread
+        // tracking so finished sessions remain eligible for host parking.
+        let display_only = json!({
+            "threadId": "root",
+            "turnId": "turn-1",
+            "item": {
+                "type": "subAgentActivity",
+                "id": "prt_task_1",
+                "kind": "running",
+                "agentThreadId": "prt_task_1",
+                "displayOnly": true
+            }
+        });
+        remember_spawned_descendants(&mut ids, "root", "item/updated", &display_only).unwrap();
+        assert!(!ids.contains("prt_task_1"));
 
         // Foreign root or invalid agentThreadId fails closed
         let mut bad_root = started.clone();

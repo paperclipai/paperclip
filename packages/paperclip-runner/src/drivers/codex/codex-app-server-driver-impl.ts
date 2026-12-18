@@ -848,6 +848,7 @@ export class CodexAppServerDriver implements HarnessDriver {
         lostAcceptedTurnId,
         stalePendingRuntimeRequests: snapshot.pendingRuntimeRequests ?? [],
         lineage: snapshot.lineage,
+        descendantOwnerTurns: snapshot.descendantOwnerTurns,
         sourceSequence: snapshot.lastSourceSequence ?? 0,
       });
       // A provider may settle the checkpointed turn while this controller is
@@ -1190,6 +1191,7 @@ export class CodexAppServerDriver implements HarnessDriver {
     lostAcceptedTurnId?: string | null;
     stalePendingRuntimeRequests?: HarnessRuntimeRequest[];
     lineage?: HarnessThreadLineageEntry[];
+    descendantOwnerTurns?: Record<string, string>;
     sourceSequence: number;
   }): CodexHarnessSession {
     return new CodexHarnessSession({

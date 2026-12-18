@@ -26,7 +26,7 @@ function issueLinkedMatchArms(
       AND "link_ident_match"."company_id" = "issue_ident_match"."company_id"
     WHERE "issue_ident_match"."company_id" = ${companyId}
       AND "issue_ident_match"."identifier" ILIKE ${pattern}
-    UNION
+    UNION ALL
     SELECT ${titleCol}
     FROM ${issues} AS "issue_title_match"
     INNER JOIN ${linkTable} AS "link_title_match"
@@ -42,12 +42,13 @@ export function documentArtifactSearchCondition(companyId: string, pattern: stri
     FROM ${documents} AS "doc_title_match"
     WHERE "doc_title_match"."company_id" = ${companyId}
       AND "doc_title_match"."title" ILIKE ${pattern}
-    UNION
+    UNION ALL
     SELECT "doc_body_match"."id"
     FROM ${documents} AS "doc_body_match"
     WHERE "doc_body_match"."company_id" = ${companyId}
+      AND ("doc_body_match"."title" IS NULL OR "doc_body_match"."title" NOT ILIKE ${pattern})
       AND "doc_body_match"."latest_body" ILIKE ${pattern}
-    UNION
+    UNION ALL
     ${issueLinkedMatchArms(companyId, pattern, issueDocuments, "document_id")}
   )`;
 }
@@ -58,7 +59,7 @@ export function workProductArtifactSearchCondition(companyId: string, pattern: s
     FROM ${issueWorkProducts} AS "wp_match"
     WHERE "wp_match"."company_id" = ${companyId}
       AND ("wp_match"."title" ILIKE ${pattern} OR "wp_match"."summary" ILIKE ${pattern})
-    UNION
+    UNION ALL
     ${issueLinkedMatchArms(companyId, pattern, issueWorkProducts, "id")}
   )`;
 }
@@ -72,7 +73,7 @@ export function attachmentArtifactSearchCondition(companyId: string, pattern: st
       AND "asset_match"."company_id" = "att_match"."company_id"
     WHERE "att_match"."company_id" = ${companyId}
       AND "asset_match"."original_filename" ILIKE ${pattern}
-    UNION
+    UNION ALL
     ${issueLinkedMatchArms(companyId, pattern, issueAttachments, "id")}
   )`;
 }

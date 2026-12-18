@@ -835,17 +835,23 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     endpointId: string,
     context: LifecycleRuntimeFence,
     allowedStatuses: EndpointRow["status"][],
+    lockOptions?: { lockMode?: "share" | "no key update"; lockedEndpoint?: EndpointRow },
   ): Promise<EndpointRow | null> {
-    const endpoint = await tx
-      .select()
-      .from(chatEndpoints)
-      .where(eq(chatEndpoints.id, endpointId))
-      // Serialize endpoint mutations without taking the stronger row lock
-      // that conflicts with the Chat SDK state table's endpoint foreign-key
-      // check. FOR UPDATE can self-deadlock an SDK-state write performed by a
-      // provider callback on another pooled connection.
-      .for("no key update")
-      .then((rows) => rows[0] ?? null);
+    const endpoint =
+      lockOptions?.lockedEndpoint && lockOptions.lockedEndpoint.id === endpointId
+        ? lockOptions.lockedEndpoint
+        : await tx
+            .select()
+            .from(chatEndpoints)
+            .where(eq(chatEndpoints.id, endpointId))
+            // Serialize endpoint mutations without taking the stronger row lock
+            // that conflicts with the Chat SDK state table's endpoint foreign-key
+            // check. FOR UPDATE can self-deadlock an SDK-state write performed by a
+            // provider callback on another pooled connection. Read-only callback
+            // fences can pass lockMode: "share" so concurrent webhooks/wakeups on
+            // the same endpoint do not serialize behind each other.
+            .for(lockOptions?.lockMode ?? "no key update")
+            .then((rows) => rows[0] ?? null);
     if (
       !endpoint ||
       !allowedStatuses.includes(endpoint.status) ||

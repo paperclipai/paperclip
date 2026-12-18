@@ -1430,11 +1430,11 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     const input = { companyId: seeded.companyId, selectedEnvironmentId: seeded.environment.id, localEnvironmentId: randomUUID(),
       adapterType: "paperclip_runner", adapterConfig, managedAiCredentialIdentity: "account:generation", issueId, agentId: seeded.agentId,
       persistedExecutionWorkspace: null, executionWorkspaceSettings: null };
-    const policy = warm ? { mode: "warm", idleTimeoutMs: 300_000 } : { mode: "per_turn", idleTimeoutMs: null };
+    const policy = warm ? { mode: "warm", idleTimeoutMs: 1_800_000 } : { mode: "per_turn", idleTimeoutMs: null };
 
     // A run admitted as warm before the upgrade keeps its policy and leaves a kept warm task.
     const kept = await orchestrator.acquireForRun({ ...input, heartbeatRunId: keptRunId, admittedLifecycleMode: "warm" });
-    expect(kept.lease.metadata?.runnerTaskLifecyclePolicy).toEqual({ mode: "warm", idleTimeoutMs: 300_000 });
+    expect(kept.lease.metadata?.runnerTaskLifecyclePolicy).toEqual({ mode: "warm", idleTimeoutMs: 1_800_000 });
     await db.update(environmentLeases).set({ status: "retained" }).where(eq(environmentLeases.id, kept.lease.id));
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, keptRunId));
 
@@ -1476,8 +1476,8 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
       admittedLifecycleMode: "warm" as const, executionWorkspaceSettings: null };
     const first = await orchestrator.acquireForRun({ ...acquisitionInput, heartbeatRunId: seeded.runId });
     expect(call.mock.calls.find(([, method]) => method === "environmentAcquireLease")?.[2])
-      .toMatchObject({ runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } });
-    expect(first.lease.metadata?.runnerTaskLifecyclePolicy).toEqual({ mode: "warm", idleTimeoutMs: 300_000 });
+      .toMatchObject({ runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 1_800_000 } });
+    expect(first.lease.metadata?.runnerTaskLifecyclePolicy).toEqual({ mode: "warm", idleTimeoutMs: 1_800_000 });
     await db.update(environmentLeases).set({ status: "retained", metadata: {
       ...first.lease.metadata, runnerTaskIdentity: { sessionId },
       ...(mode === "legacy resume" ? {} : { runnerTaskAccountIdentity: "test-account" }),

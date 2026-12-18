@@ -18,7 +18,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import express, { type Request } from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { budgetPolicies, costEvents, grokBotRoutines, grokBotDispatches, agents, authUsers, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations,
+import { assets, budgetPolicies, costEvents, grokBotRoutines, grokBotDispatches, agents, authUsers, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations,
   heartbeatRuns, mcpOauthGrants, issueAttachments, activityLog, agentWakeupRequests, issueComments, issueRecoveryActions, issues, nativeRunResults, nativeRunFinalizations, completionContracts, mcpEventDeliveries, mcpEventSubscriptions, workspaceOperations, workAssessments, statusDecisions, issueThreadInteractions } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createPublicMcpOAuth, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
@@ -232,6 +232,57 @@ describe("durable Dot Runner integration", () => {
       });
       await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, task!.id));
       await expect(f.broker.read(f.principal, assignment.id)).rejects.toThrow("execution authority");
+    } finally { await f.events.unsubscribe(f.principal, f.subscription); await f.events.stop(); }
+  }, 30000);
+
+  it("verifies same-chat reply authority only for the pairing operator's direct message", async () => {
+    const f = await fixture(), { run, assignment } = await offeredWork(f);
+    const [chat] = await db.insert(issues).values({
+      companyId: f.company.id, title: "Chat with Dot", status: "in_progress",
+      assigneeAgentId: f.agent.id, conversationAgentId: f.agent.id, conversationUserId: f.userId,
+      conversationState: "active", executionRunId: run.id,
+    }).returning();
+    const [message] = await db.insert(issueComments).values({
+      companyId: f.company.id, issueId: chat!.id, authorType: "user", authorUserId: f.userId,
+      body: "Can you summarize the handoff?",
+    }).returning();
+    await db.update(heartbeatRuns).set({
+      status: "running", invocationSource: "on_demand", runtimeMode: "native", nativeIssueId: chat!.id,
+      nativeSessionId: assignment.normalizedSessionId, contextSnapshot: {
+        conversationMode: true, conversationSessionGeneration: chat!.conversationSessionGeneration,
+        wakeCommentId: message!.id, wakeCommentIds: [message!.id],
+      },
+    }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(nativeRunFinalizations).values({
+      runId: run.id, companyId: f.company.id, issueId: chat!.id, phase: "observed",
+      controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000),
+    });
+    try {
+      const read = () => f.broker.read(f.principal, assignment.id);
+      expect(await read()).toMatchObject({
+        requestOrigin: "paperclip",
+        directChatReply: { sender: "pairing_operator", destination: "same_paperclip_chat" },
+        assignmentInstructions: expect.stringContaining("without asking the sender again"),
+      });
+      await db.update(issueComments).set({ authorUserId: randomUUID() }).where(eq(issueComments.id, message!.id));
+      expect(await read()).not.toHaveProperty("directChatReply");
+      await db.update(issueComments).set({ authorUserId: f.userId, deletedAt: new Date() }).where(eq(issueComments.id, message!.id));
+      expect(await read()).not.toHaveProperty("directChatReply");
+      await db.update(issueComments).set({
+        deletedAt: null, conversationSessionGeneration: chat!.conversationSessionGeneration + 1,
+      }).where(eq(issueComments.id, message!.id));
+      expect(await read()).not.toHaveProperty("directChatReply");
+      await db.update(issueComments).set({
+        conversationSessionGeneration: chat!.conversationSessionGeneration,
+      }).where(eq(issueComments.id, message!.id));
+      const [asset] = await db.insert(assets).values({
+        companyId: f.company.id, provider: "local", objectKey: randomUUID(), contentType: "text/plain",
+        byteSize: 0, sha256: "0".repeat(64),
+      }).returning();
+      await db.insert(issueAttachments).values({
+        companyId: f.company.id, issueId: chat!.id, assetId: asset!.id, issueCommentId: message!.id,
+      });
+      expect(await read()).not.toHaveProperty("directChatReply");
     } finally { await f.events.unsubscribe(f.principal, f.subscription); await f.events.stop(); }
   }, 30000);
 

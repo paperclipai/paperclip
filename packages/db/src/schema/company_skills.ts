@@ -96,6 +96,14 @@ export type SkillPackageStorageReceipt = {
   totalBytes: number;
 };
 
+export type SkillPackageUploadOwnerStamp = {
+  bootId: string;
+  pid: number;
+  processStartedAt: string | null;
+  host: string | null;
+  processSpace: string | null;
+};
+
 export type SkillPackageUpload = {
   token: string;
   legacy?: boolean;
@@ -103,6 +111,8 @@ export type SkillPackageUpload = {
   archiveKey: string;
   manifestKey: string;
   expiresAt: string;
+  claimedAt?: string;
+  ownerStamp?: SkillPackageUploadOwnerStamp;
 };
 
 /** Exact input to the v1 packager. File bodies never live in this recipe. */

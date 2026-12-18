@@ -90,8 +90,8 @@ export function issueDisplayStatusSql(): SQL<IssueDisplayStatus> {
 export function issueDisplayStatusResolutionCtes(companyId: string): SQL {
   const displayStatusCase = buildIssueDisplayStatusCase({
     hasActiveRun: sql`dar.issue_id IS NOT NULL`,
-    hasActiveRecovery: sql`drec.issue_id IS NOT NULL`,
-    hasReplayHold: sql`dhold.issue_id IS NOT NULL`,
+    hasActiveRecovery: sql`COALESCE(drec.has_active_recovery, false)`,
+    hasReplayHold: sql`COALESCE(drec.has_replay_hold, false)`,
     hasPendingInteraction: sql`dpi.issue_id IS NOT NULL`,
   });
   return sql`
@@ -110,30 +110,35 @@ export function issueDisplayStatusResolutionCtes(companyId: string): SQL {
         AND display_run.issue_id = dsc.id
         AND display_run.status IN ('queued', 'running')
     ),
-    display_active_recoveries AS MATERIALIZED (
-      SELECT DISTINCT display_recovery.source_issue_id AS issue_id
+    display_recovery_signals AS MATERIALIZED (
+      SELECT
+        display_recovery.source_issue_id AS issue_id,
+        bool_or(display_recovery.status IN ('active', 'escalated')) AS has_active_recovery,
+        bool_or(${replayHoldFilterSql("display_recovery")}) AS has_replay_hold
       FROM display_status_candidates dsc
+      LEFT JOIN display_active_runs dar ON dar.issue_id = dsc.id
       JOIN issue_recovery_actions display_recovery
         ON display_recovery.company_id = ${companyId}
         AND display_recovery.source_issue_id = dsc.id
-        AND display_recovery.status IN ('active', 'escalated')
-    ),
-    display_replay_holds AS MATERIALIZED (
-      SELECT DISTINCT display_hold.source_issue_id AS issue_id
-      FROM display_status_candidates dsc
-      JOIN issue_recovery_actions display_hold
-        ON display_hold.company_id = ${companyId}
-        AND display_hold.source_issue_id = dsc.id
-        AND ${replayHoldFilterSql("display_hold")}
+        AND (
+          display_recovery.status IN ('active', 'escalated')
+          OR (${replayHoldFilterSql("display_recovery")})
+        )
+      WHERE dar.issue_id IS NULL
+      GROUP BY display_recovery.source_issue_id
     ),
     display_pending_interactions AS MATERIALIZED (
       SELECT DISTINCT ${issueThreadInteractions.issueId} AS issue_id
       FROM display_status_candidates dsc
+      LEFT JOIN display_active_runs dar ON dar.issue_id = dsc.id
+      LEFT JOIN display_recovery_signals drec ON drec.issue_id = dsc.id
       JOIN ${issueThreadInteractions}
         ON ${issueThreadInteractions.companyId} = ${companyId}
         AND ${issueThreadInteractions.issueId} = dsc.id
         AND ${issueThreadInteractions.status} = 'pending'
         AND ${activeIssueInteractionCondition()}
+      WHERE dar.issue_id IS NULL
+        AND NOT COALESCE(drec.has_active_recovery, false)
     ),
     display_status_resolved AS MATERIALIZED (
       SELECT
@@ -144,8 +149,7 @@ export function issueDisplayStatusResolutionCtes(companyId: string): SQL {
         ON ${issues.id} = dsc.id
         AND ${issues.companyId} = ${companyId}
       LEFT JOIN display_active_runs dar ON dar.issue_id = ${issues.id}
-      LEFT JOIN display_active_recoveries drec ON drec.issue_id = ${issues.id}
-      LEFT JOIN display_replay_holds dhold ON dhold.issue_id = ${issues.id}
+      LEFT JOIN display_recovery_signals drec ON drec.issue_id = ${issues.id}
       LEFT JOIN display_pending_interactions dpi ON dpi.issue_id = ${issues.id}
     ),
     matched AS MATERIALIZED (

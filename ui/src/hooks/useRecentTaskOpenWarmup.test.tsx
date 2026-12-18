@@ -207,7 +207,7 @@ describe("useRecentTaskOpenWarmup", () => {
     await settle();
     act(() => root.unmount());
     root = createRoot(container);
-    render({ tasks: tasks(2), navigationKey: "/PAP/dashboard" });
+    render({ tasks: tasks(2), navigationKey: "/ACME/tasks" });
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
   });
@@ -219,7 +219,7 @@ describe("useRecentTaskOpenWarmup", () => {
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
     queryClient.clear();
     vi.setSystemTime(Date.now() + CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS + 1);
-    render({ tasks: tasks(2), navigationKey: "/PAP/dashboard" });
+    render({ tasks: tasks(2), navigationKey: "/ACME/tasks" });
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(2);
     expect(chatBootstrap.mock.calls[1]![1]).toEqual(["id-0", "id-1"]);
@@ -647,7 +647,7 @@ describe("useRecentTaskOpenWarmup", () => {
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
 
-    render({ tasks: tasks(2), navigationKey: "/ACME/dashboard" });
+    render({ tasks: tasks(2), navigationKey: "/ACME/tasks" });
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(2);
     expect(queryClient.getQueryData([...queryKeys.issues.detail("PAP-0"), "core"])).toMatchObject({ id: "id-0" });
@@ -689,6 +689,14 @@ describe("useRecentTaskOpenWarmup", () => {
     await settle();
     expect(chatBootstrap).not.toHaveBeenCalled();
 
+    render({ tasks: tasks(4), navigationKey: "/ACME/dashboard" });
+    await settle();
+    expect(chatBootstrap).not.toHaveBeenCalled();
+
+    render({ tasks: tasks(4), navigationKey: "/ACME/dashboard/live" });
+    await settle();
+    expect(chatBootstrap).not.toHaveBeenCalled();
+
     render({ tasks: tasks(4), navigationKey: "/ACME/issues?view=mine" });
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
@@ -706,8 +714,6 @@ describe("useRecentTaskOpenWarmup", () => {
       "/ACME/inbox/mine",
       "/chats",
       "/ACME/chats/agent-1",
-      "/dashboard",
-      "/ACME/dashboard/live",
     ]) {
       expect(isTaskFocusedWarmupRoute(path), path).toBe(true);
     }
@@ -715,6 +721,9 @@ describe("useRecentTaskOpenWarmup", () => {
     for (const path of [
       "/",
       "/ACME",
+      "/dashboard",
+      "/ACME/dashboard",
+      "/ACME/dashboard/live",
       "/decisions",
       "/ACME/decisions/queues/approvals",
       "/agents/agent-1/permissions",
