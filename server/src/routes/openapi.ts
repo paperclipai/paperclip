@@ -30,6 +30,10 @@ import {
   experimentalApiQueries,
 } from "./experimental-api-paths.js";
 import { registerRecordOpenApiRoutes } from "./openapi-records.js";
+import {
+  providerAdmissionLaneKeySchema,
+  putProviderAdmissionLaneSchema,
+} from "./provider-admission.js";
 import { Router } from "express";
 import type { DeploymentMode } from "@paperclipai/shared";
 import { unauthorized } from "../errors.js";

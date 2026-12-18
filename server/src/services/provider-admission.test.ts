@@ -1,0 +1,292 @@
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  agentWakeupRequests,
+  agents,
+  companies,
+  createDb,
+  heartbeatRuns,
+  providerAdmissionBindings,
+  providerAdmissionLanes,
+  providerAdmissionReservations,
+} from "@paperclipai/db";
+import {
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "../__tests__/helpers/embedded-postgres.js";
+import {
+  providerAdmissionPaceIntervalMs,
+  providerAdmissionService,
+  providerAdmissionWindowError,
+} from "./provider-admission.js";
+
+describe("provider admission replay", () => {
+  /** covers: AC-1 (spec: SOL-23440 design-note §5) */
+  it("AC-1: fails closed for missing, reversed, expired, future, and stale windows", () => {
+    const now = new Date("2026-12-18T12:00:00.000Z");
+    const valid = {
+      now,
+      windowId: "weekly:2026-12-24T21:07:37Z",
+      providerUsedBasisPoints: 7_700,
+      observedAt: new Date("2026-12-18T11:59:00.000Z"),
+      resetAt: new Date("2026-12-24T21:07:37.000Z"),
+      snapshotMaxAgeSeconds: 300,
+    };
+    expect(providerAdmissionWindowError({ ...valid, windowId: null })).toBe("provider_window_missing");
+    expect(providerAdmissionWindowError({ ...valid, resetAt: valid.observedAt })).toBe("provider_window_reversed");
+    expect(providerAdmissionWindowError({ ...valid, resetAt: now })).toBe("provider_window_expired");
+    expect(
+      providerAdmissionWindowError({
+        ...valid,
+        observedAt: new Date("2026-12-18T12:00:01.000Z"),
+      }),
+    ).toBe("provider_snapshot_from_future");
+    expect(
+      providerAdmissionWindowError({
+        ...valid,
+        observedAt: new Date("2026-12-18T11:54:59.999Z"),
+      }),
+    ).toBe("provider_snapshot_stale");
+    expect(providerAdmissionWindowError(valid)).toBeNull();
+  });
+
+  /** covers: AC-2 (spec: SOL-23440 design-note §2/§5) */
+  it("AC-2: derives bounded pacing from usable points and actual reset time", () => {
+    const now = new Date("2026-12-18T12:00:00.000Z");
+    const resetAt = new Date("2026-12-19T12:00:00.000Z");
+    expect(
+      providerAdmissionPaceIntervalMs({
+        now,
+        resetAt,
+        usableBasisPoints: 1_300,
+        reservationBasisPoints: 100,
+      }),
+    ).toBe(Math.ceil((100 * 86_400_000) / 1_300));
+    expect(
+      providerAdmissionPaceIntervalMs({
+        now,
+        resetAt,
+        usableBasisPoints: 0,
+        reservationBasisPoints: 100,
+      }),
+    ).toBeNull();
+    expect(
+      providerAdmissionPaceIntervalMs({
+        now,
+        resetAt: now,
+        usableBasisPoints: 1_300,
+        reservationBasisPoints: 100,
+      }),
+    ).toBeNull();
+  });
+});
+
+const support = await getEmbeddedPostgresTestSupport();
+(support.supported ? describe : describe.skip)(
+  "durable provider admission (embedded postgres)",
+  () => {
+    let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+    let db: ReturnType<typeof createDb>;
+
+    beforeAll(async () => {
+      database = await startEmbeddedPostgresTestDatabase("provider-admission-");
+      db = createDb(database.connectionString);
+    }, 30_000);
+
+    afterAll(async () => {
+      await database?.cleanup();
+    });
+
+    async function seedLane(input?: {
+      providerUsedBasisPoints?: number;
+      reserveBasisPoints?: number;
+      reservationBasisPoints?: number;
+      windowId?: string;
+      selector?: boolean;
+    }) {
+      const companyId = randomUUID();
+      const agentId = randomUUID();
+      const now = new Date();
+      await db.insert(companies).values({
+        id: companyId,
+        name: "Provider admission test",
+        issuePrefix: `P${companyId.slice(0, 7)}`,
+      });
+      await db.insert(agents).values({
+        id: agentId,
+        companyId,
+        name: "Agent",
+        role: "general",
+        adapterType: "codex_local",
+        status: "idle",
+        adapterConfig: {
+          env: {
+            CODEX_HOME: { type: "plain", value: "/home/egor/.codex" },
+          },
+        },
+      });
+      const [lane] = await db
+        .insert(providerAdmissionLanes)
+        .values({
+          laneKey: `codex-a-${agentId}`,
+          selectorJson: input?.selector
+            ? {
+                adapterType: "codex_local",
+                envName: "CODEX_HOME",
+                envValue: "/home/egor/.codex",
+              }
+            : null,
+          reserveBasisPoints: input?.reserveBasisPoints ?? 1_000,
+          reservationBasisPoints: input?.reservationBasisPoints ?? 100,
+          snapshotMaxAgeSeconds: 300,
+          windowId: input?.windowId ?? "weekly:one",
+          providerUsedBasisPoints: input?.providerUsedBasisPoints ?? 8_900,
+          observedAt: now,
+          resetAt: new Date(now.getTime() + 86_400_000),
+        })
+        .returning();
+      if (!input?.selector) {
+        await db.insert(providerAdmissionBindings).values({
+          agentId,
+          laneId: lane.id,
+        });
+      }
+      return { companyId, agentId, lane, now };
+    }
+
+    async function createRun(companyId: string, agentId: string) {
+      return db
+        .insert(heartbeatRuns)
+        .values({ companyId, agentId })
+        .returning()
+        .then((rows) => rows[0]);
+    }
+
+    /** covers: AC-3 (spec: SOL-23440 design-note §2/§5) */
+    it("AC-3: atomically admits one concurrent reservation and replays it after restart", async () => {
+      const { companyId, agentId, now } = await seedLane();
+      const [first, second] = await Promise.all([
+        createRun(companyId, agentId),
+        createRun(companyId, agentId),
+      ]);
+      const service = providerAdmissionService(db);
+      const decisions = await Promise.all([
+        service.admitRun(first, now),
+        service.admitRun(second, now),
+      ]);
+      expect(decisions.map((decision) => decision.outcome).sort()).toEqual([
+        "deferred",
+        "reserved",
+      ]);
+      const reservedRun = decisions[0].outcome === "reserved" ? first : second;
+      expect(
+        await providerAdmissionService(db).admitRun(reservedRun, now),
+      ).toEqual({ outcome: "already_reserved" });
+      expect(
+        await db
+          .select()
+          .from(providerAdmissionReservations)
+          .where(eq(providerAdmissionReservations.status, "reserved")),
+      ).toHaveLength(1);
+      expect(await service.listDueAgentIds(now)).toEqual([]);
+      expect(
+        await service.listDueAgentIds(
+          new Date(now.getTime() + 2 * 86_400_000),
+        ),
+      ).toEqual([{ agentId }]);
+    });
+
+    /** covers: AC-4 (spec: SOL-23440 design-note §2/§5) */
+    it("AC-4: reconciles interrupted work and does not double count across a reset", async () => {
+      const { companyId, agentId, lane, now } = await seedLane({
+        providerUsedBasisPoints: 8_800,
+      });
+      const first = await createRun(companyId, agentId);
+      expect((await providerAdmissionService(db).admitRun(first, now)).outcome).toBe(
+        "reserved",
+      );
+      await db
+        .update(heartbeatRuns)
+        .set({ status: "interrupted", finishedAt: now })
+        .where(eq(heartbeatRuns.id, first.id));
+      await db
+        .update(providerAdmissionLanes)
+        .set({ nextAdmissibleAt: null })
+        .where(eq(providerAdmissionLanes.id, lane.id));
+      const second = await createRun(companyId, agentId);
+      expect((await providerAdmissionService(db).admitRun(second, now)).outcome).toBe(
+        "reserved",
+      );
+
+      await db
+        .update(providerAdmissionLanes)
+        .set({
+          windowId: "weekly:two",
+          providerUsedBasisPoints: 8_900,
+          observedAt: now,
+          resetAt: new Date(now.getTime() + 2 * 86_400_000),
+          nextAdmissibleAt: null,
+        })
+        .where(eq(providerAdmissionLanes.id, lane.id));
+      const third = await createRun(companyId, agentId);
+      expect((await providerAdmissionService(db).admitRun(third, now)).outcome).toBe(
+        "reserved",
+      );
+    });
+
+    /** covers: AC-5 (spec: SOL-23440 design-note §1/§5) */
+    it("AC-5: exempts only a verified manual user wake from a missing snapshot", async () => {
+      const { companyId, agentId, lane, now } = await seedLane();
+      await db
+        .update(providerAdmissionLanes)
+        .set({
+          windowId: null,
+          providerUsedBasisPoints: null,
+          observedAt: null,
+          resetAt: null,
+        })
+        .where(eq(providerAdmissionLanes.id, lane.id));
+      const [wake] = await db
+        .insert(agentWakeupRequests)
+        .values({
+          companyId,
+          agentId,
+          source: "on_demand",
+          triggerDetail: "manual",
+          requestedByActorType: "user",
+          payload: { manualUserWake: true },
+        })
+        .returning();
+      const [manualRun] = await db
+        .insert(heartbeatRuns)
+        .values({ companyId, agentId, wakeupRequestId: wake.id })
+        .returning();
+      expect(await providerAdmissionService(db).admitRun(manualRun, now)).toEqual({
+        outcome: "owner_exempt",
+      });
+      const automationRun = await createRun(companyId, agentId);
+      expect(await providerAdmissionService(db).admitRun(automationRun, now)).toMatchObject({
+        outcome: "deferred",
+        reason: "provider_window_missing",
+      });
+    });
+
+    /** covers: AC-7 (spec: SOL-23440 design-note §1/§5) */
+    it("AC-7: matches the live adapter identity and releases an agent that leaves the lane", async () => {
+      const { companyId, agentId, now } = await seedLane({ selector: true });
+      const codexRun = await createRun(companyId, agentId);
+      expect((await providerAdmissionService(db).admitRun(codexRun, now)).outcome).toBe(
+        "reserved",
+      );
+      await db
+        .update(agents)
+        .set({ adapterType: "claude_local", adapterConfig: {} })
+        .where(eq(agents.id, agentId));
+      const claudeRun = await createRun(companyId, agentId);
+      expect(await providerAdmissionService(db).admitRun(claudeRun, now)).toEqual({
+        outcome: "unscoped",
+      });
+    });
+  },
+);

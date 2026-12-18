@@ -152,6 +152,7 @@ import {
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
+import { providerAdmissionService } from "../provider-admission.js";
 import {
   CHAT_CONTROL_RECOVERY_ADMISSION_KEY,
   CHAT_CONTROL_RECOVERY_STOP_CODE,
@@ -527,6 +528,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   } = dependencies;
 
   const isRunAdmissionClosed = () => isStartAdmissionClosed() || isReattachPhaseActive();
+  const providerAdmission = providerAdmissionService(db);
 
   const { parseHeartbeatPolicy, getHeartbeatDailyCapBlock, hasActionableTimerWork, nextTimerHeartbeatAt } = createHeartbeatTimerPolicy(db);
 
@@ -1526,6 +1528,45 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const responsibleUserId = responsibleUserIdResult.value;
     const stalenessMs = Date.now() - stalenessStartMs;
     const claimedAt = new Date();
+    const providerAdmissionDecision = await providerAdmission.admitRun(
+      run,
+      claimedAt,
+    );
+    if (providerAdmissionDecision.outcome === "deferred") {
+      await db.transaction(async (tx) => {
+        const [current] = await tx
+          .select({
+            status: heartbeatRuns.status,
+            contextSnapshot: heartbeatRuns.contextSnapshot,
+          })
+          .from(heartbeatRuns)
+          .where(eq(heartbeatRuns.id, run.id))
+          .for("update")
+          .limit(1);
+        if (current?.status !== "queued") return;
+        await tx
+          .update(heartbeatRuns)
+          .set({
+            contextSnapshot: {
+              ...parseObject(current.contextSnapshot),
+              providerAdmissionWait: {
+                laneKey: providerAdmissionDecision.laneKey,
+                reason: providerAdmissionDecision.reason,
+                retryAt:
+                  providerAdmissionDecision.retryAt?.toISOString() ?? null,
+              },
+            },
+            updatedAt: claimedAt,
+          })
+          .where(
+            and(
+              eq(heartbeatRuns.id, run.id),
+              eq(heartbeatRuns.status, "queued"),
+            ),
+          );
+      });
+      return null;
+    }
     let hadPredecessorExecutionRun = false;
     // All ordinary and comment claims use the same company-scoped issue
     // lock. A batch may claim several runs before executeRun tracks any owner.
@@ -1935,6 +1976,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             })
         : null;
     if (queuedCommentClaim?.kind === "cancelled") {
+      await providerAdmission.releaseRun(run.id, new Date());
       await appendRunEvent(queuedCommentClaim.run, {
         eventType: "lifecycle",
         stream: "system",
@@ -2025,7 +2067,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
           throw error;
         });
-    if (!claimed) return null;
+    if (!claimed) {
+      const [current] = await db
+        .select({ status: heartbeatRuns.status })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, run.id))
+        .limit(1);
+      if (current?.status === "queued") {
+        await providerAdmission.releaseRun(run.id, new Date());
+      }
+      return null;
+    }
     const claimTxMs = Date.now() - claimTxStartMs;
     logger.info(
       {
@@ -3099,6 +3151,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       triggerDetail,
       payload,
     });
+    const executionStageId = readNonEmptyString(
+      parseObject(enrichedContextSnapshot.executionStage).stageId,
+    );
+    const wakeScopeKey = taskKey
+      ? executionStageId
+        ? `${taskKey}:stage:${executionStageId}`
+        : `${taskKey}:issue`
+      : null;
     const isManualContextCompactionWake = () => Boolean(
       reason === CONTEXT_COMPACTION_WAKE_REASON && source === "on_demand" && triggerDetail === "manual"
       && opts.manualUserWake === true && opts.requestedByActorType === "user"
@@ -5649,17 +5709,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const sameScopeQueuedRun = activeRuns.find(
       (candidate) =>
         candidate.status === "queued" &&
-        isSameTaskScope(runTaskKey(candidate), taskKey),
+        isSameTaskScope(runTaskKey(candidate), wakeScopeKey),
     );
     const sameScopeScheduledRetryRun = activeRuns.find(
       (candidate) =>
         candidate.status === "scheduled_retry" &&
-        isSameTaskScope(runTaskKey(candidate), taskKey),
+        isSameTaskScope(runTaskKey(candidate), wakeScopeKey),
     );
     const sameScopeRunningRun = activeRuns.find(
       (candidate) =>
         candidate.status === "running" &&
-        isSameTaskScope(runTaskKey(candidate), taskKey),
+        isSameTaskScope(runTaskKey(candidate), wakeScopeKey),
     );
     const shouldQueueFollowupForRunningWake =
       Boolean(sameScopeRunningRun) &&
@@ -5687,41 +5747,57 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       : filterZombieCoalesceTarget(rawCoalescedTarget, liveRunExecutions);
 
     if (coalescedTargetRun) {
-      const mergedContextSnapshot = mergeCoalescedContextSnapshot(
-        coalescedTargetRun.contextSnapshot,
-        enrichedContextSnapshot,
-        {
-          preserveExistingInteractionContinuation:
-            coalescedTargetRun.status === "queued" ||
-            coalescedTargetRun.status === "scheduled_retry",
-        },
-      );
-      const mergedRun = await db
-        .update(heartbeatRuns)
-        .set({
-          contextSnapshot: mergedContextSnapshot,
-          updatedAt: new Date(),
-        })
-        .where(eq(heartbeatRuns.id, coalescedTargetRun.id))
-        .returning()
-        .then((rows) => rows[0] ?? coalescedTargetRun);
-
-      await db.insert(agentWakeupRequests).values({
-        ...durableReceiptFields,
-        companyId: agent.companyId,
-        agentId,
-        source,
-        triggerDetail,
-        reason,
-        payload,
-        status: "coalesced",
-        coalescedCount: 1,
-        requestedByActorType: opts.requestedByActorType ?? null,
-        requestedByActorId: opts.requestedByActorId ?? null,
-        idempotencyKey: opts.idempotencyKey ?? null,
-        runId: mergedRun.id,
-        finishedAt: new Date(),
+      const mergedRun = await db.transaction(async (tx) => {
+        const [locked] = await tx
+          .select()
+          .from(heartbeatRuns)
+          .where(eq(heartbeatRuns.id, coalescedTargetRun.id))
+          .for("update")
+          .limit(1);
+        if (
+          !locked ||
+          !EXECUTION_PATH_HEARTBEAT_RUN_STATUSES.includes(
+            locked.status as (typeof EXECUTION_PATH_HEARTBEAT_RUN_STATUSES)[number],
+          ) ||
+          !isSameTaskScope(runTaskKey(locked), wakeScopeKey)
+        ) return null;
+        const mergedContextSnapshot = mergeCoalescedContextSnapshot(
+          locked.contextSnapshot,
+          enrichedContextSnapshot,
+          {
+            preserveExistingInteractionContinuation:
+              locked.status === "queued" || locked.status === "scheduled_retry",
+          },
+        );
+        const [updated] = await tx
+          .update(heartbeatRuns)
+          .set({ contextSnapshot: mergedContextSnapshot, updatedAt: new Date() })
+          .where(eq(heartbeatRuns.id, locked.id))
+          .returning();
+        await tx.insert(agentWakeupRequests).values({
+          ...durableReceiptFields,
+          companyId: agent.companyId,
+          agentId,
+          source,
+          triggerDetail,
+          reason,
+          payload,
+          status: "coalesced",
+          coalescedCount: 1,
+          requestedByActorType: opts.requestedByActorType ?? null,
+          requestedByActorId: opts.requestedByActorId ?? null,
+          idempotencyKey: opts.idempotencyKey ?? null,
+          runId: updated?.id ?? locked.id,
+          finishedAt: new Date(),
+        });
+        return updated ?? locked;
       });
+      if (!mergedRun) {
+        return enqueueWakeup(agentId, {
+          ...opts,
+          allowRunCoalescing: false,
+        });
+      }
       return recheckUsageWaitOnReply(mergedRun);
     }
 
@@ -5732,6 +5808,52 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       await tx.execute(
         sql`select id from agents where id = ${agentId} and company_id = ${agent.companyId} for update`,
       );
+
+      if (opts.allowRunCoalescing !== false && !opts.manualUserWake) {
+        const currentCandidates = await tx
+          .select()
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.agentId, agentId),
+              inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]),
+            ),
+          )
+          .orderBy(desc(heartbeatRuns.createdAt))
+          .for("update");
+        const currentTarget = currentCandidates.find((candidate) =>
+          isSameTaskScope(runTaskKey(candidate), wakeScopeKey),
+        );
+        if (currentTarget) {
+          const mergedContextSnapshot = mergeCoalescedContextSnapshot(
+            currentTarget.contextSnapshot,
+            enrichedContextSnapshot,
+            { preserveExistingInteractionContinuation: true },
+          );
+          const [updated] = await tx
+            .update(heartbeatRuns)
+            .set({ contextSnapshot: mergedContextSnapshot, updatedAt: new Date() })
+            .where(eq(heartbeatRuns.id, currentTarget.id))
+            .returning();
+          await tx.insert(agentWakeupRequests).values({
+            ...durableReceiptFields,
+            companyId: agent.companyId,
+            agentId,
+            source,
+            triggerDetail,
+            reason,
+            payload,
+            status: "coalesced",
+            coalescedCount: 1,
+            requestedByActorType: opts.requestedByActorType ?? null,
+            requestedByActorId: opts.requestedByActorId ?? null,
+            idempotencyKey: opts.idempotencyKey ?? null,
+            runId: updated?.id ?? currentTarget.id,
+            finishedAt: new Date(),
+          });
+          return { kind: "coalesced" as const, run: updated ?? currentTarget };
+        }
+      }
 
       const dailyCapBlock = await getHeartbeatDailyCapBlock(
         agent,
@@ -5834,6 +5956,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     });
 
     if (queueOutcome.kind === "skipped") return null;
+    if (queueOutcome.kind === "coalesced") {
+      await startNextQueuedRunForAgent(agent.id);
+      return recheckUsageWaitOnReply(queueOutcome.run);
+    }
     admission?.saved();
     const newRun = queueOutcome.run;
 

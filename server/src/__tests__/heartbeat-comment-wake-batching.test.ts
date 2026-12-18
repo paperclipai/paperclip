@@ -28,6 +28,8 @@ import {
   issues,
   issueTreeHolds,
   nativeRunFinalizations,
+  providerAdmissionBindings,
+  providerAdmissionLanes,
   toolApplications,
   toolConnections,
 } from "@paperclipai/db";
@@ -346,6 +348,93 @@ describeEmbeddedPostgres("heartbeat comment wake batching", () => {
     }
     return wake as Record<string, unknown>;
   }
+
+  /** covers: AC-6 (spec: SOL-23440 design-note §3/§5) */
+  it("AC-6: losslessly coalesces concurrent material comments into one queued issue run", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
+    const heartbeat = heartbeatService(db);
+
+    await db.insert(companies).values(wakeCompanyRow(companyId, issuePrefix));
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Coalescing Agent",
+      role: "engineer",
+      status: "idle",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Coalesce concurrent comments",
+      status: "todo",
+      priority: "medium",
+      responsibleUserId: "responsible-user",
+      assigneeAgentId: agentId,
+      issueNumber: 1,
+      identifier: `${issuePrefix}-1`,
+    });
+    const comments = await db
+      .insert(issueComments)
+      .values([
+        { companyId, issueId, authorUserId: "user-1", body: "First evidence" },
+        { companyId, issueId, authorUserId: "user-2", body: "Second evidence" },
+      ])
+      .returning();
+    const [lane] = await db
+      .insert(providerAdmissionLanes)
+      .values({ laneKey: `codex-a-${agentId}` })
+      .returning();
+    await db.insert(providerAdmissionBindings).values({ agentId, laneId: lane.id });
+
+    const wake = (commentId: string, userId: string) =>
+      heartbeat.wakeup(agentId, {
+        source: "automation",
+        triggerDetail: "system",
+        reason: "issue_commented",
+        payload: { issueId, commentId },
+        contextSnapshot: {
+          issueId,
+          taskId: issueId,
+          commentId,
+          wakeCommentId: commentId,
+          wakeReason: "issue_commented",
+        },
+        requestedByActorType: "user",
+        requestedByActorId: userId,
+      });
+    const results = await Promise.all([
+      wake(comments[0].id, "user-1"),
+      wake(comments[1].id, "user-2"),
+    ]);
+    expect(results[0]?.id).toBe(results[1]?.id);
+
+    const queued = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.agentId, agentId),
+          eq(heartbeatRuns.status, "queued"),
+        ),
+      );
+    expect(queued).toHaveLength(1);
+    expect(queued[0].contextSnapshot?.wakeCommentIds).toEqual(
+      expect.arrayContaining(comments.map((comment) => comment.id)),
+    );
+    expect(
+      await db
+        .select()
+        .from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.runId, queued[0].id)),
+    ).toHaveLength(2);
+  });
 
   it("defers approval-approved wakes for a running issue so the assignee resumes after the run", async () => {
     const companyId = randomUUID();
