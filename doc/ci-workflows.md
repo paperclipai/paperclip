@@ -200,7 +200,11 @@ PR's `cancel-in-progress` concurrency group and would cancel the newer CI. The
 workflow job summary lists each failed or cancelled job and its evidence. Like a maintainer's "Re-run failed jobs", the re-run reuses the
 gate's successful outputs, including its AWS admission. Attempt 2's
 triggering actor is `github-actions[bot]`, so `profile-ci` does not export
-that attempt. Later attempts are never re-run automatically.
+that attempt. Later attempts are never re-run automatically. `ci-runner-loss-rerun.yml`
+also watches scheduled `Release` (`nightly`) runs on `master` (never `workflow_dispatch`,
+`push`, or tagged releases) and re-runs failed jobs once on attempt 1 when every
+failed or cancelled job hit runner loss or a GitHub Actions internal error, refusing
+any re-run once `publish_nightly`'s `Publish nightly` step has started.
 
 The routing workflow also selects the CI scope. Middle PRs in a stack and PRs
 whose diff changes only release notes (`releases/v*.md` or

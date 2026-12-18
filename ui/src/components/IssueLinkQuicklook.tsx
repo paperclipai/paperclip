@@ -218,7 +218,10 @@ export function IssueQuicklookCard({
         data-slot="task-preview-title"
         to={linkTo}
         state={linkState ?? withIssueDetailHeaderSeed(null, issue)}
-        className="block text-sm font-medium leading-snug hover:underline line-clamp-2"
+        className={cn(
+          "block text-sm font-medium leading-snug hover:underline line-clamp-2",
+          workContentClassForCompany(issue.companyId, selectedCompanyId),
+        )}
       >
         {issue.title}
       </RouterDom.Link>

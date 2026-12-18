@@ -445,12 +445,13 @@ test("summary cells cannot break the table", () => {
   assert.match(summary, /\| ci \/ a\\\|b \| no \| line one line \\\| two \|/);
 });
 
-test("workflow acts only on failed or cancelled first attempts of the canonical PR and merge-queue workflows", () => {
-  assert.match(workflow, /^on:\n {2}workflow_run:\n {4}workflows: \[PR, Merge queue checks\]\n {4}types: \[completed\]$/m);
+test("workflow acts only on failed or cancelled first attempts of the canonical PR, merge-queue, and scheduled Release workflows", () => {
+  assert.match(workflow, /^on:\n {2}workflow_run:\n {4}workflows: \[PR, Merge queue checks, Release\]\n {4}types: \[completed\]$/m);
   assert.match(workflow, /^permissions: \{\}$/m);
   assert.match(workflow, /^ {2}group: ci-runner-loss-rerun-\$\{\{ github\.event\.workflow_run\.id \}\}$/m);
 
-  const [rerunJob, requeueJob] = workflow.split(/^ {2}requeue:\n/m);
+  const [rerunJob, restAfterRerun] = workflow.split(/^ {2}requeue:\n/m);
+  const [requeueJob, nightlyJob] = restAfterRerun.split(/^ {2}rerun_nightly:\n/m);
   const rerunCondition = rerunJob.match(/^ {4}if: >-\n((?: {6}.+\n)+)/m)?.[1].replace(/\s+/g, " ").trim();
   assert.equal(rerunCondition, [
     "github.repository == 'paperclipai/paperclip' &&",
@@ -477,13 +478,28 @@ test("workflow acts only on failed or cancelled first attempts of the canonical 
   const requeuePermissions = requeueJob.match(/^ {4}permissions:\n((?: {6}.+\n)+)/m)[1]
     .split("\n").filter((line) => /^ {6}[a-z-]+:/.test(line)).map((line) => line.trim());
   assert.deepEqual(requeuePermissions, ["actions: read", "checks: read", "contents: write", "pull-requests: write"]);
+
+  const nightlyCondition = nightlyJob.match(/^ {4}if: >-\n((?: {6}.+\n)+)/m)?.[1].replace(/\s+/g, " ").trim();
+  assert.equal(nightlyCondition, [
+    "github.repository == 'paperclipai/paperclip' &&",
+    "github.repository_id == '1170821064' &&",
+    "github.event_name == 'workflow_run' &&",
+    "github.event.workflow_run.event == 'schedule' &&",
+    "github.event.workflow_run.path == '.github/workflows/release.yml' &&",
+    "(github.event.workflow_run.conclusion == 'failure' ||",
+    "github.event.workflow_run.conclusion == 'cancelled') &&",
+    "github.event.workflow_run.run_attempt == 1",
+  ].join(" "));
+  const nightlyPermissions = nightlyJob.match(/^ {4}permissions:\n((?: {6}.+\n)+)/m)[1]
+    .split("\n").filter((line) => /^ {6}[a-z-]+:/.test(line)).map((line) => line.trim());
+  assert.deepEqual(nightlyPermissions, ["actions: write", "checks: read", "contents: read"]);
 });
 
 test("workflow runs only trusted default-branch code", () => {
-  assert.equal([...workflow.matchAll(/ref: \$\{\{ github\.sha \}\}\n {10}persist-credentials: false\n {10}sparse-checkout: \.github\/scripts\n/g)].length, 2);
+  assert.equal([...workflow.matchAll(/ref: \$\{\{ github\.sha \}\}\n {10}persist-credentials: false\n {10}sparse-checkout: \.github\/scripts\n/g)].length, 3);
   assert.doesNotMatch(workflow, /head_sha|head_branch|download-artifact|secrets\.|pull_request_target/);
-  assert.equal([...workflow.matchAll(/uses: /g)].length, 2);
-  assert.equal([...workflow.matchAll(/runs-on: ubuntu-latest/g)].length, 2);
+  assert.equal([...workflow.matchAll(/uses: /g)].length, 3);
+  assert.equal([...workflow.matchAll(/runs-on: ubuntu-latest/g)].length, 3);
 });
 
 function fakeMergeQueueGithub(data, {

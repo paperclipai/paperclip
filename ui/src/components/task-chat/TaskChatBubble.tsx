@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { QuestionResponseSummary } from "./QuestionAnswerValue";
 import { questionSetForInteraction, questionResponseForInteraction } from "@/lib/question-card";
 import { CoordinatorRelativeTime } from "@/components/coordinator/CoordinatorRelativeTime";
@@ -9,6 +10,7 @@ import { useArtifactsV1Enabled } from "@/hooks/useArtifactsV1Enabled";
 import { ArtifactRow, ArtifactRowGroup, inlineRowStyle, subjectFromAttachmentRef } from "@/components/artifacts/v1";
 import { isTextAttachment } from "@/lib/issue-attachments";
 import { ArtifactPreview } from "@/components/artifacts/ArtifactCard";
+import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { isVideoLikeOutput } from "@/lib/issue-output";
 import { AgentAvatar, type AvatarAgent } from "../AgentAvatar";
 import { Identity } from "../Identity";
@@ -65,6 +67,7 @@ interface TaskChatBubbleProps {
   animateEntry?: boolean;
   /** Action shown beside the queued state for an interruptible message. */
   queuedAction?: ReactNode;
+  queuedLabel?: string;
   /**
    * The settled run turn rendered on this bubble's footer line (round 9):
    * replaces the plain timestamp with "2:34 PM · ✓ Worked · 38s · 3 tools"
@@ -107,7 +110,7 @@ export function TaskChatAgentIdentity({
   const identity = (
     <>
       <span data-testid="task-chat-agent-avatar"><AgentAvatar agent={agent} name={agentName} size={24} /></span>
-      <span className="text-sm font-semibold text-foreground">{agentName}</span>
+      <span className={uiStyle("text-sm font-semibold text-foreground", "text-label font-label text-foreground")}>{agentName}</span>
     </>
   );
   const className = "flex items-center gap-2 px-1";
@@ -179,9 +182,9 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
         && (item.origin === "comment" || item.channel === "final") ? item.sourceRunId : undefined}
       data-testid={testId ?? (human ? "task-chat-human-bubble" : "task-chat-agent-bubble")}
       className={cn(
-        "min-w-0 max-w-full break-words py-2 text-sm",
+        uiStyle("min-w-0 max-w-full break-words py-2 text-sm", "min-w-0 max-w-full break-words py-2 text-copy"),
         ownMessage
-          ? "max-w-(--pct-85) rounded-2xl rounded-br-sm bg-(--liveness-blue) px-3.5 text-white"
+          ? `max-w-(--pct-85) rounded-2xl ${uiStyle("rounded-br-sm", "rounded-br-tail")} bg-(--liveness-blue) px-3.5 text-white`
           : "w-full bg-transparent px-1 text-foreground",
       )}
     >
@@ -206,6 +209,7 @@ function TaskChatBubbleContent({
   item,
   animateEntry = true,
   queuedAction,
+  queuedLabel = "Queued",
   attachedTurn,
   hideAgentIdentity = false,
   actions,
@@ -333,7 +337,7 @@ function TaskChatBubbleContent({
           <ActorProfileIdentity attribution={item.actorProfileAttribution} />
         </span>
       ) : isHuman && !item.isCurrentUser && item.authorName ? (
-        <span className="px-1 text-sm font-semibold text-foreground" data-testid="task-chat-human-identity" data-author-user-id={item.authorUserId}>
+        <span className={uiStyle("px-1 text-sm font-semibold text-foreground", "px-1 text-label font-label text-foreground")} data-testid="task-chat-human-identity" data-author-user-id={item.authorUserId}>
           <Identity name={item.authorName} avatarUrl={paperclipHumanAvatarUrl(item.authorAvatarUrl)} size="default" className="gap-2" />
         </span>
       ) : null}
@@ -366,26 +370,31 @@ function TaskChatBubbleContent({
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             {imageRefs
               .slice(0, imageRefs.length > 4 ? 3 : 4)
-              .map((ref, index) => (
-                <button
-                  key={ref.url}
-                  type="button"
-                  className="group aspect-video min-w-0 overflow-hidden rounded-md bg-muted outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  aria-label={`Open ${ref.name || `image ${index + 1}`}`}
-                  onClick={() => openImage(ref.url)}
-                >
-                  <img
-                    src={ref.openPath ?? ref.url}
-                    alt={ref.name}
-                    loading="lazy"
-                    className="h-full w-full object-cover transition-transform group-hover:scale-(--s-1_02)"
-                  />
-                </button>
-              ))}
+              .map((ref, index) => {
+                const rawPreviewSrc = ref.openPath ?? ref.url;
+                const previewSrc = withArtifactThumbnailSize(rawPreviewSrc, 512) ?? rawPreviewSrc;
+                return (
+                  <button
+                    key={ref.url}
+                    type="button"
+                    className="group aspect-video min-w-0 overflow-hidden rounded-md bg-muted outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    aria-label={`Open ${ref.name || `image ${index + 1}`}`}
+                    onClick={() => openImage(ref.url)}
+                  >
+                    <img
+                      src={previewSrc}
+                      alt={ref.name}
+                      loading="lazy"
+                      decoding="async"
+                      className="h-full w-full object-cover transition-transform group-hover:scale-(--s-1_02)"
+                    />
+                  </button>
+                );
+              })}
             {imageRefs.length > 4 ? (
               <button
                 type="button"
-                className="aspect-video min-w-0 rounded-md bg-muted text-sm font-semibold text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className={`aspect-video min-w-0 rounded-md bg-muted ${uiStyle("text-sm font-semibold", "text-label font-label")} text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring`}
                 aria-label={`Open ${imageRefs.length - 3} more screenshots`}
                 onClick={() => openImage(imageRefs[3].url)}
               >
@@ -446,10 +455,10 @@ function TaskChatBubbleContent({
       ) : null}
       {!isHuman && item.verificationCaveats?.length ? (
         <div
-          className="mx-1 w-(--sz-calc-7) rounded-md border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-xs"
+          className={`mx-1 w-(--sz-calc-7) rounded-md border ${uiStyle("border-amber-500/25 bg-amber-500/5", "border-warning/30 bg-warning-surface")} px-3 py-2 text-xs`}
           data-testid="task-chat-verification-caveats"
         >
-          <p className="font-medium text-amber-800 dark:text-amber-200">
+          <p className={uiStyle("font-medium text-amber-800 dark:text-amber-200", "font-medium text-warning")}>
             Verification caveat
           </p>
           <ul className="mt-1 space-y-1 text-muted-foreground">
@@ -472,7 +481,7 @@ function TaskChatBubbleContent({
       {coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp!} /></span> : null}
       {item.optimistic ? (
         <span className="flex min-h-7 items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
-          <span>{item.optimistic === "queued" ? "Queued" : "Sending…"}</span>
+          <span>{item.optimistic === "queued" ? queuedLabel : "Sending…"}</span>
           {item.optimistic === "queued" ? queuedAction : null}
         </span>
       ) : attachedTurn ? (

@@ -94,3 +94,44 @@ it("keeps Stop pending across lease release and delivers after normal ownership 
   vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "false");
   expect(await nativeCancellationHasUnsettledOwner(b, runId)).toBe(false);
 });
+// Production (PAPERCLIP-BACKEND-BJ): the remote owner finished the run with a
+// result snapshot read before this Stop's intent committed. The terminal write
+// erased the intent, and the waiting Stop answered HTTP 500 as a conflict.
+it("reports a run that finished before its owner received the Stop, not an intent conflict", async () => {
+  await b.update(heartbeatRuns).set({ status: "running", resultJson: { summary: "still working" } }).where(eq(heartbeatRuns.id, runId));
+  // A live run that lost its intent is still a hard conflict.
+  await expect(waitForNativeCancellation(b, { companyId, runId, intentId }, 50)).rejects.toThrow("native_cancellation_intent_conflict");
+  await b.update(heartbeatRuns).set({ status: "succeeded", resultJson: { summary: "finished" } }).where(eq(heartbeatRuns.id, runId));
+  await expect(waitForNativeCancellation(b, { companyId, runId, intentId }, 50)).rejects.toThrow("native_cancellation_run_settled");
+  expect(provider.stop).not.toHaveBeenCalled();
+});
+it("reports a run that finished after the waiter first read the pending Stop", async () => {
+  // No schema: the live delivery worker skips this intent, so only completion can settle the wait.
+  await b.update(heartbeatRuns).set({ status: "running", resultJson: { nativeCancellation: { intentId, dispatchState: "pending" } } })
+    .where(eq(heartbeatRuns.id, runId));
+  const waiting = waitForNativeCancellation(b, { companyId, runId, intentId }, 1_000);
+  await new Promise(resolve => setTimeout(resolve, 150));
+  // Completion commits without a nativeCancellation notification.
+  await b.update(heartbeatRuns).set({ status: "succeeded", resultJson: { summary: "finished" } }).where(eq(heartbeatRuns.id, runId));
+  await expect(waiting).rejects.toThrow("native_cancellation_run_settled");
+  expect(provider.stop).not.toHaveBeenCalled();
+});
+it("answers Stop as pending at its deadline even when the final read cannot finish", async () => {
+  await b.update(heartbeatRuns).set({ status: "running", resultJson: { nativeCancellation: { intentId, dispatchState: "pending" } } })
+    .where(eq(heartbeatRuns.id, runId));
+  const select = b.select.bind(b);
+  let reads = 0;
+  // The first read is real; every later read stalls like an exhausted pool.
+  const stalled = vi.spyOn(b, "select").mockImplementation(((...args: Parameters<typeof select>) => reads++ === 0 ? select(...args)
+    : { from: () => ({ where: () => ({ limit: () => new Promise(() => {}) }) }) }) as never);
+  try {
+    const waiting = waitForNativeCancellation(b, { companyId, runId, intentId }, 200);
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    // Five times the 200 ms deadline: a wait that is still open here is hung.
+    const hung = new Promise(resolve => { watchdog = setTimeout(() => resolve("still waiting"), 1_000); });
+    try {
+      await expect(Promise.race([waiting, hung])).rejects.toThrow("native_cancellation_pending_recovery");
+    } finally { clearTimeout(watchdog); }
+    expect(reads).toBe(2);
+  } finally { stalled.mockRestore(); }
+});

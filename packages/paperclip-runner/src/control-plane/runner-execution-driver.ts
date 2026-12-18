@@ -46,6 +46,8 @@ export interface RunnerExecutionDriver {
   ) => Promise<{
     connectUrl?: string;
     connection?: RunnerProcessConnection;
+    /** Optional read-only prefetch of the next ingress endpoint before activate(). */
+    prefetchEndpoint?: () => void;
     activate?: () => Promise<void> | void;
     ready?: () => Promise<void>;
     failure?: Promise<never>;

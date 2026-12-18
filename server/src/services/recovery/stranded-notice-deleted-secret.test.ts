@@ -9,6 +9,7 @@ describe("task recovery after a company secret is deleted", () => {
       missingBindings: [
         { bindingType: "secret_ref", consumerType: "agent", configPath: "apiKey", envKey: "apiKey", secretName: null },
         { bindingType: "user_secret_ref", consumerType: "project", configPath: "env.OTHER_KEY", envKey: "OTHER_KEY" },
+        { bindingType: "secret_ref", consumerType: "agent", envKey: "invalid key" },
       ],
     });
     expect(notice.body).toContain("apiKey (agent adapter configuration)");

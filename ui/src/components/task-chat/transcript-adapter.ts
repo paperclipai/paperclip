@@ -2573,6 +2573,7 @@ export function coalesceSettledTurns(
         const mcpStartupFailures = mergeMcpStartupFailures(held.mcpStartupFailures, item.mcpStartupFailures);
         out.push({
           ...held,
+          sourceRunId: item.sourceRunId ?? held.sourceRunId,
           items: [...held.items, ...item.items],
           ...(mcpStartupFailures ? { mcpStartupFailures } : {}),
           finalResponse: item.finalResponse ?? held.finalResponse,

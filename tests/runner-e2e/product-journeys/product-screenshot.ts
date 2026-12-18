@@ -19,10 +19,17 @@ export async function captureProductScreenshot(page: Page, origin: string, file:
   const product = page.locator("main#main-content");
   try { await product.waitFor({ state: "visible", timeout: timeout(10_000) }); }
   catch { throw new JourneyError("failed", "product_screen_unavailable"); }
-  if (!permitted() || !await product.isVisible() || deadlineAt <= Date.now()) throw new JourneyError("failed", "product_screen_unavailable");
-  try { await product.screenshot({ path: file, timeout: timeout(5000) }); }
-  catch (error) {
-    if (error instanceof errors.TimeoutError) throw new JourneyError("failed", "product_screenshot_timeout");
-    throw error;
+  for (const lastAttempt of [false, true]) {
+    if (!permitted() || !await product.isVisible() || !permitted()) {
+      throw new JourneyError("failed", "product_screen_unavailable");
+    }
+    const captureTimeout = timeout(5000);
+    try {
+      await product.screenshot({ path: file, timeout: captureTimeout });
+      return;
+    } catch (error) {
+      if (!(error instanceof errors.TimeoutError)) throw error;
+      if (lastAttempt || deadlineAt <= Date.now()) throw new JourneyError("failed", "product_screenshot_timeout");
+    }
   }
 }

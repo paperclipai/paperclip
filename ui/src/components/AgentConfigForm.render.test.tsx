@@ -7,10 +7,10 @@ import type { Agent, Environment } from "@paperclipai/shared";
 import { getEnvironmentCapabilities } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ToastProvider } from "../context/ToastContext";
-import { OnboardingSignInMark } from "./AdapterLoginChrome";
 import { AdapterLoginPanel, AdapterTypeDropdown, AgentConfigForm } from "./AgentConfigForm";
 import { isBlockedFromReplay } from "@/lib/analytics/replay-recording.test-utils";
 import { ApiError } from "../api/client";
+import { aiConnectionsApi } from "../api/ai-connections";
 import { CodexLocalConfigFields } from "../adapters/codex-local/config-fields";
 import type { AdapterConfigFieldsProps } from "../adapters/types";
 import { createAppQueryClient } from "../lib/query-client";
@@ -240,6 +240,7 @@ describe("AgentConfigForm session replay masking", () => {
     }
     roots = [];
     document.body.innerHTML = "";
+    vi.restoreAllMocks();
     vi.clearAllMocks();
   });
 
@@ -255,10 +256,8 @@ describe("AgentConfigForm session replay masking", () => {
     });
     await act(() => root.render(
       <QueryClientProvider client={client}>
-        <OnboardingSignInMark.Provider value={<span />}>
-          <AdapterLoginPanel companyId="company-1" environmentId="sandbox-1"
-            adapterType="codex_local" autoStart chrome="onboarding" />
-        </OnboardingSignInMark.Provider>
+        <AdapterLoginPanel companyId="company-1" environmentId="sandbox-1"
+          adapterType="codex_local" autoStart chrome="onboarding" />
       </QueryClientProvider>,
     ));
     await vi.waitFor(() => expect(container.textContent).toContain("WXYZ-1234"));
@@ -270,6 +269,103 @@ describe("AgentConfigForm session replay masking", () => {
     });
     await vi.waitFor(() => expect(container.textContent).toContain("This sign-in expired."));
     expect(container.textContent).toContain("Retry sign in");
+  });
+
+  async function mountClaudeLogin(promptError?: Error) {
+    const session = {
+      sessionId: "claude-session-1", environmentId: "sandbox-1", status: "waiting_for_user",
+      expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
+    };
+    mockAgentsApi.getClaudeOAuthTokenStatus.mockImplementation(noActiveSession);
+    mockAgentsApi.startClaudeSetupTokenLogin.mockResolvedValue(session);
+    mockAgentsApi.getClaudeSetupTokenLoginStatus.mockResolvedValue(session);
+    mockAgentsApi.getClaudeSetupTokenLoginPrompt.mockResolvedValue({
+      authorizationUrl: "https://auth.example.test/claude",
+    });
+    if (promptError) mockAgentsApi.getClaudeSetupTokenLoginPrompt.mockRejectedValueOnce(promptError);
+    mockAgentsApi.submitClaudeSetupTokenBrowserCode.mockResolvedValue({});
+    mockAgentsApi.cancelClaudeSetupTokenLogin.mockResolvedValue({});
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    roots.push(root);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(() => root.render(
+      <QueryClientProvider client={client}>
+        <AdapterLoginPanel companyId="company-1" environmentId="sandbox-1"
+          adapterType="claude_local" autoStart chrome="onboarding" />
+      </QueryClientProvider>,
+    ));
+    const codeInput = () => container.querySelector<HTMLInputElement>('input[placeholder="Paste authorization code here"]');
+    await vi.waitFor(() => expect(client.getQueryData(["claude-setup-token-status", "company-1", session.sessionId])).toEqual(session));
+    await vi.waitFor(() => {
+      if (promptError) expect(client.getQueryState(["claude-setup-token-prompt", "company-1", session.sessionId])?.error).toBe(promptError);
+      else expect(codeInput()).not.toBeNull();
+    });
+    await flushReact();
+    return { client, container, codeInput, session };
+  }
+
+  it.each([
+    ["network interruption", new TypeError("Failed to fetch")],
+    ["gateway interruption", new ApiError("Unavailable", 503, { error: "tenant_app_unavailable" })],
+  ])("keeps the Claude code field through a %s on tab return", async (_name, error) => {
+    const { client, container, codeInput, session } = await mountClaudeLogin();
+    mockAgentsApi.getClaudeSetupTokenLoginStatus.mockRejectedValue(error);
+    const visibility = vi.spyOn(document, "visibilityState", "get");
+    visibility.mockReturnValue("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    visibility.mockReturnValue("visible");
+    await act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    await vi.waitFor(() => expect(client.getQueryState(["claude-setup-token-status", "company-1", session.sessionId])?.error).toBe(error));
+    await flushReact();
+
+    expect(container.textContent).not.toContain("Retry sign in");
+    expect(codeInput()).not.toBeNull();
+    expect(codeInput()!.disabled).toBe(false);
+    expect(mockAgentsApi.startClaudeSetupTokenLogin).toHaveBeenCalledOnce();
+    expect(mockAgentsApi.cancelClaudeSetupTokenLogin).not.toHaveBeenCalled();
+    expect(mockAgentsApi.submitClaudeSetupTokenBrowserCode).not.toHaveBeenCalled();
+
+    mockAgentsApi.getClaudeSetupTokenLoginStatus.mockResolvedValue(session);
+    await act(async () => {
+      codeInput()!.dispatchEvent(new Event("paste", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(codeInput(), "fixture-browser-code");
+      codeInput()!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await vi.waitFor(() => expect(mockAgentsApi.submitClaudeSetupTokenBrowserCode).toHaveBeenCalledWith("company-1", session.sessionId, "fixture-browser-code"));
+    client.clear();
+  });
+
+  it.each([403, 404, 500])("shows retry when the Claude status read fails with HTTP %s", async (status) => {
+    const { client, container, codeInput, session } = await mountClaudeLogin();
+    mockAgentsApi.getClaudeSetupTokenLoginStatus.mockRejectedValue(new ApiError("Status failed", status, null));
+    await act(() => client.refetchQueries({ queryKey: ["claude-setup-token-status", "company-1", session.sessionId] }));
+    await vi.waitFor(() => expect(container.textContent).toContain("Retry sign in"));
+    expect(codeInput()).toBeNull();
+    expect(mockAgentsApi.submitClaudeSetupTokenBrowserCode).not.toHaveBeenCalled();
+    client.clear();
+  });
+
+  it("waits for the Claude link through a transient prompt-read failure", async () => {
+    const { client, container, codeInput, session } = await mountClaudeLogin(new ApiError("Unavailable", 503, null));
+    expect(container.textContent).not.toContain("Retry sign in");
+    expect(container.querySelector('a[href="https://auth.example.test/claude"]')).toBeNull();
+    await act(() => client.refetchQueries({ queryKey: ["claude-setup-token-prompt", "company-1", session.sessionId] }));
+    await vi.waitFor(() => expect(container.querySelector('a[href="https://auth.example.test/claude"]')).not.toBeNull());
+    expect(codeInput()).not.toBeNull();
+    expect(mockAgentsApi.startClaudeSetupTokenLogin).toHaveBeenCalledOnce();
+    expect(mockAgentsApi.cancelClaudeSetupTokenLogin).not.toHaveBeenCalled();
+    client.clear();
+  });
+
+  it.each(["failed", "cancelled", "timed_out"])("shows retry when Claude reports %s", async (status) => {
+    const { client, container, codeInput, session } = await mountClaudeLogin();
+    mockAgentsApi.getClaudeSetupTokenLoginStatus.mockResolvedValue({ ...session, status });
+    await act(() => client.refetchQueries({ queryKey: ["claude-setup-token-status", "company-1", session.sessionId] }));
+    await vi.waitFor(() => expect(container.textContent).toContain("Retry sign in"));
+    expect(codeInput()).toBeNull();
+    expect(mockAgentsApi.submitClaudeSetupTokenBrowserCode).not.toHaveBeenCalled();
+    client.clear();
   });
 
   it.each([
@@ -708,5 +804,187 @@ describe("AgentConfigForm session replay masking", () => {
 
     expect(document.body.querySelector('[data-value="antigravity_runtime"]')).toBeNull();
     expect(document.body.querySelector('[data-value="copilot_runtime"]')).toBeNull();
+  });
+
+  it("deduplicates ai-connections and adapterModels to 1x each on account-bound mount and refreshes when the connection changes", async () => {
+    const accounts = {
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: [],
+      pools: [],
+    };
+    const listConnectionsSpy = vi.spyOn(aiConnectionsApi, "list").mockResolvedValue(accounts);
+    mockAgentsApi.adapterModels.mockResolvedValue([{ id: "copilot-model-1", label: "Copilot Model 1" }]);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    const initialBinding = { mode: "responsible_user" as const, provider: "github" as const, method: "subscription" as const };
+    const agent = makeAgent({
+      id: "agent-copilot-1",
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "acpx", acpxAgent: "copilot" },
+      runtimeConfig: { aiConnection: initialBinding },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <ToastProvider>
+              <AgentConfigForm mode="edit" agent={agent} onSave={vi.fn()} />
+            </ToastProvider>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    // All three consumers (AgentConfigForm, useConnectionModels, AiConnectionField)
+    // share the same canonical ["ai-connections", companyId, agentId] query key in edit mode.
+    expect(listConnectionsSpy).toHaveBeenCalledTimes(1);
+    expect(listConnectionsSpy).toHaveBeenCalledWith("company-1", "agent-copilot-1");
+
+    // Account-bound catalog must not fire a second adapterModels request via mount useEffect.
+    expect(mockAgentsApi.adapterModels).toHaveBeenCalledTimes(1);
+
+    // Changing the selected AI connection refreshes the account-bound catalog.
+    const nextBinding = {
+      mode: "responsible_user" as const,
+      provider: "github" as const,
+      method: "api_key" as const,
+    };
+    const updatedAgent = makeAgent({
+      ...agent,
+      runtimeConfig: { aiConnection: nextBinding },
+    });
+    mockAgentsApi.adapterModels.mockResolvedValue([{ id: "copilot-model-2", label: "Copilot Model 2" }]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <ToastProvider>
+              <AgentConfigForm mode="edit" agent={updatedAgent} onSave={vi.fn()} />
+            </ToastProvider>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.adapterModels).toHaveBeenCalledTimes(2);
+    expect(mockAgentsApi.adapterModels).toHaveBeenLastCalledWith(
+      "company-1",
+      "paperclip_runner",
+      expect.objectContaining({
+        acpxAgent: "copilot",
+        aiConnection: nextBinding,
+        agentId: "agent-copilot-1",
+      }),
+    );
+  });
+
+  it("reuses supplied external adapterModels without firing a duplicate adapterModels request when unchanged", async () => {
+    const listConnectionsSpy = vi.spyOn(aiConnectionsApi, "list").mockResolvedValue({
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: [],
+      pools: [],
+    });
+    mockAgentsApi.adapterModels.mockClear();
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    const agent = makeAgent({
+      id: "agent-codex-1",
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "codex" },
+      defaultEnvironmentId: null,
+      runtimeConfig: {},
+    });
+    const externalModels = [{ id: "gpt-5-codex", label: "GPT-5 Codex" }];
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <ToastProvider>
+              <AgentConfigForm
+                mode="edit"
+                agent={agent}
+                adapterModels={externalModels}
+                onSave={vi.fn()}
+              />
+            </ToastProvider>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.adapterModels).not.toHaveBeenCalled();
+    expect(listConnectionsSpy.mock.calls.length).toBeLessThanOrEqual(1);
+  });
+
+  it("fetches the acpxAgent catalog instead of reusing parent externalModels for paperclip_runner acpx grok agents", async () => {
+    vi.spyOn(aiConnectionsApi, "list").mockResolvedValue({
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: [],
+      pools: [],
+    });
+    mockAgentsApi.adapterModels.mockClear();
+    mockAgentsApi.adapterModels.mockResolvedValue([{ id: "grok-4", label: "Grok 4" }]);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    const agent = makeAgent({
+      id: "agent-grok-1",
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "acpx", acpxAgent: "grok" },
+      defaultEnvironmentId: null,
+      runtimeConfig: {},
+    });
+    const parentClaudeModels = [{ id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5" }];
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <ToastProvider>
+              <AgentConfigForm
+                mode="edit"
+                agent={agent}
+                adapterModels={parentClaudeModels}
+                onSave={vi.fn()}
+              />
+            </ToastProvider>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.adapterModels).toHaveBeenCalledTimes(1);
+    expect(mockAgentsApi.adapterModels).toHaveBeenCalledWith(
+      "company-1",
+      "grok_local",
+      expect.objectContaining({
+        provider: "acpx",
+        acpxAgent: "grok",
+      }),
+    );
   });
 });

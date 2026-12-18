@@ -95,6 +95,46 @@ export async function pumpNotifications(state: CodexSessionState): Promise<void>
   }
 
 const NOTIFICATION_TRANSPORT_CAUSE_LIMIT = 1_000;
+const MAX_DESCENDANT_THREAD_IDS = 4_096;
+
+function rememberCodexDescendantThreads(
+  state: CodexSessionState,
+  method: string,
+  threadId: string,
+  item: Record<string, unknown>,
+): void {
+  if (threadId !== state.opened.threadId) return;
+  if (method !== "item/started" && method !== "item/completed") return;
+  const addDescendant = (id: unknown) => {
+    if (
+      typeof id !== "string" ||
+      id.length === 0 ||
+      id.length > 240 ||
+      id === state.opened.threadId ||
+      state.descendantThreadIds.has(id) ||
+      state.descendantThreadIds.size >= MAX_DESCENDANT_THREAD_IDS
+    ) {
+      return;
+    }
+    state.descendantThreadIds.add(id);
+  };
+  if (item.type === "subAgentActivity") {
+    addDescendant(item.agentThreadId);
+    return;
+  }
+  if (
+    method === "item/completed" &&
+    item.type === "collabAgentToolCall" &&
+    item.tool === "spawnAgent" &&
+    item.status === "completed" &&
+    item.senderThreadId === state.opened.threadId &&
+    Array.isArray(item.receiverThreadIds)
+  ) {
+    for (const id of item.receiverThreadIds) {
+      addDescendant(id);
+    }
+  }
+}
 
 function notificationTransportFailureMessage(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
@@ -195,7 +235,8 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
     const identity = classifyCodexNotification({
       method: notification.method, params: notification.params, runId: state.runId,
       rootThreadId: state.opened.threadId, activeTurnId: state.activeTurnId,
-      knownThreads: new Set(state.lineageByThread.keys()), settledTurns: state.historyTurnIds(),
+      knownThreads: new Set([...state.lineageByThread.keys(), ...state.descendantThreadIds]),
+      settledTurns: state.historyTurnIds(),
     });
     if ((identity.classification === "root" || identity.classification === "stale_turn")
       && identity.threadId === state.opened.threadId
@@ -325,6 +366,7 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
       if (notification.method === "item/started" && record(params.item).type === "contextCompaction") {
         state.compactionContext = { preTokens: state.lastContextUsedTokens, postTokens: null };
       }
+      rememberCodexDescendantThreads(state, notification.method, threadId, item);
       for (const canonical of canonicalProviderEventsFromCodex(
         notification.method,
         params,
@@ -363,7 +405,8 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
         lineage.threadId.length === 0 ||
         lineage.threadId === state.opened.threadId ||
         lineage.parentThreadId === null ||
-        !state.lineageByThread.has(lineage.parentThreadId)
+        (!state.lineageByThread.has(lineage.parentThreadId) &&
+          !state.descendantThreadIds.has(lineage.parentThreadId))
       ) {
         return;
       }

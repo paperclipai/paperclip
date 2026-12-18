@@ -37,6 +37,7 @@ import { logActivity } from "../services/activity-log.js";
 import { logger } from "../middleware/logger.js";
 import { releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
+import { aiProviderPluginService } from "../services/ai-provider-plugin.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "../services/ai-billing-policy.js";
 import { validate } from "../middleware/validate.js";
@@ -163,6 +164,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
   const service = aiConnectionService(db);
   const localLogin = localAiLoginService(db);
   const pools = aiConnectionRouterService(db);
+  const pluginProviders = aiProviderPluginService(db, options.pluginWorkerManager);
   router.get("/companies/:companyId/ai-connection-pools", managementGuard("connections:read", "GET /companies/:companyId/ai-connection-pools", { personal: true }), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertBoardOrAgent(req); assertCompanyAccess(req, companyId);
@@ -240,17 +242,51 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     const agentId = req.query.agentId;
     if (agentId !== undefined && !z.string().uuid().safeParse(agentId).success)
       throw unprocessable("Invalid agent ID");
-    const accounts = await filterConnectionManagementRows(db, req, "connections:read", await service.list(
-      companyId, currentUserId, agentId as string | undefined,
-    ), account => ({ connectionId: account.id }));
     const viewer = (req.actor.type === "agent" ? req.actor.onBehalfOfMemberships : req.actor.memberships)
       ?.some(m => m.companyId === companyId && m.membershipRole === "viewer");
     const management = connectionManagementService(db);
     const context = connectionRequestContext(req);
-    const personalDefaultCapability = req.actor.type === "board" ? !viewer && (await management.capability(req.actor, "connections:configure", {
-      type: "connection_management", companyId, purpose: "ai", selfServiceUserId: currentUserId,
-      operation: "PUT /companies/:companyId/ai-connections/default", readOnly: false,
-    }, { mutation: false, readContext: context })).allowed : undefined;
+    const rawAccountsPromise = service.list(
+      companyId, currentUserId, agentId as string | undefined,
+    );
+    const [accounts, selectablePools, personalDefaultCapability, listedPluginProviders, canManageConnections] = await Promise.all([
+      rawAccountsPromise.then(rawAccounts =>
+        filterConnectionManagementRows(db, req, "connections:read", rawAccounts, account => ({ connectionId: account.id })),
+      ),
+      rawAccountsPromise
+        .then(rawAccounts => pools.selectable(companyId, currentUserId, rawAccounts))
+        .then(rows => filterConnectionManagementRows(db, req, "connections:read", rows, pool => ({ connectionId: pool.id }))),
+      req.actor.type === "board"
+        ? viewer
+          ? Promise.resolve(false)
+          : management.capability(req.actor, "connections:configure", {
+              type: "connection_management", companyId, purpose: "ai", selfServiceUserId: currentUserId,
+              operation: "PUT /companies/:companyId/ai-connections/default", readOnly: false,
+            }, { mutation: false, readContext: context }).then(decision => decision.allowed)
+        : Promise.resolve(undefined),
+      pluginProviders.listProviders({
+        companyId,
+        userId: currentUserId,
+        agentId: agentId as string | undefined,
+      }).then(async (providers) => {
+        const withManaged = providers.filter((provider) => Boolean(provider.managedConnection));
+        if (withManaged.length === 0) return providers;
+        const allowedManaged = await filterConnectionManagementRows(
+          db,
+          req,
+          "connections:read",
+          withManaged,
+          (provider) => ({ connectionId: provider.managedConnection!.connectionId }),
+        );
+        const allowedPluginKeys = new Set(allowedManaged.map((provider) => provider.pluginKey));
+        return providers.map((provider) =>
+          provider.managedConnection && !allowedPluginKeys.has(provider.pluginKey)
+            ? { ...provider, managedConnection: undefined }
+            : provider,
+        );
+      }),
+      canManageAiConnections(db, req, companyId),
+    ]);
     const connections = accounts.map(account => ({
       ...account,
       ...(personalDefaultCapability === undefined ? {} : {
@@ -259,8 +295,9 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     }));
     res.json({
       currentUserId,
-      pools: await filterConnectionManagementRows(db, req, "connections:read", await pools.selectable(companyId, currentUserId), pool => ({ connectionId: pool.id })),
-      canManageConnections: await canManageAiConnections(db, req, companyId),
+      pools: selectablePools,
+      pluginProviders: listedPluginProviders,
+      canManageConnections,
       connections,
     } satisfies AiConnectionList);
   });
@@ -356,15 +393,32 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
         routing: input.routing,
       });
       const attemptStartedAt = new Date();
-      if (input.provider === "github") {
+      let effectiveInput = input;
+      if (input.routing?.kind === "plugin") {
+        const resolved = await pluginProviders.resolveProviderForCreate(input.routing.pluginKey!);
+        if (input.routing.protocol !== resolved.descriptor.protocol) {
+          throw unprocessable(`The ${resolved.descriptor.name} provider requires the ${resolved.descriptor.protocol} protocol.`);
+        }
+        effectiveInput = {
+          ...input,
+          routing: {
+            kind: "plugin",
+            pluginKey: resolved.plugin.pluginKey,
+            protocol: resolved.descriptor.protocol,
+            auth: "bearer",
+            ...(resolved.descriptor.harnesses ? { harnesses: resolved.descriptor.harnesses } : {}),
+            models: resolved.catalog.models.map((model) => ({ id: model.id, label: model.label })),
+          },
+        };
+      } else if (input.provider === "github") {
         if (!input.apiKey?.startsWith("github_pat_")) throw unprocessable("Use a personal fine-grained token with Copilot Requests permission.", { code: "COPILOT_AUTH_REQUIRED" });
         await probeCopilotConnection(db, companyId, input.apiKey, input.environmentId, undefined, { pluginWorkerManager: options.pluginWorkerManager });
       } else if (!input.routing || input.routing.kind === "openrouter") await validateAiApiKey(input.provider, input.apiKey!);
       const result = await service.save(
         companyId,
         userId,
-        input,
-        input.apiKey ?? "",
+        effectiveInput,
+        effectiveInput.apiKey ?? "",
         undefined,
         attemptStartedAt,
         connectionRequestContext(req),

@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "slug": "folk",
+  "name": "Folk",
+  "description": "Inspect CRM groups, people, companies, and notes, and create contacts and notes in Folk from your Paperclip agents.",
+  "categories": [
+    "productivity"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/folk.png",
+    "darkLogoUrl": "/brands/apps/folk-dark.png"
+  },
+  "urlPatterns": [
+    "https://app.folk.app/*",
+    "https://www.folk.app/*",
+    "https://api.folk.app/*"
+  ],
+  "docsUrl": "https://developer.folk.app/",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "folk-default-v1",
+    "version": 1,
+    "defaultEnabled": true,
+    "text": "When working with Folk CRM:\n- Check existing people, companies, and groups before creating a new contact to avoid duplicates.\n- Follow cursor pagination when listing large contact or company pipelines.\n- Verify target person or company IDs before attaching notes, and inspect CRM state before retrying if a write returns an uncertain outcome."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Folk",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Folk CRM with a workspace API key from Folk Settings -> API keys.",
+      "defaults": {
+        "serverUrl": "https://api.folk.app/v1"
+      },
+      "guidanceMd": "Create an API key in [Folk Settings -> API keys](https://app.folk.app/apps/settings/api-keys). Paperclip stores the key in its encrypted vault and authenticates requests with `Authorization: Bearer <key>`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Folk API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "folk_...",
+          "secret": true,
+          "helperMd": "Create a workspace API key in Folk Settings -> API keys."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://app.folk.app/apps/settings/api-keys",
+        "docs": "https://developer.folk.app/"
+      }
+    }
+  ]
+}

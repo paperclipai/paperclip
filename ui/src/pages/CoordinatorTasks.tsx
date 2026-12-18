@@ -8,7 +8,7 @@ import { useInfiniteQuery, useMutation, useQueries, useQuery, useQueryClient } f
 import { TaskCancellationDismissedError, useTaskCancellation } from "@/hooks/useTaskCancellation";
 import { ListChecks, SearchX } from "lucide-react";
 import { accessApi } from "@/api/access";
-import { agentsApi } from "@/api/agents";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { attentionApi } from "@/api/attention";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
@@ -191,7 +191,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     },
     enabled: !!companyId,
   })) });
-  const agents = useQuery({ queryKey: queryKeys.agents.list(companyId!), queryFn: () => agentsApi.list(companyId!), enabled: !!companyId });
+  const agents = useQuery({ ...companyAgentsQuery(companyId!), enabled: !!companyId });
   const projects = useQuery({ ...companyProjectsQuery(companyId!, { includeArchived: true }), enabled: !!companyId });
   const directory = useQuery({ queryKey: queryKeys.access.companyUserDirectory(companyId!), queryFn: () => accessApi.listUserDirectory(companyId!), enabled: !!companyId });
   const labels = useQuery({ queryKey: queryKeys.issues.labels(companyId!), queryFn: () => issuesApi.listLabels(companyId!), enabled: !!companyId });

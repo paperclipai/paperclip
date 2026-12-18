@@ -64,6 +64,7 @@ export function stripSecretBearingUrlParts(value: string): string {
       "$1$2[REDACTED]",
     );
 
+  if (!withoutQueryOrFragment.includes("@")) return withoutQueryOrFragment;
   try {
     const url = new URL(withoutQueryOrFragment);
     if (!url.username && !url.password) return withoutQueryOrFragment;
