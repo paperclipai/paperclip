@@ -8,7 +8,6 @@ import type { AttentionItem, IssueThreadInteraction } from "@paperclipai/shared"
 import { coordinatorAttentionSummaryQueryKey } from "@/lib/coordinator-attention";
 import { queryKeys } from "@/lib/queryKeys";
 import { useAttentionBadge } from "@/hooks/useAttentionViews";
-import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { isAttentionFeedLocation, isAttentionSurfaceLocation } from "@/lib/live-invalidation-policy";
 import { createPageLoadRecorder, type PageLoadMeasurement } from "@/lib/browser-tracing/page-load-recorder";
 import { readPageContentGates, resetPageContentGatesForTest } from "@/lib/browser-tracing/page-content-gates";
@@ -876,104 +875,6 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
       expect(mocks.attentionSummary).toHaveBeenCalledTimes(1);
     } finally {
       focusManager.setFocused(undefined);
-      dateNowSpy.mockRestore();
-    }
-  });
-
-  it("keeps in-flight mine feed unaborted and skips /attention/summary on Active -> History toggles while preserving invalidation", async () => {
-    let nowMs = Date.parse("2026-12-04T15:00:00.000Z");
-    const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
-    const mineCard = buildAttentionCard(1, false);
-    let resolveMine!: (value: unknown) => void;
-    let firstSignal: AbortSignal | undefined;
-    mocks.attentionList.mockImplementationOnce((_companyId: string, _params: unknown, req?: { signal?: AbortSignal }) => {
-      firstSignal = req?.signal;
-      return new Promise((resolve) => {
-        resolveMine = resolve;
-      });
-    });
-
-    let navigateTo!: ReturnType<typeof useNavigate>;
-    function DecisionsWithSidebar() {
-      navigateTo = useNavigate();
-      const count = useCoordinatorAttentionCount("company-1", true);
-      return (
-        <>
-          <span data-nav-badge>{count}</span>
-          <CoordinatorNeedsYou />
-        </>
-      );
-    }
-
-    try {
-      await act(async () => {
-        root.render(
-          <QueryClientProvider client={client}>
-            <TooltipProvider>
-              <MemoryRouter initialEntries={["/decisions"]}>
-                <DecisionsWithSidebar />
-              </MemoryRouter>
-            </TooltipProvider>
-          </QueryClientProvider>,
-        );
-      });
-      await flush();
-      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
-      expect(firstSignal).toBeInstanceOf(AbortSignal);
-      expect(firstSignal?.aborted).toBe(false);
-      expect(mocks.attentionSummary).not.toHaveBeenCalled();
-
-      await act(async () => {
-        navigateTo("/decisions?folder=history");
-      });
-      await flush();
-      expect(firstSignal?.aborted).toBe(false);
-      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
-      expect(mocks.attentionSummary).not.toHaveBeenCalled();
-
-      await act(async () => {
-        resolveMine({
-          companyId: "company-1",
-          generatedAt: "2026-12-04T15:00:00.000Z",
-          totalCount: 2,
-          deskBadgeCount: 2,
-          waitingCount: 3,
-          nextSnoozeAt: null,
-          viewCounts: { mine: 2, unassigned: 0, company: 0, archived: 0, all: 2 },
-          countsBySourceKind: {},
-          items: [mineCard],
-          receipts: [],
-        });
-      });
-      await flush();
-      await flush();
-      expect(container.querySelector("[data-nav-badge]")?.textContent).toBe("2");
-      expect(mocks.attentionSummary).not.toHaveBeenCalled();
-      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
-
-      await act(async () => {
-        navigateTo("/decisions");
-      });
-      await flush();
-      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
-      expect(mocks.attentionSummary).not.toHaveBeenCalled();
-
-      nowMs += 90_000;
-      await act(async () => {
-        navigateTo("/decisions?folder=history");
-      });
-      await flush();
-      await flush();
-      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
-      expect(mocks.attentionSummary).not.toHaveBeenCalled();
-
-      await act(async () => {
-        await client.invalidateQueries({ queryKey: queryKeys.attention("company-1") });
-      });
-      await flush();
-      expect(mocks.attentionSummary).toHaveBeenCalledTimes(1);
-      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
-    } finally {
       dateNowSpy.mockRestore();
     }
   });

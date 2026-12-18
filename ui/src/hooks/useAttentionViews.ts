@@ -41,7 +41,6 @@ export type SharedAttentionSummaryCounts = Pick<
 export interface AttentionSummaryQueryOptions {
   enabled?: boolean;
   refetchInterval?: number | false;
-  staleTime?: number;
 }
 
 /**
@@ -57,7 +56,7 @@ export function attentionSummaryQueryOptions(
     queryKey: coordinatorAttentionSummaryQueryKey(companyId ?? "", userId ?? null),
     queryFn: ({ signal }: { signal: AbortSignal }) => attentionApi.summary(companyId!, { signal }),
     enabled: Boolean(companyId && userId && (options.enabled ?? true) && typeof attentionApi.summary === "function"),
-    staleTime: options.staleTime ?? ATTENTION_VIEW_FEED_STALE_TIME_MS,
+    staleTime: ATTENTION_VIEW_FEED_STALE_TIME_MS,
     refetchOnWindowFocus: false as const,
     refetchInterval: options.refetchInterval,
     refetchIntervalInBackground: false as const,
@@ -192,6 +191,44 @@ export function useAttentionViewFeed(
     }
   }, [enabled, companyId, userId, view, query.data, query.isPlaceholderData, query.dataUpdatedAt, queryClient]);
   return query;
+}
+
+export interface CoordinatorAttentionCountsOptions {
+  view?: AttentionFeedView;
+  enabled?: boolean;
+  enableFeed?: boolean;
+  enableSummaryFallback?: boolean;
+  refetchInterval?: number | false;
+}
+
+export function selectLatestAttentionCounts<
+  T extends Pick<SharedAttentionSummaryCounts, "generatedAt" | "deskBadgeCount" | "viewCounts" | "waitingCount" | "nextSnoozeAt">,
+>(snapshots: ReadonlyArray<{ data?: T; dataUpdatedAt: number }>): T | undefined {
+  return snapshots
+    .filter((snapshot): snapshot is { data: T; dataUpdatedAt: number } => snapshot.data !== undefined)
+    .sort(
+      (a, b) =>
+        ((Date.parse(b.data.generatedAt ?? "") || 0) - (Date.parse(a.data.generatedAt ?? "") || 0)) ||
+        b.dataUpdatedAt - a.dataUpdatedAt,
+    )[0]?.data;
+}
+
+export function useCoordinatorAttentionCounts(
+  companyId: string | null | undefined,
+  options: CoordinatorAttentionCountsOptions = {},
+) {
+  const { userId } = useCoordinatorWorkspaceEnabled();
+  const view = options.view ?? "mine";
+  const feed = useAttentionViewFeed(companyId, view, {
+    enabled: Boolean(options.enableFeed),
+  });
+  const feedFetching = feed.fetchStatus === "fetching";
+  const summary = useQuery(attentionSummaryQueryOptions(companyId, userId, {
+    enabled: (options.enabled ?? true) && (options.enableSummaryFallback ?? true) && !feedFetching,
+    refetchInterval: options.refetchInterval,
+  }));
+  const latestCounts = selectLatestAttentionCounts([feed, summary]);
+  return { feed, summary, latestCounts, feedFetching };
 }
 
 /**
