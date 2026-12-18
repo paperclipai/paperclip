@@ -9,6 +9,8 @@ type Phase =
   | { kind: "idle" }
   | { kind: "starting" }
   | { kind: "waiting"; start: BoundlessSignInStart }
+  /** Cancelled while a poll was in flight; that poll may still save. */
+  | { kind: "cancelling" }
   | { kind: "failed"; message: string; recoveryUrl?: string };
 
 /**
@@ -34,6 +36,8 @@ export function BoundlessSignIn({
 }) {
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const generation = useRef(0);
+  /** The run whose poll request is in flight, if any. */
+  const polling = useRef<number | null>(null);
   const intentRef = useRef(intent);
   intentRef.current = intent;
   const connectedRef = useRef(onConnected);
@@ -42,19 +46,30 @@ export function BoundlessSignIn({
   // Stop polling when the panel closes.
   useEffect(() => () => { generation.current += 1; }, []);
 
+  /** A poll that was in flight when the person cancelled has ended without saving. */
+  function settleCancel(run: number) {
+    if (generation.current === run + 1) setPhase((current) => (current.kind === "cancelling" ? { kind: "idle" } : current));
+  }
+
   async function poll(run: number, sessionToken: string, interval: number) {
     await new Promise((resolve) => setTimeout(resolve, interval * 1000));
     if (run !== generation.current) return;
     let result: BoundlessSignInStatus;
+    polling.current = run;
     try {
       result = await aiConnectionsApi.pollBoundlessSignIn(companyId, { ...intentRef.current, sessionToken });
     } catch (error) {
       if (run === generation.current) setPhase({ kind: "failed", message: describeError(error).body });
+      else settleCancel(run);
       return;
+    } finally {
+      if (polling.current === run) polling.current = null;
     }
-    if (run !== generation.current) return;
+    // The server saved the connection, so report it even if the person
+    // cancelled or closed the panel while this poll was in flight.
+    if (result.status === "connected") { connectedRef.current(result); return; }
+    if (run !== generation.current) { settleCancel(run); return; }
     if (result.status === "pending") void poll(run, result.sessionToken, result.interval);
-    else if (result.status === "connected") connectedRef.current(result);
     else setPhase({ kind: "failed", message: result.message, recoveryUrl: result.recoveryUrl });
   }
 
@@ -81,8 +96,10 @@ export function BoundlessSignIn({
   }
 
   function cancel() {
+    const inFlight = polling.current === generation.current;
     generation.current += 1;
-    setPhase({ kind: "idle" });
+    // A poll already sent can still finish the save; wait for its answer.
+    setPhase(inFlight ? { kind: "cancelling" } : { kind: "idle" });
   }
 
   const waiting = phase.kind === "waiting" ? phase.start : null;
@@ -129,13 +146,15 @@ export function BoundlessSignIn({
       <div className={cn("flex items-center gap-3", secondaryAction ? "justify-between" : "justify-end")}>
         {waiting ? (
           <Button type="button" variant="ghost" onClick={cancel}>Cancel sign-in</Button>
-        ) : secondaryAction}
+        ) : phase.kind === "cancelling" ? null : secondaryAction}
         <Button
           type="button"
           onClick={() => void signIn()}
-          disabled={disabled || phase.kind === "starting" || Boolean(waiting)}
+          disabled={disabled || phase.kind === "starting" || phase.kind === "cancelling" || Boolean(waiting)}
         >
-          {phase.kind === "starting"
+          {phase.kind === "cancelling"
+            ? "Cancelling…"
+            : phase.kind === "starting"
             ? "Opening Boundless…"
             : waiting
               ? "Waiting for approval…"

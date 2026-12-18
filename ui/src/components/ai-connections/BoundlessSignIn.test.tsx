@@ -110,4 +110,41 @@ describe("BoundlessSignIn", () => {
     expect(pollBoundlessSignIn).not.toHaveBeenCalled();
     expect(button("Sign in with Boundless")).toBeDefined();
   });
+
+  it("reports a connection that the server saved after the person cancelled", async () => {
+    const onConnected = vi.fn();
+    let finishPoll: (value: unknown) => void = () => {};
+    startBoundlessSignIn.mockResolvedValue(start);
+    pollBoundlessSignIn.mockImplementationOnce(() => new Promise((resolve) => { finishPoll = resolve; }));
+    act(() => root.render(<BoundlessSignIn companyId="co" intent={intent} onConnected={onConnected} />));
+    act(() => button("Sign in with Boundless")!.click());
+    await flush();
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(pollBoundlessSignIn).toHaveBeenCalledTimes(1);
+
+    act(() => button("Cancel sign-in")!.click());
+    expect(button("Cancelling")?.disabled).toBe(true);
+    expect(button("Sign in with Boundless")).toBeUndefined();
+
+    await act(async () => { finishPoll({ status: "connected", connectionId: "c1", grantId: "g1", method: "api_key" }); });
+    expect(onConnected).toHaveBeenCalledWith({ status: "connected", connectionId: "c1", grantId: "g1", method: "api_key" });
+  });
+
+  it.each([
+    ["ends without saving", (resolve: (value: unknown) => void) => resolve({ status: "pending", sessionToken: "sealed-2", interval: 5 })],
+    ["fails", (_resolve: (value: unknown) => void, reject: (error: Error) => void) => reject(new Error("network"))],
+  ])("returns to idle after cancel once an in-flight poll %s", async (_label, settle) => {
+    let finishPoll: () => void = () => {};
+    startBoundlessSignIn.mockResolvedValue(start);
+    pollBoundlessSignIn.mockImplementationOnce(() => new Promise((resolve, reject) => { finishPoll = () => settle(resolve, reject); }));
+    act(() => root.render(<BoundlessSignIn companyId="co" intent={intent} onConnected={vi.fn()} />));
+    act(() => button("Sign in with Boundless")!.click());
+    await flush();
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    act(() => button("Cancel sign-in")!.click());
+    await act(async () => { finishPoll(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(pollBoundlessSignIn).toHaveBeenCalledTimes(1);
+    expect(button("Sign in with Boundless")?.disabled).toBe(false);
+  });
 });
