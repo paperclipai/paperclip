@@ -10613,6 +10613,7 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === "native_provider_approval_required" ||
     sourceFailureCode === "native_event_replay_conflict" ||
     sourceFailureCode === "runner_remote_provider_artifact_incompatible" ||
+    sourceFailureCode === "runner_remote_artifact_platform_mismatch" ||
     sourceFailureCode === "runner_remote_provider_verification_unavailable" && !options.freshBootstrap ||
     sourceFailureCode === "native_provider_terminal_failed" ||
     sourceFailureCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE ||
@@ -10848,6 +10849,7 @@ function classifyNativeSessionFailure(
   | "native_session_cleanup_quarantined"
   | "native_adopted_runner_authentication_timeout"
   | "runner_remote_provider_artifact_incompatible"
+  | "runner_remote_artifact_platform_mismatch"
   | "runner_remote_provider_launch_unprepared"
   | "runner_remote_provider_verification_unavailable"
   | "provider_process_exited"
@@ -10957,6 +10959,9 @@ function classifyNativeSessionFailure(
   }
   if (/runner_remote_provider_artifact_incompatible/i.test(message)) {
     return "runner_remote_provider_artifact_incompatible";
+  }
+  if (/runner_remote_artifact_platform_mismatch/i.test(message)) {
+    return "runner_remote_artifact_platform_mismatch";
   }
   if (/runner_remote_provider_verification_unavailable/i.test(message)) {
     return "runner_remote_provider_verification_unavailable";
@@ -19590,7 +19595,10 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
           timeoutMs: target.transport === "ssh" ? REMOTE_SSH_PLATFORM_PROBE_TIMEOUT_MS : 10000,
         });
         const [os, arch] = platform.stdout.trim().split(/\r?\n/);
-        if (platform.exitCode !== 0 || platform.timedOut || os !== (process.platform === "darwin" ? "Darwin" : "Linux")
+        if (platform.exitCode !== 0 || platform.timedOut) {
+          throw new Error("runner_remote_platform_probe_failed: could not probe the sandbox platform");
+        }
+        if (os !== (process.platform === "darwin" ? "Darwin" : "Linux")
           || ![process.arch === "x64" ? "x86_64" : "aarch64", process.arch].includes(arch)) {
           throw new Error("runner_remote_artifact_platform_mismatch: configure PAPERCLIP_RUNNER_REMOTE_BINARY_PATH for the sandbox platform");
         }
@@ -23133,12 +23141,12 @@ export function createRemoteNativeArtifactPreparation(input: {
           const archMatches =
             remoteArch === localArch ||
             (localArch === "aarch64" && remoteArch === "arm64");
-          if (
-            platform.exitCode !== 0 ||
-            platform.timedOut ||
-            remoteOs !== localOs ||
-            !archMatches
-          ) {
+          if (platform.exitCode !== 0 || platform.timedOut) {
+            throw new Error(
+              "runner_remote_platform_probe_failed: could not probe the remote OS and architecture",
+            );
+          }
+          if (remoteOs !== localOs || !archMatches) {
             throw new Error(
               "runner_remote_artifact_platform_mismatch: configure PAPERCLIP_RUNNER_REMOTE_BINARY_PATH for the remote OS and architecture",
             );
