@@ -326,6 +326,17 @@ Replaces the auto-generated JSON Schema settings form with a custom React compon
 
 A card or section rendered on the main dashboard. Use this for at-a-glance metrics, status indicators, or summary views that surface plugin data alongside core Paperclip information. Receives `PluginWidgetProps` with `context.companyId` set to the active company. Requires the `ui.dashboardWidget.register` capability.
 
+#### `taskDetailView`
+
+In the task conversation, React slots receive an optional
+`openTaskConversation({ issueId, interactionId?, commentId? })` callback. It
+opens or focuses a task conversation in the host side panel and keeps the
+current task in the main view. The identifier can be a task ID or its task
+number. The optional reference locates a native card or comment in the panel.
+The callback returns whether the host handled the request. Keep a real link as
+a fallback for host versions that do not supply the callback. The host loads
+the task with the current user's normal task access.
+
 #### `detailTab`
 
 An additional tab on a project, issue, agent, goal, or run detail page. Rendered when the user navigates to that entity's detail view. Receives `PluginDetailTabProps` with `context.companyId` set to the active company and `context.entityId` / `context.entityType` guaranteed to be non-null, so you can immediately scope data fetches to the relevant entity. Specify which entity types the tab applies to via the `entityTypes` array in the manifest slot declaration. Requires the `ui.detailTab.register` capability.
