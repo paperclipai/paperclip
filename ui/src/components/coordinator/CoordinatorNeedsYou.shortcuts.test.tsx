@@ -13,6 +13,8 @@ import { CoordinatorNeedsYou } from "./CoordinatorNeedsYou";
 const fixture = vi.hoisted(() => ({
   selectedCompanyId: "company",
   items: [] as AttentionItem[],
+  itemsByView: null as null | Record<string, AttentionItem[]>,
+  holdListViews: new Set<string>(),
   primaryClicks: [] as string[],
   navigate: vi.fn(),
   breadcrumbs: vi.fn(),
@@ -87,11 +89,19 @@ vi.mock("@/api/attention", () => ({
       fixture.items = fixture.items.filter((item) => item.id !== sourceId);
       return { until: null };
     }),
-    list: async () => ({
-      items: [...fixture.items],
-      viewCounts: { mine: fixture.items.length, unassigned: 0, company: 0, archived: 0, all: fixture.items.length },
-      receipts: [],
-    }),
+    list: async (_companyId: string, options?: { view?: string }) => {
+      if (options?.view && fixture.holdListViews.has(options.view)) {
+        return new Promise<never>(() => {});
+      }
+      const items = options?.view && fixture.itemsByView && options.view in fixture.itemsByView
+        ? [...fixture.itemsByView[options.view]!]
+        : [...fixture.items];
+      return {
+        items,
+        viewCounts: { mine: fixture.items.length, unassigned: 0, company: 0, archived: 0, all: fixture.items.length },
+        receipts: [],
+      };
+    },
     history: async () => ({ items: [], nextCursor: null }),
     runHistory: async () => ({ items: [], nextCursor: null }),
   },
@@ -261,6 +271,8 @@ function LocationProbe() {
 beforeEach(() => {
   fixture.selectedCompanyId = "company";
   fixture.items = [makeCard("1", 1, { withArtifact: true }), makeCard("2", 2), makeCard("3", 3)];
+  fixture.itemsByView = null;
+  fixture.holdListViews.clear();
   fixture.primaryClicks = [];
   fixture.closeCalls = [];
   fixture.restoreCalls = [];
@@ -864,5 +876,46 @@ describe("CoordinatorNeedsYou keyboard shortcuts", () => {
       initial: { opacity: 0, y: -14, scale: 0.94 },
       exit: { opacity: 0, y: -14, scale: 0.91 },
     });
+  });
+
+  it("does not leak a failed archive rollback card into another folder after switching views", async () => {
+    fixture.itemsByView = {
+      mine: [makeCard("1", 1), makeCard("2", 2)],
+      waiting: [],
+    };
+    let rejectArchive!: (error: Error) => void;
+    fixture.closeHandler = () =>
+      new Promise<{ until: null }>((_resolve, reject) => {
+        rejectArchive = reject;
+      });
+
+    await renderPage();
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("1");
+
+    // Start archiving card 1 in Needs attention.
+    dispatchKey("y");
+    await flush();
+    expect(fixture.closeCalls).toHaveLength(1);
+
+    // Switch to the Waiting folder before the archive request settles.
+    const waitingLink = container.querySelector<HTMLAnchorElement>('a[href*="folder=waiting"]')!;
+    expect(waitingLink).not.toBeNull();
+    act(() => {
+      waitingLink.click();
+    });
+    await flush();
+    await flush();
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
+
+    // Hold any subsequent Waiting feed refetch so rollback cannot be masked by a fast refetch.
+    fixture.holdListViews.add("waiting");
+
+    // When the archive from Needs attention fails, card 1 must NOT appear in Waiting.
+    await act(async () => {
+      rejectArchive(new Error("network error"));
+    });
+    await flush();
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
   });
 });

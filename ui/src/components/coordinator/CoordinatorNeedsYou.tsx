@@ -207,6 +207,15 @@ export function CoordinatorNeedsYou() {
   const selectRestoredCardRef = useRef<(cardId: string) => void>(() => {});
   const activeCompanyIdRef = useRef(selectedCompanyId);
   activeCompanyIdRef.current = selectedCompanyId;
+  const viewScopeKey = `${selectedCompanyId ?? ""}:${userId ?? ""}:${view}:${forUserId ?? ""}:${folder ?? ""}`;
+  const lastViewScopeKeyRef = useRef(viewScopeKey);
+  const viewScopeGenRef = useRef(0);
+  if (lastViewScopeKeyRef.current !== viewScopeKey) {
+    lastViewScopeKeyRef.current = viewScopeKey;
+    viewScopeGenRef.current += 1;
+  }
+  const closeOriginGenRef = useRef<Map<string, number>>(new Map());
+  const restoreOriginGenRef = useRef<Map<string, number>>(new Map());
   const optimisticResolvedKeysRef = useRef<Set<string>>(new Set());
   const settledMotionIdsRef = useRef<Set<string>>(new Set());
   const toasts = useOptionalToastActions();
@@ -214,7 +223,7 @@ export function CoordinatorNeedsYou() {
     optimisticResolvedKeysRef.current.clear();
     settledMotionIdsRef.current.clear();
     setSettling([]); setOptimisticReceipts(new Map()); setSavedIds(new Map()); setRestoredItems(new Map()); setStaleOpen(false); setSnoozedOpen(true);
-  }, [selectedCompanyId, userId, view, folder]);
+  }, [selectedCompanyId, userId, view, forUserId, folder]);
   useEffect(() => { setWaitingFilters({ agentId: "", projectId: "" }); }, [selectedCompanyId, userId, folder]);
   const archivedView = view === "archived";
   const [renderLimit, setRenderLimit] = useState(40);
@@ -290,6 +299,8 @@ export function CoordinatorNeedsYou() {
     setSavedIds(current => { const next = new Map(current); next.delete(`${item.sourceKind}:${item.subject.id}`); return next; });
   }, []);
   const onCardCloseStart = useCallback((item: AttentionItem, mode: AttentionCloseMode) => {
+    const key = `${item.sourceKind}:${item.subject.id}`;
+    closeOriginGenRef.current.set(key, viewScopeGenRef.current);
     if (archivedView && mode !== "withdraw") return;
     if (mode === "archive") {
       markCardArchivedRef.current(item);
@@ -297,38 +308,49 @@ export function CoordinatorNeedsYou() {
     hideCard(item, mode === "withdraw", true);
   }, [archivedView, hideCard]);
   const onCardClosed = useCallback((item: AttentionItem, mode: AttentionCloseMode) => {
+    const key = `${item.sourceKind}:${item.subject.id}`;
+    const originGen = closeOriginGenRef.current.get(key);
+    closeOriginGenRef.current.delete(key);
+    if (originGen !== undefined && originGen !== viewScopeGenRef.current) return;
     if (archivedView && mode !== "withdraw") return;
     hideCard(item, mode === "withdraw", false);
   }, [archivedView, hideCard]);
   const onCardCloseFailed = useCallback((item: AttentionItem, mode: AttentionCloseMode) => {
+    const key = `${item.sourceKind}:${item.subject.id}`;
+    const originGen = closeOriginGenRef.current.get(key);
+    closeOriginGenRef.current.delete(key);
+    if (originGen !== undefined && originGen !== viewScopeGenRef.current) return;
     if (archivedView && mode !== "withdraw") return;
     if (mode === "archive") {
       markCardRestoredRef.current(item);
     }
     showCard(item);
     if (!archivedView) {
-      const key = `${item.sourceKind}:${item.subject.id}`;
       setRestoredItems(current => new Map(current).set(key, { item, version: feed.dataUpdatedAt, pending: false }));
     }
   }, [archivedView, feed.dataUpdatedAt, showCard]);
   const onCardRestoreStart = useCallback((item: AttentionItem) => {
+    const key = `${item.sourceKind}:${item.subject.id}`;
+    restoreOriginGenRef.current.set(key, viewScopeGenRef.current);
     markCardRestoredRef.current(item);
     if (archivedView) {
       hideCard(item, false, true);
       return;
     }
-    const key = `${item.sourceKind}:${item.subject.id}`;
     showCard(item);
     setRestoredItems(current => new Map(current).set(key, { item, version: feed.dataUpdatedAt, pending: true }));
     selectRestoredCardRef.current(item.id);
   }, [archivedView, feed.dataUpdatedAt, hideCard, showCard]);
   const onCardRestored = useCallback((item: AttentionItem) => {
+    const key = `${item.sourceKind}:${item.subject.id}`;
+    const originGen = restoreOriginGenRef.current.get(key);
+    restoreOriginGenRef.current.delete(key);
+    if (originGen !== undefined && originGen !== viewScopeGenRef.current) return;
     markCardRestoredRef.current(item);
     if (archivedView) {
       settleHiddenCard(item, false);
       return;
     }
-    const key = `${item.sourceKind}:${item.subject.id}`;
     setRestoredItems(current => {
       const existing = current.get(key);
       if (!existing) return current;
@@ -336,11 +358,14 @@ export function CoordinatorNeedsYou() {
     });
   }, [archivedView, feed.dataUpdatedAt, settleHiddenCard]);
   const onCardRestoreFailed = useCallback((item: AttentionItem) => {
+    const key = `${item.sourceKind}:${item.subject.id}`;
+    const originGen = restoreOriginGenRef.current.get(key);
+    restoreOriginGenRef.current.delete(key);
+    if (originGen !== undefined && originGen !== viewScopeGenRef.current) return;
     if (archivedView) {
       showCard(item);
       return;
     }
-    const key = `${item.sourceKind}:${item.subject.id}`;
     setRestoredItems(current => {
       if (!current.has(key)) return current;
       const next = new Map(current);
