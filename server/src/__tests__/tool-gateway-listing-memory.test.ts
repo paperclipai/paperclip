@@ -89,6 +89,12 @@ describeEmbeddedPostgres("tool gateway listing memory", () => {
     const live = await resolve();
     expect(live.map(t => t.catalogEntryId).sort()).toEqual([catalogEntryIds[0], catalogEntryIds[2]].sort());
     expect(live.map(t => t.name)).toEqual(aliases.map(t => t.name));
+    await db.update(toolConnections).set({ config: { ...f.connection.config, onDemandTools: { enabled: true } } })
+      .where(eq(toolConnections.id, connectionId));
+    const exact = await resolve();
+    expect(exact.map(t => t.name)).toEqual(live.map(t => t.name));
+    expect(exact.every(t => t.providerMetadata?.onDemandTools)).toBe(true);
+    expect((await gateway.listToolsForSession(session.token)).map(t => t.name)).toContain("search_tools");
     await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, binding.issueId));
     expect((await resolve()).map(t => t.catalogEntryId)).toEqual([catalogEntryIds[2]]);
     await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, connectionId));

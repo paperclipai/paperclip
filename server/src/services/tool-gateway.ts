@@ -4368,7 +4368,8 @@ export function createToolGatewayService(
   }
 
   async function resolveRunCandidates(
-    session: ToolGatewaySession, binding: RunToolBinding, catalogEntryIds: readonly string[], signal?: AbortSignal,
+    session: ToolGatewaySession, binding: RunToolBinding, catalogEntryIds: readonly string[],
+    purpose: "discovery" | "invocation", signal?: AbortSignal,
   ) {
     signal?.throwIfAborted();
     const mode = await verifyRunToolBinding(session, binding);
@@ -4391,6 +4392,7 @@ export function createToolGatewayService(
     const candidates = await measureToolDiscovery(work => toolDiscoveryScheduler.run(work, signal),
       () => connectionToolsForContext(session, undefined, undefined, rows));
     const visible = candidates.filter(tool => mode === "standard" || tool.risk === "read");
+    if (purpose === "invocation") return visible;
     return buildToolsForContext(session, signal, new Set(visible.map(t => t.name)), visible, true);
   }
 
@@ -4414,7 +4416,7 @@ export function createToolGatewayService(
     const onDemandTargets = virtualTools.length > 0 ? connectionTools.filter(isOnDemandRemoteTool) : [];
     const tools = [
       ...agentTools,
-      ...connectionTools.filter((tool) => !isOnDemandRemoteTool(tool)),
+      ...connectionTools.filter((tool) => connectionsOnly || !isOnDemandRemoteTool(tool)),
     ].filter((tool) =>
       (!candidateToolNames || candidateToolNames.has(tool.name)) &&
       (session.agentId || (tool.providerType !== "paperclip_self" && tool.providerType !== "paperclip_plugin")),
@@ -13036,7 +13038,7 @@ export function createToolGatewayService(
 
     async resolveRunTools(input: RunToolBinding & { sessionToken: string; catalogEntryIds: readonly string[]; signal?: AbortSignal }) {
       const session = await toolDiscoveryScopes.exit(() => getActiveSession(input.sessionToken));
-      const tools = await resolveRunCandidates(session, input, input.catalogEntryIds, input.signal);
+      const tools = await resolveRunCandidates(session, input, input.catalogEntryIds, "discovery", input.signal);
       await writeAudit({
         session, companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId,
         action: "tool_gateway.discovery",
@@ -14289,7 +14291,7 @@ export function createToolGatewayService(
         }
       }
       const verifiedTool = input.runTarget
-        ? (await resolveRunCandidates(session, input.runTarget, [input.runTarget.catalogEntryId], input.signal))[0]
+        ? (await resolveRunCandidates(session, input.runTarget, [input.runTarget.catalogEntryId], "invocation", input.signal))[0]
         : undefined;
       if (input.runTarget && (!verifiedTool || verifiedTool.name !== input.tool)) {
         throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
@@ -14485,10 +14487,13 @@ export function createToolGatewayService(
         });
         if (replay?.matched) {
           let replayResult: unknown = replay.result;
-          if (tool.providerType === "paperclip_github_chat" && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "")) {
+          const publication = tool.providerType === "paperclip_github_chat" && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "");
+          if (input.runTarget || publication) {
             const access = await policyService.decide(policyInputForTool({ session, tool, parameters: effectiveParameters, consumeRateLimit: false }));
             if (!access.allowed && access.decision !== "require_approval")
               throw new ToolGatewayHttpError(policyErrorStatus(access), access.explanation, access.reasonCode);
+          }
+          if (publication) {
             const receipt = await githubChatReviewService(db).readPublicationReceipt(session, tool.upstreamToolName ?? "", effectiveParameters, replay.invocationId);
             if (receipt) {
               // Revalidate the recovered receipt, without mutating the completed

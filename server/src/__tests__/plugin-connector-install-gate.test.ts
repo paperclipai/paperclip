@@ -7,7 +7,7 @@ import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, plugins, principalPermissionGrants, toolConnectionInstalls, toolConnections, toolGatewaySessions,
+  agents, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, plugins, principalPermissionGrants, toolConnectionInstalls, toolConnections, toolGatewaySessions, toolPolicies,
 } from "@paperclipai/db";
 import { pluginAppSlug, pluginManifestV1Schema, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { toolAccessRoutes } from "../routes/tool-access.js";
@@ -210,6 +210,27 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await f.resolve(ids)).toEqual([]);
     await expect(call()).rejects.toThrow();
     expect(executeCalls()).toBe(before);
+  });
+
+  it("checks argument conditions against the invocation after discovery changes", async () => {
+    const f = await liveFixture();
+    const connectionId = await f.connect({ galleryKey: SHARED, connectionMethodKey: "none" }, [f.agentA.id]);
+    const [initial] = await f.gatewayTools(f.agentA.id);
+    const id = initial!.catalogEntryId!;
+    const [tool] = await f.resolve([id]);
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id, name: "Require query", priority: 1, policyType: "block",
+      selectors: { connectionId }, conditions: { arguments: { fieldAbsent: ["query"] } },
+    });
+    expect(await f.resolve([id])).toEqual([]);
+    const call = (parameters: Record<string, unknown>) => f.gateway.executeTool({
+      sessionToken: f.binding.sessionToken, tool: tool!.name, parameters, idempotencyKey: randomUUID(),
+      runTarget: { ...f.binding, catalogEntryId: id },
+    });
+    const before = executeCalls();
+    await expect(call({})).rejects.toThrow();
+    await call({ query: "allowed" });
+    expect(executeCalls()).toBe(before + 1);
   });
 
   it.each([
