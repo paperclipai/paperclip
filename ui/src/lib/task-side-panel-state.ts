@@ -62,6 +62,7 @@ export interface StoredTaskSidePanelState {
   userInteracted: boolean;
   autoPlanHandled: boolean;
   updatedAt: number;
+  scroll?: Record<string, number>;
 }
 
 interface TaskSidePanelStore {
@@ -167,12 +168,20 @@ function parseEntry(value: unknown, fileTabsEnabled: boolean): StoredTaskSidePan
     seen.add(tab.id);
     return [tab];
   });
+  const rawScroll = record(input.scroll);
+  const scroll = Object.fromEntries(tabs.flatMap(({ id, contentMode }) => {
+    const top = rawScroll?.[id];
+    return contentMode !== "full-bleed" && typeof top === "number" && Number.isFinite(top) && top >= 0
+      ? [[id, top]]
+      : [];
+  }));
   const requestedActive = typeof rawState.activeTabId === "string" ? rawState.activeTabId : null;
   return {
     state: {
       tabs,
       activeTabId: requestedActive && seen.has(requestedActive) ? requestedActive : tabs[0]?.id ?? null,
     },
+    ...(Object.keys(scroll).length ? { scroll } : {}),
     launcherOpen: input.launcherOpen === true,
     userInteracted: input.userInteracted === true,
     autoPlanHandled: input.autoPlanHandled === true,
