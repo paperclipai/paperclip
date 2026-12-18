@@ -47,6 +47,31 @@ export async function liveAppsForExecution(db: Db, execution: NativeExecutionInp
   });
 }
 
+// attachRun retains the provider's original declarations. Check them before
+// accepting a warm process, even when it will bypass the fast attach path.
+export function warmAppCatalog() {
+  let prepared: AssignedMcpTools | undefined;
+  return {
+    async matches(previous: AssignedMcpTools | undefined, next: AssignedMcpTools | undefined) {
+      try {
+        if (!previous?.reservedDefinitions || !next?.prepareDirectTools) return false;
+        await next.prepareDirectTools(previous.reservedDefinitions);
+        if (!next.catalogDigest || next.catalogDigest !== previous.catalogDigest) return false;
+        prepared = next;
+        return true;
+      } finally {
+        if (!prepared) next?.close?.();
+      }
+    },
+    take() {
+      const tools = prepared;
+      prepared = undefined;
+      return tools;
+    },
+    [Symbol.dispose]() { prepared?.close?.(); },
+  };
+}
+
 export function createLiveAssignedMcpTools(input: {
   db: Db;
   binding: RunToolBinding;
@@ -59,6 +84,7 @@ export function createLiveAssignedMcpTools(input: {
   const onDemand = budget.toolCatalog?.appToolDelivery === "deferred";
   let selected: Awaited<ReturnType<typeof catalog.select>> | undefined;
   let deferred = false;
+  let reservedDefinitions: AssignedMcpTools["reservedDefinitions"];
   const directRefs = new Map<string, string>();
   const isReadOnlyTool = (call: { tool: string }) =>
     call.tool === SEARCH_TOOL || selected?.actions.get(call.tool)?.risk === "read";
@@ -66,9 +92,11 @@ export function createLiveAssignedMcpTools(input: {
   return {
     async prepareDirectTools(reserved) {
       if (deferred || selected) return;
+      reservedDefinitions = reserved;
       selected = await catalog.select(budget, reserved);
       for (const [name, action] of selected.actions) directRefs.set(name, action.ref);
     },
+    get reservedDefinitions() { return reservedDefinitions; },
     get directToolNames() { return [...directRefs.keys()]; },
     get catalogDigest() {
       // References are randomized and run-bound. Compare stable operation identities instead.

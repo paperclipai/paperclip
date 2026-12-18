@@ -1,3 +1,4 @@
+import { directAppToolName } from "@paperclipai/shared";
 import type { Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { selectRunnerDirectTools } from "../../vendor/paperclip-runner/index.js";
@@ -73,7 +74,7 @@ export function runAppCatalog(db: Db, gateway: ToolGatewayService, binding: RunT
                 continue;
               }
               const definition = {
-                name: assignedToolName(action.name, action.operationDigest),
+                name: directAppToolName(assignedToolName(action.name), action.operationDigest),
                 description: `${action.displayName}: ${action.description}`,
                 inputSchema: action.parametersSchema ?? { type: "object", properties: {} },
               };

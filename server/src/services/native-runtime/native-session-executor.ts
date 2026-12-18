@@ -352,7 +352,7 @@ import {
   dispatchToolCallback, recoverToolCallback, toolCallbackRunningInThisProcess, type SemanticInputAdmission,
 } from "../../vendor/paperclip-runner/index.js";
 import { usesLiveApps } from "./app-tool-contract.js";
-import { liveAppsForExecution } from "./live-assigned-mcp-tools.js";
+import { liveAppsForExecution, warmAppCatalog } from "./live-assigned-mcp-tools.js";
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
 import { withToolDiscoveryScope } from "../tool-gateway.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -13135,7 +13135,9 @@ async function executePaperclipNativeSessionAttempt(
             codeModeEnabled: input.codeModeEnabled === true,
           },
         ),
-        canReuseProcess: (previous, previousProfile) => !portableSource && !needsCoreGitHubAccess(input) &&
+        // After a controller restart we no longer have the prior reservations to
+        // prove a live catalog match. Resume the checkpoint with fresh definitions.
+        canReuseProcess: (previous, previousProfile) => !usesLiveApps(input.execution) && !portableSource && !needsCoreGitHubAccess(input) &&
           nativeSessionConfigDigest(previous, {
             executionTargetKind: "remote",
             codeModeEnabled: input.codeModeEnabled === true,
@@ -14312,6 +14314,8 @@ async function executePaperclipNativeSessionAttempt(
     if (typeof release === "function") release();
     releaseGoalController = null;
   };
+  const toolCatalogStartup: NativeToolCatalogStartup = { mode: toolCatalogMode, claim: { leaseOwner, controllerBootId: controller.bootId, controllerGeneration, attempt } };
+  using warmApps = warmAppCatalog();
   const leaseRenewal = nativeSessionStartups.get(input.execution.binding.runId)?.executionLeaseRenewal;
   if (!leaseRenewal) throw new Error("native_session_renewal_owner_missing");
   if (warmSessionId !== null && warmConfigDigest !== null && canRecoverWarmOwner) {
@@ -14352,6 +14356,9 @@ async function executePaperclipNativeSessionAttempt(
         entry.closeOnReleaseReason !== undefined ||
         entry.configDigest !== warmConfigDigest ||
         !canReuseNativeProcess(input, entry.processConfigDigest) ||
+        (usesLiveApps(input.execution) && (toolCatalogStartup.mode === "deferred" ||
+          !await warmApps.matches(entry.warmAttachState?.assignedMcpHandle.forInitialAuthority,
+            await liveAppsForExecution(input.db, input.execution)))) ||
         (entry.pluginTaskId !== undefined && pluginTaskDescription?.configuredEnvironmentVersion === 1
           && pluginTaskSessionOwners.get(entry.session)?.configuredEnvironmentDelivered() === false
           && Object.keys(pluginTaskConfiguredEnvironment(input.runnerEnvironment)).length > 0) ||
@@ -14577,10 +14584,10 @@ async function executePaperclipNativeSessionAttempt(
       session.beginRunAttachment?.({ identity: { runId: input.execution.binding.runId, sessionId: session.identity().sessionId,
         companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId, agentId: input.execution.binding.agentId } });
     };
-    const toolCatalogStartup: NativeToolCatalogStartup = { mode: toolCatalogMode, claim: { leaseOwner, controllerBootId: controller.bootId, controllerGeneration, attempt } };
     const createExecutionBackend = () => createRunnerdBackend({
       ...input,
       toolCatalogStartup,
+      takeWarmAppTools: existingWarmSession ? warmApps.take : undefined,
       onDiagnosticLease: ownDiagnosticLease,
       providerPackAdmissionSource,
       recoveryPurpose: claimedStopCleanup ? "stop_cleanup" : "execution",
@@ -14816,7 +14823,6 @@ async function executePaperclipNativeSessionAttempt(
             });
           }
         : rawPluginTask;
-      let rebindPluginTask: (() => void) | undefined;
       if (usesPluginTask) {
         if (!pluginTask || remoteTarget?.transport !== "sandbox" || !warmState.pluginTaskOwner || !warmState.pluginTaskOwnerInputBase || !warmState.pluginTaskDescription) {
           return missFastPath("plugin_task_state_incomplete");
@@ -14831,10 +14837,8 @@ async function executePaperclipNativeSessionAttempt(
               token: input.runnerEnvironment.PAPERCLIP_GITHUB_BROKER_TOKEN,
             }
           : undefined;
-        const owner = warmState.pluginTaskOwner;
-        const ownerInput = warmState.pluginTaskOwnerInputBase;
-        rebindPluginTask = () => owner.rebind({
-          ...ownerInput,
+        warmState.pluginTaskOwner.rebind({
+          ...warmState.pluginTaskOwnerInputBase,
           githubBroker: currentGithubBroker,
           task: pluginTask,
           executionContext: executionContext?.pluginSupported ? executionContext : undefined,
@@ -14912,14 +14916,13 @@ async function executePaperclipNativeSessionAttempt(
         !usesPluginTask && remoteTarget?.remoteCwd && activeRemoteCommandRunner
           ? createRemoteWorkspaceBindings(remoteTarget.remoteCwd, activeRemoteCommandRunner)
           : warmState.remoteWorkspaceBindings;
-      const liveApps = await liveAppsForExecution(input.db, input.execution);
       const authority = new PaperclipRunnerToolAuthority(input.db, {
         apiUrl: resolveLocalRuntimeApiUrl(),
         runAttachReservedBytes: nativeRunAttachReservedBytes(input.execution),
         responsibilitiesEnabled: input.responsibilitiesEnabled === true,
         codeModeEnabled: input.codeModeEnabled === true,
         connectorAssignments,
-        assignedMcpTools: liveApps ?? reboundAssignedMcp ?? undefined,
+        assignedMcpTools: warmApps.take() ?? reboundAssignedMcp ?? undefined,
         assignedToolResultPresentation: input.execution.provider.kind === "acpx" && input.execution.provider.agent === "claude"
           ? "claude" : undefined,
         companyId: input.execution.binding.companyId,
@@ -14955,20 +14958,6 @@ async function executePaperclipNativeSessionAttempt(
         syncIssueExternalObjects: input.syncIssueExternalObjects,
         enqueueWakeup: input.enqueueWakeup,
       });
-      try {
-        if (liveApps) {
-          await authority.prepareDirectTools();
-          executionContext?.assertOpen();
-          if (liveApps.catalogDigest !== warmState.assignedMcpHandle.forInitialAuthority?.catalogDigest) {
-            authority.close();
-            return missFastPath("assigned_mcp_catalog_changed");
-          }
-        }
-        rebindPluginTask?.();
-      } catch (error) {
-        authority.close();
-        throw error;
-      }
       const authorityEpoch = new SessionAuthorityEpoch(
         input.execution.binding.runId,
         authority,
@@ -19490,6 +19479,7 @@ export function remoteCheckpointIncompleteFailure(
 /** Production runnerd backend seam, exported so provider wiring can be regression tested. */
 export async function createRunnerdBackend(input: {
   toolCatalogStartup?: NativeToolCatalogStartup;
+  takeWarmAppTools?: ReturnType<typeof warmAppCatalog>["take"];
   executionContext?: NativeExecutionContext;
   responsibilitiesEnabled?: boolean;
   codeModeEnabled?: boolean;
@@ -19847,7 +19837,7 @@ async function createRunnerdBackendWithinSessionClaim(
       )).limit(1).then((rows) => rows[0]),
     Promise.resolve().then(() => input.prepareRunnerEnvironment?.() ?? input.runnerEnvironment),
     Promise.resolve().then(() => usesLiveApps(input.execution)
-      ? timeController("assigned_mcp", () => liveAppsForExecution(input.db, input.execution))
+      ? input.takeWarmAppTools?.() ?? timeController("assigned_mcp", () => liveAppsForExecution(input.db, input.execution))
       : !firstPartyOnly && !museRuntime && assignedMcpUrl && assignedMcpToken
       ? timeController("assigned_mcp", () => withToolDiscoveryScope(
         input.db,

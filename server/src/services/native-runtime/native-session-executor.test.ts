@@ -126,6 +126,8 @@ import {
   createNativeHarnessBackupStamp,
   verifyNativeHarnessBackupStamp,
 } from "./native-harness-backup-stamp.js";
+import * as liveApps from "./live-assigned-mcp-tools.js";
+import { LIVE_APP_CONTRACT } from "./app-tool-contract.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { prepareIsolatedCodexHome } from "../../vendor/paperclip-runner/testing.js";
 import {
@@ -393,6 +395,7 @@ vi.mock("./paperclip-runner-tool-authority.js", () => ({
   nativeToolTelemetryOperation: () => "other",
   PaperclipRunnerToolAuthority: class {
     close() {}
+    async prepareDirectTools() {}
     readonly binding: Record<string, unknown>;
 
     constructor(_db: unknown, binding: Record<string, unknown>) {
@@ -14933,6 +14936,52 @@ describe("native warm session supervision", () => {
       });
       await executePaperclipNativeSession({ db: leaseDb(base), execution: base, runnerInstanceId: "runner", observability: observability("revision-one") });
       await executePaperclipNativeSession({ db: leaseDb(next), execution: next, runnerInstanceId: "runner", observability: observability(changed ? "revision-two" : "revision-one") });
+      expect(state.execute).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([true, false])("compares live app revisions before selecting the retained process (changed=%s)", async changed => {
+      vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(isolatedHome, "sessions"));
+      onTestFinished(() => { vi.unstubAllEnvs(); });
+      const { base } = fixture("live-catalog");
+      const runtimeContext = nativeRuntimeContextFixture();
+      runtimeContext.mcp.assignmentSetId = LIVE_APP_CONTRACT;
+      runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
+      const first = {
+        ...base, schema: "paperclip.native-execution-input.v5", executionMode: "default", planningContext: null,
+        provider: { ...base.provider, approvalPolicy: "never" }, runtimeContext,
+      } as NativeExecutionInput;
+      const next = { ...first, binding: { ...first.binding, runId: "live-catalog-next" } };
+      const shared = { close: vi.fn(async () => undefined) };
+      using factory = vi.spyOn(liveApps, "liveAppsForExecution").mockImplementation(async (_db, execution) => ({
+        catalogDigest: changed ? execution.binding.runId : "stable",
+        reservedDefinitions: [], prepareDirectTools: vi.fn(), close: vi.fn(),
+        definitions: () => [], execute: vi.fn(), has: () => false,
+      }));
+      state.execute.mockReset().mockImplementationOnce(async options => {
+        state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+        const factory = state.createTransport.mock.calls.at(-1)![0];
+        const root = factory.stateDirectory!;
+        const identity = { ...factory.prpIdentity, normalizedSessionId: first.session.normalizedSessionId };
+        await mkdir(join(root, "control-plane"), { recursive: true });
+        await mkdir(join(root, "runner"), { recursive: true });
+        await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify(durableControlPlaneState(identity)));
+        await writeFile(join(root, "runner", "runner-state.json"), JSON.stringify(durableRunnerState(identity, "ready")));
+        await options.onSession?.(shared);
+        return result;
+      }).mockImplementationOnce(async options => {
+        expect(options.existingSession).toBe(changed ? undefined : shared);
+        expect(shared.close).toHaveBeenCalledTimes(changed ? 1 : 0);
+        return result;
+      });
+      const run = (execution: NativeExecutionInput, db: Db) => executePaperclipNativeSession({
+        db, execution, runnerInstanceId: "runner", useRunnerd: true, toolRefreshOnResume: true,
+      });
+      await run(first, leaseDb(first));
+      const db = leaseDb(next);
+      await run(next, { ...db, select: (columns?: Record<string, unknown>) => columns?.status && columns?.runnerProfileJson
+        ? { from: () => ({ where: () => ({ limit: () => Promise.resolve([{ status: "succeeded", runnerProfileJson: { nativeExecutionInput: first } }]) }) }) }
+        : db.select(columns as never) } as unknown as Db);
+      expect(factory.mock.calls[1]?.[1].binding.runId).toBe(next.binding.runId);
       expect(state.execute).toHaveBeenCalledTimes(2);
     });
 
