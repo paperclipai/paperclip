@@ -3,11 +3,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { activityApi, type RunForIssue } from "@/api/activity";
 import {
   buildRecentIssueRunWindow,
+  fetchRecentIssueActivity,
   fetchRecentIssueRunWindow,
   knownRecentIssueRuns,
+  recentIssueActivityQueryKey,
   recentIssueRunWindowQueryKey,
 } from "./issue-chat-history-queries";
 import { resetIssueChatBootstrapsForTest } from "./issue-chat-bootstrap";
+import { queryKeys } from "./queryKeys";
 
 vi.mock("@/api/activity", () => ({
   activityApi: {
@@ -186,5 +189,160 @@ describe("issue-chat-history-queries", () => {
     expect(activityApi.runsByIdsForIssue).toHaveBeenCalledWith("issue-3", ["run-2", "run-1", "run-4", "run-3"]);
     const updated = queryClient.getQueryData<ReturnType<typeof buildRecentIssueRunWindow>>(key);
     expect(updated?.omittedRecentRuns?.find((run) => run.runId === "run-1")?.status).toBe("succeeded");
+  });
+
+  it("reuses a fresh recent-run window across UUID and identifier aliases without refetching", async () => {
+    const issueId = "issue-alias-1";
+    const identifier = "TSK-404";
+    queryClient.setQueryData([...queryKeys.issues.detail(issueId), "core"], {
+      id: issueId,
+      identifier,
+    });
+    const run1 = makeRun("run-1", "succeeded");
+    vi.mocked(activityApi.recentRunsForIssue).mockResolvedValueOnce([run1]);
+
+    await queryClient.fetchQuery({
+      queryKey: recentIssueRunWindowQueryKey(issueId),
+      queryFn: () => fetchRecentIssueRunWindow(queryClient, issueId, { conversationMode: true }),
+    });
+    expect(activityApi.recentRunsForIssue).toHaveBeenCalledTimes(1);
+
+    const aliasResult = await queryClient.fetchQuery({
+      queryKey: recentIssueRunWindowQueryKey(identifier),
+      queryFn: () => fetchRecentIssueRunWindow(queryClient, identifier, { conversationMode: true }),
+    });
+    expect(aliasResult.runs).toEqual([run1]);
+    expect(activityApi.recentRunsForIssue).toHaveBeenCalledTimes(1);
+    expect(activityApi.runsByIdsForIssue).not.toHaveBeenCalled();
+  });
+
+  it("coalesces concurrent raw recent-run reads across aliases while preserving each caller's watched-run reconciliation", async () => {
+    const issueId = "issue-overlap-1";
+    const identifier = "TSK-505";
+    queryClient.setQueryData([...queryKeys.issues.detail(issueId), "core"], {
+      id: issueId,
+      identifier,
+    });
+    const watchedRunning = makeRun("run-1", "running");
+    const newerRun = makeRun("run-4", "succeeded");
+    const olderRecent = makeRun("run-3", "succeeded");
+    queryClient.setQueryData(
+      recentIssueRunWindowQueryKey(identifier),
+      { runs: [watchedRunning], hasEarlierRuns: false },
+      { updatedAt: 1 },
+    );
+
+    let resolveRecent!: (value: RunForIssue[]) => void;
+    vi.mocked(activityApi.recentRunsForIssue).mockImplementation(
+      () => new Promise((resolve) => {
+        resolveRecent = resolve;
+      }),
+    );
+    vi.mocked(activityApi.runsByIdsForIssue).mockResolvedValueOnce([
+      newerRun,
+      olderRecent,
+      makeRun("run-1", "succeeded"),
+    ]);
+
+    const coldUuidPromise = fetchRecentIssueRunWindow(queryClient, issueId, { conversationMode: true });
+    const identRefreshPromise = fetchRecentIssueRunWindow(queryClient, identifier, { conversationMode: true });
+
+    resolveRecent([newerRun, olderRecent]);
+    const [coldWindow, refreshedWindow] = await Promise.all([coldUuidPromise, identRefreshPromise]);
+
+    expect(activityApi.recentRunsForIssue).toHaveBeenCalledTimes(1);
+    expect(activityApi.runsByIdsForIssue).toHaveBeenCalledWith(identifier, ["run-1", "run-4", "run-3"]);
+    expect(coldWindow.runs.map((run) => run.runId)).toEqual(["run-4"]);
+    expect(refreshedWindow.runs.map((run) => run.runId)).toEqual(["run-1", "run-4"]);
+    expect(refreshedWindow.runs.find((run) => run.runId === "run-1")?.status).toBe("succeeded");
+  });
+
+  it("reuses a fresh recent-activity list across UUID and identifier aliases without refetching", async () => {
+    const issueId = "issue-activity-alias-1";
+    const identifier = "TSK-606";
+    queryClient.setQueryData([...queryKeys.issues.detail(issueId), "core"], {
+      id: issueId,
+      identifier,
+    });
+    const events = [{ id: "evt-1" }] as never;
+    vi.mocked(activityApi.recentForIssue).mockResolvedValueOnce(events);
+
+    await queryClient.fetchQuery({
+      queryKey: recentIssueActivityQueryKey(issueId),
+      queryFn: () => fetchRecentIssueActivity(queryClient, issueId),
+    });
+    expect(activityApi.recentForIssue).toHaveBeenCalledTimes(1);
+
+    const aliasEvents = await queryClient.fetchQuery({
+      queryKey: recentIssueActivityQueryKey(identifier),
+      queryFn: () => fetchRecentIssueActivity(queryClient, identifier),
+    });
+    expect(aliasEvents).toEqual(events);
+    expect(activityApi.recentForIssue).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects recent-run reconciliation when the session owner changes while runsByIdsForIssue is pending", async () => {
+    const issueId = "issue-reconcile-owner-1";
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: "user-a" } });
+    queryClient.setQueryData(
+      recentIssueRunWindowQueryKey(issueId),
+      { runs: [makeRun("run-1", "running")], hasEarlierRuns: false },
+      { updatedAt: 1 },
+    );
+    vi.mocked(activityApi.recentRunsForIssue).mockResolvedValueOnce([makeRun("run-3", "succeeded")]);
+    let markReconcileStarted!: () => void;
+    const reconcileStarted = new Promise<void>((resolve) => {
+      markReconcileStarted = resolve;
+    });
+    let resolveReconcile!: (value: RunForIssue[]) => void;
+    vi.mocked(activityApi.runsByIdsForIssue).mockImplementationOnce(
+      () => {
+        markReconcileStarted();
+        return new Promise((resolve) => {
+          resolveReconcile = resolve;
+        });
+      },
+    );
+
+    const pending = fetchRecentIssueRunWindow(queryClient, issueId, { conversationMode: true });
+    await reconcileStarted;
+
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: "user-b" } });
+    resolveReconcile([makeRun("run-3", "succeeded"), makeRun("run-1", "succeeded")]);
+
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("recovers on peer abort when joining an in-flight recent-runs read", async () => {
+    const issueId = "issue-peer-abort-runs-1";
+    const identifier = "TSK-607";
+    queryClient.setQueryData([...queryKeys.issues.detail(issueId), "core"], {
+      id: issueId,
+      identifier,
+    });
+    const abortError = new DOMException("Aborted", "AbortError");
+    let rejectFirst!: (reason: unknown) => void;
+    vi.mocked(activityApi.recentRunsForIssue)
+      .mockImplementationOnce(
+        () => new Promise((_resolve, reject) => {
+          rejectFirst = reject;
+        }),
+      )
+      .mockResolvedValueOnce([makeRun("run-9", "succeeded")]);
+
+    const firstController = new AbortController();
+    const firstRead = fetchRecentIssueRunWindow(queryClient, issueId, {
+      conversationMode: true,
+      signal: firstController.signal,
+    });
+    const joinedRead = fetchRecentIssueRunWindow(queryClient, identifier, { conversationMode: true });
+
+    firstController.abort();
+    rejectFirst(abortError);
+
+    await expect(firstRead).rejects.toMatchObject({ name: "AbortError" });
+    const recovered = await joinedRead;
+    expect(recovered.runs.map((run) => run.runId)).toEqual(["run-9"]);
+    expect(activityApi.recentRunsForIssue).toHaveBeenCalledTimes(2);
   });
 });

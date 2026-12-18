@@ -106,10 +106,28 @@ describe("GET /companies/:companyId/prompt-injection-prevention/models", () => {
     expect(response.body).toEqual([{ id: "anthropic/claude-sonnet-4.5", label: "Claude Sonnet" }]);
   });
 
-  it("warms the OpenRouter catalog on GET /prompt-injection-prevention when choices include an OpenRouter connection", async () => {
-    mocks.choices.mockResolvedValue([
-      { id: CONNECTION_ID, provider: "openrouter", method: "api_key", ownership: "shared" },
-    ]);
+  it("warms the OpenRouter catalog immediately after canManage passes, overlapping with settings and choices queries", async () => {
+    const settingsGate = deferred<{
+      companyId: string;
+      enabled: boolean;
+      connectionId: string | null;
+      grantId: string | null;
+      model: string;
+    }>();
+    const choicesGate = deferred<Array<{ id: string; provider: string; method: string; ownership: string }>>();
+    const order: string[] = [];
+
+    mocks.warmOpenRouterModelsCache.mockImplementation(() => {
+      order.push("warm");
+    });
+    mocks.settings.mockImplementation(() => {
+      order.push("settings");
+      return settingsGate.promise;
+    });
+    mocks.choices.mockImplementation(() => {
+      order.push("choices");
+      return choicesGate.promise;
+    });
 
     const app = express();
     app.use((req, _res, next) => {
@@ -125,14 +143,32 @@ describe("GET /companies/:companyId/prompt-injection-prevention/models", () => {
     app.use("/api", promptInjectionPreventionRoutes({} as Db));
     app.use(errorHandler);
 
-    const response = await request(app).get("/api/companies/company-1/prompt-injection-prevention");
+    const pendingRequest = request(app)
+      .get("/api/companies/company-1/prompt-injection-prevention")
+      .then((res) => res);
+
+    await vi.waitFor(() => {
+      expect(mocks.warmOpenRouterModelsCache).toHaveBeenCalledTimes(1);
+    });
+    expect(order[0]).toBe("warm");
+
+    settingsGate.resolve({
+      companyId: "company-1",
+      enabled: false,
+      connectionId: null,
+      grantId: null,
+      model: "openai/gpt-4.1-mini",
+    });
+    choicesGate.resolve([
+      { id: CONNECTION_ID, provider: "openrouter", method: "api_key", ownership: "shared" },
+    ]);
+
+    const response = await pendingRequest;
     expect(response.status).toBe(200);
     expect(mocks.warmOpenRouterModelsCache).toHaveBeenCalledTimes(1);
   });
 
-  it("does not warm the OpenRouter catalog when choices are empty or actor cannot manage", async () => {
-    mocks.choices.mockResolvedValue([]);
-
+  it("does not warm the OpenRouter catalog when actor cannot manage", async () => {
     const app = express();
     app.use((req, _res, next) => {
       req.actor = {
@@ -146,10 +182,6 @@ describe("GET /companies/:companyId/prompt-injection-prevention/models", () => {
     });
     app.use("/api", promptInjectionPreventionRoutes({} as Db));
     app.use(errorHandler);
-
-    const noChoices = await request(app).get("/api/companies/company-1/prompt-injection-prevention");
-    expect(noChoices.status).toBe(200);
-    expect(mocks.warmOpenRouterModelsCache).not.toHaveBeenCalled();
 
     mocks.canManageAiConnections.mockResolvedValue(false);
     mocks.choices.mockResolvedValue([

@@ -11,7 +11,7 @@ import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { projectsApi } from "../api/projects";
 import { issuesApi } from "../api/issues";
-import { agentsApi } from "../api/agents";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { heartbeatsApi } from "../api/heartbeats";
 import { assetsApi } from "../api/assets";
 import { usePanel } from "../context/PanelContext";
@@ -219,7 +219,7 @@ function hasIntrinsicWorkspaceTab(project: Project | null | undefined): boolean 
 /* ── List (issues) tab content ── */
 
 function useProjectCollectionSupport(companyId: string) {
-  const { data: agents } = useQuery({ queryKey: queryKeys.agents.list(companyId), queryFn: () => agentsApi.list(companyId), enabled: !!companyId });
+  const { data: agents } = useQuery({ ...companyAgentsQuery(companyId), enabled: !!companyId });
   const { data: projects } = useQuery({ ...companyProjectsQuery(companyId), enabled: !!companyId });
   const liveRunsQueryKey = queryKeys.liveRuns(companyId);
   const sharedLiveRuns = useSharedPollingQuery({
