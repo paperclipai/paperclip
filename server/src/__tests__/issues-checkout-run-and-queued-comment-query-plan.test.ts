@@ -17,9 +17,9 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import {
   captureClientQueries,
+  captureTransactionQueries,
   explainGenericPlanTree,
   flattenPlan,
-  isPlanInspectionUtilityQuery,
 } from "./helpers/query-plan.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_CHECKOUT_QUEUED_PLAN_TEST_DATABASE_URL");
@@ -33,35 +33,6 @@ const stubDeps: WakeQueuePostgresAdapterDeps = {
 
 function totalSharedBuffers(plan: Record<string, unknown>): number {
   return Number(plan["Shared Hit Blocks"] ?? 0) + Number(plan["Shared Read Blocks"] ?? 0);
-}
-
-async function captureTransactionQueries<T>(
-  baseDb: ReturnType<typeof createDb>,
-  fn: (wrappedDb: ReturnType<typeof createDb>) => Promise<T>,
-): Promise<{ result: T; queries: Array<{ query: string; params: unknown[] }> }> {
-  const queries: Array<{ query: string; params: unknown[] }> = [];
-  const wrappedDb = new Proxy(baseDb, {
-    get(target, prop, receiver) {
-      if (prop === "transaction") {
-        return (cb: (tx: unknown) => Promise<unknown>, config?: unknown) =>
-          target.transaction(async (rawTx) => {
-            const txClient = (rawTx as unknown as { session?: { client?: { unsafe: (...args: unknown[]) => unknown } } }).session?.client;
-            const origUnsafe = txClient?.unsafe.bind(txClient);
-            if (txClient && origUnsafe) {
-              txClient.unsafe = (query: unknown, params?: unknown, opts?: unknown) => {
-                if (typeof query === "string" && !isPlanInspectionUtilityQuery(query)) {
-                  queries.push({ query, params: Array.isArray(params) ? params : [] });
-                }
-                return origUnsafe(query, params, opts);
-              };
-            }
-            return cb(rawTx);
-          }, config as never);
-      }
-      return Reflect.get(target, prop, receiver);
-    },
-  });
-  return { result: await fn(wrappedDb), queries };
 }
 
 describe.skipIf(!support.supported)("issues checkout_run_id and queued-comment-delivery query plans", () => {
@@ -228,9 +199,6 @@ describe.skipIf(!support.supported)("issues checkout_run_id and queued-comment-d
       select ${companyId}::uuid, 'Noise Issue ' || g, 'done', ${agentId}::uuid
       from generate_series(1, 20000) g
     `;
-    // Refresh issues statistics before inserting 20,000 heartbeat_runs so the
-    // BEFORE INSERT trigger heartbeat_runs_set_scope_kind uses the issues index
-    // instead of caching a Seq Scan across 18,000 trigger invocations.
     await db.$client.unsafe("ANALYZE issues");
 
     const largeIncompressiblePayload = randomBytes(2500).toString("hex");

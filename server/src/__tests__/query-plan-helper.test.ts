@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { createDb } from "@paperclipai/db";
 import {
   captureClientQueries,
+  captureTransactionQueries,
   explainGenericPlanTree,
   flattenPlan,
   isPlanInspectionUtilityQuery,
@@ -46,6 +47,31 @@ describe("query-plan test helpers", () => {
     await expect(
       explainGenericPlanTree(fakeDb, { query: "PREPARE plan_abcdef012345 AS SELECT 1", params: [] }),
     ).rejects.toThrow(/Refusing to prepare plan-inspection utility statement/);
+  });
+
+  it("filters plan-inspection utility SQL and restores txClient.unsafe in captureTransactionQueries", async () => {
+    const origUnsafe = (query: string) => Promise.resolve([query]);
+    const txClient = { unsafe: origUnsafe };
+    const fakeDb = {
+      async transaction(cb: (tx: unknown) => Promise<unknown>) {
+        return cb({ session: { client: txClient } });
+      },
+    } as unknown as ReturnType<typeof createDb>;
+
+    const captured = await captureTransactionQueries(fakeDb, async (wrappedDb) =>
+      wrappedDb.transaction(async (tx) => {
+        const client = (tx as unknown as { session: { client: typeof txClient } }).session.client;
+        await client.unsafe("PREPARE plan_0123456789ab AS SELECT 1");
+        await client.unsafe("select id from issues where checkout_run_id = $1 for update", ["r1"]);
+        return "ok";
+      }),
+    );
+
+    expect(captured.result).toBe("ok");
+    expect(captured.queries).toEqual([
+      { query: "select id from issues where checkout_run_id = $1 for update", params: ["r1"] },
+    ]);
+    expect(txClient.unsafe).toBe(origUnsafe);
   });
 
   it("flattens nested query plan trees without re-executing EXPLAIN", () => {
