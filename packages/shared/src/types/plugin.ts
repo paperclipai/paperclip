@@ -523,15 +523,9 @@ export interface PluginUiSlotDeclaration {
   entityTypes?: PluginUiSlotEntityType[];
   /** Only show this agent detail tab when the agent uses this plugin environment driver key. */
   agentEnvironmentDriver?: string;
-  /** Also offer this agent detail tab for manual selection beside a task.
-   * It uses the running agent, or the assigned agent while idle.
-   * Matching run activity and readiness also open the panel automatically.
-   * GET this plugin-relative path with :entityId replaced by the agent ID,
-   * and runId/issueId query parameters for the active task.
-   * The board-only, agent-scoped route returns { available: boolean }.
-   */
   taskSidePanel?: {
     availabilityPath: string;
+    launcherLabel?: string;
     closePath?: string;
     /** Runtime activity that requests automatic opening; manual selection needs no mapping. */
     activation?: { namespace: string; activityKey: string };

@@ -361,6 +361,12 @@ the tab because the view is no longer available. Core does not wait for the
 response and ignores failures. Declare the exact close path as a board-only
 POST API route with `companyResolution: { from: "agent", param: "entityId" }`.
 
+An issue-only `detailTab` can use `taskSidePanel` to appear in the task side
+panel launcher. Set `availabilityPath` to a board-only GET route with
+`companyResolution: { from: "issue", param: "entityId" }`. The host supplies the
+issue ID and opens the tab on selection. `launcherLabel` can override the label
+in the launcher. The tab itself uses `displayName`.
+
 #### Runtime activity recording
 
 A runtime client captures Runner's opaque activity context before an eligible
