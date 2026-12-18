@@ -253,7 +253,7 @@ describe("runner tool query budget", () => {
     expect(result).toMatchObject({ result: [true, true, "notes"] });
     // The script's own bind plus one per nested call; the stop-state checks
     // before each nested call read only the run's status and the task's mode.
-    const stopState = (query: string) => /^select "heartbeat_runs"\."status", "heartbeat_runs"\."runtime_mode", "heartbeat_runs"\."result_json", "issues"\."work_mode"/.test(query);
+    const stopState = (query: string) => /^select "heartbeat_runs"\."status", "heartbeat_runs"\."runtime_mode", .*?"heartbeat_runs"\."result_json".*?, "issues"\."work_mode"/s.test(query);
     expect(queries.filter(query => RUN_BIND.test(query) && !stopState(query))).toHaveLength(4);
     expect(queries.filter(stopState).length).toBeGreaterThanOrEqual(3);
   });
