@@ -107,6 +107,7 @@ import { captureDirectorySnapshot, directorySnapshotSha256, serializeDirectorySn
 import { agentInstructionWorkingCopies } from "@paperclipai/db";
 import * as noLaunchProofModule from "./native-maintenance-no-launch.js";
 import { requiresExecutionReconciliation } from "@paperclipai/shared";
+import { LocalRuntimeApiListenerClosedError } from "../../runtime-api.js";
 import {
   NativeSessionCleanupQuarantinedError,
   NativeSessionCloseUnrecoverableError,
@@ -571,6 +572,7 @@ import {
   shouldRestoreNativeHarnessBackupIntoSandbox,
   remoteProviderStateNeverOpened,
   providerSessionReplaceableAfterStateLoss,
+  NATIVE_HARNESS_STATE_MISMATCH,
   restoreRemoteSuspendedRunnerCheckpoint,
 } from "./native-session-executor.js";
 import { onNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
@@ -10934,6 +10936,30 @@ describe("native startup restart detachment", () => {
     await expect(detachNativeSessionsForRestart([restarting.binding.runId])).resolves.toMatchObject({ inactiveRunIds: [restarting.binding.runId] });
     state.execute.mockReset();
     await expect(executePaperclipNativeSession({ db: leaseDb(restarting), execution: restarting, runnerInstanceId: "runner" })).rejects.toBeInstanceOf(NativeControllerDetachedForRestartError);
+    expect(state.execute).not.toHaveBeenCalled();
+  });
+
+  it("detaches a remote sandbox run for restart when the local runtime API listener closes during shutdown", async () => {
+    const restarting = structuredClone(execution);
+    restarting.binding.runId = "restart-remote-listener-closed";
+    state.localRuntimeApiUrl.mockImplementationOnce(() => {
+      throw new LocalRuntimeApiListenerClosedError();
+    });
+    state.execute.mockReset();
+    await expect(executePaperclipNativeSession({
+      db: leaseDb(restarting),
+      execution: restarting,
+      runnerInstanceId: "runner",
+      useRunnerd: true,
+      runnerExecutionTarget: {
+        kind: "remote",
+        transport: "sandbox",
+        environmentId: "env-remote-drain",
+        leaseId: "lease-remote-drain",
+        remoteCwd: "/workspace",
+        runner: { execute: vi.fn(async () => ({ stdout: "", stderr: "", exitCode: 0, signal: null, timedOut: false, pid: 1, startedAt: new Date().toISOString() })) },
+      } as never,
+    })).rejects.toBeInstanceOf(NativeControllerDetachedForRestartError);
     expect(state.execute).not.toHaveBeenCalled();
   });
 });
@@ -31738,6 +31764,29 @@ it("classifies a startup session.open timeout as a bounded transient startup fai
     "runner_local_connect_failed: PRP command session.open timed out after turn",
   ]) {
     expect(nativeSessionFailureSourceCode(new Error(message))).toBe("native_session_interrupted");
+  }
+});
+
+it("classifies stopped sandbox container-IP 400 errors as provider_transport_failed rather than native_session_interrupted", () => {
+  const stoppedSandboxError = new Error(
+    "bad request: failed to resolve container IP after 3 attempts: no IP address found. Is the Sandbox started?",
+  );
+  expect(nativeSessionFailureSourceCode(stoppedSandboxError)).toBe("provider_transport_failed");
+  expect(nativeSessionFailureSourceCode(new Error("generic unexpected failure"))).toBe("native_session_interrupted");
+});
+
+it("classifies runner_harness_state_mismatch: backup_without_reusable_lease permanently as runner_harness_state_mismatch", () => {
+  for (const message of [
+    "runner_harness_state_mismatch: backup_without_reusable_lease",
+    "native_session_recovery_failed: Error: runner_harness_state_mismatch: backup_without_reusable_lease",
+  ]) {
+    const code = nativeSessionFailureSourceCode(new Error(message));
+    expect(code).toBe(NATIVE_HARNESS_STATE_MISMATCH);
+    expect(nativeSessionFailureDisposition(1, new Date(), code)).toEqual({
+      phase: "terminal_failure",
+      failureCode: NATIVE_HARNESS_STATE_MISMATCH,
+      nextAttemptAt: null,
+    });
   }
 });
 describe("HTTP Stop during remote runner staging", () => {
