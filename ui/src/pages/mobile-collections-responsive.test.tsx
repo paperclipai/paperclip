@@ -96,10 +96,6 @@ vi.mock("@/api/access", () => ({
   },
 }));
 
-vi.mock("@/api/cloud", () => ({
-  cloudApi: { listStacks: vi.fn().mockResolvedValue({ stacks: [] }) },
-}));
-
 vi.mock("@/api/dashboard", () => ({
   dashboardApi: { summary: (...args: unknown[]) => mockDashboardSummary(...args) },
 }));
