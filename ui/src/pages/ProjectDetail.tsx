@@ -430,7 +430,9 @@ export function ProjectDetail() {
     ...projectIssuesQueryOptions(resolvedCompanyId, resolvedProjectId, true, "index"),
     enabled: Boolean(resolvedCompanyId && resolvedProjectId && isolatedWorkspacesEnabled && shouldFetchUnfilteredWorkspaceIssues && warmFullWorkspaceIssues === undefined),
   });
-  const { data: workspaceTabIssues = EMPTY_PROJECT_ISSUES, isLoading: isWorkspaceTabIssuesLoading } = workspaceTabIssuesQuery;
+  const usingWarmFullWorkspaceIssues = warmFullWorkspaceIssues !== undefined;
+  const { data: workspaceTabIssues = EMPTY_PROJECT_ISSUES } = workspaceTabIssuesQuery;
+  const isWorkspaceTabIssuesLoading = !usingWarmFullWorkspaceIssues && workspaceTabIssuesQuery.isLoading;
   const workspaceTabIssuesView = useQueryView(workspaceTabIssuesQuery);
   const candidateWorkspaceIssues = shouldFetchUnfilteredWorkspaceIssues
     ? (warmFullWorkspaceIssues ?? workspaceTabIssues)
@@ -445,7 +447,8 @@ export function ProjectDetail() {
   }, [project, isolatedWorkspacesEnabled, candidateWorkspaceIssues, workspaceTabExecutionWorkspaces]);
   const showWorkspacesTab = isolatedWorkspacesEnabled && (intrinsicWorkspaceTab || workspaceSummaries.length > 0);
   const workspaceTabReconnecting =
-    workspaceTabIssuesView.kind === "reconnecting" || workspaceTabExecutionWorkspacesView.kind === "reconnecting";
+    (!usingWarmFullWorkspaceIssues && workspaceTabIssuesView.kind === "reconnecting") ||
+    workspaceTabExecutionWorkspacesView.kind === "reconnecting";
   const fallbackIssuesLoading = shouldFetchUnfilteredWorkspaceIssues
     ? isWorkspaceTabIssuesLoading
     : activeTab === "list" && hasNonPrimaryProjectWorkspaces
@@ -460,7 +463,7 @@ export function ProjectDetail() {
         intrinsicWorkspaceTab ||
         (!isWorkspaceTabExecutionWorkspacesLoading && !fallbackIssuesLoading && !workspaceTabReconnecting));
   // Only a real failure shows an error; loaded summaries stay through an outage.
-  const workspaceTabFailure = workspaceTabIssuesView.kind === "error"
+  const workspaceTabFailure = !usingWarmFullWorkspaceIssues && workspaceTabIssuesView.kind === "error"
     ? workspaceTabIssuesView
     : workspaceTabExecutionWorkspacesView.kind === "error"
       ? workspaceTabExecutionWorkspacesView

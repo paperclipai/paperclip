@@ -222,4 +222,42 @@ describe("AgentCostsPanel shared cost cache and abort propagation", () => {
     expect(mockCostsApi.byAgent).toHaveBeenCalledTimes(1);
     expect(mockCostsApi.byAgentModel).not.toHaveBeenCalled();
   });
+
+  it("surfaces the error alert when either byAgent or byAgentModel fails without cached data", async () => {
+    mockCostsApi.byAgentModel.mockRejectedValueOnce(new Error("model breakdown failed"));
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <AgentCostsPanel agentId="agent-1" agentName="Atlas" companyId={COMPANY_ID} />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector("[role='alert']")?.textContent).toContain(
+        "Atlas's costs could not be loaded",
+      );
+    });
+
+    client.clear();
+    mockCostsApi.byAgent.mockRejectedValueOnce(new Error("agent totals failed"));
+    mockCostsApi.byAgentModel.mockResolvedValueOnce([
+      makeModelRow("agent-1", "claude-sonnet-4", 1200),
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <AgentCostsPanel agentId="agent-1" agentName="Atlas" companyId={COMPANY_ID} />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector("[role='alert']")?.textContent).toContain(
+        "Atlas's costs could not be loaded",
+      );
+    });
+  });
 });

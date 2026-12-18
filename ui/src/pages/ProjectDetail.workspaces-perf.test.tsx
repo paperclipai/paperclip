@@ -402,4 +402,49 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
     expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(2);
     expect(container.textContent).not.toMatch(/failed|could not load/i);
   });
+
+  it("ignores a stale index-query error when warm full Tasks issues are available on return to Workspaces", async () => {
+    api.listAllIssues
+      .mockRejectedValueOnce(new Error("index query failed"))
+      .mockResolvedValueOnce([]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toMatch(/could not|failed|load workspaces/i);
+    });
+
+    route.pathname = "/ACME/projects/platform-core/issues";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(api.listAllIssues).toHaveBeenCalledTimes(2);
+    });
+
+    route.pathname = "/ACME/projects/platform-core/workspaces";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain(
+        "execution:exec-ws-1",
+      );
+    });
+    expect(container.textContent).not.toMatch(/could not|failed|load workspaces/i);
+    expect(api.listAllIssues).toHaveBeenCalledTimes(2);
+  });
 });

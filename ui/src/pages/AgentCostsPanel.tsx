@@ -48,7 +48,9 @@ export function AgentCostsPanel({ agentId, agentName, companyId }: { agentId: st
   const row = useMemo(() => agentCostRow(byAgentQuery.data, agentId), [byAgentQuery.data, agentId]);
   const models = useMemo(() => agentModelCostRows(byAgentModelQuery.data, agentId), [byAgentModelQuery.data, agentId]);
   const isLoading = byAgentQuery.isLoading || byAgentModelQuery.isLoading;
-  const loadError = (byAgentQuery.error || byAgentModelQuery.error) && !byAgentQuery.data && !byAgentModelQuery.data;
+  const loadError =
+    (!byAgentQuery.data ? byAgentQuery.error : null) ??
+    (!byAgentModelQuery.data ? byAgentModelQuery.error : null);
   const totalTokens = useMemo(
     () => (row ? row.inputTokens + row.cachedInputTokens + row.outputTokens : 0),
     [row],
