@@ -1,6 +1,6 @@
 import { useEffect, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { adaptersListQueryOptions, useOptionalSelectedCompanyId } from "@/adapters/adapters-query";
+import { adapterCatalogQueryOptions } from "@/adapters/adapters-query";
 import { setDisabledAdapterTypes } from "@/adapters/disabled-store";
 import { syncExternalAdapters } from "@/adapters/registry";
 
@@ -17,9 +17,8 @@ import { syncExternalAdapters } from "@/adapters/registry";
  */
 export function useDisabledAdaptersSync(options: { enabled?: boolean } = {}): Set<string> {
   const enabled = options.enabled ?? true;
-  const companyId = useOptionalSelectedCompanyId();
   const { data: adapters } = useQuery({
-    ...adaptersListQueryOptions({ companyId }),
+    ...adapterCatalogQueryOptions(),
     enabled,
   });
 
@@ -75,9 +74,8 @@ export function useDisabledAdaptersSync(options: { enabled?: boolean } = {}): Se
  */
 export function useAdapterRegistryLoaded(options: { enabled?: boolean } = {}): boolean {
   const enabled = options.enabled ?? true;
-  const companyId = useOptionalSelectedCompanyId();
   const { data: adapters } = useQuery({
-    ...adaptersListQueryOptions({ companyId }),
+    ...adapterCatalogQueryOptions(),
     enabled,
   });
   return adapters !== undefined;

@@ -127,7 +127,6 @@ import { listAdapterOptions, listVisibleAdapterTypes } from "../adapters/metadat
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { getAdapterDisplay, getAdapterLabel } from "../adapters/adapter-display-registry";
-import { adaptersListQueryOptions } from "../adapters/adapters-query";
 import { useDisabledAdaptersSync } from "../adapters/use-disabled-adapters";
 import { buildAgentUpdatePatch, omitUndefinedEntries, type AgentConfigOverlay } from "../lib/agent-config-patch";
 import { useAdapterCapabilities } from "../adapters/use-adapter-capabilities";
@@ -801,7 +800,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     return selected?.driver === "local" ? "" : rawCurrentDefaultEnvironmentId;
   }, [environments, rawCurrentDefaultEnvironmentId]);
   const runnerDiscovery = useQuery({
-    ...adaptersListQueryOptions({ companyId: selectedCompanyId, environmentId: rawCurrentDefaultEnvironmentId || null }),
+    queryKey: queryKeys.adapters.availability(selectedCompanyId, rawCurrentDefaultEnvironmentId || null),
+    queryFn: () => adaptersApi.list({ companyId: selectedCompanyId!, environmentId: rawCurrentDefaultEnvironmentId || null }),
     enabled: Boolean(selectedCompanyId),
   });
   const runnerDiscoveryView = useQueryView(runnerDiscovery);

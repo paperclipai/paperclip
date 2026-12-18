@@ -2,25 +2,17 @@
 
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { adaptersListQueryOptions } from "./adapters-query";
 import { useAdapterCapabilities } from "./use-adapter-capabilities";
 import { useAdapterRegistryLoaded, useDisabledAdaptersSync } from "./use-disabled-adapters";
 
 const mockAdaptersApi = vi.hoisted(() => ({
   list: vi.fn(),
 }));
-const mockCompanyState = vi.hoisted(() => ({
-  selectedCompanyId: null as string | null,
-}));
 
 vi.mock("@/api/adapters", () => ({
   adaptersApi: mockAdaptersApi,
-}));
-
-vi.mock("@/context/CompanyContext", () => ({
-  useOptionalCompany: () => ({ selectedCompanyId: mockCompanyState.selectedCompanyId }),
 }));
 
 function Probe({ enabled }: { enabled: boolean }) {
@@ -43,15 +35,16 @@ describe("useDisabledAdaptersSync", () => {
         queries: { retry: false },
       },
     });
+    queryClient.mount();
   });
 
   afterEach(() => {
     flushSync(() => {
       root.unmount();
     });
+    queryClient.unmount();
     queryClient.clear();
     container.remove();
-    mockCompanyState.selectedCompanyId = null;
     vi.clearAllMocks();
   });
 
@@ -67,8 +60,7 @@ describe("useDisabledAdaptersSync", () => {
     expect(mockAdaptersApi.list).not.toHaveBeenCalled();
   });
 
-  it("deduplicates adaptersApi.list across capabilities, disabled sync, registry loaded, and company-scoped discovery", async () => {
-    mockCompanyState.selectedCompanyId = "company-1";
+  it("shares a single unscoped adaptersApi.list call across capabilities, disabled sync, and registry loaded without window-focus refetch", async () => {
     mockAdaptersApi.list.mockResolvedValue([
       {
         type: "claude_local",
@@ -91,7 +83,6 @@ describe("useDisabledAdaptersSync", () => {
       useDisabledAdaptersSync();
       useAdapterRegistryLoaded();
       useAdapterCapabilities();
-      useQuery(adaptersListQueryOptions({ companyId: "company-1", environmentId: null }));
       return null;
     }
 
@@ -106,6 +97,11 @@ describe("useDisabledAdaptersSync", () => {
     await vi.waitFor(() => {
       expect(mockAdaptersApi.list).toHaveBeenCalledTimes(1);
     });
-    expect(mockAdaptersApi.list).toHaveBeenCalledWith({ companyId: "company-1", environmentId: null });
+    expect(mockAdaptersApi.list).toHaveBeenCalledWith();
+
+    focusManager.setFocused(false);
+    focusManager.setFocused(true);
+    await Promise.resolve();
+    expect(mockAdaptersApi.list).toHaveBeenCalledTimes(1);
   });
 });

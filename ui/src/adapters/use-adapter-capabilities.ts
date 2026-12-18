@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { type AdapterCapabilities } from "@/api/adapters";
-import { adaptersListQueryOptions, useOptionalSelectedCompanyId } from "@/adapters/adapters-query";
+import { adapterCatalogQueryOptions } from "@/adapters/adapters-query";
 
 const ALL_FALSE: AdapterCapabilities = {
   supportsInstructionsBundle: false,
@@ -40,8 +40,7 @@ const KNOWN_DEFAULTS: Record<string, AdapterCapabilities> = {
  * return correct synchronous defaults to avoid cold-load regressions.
  */
 export function useAdapterCapabilities(): (type: string) => AdapterCapabilities {
-  const companyId = useOptionalSelectedCompanyId();
-  const { data: adapters } = useQuery(adaptersListQueryOptions({ companyId }));
+  const { data: adapters } = useQuery(adapterCatalogQueryOptions());
 
   const capMap = useMemo(() => {
     const map = new Map<string, AdapterCapabilities>();
