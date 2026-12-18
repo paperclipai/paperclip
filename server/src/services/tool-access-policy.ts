@@ -81,6 +81,7 @@ export type ToolAccessContext = {
   agentId: string | null;
   heartbeatRunId: string | null;
   issueId: string | null;
+  issueWorkMode?: string | null;
   projectId: string | null;
   routineId: string | null;
   gatewayId: string | null;
@@ -232,7 +233,7 @@ type DecisionCacheState = {
     routineId: string | null;
   }> | undefined;
   lastIssueId: string | null;
-  lastIssueRows: Array<{ companyId: string; projectId: string | null }> | undefined;
+  lastIssueRows: Array<{ companyId: string; projectId: string | null; workMode: string | null }> | undefined;
   lastProjectId: string | null;
   lastProjectRows: Array<{ companyId: string }> | undefined;
   lastRoutineId: string | null;
@@ -1711,6 +1712,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     let agentId = input.actor.agentId ?? (input.actor.actorType === "agent" ? input.actor.actorId : null);
     let heartbeatRunId = input.runContext?.heartbeatRunId ?? null;
     let issueId = input.runContext?.issueId ?? null;
+    let issueWorkMode: string | null = null;
     let projectId = input.runContext?.projectId ?? null;
     let routineId = input.runContext?.routineId ?? null;
     const gatewayId = input.runContext?.gatewayId ?? null;
@@ -1796,7 +1798,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
     if (issueId) {
       const contextIssueId = issueId;
-      let issueRows: Array<{ companyId: string; projectId: string | null }>;
+      let issueRows: Array<{ companyId: string; projectId: string | null; workMode: string | null }>;
       if (cacheState && cacheState.lastIssueId === contextIssueId && cacheState.lastIssueRows !== undefined) {
         issueRows = cacheState.lastIssueRows;
       } else {
@@ -1805,7 +1807,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         issueRows = cachedIssue !== undefined
           ? cachedIssue
           : await cachedRead(cache, cacheState, issueKey, async () =>
-              db.select({ companyId: issues.companyId, projectId: issues.projectId }).from(issues).where(eq(issues.id, contextIssueId)));
+              db.select({ companyId: issues.companyId, projectId: issues.projectId, workMode: issues.workMode }).from(issues).where(eq(issues.id, contextIssueId)));
         if (cacheState) {
           cacheState.lastIssueId = contextIssueId;
           cacheState.lastIssueRows = issueRows;
@@ -1819,6 +1821,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Project context does not match the issue context.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
       projectId = projectId ?? issue.projectId;
+      issueWorkMode = issue.workMode;
     }
     if (projectId) {
       const contextProjectId = projectId;
@@ -2060,6 +2063,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         agentId,
         heartbeatRunId,
         issueId,
+        issueWorkMode,
         projectId,
         routineId,
         gatewayId,
@@ -2562,6 +2566,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const loaded = await loadContext(input, cache, cacheState);
     if (!loaded.ok) return loaded.decision;
     const { ctx, redaction } = loaded;
+    if (ctx.providerType === "paperclip_plugin" && (ctx.issueWorkMode ?? "standard") !== "standard") {
+      return decision("deny", "deny_policy_block", "Plugin tools require standard work mode.", [], [], { redactionPlan: redaction.redactionPlan });
+    }
     const admittedRates = options.admittedInvocationId
       ? await admittedRateLimitAdmissions(ctx, options.admittedInvocationId, input.consumeRateLimit === true ? undefined : options.admittedPreviewHash) : [];
     if (options.admittedInvocationId && input.consumeRateLimit === true && admittedRates === null) {
@@ -2600,8 +2607,35 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const blockedByConnectionInstall = Boolean(
       connectionBoundary && connectionBoundary.requiresInstall && !connectionBoundary.installedForAgent,
     );
+    const gatewayId = ctx.gatewayId;
+    const [runtimeGateway] = ctx.providerType === "paperclip_plugin" && gatewayId
+      ? await cachedRead(cache, cacheState, `runtime-plugin-gateway:${ctx.companyId}:${gatewayId}`, async () =>
+          db.select({ profileId: toolMcpGateways.profileId, metadata: toolMcpGateways.metadata })
+            .from(toolMcpGateways)
+            .where(and(eq(toolMcpGateways.companyId, ctx.companyId), eq(toolMcpGateways.id, gatewayId)))
+            .limit(1))
+      : [];
+    const isRuntimePlugin = typeof runtimeGateway?.metadata?.nativeRuntimeAssignmentDigest === "string";
+    if (isRuntimePlugin) {
+      const entries = await cachedRead(cache, cacheState, `runtime-plugin-entries:${ctx.companyId}:${runtimeGateway.profileId}`, async () =>
+        db.select({ effect: toolProfileEntries.effect, toolName: toolProfileEntries.toolName })
+          .from(toolProfileEntries)
+          .innerJoin(toolProfiles, eq(toolProfiles.id, toolProfileEntries.profileId))
+          .where(and(
+            eq(toolProfileEntries.companyId, ctx.companyId),
+            eq(toolProfileEntries.profileId, runtimeGateway.profileId),
+            eq(toolProfiles.status, "active"),
+            eq(toolProfileEntries.selectorType, "tool_name"),
+          )));
+      const matchingEntries = entries.filter((entry) => entry.toolName === ctx.toolName);
+      if (!matchingEntries.some((entry) => entry.effect === "include") || matchingEntries.some((entry) => entry.effect === "exclude")) {
+        return decision("deny", "deny_default", "Plugin tool is outside this run's MCP assignment.", [], [], { redactionPlan: redaction.redactionPlan });
+      }
+    }
     let profileState: EffectiveProfileState;
-    if (
+    if (isRuntimePlugin) {
+      profileState = await effectiveProfiles({ ...ctx, gatewayId: null }, cache, cacheState);
+    } else if (
       cacheState
       && cacheState.lastEffCompanyId === ctx.companyId
       && cacheState.lastEffAgentId === ctx.agentId

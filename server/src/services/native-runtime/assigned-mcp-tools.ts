@@ -1,3 +1,4 @@
+import { getRegisteredToolGateway, registerToolGateway } from "../tool-gateway-registry.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
@@ -102,7 +103,6 @@ function object(value: unknown): Record<string, unknown> {
 // Execution must use the app's configured gateway, including deployment
 // restrictions, OAuth refresh, and approval delivery. Never fall back to an
 // isolated gateway whose defaults differ from the running instance.
-const assignedMcpGateways = new WeakMap<Db, ToolGatewayService>();
 const hookedAssignedMcpDbs = new WeakSet<object>();
 const ASSIGNED_MCP_TOOL_MUTATION_TABLES: ReadonlySet<unknown> = new Set([
   toolApplications, toolConnections, connectionGrants, connectionGrantMembers, connectionGrantDelegations,
@@ -195,7 +195,7 @@ function shouldIgnoreAssignedMcpMutation(input: { method: "insert" | "update" | 
 }
 
 export function registerAssignedMcpGateway(db: Db, gateway: ToolGatewayService): void {
-  assignedMcpGateways.set(db, gateway);
+  registerToolGateway(db, gateway);
   installDrizzleTableSettlementHooks(db, {
     watchedTables: ASSIGNED_MCP_TOOL_MUTATION_TABLES,
     hookedDbs: hookedAssignedMcpDbs,
@@ -209,20 +209,20 @@ export function registerAssignedMcpGateway(db: Db, gateway: ToolGatewayService):
 }
 
 export function getAssignedMcpGateway(db: Db): ToolGatewayService {
-  const gateway = assignedMcpGateways.get(db);
+  const gateway = getRegisteredToolGateway(db);
   if (!gateway) throw new Error("assigned_mcp_gateway_unavailable");
   return gateway;
 }
 
 /** No configured gateway means no authorized connection tools or instructions. */
 export async function resolveAssignedConnectionInstructionsForRun(db: Db, binding: { companyId: string; agentId: string; runId: string }) {
-  const gateway = assignedMcpGateways.get(db);
+  const gateway = getRegisteredToolGateway(db);
   return gateway ? gateway.resolveConnectionInstructionsForRun(binding) : null;
 }
 
 /** MCP Skills: approved skills of the agent's usable connections; none without a configured gateway. */
 export async function resolveMcpConnectionSkillsForRun(db: Db, binding: { companyId: string; agentId: string; runId: string }) {
-  const gateway = assignedMcpGateways.get(db);
+  const gateway = getRegisteredToolGateway(db);
   return gateway ? gateway.resolveConnectionSkillsForRun(binding) : null;
 }
 
@@ -412,10 +412,10 @@ async function buildAssignedCatalog(identity: string, listing: readonly Assigned
       bytes += entry.bytes + description.length;
       if (Buffer.byteLength(description, "utf8") > RUNNER_TOOL_DESCRIPTION_MAX_BYTES) {
         overlongStandard.push(frozenTool.name);
-        if (frozenTool.risk === "read") overlongRead.push(frozenTool.name);
+        if (frozenTool.risk === "read" && frozenTool.providerType !== "paperclip_plugin") overlongRead.push(frozenTool.name);
       }
       definitions.push(definition);
-      if (frozenTool.risk === "read") readDefinitions.push(definition);
+      if (frozenTool.risk === "read" && frozenTool.providerType !== "paperclip_plugin") readDefinitions.push(definition);
       tools.set(entry.name, Object.freeze({ tool: frozenTool, schema: definition.inputSchema, definition }));
     }
     return Object.freeze({
@@ -519,7 +519,7 @@ async function loadAssignedCatalog(input: {
       }
       entries.push({
         name, raw, bytes, digest, serialized,
-        tool: { name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk, connectionId: descriptor.connectionId ?? null },
+        tool: { name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk, providerType: descriptor.providerType, connectionId: descriptor.connectionId ?? null },
       });
       if (performance.now() - sliceStart >= ASSIGNED_SCHEMA_YIELD_INTERVAL_MS) {
         await new Promise<void>(resolve => setImmediate(resolve));
@@ -531,7 +531,7 @@ async function loadAssignedCatalog(input: {
   // The connection id is part of the identity so a shared catalog never
   // carries another listing's connection hints.
   const identity = JSON.stringify([input.companyId ?? null, listing.map(entry =>
-    [entry.name, entry.tool.name, entry.tool.displayName, entry.tool.description, entry.tool.risk, entry.digest, entry.tool.connectionId ?? null])]);
+    [entry.name, entry.tool.name, entry.tool.displayName, entry.tool.description, entry.tool.risk, entry.tool.providerType, entry.digest, entry.tool.connectionId ?? null])]);
   const resolved = await measureRunPhase("assigned_mcp.resolve_catalog", () =>
     acquireOrBuildAssignedCatalog(
       {
@@ -633,7 +633,8 @@ export async function createAssignedMcpTools(input: {
         "assigned MCP tools whose input schema is over the compile budget are offered only through assigned-tool search");
     }
   }
-  const permits = (tool: Pick<ToolGatewayDescriptor, "risk">, mode: WorkMode = input.workMode ?? "standard") => mode === "standard" || tool.risk === "read";
+  const permits = (tool: Pick<ToolGatewayDescriptor, "risk" | "providerType">, mode: WorkMode = input.workMode ?? "standard") =>
+    mode === "standard" || (tool.risk === "read" && tool.providerType !== "paperclip_plugin");
   const overlong = (input.workMode ?? "standard") === "standard" ? catalog.overlongStandard : catalog.overlongRead;
   if (overlong.length > 0) {
     logger.warn({ gatewayPublicId: input.gatewayPublicId, overlong },
