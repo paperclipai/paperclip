@@ -549,6 +549,48 @@ export type ScopedOwnershipLogRow = {
   createdAt: Date;
 };
 
+const SCOPED_ACTIVITY_CTE = "scoped_activity";
+
+const SCOPED_ACTIVITY_FACT_COLS = {
+  rowKind: "row_kind",
+  issueId: "issue_id",
+  runId: "run_id",
+  actorType: "actor_type",
+  actorId: "actor_id",
+  action: "action",
+  creationRecorded: "creation_recorded",
+  creationParentId: "creation_parent_id",
+  creationAgentId: "creation_agent_id",
+  creationUserId: "creation_user_id",
+  assignmentCleared: "assignment_cleared",
+  assignmentRecorded: "assignment_recorded",
+  assignmentAgentId: "assignment_agent_id",
+  assignmentUserId: "assignment_user_id",
+  createdAt: "created_at",
+} as const;
+
+type ScopedActivityFactColumnTypes = {
+  rowKind: string;
+  issueId: string;
+  runId: string | null;
+  actorType: string | null;
+  actorId: string | null;
+  action: string | null;
+  creationRecorded: boolean | null;
+  creationParentId: string | null;
+  creationAgentId: string | null;
+  creationUserId: string | null;
+  assignmentCleared: boolean | null;
+  assignmentRecorded: boolean | null;
+  assignmentAgentId: string | null;
+  assignmentUserId: string | null;
+  createdAt: Date | string | null;
+};
+
+type ScopedActivityFactRow = {
+  [K in keyof typeof SCOPED_ACTIVITY_FACT_COLS as (typeof SCOPED_ACTIVITY_FACT_COLS)[K]]: ScopedActivityFactColumnTypes[K];
+};
+
 export async function loadScopedActivityFacts(
   db: Db,
   companyId: string,
@@ -581,88 +623,81 @@ export async function loadScopedActivityFacts(
         or(isNotNull(activityLog.runId), ownershipActivityActionCondition()),
       ),
     );
-  const scopedActivity = db.$with("scoped_activity").as(scopedActivitySelect);
+  const scopedActivity = db.$with(SCOPED_ACTIVITY_CTE).as(scopedActivitySelect);
   const ownership = timelineOwnershipProjection(scopedActivity);
+  const cols = SCOPED_ACTIVITY_FACT_COLS;
   const facts = unionAll(
     db
       .select({
-        rowKind: sql<string>`'pair'::text`.as("row_kind"),
-        issueId: scopedActivity.entityId,
-        runId: scopedActivity.runId,
-        actorType: sql<string | null>`null::text`.as("actor_type"),
-        actorId: sql<string | null>`null::text`.as("actor_id"),
-        action: sql<string | null>`null::text`.as("action"),
-        creationRecorded: sql<boolean | null>`null::boolean`.as("creation_recorded"),
-        creationParentId: sql<string | null>`null::text`.as("creation_parent_id"),
-        creationAgentId: sql<string | null>`null::text`.as("creation_agent_id"),
-        creationUserId: sql<string | null>`null::text`.as("creation_user_id"),
-        assignmentCleared: sql<boolean | null>`null::boolean`.as("assignment_cleared"),
-        assignmentRecorded: sql<boolean | null>`null::boolean`.as("assignment_recorded"),
-        assignmentAgentId: sql<string | null>`null::text`.as("assignment_agent_id"),
-        assignmentUserId: sql<string | null>`null::text`.as("assignment_user_id"),
-        createdAt: sql<Date | null>`null::timestamptz`.as("created_at"),
+        rowKind: sql<string>`'pair'::text`.as(cols.rowKind),
+        issueId: sql<string>`${scopedActivity.entityId}`.as(cols.issueId),
+        runId: sql<string | null>`${scopedActivity.runId}`.as(cols.runId),
+        actorType: sql<string | null>`null::text`.as(cols.actorType),
+        actorId: sql<string | null>`null::text`.as(cols.actorId),
+        action: sql<string | null>`null::text`.as(cols.action),
+        creationRecorded: sql<boolean | null>`null::boolean`.as(cols.creationRecorded),
+        creationParentId: sql<string | null>`null::text`.as(cols.creationParentId),
+        creationAgentId: sql<string | null>`null::text`.as(cols.creationAgentId),
+        creationUserId: sql<string | null>`null::text`.as(cols.creationUserId),
+        assignmentCleared: sql<boolean | null>`null::boolean`.as(cols.assignmentCleared),
+        assignmentRecorded: sql<boolean | null>`null::boolean`.as(cols.assignmentRecorded),
+        assignmentAgentId: sql<string | null>`null::text`.as(cols.assignmentAgentId),
+        assignmentUserId: sql<string | null>`null::text`.as(cols.assignmentUserId),
+        createdAt: sql<Date | null>`null::timestamptz`.as(cols.createdAt),
       })
       .from(scopedActivity)
       .where(isNotNull(scopedActivity.runId))
       .groupBy(scopedActivity.runId, scopedActivity.entityId),
     db
       .select({
-        rowKind: sql<string>`'ownership'::text`.as("row_kind"),
-        issueId: scopedActivity.entityId,
-        runId: sql<string | null>`null::uuid`.as("run_id"),
-        actorType: scopedActivity.actorType,
-        actorId: scopedActivity.actorId,
-        action: scopedActivity.action,
-        creationRecorded: ownership.creationRecorded.as("creation_recorded"),
-        creationParentId: ownership.creationParentId.as("creation_parent_id"),
-        creationAgentId: ownership.creationAgentId.as("creation_agent_id"),
-        creationUserId: ownership.creationUserId.as("creation_user_id"),
-        assignmentCleared: ownership.cleared.as("assignment_cleared"),
-        assignmentRecorded: ownership.recorded.as("assignment_recorded"),
-        assignmentAgentId: ownership.agentId.as("assignment_agent_id"),
-        assignmentUserId: ownership.userId.as("assignment_user_id"),
-        createdAt: scopedActivity.createdAt,
+        rowKind: sql<string>`'ownership'::text`.as(cols.rowKind),
+        issueId: sql<string>`${scopedActivity.entityId}`.as(cols.issueId),
+        runId: sql<string | null>`null::uuid`.as(cols.runId),
+        actorType: sql<string | null>`${scopedActivity.actorType}`.as(cols.actorType),
+        actorId: sql<string | null>`${scopedActivity.actorId}`.as(cols.actorId),
+        action: sql<string | null>`${scopedActivity.action}`.as(cols.action),
+        creationRecorded: ownership.creationRecorded.as(cols.creationRecorded),
+        creationParentId: ownership.creationParentId.as(cols.creationParentId),
+        creationAgentId: ownership.creationAgentId.as(cols.creationAgentId),
+        creationUserId: ownership.creationUserId.as(cols.creationUserId),
+        assignmentCleared: ownership.cleared.as(cols.assignmentCleared),
+        assignmentRecorded: ownership.recorded.as(cols.assignmentRecorded),
+        assignmentAgentId: ownership.agentId.as(cols.assignmentAgentId),
+        assignmentUserId: ownership.userId.as(cols.assignmentUserId),
+        createdAt: sql<Date | null>`${scopedActivity.createdAt}`.as(cols.createdAt),
       })
       .from(scopedActivity)
       .where(ownershipActivityActionCondition(scopedActivity.action)),
   );
-  const rows = await db.execute<{
-    row_kind: string;
-    entity_id: string;
-    run_id: string | null;
-    actor_type: string | null;
-    actor_id: string | null;
-    action: string | null;
-    creation_recorded: boolean | null;
-    creation_parent_id: string | null;
-    creation_agent_id: string | null;
-    creation_user_id: string | null;
-    assignment_cleared: boolean | null;
-    assignment_recorded: boolean | null;
-    assignment_agent_id: string | null;
-    assignment_user_id: string | null;
-    created_at: Date | string | null;
-  }>(sql`with "scoped_activity" as materialized (${scopedActivitySelect}) ${facts}`);
+  const rows = await db.execute<ScopedActivityFactRow>(
+    sql`with ${sql.identifier(SCOPED_ACTIVITY_CTE)} as materialized (${scopedActivitySelect}) ${facts}`,
+  );
   const inWindowPairs: Array<{ runId: string | null; issueId: string }> = [];
   const ownershipLogs: ScopedOwnershipLogRow[] = [];
   for (const row of rows) {
-    if (row.row_kind === "pair") {
-      inWindowPairs.push({ runId: row.run_id, issueId: row.entity_id });
-    } else if (row.actor_type !== null && row.actor_id !== null && row.action !== null && row.created_at !== null) {
+    if (row[cols.rowKind] === "pair") {
+      inWindowPairs.push({ runId: row[cols.runId], issueId: row[cols.issueId] });
+      continue;
+    }
+    const actorType = row[cols.actorType];
+    const actorId = row[cols.actorId];
+    const action = row[cols.action];
+    const createdAt = row[cols.createdAt];
+    if (actorType !== null && actorId !== null && action !== null && createdAt !== null) {
       ownershipLogs.push({
-        issueId: row.entity_id,
-        actorType: row.actor_type,
-        actorId: row.actor_id,
-        action: row.action,
-        creationRecorded: Boolean(row.creation_recorded),
-        creationParentId: row.creation_parent_id,
-        creationAgentId: row.creation_agent_id,
-        creationUserId: row.creation_user_id,
-        assignmentCleared: Boolean(row.assignment_cleared),
-        assignmentRecorded: Boolean(row.assignment_recorded),
-        assignmentAgentId: row.assignment_agent_id,
-        assignmentUserId: row.assignment_user_id,
-        createdAt: row.created_at instanceof Date ? row.created_at : new Date(row.created_at),
+        issueId: row[cols.issueId],
+        actorType,
+        actorId,
+        action,
+        creationRecorded: Boolean(row[cols.creationRecorded]),
+        creationParentId: row[cols.creationParentId],
+        creationAgentId: row[cols.creationAgentId],
+        creationUserId: row[cols.creationUserId],
+        assignmentCleared: Boolean(row[cols.assignmentCleared]),
+        assignmentRecorded: Boolean(row[cols.assignmentRecorded]),
+        assignmentAgentId: row[cols.assignmentAgentId],
+        assignmentUserId: row[cols.assignmentUserId],
+        createdAt: createdAt instanceof Date ? createdAt : new Date(createdAt),
       });
     }
   }
@@ -728,7 +763,7 @@ export async function collectNonRunCandidateIssueIds(
     db
       .select({
         issueId: sql<string | null>`${issueThreadInteractions.issueId}::text`.as("issue_id"),
-        createdAt: sql<Date>`max(${issueThreadInteractions.createdAt})`.as("created_at"),
+        createdAt: issueThreadInteractions.createdAt,
       })
       .from(issueThreadInteractions)
       .where(
@@ -737,14 +772,11 @@ export async function collectNonRunCandidateIssueIds(
           gte(issueThreadInteractions.createdAt, from),
           lte(issueThreadInteractions.createdAt, to),
         ),
-      )
-      .groupBy(issueThreadInteractions.issueId)
-      .orderBy(desc(sql`max(${issueThreadInteractions.createdAt})`))
-      .limit(maxSourceRowsLimit),
+      ),
     db
       .select({
         issueId: sql<string | null>`${issueThreadInteractions.issueId}::text`.as("issue_id"),
-        createdAt: sql<Date>`max(${issueThreadInteractions.createdAt})`.as("created_at"),
+        createdAt: issueThreadInteractions.createdAt,
       })
       .from(issueThreadInteractions)
       .where(
@@ -753,17 +785,14 @@ export async function collectNonRunCandidateIssueIds(
           gte(issueThreadInteractions.resolvedAt, from),
           lte(issueThreadInteractions.resolvedAt, to),
         ),
-      )
-      .groupBy(issueThreadInteractions.issueId)
-      .orderBy(desc(sql`max(${issueThreadInteractions.createdAt})`))
-      .limit(maxSourceRowsLimit),
+      ),
   ).as("interaction_candidates");
 
   const approvalCandidates = unionAll(
     db
       .select({
         issueId: sql<string | null>`${issueApprovals.issueId}::text`.as("issue_id"),
-        createdAt: sql<Date>`max(${approvals.createdAt})`.as("created_at"),
+        createdAt: approvals.createdAt,
       })
       .from(issueApprovals)
       .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
@@ -774,14 +803,11 @@ export async function collectNonRunCandidateIssueIds(
           gte(approvals.createdAt, from),
           lte(approvals.createdAt, to),
         ),
-      )
-      .groupBy(issueApprovals.issueId)
-      .orderBy(desc(sql`max(${approvals.createdAt})`))
-      .limit(maxSourceRowsLimit),
+      ),
     db
       .select({
         issueId: sql<string | null>`${issueApprovals.issueId}::text`.as("issue_id"),
-        createdAt: sql<Date>`max(${approvals.createdAt})`.as("created_at"),
+        createdAt: approvals.createdAt,
       })
       .from(issueApprovals)
       .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
@@ -792,10 +818,7 @@ export async function collectNonRunCandidateIssueIds(
           gte(approvals.decidedAt, from),
           lte(approvals.decidedAt, to),
         ),
-      )
-      .groupBy(issueApprovals.issueId)
-      .orderBy(desc(sql`max(${approvals.createdAt})`))
-      .limit(maxSourceRowsLimit),
+      ),
   ).as("approval_candidates");
 
   const allCandidates = unionAll(

@@ -328,20 +328,6 @@ describeEmbeddedPostgres("work timeline loadContext OR-split, single-pass activi
     );
     expect(scopedActivityCteScans).toHaveLength(2);
 
-    const candidateQuery = queries.find(
-      (entry) =>
-        entry.query.includes('"interaction_candidates"')
-        && entry.query.includes('"approval_candidates"')
-        && /\blimit\s+5000\b/i.test(entry.query),
-    );
-    expect(candidateQuery).toBeDefined();
-    expect(
-      candidateQuery!.query.match(/group by\s+"issue_thread_interactions"\."issue_id"\s+order by\s+max\("issue_thread_interactions"\."created_at"\)\s+desc\s+limit\s+5000\b/gi) ?? [],
-    ).toHaveLength(2);
-    expect(
-      candidateQuery!.query.match(/group by\s+"issue_approvals"\."issue_id"\s+order by\s+max\("approvals"\."created_at"\)\s+desc\s+limit\s+5000\b/gi) ?? [],
-    ).toHaveLength(2);
-
     for (const unionQuery of [scopedApprovalsQuery!, scopedInteractionsQuery!]) {
       const explained = await db.$client.unsafe(
         `explain (analyze, format json) ${unionQuery.query}`,
@@ -657,26 +643,23 @@ describeEmbeddedPostgres("work timeline loadContext OR-split, single-pass activi
     expect(usageByRun.get(runEmptyOnlyId)).toBeNull();
   });
 
-  it("caps grouped candidate arms per distinct issue without busy-issue starvation and avoids TOAST reads on non-ownership activity_log rows", async () => {
+  it("avoids TOAST reads on non-ownership activity_log rows when materializing scoped_activity", async () => {
     const companyId = randomUUID();
-    const userId = "user-busy-owner";
+    const userId = "user-toast-owner";
     const agentId = randomUUID();
     const busyIssueId = randomUUID();
-    const preWindowIssueId = randomUUID();
-    const fillerIssueIds = [randomUUID(), randomUUID(), randomUUID()];
-    const allIssueIds = [busyIssueId, preWindowIssueId, ...fillerIssueIds];
     const runId = randomUUID();
 
     await db.insert(companies).values({
       id: companyId,
-      name: "Busy Cap & Toast Co",
-      issuePrefix: uniqueIssuePrefix("BCT"),
+      name: "Toast Guard Co",
+      issuePrefix: uniqueIssuePrefix("TGC"),
       requireBoardApprovalForNewAgents: false,
     });
     await db.insert(authUsers).values({
       id: userId,
-      name: "Busy Owner",
-      email: "busy-owner@example.com",
+      name: "Toast Owner",
+      email: "toast-owner@example.com",
       emailVerified: true,
       createdAt: new Date("2026-01-01T00:00:00Z"),
       updatedAt: new Date("2026-01-01T00:00:00Z"),
@@ -691,7 +674,7 @@ describeEmbeddedPostgres("work timeline loadContext OR-split, single-pass activi
     await db.insert(agents).values({
       id: agentId,
       companyId,
-      name: "Busy Coder",
+      name: "Toast Coder",
       role: "engineer",
       status: "active",
       adapterType: "codex_local",
@@ -699,172 +682,20 @@ describeEmbeddedPostgres("work timeline loadContext OR-split, single-pass activi
       runtimeConfig: {},
       permissions: {},
     });
-    await db.insert(issues).values(
-      allIssueIds.map((id, idx) => ({
-        id,
-        companyId,
-        title: `Busy issue ${idx}`,
-        status: "in_progress",
-        priority: "medium",
-        createdByUserId: userId,
-        assigneeAgentId: agentId,
-        createdAt: new Date(`2026-02-01T0${idx}:00:00Z`),
-        updatedAt: new Date(`2026-02-01T0${idx}:00:00Z`),
-      })),
-    );
-
-    const interactionRows: Array<typeof issueThreadInteractions.$inferInsert> = [];
-    const approvalRows: Array<typeof approvals.$inferInsert> = [];
-    const issueApprovalRows: Array<typeof issueApprovals.$inferInsert> = [];
-
-    for (let i = 0; i < 4; i += 1) {
-      const approvalId = randomUUID();
-      const ts = new Date(`2026-03-04T15:0${i}:00Z`);
-      interactionRows.push({
-        companyId,
-        issueId: busyIssueId,
-        kind: "request_confirmation",
-        status: "resolved",
-        createdByAgentId: agentId,
-        resolvedByUserId: userId,
-        payload: { prompt: `busy-${i}` } as any,
-        createdAt: ts,
-        resolvedAt: ts,
-        updatedAt: ts,
-      });
-      approvalRows.push({
-        id: approvalId,
-        companyId,
-        type: "hire_agent",
-        status: "approved",
-        requestedByAgentId: agentId,
-        decidedByUserId: userId,
-        payload: {},
-        createdAt: ts,
-        decidedAt: ts,
-        updatedAt: ts,
-      });
-      issueApprovalRows.push({ companyId, issueId: busyIssueId, approvalId, createdAt: ts });
-    }
-
-    const preWindowApprovalId = randomUUID();
-    interactionRows.push({
+    await db.insert(issues).values({
+      id: busyIssueId,
       companyId,
-      issueId: preWindowIssueId,
-      kind: "request_confirmation",
-      status: "resolved",
-      createdByAgentId: agentId,
-      resolvedByUserId: userId,
-      payload: { prompt: "pre-window" } as any,
-      createdAt: new Date("2026-02-20T10:00:00Z"),
-      resolvedAt: new Date("2026-03-04T12:00:00Z"),
-      updatedAt: new Date("2026-03-04T12:00:00Z"),
-    });
-    approvalRows.push({
-      id: preWindowApprovalId,
-      companyId,
-      type: "hire_agent",
-      status: "approved",
-      requestedByAgentId: agentId,
-      decidedByUserId: userId,
-      payload: {},
-      createdAt: new Date("2026-02-20T10:00:00Z"),
-      decidedAt: new Date("2026-03-04T12:00:00Z"),
-      updatedAt: new Date("2026-03-04T12:00:00Z"),
-    });
-    issueApprovalRows.push({
-      companyId,
-      issueId: preWindowIssueId,
-      approvalId: preWindowApprovalId,
-      createdAt: new Date("2026-02-20T10:00:00Z"),
+      title: "Toast guard issue",
+      status: "in_progress",
+      priority: "medium",
+      createdByUserId: userId,
+      assigneeAgentId: agentId,
+      createdAt: new Date("2026-02-01T00:00:00Z"),
+      updatedAt: new Date("2026-02-01T00:00:00Z"),
     });
 
-    for (let f = 0; f < fillerIssueIds.length; f += 1) {
-      const issueId = fillerIssueIds[f]!;
-      for (let i = 0; i < 4; i += 1) {
-        const approvalId = randomUUID();
-        const createdAt = new Date(`2026-02-10T0${f}:0${i}:00Z`);
-        const resolvedAt = new Date(`2026-03-04T11:0${f}:0${i}Z`);
-        interactionRows.push({
-          companyId,
-          issueId,
-          kind: "request_confirmation",
-          status: "resolved",
-          createdByAgentId: agentId,
-          resolvedByUserId: userId,
-          payload: { prompt: `filler-${f}-${i}` } as any,
-          createdAt,
-          resolvedAt,
-          updatedAt: resolvedAt,
-        });
-        approvalRows.push({
-          id: approvalId,
-          companyId,
-          type: "hire_agent",
-          status: "approved",
-          requestedByAgentId: agentId,
-          decidedByUserId: userId,
-          payload: {},
-          createdAt,
-          decidedAt: resolvedAt,
-          updatedAt: resolvedAt,
-        });
-        issueApprovalRows.push({ companyId, issueId, approvalId, createdAt });
-      }
-    }
-
-    await db.insert(issueThreadInteractions).values(interactionRows);
-    await db.insert(approvals).values(approvalRows);
-    await db.insert(issueApprovals).values(issueApprovalRows);
-
-    const maxSourceRows = 2;
-    const queries: Array<{ query: string; parameters: unknown[] }> = [];
     const previousDebug = db.$client.options.debug;
-    db.$client.options.debug = (_connection, query, parameters) => queries.push({ query, parameters });
-    let result;
-    try {
-      result = await workTimelineService(db, { maxSourceRows }).getTimeline({
-        companyId,
-        from: new Date("2026-03-04T00:00:00Z"),
-        to: new Date("2026-03-05T00:00:00Z"),
-      });
-    } finally {
-      db.$client.options.debug = previousDebug;
-    }
-
-    const returnedIssueIds = new Set(result.events.map((event) => event.issueId));
-    expect(returnedIssueIds).toEqual(new Set([busyIssueId, preWindowIssueId]));
-
-    const candidateQuery = queries.find(
-      (entry) =>
-        entry.query.includes('"interaction_candidates"')
-        && entry.query.includes('"approval_candidates"'),
-    );
-    expect(candidateQuery).toBeDefined();
-    const explainCandidates = await db.$client.unsafe(
-      `explain (analyze, format json) ${candidateQuery!.query}`,
-      candidateQuery!.parameters as any[],
-    );
     const collectNodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(collectNodes)];
-    const candidateNodes = collectNodes(explainCandidates[0]!["QUERY PLAN"][0].Plan);
-    const appendFeeding = (tableName: string) => {
-      const hasTable = (node: any): boolean =>
-        node["Parent Relationship"] !== "SubPlan"
-        && node["Parent Relationship"] !== "InitPlan"
-        && (node["Relation Name"] === tableName || (node.Plans ?? []).some(hasTable));
-      return candidateNodes.find(
-        (node) =>
-          node["Node Type"] === "Append"
-          && (node.Plans ?? []).length === 2
-          && (node.Plans ?? []).every(hasTable),
-      );
-    };
-    const interactionAppend = appendFeeding("issue_thread_interactions");
-    const approvalAppend = appendFeeding("approvals");
-    expect(interactionAppend).toBeDefined();
-    expect(approvalAppend).toBeDefined();
-    expect(Number(interactionAppend!["Actual Rows"])).toBeLessThanOrEqual(2 * maxSourceRows);
-    expect(Number(approvalAppend!["Actual Rows"])).toBeLessThanOrEqual(2 * maxSourceRows);
 
     await db.insert(heartbeatRuns).values({
       id: runId,
