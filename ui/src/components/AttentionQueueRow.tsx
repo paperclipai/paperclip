@@ -44,6 +44,7 @@ import { StatusGlyph } from "./StatusGlyph";
 import { Button } from "./ui/button";
 import { Collapsible, CollapsibleContent } from "./ui/collapsible";
 import { Textarea } from "./ui/textarea";
+import type { CompanyUserProfile } from "../lib/company-members";
 import { AttentionCloseMenu, AttentionForOtherGate, AttentionHiddenChip, AttentionStaleChip } from "./AttentionCloseMenu";
 import { BudgetAlertActions, FailedRunActions } from "./AttentionInlineVerbs";
 import { AttentionInteractionResolver } from "./AttentionInteractionResolver";
@@ -89,6 +90,7 @@ interface AttentionQueueRowProps {
   showTriage?: boolean;
   currentUserId?: string | null;
   userLabelMap?: ReadonlyMap<string, string> | null;
+  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   /** Claim an ownerless card (PAP-749). Pass one stable callback for every row. */
   onClaim?: (item: AttentionItem) => void;
   claiming?: boolean;
@@ -123,6 +125,7 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
   showTriage = false,
   currentUserId,
   userLabelMap,
+  userProfileMap,
   onClaim,
   claiming = false,
   selected = false,
@@ -236,7 +239,7 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
   return (
     <div
       className={cn(
-        "@container relative flex flex-col gap-4 overflow-hidden rounded-xl border border-border bg-card px-4 pt-3 pb-4",
+        "@container relative flex min-w-0 flex-col gap-4 overflow-hidden wrap-anywhere rounded-xl border border-border bg-card px-4 pt-3 pb-4",
         // The feed is uncapped, so off-screen rows must not cost layout/paint
         // while scrolling. The intrinsic-size estimate only matters before a
         // row's first paint; `auto` keeps the real measured height afterwards.
@@ -307,6 +310,7 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
             item={item}
             currentUserId={currentUserId}
             userLabelMap={userLabelMap}
+            userProfileMap={userProfileMap}
             onWithdraw={onWithdraw}
             onArchive={onDismiss}
             onSnooze={onSnooze}
@@ -727,6 +731,7 @@ function InlineResolver({
           companyId={companyId}
           issueId={issueId}
           interactionId={item.subject.id}
+          initialInteraction={item.interaction}
           agentMap={agentMap}
           currentUserId={currentUserId}
           userLabelMap={userLabelMap}

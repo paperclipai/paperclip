@@ -19,6 +19,7 @@ const fixture = vi.hoisted(() => ({
   listConnections: vi.fn(),
   connectApp: vi.fn(),
   startOAuth: vi.fn(),
+  getConnection: vi.fn(),
   putConnectionInstalls: vi.fn(),
   listAgents: vi.fn(),
 }));
@@ -62,7 +63,7 @@ vi.mock("@/api/tools", () => ({
     connectApp: (...args: unknown[]) => fixture.connectApp(...args),
     startOAuth: (...args: unknown[]) => fixture.startOAuth(...args),
     putConnectionInstalls: (...args: unknown[]) => fixture.putConnectionInstalls(...args),
-    getConnection: vi.fn(),
+    getConnection: (...args: unknown[]) => fixture.getConnection(...args),
     getCloudConnectorEnrollment: vi.fn(),
     startCloudConnectorEnrollment: vi.fn(),
   },
@@ -132,11 +133,11 @@ async function settle() {
   }
 }
 
-function renderFlow() {
+function renderFlow(props: Partial<Parameters<typeof ConnectionSetupFlow>[0]> = {}) {
   flushSync(() => {
     root.render(
       <QueryClientProvider client={queryClient}>
-        <ConnectionSetupFlow host="page" />
+        <ConnectionSetupFlow host="page" {...props} />
       </QueryClientProvider>,
     );
   });
@@ -244,6 +245,68 @@ describe("ConnectionSetupFlow — Slack customer OAuth error surface and guidanc
       const alert = container.querySelector('[role="alert"]');
       expect(alert).not.toBeNull();
       expect(alert?.textContent).toBe("Authorization was cancelled or declined. Your saved connection was not changed.");
+    }
+  });
+
+  it("keeps polling and completes when a COOP-isolated popup reports closed before activation", async () => {
+    vi.useFakeTimers();
+    try {
+      fixture.search = "source=slack&resume=conn-slack-1";
+      const popup = {
+        closed: true,
+        close: vi.fn(),
+        location: { href: "" },
+      } as unknown as Window;
+      vi.spyOn(window, "open").mockReturnValue(popup);
+      const onComplete = vi.fn();
+      const activeConnection = {
+        ...SLACK_DRAFT,
+        status: "active",
+        enabled: true,
+        firstSignInPending: false,
+        config: {
+          ...SLACK_DRAFT.config,
+          oauth: {
+            ...(SLACK_DRAFT.config as Record<string, Record<string, unknown>>).oauth,
+            connectedAt: "2026-01-02T00:00:00.000Z",
+          },
+        },
+      } as unknown as ToolConnection;
+      fixture.getConnection
+        .mockResolvedValueOnce(SLACK_DRAFT)
+        .mockResolvedValueOnce(activeConnection);
+      fixture.connectApp.mockResolvedValue({
+        connectionId: SLACK_DRAFT.id,
+        application: SLACK_APP,
+        connection: SLACK_DRAFT,
+        catalog: [],
+        actions: { readOnly: [], canMakeChanges: [] },
+        suggestedDefaults: { access: "all_agents", askFirstRiskLevels: [] },
+        auth: {
+          kind: "oauth",
+          startUrl: "https://slack.com/oauth/v2_user/authorize?client_id=slack-client-123&state=s2",
+        },
+      });
+
+      renderFlow({ onComplete });
+      await vi.advanceTimersByTimeAsync(50);
+
+      const submitButton = [...container.querySelectorAll("button")].find((button) =>
+        button.textContent?.includes("Continue to sign in"),
+      );
+      expect(submitButton).toBeDefined();
+      flushSync(() => submitButton!.click());
+      await vi.advanceTimersByTimeAsync(1100);
+
+      expect(container.textContent).not.toContain("The sign-in window closed");
+      expect(onComplete).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(2100);
+
+      expect(container.textContent).not.toContain("The sign-in window closed");
+      expect(onComplete).toHaveBeenCalledWith({ connectionId: SLACK_DRAFT.id });
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

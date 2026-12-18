@@ -7,13 +7,44 @@ import { parseObject } from "../adapters/utils.js";
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
+import { runBoundIssueContextSnapshotProjection, runBoundIssueReference } from "./issue-creation-source.js";
 import { reportFinalizedRunDiagnostics } from "./run-platform-diagnostics.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type TelemetryRun = Pick<HeartbeatRun,
   "id" | "companyId" | "agentId" | "status" | "startedAt" | "finishedAt" | "usageJson" | "contextSnapshot"
   | "errorCode" | "resultJson">
-  & Partial<Pick<HeartbeatRun, "responsibleUserId" | "error" | "stderrExcerpt" | "driverKind" | "runtimeMode">>;
+  & Partial<Pick<HeartbeatRun, "issueId" | "nativeIssueId" | "responsibleUserId" | "error" | "stderrExcerpt" | "driverKind" | "runtimeMode" | "nativePhase">>;
+
+export type RunFailureStatus = "failed" | "timed_out" | "cancelled";
+export type RunFailureTransitionState = Pick<HeartbeatRun, "status" | "runtimeMode" | "nativePhase">;
+
+export function isRunFailureStatus(status: string): status is RunFailureStatus {
+  return status === "failed" || status === "timed_out" || status === "cancelled";
+}
+
+/**
+ * A native run that waits for a same-run retry is stored as `failed` with
+ * `nativePhase: "retryable_failure"`. That is not terminal: the retry or the
+ * workspace copy-back retry can still finish the run as succeeded.
+ */
+export function isPendingNativeRetry(run: RunFailureTransitionState): boolean {
+  return run.status === "failed" && run.runtimeMode === "native" && run.nativePhase === "retryable_failure";
+}
+
+/**
+ * Whether a status write is a new terminal failure for telemetry and
+ * `reportRunFailure`. A write into a pending native retry (`failed` with
+ * `nativePhase: "retryable_failure"`) is not terminal. A run that leaves a
+ * pending native retry into a terminal failure status counts, even when
+ * `status` stays `failed`, because its earlier write was skipped.
+ */
+export function isNewTerminalRunFailure(before: RunFailureTransitionState, after: RunFailureTransitionState): boolean {
+  if (!isRunFailureStatus(after.status)) return false;
+  if (isPendingNativeRetry(after)) return false;
+  if (after.status !== before.status) return true;
+  return isPendingNativeRetry(before);
+}
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -42,7 +73,11 @@ const PLATFORM_FAILURE_CODES = new Set<string>([
   "native_execution_ownership_unverified",
   "lease_released_before_terminal",
   "plugin_worker_unavailable",
+  "plugin_runner_task_cleanup_pending",
   "workspace_storage_pending",
+  "workspace_storage_incomplete",
+  "workspace_runtime_updating",
+  "workspace_runtime_unavailable",
   "native_workspace_sync_out_retry_exhausted",
   "queued_run_claim_rejected",
 ]);
@@ -61,6 +96,9 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   github_auth_required: "missing_access",
   project_access_denied: "missing_access",
   permission_denied: "missing_access",
+  workspace_provider_failed: "missing_access",
+  plugin_workspace_owner_mismatch: "missing_access",
+  runner_remote_artifact_platform_mismatch: "missing_access",
   responsible_user_unauthorized: "missing_access",
   oauth_access_projection_disabled: "missing_access",
   acpx_auth_required: "missing_access",
@@ -81,6 +119,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   codex_transient_upstream: "provider_error",
   provider_failed: "provider_error",
   issue_waiting_for_response: "waiting_for_person",
+  claude_cli_version_incompatible: "waiting_for_person",
   issue_continuation_waiting_on_review: "waiting_for_person",
   approval_required: "waiting_for_person",
   formal_approval_unavailable: "waiting_for_person",
@@ -91,6 +130,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   operator_cancelled: "task_changed",
   operator_interrupted: "task_changed",
   interrupted: "task_changed",
+  server_shutdown_interrupted: "task_changed",
   issue_cancelled: "task_changed",
   issue_paused: "task_changed",
   agent_paused: "task_changed",
@@ -104,6 +144,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   issue_not_found: "task_changed",
   issue_review_participant_changed: "task_changed",
   queued_comment_discarded: "task_changed",
+  task_workspace_binding_unavailable: "task_changed",
   invalid_output: "agent_error",
   invalid_response: "agent_error",
   tool_error: "agent_error",
@@ -133,10 +174,14 @@ const PROVIDER_CATEGORY_CODES = new Set(["adapter_failed", "provider_failed"]);
 export function agentRunFailureCause(input: {
   errorCode: string | null | undefined;
   providerFailureCategory: string | null | undefined;
+  gitAuthFailure?: boolean;
 }): AgentRunFailureCause {
   const code = input.errorCode ?? null;
   if (code && (code === "execution_reconciliation_required" || requiresExecutionReconciliation(code))) {
     return "waiting_for_person";
+  }
+  if (input.gitAuthFailure && code === "workspace_validation_failed") {
+    return "missing_access";
   }
   const providerCause = input.providerFailureCategory
     ? FAILURE_CAUSE_BY_PROVIDER_CATEGORY[input.providerFailureCategory]
@@ -156,9 +201,18 @@ function providerFailureCategory(resultJson: unknown): string | null {
   return typeof providerFailure.category === "string" ? providerFailure.category : null;
 }
 
+function gitAuthConnectionFailure(resultJson: unknown): boolean {
+  const connectionFailure = parseObject(parseObject(resultJson).connectionFailure);
+  return connectionFailure.provider === "git" && connectionFailure.reason === "authentication_failed";
+}
+
 function resolveFailureCause(run: TelemetryRun): AgentRunFailureCause | undefined {
   if (!FAILURE_STATES.has(run.status)) return undefined;
-  return agentRunFailureCause({ errorCode: run.errorCode, providerFailureCategory: providerFailureCategory(run.resultJson) });
+  return agentRunFailureCause({
+    errorCode: run.errorCode,
+    providerFailureCategory: providerFailureCategory(run.resultJson),
+    gitAuthFailure: gitAuthConnectionFailure(run.resultJson),
+  });
 }
 
 function readNonEmptyString(value: unknown): string | null {
@@ -207,14 +261,21 @@ function resolveDurationSeconds(
  * remove the delay.
  */
 export async function emitAgentTaskRun(db: Db, run: TelemetryRun): Promise<void> {
+  if (
+    isPendingNativeRetry({
+      status: run.status,
+      runtimeMode: run.runtimeMode ?? "legacy",
+      nativePhase: run.nativePhase ?? null,
+    })
+  ) {
+    return;
+  }
   void reportFinalizedRunDiagnostics(db, run);
   try {
     const client = getTelemetryClient();
     if (!client) return;
 
-    const taskId =
-      readNonEmptyString(parseObject(run.contextSnapshot).issueId) ??
-      undefined;
+    const taskId = runBoundIssueReference(run, { includeTaskKey: false }) ?? undefined;
     const taskRowId = taskId && UUID_RE.test(taskId) ? taskId : null;
 
     const agent = await db
@@ -248,7 +309,7 @@ export async function emitAgentTaskRun(db: Db, run: TelemetryRun): Promise<void>
     });
     const failureCause = resolveFailureCause(run);
 
-    withTelemetryActor({ companyId: run.companyId, person }, () => trackAgentTaskRun(client, {
+    withTelemetryActor({ companyId: run.companyId, person, runId: run.id }, () => trackAgentTaskRun(client, {
       agentId: run.agentId,
       state: run.status,
       ...(agent
@@ -306,17 +367,20 @@ export async function emitAgentTaskRunById(
         id: heartbeatRuns.id,
         companyId: heartbeatRuns.companyId,
         agentId: heartbeatRuns.agentId,
+        issueId: heartbeatRuns.issueId,
+        nativeIssueId: heartbeatRuns.nativeIssueId,
         status: heartbeatRuns.status,
         startedAt: heartbeatRuns.startedAt,
         finishedAt: heartbeatRuns.finishedAt,
         usageJson: heartbeatRuns.usageJson,
         responsibleUserId: heartbeatRuns.responsibleUserId,
-        contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId')`,
+        contextSnapshot: runBoundIssueContextSnapshotProjection({ includeTaskKey: false }),
         errorCode: heartbeatRuns.errorCode,
         error: heartbeatRuns.error,
         stderrExcerpt: heartbeatRuns.stderrExcerpt,
         driverKind: heartbeatRuns.driverKind,
         runtimeMode: heartbeatRuns.runtimeMode,
+        nativePhase: heartbeatRuns.nativePhase,
         resultJson: sql<Record<string, unknown> | null>`jsonb_build_object('providerFailure', jsonb_build_object('category', ${heartbeatRuns.resultJson}->'providerFailure'->'category'))`,
       })
       .from(heartbeatRuns)

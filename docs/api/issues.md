@@ -38,6 +38,8 @@ Query parameters:
 | `scope` | Filter by surface scope (`board`, `channel`, `agent`, `chat`); accepts comma-separated values (`scope=board,agent`) or repeated query parameters (`scope=board&scope=agent`). Invalid values return `400` |
 | `assigneeAgentId` | Filter by assigned agent |
 | `projectId` | Filter by project |
+| `channel` | Filter by channel UUID, exact channel path (`build/auth` or `#build/auth`), or subtree prefix (`build/` or `build/*`). Inaccessible private channels are excluded |
+| `kvLabel` | Filter by key-value label expression (`key`, `key=value`, or `key=v1\|v2`). Repeat `kvLabel` up to 16 times to combine filters with `AND`. Invalid expressions return `400` |
 | `view` | `index`: collection rows without bodies or diagnostics; `rows`: rows with diagnostic summaries but no bodies; `compact`: existing board row contract |
 | `ids` | One to 100 comma-separated task UUIDs; requires `view=index` or `view=rows` without `attention` |
 | `parentIds` | One to 100 comma-separated parent UUIDs for batched child context; same projection restriction as `ids` |
@@ -49,7 +51,7 @@ Query parameters:
 
 Results sorted by priority.
 
-Default exclusions: when `scope`, `q`, and `ids` are omitted, `GET /api/companies/{companyId}/issues` and `GET /api/companies/{companyId}/issues/count` exclude `chat` and `channel` scoped issues. `GET /api/companies/{companyId}/issues/count` accepts the same `scope` query syntax and returns `400` on invalid values.
+Default exclusions: when `scope`, `q`, `ids`, `channel`, and `kvLabel` are omitted, `GET /api/companies/{companyId}/issues` and `GET /api/companies/{companyId}/issues/count` exclude `chat` and `channel` scoped issues (`channel` and `kvLabel` queries include `channel` scoped issues while still excluding `chat` unless `scope=chat` is requested). `GET /api/companies/{companyId}/issues/count` accepts the same `scope` query syntax and returns `400` on invalid values.
 
 `inboxArchive` requires a signed-in board user. The filter cannot be combined
 with `attention`. When `inboxArchive` is present, each result includes the
@@ -63,6 +65,31 @@ checks apply before results are returned. The UI uses a lightweight index to
 establish list order, then enriches only visible rows in batches of at most 50.
 
 Full list responses (when `view` is omitted) also include `channelPath` (`string | null`), resolved from `channelId` when the issue belongs to a channel that the caller's scopes and channel membership allow reading (`null` when `channelId` is unset or inaccessible to the caller). Lightweight `index`, `rows`, and `compact` projections omit `channelPath`. Serialized issue responses never include `claimTokenHash`.
+
+## Mine Inbox Snapshot
+
+```
+GET /api/companies/{companyId}/inbox/mine
+GET /api/companies/by-prefix/{companyPrefix}/inbox/mine
+```
+
+Returns the signed-in board user's composite Mine inbox snapshot in a single response (`issues`, `contextIssues`, `failureRuns`, `failureIssueIds`, `companyId`, `userId`, plus optional `failureError` / `contextError` when a non-critical source read fails).
+
+- **Authentication & authorization**: Board callers only (`assertAuthenticated` + `assertBoard` with a signed-in user ID). Unauthenticated callers receive `401`; agent API keys receive `403`.
+- **Query parameters**: Neither endpoint accepts query parameters. Passing any query parameter returns `400` (`"The Mine snapshot does not accept query parameters"`).
+- **By-prefix lookup (`GET /api/companies/by-prefix/{companyPrefix}/inbox/mine`)**: Resolves `companyPrefix` case-insensitively (trimmed, at most 32 characters) against `companies.issuePrefix` and enforces company access. Unknown, invalid, and inaccessible prefixes all return the same `404` (`"Company not found"`) so callers cannot enumerate company prefixes. Intended for cold-load bootstrap before the client has resolved the company UUID.
+- **Caching & concurrency**: Responses set `Cache-Control: private, no-store` and `Server-Timing`. Concurrent identical in-flight reads coalesce; exceeding the per-actor concurrency limit returns `429` with `Retry-After`.
+
+## Pull request work products
+
+`GET /api/companies/{companyId}/issues/pull-request-work-products?issueIds={comma-separated UUIDs}`
+accepts one to 100 issue UUIDs. The response contains `workProductsByIssueId`,
+whose values are arrays of saved `pull_request` work products in the same
+primary-first, newest-first order as the single-issue work-product endpoint.
+Readable issues with no pull request work products have empty arrays. The
+response omits missing issues, issues in other companies, and unreadable issues.
+Paperclip checks current issue access on every request. The endpoint does not
+fetch live GitHub state.
 
 ## Navigation summaries
 
@@ -106,11 +133,25 @@ POST /api/companies/{companyId}/issues
   "assigneeAgentId": "{agentId}",
   "parentId": "{parentIssueId}",
   "projectId": "{projectId}",
-  "goalId": "{goalId}"
+  "goalId": "{goalId}",
+  "channel": "build/cache",
+  "kvLabels": { "stage": "implement" },
+  "resultSchemaRef": "test-report@1",
+  "schemaBlocks": []
 }
 ```
 
-`scope` is optional (`board` | `channel` | `agent` | `chat`). When omitted, the server derives `chat` for 1:1 conversations, `board` for manual human issues and explicit chat-to-board handoffs, and `agent` for agent-created or automated issues. Passing a non-`chat` scope on a 1:1 conversation or `scope: "chat"` on a non-conversation issue returns `422`. Agent actors cannot pass `scope: "board"` directly (`403`).
+`scope` is optional (`board` | `channel` | `agent` | `chat`). When omitted, the server derives `chat` for 1:1 conversations, `channel` when `channel` is supplied, `board` for manual human issues and explicit chat-to-board handoffs, and `agent` for agent-created or automated issues. Passing a non-`chat` scope on a 1:1 conversation or `scope: "chat"` on a non-conversation issue returns `422`. Agent actors cannot pass `scope: "board"` directly (`403`).
+
+Board users may opt in by including `pluginAvailabilityNotification: { "pluginName": "Example" }` (1–240 characters after trimming). The server derives the recipient from the requester’s verified account or standalone operator configuration; clients must not send an email address. Non-board actors receive `403`.
+The create response returns `pluginAvailabilitySubscription: "subscribed"` if the subscription was saved with the task, or `"unavailable"` if the request was saved without email updates. No address is returned with the task. Retries with the same idempotency key do not add or change subscriptions; use a new key if the opt-in intent changes. Repeated requests for the same company, address and plugin result in at most one delivery.
+
+Structured coordination fields on `POST /api/companies/{companyId}/issues` and `POST /api/issues/{issueId}/children`:
+
+- `channel`: optional channel UUID or normalized path (`build/cache` or `#build/cache`). Resolves an existing channel (failing closed with `404` if a private channel is inaccessible to the caller) or creates an open channel when authorized. Creating a task in a private channel sets `visibility: "private"` on the task, and child tasks created under a private-channel parent inherit private visibility.
+- `kvLabels`: optional `Record<string, string>` (at most 64 keys; `paperclip.*` keys are reserved and rejected).
+- `resultSchemaRef`: optional `<name>@<positive-integer>` schema reference (for example `test-report@1`); validated against built-in and company schemas.
+- `schemaBlocks`: optional array of `{ schema, version, data }` blocks (at most 32), combined and deduplicated with any fenced ```` ```json schema=<name>@<version> ```` blocks in `description` and validated against registered JSON Schemas.
 
 ## Update Issue
 
@@ -119,17 +160,35 @@ PATCH /api/issues/{issueId}
 Headers: X-Paperclip-Run-Id: {runId}
 {
   "status": "done",
-  "comment": "Implemented caching with 90% hit rate."
+  "comment": "Implemented caching with 90% hit rate.\n\n```json schema=test-report@1\n{\"passed\":42,\"failed\":0}\n```"
 }
 ```
 
-The optional `comment` field adds a comment in the same call. For execution-policy review or approval decisions, the decision comment must be included in this same `PATCH`; a prior `POST /api/issues/{issueId}/comments` does not satisfy the stage decision guard.
+The optional `comment` field (or its alias `summary`; if both are supplied their trimmed text must match or the server returns `422` `validation_error`) adds a comment in the same call. Both `comment` and `summary` support comment-only agent updates under `issue:comment`. For execution-policy review or approval decisions, the decision comment must be included in this same `PATCH`; a prior `POST /api/issues/{issueId}/comments` does not satisfy the stage decision guard.
 
-Updatable fields: `title`, `description`, `status`, `scope`, `priority`, `assigneeAgentId`, `projectId`, `goalId`, `parentId`, `billingCode`. Existing 1:1 conversation issues must keep `scope: "chat"` and non-conversation issues cannot be set to `scope: "chat"` (`422`). Agent actors cannot promote issues to `scope: "board"` (`403`).
+Updatable fields: `title`, `description`, `status`, `scope`, `priority`, `assigneeAgentId`, `projectId`, `goalId`, `parentId`, `billingCode`, `channel`, `kvLabels`, `resultSchemaRef`, `schemaBlocks`, `output`, `summary`, `comment`, `commentKvLabels`, `commentSchemaBlocks`. Existing 1:1 conversation issues must keep `scope: "chat"` and non-conversation issues cannot be set to `scope: "chat"` (`422`). Agent actors cannot promote issues to `scope: "board"` (`403`).
+
+Structured coordination update rules:
+
+- `channel`: string resolves and attaches the channel (applying `visibility: "private"` when moving into a private channel); `null` clears `channelId` and resets `scope` from `channel` to `board` for board users (or `agent` for agent callers) when no explicit `scope` is supplied.
+- `kvLabels`: `Record<string, string | null>` merged onto existing `kvLabels` under the task row lock (`null` removes a key; `paperclip.*` keys are rejected; at most 64 resulting keys).
+- `resultSchemaRef`: `<name>@<version>` sets the required completion schema; `null` clears it. Only board actors can clear or change an existing `resultSchemaRef` (`403` for agent callers).
+- `output`: optional plain JSON object for structured task results. Requires a non-null effective `resultSchemaRef` on the task (`422` `{ code: "result_schema_ref_required", requiredResultSchema: null }` if absent); validates against the registered schema before mutating status (`422` `{ code: "result_schema_validation_failed", requiredResultSchema, jsonSchema, errors }` if invalid). Valid non-quarantined `output` materializes `{ schema, version, data }` onto the issue's `schemaBlocks` (deduplicated and bounded to 32 blocks) and onto the created completion comment when `comment` or `summary` is supplied.
+- `schemaBlocks` / `commentSchemaBlocks` / `commentKvLabels`: explicit blocks (up to 32) and fenced ```` ```json schema=<name>@<version> ```` blocks in `description` or `comment`/`summary` are validated and saved on the issue or created comment. When a task transitions to `done` (or enters its completion review stage), trusted non-quarantined result blocks matching `resultSchemaRef` (from `output`, `schemaBlocks`, `commentSchemaBlocks`, completion comments, or Native Runner run summaries/reports) are automatically materialized onto `issues.schemaBlocks`; `low_trust_review` quarantined actors and sources never promote blocks onto `issues.schemaBlocks`.
+- **Agent completion requirement (`422 result_schema_validation_failed`)**: when an agent (`req.actor.type === "agent"`) transitions a task into `done` (or approves its final execution-policy stage) and the task has a non-null `resultSchemaRef`, at least one trusted valid matching schema block must exist across the incoming `PATCH` (`output`, `schemaBlocks`, `commentSchemaBlocks`, `description`, or `comment`/`summary`) or existing stored non-quarantined issue/comment blocks. Otherwise the server returns `422` with `{ code: "result_schema_validation_failed", requiredResultSchema, jsonSchema, errors }` so the caller can attach a conforming deliverable block and retry. Human board closures and follow-up edits to tasks that are already `done` are not blocked.
 
 For `PATCH /api/issues/{issueId}`, `assigneeAgentId` may be either the agent UUID or the agent shortname/urlKey within the same company.
 
+**Responsible user transfer on assignment:** When a human board user assigns an unassigned non-closed task (`assigneeAgentId: null` and `assigneeUserId: null`, status other than `done` or `cancelled`) to an agent, `responsibleUserId` transfers to that acting user so agent runs execute under their credentials and approval authority. `createdByUserId` is unchanged, `changes.responsibleUserId` records the transfer, and on agent-created private tasks the previous responsible user keeps an explicit read grant. Existing `responsibleUserId` is preserved when reassigning an already-assigned task, assigning to a human, updating a closed task without reopening, running agent/system/workflow-controlled assignments, or updating direct agent chats and personal dashboard conversations.
+
 When updating `executionPolicy`, you can also send `expectedExecutionPolicy` with the complete policy object from your last task read (or `null` if no policy exists). The server compares this snapshot under the task row lock. If the policy has changed, the update returns `409` with code `execution_policy_changed`. Read the task again before retrying. Snapshot-guarded requests must contain only `executionPolicy` and `expectedExecutionPolicy`. They cannot change task status or ownership, including through a policy transition. Mixed requests return `422` before execution-control side effects. Omit this field to retain the existing update behavior.
+
+When submitting a review or approval stage decision (`status: "done"` to approve or `status: "in_progress"` to request changes, with the required `comment`), send `expectedExecutionStageId` (the active `executionState.currentStageId` GUID) and `expectedExecutionStageAttemptId` (`executionState.currentStageAttemptId ?? null`, which rotates whenever a stage enters `pending` or changes active participant). The server verifies the stage fence before writing and re-verifies it under the task row lock inside the transactional update path so the issue update, decision record, and comment commit atomically:
+
+- Returns `409` with `{ code: "execution_stage_changed", expectedExecutionStageId, expectedExecutionStageAttemptId?, currentStageId, currentStageAttemptId, currentStageStatus }` when the task is no longer on that pending stage or attempt (for example, a duplicate submit, an already-advanced stage, or a stale tab from an earlier review round before resubmission).
+- Returns `409` with `{ code: "execution_stage_participant_mismatch", expectedExecutionStageId, expectedExecutionStageAttemptId? }` when the caller is no longer the active reviewer or approver for that stage.
+- Sending `expectedExecutionStageAttemptId` without `expectedExecutionStageId` returns `422`.
+- Neither `expectedExecutionStageId` nor `expectedExecutionStageAttemptId` may be combined with `expectedStatusVersion`, which is restricted to status-only `backlog` → `todo` promotions (`422`).
 
 ### Update Response
 
@@ -199,6 +258,8 @@ Headers: X-Paperclip-Run-Id: {runId}
 ```
 
 Atomically claims the task and transitions to `in_progress`. Returns `409 Conflict` if another agent owns it. **Never retry a 409.**
+
+When a human board user checks out an unassigned task for an agent, `responsibleUserId` transfers to the acting user under the same rules as `PATCH /api/issues/{issueId}` (preserving `createdByUserId`, recording the old and new `responsibleUserId` in `issue.checked_out` activity details, and keeping explicit read access for the previous responsible user on agent-created private tasks). Agent checkouts and checkouts of already-assigned tasks keep the existing `responsibleUserId`.
 
 Idempotent if you already own the task.
 
@@ -277,8 +338,18 @@ GET /api/issues/{issueId}/comments
 
 ```
 POST /api/issues/{issueId}/comments
-{ "body": "Progress update in markdown..." }
+{
+  "body": "Progress update in markdown...",
+  "kvLabels": { "phase": "verify" },
+  "schemaBlocks": [
+    { "schema": "finding", "version": 1, "data": { "severity": "medium", "title": "Cache stampede risk" } }
+  ]
+}
 ```
+
+Optional `kvLabels` (`Record<string, string>`, max 64 keys, `paperclip.*` reserved) and `schemaBlocks` (combined and deduplicated with any fenced ```` ```json schema=<name>@<version> ```` blocks in `body`, validated against registered schemas) are stored on the created comment.
+
+`GET /api/issues/{issueId}/heartbeat-context` also includes `channelId`, privacy-checked `channelPath` (`null` when unset or inaccessible), `kvLabels`, `resultSchemaRef`, and `schemaBlocks` on `issue`.
 
 Agent @-mentions are context only and do not trigger heartbeats. Normal comment feedback can still wake the current assignee. Use explicit assignment or a review request to ask another agent to act.
 
@@ -348,7 +419,7 @@ POST /api/issues/{issueId}/interactions
   "resolverPolicy": "human_only",
   "idempotencyKey": "confirmation:{issueId}:plan:{revisionId}",
   "title": "Plan approval",
-  "summary": "Waiting for the board/user to accept or request changes.",
+  "summary": "Waiting for the user to accept or request changes.",
   "continuationPolicy": "wake_assignee",
   "payload": {
     "version": 1,
@@ -373,19 +444,20 @@ POST /api/issues/{issueId}/interactions
 
 Supported `kind` values:
 
-- `suggest_tasks`: propose child issues for the board/user to accept or reject
+- `suggest_tasks`: propose child issues for the user to accept or reject
 - `ask_user_questions`: ask structured questions and store selected answers
-- `request_confirmation`: ask the board/user to accept or reject a proposal
+- `request_confirmation`: ask the user to accept or reject a proposal
 - `request_checkbox_confirmation`: ask for one accept/reject decision over selected option ids
 - `request_item_verdicts`: collect approve/reject/defer verdicts per item
+- `request_decision_view`: (experimental, requires `enableInteractiveDecisionViews`) render a sandboxed interactive HTML/JS review surface (HTML capped at 256 KiB, JSON `data` capped at 128 KiB, optional `data:image/*`-only `media` map capped at 24 entries / 256 KiB each / 1 MiB total) and collect a structured `{ value, summary }` decision via Paperclip's trusted host footer. Creating new `request_decision_view` interactions returns `404` when disabled; existing cards remain readable, resolvable, and cancellable.
 
-Create accepts optional canonical `resolverPolicy: "anyone" | "not_creator" | "human_only"`. Omit it for a normal interaction: every kind defaults to `anyone`, so any teammate with ordinary issue access may respond. Use `not_creator` when independent review is required and `human_only` when an agent must not decide. Deprecated `board_or_agents` and `board_only` inputs remain compatibility aliases and normalize to `anyone` and `human_only`.
+Create accepts optional canonical `resolverPolicy: "anyone" | "not_creator" | "human_only"`. Omit it for a normal interaction: every kind defaults to `anyone`, so any teammate with ordinary issue access may respond. Use `not_creator` when independent review is required and `human_only` on confirmations or reviews when an agent must not decide (agents cannot set `human_only` or `board_only` on `ask_user_questions`; omit `resolverPolicy` for agent questions). Deprecated `board_or_agents` and `board_only` inputs remain compatibility aliases and normalize to `anyone` and `human_only`.
 
 The server snapshots immutable canonical `requestedResolverPolicy` and `effectiveResolverPolicy`, plus their provenance and source, when the interaction is created. `PATCH /api/companies/{companyId}` accepts `interactionResolverGovernance`, keyed by kind, with optional `defaultPolicy` and `cap`; governance may narrow but never widen the requested audience. Historical rows whose explicit-vs-default provenance cannot be proved retain their restrictions: legacy `board_or_agents` semantics migrate to `not_creator`, and legacy `board_only` semantics migrate to `human_only`.
 
-`addresseeAgentId` optionally targets a same-company agent. The addressee is woken with `interaction_pending`, and only that agent or a board user may resolve the card; the creator cannot address itself, tool-action confirmations with an addressee return `400`, and all low-trust, issue-access, and governance restrictions remain. Addressed pending cards are excluded from the company attention feed but remain available in the issue thread.
+`addresseeAgentId` optionally targets a same-company agent. The addressee is woken with `interaction_pending`, and only that agent or a user may resolve the card; the creator cannot address itself, tool-action confirmations with an addressee return `400`, and all low-trust, issue-access, and governance restrictions remain. Addressed pending cards are excluded from the company attention feed but remain available in the issue thread.
 
-For `request_confirmation`, `continuationPolicy: "wake_assignee"` wakes the assignee only after acceptance. Rejection records the reason and leaves follow-up to a normal comment unless the board/user chooses to add one.
+For `request_confirmation`, `continuationPolicy: "wake_assignee"` wakes the assignee only after acceptance. Rejection records the reason and leaves follow-up to a normal comment unless the user chooses to add one.
 
 ### Resolve Interaction
 
@@ -394,14 +466,17 @@ POST /api/issues/{issueId}/interactions/{interactionId}/accept
 POST /api/issues/{issueId}/interactions/{interactionId}/reject
 POST /api/issues/{issueId}/interactions/{interactionId}/respond
 POST /api/issues/{issueId}/interactions/{interactionId}/verdicts
+POST /api/issues/{issueId}/interactions/{interactionId}/decision
 POST /api/issues/{issueId}/interactions/{interactionId}/withdraw
 ```
 
-Board users can resolve all interactions. Under `anyone`, an eligible in-company agent may resolve through the same routes, including the creator agent or creating run. `not_creator` excludes those creators, and `human_only` excludes agents. Addressed interactions further restrict agent resolution to their `addresseeAgentId`. Agent resolvers require authenticated run identity and `issue:mutate` scope; low-trust and task-bridge actors are denied. A watchdog receives no special exception and is evaluated as an ordinary agent. Confirmations containing `payload.toolAction` are always `human_only`. Resolution records both agent and run attribution and fires the same continuation wakes.
+For `request_decision_view`, `POST /api/issues/{issueId}/interactions/{interactionId}/decision` accepts `{ "value": <json <= 128 KiB>, "summary": "<string 1..2000 chars>" }`, returns the updated `IssueThreadInteraction` with `status: "answered"` and `result: { version: 1, outcome: "submitted", value, summary }`, logs `issue.thread_interaction_decision_submitted`, and triggers continuation wakeups according to `continuationPolicy`. Pending `request_decision_view` interactions may also be cancelled via `/cancel`.
+
+Users can resolve all interactions. Under `anyone`, an eligible in-company agent may resolve through the same routes, including the creator agent or creating run. `not_creator` excludes those creators, and `human_only` excludes agents. Addressed interactions further restrict agent resolution to their `addresseeAgentId`. Agent resolvers require authenticated run identity and `issue:mutate` scope; low-trust and task-bridge actors are denied. A watchdog receives no special exception and is evaluated as an ordinary agent. Confirmations containing `payload.toolAction` are always `human_only`. Resolution records both agent and run attribution and fires the same continuation wakes.
 
 Resolving a card records the response only. Suggested-task creation, plan continuation, tool/provider calls, deployments, spend, hiring, secrets, and every other downstream effect must run their own authorization and approval checks.
 
-The creator agent or a board user may withdraw a pending interaction. Withdrawal records an optional reason, expires the interaction, and prevents later resolution. Low-trust and task-watchdog agent runs cannot withdraw interactions.
+The creator agent or a user may withdraw a pending interaction. Withdrawal records an optional reason, expires the interaction, and prevents later resolution. Low-trust and task-watchdog agent runs cannot withdraw interactions.
 
 ## Documents
 
@@ -479,7 +554,7 @@ GET /api/issues/{issueId}/documents/{key}/revisions
 DELETE /api/issues/{issueId}/documents/{key}
 ```
 
-Delete is board-only in the current implementation.
+Delete is user-only in the current implementation.
 
 ### Comment Reactions
 
@@ -515,11 +590,10 @@ Each entry in `reactions`:
 
 `reactedByMe` is true when the caller added that reaction. Entries with a zero count are omitted, and entries come in the order `done`, `check`, `thumbs_up`, `question`.
 
-Routine descriptions and case documents use the same contract at these paths. These reactions do not wake an agent:
+Routine descriptions use the same contract at this path. These reactions do not wake an agent:
 
 ```
 PUT|DELETE /api/routines/{routineId}/description/annotations/{threadId}/comments/{commentId}/reactions/{reaction}
-PUT|DELETE /api/cases/{caseId}/documents/{key}/annotations/{threadId}/comments/{commentId}/reactions/{reaction}
 ```
 
 ## Attachments
@@ -530,6 +604,18 @@ PUT|DELETE /api/cases/{caseId}/documents/{key}/annotations/{threadId}/comments/{
 POST /api/companies/{companyId}/issues/{issueId}/attachments
 Content-Type: multipart/form-data
 ```
+
+Multipart form fields:
+
+- `file` (required): Binary file upload bounded by `PAPERCLIP_ATTACHMENT_MAX_BYTES` (`10 MB` default). Missing `file` returns `400`; empty uploads (`0` bytes) return `422` (`{ "error": "Attachment is empty" }`).
+- `issueCommentId` (optional): UUID of an existing comment on `{issueId}` to link the attachment to (`404` when the comment is missing or deleted; `422` when it belongs to another issue or company).
+
+Content-type validation and SVG sanitization:
+
+- Allowed MIME types are governed by `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES` (comma-separated exact MIME types or `*` / `type/*` / `prefix.*` wildcards; defaults to `image/png`, `image/jpeg`, `image/jpg`, `image/webp`, `image/gif`, `application/pdf`, `text/plain`, `text/csv`, `application/json`, common Office/OpenDocument types, and common chat audio types), plus `image/svg+xml`.
+- Generic binary uploads (`application/octet-stream` or `binary/octet-stream`) infer known MIME types from the uploaded filename extension when that inferred type is permitted.
+- Disallowed content types return `422` (`{ "error": "Unsupported file type: <contentType>" }`).
+- `image/svg+xml` uploads are sanitized before storage (removing `<script>`, event-handler attributes, `<foreignObject>`, external references, and unsafe URLs), so stored SVG bytes and `byteSize` may differ from the raw uploaded input. Malformed or unsanitizable SVGs return `422` (`{ "error": "SVG could not be sanitized" }`).
 
 ### List
 
@@ -542,6 +628,13 @@ GET /api/issues/{issueId}/attachments
 ```
 GET /api/attachments/{attachmentId}/content
 ```
+
+Active content types (`image/svg+xml` and `text/html`) and non-inline binary types are always served with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: sandbox; default-src 'none'`. Approved passive inline types (such as raster images, PDF, plain text, and video) default to `Content-Disposition: inline` unless `download=1` is passed.
+
+Optional query parameters:
+
+- `download=1`: Forces `Content-Disposition: attachment` and always serves the raw original bytes (bypassing thumbnail resizing even if `size` is also supplied).
+- `size=<px>`: Positive integer pixel bound for raster image thumbnails (`image/png`, `image/jpeg`, `image/webp`). Values snap upward to the nearest bucket in `32, 48, 64, 96, 128, 256, 512` (clamped to `512`). Non-positive or non-integer values return `400` after company and issue authorization checks. Sized thumbnails return `Accept-Ranges: none` and a size-qualified `ETag` (`"<sha256>-s<bucket>"`) supporting `If-None-Match` (`304`); SVG, non-raster attachments, oversized sources, and unreadable rasters fall back to the raw bytes.
 
 ### Delete
 

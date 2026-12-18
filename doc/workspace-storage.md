@@ -378,6 +378,17 @@ ends the run `configuration_incomplete` (reason
 `project_storage_environment_incompatible`). See
 [project-environment-compatibility.md](project-environment-compatibility.md).
 
+A workspace already saved in remote storage stays there. Only a Paperclip
+Runner agent in a sandbox environment, or a supported agent in an SSH
+environment, can restore and save it. When the task's agent now runs in another
+environment (for example, it moved to a plugin computer), preparation refuses
+the run before any workspace or environment work and ends it
+`configuration_incomplete` (reason `remote_workspace_environment_incompatible`).
+The saved workspace and the task's binding to it are unchanged. The task
+notice asks the owner to assign the task to an agent that can use the saved
+workspace, or to change the agent's environment. Run-failure reporting skips
+this pre-dispatch outcome.
+
 A replacement controller reconstructs an active remote agent-directory cache
 from the registered sandbox, including unsaved files. The remote directory,
 lease and save baseline remain unchanged; current canonical files are never
@@ -478,3 +489,80 @@ Database backups contain snapshot receipts, not S3 payloads or encryption keys.
 Disaster recovery requires the database, object store, and original master key.
 Unsaved live sandbox edits remain outside that saved-version guarantee. See
 [setup and explicit local import](workspace-storage.md#experimental-native-remote-workspace-storage).
+
+## Git commands of the server
+
+The server starts Git for task repositories only through `withServerGit`
+(`packages/adapter-utils/src/server-git.ts`) or `serverGit`
+(`server/src/services/server-git.ts`). `server-git-inventory.test.ts` fails when
+a new place starts Git in another way.
+
+Without `enableManagedSandboxOnly` the helper passes the arguments and the
+environment on unchanged. With it, the helper does three things:
+
+- **Settings.** It gives a fixed value to each repository setting that names a
+  program, a proxy, a certificate rule, or another address. It removes settings
+  that it does not know from the server's copy, and the run log names them. The
+  first version of the file stays in `saved-repository-settings` for 30 days.
+- **Lock.** Commands share one lock file for each repository, in
+  `locks/repositories`. A change of the settings file or a repair uses it alone.
+  After 20 seconds the caller gets `workspace_repository_busy`, and the run
+  starts again automatically. A full disk or a missing permission gives
+  `workspace_repository_not_writable` instead. Use `ifGitFails` for a fallback
+  value. It accepts only an answer from Git: Git ran and ended with an exit code,
+  or the folder does not exist. A repository in use, a file error, a timeout, a
+  stopped Git, or a Git that cannot start is an error. Use `ifGitGivesNoResult`
+  only where the value means "not known". A save has no fallback for the history.
+- **Company.** The company comes from the folder where the command starts. Each
+  repository that the command reaches from there must belong to the same company.
+  This also applies to submodules, worktrees, borrowed files, linked folders, and
+  files that a setting names. Otherwise the command stops before it changes
+  anything. Only a setting that names such a file is left out.
+  No link in a Git folder may lead outside the company, also when its target does
+  not exist. The server checks all folders, also the object folders, the folders
+  that a link leads to, and borrowed object folders. A temporary Git folder that
+  uses a repository belongs in `ownerFolderOf`.
+
+When Git cannot use a repository, the caller gets
+`workspace_repository_unreadable` with the reason, and the repository stays as it is.
+
+Before a run, `prepareTaskRepository` makes a new Git folder for a repository in
+that state (`server-git-replace.ts`). It copies branches, commits, stashes, the
+index, worktrees, and the known settings. It follows a link only inside the same
+Git folder. It leaves out all other links, unknown settings, and borrowed files
+from outside the company. Git then checks the copy. If something is missing, the
+server takes it from a new clone of the project. If it cannot read a branch, the
+branch starts from the last commit in its history. If something is still missing,
+or if a worktree has no `HEAD` that Git can read, the server changes nothing, and
+the run log says why. The new folder takes the
+place of the old one only after the check. Branches keep their names.
+
+The save of a task goes only into a repository that belongs to this task alone:
+`ownTaskRepository`, and no other worktree uses it. A repository that tasks share
+gets nothing from a save, because a save also has files that the task did not
+commit. The save does not change its branch either.
+
+If the server needs the save of a task and the save is damaged, the run ends with
+`git_cache_restoration_failed`, like in a normal restore, and the task says so.
+The old Git folder and the save stay. The server reads a save two times before it
+counts as damaged.
+
+The old Git folder stays in `replaced-repositories/<company>` for 30 days. If the
+server stops during a replacement, the next start of the server or of any run
+completes it. Code that makes a repository in a folder calls
+`finishServerReplacements` first. There is a limit
+for the size of one copy, for everything that the server keeps, and for the time
+of a replacement. The new Git folder keeps `core.worktree` if it names a working
+folder of this repository in the same company. If it names another folder, the
+server changes nothing.
+The server does not change a submodule that Git cannot use. The run log names it,
+and commands such as `status` stop, so that unsaved work in it is never hidden.
+The check of submodules has a time limit. After that, the task continues, and the
+run log says that not all submodules were checked.
+
+A fetch runs from a separate folder in `repository-fetches`. It holds the lock
+only while it writes the result.
+
+Commands start no clean-up of their own. After a restore, the server packs the
+files of a repository in the background. It removes no commits, and it stops when
+a repair needs the repository.

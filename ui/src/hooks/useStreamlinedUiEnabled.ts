@@ -1,8 +1,7 @@
 import { useContext } from "react";
 import { QueryClient, QueryClientContext, useQuery } from "@tanstack/react-query";
 import type { InstanceExperimentalSettings } from "@paperclipai/shared";
-import { instanceSettingsApi } from "@/api/instanceSettings";
-import { queryKeys } from "@/lib/queryKeys";
+import { experimentalSettingsQueryOptions } from "@/api/companies-query";
 
 export function resolveStreamlinedUiEnabled(
   settings:
@@ -28,8 +27,7 @@ export function useStreamlinedUiEnabled(): { enabled: boolean; loaded: boolean }
   const contextClient = useContext(QueryClientContext);
   const query = useQuery(
     {
-      queryKey: queryKeys.instance.experimentalSettings,
-      queryFn: () => instanceSettingsApi.getExperimental(),
+      ...experimentalSettingsQueryOptions,
       enabled: contextClient != null,
     },
     contextClient ?? getDetachedClient(),

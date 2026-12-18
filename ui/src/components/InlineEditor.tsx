@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, useCallback, useId } from "react";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "../lib/utils";
 import { MarkdownBody, type MarkdownExternalReferenceMap } from "./MarkdownBody";
 import { MarkdownEditor, type MarkdownEditorRef, type MentionOption } from "./MarkdownEditor";
@@ -135,22 +136,6 @@ function OwnedInlineEditor({
     },
   });
   const { markDirty, clearDirty, reset, run: runAutosave } = autosave;
-  const runInlineAutosave = useCallback((next: string) => {
-    const restored = restoredBaseRef.current;
-    const readCurrent = readCurrentValueRef.current;
-    return runAutosave(next, {
-      beforeSave: restored && restored.draft.trim() === next && readCurrent ? async () => {
-        const current = await readCurrent();
-        if (current !== restored.base && current.trim() !== next) {
-          throw new ApiError("This changed since you loaded it. Your draft is kept for review.", 409, {});
-        }
-      } : undefined,
-    });
-  }, [runAutosave]);
-  const autosaveState = autosave.status;
-  const autosaveStateRef = useRef(autosaveState);
-  autosaveStateRef.current = autosaveState;
-
   // Unsaved edits are stored with the value they were based on, so a restored
   // edit never silently overwrites a newer server value, and per signed-in
   // account, so another account in this browser never sees or saves them.
@@ -163,6 +148,29 @@ function OwnedInlineEditor({
       // Unavailable storage holds nothing to clear.
     }
   }, [storageKey]);
+
+  const runInlineAutosave = useCallback((next: string) => {
+    const restored = restoredBaseRef.current;
+    const readCurrent = readCurrentValueRef.current;
+    if (!restored || restored.draft.trim() !== next || !readCurrent) return runAutosave(next);
+    let alreadySaved = false;
+    return runAutosave(next, {
+      beforeSave: async () => {
+        const current = await readCurrent();
+        alreadySaved = current.trim() === next;
+        if (!alreadySaved && current !== restored.base) {
+          throw new ApiError("This changed since you loaded it. Your draft is kept for review.", 409, {});
+        }
+      },
+      save: async () => {
+        if (!alreadySaved) await onSave(next);
+        else if (restoredBaseRef.current === restored) clearStoredDraft();
+      },
+    });
+  }, [clearStoredDraft, onSave, runAutosave]);
+  const autosaveState = autosave.status;
+  const autosaveStateRef = useRef(autosaveState);
+  autosaveStateRef.current = autosaveState;
 
   // Any path that lands the edit (blur, autosave, a resend after an outage)
   // updates `value`; the stored copy is then no longer needed.
@@ -297,7 +305,9 @@ function OwnedInlineEditor({
   // A single-line edit that waited for the connection closes once it saves.
   useEffect(() => {
     if (multiline || !editing || autosaveState !== "saved") return;
-    if (document.activeElement === inputRef.current) return;
+    const restoredAndUntouched = restoredBaseRef.current !== null;
+    if (document.activeElement === inputRef.current && !restoredAndUntouched) return;
+    restoredBaseRef.current = null;
     setEditing(false);
   }, [autosaveState, editing, multiline]);
 
@@ -537,7 +547,7 @@ function OwnedInlineEditor({
     );
     return fitContent ? (
       <span className="inline-editor-fit">
-        <span aria-hidden className={cn("invisible whitespace-pre", pad, className)}>{draft || " "}</span>
+        <span aria-hidden className={cn("invisible whitespace-pre", pad, ANALYTICS_MASK_CLASS, className)}>{draft || " "}</span>
         {editor}
       </span>
     ) : editor;
@@ -546,6 +556,13 @@ function OwnedInlineEditor({
   // Use div instead of Tag when rendering markdown to avoid invalid nesting
   // (e.g. <p> cannot contain the <div>/<p> elements that markdown produces)
   const DisplayTag = value && multiline ? "div" : Tag;
+  const singleLineReplayClass = !value
+    ? undefined
+    : replayContent === "work"
+      ? ANALYTICS_WORK_CONTENT_CLASS
+      : replayContent === "customer"
+        ? ANALYTICS_MASK_CLASS
+        : undefined;
 
   return (
     <>
@@ -554,6 +571,7 @@ function OwnedInlineEditor({
         "cursor-pointer rounded hover:bg-accent/50 transition-colors overflow-hidden",
         pad,
         !value && "text-muted-foreground italic",
+        singleLineReplayClass,
         className,
       )}
       onClick={() => setEditing(true)}

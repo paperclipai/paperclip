@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   adapterSupportsRemoteManagedEnvironments,
+  preferredLoginEnvironmentId,
+  pluginLoginChoices,
   environmentLoginRequiresAgent,
   environmentSupportsLoginPty,
   getEnvironmentCapabilities,
@@ -131,4 +133,36 @@ it("offers the declared adapters for a plugin login that needs no agent", () => 
   expect(environmentLoginRequiresAgent(environment)).toBe(true);
   expect(environmentSupportsLoginPty(environment, capabilities, "codex_local")).toBe(true);
   expect(environmentSupportsLoginPty(environment, capabilities, "claude_local")).toBe(false);
+});
+
+it("chooses a login environment by plugin, adapter and driver order, preserving a same-driver choice", () => {
+  const env = { id: "b", driver: "plugin", config: {}, pluginDriver: { pluginKey: "example", driverKey: "temporary" } };
+  const target = (environmentId: string, driverKey: string) => ({ environmentId, driverKey, loginAdapters: ["codex_local"] });
+  const targets = { example: [target("a", "temporary"), target("b", "temporary"), target("c", "computer")] };
+  expect(preferredLoginEnvironmentId(env, "codex_local", targets)).toBe("b");
+  expect(preferredLoginEnvironmentId({ ...env, id: "c" }, "codex_local", targets)).toBe("a");
+  expect(preferredLoginEnvironmentId(env, "claude_local", targets)).toBeNull();
+  expect(preferredLoginEnvironmentId(env, "codex_local", {})).toBe("b");
+});
+
+it("indexes the first usable driver for automatic or direct computer login in one catalog pass", () => {
+  let adapterReads = 0;
+  const targets = Array.from({ length: 2000 }, (_, i) => ({
+    environmentId: String(i), driverKey: i < 1000 ? "computers" : "sandboxes",
+    ...(i < 1000 ? { automaticComputerAvailable: false } : {}),
+    get loginAdapters() { adapterReads++; return ["claude_local"]; },
+  }));
+  const automatic = pluginLoginChoices(targets, "claude_local");
+  expect(automatic.size).toBe(1000);
+  expect(automatic.has("1000")).toBe(true);
+  expect(adapterReads).toBeLessThanOrEqual(targets.length);
+  expect([...pluginLoginChoices(targets, "claude_local", { ownEnvironmentId: "47", allowAutomatic: false })]).toEqual(["47"]);
+  expect(pluginLoginChoices(targets, "claude_local", { allowAutomatic: false })).toEqual(automatic);
+});
+
+it("offers a newly prepared draft computer even when the company capability snapshot predates its hire", () => {
+  const draft = { id: "draft-env", driver: "plugin", config: { pluginKey: "example" } };
+  const targets = { example: [{ environmentId: draft.id, driverKey: "computers", automaticComputerAvailable: false, loginAdapters: ["codex_local"] }] };
+  expect(preferredLoginEnvironmentId(draft, "codex_local", targets)).toBeNull();
+  expect(preferredLoginEnvironmentId(draft, "codex_local", targets, { ownEnvironmentId: draft.id })).toBe(draft.id);
 });

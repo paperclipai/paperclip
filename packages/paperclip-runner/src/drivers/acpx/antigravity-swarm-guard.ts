@@ -117,7 +117,7 @@ export interface AntigravitySwarmReceipt {
   agentVersion: string;
   sessionId: string;
   workspace: string;
-  mode: typeof ANTIGRAVITY_CLI_SESSION_MODE;
+  mode: typeof ANTIGRAVITY_CLI_SESSION_MODE | "default";
   model: string;
   /** The CLI's own name for the confirmed model, for people. */
   modelName: string;
@@ -133,6 +133,8 @@ export interface AntigravitySwarmGuardOptions {
   channel?: GeneratedAntigravitySwarmChannel;
   instructions: string;
   workspace: string;
+  /** Cloud/sandbox runs launched with `--dangerously-skip-permissions` may run in `default` mode when the OS lacks user namespaces for `auto`. */
+  allowSkipPermissionsDefaultMode?: boolean;
 }
 
 type Json = Record<string, unknown>;
@@ -162,6 +164,7 @@ export function createAntigravitySwarmGuard(options: AntigravitySwarmGuardOption
   const instructionDigest = antigravitySwarmInstructionDigest(options.instructions);
   const state = {
     agentName: "", agentVersion: "", sessionId: "", modeBound: false, modelBound: false,
+    expectedMode: ANTIGRAVITY_CLI_SESSION_MODE as typeof ANTIGRAVITY_CLI_SESSION_MODE | "default",
     selections: new Map<string, string>(), commands: null as string[] | null, mcpServers: [] as string[], modelName: "",
   };
   const assertStable = (next: Map<string, string>) => {
@@ -204,7 +207,12 @@ export function createAntigravitySwarmGuard(options: AntigravitySwarmGuardOption
       const value = record(result);
       if (typeof value.sessionId !== "string" || !value.sessionId || value.sessionId.length > 256) mismatch("the provider did not open a session");
       const modes = record(value.modes).availableModes;
-      if (!Array.isArray(modes) || !modes.some(mode => record(mode).id === ANTIGRAVITY_CLI_SESSION_MODE)) {
+      const modeIds = Array.isArray(modes) ? modes.map(mode => record(mode).id).filter((id): id is string => typeof id === "string") : [];
+      if (modeIds.includes(ANTIGRAVITY_CLI_SESSION_MODE)) {
+        state.expectedMode = ANTIGRAVITY_CLI_SESSION_MODE;
+      } else if (options.allowSkipPermissionsDefaultMode === true && modeIds.includes("default")) {
+        state.expectedMode = "default";
+      } else {
         throw new AntigravitySwarmError("ANTIGRAVITY_SWARM_UNAVAILABLE",
           "Swarm is not available with this Google connection: helpers can only change files in Antigravity's auto mode, which this sign-in does not offer.");
       }
@@ -241,9 +249,12 @@ export function createAntigravitySwarmGuard(options: AntigravitySwarmGuardOption
         state.commands = update.availableCommands.map(command => String(record(command).name));
       }
     },
-    /** After `session/set_mode auto`: the read-back must say `auto`. */
+    targetMode(): typeof ANTIGRAVITY_CLI_SESSION_MODE | "default" {
+      return state.expectedMode;
+    },
+    /** After `session/set_mode`: the read-back must match the expected mode (`auto`, or `default` under `--dangerously-skip-permissions`). */
     bindMode(): void {
-      if (state.selections.get("mode") !== ANTIGRAVITY_CLI_SESSION_MODE) mismatch("the provider did not confirm auto mode");
+      if (state.selections.get("mode") !== state.expectedMode) mismatch(`the provider did not confirm ${state.expectedMode} mode`);
       state.modeBound = true;
     },
     /** After `session/set_model <concrete>`: family plus thinking level must read back as that model. */
@@ -264,7 +275,7 @@ export function createAntigravitySwarmGuard(options: AntigravitySwarmGuardOption
       const family = state.selections.get("model")!;
       return {
         agentName: state.agentName, agentVersion: state.agentVersion, sessionId: state.sessionId,
-        workspace: options.workspace, mode: ANTIGRAVITY_CLI_SESSION_MODE, model, modelName: state.modelName, modelFamily: family,
+        workspace: options.workspace, mode: state.expectedMode, model, modelName: state.modelName, modelFamily: family,
         thoughtLevel: family === model ? null : state.selections.get("thought_level") ?? null,
         instructionDigest, mcpServers: [...state.mcpServers],
       };
@@ -287,25 +298,98 @@ export interface AntigravityRefusal {
   kind: "quota_exhausted" | "rate_limit" | "authentication";
   httpStatus?: number;
   status?: string;
+  retryAfterSeconds?: number;
   message: string;
+}
+
+const MAX_REFUSAL_RETRY_AFTER_SECONDS = 7 * 24 * 60 * 60;
+const MAX_WARNING_LINE_CHARS = 1_000;
+const RESET_IN_DURATION_RE = /\b(?:resets?|retry)\s+in\s+((?:\d+(?:\.\d+)?\s*(?:ms|d|h|m|s)\s*)+)/i;
+const DURATION_PART_RE = /(\d+(?:\.\d+)?)\s*(ms|d|h|m|s)/gi;
+
+function parseAntigravityResetInSeconds(text: string): { seconds: number; display: string } | null {
+  const match = RESET_IN_DURATION_RE.exec(text);
+  if (!match) return null;
+  const display = match[1]!.trim();
+  const units: Record<string, number> = { ms: 0.001, s: 1, m: 60, h: 3_600, d: 86_400 };
+  let total = 0;
+  for (const part of display.matchAll(DURATION_PART_RE)) {
+    const amount = Number.parseFloat(part[1] ?? "");
+    const unit = (part[2] ?? "").toLowerCase();
+    if (!Number.isFinite(amount) || !(unit in units)) return null;
+    total += amount * units[unit]!;
+  }
+  if (!(total > 0)) return null;
+  return {
+    seconds: Math.min(Math.ceil(total), MAX_REFUSAL_RETRY_AFTER_SECONDS),
+    display,
+  };
+}
+
+function trailingAntigravityWarning(text: string): string | null {
+  const trimmed = text.trimEnd();
+  if (!trimmed) return null;
+  const lastLine = trimmed.slice(trimmed.lastIndexOf("\n") + 1).trim();
+  if (!lastLine.startsWith("⚠") || lastLine.length > MAX_WARNING_LINE_CHARS) return null;
+  return lastLine;
 }
 
 /**
  * The CLI reports some provider refusals as assistant text and then ends the
- * turn normally (seen live with 402 credits and 429 quota). These are failures.
+ * turn normally (seen live with 402 credits, 429 quota, individual quota
+ * reached, low AI credits, and verification required warnings). These are
+ * failures.
  */
 export function classifyAntigravityRefusalText(text: string): AntigravityRefusal | null {
-  const sample = text.slice(0, 4_000);
-  if (/prepayment credits are depleted|\bError 402\b|\bcode 402\b/i.test(sample)) {
-    return { kind: "quota_exhausted", httpStatus: 402, status: "RESOURCE_EXHAUSTED",
-      message: "Google refused the swarm: this account has no credits left." };
+  const warning = trailingAntigravityWarning(text);
+  if (!warning) return null;
+  const reset = parseAntigravityResetInSeconds(warning);
+  if (/prepayment credits are depleted|\bError 402\b|\bcode 402\b/i.test(warning)) {
+    return {
+      kind: "quota_exhausted",
+      httpStatus: 402,
+      status: "RESOURCE_EXHAUSTED",
+      ...(reset ? { retryAfterSeconds: reset.seconds } : {}),
+      message: "Google refused the swarm: this account has no credits left.",
+    };
   }
-  if (/⚠\s*RESOURCE_EXHAUSTED|\bcode 429\b|\bError 429\b/i.test(sample)) {
-    return { kind: "rate_limit", httpStatus: 429, status: "RESOURCE_EXHAUSTED",
-      message: "Google refused the swarm: this account is out of quota for now. Try again later." };
+  if (/(?:ai\s+)?credits?\s+balance\s+is\s+too\s+low|insufficient\s+(?:ai\s+)?credits/i.test(warning)) {
+    return {
+      kind: "quota_exhausted",
+      status: "RESOURCE_EXHAUSTED",
+      ...(reset ? { retryAfterSeconds: reset.seconds } : {}),
+      message: "Google Antigravity account AI credits balance is too low to continue.",
+    };
   }
-  if (/⚠.*Authentication required/i.test(sample)) {
+  if (/⚠\s*RESOURCE_EXHAUSTED|\bcode 429\b|\bError 429\b/i.test(warning)) {
+    return {
+      kind: "rate_limit",
+      httpStatus: 429,
+      status: "RESOURCE_EXHAUSTED",
+      ...(reset ? { retryAfterSeconds: reset.seconds } : {}),
+      message: reset
+        ? `Google Antigravity is out of quota for now. Resets in ${reset.display}.`
+        : "Google refused the swarm: this account is out of quota for now. Try again later.",
+    };
+  }
+  if (/(?:individual\s+)?quota\s+(?:reached|exceeded|exhausted)/i.test(warning)) {
+    return {
+      kind: "quota_exhausted",
+      ...(reset ? { retryAfterSeconds: reset.seconds } : {}),
+      message: reset
+        ? `Google Antigravity reached its quota limit. Resets in ${reset.display}.`
+        : "Google Antigravity reached its quota limit.",
+    };
+  }
+  if (/⚠.*Authentication required/i.test(warning)) {
     return { kind: "authentication", message: "The Antigravity CLI on this computer is not signed in to Google." };
+  }
+  if (/^⚠\uFE0F?\s*(?:verification\s+required(?:\s*[.!]?$|\s*[:\-–—]\s*.*\b(?:google|account)\b)|account\s+verification\s+required\b|VALIDATION_REQUIRED\b)/i.test(warning)) {
+    return {
+      kind: "authentication",
+      status: "VALIDATION_REQUIRED",
+      message: "Google Antigravity requires account verification before continuing. Complete Google account verification and try again.",
+    };
   }
   return null;
 }

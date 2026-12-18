@@ -6,7 +6,8 @@ import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { NativeStatusReassessmentScope } from "../native-status-reassessment-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
-import { reassessNativeStatusFromSource } from "./native-status-reassessment.js";
+import { answeredConversationStatusCondition, reassessNativeStatusFromSource } from "./native-status-reassessment.js";
+import { nativeWorkspaceFinalizationNotDeferredCondition } from "./native-workspace-finalization-state.js";
 
 type Entry = { id: string; companyId: string; issueId: string; agentId: string; dueAt: number };
 
@@ -20,7 +21,8 @@ export function nativeStatusReassessmentWork(db: Db) {
     const matchesDecision = sql`coalesce(${issues.lastStatusDecisionId} = ${nativeRunFinalizations.decisionId}
       and ${statusDecisions.assessmentId} = ${workAssessments.id} and ${statusDecisions.toStatus} = ${issues.status}
       and ${projectedVersion} = ${issues.statusVersion}, false)`;
-    const statusChanged = and(not(matchesDecision), or(ne(workAssessments.priorIssueStatus, issues.status),
+    const answeredConversationStatus = answeredConversationStatusCondition();
+    const statusChanged = and(not(answeredConversationStatus), not(matchesDecision), or(ne(workAssessments.priorIssueStatus, issues.status),
       ne(workAssessments.priorStatusVersion, issues.statusVersion)));
     const evidenceChanged = exists(db.select({ id: issueWorkProducts.id }).from(issueWorkProducts).where(and(
       eq(issueWorkProducts.companyId, nativeRunFinalizations.companyId), eq(issueWorkProducts.issueId, nativeRunFinalizations.issueId),
@@ -33,7 +35,7 @@ export function nativeStatusReassessmentWork(db: Db) {
         or ${statusDecisions.decisionJson}->'effects' @> jsonb_build_array(jsonb_build_object('gate',
           jsonb_build_object('kind', 'interaction', 'id', ${issueThreadInteractions.id}::text))))`,
     )));
-    return db.select({ runId: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    return db.select({ answeredConversationStatus, runId: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
       issueId: issues.id, issueStatus: issues.status, issueStatusVersion: issues.statusVersion,
       issueDecisionId: issues.lastStatusDecisionId, coordinatorPhase: nativeRunFinalizations.phase,
       assessmentId: workAssessments.id, decisionId: nativeRunFinalizations.decisionId, nativeStatusWakeIntentId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'nativeStatusWakeIntentId'`,
@@ -50,6 +52,7 @@ export function nativeStatusReassessmentWork(db: Db) {
         eq(statusDecisions.companyId, nativeRunFinalizations.companyId), eq(statusDecisions.issueId, nativeRunFinalizations.issueId)))
       .where(and(eq(heartbeatRuns.runtimeMode, "native"), nativeRunnerOwnershipNotHeldCondition(),
         ne(nativeRunFinalizations.phase, "terminal_failure"), isNotNull(nativeRunFinalizations.resultId),
+        nativeWorkspaceFinalizationNotDeferredCondition(),
         or(isNull(nativeRunFinalizations.leaseOwner), isNotNull(nativeRunFinalizations.leaseExpiresAt)),
         sql`not coalesce(${nativeRunFinalizations.phase} = 'committed'
           and ${nativeRunFinalizations.decisionId} is not null and ${issues.lastStatusDecisionId} is not null

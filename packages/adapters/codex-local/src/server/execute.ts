@@ -1,3 +1,4 @@
+import { readInstructionsFile } from "@paperclipai/adapter-utils/folder-files";
 import { asStringArray } from "@paperclipai/adapter-utils/server-utils";
 import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-observability";
 import { prepareCodexObservabilityProfile, selectedCodexProfile, replaceCodexProfileArgs, disableCodexObservabilityArgs } from "@paperclipai/adapter-utils/codex-observability-profile";
@@ -30,6 +31,7 @@ import {
   adapterExecutionTargetSessionMatches,
   adapterExecutionTargetUsesPaperclipBridge,
   describeAdapterExecutionTarget,
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
   prepareAdapterExecutionTargetRuntime,
@@ -1114,12 +1116,31 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const biller = managedBilling?.biller ?? resolveCodexBiller(effectiveEnv, billingType);
       const networkScope = parseLocalProcessNetworkScope(config.networkScope);
       const filesystemScope = parseLocalProcessFilesystemScope(config.filesystemScope);
+      if (filesystemScope && !executionTargetIsRemote) {
+        for (const entry of codexSkillEntries.filter((e) => desiredSkillNames.includes(e.key))) {
+          const link = path.join(codexSkillsDir, entry.runtimeName);
+          const linkedPath = await fs.readlink(link).catch(() => null);
+          if (linkedPath && path.resolve(codexSkillsDir, linkedPath) !== entry.source) {
+            await onLog(
+              "stderr",
+              `[paperclip] Codex skill "${entry.runtimeName}" links to ${path.resolve(codexSkillsDir, linkedPath)}, outside the Paperclip skill sources: it is not mounted and will not be readable in the workspace sandbox.\n`,
+            );
+          }
+        }
+      }
       const localProcessSandbox: LocalProcessSandboxOptions | null =
         (filesystemScope || networkScope) && !executionTargetIsRemote
           ? {
               workspaceDir: effectiveExecutionCwd,
               filesystemScope,
-              managedPaths: [{ path: effectiveCodexHome, access: "rw" }],
+              managedPaths: [
+                { path: effectiveCodexHome, access: "rw" },
+                // Only the Paperclip source of each skill: CODEX_HOME is writable in the sandbox, so what a
+                // kept link resolves to is agent-controlled and must not be mounted.
+                ...codexSkillEntries
+                  .filter((entry) => desiredSkillNames.includes(entry.key))
+                  .map((entry) => ({ path: entry.source, access: "ro" as const })),
+              ],
               extraPaths: parseLocalProcessSandboxExtraPaths(config.filesystemExtraPaths),
               pathAliases: targetWorkspaceRealization?.mode === "copy"
                 ? targetWorkspaceRealization.pathAliases
@@ -1149,31 +1170,32 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           (entry): entry is [string, string] => typeof entry[1] === "string",
         ),
       );
+      const setupEnv = await adapterExecutionTargetSetupEnv(executionTarget, env, runtimeEnv);
       await ensureAdapterExecutionTargetRuntimeCommandInstalled({
         runId,
         target: executionTarget,
         installCommand: ctx.runtimeCommandSpec?.installCommand,
         detectCommand: ctx.runtimeCommandSpec?.detectCommand,
         cwd,
-        env: runtimeEnv,
+        env: setupEnv,
         timeoutSec,
         graceSec,
         onLog,
       });
-      await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, runtimeEnv);
+      await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, setupEnv);
       const resolvedCommand = await resolveAdapterExecutionTargetCommandForLogs(command, executionTarget, cwd, runtimeEnv);
       if (observabilityProfile) {
         let qualified = false;
         try {
           const version = await runAdapterExecutionTargetProcess(`${runId}-observability-version`, executionTarget, command, ["--version"], {
-            cwd, env: runtimeEnv, timeoutSec: 5, graceSec: 1, onLog: async () => {},
+            cwd, env: setupEnv, timeoutSec: 5, graceSec: 1, onLog: async () => {},
           });
-          qualified = version.exitCode === 0 && /^codex-cli 0\.170\.0\s*$/.test(version.stdout.trim());
+          qualified = version.exitCode === 0 && /^codex-cli 0\.177\.4\s*$/.test(version.stdout.trim());
         } catch { /* Export qualification must not block baseline work. */ }
         if (!qualified) {
           await observabilityProfile.cleanup();
           observabilityProfile = null;
-          await onLog("stderr", "[paperclip] Company observability was not applied: this Codex executable is not the qualified 0.170.0 release.\n");
+          await onLog("stderr", "[paperclip] Company observability was not applied: this Codex executable is not the qualified 0.177.4 release.\n");
         }
       }
       const loggedEnv = buildInvocationEnvForLogs(env, {
@@ -1223,7 +1245,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       let instructionsPrefix = "";
       if (instructionsFilePath) {
         try {
-          const instructionsContents = await fs.readFile(instructionsFilePath, "utf8");
+          const instructionsContents = await readInstructionsFile(ctx, instructionsFilePath);
           instructionsPrefix =
             `${instructionsContents}\n\n` +
             `The above agent instructions were loaded from ${instructionsFilePath}. ` +

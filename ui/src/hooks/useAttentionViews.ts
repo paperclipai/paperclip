@@ -1,6 +1,13 @@
-import { useCallback, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { AttentionCloseMode, AttentionItem, AttentionFeedView, AttentionReceipt } from "@paperclipai/shared";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import type {
+  AttentionCloseMode,
+  AttentionFeed,
+  AttentionFeedView,
+  AttentionItem,
+  AttentionReceipt,
+  AttentionSummary,
+} from "@paperclipai/shared";
 import { accessApi } from "@/api/access";
 import { attentionApi } from "@/api/attention";
 import { inboxDismissalsApi } from "@/api/inboxDismissals";
@@ -9,12 +16,135 @@ import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceE
 import { attentionAlreadyClosedText, attentionUserLabel, readAttentionAlreadyClosed } from "@/lib/attention-close";
 import { EMPTY_ATTENTION_VIEW_COUNTS, attentionEveryoneViewAllowed } from "@/lib/attention-views";
 import { invalidateAttentionRecordViews } from "@/lib/attention-record-views";
-import { coordinatorAttentionQueryKey } from "@/lib/coordinator-attention";
+import { coordinatorAttentionQueryKey, coordinatorAttentionSummaryQueryKey } from "@/lib/coordinator-attention";
 import { queryKeys } from "@/lib/queryKeys";
+
+export const ATTENTION_VIEW_FEED_STALE_TIME_MS = 60_000;
 
 interface AttentionViewFeedOptions {
   enabled?: boolean;
   refetchInterval?: number;
+}
+
+/**
+ * View-independent summary counts shared between `/attention/summary` and every
+ * `/attention?view=...` feed response. View-filtered totals (`totalCount` and
+ * `countsBySourceKind`) are included only when the source is `view === "all"`
+ * or `/attention/summary`.
+ */
+export type SharedAttentionSummaryCounts = Pick<
+  AttentionSummary,
+  "companyId" | "generatedAt" | "deskBadgeCount" | "viewCounts" | "waitingCount" | "nextSnoozeAt"
+> &
+  Partial<Pick<AttentionSummary, "totalCount" | "countsBySourceKind">>;
+
+export interface AttentionSummaryQueryOptions {
+  enabled?: boolean;
+  refetchInterval?: number | false;
+}
+
+/**
+ * Canonical TanStack Query options for the lightweight `/attention/summary`
+ * endpoint shared by off-surface nav badges and Decisions History.
+ */
+export function attentionSummaryQueryOptions(
+  companyId: string | null | undefined,
+  userId: string | null | undefined,
+  options: AttentionSummaryQueryOptions = {},
+) {
+  return {
+    queryKey: coordinatorAttentionSummaryQueryKey(companyId ?? "", userId ?? null),
+    queryFn: ({ signal }: { signal: AbortSignal }) => attentionApi.summary(companyId!, { signal }),
+    enabled: Boolean(companyId && userId && (options.enabled ?? true) && typeof attentionApi.summary === "function"),
+    staleTime: ATTENTION_VIEW_FEED_STALE_TIME_MS,
+    refetchOnWindowFocus: false as const,
+    refetchInterval: options.refetchInterval,
+    refetchIntervalInBackground: false as const,
+  };
+}
+
+/**
+ * Seed the shared `/attention/summary` cache entry from another projection
+ * (a `/attention?view=...` feed or `/attention/tasks` index).
+ * - Rejects genuinely older out-of-order server responses (`incomingTime < existingTime`).
+ * - Never un-invalidates an invalidated summary from a historical `useEffect` sync.
+ * - Advances `dataUpdatedAt` when a fresher read arrives (including same-generation reads)
+ *   while preserving `totalCount`/`countsBySourceKind` from the same server generation.
+ */
+export function seedSharedAttentionSummaryCache(
+  queryClient: QueryClient,
+  companyId: string,
+  userId: string,
+  incoming: SharedAttentionSummaryCounts,
+  updatedAt?: number,
+) {
+  const summaryKey = coordinatorAttentionSummaryQueryKey(companyId, userId);
+  const existingState = queryClient.getQueryState<SharedAttentionSummaryCounts>(summaryKey);
+  const existing = existingState?.data;
+  const incomingTime = Date.parse(incoming.generatedAt ?? "") || 0;
+  const existingTime = Date.parse(existing?.generatedAt ?? "") || 0;
+  const existingUpdatedAt = existingState?.dataUpdatedAt ?? 0;
+  const targetUpdatedAt = updatedAt ?? Date.now();
+  const addsTotals =
+    incoming.totalCount !== undefined && existing?.totalCount === undefined;
+  if (existing) {
+    if (incomingTime < existingTime) {
+      return;
+    }
+    if (existingState?.isInvalidated && updatedAt !== undefined && targetUpdatedAt <= existingUpdatedAt) {
+      return;
+    }
+    if (
+      !existingState?.isInvalidated &&
+      incomingTime === existingTime &&
+      existingUpdatedAt >= targetUpdatedAt &&
+      !addsTotals
+    ) {
+      return;
+    }
+  }
+  const mergedSummary: SharedAttentionSummaryCounts = {
+    ...incoming,
+    ...(existing &&
+    incomingTime === existingTime &&
+    incoming.totalCount === undefined &&
+    existing.totalCount !== undefined
+      ? { totalCount: existing.totalCount }
+      : {}),
+    ...(existing &&
+    incomingTime === existingTime &&
+    incoming.countsBySourceKind === undefined &&
+    existing.countsBySourceKind !== undefined
+      ? { countsBySourceKind: existing.countsBySourceKind }
+      : {}),
+  };
+  queryClient.setQueryData<SharedAttentionSummaryCounts>(
+    summaryKey,
+    mergedSummary,
+    { updatedAt: targetUpdatedAt },
+  );
+}
+
+function seedSummaryCacheFromFeed(
+  queryClient: QueryClient,
+  companyId: string,
+  userId: string,
+  feed: AttentionFeed,
+  view: AttentionFeedView,
+  updatedAt?: number,
+) {
+  const sharedSummary: SharedAttentionSummaryCounts = {
+    companyId: feed.companyId,
+    generatedAt: feed.generatedAt,
+    deskBadgeCount: feed.deskBadgeCount,
+    viewCounts: feed.viewCounts,
+    ...(feed.waitingCount !== undefined ? { waitingCount: feed.waitingCount } : {}),
+    ...(feed.nextSnoozeAt !== undefined ? { nextSnoozeAt: feed.nextSnoozeAt } : {}),
+    ...(view === "all"
+      ? { totalCount: feed.totalCount, countsBySourceKind: feed.countsBySourceKind }
+      : {}),
+  };
+  seedSharedAttentionSummaryCache(queryClient, companyId, userId, sharedSummary, updatedAt);
 }
 
 /**
@@ -27,14 +157,40 @@ export function useAttentionViewFeed(
   view: AttentionFeedView,
   options: AttentionViewFeedOptions = {},
 ) {
+  const queryClient = useQueryClient();
   const { userId } = useCoordinatorWorkspaceEnabled();
-  return useQuery({
+  const enabled = !!companyId && !!userId && (options.enabled ?? true);
+  const query = useQuery({
     queryKey: coordinatorAttentionQueryKey(companyId ?? "", userId, view),
-    queryFn: () => attentionApi.list(companyId!, { all: true, view }),
-    enabled: !!companyId && !!userId && (options.enabled ?? true),
-    refetchOnWindowFocus: true,
+    queryFn: async ({ signal }) => {
+      const feed = await attentionApi.list(companyId!, { all: true, view }, { signal });
+      if (companyId && userId) {
+        seedSummaryCacheFromFeed(queryClient, companyId, userId, feed, view);
+      }
+      return feed;
+    },
+    enabled,
+    placeholderData: (previousData, previousQuery) => {
+      if (!previousData || !previousQuery || !companyId || !userId) return undefined;
+      if (previousData.companyId !== companyId) return undefined;
+      const [, previousCompanyId, previousUserId, previousView] = previousQuery.queryKey as readonly unknown[];
+      if (previousCompanyId !== companyId || previousUserId !== userId) return undefined;
+      if (previousView === "waiting" || view === "waiting" || previousView === "archived" || view === "archived") {
+        return undefined;
+      }
+      return previousData;
+    },
+    staleTime: ATTENTION_VIEW_FEED_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     refetchInterval: options.refetchInterval,
+    refetchIntervalInBackground: false,
   });
+  useEffect(() => {
+    if (enabled && companyId && userId && query.data && !query.isPlaceholderData) {
+      seedSummaryCacheFromFeed(queryClient, companyId, userId, query.data, view, query.dataUpdatedAt || Date.now());
+    }
+  }, [enabled, companyId, userId, view, query.data, query.isPlaceholderData, query.dataUpdatedAt, queryClient]);
+  return query;
 }
 
 /**
@@ -169,13 +325,19 @@ export function useAttentionCloseActions(
   const toasts = useOptionalToastActions();
   const { userLabelMap, onClosed, onCloseFailed, onRestored } = options;
   const [bulkPending, setBulkPending] = useState(false);
+  const currentCompanyIdRef = useRef(companyId);
+  currentCompanyIdRef.current = companyId;
+
+  const invalidateCompany = useCallback((targetCompanyId: string | null | undefined) => {
+    if (!targetCompanyId) return;
+    void queryClient.invalidateQueries({ queryKey: queryKeys.attention(targetCompanyId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.inboxDismissals(targetCompanyId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(targetCompanyId) });
+  }, [queryClient]);
 
   const invalidate = useCallback(() => {
-    if (!companyId) return;
-    void queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.inboxDismissals(companyId) });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(companyId) });
-  }, [companyId, queryClient]);
+    invalidateCompany(companyId);
+  }, [companyId, invalidateCompany]);
 
   const errorBody = useCallback((error: unknown) => {
     const details = readAttentionAlreadyClosed(error);
@@ -188,12 +350,17 @@ export function useAttentionCloseActions(
    * view again (PAP-749 plan §3). Resolves `false` when the server refused, so
    * a page can bring back a card it hid optimistically.
    */
-  const restore = useCallback(async (item: AttentionItem): Promise<boolean> => {
-    if (!companyId) return false;
+  const restoreForCompany = useCallback(async (
+    targetCompanyId: string | null | undefined,
+    item: AttentionItem,
+  ): Promise<boolean> => {
+    if (!targetCompanyId) return false;
     let restored = true;
     try {
-      await inboxDismissalsApi.restore(companyId, item.dismissalKey);
-      onRestored?.(item);
+      await inboxDismissalsApi.restore(targetCompanyId, item.dismissalKey);
+      if (currentCompanyIdRef.current === targetCompanyId) {
+        onRestored?.(item);
+      }
       toasts?.pushToast({
         id: `attention-restore-${item.id}`,
         title: "Restored",
@@ -204,21 +371,27 @@ export function useAttentionCloseActions(
       restored = false;
       toasts?.pushToast({ title: "Could not restore this card", body: errorBody(error), tone: "error" });
     }
-    invalidate();
+    invalidateCompany(targetCompanyId);
     return restored;
-  }, [companyId, errorBody, invalidate, onRestored, toasts]);
+  }, [errorBody, invalidateCompany, onRestored, toasts]);
 
-  const close = useMutation({
-    mutationFn: ({ item, mode, reason, until }: AttentionCloseRequest) =>
-      attentionApi.close(companyId!, item.sourceKind, item.subject.id, {
+  const restore = useCallback((item: AttentionItem): Promise<boolean> => (
+    restoreForCompany(companyId, item)
+  ), [companyId, restoreForCompany]);
+
+  const closeMutation = useMutation({
+    mutationFn: ({ companyId: targetCompanyId, item, mode, reason, until }: AttentionCloseRequest & { companyId: string }) =>
+      attentionApi.close(targetCompanyId, item.sourceKind, item.subject.id, {
         mode,
         reason: reason?.trim() || undefined,
         until: until ?? undefined,
         // The version the person saw: the card returns only when it changes.
         fingerprint: mode === "withdraw" ? undefined : item.changeFingerprint || undefined,
       }),
-    onSuccess: (result, { item, mode }) => {
-      onClosed?.(item, mode);
+    onSuccess: (result, { companyId: targetCompanyId, item, mode }) => {
+      if (currentCompanyIdRef.current === targetCompanyId) {
+        onClosed?.(item, mode);
+      }
       toasts?.pushToast({
         id: `attention-close-${item.id}`,
         dedupeKey: `attention-close-${item.dismissalKey}`,
@@ -227,19 +400,30 @@ export function useAttentionCloseActions(
           ? `Back ${new Date(result.until).toLocaleString()}.`
           : item.subject.title ?? undefined,
         tone: mode === "withdraw" ? "success" : "info",
-        ...(mode === "withdraw" ? {} : { ttlMs: 8000, action: { label: "Undo", onClick: () => void restore(item) } }),
+        ...(mode === "withdraw"
+          ? {}
+          : { ttlMs: 8000, action: { label: "Undo", onClick: () => void restoreForCompany(targetCompanyId, item) } }),
       });
     },
-    onError: (error, { item, mode }) => {
-      onCloseFailed?.(item, mode);
+    onError: (error, { companyId: targetCompanyId, item, mode }) => {
+      if (currentCompanyIdRef.current === targetCompanyId) {
+        onCloseFailed?.(item, mode);
+      }
       toasts?.pushToast({
         title: mode === "withdraw" ? "Could not withdraw this request" : "Could not hide this card",
         body: errorBody(error),
         tone: "error",
       });
     },
-    onSettled: invalidate,
+    onSettled: (_result, _error, { companyId: targetCompanyId }) => {
+      invalidateCompany(targetCompanyId);
+    },
   });
+
+  const close = useCallback((request: AttentionCloseRequest) => {
+    if (!companyId) return;
+    closeMutation.mutate({ ...request, companyId });
+  }, [closeMutation.mutate, companyId]);
 
   const transfer = useMutation({
     mutationFn: ({ item, userId, reason }: { item: AttentionItem; userId: string; reason?: string | null }) =>
@@ -297,8 +481,10 @@ export function useAttentionCloseActions(
   }, [companyId, invalidate, onClosed, toasts]);
 
   return {
-    close: close.mutate,
-    closingItemId: close.isPending ? close.variables?.item.id ?? null : null,
+    close,
+    closingItemId: closeMutation.isPending && closeMutation.variables?.companyId === companyId
+      ? closeMutation.variables.item.id ?? null
+      : null,
     transfer: transfer.mutate,
     transferringItemId: transfer.isPending ? transfer.variables?.item.id ?? null : null,
     restore,

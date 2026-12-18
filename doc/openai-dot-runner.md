@@ -45,6 +45,18 @@ Runner setting in addition to Dot.
 6. Assign a task to the agent. Normal scheduling, checkout, company access,
    budgets and approval rules still determine admission.
 
+If the default computer cannot run Dot, an invitation uses the active managed
+Runner sandbox when one is available. This choice applies to the invited agent.
+
+The setup prompt asks Dot to handle routine text replies to your direct Paperclip
+chat messages in the same chat. This includes checking task status, assignees,
+or comment counts when you ask and Dot already has access. If Dot needs to confirm
+that instruction, it can ask during setup. For an existing connection, give the
+same instruction directly in your Dot conversation. When the pairing operator
+sends a text-only message directly in their Paperclip chat with Dot, the
+assignment's `directChatReply` field verifies the sender and reply destination.
+Approval requirements for tools and governed actions still apply.
+
 Only the operator's one-use pairing code is displayed. OAuth tokens and callback
 signing secrets stay on the server and never enter the Runner descriptor,
 task prompt or saved adapter config. Pairing codes expire after 15 minutes.
@@ -132,8 +144,11 @@ is required. Events also notify work queued behind another active assignment.
 
 Dot calls `paperclip_finish` or `paperclip_block` through the tool bridge, then
 ends the external turn with `paperclip_dot_finish` using exactly the accepted
-structured report. Paperclip's ordinary result and status finalizers decide
-the task disposition. Dot can also discover its assigned tasks and request
+structured report. Every accepted assignment, including a chat reply, follows
+this completion exchange. `paperclip_dot_read` includes the steps in
+`completionInstructions` so they remain available when the saved instructions
+reach their display limit. Paperclip's ordinary result and status finalizers
+decide the task disposition. Dot can also discover its assigned tasks and request
 normal admission with `paperclip_dot_tasks` and `paperclip_dot_request_work`.
 
 The completion tool returns its canonical accepted report. The final turn can
@@ -410,6 +425,10 @@ are available. The assignment catalog is read on each new assignment.
 The [2026-10-08 cloud Runner and invitation decision](plans/2026-10-08-cloud-dot-runner-and-external-invitations.md) keeps remote agents on the new Runner infrastructure. In addition to shared assignment lifecycle handling, this preserves a sandbox boundary for future tools that may access Paperclip workspaces. The first cloud version gives Dot no Paperclip workspace file or command tools; Dot works on its own computer.
 
 The entry is **New Agent → Invite an external agent → Dot / Hermes / Other**. Dot receives a copyable setup prompt and live connection checks, with readiness requiring a confirmed event round trip. The same components have Storybook journeys with fixture data. Cloud assignments use the selected managed sandbox Runner; idle MCP traffic does not allocate a sandbox. Hermes continues to use the existing external-agent invitation prompt.
+
+Personal Dot chats with attachment and workspace access disabled use the managed
+sandbox to run the bridge without transferring task files. Paperclip saves the
+sandbox identity so it can verify the same Runner after a controller restart.
 
 ## Agent avatar
 

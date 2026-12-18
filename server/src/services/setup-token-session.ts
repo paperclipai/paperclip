@@ -35,7 +35,7 @@ import type { ConnectionManagementContext } from "./connection-management.js";
 //     testable.
 
 import { randomBytes } from "node:crypto";
-import { and, eq, gt, inArray, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { environmentService } from "./environments.js";
 import { adapterAuthSessions } from "@paperclipai/db";
@@ -76,6 +76,9 @@ export type SetupTokenSessionState =
   | "failed"
   | "timed_out"
   | "cancelled";
+
+/** Only these states occupy the active login slot. A stored claim no longer needs sign-in. */
+export const SETUP_TOKEN_ACTIVE_STATES: readonly SetupTokenSessionState[] = ["starting", "awaiting_code", "submitting"];
 
 /** The four terminal states. Cleanup runs once when a session reaches one. */
 export const SETUP_TOKEN_TERMINAL_STATES: readonly SetupTokenSessionState[] = [
@@ -302,9 +305,8 @@ export interface SetupTokenCleanupStore {
    * fallback source of truth for session discovery: the row survives the
    * restart even though the live process and the in-memory session do not. It
    * returns a row only when the company, the owner, and the adapter match, the
-   * state is not terminal, and the deadline is not yet past. It returns null
-   * for a missing row, a foreign-scope row, a terminal row, and an expired
-   * row.
+   * login is in progress, and its deadline has not passed. Stored claims
+   * remain available to the caller that completed sign-in.
    */
   findActiveDurable(
     key: Pick<SetupTokenCleanupIdentity, "companyId" | "ownerUserId" | "adapterType">,
@@ -1196,7 +1198,7 @@ export class SetupTokenSessionService {
    * Finds the caller's active session for a scope, with no session id. The
    * browser rediscovers its own session after a reload with no local state. It
    * matches the company, the owner, and the adapter, and it returns only a
-   * non-terminal session, so a caller with no active login and a caller with a
+   * login still in progress, so a caller with no active login and a caller with a
    * foreign scope both find nothing.
    *
    * It checks the in-memory session first. A server restart drops every
@@ -1210,7 +1212,7 @@ export class SetupTokenSessionService {
     key: Pick<SetupTokenSessionScope, "companyId" | "ownerUserId" | "adapterType">,
   ): Promise<SetupTokenSessionDescriptor | null> {
     for (const session of this.sessions.values()) {
-      if (isTerminalSessionState(session.state)) continue;
+      if (!SETUP_TOKEN_ACTIVE_STATES.includes(session.state)) continue;
       if (
         session.scope.companyId === key.companyId &&
         session.scope.ownerUserId === key.ownerUserId &&
@@ -1680,7 +1682,7 @@ export function createDbSetupTokenCleanupStore(db: Db): SetupTokenCleanupStore {
             eq(adapterAuthSessions.companyId, key.companyId),
             eq(adapterAuthSessions.startedByUserId, key.ownerUserId),
             eq(adapterAuthSessions.adapterType, key.adapterType as AgentAdapterType),
-            notInArray(adapterAuthSessions.status, [...SETUP_TOKEN_TERMINAL_STATES]),
+            inArray(adapterAuthSessions.status, [...SETUP_TOKEN_ACTIVE_STATES]),
             gt(adapterAuthSessions.expiresAt, new Date(now)),
           ),
         )
