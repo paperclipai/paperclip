@@ -4,6 +4,7 @@ import type { SidePanelContentMode } from "@/components/side-panel";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
 const STORAGE_KEY = DEVICE_STORAGE_KEYS.panelVisible;
+const COORDINATOR_TASK_STORAGE_KEY = DEVICE_STORAGE_KEYS.coordinatorTaskPanelVisible;
 
 interface PanelContextValue {
   panelContent: ReactNode | null;
@@ -15,6 +16,7 @@ interface PanelContextValue {
   closePanel: () => void;
   setPanelVisible: (visible: boolean) => void;
   togglePanelVisible: () => void;
+  restoreCoordinatorPanel: (onTaskDetail: boolean) => void;
   /**
    * One-shot maximize request (LOOA-2181): deep links with `viewer=full` ask
    * the resizable panel host to open maximized. The request stays pending
@@ -28,18 +30,18 @@ interface PanelContextValue {
 
 const PanelContext = createContext<PanelContextValue | null>(null);
 
-function readPreference(): boolean {
+function readPreference(key: string, fallback: boolean): boolean {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    return raw === null ? true : raw === "true";
+    const raw = localStorage.getItem(key);
+    return raw === null ? fallback : raw === "true";
   } catch {
-    return true;
+    return fallback;
   }
 }
 
-function writePreference(visible: boolean) {
+function writePreference(key: string, visible: boolean) {
   try {
-    localStorage.setItem(STORAGE_KEY, String(visible));
+    localStorage.setItem(key, String(visible));
   } catch {
     // Ignore storage failures.
   }
@@ -49,7 +51,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   const [panelContent, setPanelContent] = useState<ReactNode | null>(null);
   const [panelContentMode, setPanelContentMode] = useState<SidePanelContentMode>("padded");
   const [panelShowsArtifact, setPanelShowsArtifact] = useState(false);
-  const [classicPanelVisible, setPanelVisibleState] = useState(readPreference);
+  const [classicPanelVisible, setPanelVisibleState] = useState(() => readPreference(STORAGE_KEY, true));
   const [coordinatorPanelVisible, setCoordinatorPanelVisible] = useState(false);
   const { enabled: coordinatorWorkspaceEnabled, userId } = useCoordinatorWorkspaceEnabled();
   // The experiment has an on-demand panel. Its visibility never overwrites
@@ -77,21 +79,29 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setPanelVisible = useCallback((visible: boolean) => {
-    if (coordinatorWorkspaceEnabled) setCoordinatorPanelVisible(visible);
-    else { setPanelVisibleState(visible); writePreference(visible); }
+    if (coordinatorWorkspaceEnabled) { setCoordinatorPanelVisible(visible); writePreference(COORDINATOR_TASK_STORAGE_KEY, visible); }
+    else { setPanelVisibleState(visible); writePreference(STORAGE_KEY, visible); }
   }, [coordinatorWorkspaceEnabled]);
 
   const togglePanelVisible = useCallback(() => {
     if (coordinatorWorkspaceEnabled) {
-      setCoordinatorPanelVisible(previous => !previous);
+      setCoordinatorPanelVisible((previous) => {
+        const next = !previous;
+        writePreference(COORDINATOR_TASK_STORAGE_KEY, next);
+        return next;
+      });
       return;
     }
     setPanelVisibleState((prev) => {
       const next = !prev;
-      writePreference(next);
+      writePreference(STORAGE_KEY, next);
       return next;
     });
   }, [coordinatorWorkspaceEnabled]);
+
+  const restoreCoordinatorPanel = useCallback((onTaskDetail: boolean) => {
+    setCoordinatorPanelVisible(onTaskDetail && readPreference(COORDINATOR_TASK_STORAGE_KEY, false));
+  }, []);
 
   return (
     <PanelContext.Provider
@@ -105,6 +115,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
         closePanel,
         setPanelVisible,
         togglePanelVisible,
+        restoreCoordinatorPanel,
         panelMaximizeRequested,
         requestPanelMaximize,
         clearPanelMaximizeRequest,

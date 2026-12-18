@@ -63,6 +63,7 @@ vi.mock("../context/PanelContext", () => ({
     panelShowsArtifact: false,
     togglePanelVisible: vi.fn(),
     setPanelVisible: vi.fn(),
+    restoreCoordinatorPanel: vi.fn(),
   }),
 }));
 

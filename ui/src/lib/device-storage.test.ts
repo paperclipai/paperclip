@@ -20,6 +20,7 @@ const OWNERS: Record<keyof typeof DEVICE_STORAGE_KEYS, string[]> = {
   sidebarWidth: ["components/SidebarShell.tsx", "components/SidebarShell.production.tsx"],
   coordinatorSidebarWidth: ["components/Layout.tsx"],
   panelVisible: ["context/PanelContext.tsx"],
+  coordinatorTaskPanelVisible: ["context/PanelContext.tsx"],
   skillFolderRailWidth: ["components/folders/SkillFolderTree.tsx"],
   recordDetailDrawerWidth: ["components/records/RecordDetailContent.tsx"],
   artifactsLayout: ["pages/Artifacts.tsx"],
