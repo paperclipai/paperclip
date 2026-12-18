@@ -2507,6 +2507,25 @@ describe("activity toast attribution", () => {
       notificationDetails: { commentId: "comment-regular", bodySnippet: "Done." },
     }, viewer);
     expect(regular?.actorPosition).toBeUndefined();
+
+    const concierge = build(new QueryClient(), "company", {
+      ...payload,
+      action: "issue.comment_added",
+      actorType: "system",
+      actorId: "paperclip-fast-response",
+      actorName: undefined,
+      notificationDetails: {
+        commentId: "comment-concierge",
+        bodySnippet: "Concierge acknowledgement.",
+        origin: "fast_response",
+      },
+    }, viewer);
+    expect(concierge).toMatchObject({
+      title: "System",
+      body: "Concierge acknowledgement.",
+    });
+    expect(concierge?.actor).toBeUndefined();
+    expect(concierge?.actorPosition).toBeUndefined();
   });
 });
 

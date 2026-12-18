@@ -72,6 +72,7 @@ export async function activityToastIdentity(
     try {
       let bodySnippet: string | undefined;
       let commentOrigin: "fast_response" | undefined;
+      let resolvedCommentAuthorAgentId: string | null = null;
       if (payload.action === "issue.comment_added" && typeof details.commentId === "string") {
         const [comment] = await db.select({
           body: issueComments.body,
@@ -84,7 +85,7 @@ export async function activityToastIdentity(
         if (comment?.origin === "fast_response") {
           commentOrigin = "fast_response";
           if (actorType === "system" && typeof comment.authorAgentId === "string") {
-            commentAuthorAgentId = comment.authorAgentId;
+            resolvedCommentAuthorAgentId = comment.authorAgentId;
           }
         }
       }
@@ -109,8 +110,10 @@ export async function activityToastIdentity(
           origin: commentOrigin,
         });
       }
+      commentAuthorAgentId = resolvedCommentAuthorAgentId;
     } catch (err) {
       issueTitle = null;
+      commentAuthorAgentId = null;
       logger.warn({ err, companyId, issueId }, "task notification content redaction failed");
     }
   }
@@ -126,26 +129,36 @@ export async function activityToastIdentity(
   if (!effectiveActorId) return identity;
 
   if (effectiveActorType === "agent") {
-    const [agent] = await db
-      .select({ name: agents.name, appearance: agents.appearance })
-      .from(agents)
-      .where(and(eq(agents.companyId, companyId), eq(agents.id, effectiveActorId)))
-      .limit(1);
-    return { ...identity, actorName: agent?.name, actorAppearance: agent?.appearance };
+    try {
+      const [agent] = await db
+        .select({ name: agents.name, appearance: agents.appearance })
+        .from(agents)
+        .where(and(eq(agents.companyId, companyId), eq(agents.id, effectiveActorId)))
+        .limit(1);
+      return { ...identity, actorName: agent?.name, actorAppearance: agent?.appearance };
+    } catch (err) {
+      logger.warn({ err, companyId, issueId, actorId: effectiveActorId }, "agent toast profile lookup failed");
+      return identity;
+    }
   }
   if (effectiveActorType === "user") {
-    const [user] = await db
-      .select({ name: authUsers.name, image: authUsers.image })
-      .from(companyMemberships)
-      .innerJoin(authUsers, eq(authUsers.id, companyMemberships.principalId))
-      .where(and(
-        eq(companyMemberships.companyId, companyId),
-        eq(companyMemberships.principalType, "user"),
-        eq(companyMemberships.principalId, effectiveActorId),
-        eq(companyMemberships.status, "active"),
-      ))
-      .limit(1);
-    return { ...identity, actorName: user?.name, actorImage: user?.image };
+    try {
+      const [user] = await db
+        .select({ name: authUsers.name, image: authUsers.image })
+        .from(companyMemberships)
+        .innerJoin(authUsers, eq(authUsers.id, companyMemberships.principalId))
+        .where(and(
+          eq(companyMemberships.companyId, companyId),
+          eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, effectiveActorId),
+          eq(companyMemberships.status, "active"),
+        ))
+        .limit(1);
+      return { ...identity, actorName: user?.name, actorImage: user?.image };
+    } catch (err) {
+      logger.warn({ err, companyId, issueId, actorId: effectiveActorId }, "user toast profile lookup failed");
+      return identity;
+    }
   }
   return identity;
 }
