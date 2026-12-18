@@ -77,6 +77,9 @@ const SANDBOX_PREPARE_DISK_FULL =
 const SANDBOX_PREPARE_GIT_AUTH_FAILED =
   /(?:^|; )remote_workspace_(?:prepare|repository)_failed: stage=[a-z_]{1,32}(?: (?:reason|archive|disk|git|code|exit|signal|syscall|killed|program|name)=[A-Za-z0-9_]{1,64}){0,16}? git=auth_failed(?: |$)/;
 
+const SANDBOX_PREPARE_GIT_NETWORK_FAILED =
+  /(?:^|; )remote_workspace_(?:prepare|repository)_failed: stage=[a-z_]{1,32}(?: (?:reason|archive|disk|git|code|exit|signal|syscall|killed|program|name)=[A-Za-z0-9_]{1,64}){0,16}? git=network(?: |$)/;
+
 export function isRemoteWorkspaceSandboxDiskFullError(error: unknown): boolean {
   let current = error;
   for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
@@ -91,6 +94,17 @@ export function isRemoteWorkspaceGitAuthFailedError(error: unknown): boolean {
   let current = error;
   for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
     if (current instanceof RemoteWorkspaceOperationError && SANDBOX_PREPARE_GIT_AUTH_FAILED.test(current.message)) {
+      return true;
+    }
+    current = current.cause;
+  }
+  return false;
+}
+
+export function isRemoteWorkspaceGitNetworkFailedError(error: unknown): boolean {
+  let current = error;
+  for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
+    if (current instanceof RemoteWorkspaceOperationError && SANDBOX_PREPARE_GIT_NETWORK_FAILED.test(current.message)) {
       return true;
     }
     current = current.cause;
@@ -117,7 +131,7 @@ const SETUP_FAILURE_CHECK = String.raw`const setupFailure=(prefix,stage,error)=>
  if(typeof error?.cmd==='string'&&error.cmd.startsWith('git ')){
   const git=[[/Authentication failed|could not read Username|Permission denied \(publickey\)|terminal prompts disabled|returned error: 40[13]/i,'auth_failed'],
    [/Repository not found|does not appear to be a git repository|returned error: 404/i,'repository_not_found'],
-   [/Could not resolve host|Connection (?:timed out|refused|reset)|Failed to connect|unable to access/i,'network'],
+   [/Could not resolve host|Connection (?:timed out|refused|reset)|Failed to connect|unable to access|early EOF|RPC failed|remote end hung up unexpectedly|returned error: 5\d\d|Recv failure|SSL_ERROR_SYSCALL|GnuTLS recv error|HTTP\/2 stream \d+ was not closed cleanly/i,'network'],
    [/unknown revision|not a valid ref|Needed a single revision|invalid reference|did not match any|couldn't find remote ref/i,'ref_not_found'],
    [/paperclip_git_storage_limit:[^\n]*(?:too little free disk space|too few free inodes|stopped at its storage budget)/i,'storage_limit'],
    [/paperclip_git_storage_limit:/i,'storage_guard_unavailable']]

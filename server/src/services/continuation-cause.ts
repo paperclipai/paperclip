@@ -14,6 +14,7 @@ import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
 import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_RUNTIME_UPDATING_CODE } from "./workspace-provider-failure.js";
 import { PLUGIN_TASK_OPERATION_FAILED_CODE, PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE } from "./plugin-task-error-codes.js";
+import { PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "./plugin-workspace-lifecycle-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
 import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "./native-runtime/remote-recovery-lease-mismatch.js";
@@ -113,7 +114,7 @@ const TRANSIENT_SETUP_FAILURE_CODES = [
   REUSABLE_SANDBOX_RESUME_FAILED, "remote_workspace_prepare_timeout", "environment_provider_unavailable",
   "workspace_git_scan_timeout", "workspace_git_scan_saturated", "repository_catalog_unavailable",
   "managed_project_auth_check_unavailable", "workspace_repository_busy", "workspace_repository_not_writable",
-  PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
+  PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE, "provider_transport_failed", PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE,
 ] as const;
 
 export const SETUP_FAILURE_CODES = ["setup_failed", ...TRANSIENT_SETUP_FAILURE_CODES] as const;

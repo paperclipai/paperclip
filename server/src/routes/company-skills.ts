@@ -1,7 +1,6 @@
 import { assertNotSupportSession } from "../services/cloud-support-session.js";
 import { logger } from "../middleware/logger.js";
-import { managedSkillContent } from "../services/managed-skill-content.js";
-import type { SkillContentPublication } from "../services/managed-skill-content.js";
+import { skillPublisher, type SkillContentPublication } from "../modules/skills/index.js";
 import { projectSkillSetupIdentity } from "../services/project-skill-source-bindings.js";
 import { adoptProjectSkillRepository, projectSkillRepositories, skillSourceSyncService } from "../services/skill-source-sync.js";
 import { skillAccessRequestContext, skillAccessService } from "../services/skill-access.js";
@@ -1654,7 +1653,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           if (!await companySkillService(database).getById(companyId, receipt.skillId)) {
             throw conflict("Previously created skill is no longer available");
           }
-          const { files } = await managedSkillContent(database).read(companyId, receipt.skillId, receipt.versionId);
+          const { files } = await skillPublisher(database).read(companyId, receipt.skillId, receipt.versionId);
           return { ...receipt.response, markdown: files.find(file => file.path === "SKILL.md")!.content };
         }
         const [prior] = await database.select().from(activityLog).where(and(

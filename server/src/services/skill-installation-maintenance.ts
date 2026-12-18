@@ -7,7 +7,7 @@ import { HttpError } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { classifyInventoryKind, companySkillService, REMOTE_SKILL_SOURCE_UNAVAILABLE, RemoteSkillSourceUnavailableError,
   remoteSourceUnavailable as skillSourceUnavailable, type SkillMissingSourceMarker } from "./company-skills.js";
-import { managedSkillContent } from "./managed-skill-content.js";
+import { skillPublisher } from "../modules/skills/index.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "./skill-package-store.js";
 import { skillPackageMaintenance } from "./skill-package-maintenance.js";
 import { skillPackageManifest } from "./skill-package-files.js";
@@ -105,7 +105,7 @@ async function pinnedCatalogFiles(skill: typeof companySkills.$inferSelect, sign
 
 export function skillInstallationMaintenance(db: Db, storage?: StorageService) {
   const store = skillPackageStore(db, storage);
-  const content = managedSkillContent(db, db, storage);
+  const content = skillPublisher(db, db, storage);
   const provider = () => (storage ?? getStorageService()).provider;
   function storedContentFiles(skill: typeof companySkills.$inferSelect, saved: CompanySkillVersionFileInventoryEntry[] | null) {
     const kept = saved ?? [];
@@ -211,7 +211,7 @@ export function skillInstallationMaintenance(db: Db, storage?: StorageService) {
             await skillPackageMaintenance(db, storage).migrateVersions({ id: version.id, apply: true, clearLegacy: false, signal: options.signal });
           }
           const candidate = await content.prepare(skill.companyId, files, options.signal);
-          if (!candidate.packageSnapshotId || !await store.verifyDurable(skill.companyId, candidate.packageSnapshotId, options.signal)) {
+          if (!candidate.packageSnapshotId) {
             throw blocked("snapshot_not_durable", "Final snapshot is not independently recoverable from object storage");
           }
           let originVersionId = typeof skill.metadata?.originVersionId === "string" ? skill.metadata.originVersionId : null;

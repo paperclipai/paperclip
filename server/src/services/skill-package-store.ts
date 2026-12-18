@@ -66,12 +66,16 @@ type PackageFillOutcome = { published: true } | { published: false; root: string
 type PackageFill = {
   work: Promise<void>;
   controller: AbortController;
+  startedAt: number;
   subscribers: number;
   stagingWaiters: number;
   published: boolean;
   outcome: Promise<PackageFillOutcome>;
   notifyIdle: () => void;
 };
+function isTimeoutError(error: unknown): boolean {
+  return error instanceof Error && error.name === "TimeoutError";
+}
 const packageFills = new WeakMap<Db, Map<string, PackageFill>>();
 function awaitWithCancellation<T>(
   promise: Promise<T>,
@@ -875,10 +879,18 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     return leaseState === "stopped" || leaseState === "fenced";
   }
   async function prepare(companyId: string, files: CompanySkillVersionFileInventoryEntry[], migrateLegacy = false, cancellation?: AbortSignal, restore?: SkillPackageRestoreRecipe): Promise<string> {
+    return (await preparePackage(companyId, files, migrateLegacy, cancellation, restore)).id;
+  }
+
+  // Share the actual upload's verification with its callers. A pre-existing
+  // receipt does not prove that the archived content is still readable.
+  async function preparePackage(companyId: string, files: CompanySkillVersionFileInventoryEntry[],
+    migrateLegacy = false, cancellation?: AbortSignal, restore?: SkillPackageRestoreRecipe,
+  ): Promise<{ id: string; verifiedManifest?: SkillPackageManifest }> {
     cancellation?.throwIfAborted();
     const manifest = skillPackageManifest(files);
     if (restore && !skillPackageManifestBytes(restore.manifest).equals(skillPackageManifestBytes(manifest))) throw new Error("Restore recipe does not describe these package bytes");
-    const preparedId = await flight(db, `prepare:${companyId}:${manifest.contentHash}`, async () => {
+    const prepared = await flight(db, `prepare:${companyId}:${manifest.contentHash}`, async () => {
       const signal = cancellation ? AbortSignal.any([cancellation, AbortSignal.timeout(180_000)]) : AbortSignal.timeout(180_000);
       const token = randomUUID();
       const prefix = `${companyId}/skill-packages/${token}`;
@@ -918,7 +930,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
           if (restore && !existing.restorable && existing.storage?.manifestSha256 === packageSha256(skillPackageManifestBytes(manifest))) {
             await db.update(snapshots).set({ restore }).where(and(scope(companyId, existing.id), sql`${snapshots.restore} is null`));
           }
-          return existing.id;
+          return { id: existing.id };
         }
         // A stale claim (expired, or whose uploading process is proven dead/fenced/expired)
         // is replaced atomically; the DB trigger retains its exact keys in the deletion outbox.
@@ -979,7 +991,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
               .where(and(scope(companyId, existing.id), sql`${snapshots.upload}->>'token' = ${token}`)).returning({ id: snapshots.id });
           });
           if (!saved) throw conflict("Skill package upload ownership changed");
-          return saved.id;
+          return { id: saved.id, verifiedManifest: manifest };
         } finally {
           await fs.rm(staging, { recursive: true, force: true });
         }
@@ -991,10 +1003,10 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     {
       const [retained] = await db.update(snapshots).set({ maintenanceAt: new Date(Date.now() + 24 * 60 * 60_000),
         ...(!restore ? { storage: sql`jsonb_set(${snapshots.storage}, '{durable}', 'true'::jsonb)` } : {}) })
-        .where(and(scope(companyId, preparedId), sql`${snapshots.storage} is not null`)).returning({ id: snapshots.id });
-      if (!retained) return prepare(companyId, files, true, cancellation, restore);
+        .where(and(scope(companyId, prepared.id), sql`${snapshots.storage} is not null`)).returning({ id: snapshots.id });
+      if (!retained) return preparePackage(companyId, files, true, cancellation, restore);
     }
-    return preparedId;
+    return prepared;
   }
   async function bindRestore(companyId: string, id: string, restore: SkillPackageRestoreRecipe) {
     const manifest = validateSkillPackageManifest(restore.manifest);
@@ -1073,6 +1085,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     cancellation: AbortSignal | undefined,
     readFromDirectory: (root: string, signal: AbortSignal) => Promise<T>,
     allowPublishedRetry = true,
+    allowTimeoutRetry = true,
   ): Promise<T> {
     const directory = skillPackagePaths(row.companyId, row.id).directory;
     const cached = await withPackageIo(
@@ -1103,6 +1116,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       let notifyIdle = () => {};
       const created: PackageFill = {
         controller,
+        startedAt: Date.now(),
         subscribers: 1,
         stagingWaiters: 0,
         published: false,
@@ -1194,6 +1208,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     }
 
     const current = entry;
+    const joinedAt = Date.now();
     current.subscribers++;
     current.stagingWaiters++;
     let subscriberReleased = false;
@@ -1211,15 +1226,41 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     };
 
     try {
-      const outcome = await awaitWithCancellation(current.outcome, cancellation, () => {
-        releaseStagingWaiter();
-        releaseSubscriber();
-        if (current.subscribers === 0 && !current.published) {
-          if (pending!.get(key) === current) pending!.delete(key);
-          current.controller.abort(cancellation!.reason);
-          return current.work.then(() => undefined, () => undefined);
+      let outcome: PackageFillOutcome;
+      try {
+        outcome = await awaitWithCancellation(current.outcome, cancellation, () => {
+          releaseStagingWaiter();
+          releaseSubscriber();
+          if (current.subscribers === 0 && !current.published) {
+            if (pending!.get(key) === current) pending!.delete(key);
+            current.controller.abort(cancellation!.reason);
+            return current.work.then(() => undefined, () => undefined);
+          }
+        });
+      } catch (error) {
+        // A late subscriber that joined an already-running fill near expiry
+        // should get one fresh attempt instead of inheriting the owner's timeout.
+        if (
+          allowTimeoutRetry
+          && !cancellation?.aborted
+          && isTimeoutError(error)
+          && joinedAt > current.startedAt
+          && Date.now() - joinedAt < PACKAGE_IO_DEADLINE_MS
+        ) {
+          releaseStagingWaiter();
+          releaseSubscriber();
+          return readFromPackageOrFallback(
+            row,
+            manifest,
+            allowRecovery,
+            cancellation,
+            readFromDirectory,
+            allowPublishedRetry,
+            false,
+          );
         }
-      });
+        throw error;
+      }
       if (outcome.published) {
         releaseStagingWaiter();
         const publishedRead = await withActiveSkillPackage(
@@ -1387,7 +1428,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     if (row?.packageSnapshotId) return versionInventory(row);
     return row?.files ?? [];
   }
-  return { descriptor, remember, publication, prepare, bindRestore, files, version, prefetch, versionFiles, versionInventory, readVersionFile, withPackage, withIsolatedPackage, verifyDurable,
+  return { descriptor, remember, publication, prepare, preparePackage, bindRestore, files, version, prefetch, versionFiles, versionInventory, readVersionFile, withPackage, withIsolatedPackage, verifyDurable,
     recoveryRecipe: async (companyId: string, id: string) => restoreRecipe(await descriptor(companyId, id)),
     manifest: async (companyId: string, id: string, cancellation?: AbortSignal) => manifestFor(await descriptor(companyId, id), cancellation) };
 }

@@ -5,10 +5,10 @@ import {
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { skillExecutionContent } from "./skill-execution-content.js";
 import { notifySkillVersionRetention } from "./skill-version-retention-notifications.js";
-import { managedSkillContent, type SkillContentPublication } from "./managed-skill-content.js";
+import { skillPublisher, type SkillContentPublication } from "../modules/skills/index.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { verifyFileManifest } from "./file-manifest-cache.js";
-import { descriptorColumns, skillPackageStorageEnabled, skillPackageStore, skillVersionFileMap, skillVersionUsesWholePackage, skillVersionMetadataColumns, withSkillPackageReadScope, type StoredSkillVersion } from "./skill-package-store.js";
+import { descriptorColumns, skillPackageStore, skillVersionUsesWholePackage, skillVersionMetadataColumns, withSkillPackageReadScope, type StoredSkillVersion } from "./skill-package-store.js";
 import { skillPackageRuntime } from "./skill-package-runtime.js";
 import type { SkillPackageFileMapping } from "@paperclipai/db";
 import { ensureSkillCacheDirectory, protectedVersions, withSkillVersionCacheLock } from "./skill-version-cache.js";
@@ -47,7 +47,7 @@ import {
   companySkillTestInputs,
   companySkillTestRunTemplates,
   companySkillTestRuns,
-  companySkillVersions, withDedicatedDbConnection,
+  companySkillVersions,
   companySkills,
   companySkillRepositorySnapshots,
   costEvents,
@@ -3285,7 +3285,8 @@ async function listLastEditorsBySkillId(
 
 export function companySkillService(db: Db, options: { actor?: AuthorizationActor; packageDb?: Db } = {}) {
   const packageDb = options.packageDb ?? db;
-  const managedContent = managedSkillContent(db, packageDb);
+  const publisherFor = (database: DbOrTransaction) => skillPublisher(database as Db, packageDb, undefined, options.actor);
+  const publisher = publisherFor(db);
   const executionContent = skillExecutionContent(db, options);
   const packages = skillPackageStore(packageDb);
   const packageRuntime = skillPackageRuntime(packageDb);
@@ -4715,22 +4716,16 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     if (skill.sourceType === "managed" && !options.database && !options.release) {
       const selectedId = input.sourceVersionId ?? skill.currentVersionId;
       if (!selectedId) throw unprocessable("Managed skill has no committed version.");
-      const { files } = await managedContent.read(companyId, skillId, selectedId);
+      const { files } = await publisher.read(companyId, skillId, selectedId);
       const inventory = options.fileInventory ?? files;
-      const candidate = await managedContent.prepare(companyId, inventory);
       const markdown = inventory.find(file => file.path === "SKILL.md")!.content;
       const parsed = parseFrontmatterMarkdown(markdown);
-      const saved = await managedContent.publish(skill, candidate, {
+      const saved = await publisher.publish(skill, inventory, {
         markdown, name: asString(parsed.frontmatter.name) ?? skill.name,
         description: asString(parsed.frontmatter.description) ?? skill.description,
         fileInventory: serializeFileInventory(inventory), trustLevel: deriveTrustLevel(inventory),
         ...readSkillStoreMetadata(parsed.frontmatter, skill.metadata),
-      }, actor, { ...options.publication, expectedVersionId: input.expectedVersionId, label: input.label,
-        validate: async tx => {
-          await visibility(tx).assertSkill(companyId, skillId);
-          await options.publication?.validate?.(tx);
-        },
-      });
+      }, actor, { ...options.publication, expectedVersionId: input.expectedVersionId, label: input.label });
       return { ...toCompanySkillVersion(saved.version), fileInventory: inventory };
     }
     if (input.sourceVersionId) throw unprocessable("Only Paperclip-managed skills can restore a saved version.");
@@ -4738,87 +4733,20 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       options.fileInventory ?? await collectVersionFileInventory(companyId, skill),
     );
     const previousVersion = options.fileInventory === undefined && skill.currentVersionId ? await readVersionMetadata(companyId, skill.id, skill.currentVersionId) : null;
-    // Shipped release rows retain their existing validation contract. All user
-    // snapshots use the package store; source imports prepare before their transaction.
-    let packageFileMap = options.packageFileMap ?? null;
-    const preparePackage = async (store: ReturnType<typeof skillPackageStore>) => {
-      const id = await store.prepare(companyId, fileInventory);
-      packageFileMap = skillVersionFileMap(fileInventory);
-      return id;
-    };
-    const packageSnapshotId = options.packageSnapshotId ?? (options.release || !skillPackageStorageEnabled() ? null : options.database
-      ? await withDedicatedDbConnection(packageDb, connection => preparePackage(skillPackageStore(connection)))
-      : await preparePackage(packages));
-    if (options.packageSnapshotId) {
-      const metadata = new Map(fileInventory.map(file => [file.path, file]));
-      packageFileMap = (packageFileMap ?? fileInventory.map(file => ({ path: file.path, kind: file.kind, sourcePath: file.path })))
-        .map(file => ({ ...file, encoding: metadata.get(file.path)?.encoding ?? "utf8" }));
-    }
-    const persist = async (tx: DbOrTransaction) => {
-      await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillPackages);
-      await notifySkillVersionRetention(tx, companyId);
-      await tx.execute(sql`
-        select ${companySkills.id}
-        from ${companySkills}
-        where ${companySkills.id} = ${skillId}
-          and ${companySkills.companyId} = ${companyId}
-        for update
-      `);
-      if (options.release) {
-        const [existing] = await tx.select().from(companySkillVersions).where(and(
-          eq(companySkillVersions.companyId, companyId), eq(companySkillVersions.companySkillId, skillId),
-          eq(companySkillVersions.releaseId, options.release.id))).limit(1);
-        if (existing) {
-          assertBundledSkillReleaseInventory(options.release.id, bundledSkillReleaseInventoryHash(fileInventory), existing);
-          return existing;
-        }
-      }
-      // File edits already own the skill lock when a dedicated connection saves
-      // their package. Never hold a package lock while waiting for that skill.
-      if (packageSnapshotId) {
-        const [saved] = await tx.select({ storage: companySkillRepositorySnapshots.storage })
-          .from(companySkillRepositorySnapshots).where(and(eq(companySkillRepositorySnapshots.companyId, companyId),
-            eq(companySkillRepositorySnapshots.id, packageSnapshotId))).for("update");
-        if (!saved?.storage) throw conflict("Skill package changed during publication; retry the operation.");
-      }
-      const [{ nextRevision }] = await tx
-        .select({
-          nextRevision: sql<number>`coalesce(max(${companySkillVersions.revisionNumber}), 0) + 1`,
-        })
-        .from(companySkillVersions)
-        .where(and(eq(companySkillVersions.companyId, companyId), eq(companySkillVersions.companySkillId, skillId)));
-      const row = await tx
-        .insert(companySkillVersions)
-        .values({
-          companyId,
-          companySkillId: skillId,
-          repositorySnapshotId: options.repositorySnapshotId ?? previousVersion?.repositorySnapshotId ?? null,
-          repositorySkillPath: options.repositorySkillPath ?? previousVersion?.repositorySkillPath ?? null,
-          packageSnapshotId,
-          migrationAt: packageSnapshotId || options.release ? null : new Date(),
-          packageFileMap,
-          revisionNumber: Number(nextRevision ?? 1),
-          label: input.label?.trim() || null,
-          releaseId: options.release?.id ?? null,
-          releaseName: options.release?.name ?? null,
-          releasedAt: options.release?.releasedAt ?? null,
-          fileInventory: packageSnapshotId ? [] : fileInventory,
-          authorAgentId: actor?.type === "agent" ? actor.agentId ?? null : null,
-          authorUserId: actor?.type === "user" ? actor.userId ?? null : null,
-        })
-        .returning()
-        .then((rows) => rows[0] ?? null);
-      if (!row) return null;
-      if (options.updateCurrentVersion !== false) {
-        await tx
-          .update(companySkills)
-          .set({ currentVersionId: row.id, updatedAt: new Date() })
-          .where(and(eq(companySkills.id, skillId), eq(companySkills.companyId, companyId)));
-      }
-      return row;
-    };
-    const versionRow = options.database ? await persist(options.database) : await db.transaction(persist);
-    if (!versionRow) throw notFound("Failed to persist skill version");
+    const candidate = await publisher.prepareSnapshot(companyId, fileInventory, options);
+    const content = options.database ? publisherFor(options.database) : publisher;
+    const release = options.release;
+    const { version: versionRow } = await content.publish(skill, candidate, {}, actor, {
+      ...options.publication, label: input.label?.trim() || null,
+      expectedVersionId: input.expectedVersionId === undefined && !options.fileInventory
+        ? skill.currentVersionId : input.expectedVersionId,
+    }, {
+      repositorySnapshotId: options.repositorySnapshotId ?? previousVersion?.repositorySnapshotId,
+      repositorySkillPath: options.repositorySkillPath ?? previousVersion?.repositorySkillPath,
+      updateCurrentVersion: options.updateCurrentVersion,
+      release: release && { ...release, check: existing =>
+        assertBundledSkillReleaseInventory(release.id, bundledSkillReleaseInventoryHash(fileInventory), existing) },
+    });
     invalidateCompanySkillInventoryFreshness(db, companyId);
     return toCompanySkillVersion({ ...versionRow, fileInventory });
   }
@@ -5131,17 +5059,15 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       const newSlug = normalizeSkillSlug(input.slug ?? null) ?? normalizeSkillSlug(newName);
       if (!newName || !newSlug) throw unprocessable("Skill name must contain at least one letter or number.");
       const newKey = `company/${companyId}/${newSlug}`;
-      const { files } = await managedContent.read(companyId, skillId, base.currentVersionId);
+      const { files } = await publisher.read(companyId, skillId, base.currentVersionId);
       const markdown = rewriteFrontmatterName(files.find(file => file.path === "SKILL.md")!.content, newName);
-      const candidate = await managedContent.prepare(companyId,
-        files.map(file => file.path === "SKILL.md" ? { ...file, content: markdown } : file));
+      const inventory = files.map(file => file.path === "SKILL.md" ? { ...file, content: markdown } : file);
       const references = await listReferenceTargets(companyId);
       const reassignments: CompanySkillForkReassignment[] = [];
-      const saved = await managedContent.publish(base, candidate, {
+      const saved = await publisher.publish(base, inventory, {
         name: newName, slug: newSlug, key: newKey, markdown,
       }, null, { ...publication, expectedVersionId: input.expectedVersionId, reuseCurrentVersion: true,
         validate: async tx => {
-          await visibility(tx).assertSkill(companyId, skillId);
           await publication.validate?.(tx);
           const [collision] = await tx.select({ id: companySkills.id, slug: companySkills.slug }).from(companySkills).where(and(
             eq(companySkills.companyId, companyId), or(eq(companySkills.slug, newSlug), eq(companySkills.key, newKey)), ne(companySkills.id, skillId)));
@@ -5597,7 +5523,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       : files.find(file => file.path === "SKILL.md")?.content ?? fallbackMarkdown;
     const inventory = [...files.filter(file => file.path !== "SKILL.md"),
       { path: "SKILL.md", kind: "skill" as const, content: markdown }];
-    const candidate = await managedContent.prepare(companyId, inventory);
     const parsed = parseFrontmatterMarkdown(markdown);
     const store = readSkillStoreMetadata(parsed.frontmatter, forkSource?.metadata ?? null);
     const values: typeof companySkills.$inferInsert = {
@@ -5620,7 +5545,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         forkedByUserId: actor?.type === "user" ? actor.userId ?? null : null,
       } : {}) },
     };
-    const result = await managedContent.create(values, candidate, actor, {
+    const result = await publisher.create(values, inventory, actor, {
       ...publication, label: publication.label ?? "Initial version",
       validate: async tx => {
         await publication.validate?.(tx);
@@ -5712,24 +5637,19 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       if (format.encoding === "base64" && bytes.toString("base64") !== content) {
         throw unprocessable("Binary files must use canonical base64 encoding.");
       }
-      const { files } = await managedContent.read(companyId, skillId, base.currentVersionId);
+      const { files } = await publisher.read(companyId, skillId, base.currentVersionId);
       const previous = files.find(file => file.path === normalizedPath);
       const updated = snapshotFile(normalizedPath, classifyInventoryKind(normalizedPath), bytes,
         format.executable ?? previous?.executable ?? false);
       const inventory = [...files.filter(file => file.path !== normalizedPath), updated];
-      const candidate = await managedContent.prepare(companyId, inventory);
       const parsed = normalizedPath === "SKILL.md" ? parseFrontmatterMarkdown(content) : null;
-      const saved = await managedContent.publish(base, candidate, {
+      const saved = await publisher.publish(base, inventory, {
         fileInventory: serializeFileInventory(inventory), trustLevel: deriveTrustLevel(inventory),
         ...(parsed ? { markdown: content, name: asString(parsed.frontmatter.name) ?? base.name,
           description: asString(parsed.frontmatter.description) ?? base.description,
           ...readSkillStoreMetadata(parsed.frontmatter, base.metadata) } : {}),
       }, actor, {
         ...format.publication, expectedVersionId: format.expectedVersionId, reuseCurrentVersion: true,
-        validate: async tx => {
-          await visibility(tx).assertSkill(companyId, skillId);
-          await format.publication?.validate?.(tx);
-        },
         afterPublish: async (tx, skill, version) => {
           await format.publication?.afterPublish?.(tx, skill, version);
           await format.afterUpdate?.(version.id);
@@ -5827,22 +5747,17 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       }
       const normalizedPath = normalizePortablePath(input.path);
       if (!normalizedPath) throw unprocessable("Skill file path is required.");
-      const { files } = await managedContent.read(companyId, skillId, base.currentVersionId);
+      const { files } = await publisher.read(companyId, skillId, base.currentVersionId);
       const matches = (file: CompanySkillVersionFileInventoryEntry) => input.target === "folder"
         ? file.path.startsWith(`${normalizedPath}/`) : file.path === normalizedPath;
       const deletedPaths = files.filter(matches).map(file => file.path);
       if (!deletedPaths.length) throw notFound(input.target === "folder" ? "Skill folder not found" : "Skill file not found");
       if (deletedPaths.includes("SKILL.md")) throw unprocessable("SKILL.md cannot be deleted.");
       const inventory = files.filter(file => !matches(file));
-      const candidate = await managedContent.prepare(companyId, inventory);
-      const saved = await managedContent.publish(base, candidate, {
+      const saved = await publisher.publish(base, inventory, {
         fileInventory: serializeFileInventory(inventory), trustLevel: deriveTrustLevel(inventory),
       }, actor, { ...publication, expectedVersionId: input.expectedVersionId,
         label: `Deleted ${normalizedPath}${input.target === "folder" ? "/" : ""}`,
-        validate: async tx => {
-          await visibility(tx).assertSkill(companyId, skillId);
-          await publication.validate?.(tx);
-        },
       });
       invalidateCompanySkillInventoryFreshness(db, companyId);
       return { skillId, path: normalizedPath, target: input.target, deletedPaths, versionId: saved.version.id };
@@ -6021,24 +5936,19 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const originVersionId = asString(metadata.originVersionId);
     if (originVersionId) {
       if (metadata.userModifiedAt && !options.force) throw unprocessable("Skill reset would discard saved modifications; rerun with --force after confirming reset.");
-      const { files } = await managedContent.read(companyId, skillId, originVersionId);
-      const candidate = await managedContent.prepare(companyId, files);
+      const { files } = await publisher.read(companyId, skillId, originVersionId);
       const markdown = files.find(file => file.path === "SKILL.md")!.content;
       const parsed = parseFrontmatterMarkdown(markdown);
       const audit = await executionContent.withVersion({ companyId, skillId, versionId: originVersionId }, sourceLocator =>
         auditInstalledSkillBytes({ ...skill, sourceType: "local_path", sourceLocator, fileInventory: files.map(({ path, kind }) => ({ path, kind })) }));
       if (audit.verdict === "fail") throw unprocessable("Catalog reset is blocked by hard-stop audit findings.", { audit });
-      const saved = await managedContent.publish(skill, candidate, {
+      const saved = await publisher.publish(skill, files, {
         markdown, name: asString(parsed.frontmatter.name) ?? skill.name,
         description: asString(parsed.frontmatter.description) ?? skill.description,
         fileInventory: serializeFileInventory(files), trustLevel: deriveTrustLevel(files),
         metadata: { ...metadata, userModifiedAt: null, updateHoldReason: null, installedHash: audit.installedHash,
           auditVerdict: audit.verdict, auditCodes: audit.codes, auditScannedAt: audit.scannedAt, auditScanVersion: audit.scanVersion },
-      }, { type: "system" }, { ...publication, expectedVersionId: options.expectedVersionId, label: "Reset to installed catalog origin",
-        validate: async tx => {
-          await visibility(tx).assertSkill(companyId, skill.id);
-          await publication.validate?.(tx);
-        } });
+      }, { type: "system" }, { ...publication, expectedVersionId: options.expectedVersionId, label: "Reset to installed catalog origin" });
       invalidateCompanySkillInventoryFreshness(db, companyId);
       return toCompanySkill(saved.skill);
     }
@@ -6622,30 +6532,13 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     };
   }
 
-  async function materializeCatalogManifestSkillFiles(
-    companyId: string,
-    catalogSkill: CatalogSkill,
-    slug: string,
-  ) {
-    const catalogRoot = path.resolve(resolveManagedSkillsRoot(companyId), "__catalog__");
-    const skillDir = path.resolve(catalogRoot, buildSkillRuntimeName(catalogSkill.key, slug));
-    const replacement = await createDirectoryReplacement(skillDir);
-    try {
-      for (const entry of catalogSkill.files) {
-        const targetPath = path.resolve(replacement.stagingDir, entry.path);
-        if (targetPath !== replacement.stagingDir && !targetPath.startsWith(`${replacement.stagingDir}${path.sep}`)) {
-          throw unprocessable(`Catalog file path is invalid: ${entry.path}`);
-        }
-        await fs.mkdir(path.dirname(targetPath), { recursive: true });
-        await copyCatalogSkillFile(catalogSkill.id, entry.path, targetPath);
-      }
-      await replacement.commit();
-    } catch (error) {
-      await replacement.cleanup();
-      throw error;
+  async function writeCatalogFiles(catalogSkill: CatalogSkill, directory: string) {
+    for (const entry of catalogSkill.files) {
+      assertSkillSnapshotPath(entry.path);
+      const target = path.join(directory, entry.path);
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await copyCatalogSkillFile(catalogSkill.id, entry.path, target);
     }
-
-    return skillDir;
   }
 
   async function materializeCatalogOriginSnapshot(
@@ -6661,14 +6554,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     );
     const replacement = await createDirectoryReplacement(snapshotDir);
     try {
-      for (const entry of catalogSkill.files) {
-        const targetPath = path.resolve(replacement.stagingDir, entry.path);
-        if (targetPath !== replacement.stagingDir && !targetPath.startsWith(`${replacement.stagingDir}${path.sep}`)) {
-          throw unprocessable(`Catalog file path is invalid: ${entry.path}`);
-        }
-        await fs.mkdir(path.dirname(targetPath), { recursive: true });
-        await copyCatalogSkillFile(catalogSkill.id, entry.path, targetPath);
-      }
+      await writeCatalogFiles(catalogSkill, replacement.stagingDir);
       await replacement.commit();
     } catch (error) {
       await replacement.cleanup();
@@ -6838,18 +6724,13 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     let files: CompanySkillVersionFileInventoryEntry[];
     let candidateAudit: Awaited<ReturnType<typeof auditCatalogSkillSnapshot>>;
     try {
-      for (const entry of catalogSkill.files) {
-        assertSkillSnapshotPath(entry.path);
-        const target = path.join(scratch, entry.path);
-        await fs.mkdir(path.dirname(target), { recursive: true });
-        await copyCatalogSkillFile(catalogSkill.id, entry.path, target);
-      }
+      await writeCatalogFiles(catalogSkill, scratch);
       candidateAudit = await auditCatalogSkillSnapshot(companyId, catalogSkill, slug, scratch);
       if (candidateAudit.verdict === "fail") throw unprocessable("Catalog install is blocked by hard-stop audit findings.",
         { updateHoldReason: "audit_hard_stop", audit: candidateAudit });
       files = await collectVersionFileInventoryFromDirectory({ directory: scratch, project: null });
     } finally { await fs.rm(scratch, { recursive: true, force: true }); }
-    const candidate = await managedContent.prepare(companyId, files);
+    const candidate = await publisher.prepare(companyId, files);
     const markdown = files.find(file => file.path === "SKILL.md")!.content;
     const metadata = { ...buildCatalogSkillMetadata(catalogSkill, existingByKey, null),
       originPackageSnapshotId: candidate.packageSnapshotId,
@@ -6895,21 +6776,15 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     };
 
     const requestedPublication = publicationForAction(existingByKey ? "updated" : "created");
-    const publication: SkillContentPublication = { ...requestedPublication, reuseCurrentVersion: true,
-      validate: async tx => {
-        if (existingByKey) await visibility(tx).assertSkill(companyId, existingByKey.id);
-        await requestedPublication.validate?.(tx);
-      },
+    const saved = await publisher.install(existingByKey, candidate, values, {
+      ...requestedPublication,
       afterPublish: async (tx, skill, version) => {
         const metadata = { ...skill.metadata, originVersionId: version.id };
         await tx.update(companySkills).set({ metadata }).where(and(eq(companySkills.companyId, companyId), eq(companySkills.id, skill.id)));
         skill.metadata = metadata;
         await requestedPublication.afterPublish?.(tx, skill, version);
       },
-    };
-    const saved = existingByKey
-      ? await managedContent.publish(existingByKey, candidate, values, { type: "system" }, publication)
-      : await managedContent.create(values, candidate, { type: "system" }, publication);
+    });
     invalidateCompanySkillInventoryFreshness(db, companyId);
     return { action: existingByKey ? "updated" : "created", skill: toCompanySkill(saved.skill), catalogSkill,
       warnings: candidateAudit.findings.map(finding => finding.message) };
@@ -7529,17 +7404,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       const files = options.snapshots?.get(skill.key) ?? (incomingKind === "paperclip_bundled" && skill.sourceLocator
         ? await collectVersionFileInventoryFromDirectory({ directory: normalizeSourceLocatorDirectory(skill.sourceLocator)!, project: null }) : undefined);
       if (files) {
-        const candidate = await managedContent.prepare(companyId, files);
+        const candidate = await publisher.prepare(companyId, files);
         const publish = (database: DbOrTransaction, base: CompanySkill | null) => {
-          const content = database === db ? managedContent : managedSkillContent(database as Db, packageDb);
-          return base
-            ? content.publish(base, candidate, values, { type: "system" }, {
-              ...options.publication, reuseCurrentVersion: true, validate: async tx => {
-                await visibility(tx).assertSkill(companyId, base.id);
-                await options.publication?.validate?.(tx);
-              },
-            })
-            : content.create(values, candidate, { type: "system" }, options.publication);
+          const content = database === db ? publisher : publisherFor(database);
+          return content.install(base, candidate, values, options.publication);
         };
         const saved = !existing && incomingKind === "paperclip_bundled"
           ? await database.transaction(async tx => {
@@ -8477,7 +8345,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     if (!savedPaths.has("SKILL.md") || skill.fileInventory.some(file => !savedPaths.has(savedSkillPath(file.path)))) {
       throw unprocessable(recovery);
     }
-    return { skill, files, candidate: await managedContent.prepare(companyId, files) };
+    return { skill, files, candidate: await publisher.prepare(companyId, files) };
   }
 
   async function makeImportedSkillEditable(
@@ -8485,7 +8353,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     actor: SkillActor, folderId: string | null, database: DbOrTransaction,
   ) {
     const { skill, files, candidate } = prepared;
-    const saved = await managedSkillContent(database as Db, packageDb).publish(skill, candidate, {
+    const saved = await publisherFor(database).publish(skill, candidate, {
       sourceType: "managed", sourceLocator: null, sourceRef: null, folderId,
       markdown: files.find(file => file.path === "SKILL.md")!.content,
       fileInventory: serializeFileInventory(files), trustLevel: deriveTrustLevel(files),
@@ -8494,7 +8362,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         forkedByUserId: actor.type === "user" ? actor.userId ?? null : null,
         forkedByAgentId: actor.type === "agent" ? actor.agentId ?? null : null,
       },
-    }, actor, { label: "Editable copy", validate: tx => visibility(tx).assertSkill(skill.companyId, skill.id) });
+    }, actor, { label: "Editable copy" });
     invalidateCompanySkillInventoryFreshness(db, skill.companyId);
     return saved;
   }

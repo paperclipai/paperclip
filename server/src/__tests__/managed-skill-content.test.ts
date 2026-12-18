@@ -207,6 +207,49 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     }
   }, 180_000);
 
+  it("verifies a new archive once and checks a reused receipt before publishing it again", async () => {
+    const companyId = await company();
+    const service = companySkillService(db);
+    const storage = storageModule.getStorageService();
+    const original = storage.getObject.bind(storage);
+    const read = vi.spyOn(storage, "getObject");
+    try {
+      const skill = await service.createLocalSkill(companyId, { name: "Archive", markdown: "# Fresh" });
+      const archiveReads = () => read.mock.calls.filter(([, key]) => key.endsWith("/files.tar.gz"));
+      expect(archiveReads()).toHaveLength(1);
+      const archiveKey = archiveReads()[0]![1];
+      read.mockImplementation(async (...args) => {
+        if (args[1] === archiveKey) throw new Error("Missing archive");
+        return original(...args);
+      });
+      await expect(service.createLocalSkill(companyId, { name: "Duplicate", markdown: "# Fresh" }))
+        .rejects.toThrow("Missing archive");
+      expect(await service.getByKey(companyId, `company/${companyId}/duplicate`)).toBeNull();
+      expect(await service.getById(companyId, skill.id)).toMatchObject({ currentVersionId: skill.currentVersionId });
+    } finally { read.mockRestore(); }
+  });
+
+  it("checks the base and commits activity atomically for explicit imported versions", async () => {
+    const companyId = await company();
+    const service = companySkillService(db);
+    const [skill] = await db.insert(companySkills).values({ companyId, key: "import", slug: "import",
+      name: "Import", markdown: "# Import", sourceType: "github" }).returning();
+    const options = { skipInventoryRefresh: true, fileInventory: [
+      { path: "SKILL.md", kind: "skill" as const, content: "# Import" },
+    ] };
+    const first = await service.createVersion(companyId, skill!.id, {}, null, options);
+    await expect(service.createVersion(companyId, skill!.id, { expectedVersionId: randomUUID() }, null, options))
+      .rejects.toMatchObject({ status: 409 });
+    await expect(service.createVersion(companyId, skill!.id, {}, null, { ...options,
+      publication: { afterPublish: async () => { throw new Error("failed audit"); } },
+    })).rejects.toThrow("failed audit");
+    expect((await service.getById(companyId, skill!.id))?.currentVersionId).toBe(first.id);
+    const second = await service.createVersion(companyId, skill!.id, { expectedVersionId: first.id, label: "Second" },
+      { type: "user", userId: "author" }, options);
+    expect(second).toMatchObject({ revisionNumber: 2, label: "Second", authorUserId: "author" });
+    expect(second.id).not.toBe(first.id);
+  });
+
   it("forks live linked-local content even when an older saved version exists", async () => {
     const companyId = await company();
     const directory = path.join(root, `linked-${randomUUID()}`);

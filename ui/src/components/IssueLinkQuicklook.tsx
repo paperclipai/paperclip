@@ -19,6 +19,9 @@ import { useFlyoutAppearance } from "@/components/ui/flyout-appearance";
 import { ANALYTICS_MASK_CLASS, redactReplaySecrets, workContentClassForCompany } from "@/lib/analytics/privacy";
 import { useOptionalCompany } from "@/context/CompanyContext";
 import { markdownToPlainText } from "@/lib/markdown-plain-text";
+import { PanelRight } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { TASK_PANEL_PEEK_SHORTCUT, takeTaskPanelPeekClick, useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
 
 /* ------------------------------------------------------------------ */
 /*  Single-flight quicklook store                                      */
@@ -175,11 +178,13 @@ export function IssueQuicklookCard({
   linkTo,
   linkState,
   compact = false,
+  sidePanelAction,
 }: {
   issue: IssueQuicklookIssue;
   linkTo: RouterDom.To;
   linkState?: unknown;
   compact?: boolean;
+  sidePanelAction?: { shown: boolean; onSelect: () => void };
 }) {
   const appearance = useFlyoutAppearance();
   const selectedCompanyId = useOptionalCompany()?.selectedCompanyId;
@@ -237,6 +242,16 @@ export function IssueQuicklookCard({
         )}>
           {description}
         </p>
+      ) : null}
+
+      {sidePanelAction ? (
+        <div data-slot="task-preview-actions" className="flex items-center justify-between gap-3 border-t border-border pt-2">
+          <Button type="button" size="xs" variant="outline" onClick={sidePanelAction.onSelect}>
+            <PanelRight aria-hidden />
+            {sidePanelAction.shown ? "Show in side panel" : "Open in side panel"}
+          </Button>
+          <kbd className="font-sans text-xs text-muted-foreground">{TASK_PANEL_PEEK_SHORTCUT}</kbd>
+        </div>
       ) : null}
     </div>
   );
@@ -388,6 +403,13 @@ export const IssueLinkQuicklook = React.forwardRef<
   });
 
   const detailPath = createIssueDetailPath(issuePathId);
+  const peek = useTaskPanelPeek();
+  const peekRef = data?.identifier ?? issuePrefetch?.identifier ?? issuePathId;
+  const peekTitle = data?.title ?? issuePrefetch?.title ?? null;
+  const peekable = Boolean(peek)
+    && !peek!.currentTaskRefs.includes(issuePathId)
+    && !peek!.currentTaskRefs.includes(peekRef)
+    && !(data && peek!.currentTaskRefs.includes(data.id));
   const prefetchHandlers = useIssueNavigationPrefetch(issuePathId, issuePrefetch);
   const link = (
     <RouterDom.Link
@@ -428,6 +450,7 @@ export const IssueLinkQuicklook = React.forwardRef<
       }}
       onClick={(event) => {
         close();
+        if (peekable && takeTaskPanelPeekClick(event, peek, { taskRef: peekRef, title: peekTitle })) return;
         onClick?.(event);
       }}
       {...props}
@@ -470,7 +493,19 @@ export const IssueLinkQuicklook = React.forwardRef<
         onCloseAutoFocus={(event) => event.preventDefault()}
       >
         {data ? (
-          <IssueQuicklookCard issue={data} linkTo={detailPath} linkState={prefetchedState} compact />
+          <IssueQuicklookCard
+            issue={data}
+            linkTo={detailPath}
+            linkState={prefetchedState}
+            compact
+            sidePanelAction={peek && peekable ? {
+              shown: peek.isOpen(peekRef),
+              onSelect: () => {
+                close();
+                peek.open({ taskRef: peekRef, title: peekTitle });
+              },
+            } : undefined}
+          />
         ) : (
           <div className="space-y-2">
             <div className="h-4 w-24 rounded bg-accent/50" />

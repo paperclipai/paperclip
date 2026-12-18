@@ -705,6 +705,8 @@
   --agent-detail-switch-off: color-mix(in oklab, var(--foreground) 15%, transparent);
   --agent-detail-dot-unsaved: var(--status-task-icon-todo);
   --agent-detail-dot-saved: var(--status-task-icon-done);
+  --task-browse-segment-idle: color-mix(in oklab, var(--foreground) 12%, transparent);
+  --task-browse-segment-active: 38%;
   --motion-primary-crown-pop: 598ms; /* --motion-duration-deliberate slowed by 15% */
   --motion-primary-crown-pop-delay: var(--motion-duration-fast);
   --primary-crown-bubble-size: 7px;
@@ -5386,6 +5388,11 @@ html:has(.design-proposal-theme) [data-slot="card-title"] { color: var(--foregro
   max-width: var(--radix-popover-content-available-width, 100vw);
   padding: var(--task-preview-padding);
 }
+.task-browse-meter-segment { background: var(--task-browse-segment-idle); }
+.task-browse-meter-segment[data-state="active"] {
+  background: color-mix(in oklab, var(--task-browse-segment-color) var(--task-browse-segment-active), transparent);
+}
+.task-browse-meter-segment[data-state="done"] { background: var(--status-task-icon-done); }
 .task-hover-card { display: flex; flex-direction: column; gap: var(--task-preview-gap); }
 .task-hover-card [data-slot="task-preview-meta"],
 .task-hover-card [data-slot="task-preview-identity"] { gap: var(--task-preview-meta-gap); }

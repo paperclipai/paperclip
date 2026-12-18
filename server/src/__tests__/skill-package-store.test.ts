@@ -1552,4 +1552,123 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     expect(trimSignals.length).toBe(SKILL_PACKAGE_CACHE_TRIM_CONCURRENCY);
     expect(trimSignals.every(signal => signal.aborted)).toBe(true);
   });
+
+  it("extracts multi-file archives concurrently without redundant verify reads and still catches post-extract tampering", async () => {
+    const root = await fs.mkdtemp(path.join(home, "extract-fast-"));
+    const archive = path.join(root, "files.tar.gz");
+    const manyFiles = [
+      { path: "SKILL.md", kind: "skill" as const, content: "---\nname: many\n---\nMany files\n" },
+      { path: "bin/run.sh", kind: "script" as const, content: "#!/bin/sh\necho ok\n", executable: true },
+      { path: "empty.txt", kind: "other" as const, content: "" },
+      ...Array.from({ length: 120 }, (_, i) => ({
+        path: `nested/dir-${i % 12}/file-${i}.txt`,
+        kind: "reference" as const,
+        content: `payload-${i}-`.repeat(32),
+      })),
+    ];
+    const manifest = skillPackageManifest(manyFiles);
+    await writeSkillPackageArchive(archive, manyFiles);
+
+    const output = path.join(root, "out");
+    await fs.mkdir(output);
+    await extractSkillPackageArchive(archive, output, manifest);
+
+    const openSpy = vi.spyOn(fs, "open");
+    try {
+      expect(await verifySkillPackageDirectory(output, manifest.files)).toBe(true);
+      expect(openSpy).not.toHaveBeenCalled();
+    } finally {
+      openSpy.mockRestore();
+    }
+    expect((await fs.stat(path.join(output, "bin/run.sh"))).mode & 0o111).toBe(0o111);
+    expect((await fs.stat(path.join(output, "empty.txt"))).size).toBe(0);
+
+    // Tampering with a file changes its ctime/content; verification must fail closed.
+    const tampered = path.join(output, "nested/dir-0/file-0.txt");
+    await fs.chmod(tampered, 0o600);
+    await fs.writeFile(tampered, "tampered-content");
+    await fs.chmod(tampered, 0o444);
+    expect(await verifySkillPackageDirectory(output, manifest.files)).toBe(false);
+  });
+
+  it("retries once when a late-joining cold-fill subscriber inherits an already-expiring timeout", async () => {
+    const f = await fixture();
+    const paths = skillPackagePaths(f.companyId, f.id);
+    await fs.rm(paths.directory, { recursive: true, force: true });
+    const row = await f.store.descriptor(f.companyId, f.id);
+    const archiveKey = row.storage!.archiveKey;
+
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => realTimeout(ms === 180_000 ? 250 : ms));
+
+    const realGetObject = storage.getObject.bind(storage);
+    let archiveAttempts = 0;
+    let firstStarted!: () => void;
+    const firstArchiveRequested = new Promise<void>(resolve => { firstStarted = resolve; });
+    vi.spyOn(storage, "getObject").mockImplementation(async (companyId, key, opts) => {
+      if (key === archiveKey) {
+        archiveAttempts++;
+        if (archiveAttempts === 1) {
+          firstStarted();
+          await new Promise<never>((_resolve, reject) => {
+            opts?.signal?.addEventListener("abort", () => reject(opts.signal!.reason), { once: true });
+          });
+        }
+      }
+      return realGetObject(companyId, key, opts);
+    });
+
+    const ownerRead = f.store.readVersionFile(f.skills[0]!.version, "SKILL.md");
+    await firstArchiveRequested;
+    // Wait briefly so the subscriber joins strictly after the owner started.
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const lateSubscriberRead = f.store.readVersionFile(f.skills[1]!.version, "SKILL.md");
+
+    const [ownerOutcome, subscriberOutcome] = await Promise.allSettled([ownerRead, lateSubscriberRead]);
+    expect(ownerOutcome.status).toBe("rejected");
+    expect((ownerOutcome as PromiseRejectedResult).reason).toMatchObject({ name: "TimeoutError" });
+    expect(subscriberOutcome.status).toBe("fulfilled");
+    expect((subscriberOutcome as PromiseFulfilledResult<{ content: string } | undefined>).value?.content).toBe(
+      files.find(file => file.path === "skills/two/SKILL.md")!.content,
+    );
+    expect(archiveAttempts).toBe(2);
+  });
+
+  it("bounds late-subscriber timeout retries to one fresh attempt when storage keeps timing out", async () => {
+    const f = await fixture();
+    const paths = skillPackagePaths(f.companyId, f.id);
+    await fs.rm(paths.directory, { recursive: true, force: true });
+    const row = await f.store.descriptor(f.companyId, f.id);
+    const archiveKey = row.storage!.archiveKey;
+
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => realTimeout(ms === 180_000 ? 200 : ms));
+
+    const realGetObject = storage.getObject.bind(storage);
+    let archiveAttempts = 0;
+    let firstStarted!: () => void;
+    const firstArchiveRequested = new Promise<void>(resolve => { firstStarted = resolve; });
+    vi.spyOn(storage, "getObject").mockImplementation(async (companyId, key, opts) => {
+      if (key === archiveKey) {
+        archiveAttempts++;
+        if (archiveAttempts === 1) firstStarted();
+        await new Promise<never>((_resolve, reject) => {
+          opts?.signal?.addEventListener("abort", () => reject(opts.signal!.reason), { once: true });
+        });
+      }
+      return realGetObject(companyId, key, opts);
+    });
+
+    const ownerRead = f.store.readVersionFile(f.skills[0]!.version, "SKILL.md");
+    await firstArchiveRequested;
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const lateSubscriberRead = f.store.readVersionFile(f.skills[1]!.version, "SKILL.md");
+
+    const [ownerOutcome, subscriberOutcome] = await Promise.allSettled([ownerRead, lateSubscriberRead]);
+    expect(ownerOutcome.status).toBe("rejected");
+    expect((ownerOutcome as PromiseRejectedResult).reason).toMatchObject({ name: "TimeoutError" });
+    expect(subscriberOutcome.status).toBe("rejected");
+    expect((subscriberOutcome as PromiseRejectedResult).reason).toMatchObject({ name: "TimeoutError" });
+    expect(archiveAttempts).toBe(2);
+  });
 });
