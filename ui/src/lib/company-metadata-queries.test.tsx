@@ -35,10 +35,12 @@ describe("companyLabelsQuery and companyGoalsQuery", () => {
     queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
     });
+    queryClient.mount();
   });
 
   afterEach(() => {
     focusManager.setFocused(undefined);
+    queryClient.unmount();
     queryClient.clear();
   });
 
@@ -63,6 +65,17 @@ describe("companyLabelsQuery and companyGoalsQuery", () => {
       expect(mocks.listLabels).toHaveBeenCalledWith("company-1");
       unsubscribeFirst();
 
+      const controlFetch = vi.fn().mockResolvedValue("ok");
+      const controlObserver = new QueryObserver(queryClient, {
+        queryKey: ["focus-control", "labels"],
+        queryFn: controlFetch,
+        staleTime: 60_000,
+        refetchOnWindowFocus: true,
+      });
+      const unsubscribeControl = controlObserver.subscribe(() => {});
+      await vi.waitFor(() => expect(controlObserver.getCurrentResult().data).toBe("ok"));
+      expect(controlFetch).toHaveBeenCalledTimes(1);
+
       nowMs += 45_000;
       const secondObserver = new QueryObserver(queryClient, companyLabelsQuery("company-1"));
       let secondIds = secondObserver.getCurrentResult().data?.map((label) => label.id);
@@ -75,8 +88,9 @@ describe("companyLabelsQuery and companyGoalsQuery", () => {
       nowMs += 20_000;
       focusManager.setFocused(false);
       focusManager.setFocused(true);
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await vi.waitFor(() => expect(controlFetch).toHaveBeenCalledTimes(2));
       expect(mocks.listLabels).toHaveBeenCalledTimes(1);
+      unsubscribeControl();
       unsubscribeSecond();
 
       mocks.listLabels.mockResolvedValue([
@@ -126,6 +140,17 @@ describe("companyLabelsQuery and companyGoalsQuery", () => {
       expect(mocks.listGoals).toHaveBeenCalledWith("company-1");
       unsubscribeFirst();
 
+      const controlFetch = vi.fn().mockResolvedValue("ok");
+      const controlObserver = new QueryObserver(queryClient, {
+        queryKey: ["focus-control", "goals"],
+        queryFn: controlFetch,
+        staleTime: 60_000,
+        refetchOnWindowFocus: true,
+      });
+      const unsubscribeControl = controlObserver.subscribe(() => {});
+      await vi.waitFor(() => expect(controlObserver.getCurrentResult().data).toBe("ok"));
+      expect(controlFetch).toHaveBeenCalledTimes(1);
+
       nowMs += 45_000;
       const secondObserver = new QueryObserver(queryClient, companyGoalsQuery("company-1"));
       let secondIds = secondObserver.getCurrentResult().data?.map((goal) => goal.id);
@@ -138,8 +163,9 @@ describe("companyLabelsQuery and companyGoalsQuery", () => {
       nowMs += 20_000;
       focusManager.setFocused(false);
       focusManager.setFocused(true);
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await vi.waitFor(() => expect(controlFetch).toHaveBeenCalledTimes(2));
       expect(mocks.listGoals).toHaveBeenCalledTimes(1);
+      unsubscribeControl();
       unsubscribeSecond();
 
       mocks.listGoals.mockResolvedValue([
