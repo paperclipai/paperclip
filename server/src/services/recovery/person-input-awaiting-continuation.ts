@@ -1,6 +1,7 @@
 import { and, eq, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, type Db } from "@paperclipai/db";
 import { cancelledAtDispatch, runOfTask } from "../fresh-continuation-eligibility.js";
+import { preDispatchResourceWaitSql } from "../pre-dispatch-execution-evidence.js";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
 import { undeliveredPersonCommentIds } from "../queued-comment-delivery.js";
 
@@ -12,7 +13,7 @@ export async function personInputAwaitsContinuation(db: Db, input: {
   const [source] = await db.execute<{ id: string; finishedAt: string | null }>(sql`
     select held.id, held.finished_at as "finishedAt" from ${heartbeatRuns} held
     where held.company_id = ${companyId} and ${input.sourceRunId ? sql`held.id = ${input.sourceRunId}::uuid`
-      : sql`${runOfTask("held", issueKey)} and not ${cancelledAtDispatch("held")}`}
+      : sql`${runOfTask("held", issueKey)} and not (${cancelledAtDispatch("held")} or ${preDispatchResourceWaitSql("held")})`}
     order by held.created_at desc, held.id desc limit 1`);
   if (!source) return false;
   const rows = await db.select({ reason: agentWakeupRequests.reason, payload: agentWakeupRequests.payload, requestedAt: agentWakeupRequests.requestedAt,
