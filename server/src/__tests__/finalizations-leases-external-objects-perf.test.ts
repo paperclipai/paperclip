@@ -115,8 +115,8 @@ describe("finalizations, leases, and external_objects scan storm regressions", (
       createdByActorId: "test",
     });
 
-    // Seed 1,500 historical cleanly committed native runs + accepted results + released leases
-    // so PostgreSQL planner has realistic cardinality and chooses partial/narrow indexes.
+    // Seed completed run and delivery history so PostgreSQL can choose the
+    // partial indexes it would use when most work is already settled.
     await db.$client.unsafe(`
       WITH series AS (
         SELECT
@@ -158,6 +158,43 @@ describe("finalizations, leases, and external_objects scan storm regressions", (
             'result', jsonb_build_object('schema', 'paperclip.run_result.v1', 'reportedWorkDisposition', 'completed', 'summary', repeat('x', 400))
           ),
           md5(n::text) || md5(n::text)
+        FROM series
+        RETURNING id
+      ),
+      ins_assessments AS (
+        INSERT INTO work_assessments (
+          id, company_id, issue_id, run_id, result_id, contract_id, trigger_kind,
+          trigger_actor_company_id, prior_issue_status, prior_status_version,
+          policy_version, assessment_json, input_digest
+        )
+        SELECT
+          assessment_id, '${companyId}'::uuid, '${issueId}'::uuid, run_id, result_id,
+          '${contractId}'::uuid, 'run_result', '${companyId}'::uuid, 'in_progress',
+          n, 'v1', '{}'::jsonb, 'hist-assessment-' || n::text
+        FROM series
+        RETURNING id
+      ),
+      ins_decisions AS (
+        INSERT INTO status_decisions (
+          id, company_id, issue_id, run_id, assessment_id, decision_version,
+          policy_version, from_status, to_status, reason_code, decision_json,
+          decision_digest, application_state
+        )
+        SELECT
+          decision_id, '${companyId}'::uuid, '${issueId}'::uuid, run_id, assessment_id,
+          n + 1, 'v1', 'in_progress', 'in_progress', 'completed', '{}'::jsonb,
+          'hist-decision-' || n::text, 'applied'
+        FROM series
+        RETURNING id
+      ),
+      ins_effects AS (
+        INSERT INTO status_decision_effects (
+          company_id, issue_id, decision_id, ordinal, effect_kind, target_type,
+          idempotency_key, payload, delivery_state, delivered_at
+        )
+        SELECT
+          '${companyId}'::uuid, '${issueId}'::uuid, decision_id, 1, 'wake_agent', 'agent',
+          'hist-effect-' || n::text, '{}'::jsonb, 'delivered', now()
         FROM series
         RETURNING id
       ),
@@ -556,7 +593,7 @@ describe("finalizations, leases, and external_objects scan storm regressions", (
     expect(leaseQueries[0]!.query).not.toContain('"metadata"');
   });
 
-  it("nativePendingEffectWork uses partial indexes on status_decision_effects and native_run_finalizations", async () => {
+  it("nativePendingEffectWork uses the partial delivery index with mostly delivered effects", async () => {
     const errors: unknown[] = [];
     const coordinator = createDeliveryWorkCoordinator({
       owner: db,
