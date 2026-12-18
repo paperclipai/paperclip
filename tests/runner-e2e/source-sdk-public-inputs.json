@@ -74,7 +74,7 @@
     "packages/shared/src/analytics-consent.test.ts": "0c69d867d4f108cb57c07b4e71633e058cb7506b",
     "packages/shared/src/analytics-consent.ts": "00c4bfbd24ac3a288a68caae52468dfcd26df3e7",
     "packages/shared/src/announcements.test.ts": "121ed97b560e0dd271fe6602c97e2415ee4e4bf7",
-    "packages/shared/src/announcements.ts": "1405e849eeeeb67239bacc1bbb3903385a5faa6f",
+    "packages/shared/src/announcements.ts": "8ec8264eaed398b72b3b79be3cd9a546b7083eb3",
     "packages/shared/src/antigravity-models.generated.ts": "20530735475863be0cc42a7d19fddf6274a5053a",
     "packages/shared/src/antigravity-models.test.ts": "5830c34a7e6efe1e36f372570eb78e51c6c6bd97",
     "packages/shared/src/antigravity-models.ts": "e8248731f030904ae9d8249cb7e3de37d8a9e795",
