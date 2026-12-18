@@ -7881,6 +7881,7 @@ export function issueService(db: Db) {
     originKind: issues.originKind,
     originId: issues.originId,
     responsibleUserId: issues.responsibleUserId,
+    executionPolicy: issues.executionPolicy,
     executionWorkspaceId: issues.executionWorkspaceId,
     conversationAgentId: issues.conversationAgentId,
     conversationUserId: issues.conversationUserId,

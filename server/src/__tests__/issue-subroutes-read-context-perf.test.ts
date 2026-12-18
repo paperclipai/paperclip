@@ -183,6 +183,16 @@ describeEmbeddedPostgres("GET /api/issues/:id subroutes narrow read-access looku
         originId: "other-user-id",
       })
       .returning();
+    const [privateVisibilityTask] = await ctx.db
+      .insert(issues)
+      .values({
+        companyId: companyA.companyId,
+        title: "Private task owned by another user",
+        visibility: "private",
+        createdByUserId: "other-user-id",
+        responsibleUserId: "other-user-id",
+      })
+      .returning();
     const [lowTrustTask] = await ctx.db
       .insert(issues)
       .values({
@@ -242,6 +252,9 @@ describeEmbeddedPostgres("GET /api/issues/:id subroutes narrow read-access looku
 
       const privateAclRes = await request(boardApp).get(`/api/issues/${otherPersonalTask.id}${subpath}`);
       expect(privateAclRes.status, `private acl ${subpath}`).toBe(404);
+
+      const privateVisibilityRes = await request(boardApp).get(`/api/issues/${privateVisibilityTask.id}${subpath}`);
+      expect(privateVisibilityRes.status, `private visibility ${subpath}`).toBe(404);
     }
 
     const lowTrustAgentApp = createApp(ctx.db, {

@@ -4517,14 +4517,13 @@ export function issueRoutes(
     },
     companyId: string,
     issue?: {
-      id?: string;
       companyId: string;
       projectId?: string | null;
       executionPolicy?: unknown;
     } | null,
   ): Promise<TrustPresetResolution | null> {
     if (!input.agentId) return null;
-    const [agent, run, issuePolicyRow] = await Promise.all([
+    const [agent, run] = await Promise.all([
       agentsSvc.getById(input.agentId),
       input.runId
         ? db
@@ -4540,13 +4539,6 @@ export function issueRoutes(
                 eq(heartbeatRuns.companyId, companyId),
               ),
             )
-            .then((rows) => rows[0] ?? null)
-        : Promise.resolve(null),
-      issue?.id && !("executionPolicy" in issue) && typeof (db as { select?: unknown })?.select === "function"
-        ? db
-            .select({ executionPolicy: issueRows.executionPolicy })
-            .from(issueRows)
-            .where(eq(issueRows.id, issue.id))
             .then((rows) => rows[0] ?? null)
         : Promise.resolve(null),
     ]);
@@ -4572,7 +4564,7 @@ export function issueRoutes(
       issue: issue
         ? {
             companyId: issue.companyId,
-            executionPolicy: issuePolicyRow ? issuePolicyRow.executionPolicy : issue.executionPolicy,
+            executionPolicy: issue.executionPolicy,
           }
         : null,
       run: runExecutionPolicy
@@ -4585,7 +4577,6 @@ export function issueRoutes(
     req: Request,
     companyId: string,
     issue?: {
-      id?: string;
       companyId: string;
       projectId?: string | null;
       executionPolicy?: unknown;
@@ -4673,7 +4664,6 @@ export function issueRoutes(
     res: Response,
     companyId: string,
     issue?: {
-      id?: string;
       companyId: string;
       projectId?: string | null;
       executionPolicy?: unknown;
@@ -8431,13 +8421,19 @@ export function issueRoutes(
     }
   }
 
+  const narrowReadContextGetPatterns: readonly RegExp[] = [
+    /^\/issues\/[^/]+\/(?:comments|work-products|attachments|interactions|feedback-votes|feedback-traces|runner-goal)\/?$/,
+    /^\/issues\/[^/]+\/(?:watchdog|external-objects|external-object-summary|approvals|accepted-plan-decompositions)\/?$/,
+    /^\/issues\/[^/]+\/comments\/[^/]+\/?$/,
+    /^\/issues\/[^/]+\/documents(?:\/[^/]+(?:\/(?:annotations|revisions(?:\/[^/]+)?))?)?\/?$/,
+  ];
+
   async function resolveIssueRouteId(req: Request, rawId: string): Promise<string> {
     const identifier = normalizeIssueReferenceIdentifier(rawId);
     if (identifier) {
       if (
         (
-          (req.method === "GET"
-            && /^\/issues\/[^/]+\/(?:comments(?:\/[^/]+)?|work-products|attachments|interactions|feedback-votes|feedback-traces|runner-goal|watchdog|external-objects|external-object-summary|documents(?:\/[^/]+(?:\/(?:annotations|revisions(?:\/[^/]+)?))?)?|approvals|accepted-plan-decompositions)\/?$/.test(req.path))
+          (req.method === "GET" && narrowReadContextGetPatterns.some((pattern) => pattern.test(req.path)))
           || (req.method === "POST" && /^\/issues\/[^/]+\/read\/?$/.test(req.path))
         )
         && typeof svc.getReadAccessContextById === "function"
