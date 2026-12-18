@@ -5,15 +5,12 @@ import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
 import { prefetchIssueIdBatches } from "@/hooks/useIssueIdBatches";
 import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
-import { collectKnownBootstrapAliases, refKey } from "@/lib/issue-alias-cache";
 import {
-  awaitWithSignal,
+  fetchWithAliasInFlightDedupe,
   captureQuerySessionOwner,
   createAbortError,
   findFreshAliasQueryData,
-  isAbortError,
   isQueryOwnerCurrent,
-  queryOwnerScopeKey,
 } from "@/lib/in-flight-query";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "@/lib/issueChatBootstrapCache";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
@@ -181,31 +178,12 @@ export async function fetchRecentIssueRunWindow(
     );
     if (freshAlias) return freshAlias;
   }
-  const scope = queryOwnerScopeKey(queryClient);
-  const aliases = collectKnownBootstrapAliases(queryClient, issueRef, []);
-  const aliasKeys = [...new Set(aliases.map((alias) => `${scope}:${refKey(alias)}`))];
-  const inFlightMap = getInFlightRecentRunsMap(queryClient);
   const requestOptions = options.signal ? { signal: options.signal } : undefined;
-  let sharedRecent: RunForIssue[] | undefined;
-  if (!state?.isInvalidated) {
-    for (const aliasKey of aliasKeys) {
-      const existing = inFlightMap.get(aliasKey);
-      if (existing) {
-        try {
-          sharedRecent = await awaitWithSignal(existing, options.signal);
-        } catch (error) {
-          if (options.signal?.aborted || !isAbortError(error) || !isQueryOwnerCurrent(queryClient, owner)) throw error;
-        }
-        break;
-      }
-    }
-  }
-  if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
-  let recent: RunForIssue[];
-  if (sharedRecent !== undefined) {
-    recent = sharedRecent;
-  } else {
-    const rawRequest = (async () =>
+  let recent: RunForIssue[] = await fetchWithAliasInFlightDedupe(
+    queryClient,
+    getInFlightRecentRunsMap(queryClient),
+    issueRef,
+    async () =>
       previousWindow
         ? await (requestOptions ? activityApi.recentRunsForIssue(issueRef, requestOptions) : activityApi.recentRunsForIssue(issueRef))
         : await readFromIssueChatBootstrap(
@@ -218,16 +196,9 @@ export async function fetchRecentIssueRunWindow(
                 ? activityApi.recentRunsForIssue(issueRef, readOptions)
                 : activityApi.recentRunsForIssue(issueRef),
             requestOptions,
-          ))().finally(() => {
-      for (const aliasKey of aliasKeys) {
-        if (inFlightMap.get(aliasKey) === rawRequest) inFlightMap.delete(aliasKey);
-      }
-    });
-    for (const aliasKey of aliasKeys) {
-      inFlightMap.set(aliasKey, rawRequest);
-    }
-    recent = await rawRequest;
-  }
+          ),
+    { signal: options.signal, skipJoin: Boolean(state?.isInvalidated) },
+  );
   if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
   let previous = previousWindow?.runs ?? [];
   let previousOmitted = previousWindow?.omittedRecentRuns ?? [];

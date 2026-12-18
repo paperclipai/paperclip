@@ -89,10 +89,7 @@ export function findFreshAliasQueryEntry<T>(
   keyForRef: (ref: string) => readonly unknown[],
   staleTimeMs: number,
   now: number,
-  options?: {
-    extraAliases?: readonly (string | null | undefined)[];
-    getOriginUpdatedAt?: (data: T, dataUpdatedAt: number) => number;
-  },
+  options?: { extraAliases?: readonly (string | null | undefined)[] },
 ): { data: T; updatedAt: number } | undefined {
   const targetKey = refKey(issueRef);
   for (const alias of collectKnownBootstrapAliases(queryClient, issueRef, options?.extraAliases ?? [])) {
@@ -107,11 +104,8 @@ export function findFreshAliasQueryEntry<T>(
     ) {
       continue;
     }
-    const updatedAt = options?.getOriginUpdatedAt
-      ? options.getOriginUpdatedAt(state.data, state.dataUpdatedAt)
-      : state.dataUpdatedAt;
-    if (now - updatedAt < staleTimeMs) {
-      return { data: state.data, updatedAt };
+    if (now - state.dataUpdatedAt < staleTimeMs) {
+      return { data: state.data, updatedAt: state.dataUpdatedAt };
     }
   }
   return undefined;

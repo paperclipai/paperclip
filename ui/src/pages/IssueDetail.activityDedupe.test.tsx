@@ -16,6 +16,7 @@ import { resetIssueChatBootstrapsForTest } from "@/lib/issue-chat-bootstrap";
 import {
   fetchIssueActivity,
   getIssueActivityQueryOptions,
+  invalidateIssueActivity,
   ISSUE_ACTIVITY_STALE_TIME_MS,
 } from "@/lib/issue-detail-activity-query";
 import { __liveUpdatesTestUtils } from "../context/LiveUpdatesProvider";
@@ -410,29 +411,68 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
     expect(ISSUE_ACTIVITY_STALE_TIME_MS).toBe(30_000);
   });
 
-  it("preserves original network fetch timestamp across alias hops past the 30s stale window", async () => {
+  it("keeps alias reuse bounded by the true fetch time across hops and deep-equal refetches", async () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date("2026-08-01T12:00:00.000Z"));
       client.setQueryData(queryKeys.issues.detail(ISSUE_KEY), BASE_ISSUE);
       client.setQueryData(queryKeys.issues.detail(ISSUE_UUID), BASE_ISSUE);
+      const fullActivityRequests = () =>
+        requests.filter((r) => /^GET \/api\/issues\/[^/]+\/activity$/.test(r));
+      const read = async (ref: string) => {
+        await client.fetchQuery(getIssueActivityQueryOptions(client, ref));
+        await vi.advanceTimersByTimeAsync(0);
+      };
+      const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 
+      await read(ISSUE_UUID);
+      expect(fullActivityRequests()).toHaveLength(1);
+      await advance(31_000);
+      await read(ISSUE_KEY);
+      expect(fullActivityRequests()).toHaveLength(2);
+      await advance(29_000);
+      await read(ISSUE_UUID);
+      expect(fullActivityRequests()).toHaveLength(2);
+      expect(client.getQueryState(queryKeys.issues.activity(ISSUE_UUID))?.dataUpdatedAt).toBe(
+        client.getQueryState(queryKeys.issues.activity(ISSUE_KEY))?.dataUpdatedAt,
+      );
+      await advance(2_000);
+      await read(ISSUE_UUID);
+      expect(fullActivityRequests()).toHaveLength(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not refetch an alias after a deep-equal refetch refreshed the origin", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-08-01T12:00:00.000Z"));
+      client.setQueryData(queryKeys.issues.detail(ISSUE_KEY), BASE_ISSUE);
+      client.setQueryData(queryKeys.issues.detail(ISSUE_UUID), BASE_ISSUE);
       const fullActivityRequests = () =>
         requests.filter((r) => /^GET \/api\/issues\/[^/]+\/activity$/.test(r));
 
       await client.fetchQuery(getIssueActivityQueryOptions(client, ISSUE_UUID));
-      expect(fullActivityRequests()).toHaveLength(1);
-
-      vi.advanceTimersByTime(20_000);
-      await client.fetchQuery(getIssueActivityQueryOptions(client, ISSUE_KEY));
-      expect(fullActivityRequests()).toHaveLength(1);
-
-      vi.advanceTimersByTime(20_000);
+      await vi.advanceTimersByTimeAsync(35_000);
       await client.fetchQuery(getIssueActivityQueryOptions(client, ISSUE_UUID));
+      expect(fullActivityRequests()).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await client.fetchQuery(getIssueActivityQueryOptions(client, ISSUE_KEY));
       expect(fullActivityRequests()).toHaveLength(2);
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("invalidates every cache ref so route-ref observers refresh after canonical invalidation", async () => {
+    client.setQueryData(queryKeys.issues.detail(ISSUE_KEY), BASE_ISSUE);
+    client.setQueryData(queryKeys.issues.detail(ISSUE_UUID), BASE_ISSUE);
+    await client.fetchQuery(getIssueActivityQueryOptions(client, ISSUE_KEY));
+    await client.fetchQuery(getIssueActivityQueryOptions(client, ISSUE_UUID));
+    invalidateIssueActivity(client, [ISSUE_KEY, ISSUE_UUID]);
+    expect(client.getQueryState(queryKeys.issues.activity(ISSUE_KEY))?.isInvalidated).toBe(true);
+    expect(client.getQueryState(queryKeys.issues.activity(ISSUE_UUID))?.isInvalidated).toBe(true);
   });
 
   it("fires full activity at most once across panels and caches sub-issue lists until WS invalidation", async () => {

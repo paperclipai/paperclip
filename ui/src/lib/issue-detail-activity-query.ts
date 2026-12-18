@@ -2,6 +2,8 @@ import type { QueryClient } from "@tanstack/react-query";
 import type { ActivityEvent } from "@paperclipai/shared";
 import { activityApi } from "@/api/activity";
 import {
+  captureQuerySessionOwner,
+  isQueryOwnerCurrent,
   fetchWithAliasInFlightDedupe,
   findFreshAliasQueryEntry,
 } from "@/lib/in-flight-query";
@@ -15,7 +17,6 @@ export const ISSUE_ACTIVITY_STALE_TIME_MS = 30_000;
 export const ISSUE_DETAIL_SUBISSUE_STALE_TIME_MS = 30_000;
 
 const inFlightIssueActivity = new WeakMap<QueryClient, Map<string, Promise<ActivityEvent[]>>>();
-const networkFetchedAt = new WeakMap<ActivityEvent[], number>();
 
 function getInFlightIssueActivityMap(queryClient: QueryClient) {
   let map = inFlightIssueActivity.get(queryClient);
@@ -24,10 +25,6 @@ function getInFlightIssueActivityMap(queryClient: QueryClient) {
     inFlightIssueActivity.set(queryClient, map);
   }
   return map;
-}
-
-function getActivityOriginUpdatedAt(data: ActivityEvent[], dataUpdatedAt: number) {
-  return networkFetchedAt.get(data) ?? dataUpdatedAt;
 }
 
 function findFreshAliasIssueActivity(
@@ -42,7 +39,7 @@ function findFreshAliasIssueActivity(
     queryKeys.issues.activity,
     ISSUE_ACTIVITY_STALE_TIME_MS,
     now,
-    { extraAliases, getOriginUpdatedAt: getActivityOriginUpdatedAt },
+    { extraAliases },
   );
 }
 
@@ -70,7 +67,16 @@ export async function fetchIssueActivity(
       Date.now(),
       options?.extraAliases,
     );
-    if (freshAlias) return freshAlias.data;
+    if (freshAlias) {
+      const owner = captureQuerySessionOwner(queryClient);
+      setTimeout(() => {
+        const current = queryClient.getQueryState<ActivityEvent[]>(key);
+        if (isQueryOwnerCurrent(queryClient, owner) && current?.status === "success" && current.fetchStatus === "idle") {
+          queryClient.setQueryData(key, freshAlias.data, { updatedAt: freshAlias.updatedAt });
+        }
+      }, 0);
+      return freshAlias.data;
+    }
   }
 
   const requestOptions = options?.signal ? { signal: options.signal } : undefined;
@@ -79,11 +85,9 @@ export async function fetchIssueActivity(
     getInFlightIssueActivityMap(queryClient),
     issueRef,
     async () => {
-      const fetched = requestOptions
+      return requestOptions
         ? await activityApi.forIssue(issueRef, requestOptions)
         : await activityApi.forIssue(issueRef);
-      networkFetchedAt.set(fetched, Date.now());
-      return fetched;
     },
     {
       signal: options?.signal,
@@ -115,22 +119,38 @@ export function getIssueThreadActivityQueryOptions(
   queryClient: QueryClient,
   issueRef: string,
   historyExpanded: boolean,
+  canonicalRef: string = issueRef,
 ) {
-  const freshAlias = historyExpanded ? getFreshAliasInitialActivity(queryClient, issueRef) : undefined;
+  if (historyExpanded) {
+    return {
+      ...getIssueActivityQueryOptions(queryClient, canonicalRef, issueRef),
+      placeholderData: queryClient.getQueryData<ActivityEvent[]>(recentIssueActivityQueryKey(issueRef)),
+    } as {
+      queryKey: readonly unknown[];
+      queryFn: (ctx: { signal?: AbortSignal }) => Promise<ActivityEvent[]>;
+      staleTime?: number;
+      initialData?: ActivityEvent[];
+      initialDataUpdatedAt?: number;
+      placeholderData?: ActivityEvent[];
+    };
+  }
   return {
-    queryKey: (historyExpanded
-      ? queryKeys.issues.activity(issueRef)
-      : recentIssueActivityQueryKey(issueRef)) as readonly unknown[],
+    queryKey: recentIssueActivityQueryKey(issueRef) as readonly unknown[],
     queryFn: ({ signal }: { signal?: AbortSignal }) =>
-      historyExpanded
-        ? fetchIssueActivity(queryClient, issueRef, { signal })
-        : fetchRecentIssueActivity(queryClient, issueRef, { signal }),
-    staleTime: historyExpanded ? ISSUE_ACTIVITY_STALE_TIME_MS : undefined,
-    ...(freshAlias
-      ? { initialData: freshAlias.data, initialDataUpdatedAt: freshAlias.updatedAt }
-      : {}),
-    placeholderData: historyExpanded
-      ? queryClient.getQueryData<ActivityEvent[]>(recentIssueActivityQueryKey(issueRef))
-      : undefined,
+      fetchRecentIssueActivity(queryClient, issueRef, { signal }),
+    staleTime: undefined as number | undefined,
+    initialData: undefined as ActivityEvent[] | undefined,
+    initialDataUpdatedAt: undefined as number | undefined,
+    placeholderData: undefined as ActivityEvent[] | undefined,
   };
+}
+
+export function invalidateIssueActivity(
+  queryClient: QueryClient,
+  refs: readonly (string | null | undefined)[],
+  options?: { refetchType?: "inactive" },
+) {
+  for (const ref of new Set(refs)) {
+    if (ref) void queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref), ...options });
+  }
 }
