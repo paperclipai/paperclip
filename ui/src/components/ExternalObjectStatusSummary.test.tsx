@@ -58,6 +58,24 @@ describe("ExternalObjectStatusSummary", () => {
     expect(badge?.getAttribute("data-external-tone")).toBe("danger");
   });
 
+  it("shows the unreachable category when a failed refresh raised the tone over a succeeded object", () => {
+    const summary = makeSummary({
+      total: 1,
+      byStatusCategory: { succeeded: 1 },
+      byLiveness: { unreachable: 1 },
+      highestSeverity: "danger",
+      unreachableCount: 1,
+      objects: [{ ...closedMutedObject, statusCategory: "succeeded", statusTone: "success",
+        liveness: "unreachable", isTerminal: false }],
+    });
+    const container = document.createElement("div");
+    container.innerHTML = renderToStaticMarkup(<ExternalObjectStatusSummary summary={summary} />);
+    const badge = container.querySelector("[data-external-status]");
+
+    expect(badge?.getAttribute("data-external-status")).toBe("unreachable");
+    expect(badge?.getAttribute("data-external-tone")).toBe("danger");
+  });
+
   it("ignores unknown and picks the most common known category for the fallback", () => {
     const summary = makeSummary({
       total: 5,

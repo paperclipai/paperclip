@@ -22,9 +22,19 @@ function dominantCategory(summary: ExternalObjectSummary): string {
   // server has already ranked them server-side.
   const match = summary.objects.find((object) => object.statusTone === summary.highestSeverity);
   if (match) return match.statusCategory;
-  // When no listed object carries the summary tone (a liveness problem raised
-  // the tone, or the object list is truncated), fall back to the most common
-  // known category rather than the "unknown" placeholder.
+  // A liveness failure can raise the tone above every object's status
+  // category. Keep that warning visible instead of showing a successful
+  // category for a refresh that failed.
+  if (summary.highestSeverity === "danger") {
+    if (summary.unreachableCount > 0) return "unreachable";
+    if (summary.authRequiredCount > 0) return "auth_required";
+  }
+  if (summary.highestSeverity === "warning" && (summary.byLiveness.rate_limited ?? 0) > 0) {
+    return "rate_limited";
+  }
+  // When no listed object carries the summary tone (the object list is
+  // truncated, or a stale count raised the tone), fall back to the most
+  // common known category rather than the "unknown" placeholder.
   let category = "unknown";
   let count = 0;
   for (const [key, value] of Object.entries(summary.byStatusCategory) as Array<[string, number]>) {
