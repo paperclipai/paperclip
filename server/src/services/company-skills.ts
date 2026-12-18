@@ -3292,7 +3292,10 @@ export async function bundledConnectorMarkdown(name: string) {
 // authoritative inline versions in the creating transaction. The existing
 // package worker promotes them without changing IDs after the commit.
 export async function initializeCompanySkills(tx: DbTransaction, companyId: string) {
-  await companySkillService(tx as unknown as Db).syncBundledSkills(companyId, { creatingCompany: true });
+  // A new-company import can run as an agent of the source company. Scope
+  // this internal publication to the new row without changing the caller.
+  const actor: AuthorizationActor = { type: "board", companyIds: [companyId] };
+  await companySkillService(tx as unknown as Db, { actor }).syncBundledSkills(companyId, { creatingCompany: true });
 }
 
 export function companySkillService(db: Db, options: { actor?: AuthorizationActor; packageDb?: Db } = {}) {

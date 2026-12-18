@@ -781,6 +781,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
 
   it("retains the cache exclusion for legacy operational skills", async () => {
     const f = await seed();
+    await companySkillService(db).syncBundledSkills(f.companyId);
     const input = await configuration(f, { paperclipSkillSync: { desiredSkills: [] } }, {}, "codex_local");
     let release!: () => void;
     let acquired!: () => void;

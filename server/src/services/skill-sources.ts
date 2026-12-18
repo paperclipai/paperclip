@@ -331,11 +331,15 @@ export function skillSourceService(db: Db) {
         const head = await reader(`/repos/${source.fullName}/commits/${encodeURIComponent(ref)}`, options.signal) as { sha: string; commit?: { tree?: { sha?: string } } };
         const rawTreeSha = head.commit?.tree?.sha;
         const treeSha = rawTreeSha && /^[a-f0-9]{40}$/i.test(rawTreeSha) ? rawTreeSha.toLowerCase() : null;
-        const [legacyDependencyFailure] = await db.select({ id: entries.id }).from(entries).where(and(
-          eq(entries.companyId, companyId), eq(entries.sourceId, id),
+        // The commit says nothing about local deletion. Missing installations
+        // and previously unsupported dependencies need normal publication.
+        const [needsRepair] = await db.select({ id: entries.id }).from(entries).leftJoin(companySkills,
+          and(eq(companySkills.id, entries.skillId), eq(companySkills.companyId, entries.companyId)),
+        ).where(and(eq(entries.companyId, companyId), eq(entries.sourceId, id), or(
           sql`${entries.error} like 'This skill depends on files that its imported package cannot provide.%'`,
-        )).limit(1);
-        if (!legacyDependencyFailure && (head.sha === source.lastScanCommit || (treeSha && treeSha === source.lastScanTreeSha))) {
+          and(eq(entries.selection, 'selected'), eq(entries.present, true), isNull(entries.error), isNull(companySkills.currentVersionId)),
+        ))).limit(1);
+        if (!needsRepair && (head.sha === source.lastScanCommit || (treeSha && treeSha === source.lastScanTreeSha))) {
           await auditedTransaction(context, async tx => {
             if (!options.automatic) await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillSourceSync);
             const [locked] = await tx.select().from(sources).where(scope(companyId, id)).for('update');

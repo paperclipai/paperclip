@@ -22,6 +22,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { withSkillActor } from "../services/skill-access.js";
 import { companyService } from "../services/companies.js";
 import { companySkillService } from "../services/company-skills.ts";
 import { removeRuntimeSkillCache } from "../services/runtime-skill-cache.js";
@@ -710,8 +711,13 @@ describeEmbeddedPostgres("companySkillService.list", () => {
   });
 
   it("publishes before the first assignment, upgrades changed bundles and preserves pins after retirement", async () => {
-    const { id } = await companyService(db).create({ name: "First assignment", issuePrefix: "FIRST" });
     const key = "paperclipai/paperclip/paperclip";
+    const id = await withSkillActor({ type: "agent", companyId: randomUUID(), agentId: randomUUID() }, async () => {
+      const destination = await companyService(db).create({ name: "First assignment", issuePrefix: "FIRST" });
+      expect(await svc.getByKey(destination.id, key)).toBeNull();
+      await expect(svc.syncBundledSkills(destination.id)).rejects.toThrow("Company not found");
+      return destination.id;
+    });
     const first = await svc.listRuntimeSkillEntries(id, { onlyKeys: new Set([key]), snapshotLatest: true });
     expect(first).toHaveLength(1);
     const installed = (await svc.getByKey(id, key))!;

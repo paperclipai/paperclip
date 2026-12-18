@@ -66,10 +66,16 @@ describe.skipIf(!support.supported)('skill source persistence', () => {
     expect((await sync.refreshSource(id, created.source.id, setup)).unchanged).toBe(1);
     expect(read.mock.calls.map(([request]) => request)).toContain(`/repos/acme/skills/commits/${sha}`);
     expect(read.openSnapshot).not.toHaveBeenCalled();
+    await db.delete(companySkills).where(eq(companySkills.id, created.imported[0]!.id));
+    const repaired = await sync.refreshSource(id, created.source.id, setup);
+    expect(read.openSnapshot).toHaveBeenCalledOnce();
+    expect(repaired.imported).toHaveLength(1);
+    expect(repaired.imported[0]!.currentVersionId).toBeTruthy();
+    expect(repaired.source.entries[0]!.skillId).toBe(repaired.imported[0]!.id);
     await db.update(companySkillSources).set({ lastSuccessAt: new Date(0) }).where(eq(companySkillSources.id, created.source.id));
     read.mockRejectedValue(unprocessable('Repository access revoked'));
     await expect(sync.refreshSource(id, created.source.id, setup)).rejects.toThrow(/access revoked/);
-    const skill = created.imported[0]!;
+    const skill = repaired.imported[0]!;
     const skills = companySkillService(db);
     expect((await skills.listRuntimeSkillEntries(id, { onlyKeys: new Set([skill.key]), snapshotLatest: true })))
       .toMatchObject([{ key: skill.key, versionId: skill.currentVersionId }]);
