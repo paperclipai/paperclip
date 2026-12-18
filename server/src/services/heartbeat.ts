@@ -2516,7 +2516,7 @@ export function heartbeatService(
           checkedOutIssue = await timePreparation("issue_checkout", async () => {
             // A confirmation accepted or rejected on a reviewed task returns
             // the task to its creator as todo; it starts here too. The rows
-            // confirm a run asked for it and the task had already started.
+            // confirm a run asked for it on a task assigned to that agent.
             const returnsConfirmationToTodo = issueStatus === "todo" &&
               isReturnedConfirmationContinuationWakeContext(context) &&
               await isReturnedConfirmationContinuation(db, { companyId: agent.companyId, issueId,
