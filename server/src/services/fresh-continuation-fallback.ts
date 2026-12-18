@@ -857,10 +857,47 @@ export async function expediteFreshContinuationChecks(tx: Db, input: { companyId
     sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint > ${now.getTime()}`));
 }
 
+export async function rearmLimitReachedFreshContinuationChecks(
+  tx: Db,
+  input: { companyId: string; issueId: string },
+  now = new Date(),
+) {
+  await tx.update(issueRecoveryActions).set({
+    evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{freshContinuationCheck,nextCheckAt}', to_jsonb(${now.getTime()}::bigint))`,
+  }).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId),
+    eq(issueRecoveryActions.sourceIssueId, input.issueId),
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' = ${FRESH_CONTINUATION_LIMIT_REACHED_REASON}`,
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}' is null`,
+  ));
+  await tx.update(issueRecoveryActions).set({
+    status: "resolved",
+    outcome: "restored",
+    resolvedAt: now,
+    updatedAt: now,
+    resolutionNote: "resumed_after_human_input",
+  }).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId),
+    eq(issueRecoveryActions.sourceIssueId, input.issueId),
+    eq(issueRecoveryActions.cause, FRESH_CONTINUATION_LIMIT_REACHED_REASON),
+    inArray(issueRecoveryActions.status, ["active", "escalated"]),
+  ));
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
+}
+
 /** Not yet checked, or due for another check. */
 export function freshContinuationCheckDue(now: Date) {
   return sql`(${issueRecoveryActions.evidence}->${FRESH_CONTINUATION_CHECK_KEY} is null
-    or coalesce((${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint, 9223372036854775807) <= ${now.getTime()})`;
+    or coalesce((${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint, 9223372036854775807) <= ${now.getTime()}
+    or (${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' = ${FRESH_CONTINUATION_LIMIT_REACHED_REASON}
+      and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}' is null
+      and (exists (select 1 from ${agentWakeupRequests} w where w.company_id = ${issueRecoveryActions.companyId}
+          and w.requested_by_actor_type = 'user' and w.status <> 'cancelled'
+          and w.payload->>'issueId' = ${issueRecoveryActions.sourceIssueId}::text
+          and extract(epoch from w.requested_at) * 1000 > coalesce((${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,checkedAt}')::bigint, 0))
+        or exists (select 1 from ${issueComments} c where c.company_id = ${issueRecoveryActions.companyId}
+          and c.issue_id = ${issueRecoveryActions.sourceIssueId} and c.author_type = 'user' and c.deleted_at is null
+          and extract(epoch from greatest(c.created_at, c.updated_at)) * 1000 > coalesce((${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,checkedAt}')::bigint, 0)))))`;
 }
 
 /**
