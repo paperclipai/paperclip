@@ -3515,7 +3515,7 @@ const GENERIC_TERMINAL_SESSION_FAILURE_TITLE_RE =
 const PROVIDER_OUTPUT_ERROR_LINE_RE = /^(?:API Error:\s*\S|Compacting failed\b)/i;
 const ACPX_CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE = "context_window_exhausted" as const;
 const ACPX_TRANSIENT_COMPACTION_ABORT_RE =
-  /\b(?:aborted|cancel(?:led|ed)|interrupted|connection|network|timeout|econnreset)\b/i;
+  /\b(?:aborted|cancel(?:led|ed)|interrupted|connection|network|timeout|econnreset|overloaded|rate[- ]?limit|too many requests|429|502|503|504|529|service unavailable|temporarily unavailable|try again)\b/i;
 const ACPX_CONTEXT_WINDOW_EXHAUSTED_RE =
   /(?:\bprompt is too long\b|\binput is too long\b|\bcontext[_\s-]?length[_\s-]?exceeded\b|\bmaximum context length\b|\bcontext window(?: is)? (?:full|exceeded)\b|\bcompacting failed\b[^\n]*(?:too long|context|token|limit)|\bconversation(?: is)? too long\b)/i;
 
@@ -6293,6 +6293,8 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       attemptResult.errorCode === ACPX_CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE &&
       attemptResult.clearSession &&
       attemptedResumeWithNoTools &&
+      runtimeStopConfirmed &&
+      !lossDeadlineTripped &&
       !ctx.signal?.aborted &&
       ctx.context?.paperclipContextExhaustedFreshRetry !== true
     ) {

@@ -28,7 +28,8 @@ export interface ClaudeCompactionLoopTrip {
   message: string;
 }
 
-const TRANSIENT_COMPACTION_ABORT_RE = /\b(?:aborted|cancel(?:led|ed)|interrupted|connection|network|timeout|econnreset)\b/i;
+const TRANSIENT_COMPACTION_ABORT_RE =
+  /\b(?:aborted|cancel(?:led|ed)|interrupted|connection|network|timeout|econnreset|overloaded|rate[- ]?limit|too many requests|429|502|503|504|529|service unavailable|temporarily unavailable|try again)\b/i;
 const CONTEXT_WINDOW_EXHAUSTED_RE =
   /(?:\bprompt is too long\b|\binput is too long\b|\bcontext[_\s-]?length[_\s-]?exceeded\b|\bmaximum context length\b|\bcontext window(?: is)? (?:full|exceeded)\b|\bcompacting failed\b[^\n]*(?:too long|context|token|limit)|\bconversation(?: is)? too long\b)/i;
 

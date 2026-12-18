@@ -10205,4 +10205,65 @@ describe("ACPX issue #26122 regressions", () => {
     expect(resumed.exitCode).toBe(0);
     expect(resumed.sessionId).toBe("fresh-session-2");
   });
+
+  it("does not start a fresh-session retry if stopping the previous provider failed", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    let turnCount = 0;
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({
+        ...buildRuntime(),
+        ensureSession: vi.fn(async (input: { sessionKey: string; resumeSessionId?: string }) => ({
+          sessionKey: input.sessionKey,
+          backendSessionId: input.resumeSessionId ?? "old-session-1",
+          agentSessionId: input.resumeSessionId ?? "old-session-1",
+          runtimeSessionName: input.sessionKey,
+        })),
+        close: vi.fn(async () => {
+          if (turnCount >= 2) throw new Error("provider close failed");
+        }),
+        startTurn: () => {
+          turnCount += 1;
+          if (turnCount === 1) {
+            return {
+              events: (async function* () {
+                yield { type: "text_delta", text: "Initial turn done.", messageId: "m1", tag: "agent_message_chunk" };
+              })(),
+              cancel: async () => {},
+              result: Promise.resolve({ status: "completed", stopReason: "end_turn" }),
+            };
+          }
+          return {
+            events: (async function* () {
+              yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+              yield { type: "text_delta", text: "\n\nCompacting completed.", tag: "agent_message_chunk" };
+              yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+            })(),
+            cancel: async () => {},
+            closeStream: async () => {},
+            result: Promise.resolve({ status: "cancelled", stopReason: "cancelled" }),
+          };
+        },
+      }) as never,
+    });
+
+    const baseCtx = {
+      agent: { id: "agent-1", companyId: "company-1" },
+      config: { agent: "claude", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    };
+    const established = await execute({ ...baseCtx, runId: "claude-establish-unstopped", runtime: {} } as never);
+    const resumed = await execute({
+      ...baseCtx,
+      runId: "claude-unstopped-no-retry",
+      runtime: { sessionId: established.sessionId, sessionParams: established.sessionParams },
+    } as never);
+
+    expect(turnCount).toBe(2);
+    expect(resumed.errorCode).toBe("context_window_exhausted");
+    expect(resumed.clearSession).toBe(true);
+  });
 });

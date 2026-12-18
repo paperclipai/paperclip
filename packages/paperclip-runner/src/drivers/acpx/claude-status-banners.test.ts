@@ -88,6 +88,19 @@ describe("createClaudeCompactionLoopGuard", () => {
     expect(guard.observeBanner(completed)).toBeNull();
     expect(guard.tripped).toBeNull();
   });
+
+  it.each([
+    "\n\nCompacting failed: API Error: 529 Overloaded",
+    "\n\nCompacting failed: 429 Too Many Requests",
+    "\n\nCompacting failed: rate limit exceeded",
+  ])("treats transient provider compaction failure as non-exhausting: %s", (raw) => {
+    const transient = classifyClaudeStatusBanner(raw, null)!;
+    const guard = createClaudeCompactionLoopGuard();
+    expect(guard.observeBanner(running)).toBeNull();
+    expect(guard.observeBanner(transient)).toBeNull();
+    expect(guard.observeBanner(running)).toBeNull();
+    expect(guard.tripped).toBeNull();
+  });
 });
 
 describe("isClaudeContextWindowExhaustedText", () => {

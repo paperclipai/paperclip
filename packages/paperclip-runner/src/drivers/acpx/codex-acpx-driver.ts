@@ -999,6 +999,7 @@ class CodexAcpxSession implements HarnessSession {
     this.#copilotToolEvidence = toolEvidence && "captureSemanticReceipt" in toolEvidence ? toolEvidence as CopilotToolEvidence : undefined;
     let turn: AcpxRuntimeTurn;
     const usageBefore = await readUsageStatus(this.#host);
+    const sessionFailure: { value?: { title?: string; details?: string } } = {};
     try {
       this.#assertOpen();
       if (this.#activeTurnId !== turnId) throw new HarnessStaleTurnError(turnId);
@@ -1008,6 +1009,7 @@ class CodexAcpxSession implements HarnessSession {
         onExtensionRequest: extensions.onExtensionRequest,
         onExtensionNotification: extensions.onExtensionNotification,
         onPlanProposal: (proposal) => this.#recordPlanProposal(turnId, proposal),
+        onTerminalSessionFailure: (failure) => { sessionFailure.value = failure; },
         onPermissionRequest: (request, context) =>
           this.#handlePermission(turnId, request, context, toolEvidence),
         onElicitation: (request, context) =>
@@ -1022,7 +1024,7 @@ class CodexAcpxSession implements HarnessSession {
       );
       throw error;
     }
-    const pump = this.#pumpTurn(turnId, turn, extensions.drain, usageBefore, activity, toolEvidence);
+    const pump = this.#pumpTurn(turnId, turn, extensions.drain, usageBefore, activity, toolEvidence, sessionFailure);
     this.#activePump = pump;
     void pump
       .finally(() => {
@@ -1556,7 +1558,15 @@ class CodexAcpxSession implements HarnessSession {
       .catch(() => undefined);
   }
 
-  async #pumpTurn(turnId: string, turn: AcpxRuntimeTurn, drainExtensions: () => Promise<void>, usageBefore: unknown, activity: AcpxActivityAdapter, toolEvidence?: AcpxToolEvidence): Promise<void> {
+  async #pumpTurn(
+    turnId: string,
+    turn: AcpxRuntimeTurn,
+    drainExtensions: () => Promise<void>,
+    usageBefore: unknown,
+    activity: AcpxActivityAdapter,
+    toolEvidence?: AcpxToolEvidence,
+    sessionFailure?: { value?: { title?: string; details?: string } },
+  ): Promise<void> {
     this.#compactionGuard = this.#agent === "claude" ? createClaudeCompactionLoopGuard() : null;
     try {
       let index = 0;
@@ -1717,7 +1727,10 @@ class CodexAcpxSession implements HarnessSession {
             ? this.#pendingSemanticTransfer.fingerprint
             : null;
         const failedMessage = safeMessage(result.error.message);
-        const failedCode = this.#agent === "claude" && isClaudeContextWindowExhaustedText(failedMessage)
+        const contextHaystack = [failedMessage, sessionFailure?.value?.title, sessionFailure?.value?.details]
+          .filter((part): part is string => typeof part === "string" && part.length > 0)
+          .join("\n");
+        const failedCode = this.#agent === "claude" && isClaudeContextWindowExhaustedText(contextHaystack)
           ? CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE
           : result.error.code ?? null;
         this.#emit(

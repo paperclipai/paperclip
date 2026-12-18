@@ -1002,8 +1002,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       }
 
       const consumeAccounting = createClaudeStreamParser();
+      let liveSawToolUse = false;
+      let sawLiveStdout = false;
       const accountingLog = createUsageCheckpointLog(onLog, ctx.onUsage, stdout => {
+        sawLiveStdout = true;
         const parsed = consumeAccounting(stdout);
+        if (parsed.sawToolUse) liveSawToolUse = true;
         return { usage: parsed.usage ?? undefined, usageBasis: "per_run", costUsd: parsed.costUsd,
           provider: "anthropic", biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
           billingType, model: Object.keys(parseObject(parsed.resultJson?.modelUsage)).length > 1 ? "mixed" : parsed.model || model,
@@ -1031,7 +1035,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
       const parsedStream = parseClaudeStreamJson(proc.stdout);
       const parsed = parsedStream.resultJson ?? parseJson(proc.stdout);
-      return { proc, parsedStream, parsed };
+      // Local/SSH runners cap returned proc.stdout to ~4 MiB; if live streaming
+      // did not observe the full run and the returned buffer looks truncated,
+      // treat tool history as incomplete so we never replay earlier writes.
+      const stdoutHistoryIncomplete =
+        !sawLiveStdout && (
+          Buffer.byteLength(proc.stdout, "utf8") >= 3_500_000
+          || proc.stdout.includes("... [output truncated")
+        );
+      const hadToolUseOrIncompleteHistory =
+        liveSawToolUse || parsedStream.sawToolUse || claudeStreamHasToolUse(proc.stdout) || stdoutHistoryIncomplete;
+      return { proc, parsedStream, parsed, hadToolUseOrIncompleteHistory };
     };
 
     const toAdapterResult = (
@@ -1438,7 +1452,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ? "poisoned"
           : isClaudeImageProcessingError(initial.parsed)
           ? "image"
-          : isClaudeContextWindowExhaustedError(initial.parsed) && !claudeStreamHasToolUse(initial.proc.stdout)
+          : isClaudeContextWindowExhaustedError(initial.parsed) && !initial.hadToolUseOrIncompleteHistory
           ? "context_exhausted"
           : null
         : null;

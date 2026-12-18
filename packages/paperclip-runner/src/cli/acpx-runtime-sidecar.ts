@@ -946,7 +946,7 @@ const planProposalTurns = new Set<string>();
 function observeSidecarCompactionEvent(
   guard: ReturnType<typeof createClaudeCompactionLoopGuard> | null,
   event: AcpRuntimeEvent,
-  activeHost: AcpxRuntimeHost,
+  cancelTurn: (reason: string) => void,
   state: { interrupted: boolean },
 ): void {
   if (!guard) return;
@@ -963,7 +963,7 @@ function observeSidecarCompactionEvent(
       const trip = guard.observeBanner(banner);
       if (trip && !state.interrupted) {
         state.interrupted = true;
-        void activeHost.interruptActiveTurn(trip.code).catch(() => undefined);
+        cancelTurn(trip.code);
       }
     } else if (event.text.trim().length > 0) {
       guard.observeProgress();
@@ -975,6 +975,7 @@ function applySidecarCompactionTerminal(
   terminal: Record<string, unknown>,
   guard: ReturnType<typeof createClaudeCompactionLoopGuard> | null,
   agent: string | undefined,
+  sessionFailure?: AcpxTerminalSessionFailure,
 ): Record<string, unknown> {
   if (guard?.tripped) {
     return {
@@ -988,8 +989,15 @@ function applySidecarCompactionTerminal(
   }
   if (agent === "claude" && terminal.status === "failed") {
     const err = record(terminal.error);
-    const msg = text(err.message);
-    if (msg && isClaudeContextWindowExhaustedText(msg)) {
+    const haystack = [
+      text(err.message),
+      text(record(err.providerFailure).message),
+      sessionFailure?.title,
+      sessionFailure?.details,
+    ]
+      .filter((part): part is string => typeof part === "string" && part.length > 0)
+      .join("\n");
+    if (haystack && isClaudeContextWindowExhaustedText(haystack)) {
       return {
         ...terminal,
         error: { ...err, code: CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE, retryable: false },
@@ -1015,7 +1023,12 @@ async function pumpTurn(
   try {
     const step = createRuntimeEventStep(currentTurnId, toolEvidence);
     for await (const event of runtimeTurn.events) {
-      observeSidecarCompactionEvent(compactionGuard, event, activeHost, compactionState);
+      observeSidecarCompactionEvent(
+        compactionGuard,
+        event,
+        (reason) => { void activeHost.interruptActiveTurn(reason).catch(() => undefined); },
+        compactionState,
+      );
       step.accept(event);
     }
     const result = await runtimeTurn.result;
@@ -1050,7 +1063,7 @@ async function pumpTurn(
       diagnostic("acpx_terminal_usage_unavailable", safeMessage(error));
     }
     terminal = openParams ? acpxTerminalResult(result, openParams.agent, process.env, sessionFailure.value) : boundedSidecarValue(result);
-    terminal = applySidecarCompactionTerminal(terminal, compactionGuard, openParams?.agent);
+    terminal = applySidecarCompactionTerminal(terminal, compactionGuard, openParams?.agent, sessionFailure.value);
   } catch (error) {
     terminal = {
       status: "failed",
@@ -1185,7 +1198,15 @@ async function pumpProviderTurn(currentTurnId: string, cycles: AcpxProviderCycle
     const step = createRuntimeEventStep(currentTurnId);
     let item = await cycles.next();
     for (; item?.type === "event"; item = await cycles.next()) {
-      observeSidecarCompactionEvent(compactionGuard, item.event, activeHost, compactionState);
+      observeSidecarCompactionEvent(
+        compactionGuard,
+        item.event,
+        (reason) => {
+          providerCycles?.cancel();
+          void activeHost.close({ reason }).catch(() => undefined);
+        },
+        compactionState,
+      );
       step.accept(item.event);
     }
     const result = item?.type === "ended" ? item.result

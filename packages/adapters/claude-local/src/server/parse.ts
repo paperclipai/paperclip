@@ -73,6 +73,7 @@ export function createClaudeStreamParser() {
   let model = "";
   let finalResult: Record<string, unknown> | null = null;
   let promptBlockedReason: string | null = null;
+  let sawToolUse = false;
   const assistantTexts: string[] = [];
   const messageUsage = new Map<string, UsageSummary>();
   let anonymousMessage = 0;
@@ -124,6 +125,8 @@ export function createClaudeStreamParser() {
           if (asString(block.type, "") === "text") {
             const text = asString(block.text, "");
             if (text) assistantTexts.push(text);
+          } else if (asString(block.type, "") === "tool_use") {
+            sawToolUse = true;
           }
         }
         continue;
@@ -145,6 +148,7 @@ export function createClaudeStreamParser() {
         summary: assistantTexts.join("\n\n").trim(),
         resultJson: null as Record<string, unknown> | null,
         promptBlockedReason,
+        sawToolUse,
       };
     }
 
@@ -170,6 +174,7 @@ export function createClaudeStreamParser() {
       summary,
       resultJson: finalResult,
       promptBlockedReason,
+      sawToolUse,
     };
   };
 }
