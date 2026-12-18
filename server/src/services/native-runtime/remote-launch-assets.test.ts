@@ -918,4 +918,37 @@ fs.mkdirSync = function (p, ...rest) {
     expect((diskFullError as NodeJS.ErrnoException).code).toBe("ENOSPC");
     expect((diskFullError as Error).message).toContain("no space left on device");
   });
+
+  it("skips redundant install -d -m 0700 on codex-home after clearRemoteCodexSkills already validated it", async () => {
+    const f = await filesystemFixture();
+    f.input.runner.allowConcurrentSyncOperations = true;
+    const executeSpy = vi.spyOn(f.input.runner, "execute");
+    await stageRemoteLaunchAssets(f.input);
+    const installDirCalls = executeSpy.mock.calls.filter(
+      ([req]) => req.command === "sh" && req.args?.some(arg => arg.includes("install -d -m 0700")),
+    );
+    expect(installDirCalls).toHaveLength(0);
+  });
+
+  it("stages auth.json and config.toml concurrently when allowConcurrentSyncOperations is true", async () => {
+    const f = fixture({ concurrent: true });
+    let arrived = 0;
+    let releasePair!: () => void;
+    const barrier = new Promise<void>(resolve => { releasePair = resolve; });
+    f.stageFile.mockImplementation(async (asset) => {
+      if (asset.targetPath.endsWith("/auth.json") || asset.targetPath.endsWith("/config.toml")) {
+        arrived += 1;
+        if (arrived === 2) releasePair();
+        await Promise.race([
+          barrier,
+          new Promise<never>((_resolve, reject) =>
+            setTimeout(() => reject(new Error("expected auth.json and config.toml to stage concurrently")), 1_000),
+          ),
+        ]);
+      }
+      f.calls.push(`file:${asset.targetPath}`);
+    });
+    await stageRemoteLaunchAssets(f.input);
+    expect(arrived).toBe(2);
+  });
 });

@@ -158,19 +158,21 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
       const effectiveTrace = attachmentContext?.trace ?? input.trace;
       const effectiveOnLog = attachmentContext?.onLog ?? input.onLog;
       const effectiveCheckpoint = attachmentContext?.checkpoint ?? input.checkpoint;
-      await measureNativeRunnerSpan(effectiveTrace, "runner.checkpoint.register", async () => {
-        await input.beforeConnect?.(attachmentIdentity, authority);
-        if (input.controllerPersistence && input.binding.issueId) {
-          await nativeRunnerCheckpointRegistration({ ...input.controllerPersistence,
-            binding: { companyId: input.binding.companyId, issueId: input.binding.issueId, runId: input.binding.runId },
-          })(authority, attachmentIdentity);
-        }
-      }, { parentName: "runner.session.startup" });
-      return measureNativeRunnerSpan(
-        effectiveTrace,
-        "runner.transport.connect",
-        async () => {
-          if (input.target.kind === "local") {
+      const registerCheckpoint = () =>
+        measureNativeRunnerSpan(effectiveTrace, "runner.checkpoint.register", async () => {
+          await input.beforeConnect?.(attachmentIdentity, authority);
+          if (input.controllerPersistence && input.binding.issueId) {
+            await nativeRunnerCheckpointRegistration({ ...input.controllerPersistence,
+              binding: { companyId: input.binding.companyId, issueId: input.binding.issueId, runId: input.binding.runId },
+            })(authority, attachmentIdentity);
+          }
+        }, { parentName: "runner.session.startup" });
+      if (input.target.kind === "local") {
+        await registerCheckpoint();
+        return measureNativeRunnerSpan(
+          effectiveTrace,
+          "runner.transport.connect",
+          async () => {
             const selectedAtMs = Date.now();
             await effectiveTrace?.record({
               name: "runner.transport.selected",
@@ -200,14 +202,26 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
               ...registration,
               startupFailureCode: "runner_local_connect_failed" as const,
             };
-          }
+          },
+        );
+      }
 
-          if (!input.prepareRemote) throw new Error("runner_remote_preparation_unavailable");
-          const requiredMode = resolveRemoteRunnerTransportMode({
+      const requiredMode = input.prepareRemote
+        ? resolveRemoteRunnerTransportMode({
             target: input.target,
             runnerIngressAuthorized: input.runnerIngressAuthorized === true,
             runnerPublicUrl: input.runnerPublicUrl,
-          });
+          })
+        : null;
+      const overlapListenWs = requiredMode === "listen_ws";
+      if (!overlapListenWs) {
+        await registerCheckpoint();
+      }
+      return measureNativeRunnerSpan(
+        effectiveTrace,
+        "runner.transport.connect",
+        async () => {
+          if (!input.prepareRemote || requiredMode === null) throw new Error("runner_remote_preparation_unavailable");
           let transport: PaperclipRunnerTransport;
           if (requiredMode === "dial_wss") {
             transport = await measureNativeRunnerSpan(
@@ -220,6 +234,45 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
               "runner.artifact.prepare",
               () => input.prepareRemote!(requiredMode),
             );
+          } else if (overlapListenWs) {
+            const [checkpointResult, artifactResult, ingressResult] = await Promise.allSettled([
+              registerCheckpoint(),
+              measureNativeRunnerSpan(
+                effectiveTrace,
+                "runner.artifact.prepare",
+                () => input.prepareRemote!(requiredMode),
+              ),
+              measureNativeRunnerSpan(
+                effectiveTrace,
+                "runner.ingress.acquire",
+                () =>
+                  resolvePaperclipRunnerTransport({
+                    target: input.target,
+                    runId: effectiveRunId,
+                    localConnectUrl: "ws://127.0.0.1/unused",
+                    runnerPublicUrl: input.runnerPublicUrl,
+                    runnerCaBundlePath: input.runnerCaBundlePath,
+                    runnerIngressAuthorized: true,
+                    acquireSshRunnerIngress: input.acquireSshRunnerIngress ?? acquireSshRunnerIngress,
+                  }),
+              ),
+            ]);
+            if (checkpointResult.status === "rejected" || artifactResult.status === "rejected") {
+              if (
+                ingressResult.status === "fulfilled" &&
+                (ingressResult.value.mode === "provider_ingress" || ingressResult.value.mode === "ssh_tunnel")
+              ) {
+                await ingressResult.value.ingress.close().catch(() => undefined);
+              }
+              if (checkpointResult.status === "rejected") throw checkpointResult.reason;
+              if (artifactResult.status === "rejected") throw artifactResult.reason;
+            }
+            if (ingressResult.status === "rejected") {
+              const failure = readEnvironmentRunnerIngressFailure(ingressResult.reason);
+              if (failure) throw new NativeRunnerIngressAcquisitionError(failure);
+              throw ingressResult.reason;
+            }
+            transport = ingressResult.value;
           } else {
             await measureNativeRunnerSpan(
               effectiveTrace,

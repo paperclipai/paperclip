@@ -516,31 +516,55 @@ async function retainedSkillDigests(input: LaunchAssetsInput, context: NonNullab
 export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise<void> {
   const measure = async (name: string, operation: () => Promise<void>) =>
     input.trace ? input.trace.measure(name, operation) : operation();
-  const materializeLaunchState = () => measure("harness_state.launch_material", async () => {
-    for (const directory of input.persistenceDirectories) {
-      if (directory.location !== "filesystem") continue;
-      const targetPath = directory.targetPath;
-      if (!targetPath) throw new Error("runner_harness_state_mismatch: bootstrap_target_unavailable");
-      const escapedTarget = targetPath.replaceAll("'", "'\\''");
-      const created = await input.runner.execute({
-        command: "sh",
-        args: ["-c", `umask 077; install -d -m 0700 '${escapedTarget}'`],
-        bypassSession: true,
-        timeoutMs: 10_000,
-      });
-      if (created.exitCode !== 0 || created.timedOut) {
-        throw remoteStagingFailure("runner_remote_directory_staging_failed", created);
+  const allowConcurrent =
+    input.transport === "sandbox" && input.runner.allowConcurrentSyncOperations === true;
+  const materializeLaunchState = (alreadyValidatedDirs?: ReadonlySet<string>) =>
+    measure("harness_state.launch_material", async () => {
+      const filesystemDirs: Array<{ name: string; targetPath: string }> = [];
+      for (const directory of input.persistenceDirectories) {
+        if (directory.location !== "filesystem") continue;
+        if (!directory.targetPath) throw new Error("runner_harness_state_mismatch: bootstrap_target_unavailable");
+        filesystemDirs.push({ name: directory.name, targetPath: directory.targetPath });
       }
-      if (directory.name !== "codex-home") continue;
-      const localDirectory = resolve(input.root, directory.name);
-      for (const name of input.scope === "recovery" ? ["config.toml", "auth.json"] : ["auth.json", "config.toml"]) {
-        const sourcePath = resolve(localDirectory, name);
-        if (input.scope === "recovery" && name === "config.toml" && !existsSync(sourcePath)) throw new Error("runner_remote_codex_recovery_config_missing");
-        if (!existsSync(sourcePath)) continue;
-        await input.stageFile({ sourcePath, targetPath: posix.join(targetPath, name), mode: 0o600 });
+      const dirsToCreate = filesystemDirs
+        .map(dir => dir.targetPath)
+        .filter(targetPath => !alreadyValidatedDirs?.has(targetPath));
+      if (dirsToCreate.length > 0) {
+        const escapedTargets = dirsToCreate.map(path => `'${path.replaceAll("'", "'\\''")}'`).join(" ");
+        const created = await input.runner.execute({
+          command: "sh",
+          args: ["-c", `umask 077; install -d -m 0700 ${escapedTargets}`],
+          bypassSession: true,
+          timeoutMs: 10_000,
+        });
+        if (created.exitCode !== 0 || created.timedOut) {
+          throw remoteStagingFailure("runner_remote_directory_staging_failed", created);
+        }
       }
-    }
-  });
+      const filesToStage: StageAsset[] = [];
+      for (const directory of filesystemDirs) {
+        if (directory.name !== "codex-home") continue;
+        const localDirectory = resolve(input.root, directory.name);
+        for (const name of input.scope === "recovery" ? ["config.toml", "auth.json"] : ["auth.json", "config.toml"]) {
+          const sourcePath = resolve(localDirectory, name);
+          if (input.scope === "recovery" && name === "config.toml" && !existsSync(sourcePath)) {
+            throw new Error("runner_remote_codex_recovery_config_missing");
+          }
+          if (!existsSync(sourcePath)) continue;
+          filesToStage.push({ sourcePath, targetPath: posix.join(directory.targetPath, name), mode: 0o600 });
+        }
+      }
+      if (allowConcurrent && filesToStage.length > 1) {
+        const outcomes = await Promise.allSettled(filesToStage.map(asset => input.stageFile(asset)));
+        for (const outcome of outcomes) {
+          if (outcome.status === "rejected") throw outcome.reason;
+        }
+      } else {
+        for (const asset of filesToStage) {
+          await input.stageFile(asset);
+        }
+      }
+    });
   if (input.scope === "recovery") {
     const home = input.persistenceDirectories.find(directory => directory.name === "codex-home" && directory.location === "filesystem");
     if (!home?.targetPath || !input.isolatedCodexSkills) throw new Error("runner_remote_codex_credentials_path_invalid");
@@ -554,7 +578,7 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
     if (validated.exitCode !== 0 || validated.timedOut) {
       throw remoteCodexCommandFailure("runner_remote_codex_credentials_path_invalid", validated);
     }
-    await materializeLaunchState();
+    await materializeLaunchState(new Set([home.targetPath]));
     const localSkillsPath = resolve(input.root, "codex-home", "skills");
     if (validated.stdout.trim() === "skills_absent") {
       if (!existsSync(localSkillsPath) && input.runtimeContext && input.runtimeContext.source.skills.length > 0) {
@@ -589,8 +613,6 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
     }
     return;
   }
-  const allowConcurrent =
-    input.transport === "sandbox" && input.runner.allowConcurrentSyncOperations === true;
   const stageRuntimeContext = async () => {
     const context = input.runtimeContext;
     if (!context) return;
@@ -601,7 +623,9 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
         mode: 0o555,
       });
       const retained = await retainedSkillDigests(input, context);
-      await runWithConcurrency(context.source.skills, allowConcurrent ? RUNTIME_CONTEXT_STAGE_CONCURRENCY : 1,
+      await runWithConcurrency(
+        context.source.skills,
+        allowConcurrent ? RUNTIME_CONTEXT_STAGE_CONCURRENCY : 1,
         async (skill, index) => {
           if (retained[index] === skill.bundle.digest) return;
           await input.stageDirectory({
@@ -609,7 +633,8 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
             targetPath: context.target.skills[index]!.bundle.rootPath,
             mode: 0o555,
           });
-        });
+        },
+      );
       await input.stageFile({
         sourcePath: resolve(input.root, "runtime-context.json"),
         targetPath: posix.join(context.filesystemRoot, "runtime-context.json"),
@@ -748,11 +773,20 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
       }
     }
   };
+  const stageCaBundle = async () => {
+    if (!input.caBundleMapping) return;
+    const mapping = input.caBundleMapping;
+    await measure("stage.asset.ca_bundle", () => input.stageFile({ ...mapping, mode: 0o600 }));
+  };
   await verifyCodexSkills();
   if (allowConcurrent) {
     const prepareCodexHome = async () => {
-      if (codexSkillsContext) await clearCodexSkills();
-      await materializeLaunchState();
+      if (codexSkillsContext) {
+        await clearCodexSkills();
+        await materializeLaunchState(new Set([codexSkillsContext.targetPath]));
+      } else {
+        await materializeLaunchState();
+      }
     };
     const outcomes = await Promise.allSettled([prepareCodexHome(), stageRuntimeContext()]);
     for (const outcome of outcomes) {
@@ -764,15 +798,14 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
   } else {
     if (codexSkillsContext) {
       await clearCodexSkills();
+      await materializeLaunchState(new Set([codexSkillsContext.targetPath]));
+    } else {
+      await materializeLaunchState();
     }
-    await materializeLaunchState();
     await stageRuntimeContext();
     if (codexSkillsContext) {
       await measure("stage.asset.codex_skills", () => stageCodexSkillsAfterRuntimeContext());
     }
   }
-  if (input.caBundleMapping) {
-    const mapping = input.caBundleMapping;
-    await measure("stage.asset.ca_bundle", () => input.stageFile({ ...mapping, mode: 0o600 }));
-  }
+  await stageCaBundle();
 }

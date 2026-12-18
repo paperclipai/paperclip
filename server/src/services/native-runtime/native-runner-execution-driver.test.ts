@@ -570,3 +570,89 @@ it("survives a mid-run controller restart over SSH by reconnecting to the saved 
   expect(acquireSshRunnerIngress).not.toHaveBeenCalled();
   expect(previousReleaseState).toEqual(previousReleaseSnapshot);
 });
+
+describe("listen_ws launch-preparation overlap", () => {
+  it("overlaps checkpoint registration, artifact preparation, and ingress acquisition concurrently on sandbox listen_ws", async () => {
+    let arrived = 0;
+    let releaseAll!: () => void;
+    const barrier = new Promise<void>(resolve => { releaseAll = resolve; });
+    const arrive = async () => {
+      arrived += 1;
+      if (arrived === 3) releaseAll();
+      await Promise.race([
+        barrier,
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(() => reject(new Error("expected checkpoint, artifact, and ingress to overlap concurrently")), 1_000),
+        ),
+      ]);
+    };
+
+    const ingressEndpoint = endpoint();
+    const driver = createNativeRunnerExecutionDriver({
+      binding,
+      runnerIngressAuthorized: true,
+      processStarted: Promise.resolve(),
+      target: {
+        ...sandbox(),
+        getRunnerIngressEndpoint: async () => {
+          await arrive();
+          return ingressEndpoint;
+        },
+      } as AdapterExecutionTarget,
+      beforeConnect: async () => {
+        await arrive();
+      },
+      prepareRemote: async () => {
+        await arrive();
+      },
+    });
+
+    const registration = await driver.controlPlaneRegistration!(authority);
+    expect(arrived).toBe(3);
+    expect(registration.connection).toMatchObject({ mode: "listen" });
+    await registration.release();
+  });
+
+  it("closes an acquired ingress endpoint and preserves checkpoint > artifact error precedence when an overlapped step fails", async () => {
+    const ingressClose = vi.fn(async () => undefined);
+    const ingressEndpoint = { ...endpoint(), close: ingressClose };
+    const checkpointError = new Error("checkpoint_registration_denied");
+    const artifactError = new Error("artifact_prepare_failed");
+
+    const driverBothFail = createNativeRunnerExecutionDriver({
+      binding,
+      runnerIngressAuthorized: true,
+      processStarted: Promise.resolve(),
+      target: {
+        ...sandbox(),
+        getRunnerIngressEndpoint: async () => ingressEndpoint,
+      } as AdapterExecutionTarget,
+      beforeConnect: async () => {
+        throw checkpointError;
+      },
+      prepareRemote: async () => {
+        throw artifactError;
+      },
+    });
+
+    await expect(driverBothFail.controlPlaneRegistration!(authority)).rejects.toBe(checkpointError);
+    expect(ingressClose).toHaveBeenCalledTimes(1);
+
+    ingressClose.mockClear();
+    const driverArtifactFail = createNativeRunnerExecutionDriver({
+      binding,
+      runnerIngressAuthorized: true,
+      processStarted: Promise.resolve(),
+      target: {
+        ...sandbox(),
+        getRunnerIngressEndpoint: async () => ingressEndpoint,
+      } as AdapterExecutionTarget,
+      prepareRemote: async () => {
+        throw artifactError;
+      },
+    });
+
+    await expect(driverArtifactFail.controlPlaneRegistration!(authority)).rejects.toBe(artifactError);
+    expect(ingressClose).toHaveBeenCalledTimes(1);
+  });
+});
