@@ -172,6 +172,36 @@ describe("git workspace sync", () => {
     expect(failure.cmd).toBe(`git -C ${repo} -c alias.slow=!sleep 2 slow`);
   });
 
+  it("leaves a cancelled command rejection message unchanged", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-git-cancel-message-"));
+    cleanupDirs.push(rootDir);
+    const repo = await createRepo(rootDir);
+    const controller = new AbortController();
+    const pending = runLocalGit(repo, ["-c", "alias.slow=!sleep 2", "slow"], { signal: controller.signal });
+    setTimeout(() => controller.abort(), 50);
+
+    const error = await pending.catch((error: unknown) => error);
+    expect(error).toBeInstanceOf(Error);
+    const failure = error as Error & { name?: string; code?: unknown };
+    expect(failure.name).toBe("AbortError");
+    expect(failure.code).toBe("ABORT_ERR");
+    expect(failure.message.startsWith("Command timed out")).toBe(false);
+  });
+
+  it("leaves an output-limit rejection message unchanged", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-git-output-limit-message-"));
+    cleanupDirs.push(rootDir);
+    const repo = await createRepo(rootDir);
+
+    const error = await runLocalGit(repo, ["-c", "alias.big=!seq 1 2000", "big"], { maxBuffer: 1024 })
+      .catch((error: unknown) => error);
+    expect(error).toBeInstanceOf(Error);
+    const failure = error as Error & { name?: string; code?: unknown };
+    expect(failure.code).toBe("ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
+    expect(failure.message.startsWith("Command timed out")).toBe(false);
+    expect(failure.message).toContain("maxBuffer length exceeded");
+  });
+
   it("snapshots a generated directory with more than 1 MiB of filenames", async () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-git-large-untracked-"));
     cleanupDirs.push(rootDir);
