@@ -8,7 +8,7 @@ import { useCoordinatorPresentation } from "@/components/coordinator/Coordinator
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { useArtifactsV1Enabled } from "@/hooks/useArtifactsV1Enabled";
 import { ArtifactRow, ArtifactRowGroup, inlineRowStyle, subjectFromAttachmentRef } from "@/components/artifacts/v1";
-import { isTextAttachment } from "@/lib/issue-attachments";
+import { useOpensInTaskPanel } from "@/plugins/attachment-viewer";
 import { ArtifactPreview } from "@/components/artifacts/ArtifactCard";
 import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { isVideoLikeOutput } from "@/lib/issue-output";
@@ -226,6 +226,7 @@ function TaskChatBubbleContent({
     ? <CoordinatorRelativeTime value={recordedTimestamp} /> : item.timestamp;
   const { enabled: artifactsV1 } = useArtifactsV1Enabled();
   const openText = useContext(TextAttachmentContext);
+  const opensInPanel = useOpensInTaskPanel(Boolean(openText));
   const runFileCards = useContext(RunFileCardsContext);
   // Task attachments share the page gallery; standalone images retain the bubble viewer.
   const openIssueGallery = useContext(IssueGalleryContext);
@@ -438,7 +439,7 @@ function TaskChatBubbleContent({
                       <a
                         href={safeNavigableUrl(ref.openPath ?? ref.url) ?? undefined}
                         onClick={(event) => {
-                          if (openText && ref.id && isTextAttachment({ contentType: ref.contentType ?? "", originalFilename: ref.name }) && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+                          if (openText && ref.id && opensInPanel({ contentType: ref.contentType ?? "", originalFilename: ref.name, byteSize: ref.byteSize ?? null }) && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
                             event.preventDefault(); openText(ref.id, ref.name);
                           }
                         }}
@@ -528,15 +529,12 @@ function TaskChatBubbleContent({
         </span>
       ) : null}
       {artifactsV1 && imageRefs.length + attachmentRefs.length > 0 ? (
-        // Artifacts V1 (doc/plans/2026-10-22-artifacts-mvp-v1.md): the files a message produced hang under its
-        // footer, 12px below, as rows inline at equal widths, wrapping past three. Pictures and video open the
-        // gallery, text opens a text tab when the panel offers one, anything else opens in a new tab.
         <div className="w-full pt-2" data-testid="task-chat-bubble-artifacts-v1">
           <ArtifactRowGroup>
             {[...imageRefs, ...attachmentRefs].map((ref) => {
               const subject = subjectFromAttachmentRef(ref);
               const picture = isImageAttachment(ref) || isVideoLikeOutput(ref.contentType, ref.name);
-              const textTab = Boolean(openText && ref.id && isTextAttachment({ contentType: ref.contentType ?? "", originalFilename: ref.name }));
+              const textTab = Boolean(openText && ref.id && opensInPanel({ contentType: ref.contentType ?? "", originalFilename: ref.name, byteSize: ref.byteSize ?? null }));
               if (picture) return <ArtifactRow key={ref.url} subject={subject} onClick={() => openImage(ref.url)} style={inlineRowStyle} />;
               // A text file keeps its link (modifier clicks, copying the address) while a plain click opens the text tab.
               if (textTab) return <ArtifactRow key={ref.url} subject={subject} href={ref.openPath ?? ref.url} external onClick={() => openText?.(ref.id!, ref.name)} style={inlineRowStyle} />;

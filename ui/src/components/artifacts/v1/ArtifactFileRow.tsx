@@ -9,6 +9,7 @@ import { DataCard } from "@/components/artifacts/RichArtifactCards";
 import { Button } from "@/components/ui/button";
 import { CSV_PREVIEW_MAX_BYTES, loadArtifactCsv } from "@/lib/artifact-card-data";
 import { isTextAttachment } from "@/lib/issue-attachments";
+import { useAttachmentViewerSlot } from "@/plugins/attachment-viewer";
 import { isImageLikeOutput, isVideoLikeOutput } from "@/lib/issue-output";
 import type { FileRowSource } from "./adapters";
 import { ArtifactRow } from "./ArtifactRow";
@@ -17,14 +18,6 @@ import type { ArtifactSubject } from "./kinds";
 /** A small control beside a row, as the shipped rows draw theirs. */
 export const ROW_ACTION_CLASS = "shrink-0 rounded-md px-1.5 py-1.5 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring";
 
-/**
- * A file (an attachment or an attachment-backed work product) as a V1 row
- * that opens the way the shipped card does: pictures and video in the task's
- * gallery (or a gallery of their own), text in a text tab when the panel
- * offers one — through an anchor that keeps its address for modifier clicks
- * and copying — and anything else in a new tab. Open raw and download stay
- * beside the name, and an eligible CSV keeps its "Preview data" table.
- */
 export function ArtifactFileRow({
   subject,
   source,
@@ -47,7 +40,9 @@ export function ArtifactFileRow({
   const [galleryOpen, setGalleryOpen] = useState(false);
   const [csvRequested, setCsvRequested] = useState(false);
   const picture = Boolean(contentPath) && (isImageLikeOutput(contentType, filename) || isVideoLikeOutput(contentType, filename));
-  const textTab = Boolean(openTextAttachment && attachmentId && isTextAttachment({ contentType, originalFilename: filename }));
+  const textFile = isTextAttachment({ contentType, originalFilename: filename });
+  const viewer = useAttachmentViewerSlot(openTextAttachment && attachmentId && !picture && !textFile ? { contentType, originalFilename: filename, byteSize } : null);
+  const textTab = Boolean(openTextAttachment && attachmentId && (textFile || viewer.slot));
   const csv = contentType.split(";")[0] === "text/csv" || /\.csv$/i.test(filename);
   const tooLarge = byteSize !== null && byteSize > CSV_PREVIEW_MAX_BYTES;
   const localCsv = csv && /^\/api\/attachments\/[a-zA-Z0-9-]+\/content$/.test(contentPath);

@@ -536,6 +536,11 @@ export interface PluginUiSlotDeclaration {
     /** Runtime activity that requests automatic opening; manual selection needs no mapping. */
     activation?: { namespace: string; activityKey: string };
   };
+  attachmentMatch?: {
+    contentTypes?: string[];
+    extensions?: string[];
+    maxBytes?: number;
+  };
   /**
    * Also render this agent detail tab inline below the agent's reply in task
    * and agent chat threads whenever a run records the declared runtime activity.

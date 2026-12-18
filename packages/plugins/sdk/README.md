@@ -292,6 +292,7 @@ Slot types describe where a component mounts. Most values also exist as launcher
 | `taskDetailView` | Entity | (task/issue context) |
 | `commentAnnotation` | Entity | `comment` |
 | `commentContextMenuItem` | Entity | `comment` |
+| `attachmentViewer` (slot only) | Issue attachment | — |
 | `projectSidebarItem` | Entity | `project` |
 | `toolbarButton` | Entity | varies by host surface |
 | `contextMenuItem` | Entity | varies by host surface |
@@ -441,6 +442,21 @@ A per-comment annotation region rendered below each individual comment in the is
 #### `commentContextMenuItem`
 
 A per-comment context menu item rendered in the "more" dropdown menu (⋮) on each comment in the issue detail timeline. Use this to add per-comment actions such as "Create sub-issue from comment", "Translate", "Flag for review", or custom plugin actions. Receives `PluginCommentContextMenuItemProps` with `context.entityId` set to the comment UUID, `context.entityType` set to `"comment"`, `context.parentEntityId` set to the parent issue UUID, `context.projectId` set to the issue's project (if any), and `context.companyPrefix` set to the active company slug. Plugins can open drawers, modals, or popovers scoped to that comment. The ⋮ menu button only appears on comments where at least one plugin renders visible content. Requires the `ui.action.register` capability.
+
+#### `attachmentViewer`
+
+A viewer for issue attachments that the core preview does not support, such as office documents or other binary formats. Declare `attachmentMatch` with lowercase `contentTypes` (`type/subtype`, no parameters), lowercase `extensions` (for example `.docx`), or both, and an optional `maxBytes`. With `maxBytes` set, files over the limit or of unknown size do not match. Files the core previews never go to a viewer, even when they match: text files (including Markdown, CSV, HTML, JSON and patches) keep the core text preview, and images and videos keep the core gallery. When several viewers match, the host mounts only the first one by `order` (lowest first; slots without `order` come last), then by plugin display name, then by slot display name. A plain click on a matching file in the issue attachment list, artifact cards and rows, work product cards or chat file links opens it in a task side panel tab; modifier clicks on file links and surfaces outside the task view keep the normal link. The host keeps the file name and the download control above the viewer, and shows a message if the viewer fails to render. Receives `PluginAttachmentViewerProps`: `context.entityId` is the issue, and `attachment` has the file metadata and `readContent({ signal })`, which reads the file through the host and returns a `Blob`. Requires the `issue.attachments.read` capability.
+
+```ts
+ui: { slots: [{
+  type: "attachmentViewer", id: "docx", displayName: "Word document", exportName: "WordViewer",
+  attachmentMatch: {
+    contentTypes: ["application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
+    extensions: [".docx"],
+    maxBytes: 20_000_000,
+  },
+}] },
+```
 
 ### Launcher actions and render options
 
@@ -1057,6 +1073,7 @@ Each slot type receives a typed props object with `context: PluginHostContext`. 
 | `toolbarButton` | `PluginToolbarButtonProps` | `entityId: string`, `entityType: string` |
 | `commentAnnotation` | `PluginCommentAnnotationProps` | `entityId: string`, `entityType: "comment"`, `parentEntityId: string`, `projectId`, `companyPrefix` |
 | `commentContextMenuItem` | `PluginCommentContextMenuItemProps` | `entityId: string`, `entityType: "comment"`, `parentEntityId: string`, `projectId`, `companyPrefix` |
+| `attachmentViewer` | `PluginAttachmentViewerProps` | `entityId: string` (issue), `entityType: "issue"`; plus `attachment` |
 | `projectSidebarItem` | `PluginProjectSidebarItemProps` | `entityId: string`, `entityType: "project"` |
 
 Example detail tab with entity context:

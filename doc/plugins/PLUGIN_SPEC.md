@@ -401,6 +401,7 @@ export interface PaperclipPluginManifestV1 {
         | "contextMenuItem"
         | "commentAnnotation"
         | "commentContextMenuItem"
+        | "attachmentViewer"
         | "settingsPage"
         | "companySettingsPage";
       id: string;
@@ -420,6 +421,7 @@ export interface PaperclipPluginManifestV1 {
         /** Match runtime.activity.recorded for automatic opening; manual views need no mapping. */
         activation?: { namespace: string; activityKey: string };
       };
+      attachmentMatch?: { contentTypes?: string[]; extensions?: string[]; maxBytes?: number };
       /** For page and companySettingsPage: single route segment */
       routePath?: string;
     }>;
@@ -434,6 +436,30 @@ An agent with no explicit environment inherits the instance default. Missing or
 unavailable configuration hides the restricted view. A transient connection
 failure preserves the last known configuration. Eligibility does not depend
 on runtime readiness, agent lifecycle state, or automatic panel activation.
+
+An `attachmentViewer` slot shows issue attachments that the core preview does not
+support, such as office documents. It requires `issue.attachments.read` and an
+`attachmentMatch` with at least one lowercase content type (`type/subtype`) or
+extension (`.docx`). The host matches the attachment's content type without
+parameters, or the end of its filename, and skips files over `maxBytes`, or of
+unknown size when `maxBytes` is set. Files the core previews never go to a
+viewer, even when they match: text files (including Markdown, CSV, HTML, JSON
+and patches) keep the core text preview, and images and videos keep the core
+gallery. When several viewers match, the host uses the first one by `order`
+(lowest first; slots without `order` come last), then by plugin display name,
+then by slot display name. Only that viewer mounts.
+
+When a viewer matches, a plain click on the file opens it in a task side panel
+tab from the issue attachment list, artifact cards and rows, work product cards
+and chat file links, the same way text files open. A modifier click on a file
+link and every surface outside the task view keep the normal link. The host
+keeps the file name and the download control above the viewer. The viewer reads
+the file with the host-provided `attachment.readContent()`. A viewer that fails
+to render shows a host message, and the download control stays available. For a
+file the core cannot preview, the panel shows a loading state while the viewer
+list or the matching viewer's module loads. It shows the core no-preview message
+and the download only after the list has loaded with no match, or when the list
+fails to load.
 
 A task side panel can declare an optional `closePath` with the same path rules as
 `availabilityPath`. The host sends a POST to it when the person closes the panel

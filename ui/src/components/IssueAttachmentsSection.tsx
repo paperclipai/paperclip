@@ -2,6 +2,7 @@ import { uiStyle } from "@/lib/ui-refresh";
 import { FILE_DROP_TARGET_ATTRIBUTE } from "@/lib/file-drop-target";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { isTextAttachment } from "@/lib/issue-attachments";
+import { useOpensInTaskPanel } from "@/plugins/attachment-viewer";
 import { useContext, useMemo, useState, type DragEvent, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { IssueAttachment } from "@paperclipai/shared";
@@ -60,8 +61,9 @@ function AttachmentActions({
   onPreview?: (attachment: IssueAttachment) => void;
 }) {
   const openText = useContext(TextAttachmentContext);
+  const opensInPanel = useOpensInTaskPanel(Boolean(openText));
   const openInPanel = (event: React.MouseEvent) => {
-    if (openText && isTextAttachment(attachment) && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) { event.preventDefault(); openText(attachment.id, attachmentFilename(attachment)); }
+    if (openText && opensInPanel(attachment) && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) { event.preventDefault(); openText(attachment.id, attachmentFilename(attachment)); }
   };
   const filename = attachmentFilename(attachment);
   return (
@@ -200,8 +202,9 @@ function GenericAttachmentRow({
   deletePending?: boolean;
 }) {
   const openText = useContext(TextAttachmentContext);
+  const opensInPanel = useOpensInTaskPanel(Boolean(openText));
   const openInPanel = (event: React.MouseEvent) => {
-    if (openText && isTextAttachment(attachment) && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) { event.preventDefault(); openText(attachment.id, attachmentFilename(attachment)); }
+    if (openText && opensInPanel(attachment) && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) { event.preventDefault(); openText(attachment.id, attachmentFilename(attachment)); }
   };
   const filename = attachmentFilename(attachment);
   return (

@@ -160,5 +160,6 @@ export type {
   PluginProjectSidebarItemProps,
   PluginCommentAnnotationProps,
   PluginCommentContextMenuItemProps,
+  PluginAttachmentViewerProps,
   PluginSettingsPageProps,
 } from "./types.js";
