@@ -185,7 +185,8 @@ The execution records the configuration revision and event context used.
 Review bots keep findings, assessments, recommendations, and follow-up with the
 author on the originating PR. They use inline comments for findings tied to the
 diff, the summary for findings without a line, and the original GitHub thread
-for replies. Bots make design judgments independently and record material
+for replies. Replies and follow-up to GitHub issue conversations stay on the
+originating issue. Bots make design judgments independently and record material
 assumptions and limits in the assessment. Paperclip tracks the run internally.
 
 Confirmed publication of a complete assessment of the current PR head finishes

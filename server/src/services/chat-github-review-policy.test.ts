@@ -372,11 +372,16 @@ describe("GitHub task message guidance", () => {
   it.each(["mention", "comment"] as const)("keeps author-facing %s feedback on GitHub alongside custom guidance", (event) => {
     const policy = defaultGitHubReviewPolicy();
     policy.prompts[event] = "Explain the impact of each finding.";
-    const prompt = githubManualMessagePrompt({ ...input(), event, policy });
+    const prompt = githubManualMessagePrompt({ ...input(), thread: "github:test/repo:pr:5", event, policy });
     expect(prompt).toContain(policy.prompts[event]);
     expect(prompt).toContain("only on the originating pull request");
     expect(prompt).toContain("Reply in the originating GitHub thread");
     expect(prompt).toContain("regardless of score");
+  });
+  it("keeps replies to plain issue mentions on the originating GitHub issue", () => {
+    const prompt = githubManualMessagePrompt(input());
+    expect(prompt).toContain("For pull request reviews, publish");
+    expect(prompt).toContain("For conversations on a GitHub issue, post replies and follow-up on the originating issue.");
   });
   it.each(["automatic", "mention", "comment"] as const)("shows the coverage note limit for %s reviews", (event) => {
     const prompt = event === "automatic"

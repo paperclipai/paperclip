@@ -4,9 +4,9 @@ import { defaultGitHubReviewPolicy } from "@paperclipai/shared";
 import { resolveGitHubReviewInstructions } from "./review-instructions.js";
 
 const policy = { ...defaultGitHubReviewPolicy(), instructions: "REVIEW_POLICY" };
-const delivery = (commentId: string, revision: number, event: "opened" | "synchronize" | "comment" = "opened", reviewPolicy = policy) => ({
+const delivery = (commentId: string, revision: number, event: "opened" | "synchronize" | "comment" | "mention" = "opened", reviewPolicy = policy) => ({
   endpointId: "endpoint", conversationId: "repository-pr-conversation", commentId,
-  event: event === "comment" ? { githubManual: { revision, policy: reviewPolicy, event } }
+  event: event === "comment" || event === "mention" ? { githubManual: { revision, policy: reviewPolicy, event } }
     : { githubAutomatic: { revision, policy: reviewPolicy, context: { repositoryId: "repository", event } } },
 });
 
@@ -29,6 +29,13 @@ describe("admitted GitHub review configuration projection", () => {
       expect(configuration.instructions).toContain("regardless of score");
       if (reviewPolicy === policy) expect(configuration.instructions).toContain(policy.instructions);
     }
+  });
+
+  it("keeps the admitted instructions compatible with plain GitHub issue mentions", async () => {
+    const issueMention = { ...delivery("issue-mention", 5, "mention"), conversationId: "repository-issue-conversation" };
+    const [configuration] = await load([issueMention], ["issue-mention"]);
+    expect(configuration.instructions).toContain("For pull request reviews, publish");
+    expect(configuration.instructions).toContain("For conversations on a GitHub issue, post replies and follow-up on the originating issue.");
   });
 
   it("uses the last accepted request's policy when a batch spans revisions", async () => {
