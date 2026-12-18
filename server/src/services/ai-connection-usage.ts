@@ -560,9 +560,11 @@ export function createAiConnectionUsageCache(options: { maxEntries?: number; now
      * The probe receives a signal that aborts at the deadline. It must check the
      * signal after any wait (such as credential resolution) and pass it to the
      * provider request, so an expired check never calls the provider later.
-     * An expired check never publishes its result either.
+     * An expired check never publishes its result either. When the credential
+     * changed between reading the key and the check, the probe returns the key
+     * of the credential it actually used, and the result is stored there.
      */
-    observe(key: string, probe: (signal: AbortSignal) => Promise<{ usage: AiConnectionUsage; retryAfterMs: number | null }>): Promise<AiConnectionUsage> {
+    observe(key: string, probe: (signal: AbortSignal) => Promise<{ usage: AiConnectionUsage; retryAfterMs: number | null; key?: string }>): Promise<AiConnectionUsage> {
       const cached = this.peek(key);
       if (cached) return Promise.resolve(cached);
       let pending = inFlight.get(key);
@@ -573,9 +575,9 @@ export function createAiConnectionUsageCache(options: { maxEntries?: number; now
           controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
         });
         const started: Promise<AiConnectionUsage> = Promise.race([Promise.resolve().then(() => probe(controller.signal)), expired])
-          .then(({ usage, retryAfterMs }) => {
+          .then(({ usage, retryAfterMs, key: checkedKey }) => {
             controller.signal.throwIfAborted();
-            return settle(key, usage, retryAfterMs);
+            return settle(checkedKey ?? key, usage, retryAfterMs);
           })
           .finally(() => { clearTimeout(timer); if (inFlight.get(key) === started) inFlight.delete(key); });
         // The abandoned probe may still settle later; its outcome is ignored.

@@ -132,6 +132,25 @@ describe("shared usage cache", () => {
     expect(h.request).toHaveBeenCalledTimes(2);
   });
 
+  it("stores a check under the credential it used when the credential rotates mid-check", async () => {
+    const h = harness();
+    const key = (secretVersion: number) => aiConnectionUsageCacheKey({
+      companyId: "company", grantId: "grant", secretId: "secret", secretVersion, grantUpdatedAt: new Date(0),
+    });
+    h.request.mockResolvedValueOnce(status(429, { "Retry-After": "300" }));
+    // The caller read version 1 for the key, but the credential resolved at version 2.
+    const throttled = await h.cache.observe(key(1), async () => {
+      const { usage, retryAfterMs } = await probeAiConnectionUsageDetailed(metadata, "rotated-token", { request: h.request });
+      return { usage: { ...identity, ...usage } as AiConnectionUsage, retryAfterMs, key: key(2) };
+    });
+    expect(throttled).toMatchObject({ errorCode: "rate_limited" });
+    expect(h.cache.peek(key(1))).toBeUndefined();
+    // The next caller reads the new version and honours the backoff just returned.
+    h.advance(MINUTE);
+    expect(await h.observe(key(2))).toBe(throttled);
+    expect(h.request).toHaveBeenCalledTimes(1);
+  });
+
   it("backs off a 401 and does not cache checks that never reached the provider", async () => {
     const h = harness();
     h.request.mockResolvedValue(status(401));
