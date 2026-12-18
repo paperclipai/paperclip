@@ -1,3 +1,4 @@
+import { runInstallFilter, searchRunPage, type RunSearchInput } from "./run-tool-search.js";
 import { discoveryCodec, operationDigest, readRunToolReference, runToolReference, schemaChunk } from "./run-tool-reference.js";
 import { assertCredentialDestination } from "./connection-credential-destination.js";
 import { assertAgentToolAssignmentInteractions } from "./connection-management.js";
@@ -2214,6 +2215,31 @@ export function createToolGatewayService(
     return { prefix, slugs: base === slug ? [slug] : [slug, base] };
   }
 
+  const normalizedSlug = sql<string>`coalesce(nullif(left(btrim(regexp_replace(
+    lower(replace(replace(${toolCatalogEntries.toolName}, ${"\u212a"}, ${"k"}), ${"\u0130"}, ${"i-"}) collate "C"),
+    ${SLUG_SEGMENT_SEPARATOR.source}, '-', 'g'
+  ), '-'), ${SLUG_SEGMENT_LIMIT}), ''), ${CONNECTED_TOOL_SLUG_FALLBACK})`;
+
+  function connectedAliasFilter(prefix: string, slugs: readonly string[]) {
+    return and(
+      sql`split_part(${toolCatalogEntries.connectionId}::text, '-', 1) = ${prefix}`,
+      inArray(normalizedSlug, [...slugs]),
+    );
+  }
+
+  function exactRunToolFilter(name: string) {
+    const exact = exactConnectedToolScope(name);
+    if (exact) return connectedAliasFilter(exact.prefix, exact.slugs);
+    if (/^(?:github-bot|slack-bot|speko-voice)\.[0-9a-f-]+:/.test(name)) {
+      return eq(toolCatalogEntries.toolName, name.slice(name.indexOf(":") + 1));
+    }
+    if (/^(?:app|mcp)\.[a-z0-9-]+:/.test(name) && mayBeBoundedMcpToolName(name)) {
+      const visibleSlug = name.slice(name.indexOf(":") + 1).replace(/-[a-f0-9]{16}$/, "");
+      return or(sql`starts_with(${normalizedSlug}, ${visibleSlug})`, sql`starts_with(${visibleSlug}, ${normalizedSlug})`);
+    }
+    return undefined;
+  }
+
   async function connectedMcpCatalogForCompany(
     companyId: string,
     scope?: { connectionIds: ReadonlySet<string>; preserveToolNames?: true },
@@ -2243,9 +2269,6 @@ export function createToolGatewayService(
       // these peers in the catalog snapshot so their eligible tools still affect naming.
       let connectionScope: SQL | undefined;
       if (runCandidates || exact) {
-        const normalizedSlug = sql<string>`coalesce(nullif(left(btrim(regexp_replace(
-          lower(replace(replace(${toolCatalogEntries.toolName}, ${"\u212a"}, ${"k"}), ${"\u0130"}, ${"i-"} ) collate "C"), ${SLUG_SEGMENT_SEPARATOR.source}, '-', 'g'
-        ), '-'), ${SLUG_SEGMENT_LIMIT}), ''), ${CONNECTED_TOOL_SLUG_FALLBACK})`;
         const peers = new Map<string, Set<string>>();
         if (exact) peers.set(exact.prefix, new Set(exact.slugs));
         for (const candidate of runCandidates ?? []) {
@@ -2254,10 +2277,7 @@ export function createToolGatewayService(
           slugs.add(slugSegment(candidate.toolName, CONNECTED_TOOL_SLUG_FALLBACK));
           peers.set(prefix, slugs);
         }
-        connectionScope = or(...[...peers].map(([prefix, slugs]) => and(
-          sql`split_part(${toolConnections.id}::text, '-', 1) = ${prefix}`,
-          inArray(normalizedSlug, [...slugs]),
-        )));
+        connectionScope = or(...[...peers].map(([prefix, slugs]) => connectedAliasFilter(prefix, [...slugs])));
       } else if (scope?.preserveToolNames) {
         const prefixes = [...new Set(Array.from(scope.connectionIds, shortStableId))];
         connectionScope = sql`split_part(${toolConnections.id}::text, '-', 1) = any(${sql.param(prefixes)}::text[])`;
@@ -4386,18 +4406,37 @@ export function createToolGatewayService(
     if (mode === "skill_test" || !catalogEntryIds.length) return [];
     const rows = await db.select({
       id: toolCatalogEntries.id, connectionId: toolCatalogEntries.connectionId, toolName: toolCatalogEntries.toolName,
+      versionHash: toolCatalogEntries.versionHash, schemaHash: toolCatalogEntries.schemaHash, transport: toolConnections.transport,
     }).from(toolCatalogEntries)
-      .innerJoin(toolConnectionInstalls, and(
-        eq(toolConnectionInstalls.companyId, toolCatalogEntries.companyId),
-        eq(toolConnectionInstalls.connectionId, toolCatalogEntries.connectionId),
-        or(
-          and(eq(toolConnectionInstalls.targetType, "company"), eq(toolConnectionInstalls.targetId, binding.companyId)),
-          and(eq(toolConnectionInstalls.targetType, "agent"), eq(toolConnectionInstalls.targetId, binding.agentId)),
-        ),
-      )).where(and(eq(toolCatalogEntries.companyId, binding.companyId), inArray(toolCatalogEntries.id, [...catalogEntryIds])));
+      .innerJoin(toolConnections, and(
+        eq(toolConnections.companyId, toolCatalogEntries.companyId),
+        eq(toolConnections.id, toolCatalogEntries.connectionId),
+      )).where(and(
+        eq(toolCatalogEntries.companyId, binding.companyId), inArray(toolCatalogEntries.id, [...catalogEntryIds]),
+        eq(toolCatalogEntries.entryKind, "tool"), eq(toolCatalogEntries.status, "active"), isNull(toolCatalogEntries.quarantinedAt),
+        eq(toolConnections.status, "active"), eq(toolConnections.enabled, true), runInstallFilter(binding),
+      ));
     if (!rows.length) return [];
-    const candidates = await measureToolDiscovery(work => toolDiscoveryScheduler.run(work, signal),
-      () => connectionToolsForContext(session, undefined, undefined, rows));
+    const channels = rows.filter(row => row.transport === "chat_sdk" || row.transport === "voice");
+    const channelIds = new Set(channels.map(row => row.connectionId));
+    const ordinary = rows.filter(row => !channelIds.has(row.connectionId));
+    const candidates = await measureToolDiscovery(work => toolDiscoveryScheduler.run(work, signal), async () => {
+      const [tools, github, slack, voice] = await Promise.all([
+        ordinary.length ? connectionToolsForContext(session, undefined, undefined, ordinary) : Array<ToolGatewayDescriptor>(),
+        githubBotToolsForSession(db, session, channelIds, catalogEntryIds),
+        slackToolsForSession(db, session, channelIds, catalogEntryIds),
+        spekoToolsForSession(db, session, channelIds, catalogEntryIds),
+      ]);
+      const guestBot = channelIds.size ? await githubGuestBotConnectionForSession(db, session) : null;
+      const channelEntries = new Map(channels.map(row => [row.id, row]));
+      for (const tool of [...github, ...slack, ...voice]) {
+        const entry = tool.catalogEntryId && channelEntries.get(tool.catalogEntryId);
+        if (!entry || entry.connectionId !== tool.connectionId || !isModelVisibleTool(tool)) continue;
+        if (guestBot && (guestBot !== tool.connectionId || tool.providerType !== "paperclip_github_chat")) continue;
+        tools.push({ ...tool, versionHash: entry.versionHash, schemaHash: entry.schemaHash });
+      }
+      return tools;
+    });
     const visible = candidates.filter(tool => mode === "standard" || tool.risk === "read");
     if (purpose === "invocation") return visible;
     return buildToolsForContext(session, signal, new Set(visible.map(t => t.name)), visible, true);
@@ -13105,6 +13144,25 @@ export function createToolGatewayService(
       });
 
       return session;
+    },
+
+    async searchRunTools(input: RunSearchInput) {
+      const session = await toolDiscoveryScopes.exit(() => getActiveSession(input.sessionToken));
+      const mode = await verifyRunToolBinding(session, input);
+      const secret = options.toolActionSigningSecret?.trim() || resolveToolActionSigningSecret();
+      if (mode === "skill_test") return { tools: [], nextCursor: null };
+      const result = await searchRunPage(db, session, secret, input, exactRunToolFilter, ids =>
+        resolveRunCandidates(session, input, ids, "discovery", input.signal, mode));
+      if (result.error) {
+        throw new ToolGatewayHttpError(400, "Restart the search with a valid query and no cursor.", result.error);
+      }
+      const { tools, nextCursor, scanned } = result;
+      await writeAudit({
+        session, companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId,
+        action: "tool_gateway.discovery",
+        details: { decision: "allow", reasonCode: "discovery_filtered", visibleToolCount: tools.length, candidateToolCount: scanned },
+      });
+      return { tools, nextCursor };
     },
 
     async resolveRunTools(input: RunToolBinding & { sessionToken: string; catalogEntryIds: readonly string[]; signal?: AbortSignal }) {
