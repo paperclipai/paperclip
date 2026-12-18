@@ -15798,8 +15798,18 @@ async function executePaperclipNativeSessionAttempt(
       // finished; a missing result must not overwrite cancellation or trigger
       // another turn to perform completion bookkeeping.
       const stoppedBeforeFirstTurn = error instanceof Error && error.message === "native_session_cancelled";
-      if (!startupUnsettled && protocolIntegrityFailure === null && error instanceof Error &&
-          (stoppedBeforeFirstTurn || error instanceof NativePermissionDeclinedError || error instanceof NativeCancellationPendingRecoveryError || error.message === "native_finalization_missing: session returned no semantic result")) {
+      const cancellationRaceError = error instanceof Error && (
+        stoppedBeforeFirstTurn
+        || error instanceof NativePermissionDeclinedError
+        || error instanceof NativeCancellationPendingRecoveryError
+        || error.message === "native_finalization_missing: session returned no semantic result"
+        || error.message === "Plugin Runner preparation cancelled"
+        || error.message === "Plugin Runner startup cancelled"
+        || error.message === "Plugin Runner operation failed; reconcile the saved task"
+        || error.message === "Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"
+        || readPluginTaskError(error) !== null
+      );
+      if (!startupUnsettled && protocolIntegrityFailure === null && cancellationRaceError) {
         const [stoppedRun] = await input.db.select().from(heartbeatRuns).where(and(
           eq(heartbeatRuns.id, input.execution.binding.runId),
           eq(heartbeatRuns.companyId, input.execution.binding.companyId),
@@ -15821,9 +15831,12 @@ async function executePaperclipNativeSessionAttempt(
         // A governance pause (budget, company or agent pause) Stop is the same
         // kind of intentional stop. The fence records its cancellation before
         // dispatch, so judge it whether or not the terminal write has landed;
-        // resume continues it (budget-resume-continuation.ts).
-        const governancePauseStop = !!stoppedRun && hasAcknowledgedNativeRunStopReceipt(stoppedRun)
-          && isGovernancePauseStop({ status: "cancelled", resultJson: stoppedRun.resultJson });
+        // resume continues it (budget-resume-continuation.ts). Before a turn
+        // starts (e.g. plugin prepare/poll racing a budget pause), the stop
+        // receipt may not be acknowledged yet, so preserve the pause stop there too.
+        const governancePauseStop = !!stoppedRun
+          && isGovernancePauseStop({ status: "cancelled", resultJson: stoppedRun.resultJson })
+          && (hasAcknowledgedNativeRunStopReceipt(stoppedRun) || turnStartedAtMs === null);
         if (stoppedRun && (pendingStartupStop || hasAcknowledgedNativeStopIntent(stoppedRun) || hasAcknowledgedNativeReassignmentStopIntent(stoppedRun)
           || governancePauseStop || hasAcknowledgedNativeLifecycleStopIntent(stoppedRun)
           || hasAcknowledgedNativeGitHubSupersessionStopIntent(stoppedRun)

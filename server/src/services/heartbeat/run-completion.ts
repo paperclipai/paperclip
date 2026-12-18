@@ -53,6 +53,7 @@ import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, resolveWo
 import { isSecretProviderClientError } from "../../secrets/types.js";
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { cancellationResultJson, controllerLeaseLossCancellation, readRunCancellation } from "../run-cancellation.js";
+import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, LegacyControllerLeaseLostError } from "../legacy-controller-lease.js";
 import { isOwnedAiConnectionSelectionRejection } from "../ai-connection-configuration-failure.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY, ReviewedChatBindingNotReadyError, reviewedChatBindingDenialResultJson } from "../reviewed-chat-binding-diagnostics.js";
@@ -1544,8 +1545,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       );
     });
 
-    const stoppedDuringFailure = signal.aborted;
-    const stopSnapshot = stoppedDuringFailure ? await getRun(run.id) : null;
+    const latestRunAtFailure = await getRun(run.id).catch(() => null);
+    const governancePauseStopAtFailure = Boolean(
+      latestRunAtFailure &&
+      isGovernancePauseStop({ status: "cancelled", resultJson: latestRunAtFailure.resultJson }),
+    );
+    const stoppedDuringFailure = signal.aborted || governancePauseStopAtFailure;
+    const stopSnapshot = stoppedDuringFailure ? latestRunAtFailure : null;
     const failureOutcome = stoppedDuringFailure ? "cancelled" : "failed";
     // A Runner host that is still updating is reported only when no runner_revision_wait owns it.
     const deferRunnerRevisionReport = !stoppedDuringFailure && failureErrorCode === RUNNER_REVISION_MISMATCH_CODE;
@@ -1556,7 +1562,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const deferFailedStatusBroadcast = failureOutcome === "failed";
     const failedRunPatch = {
       error: message,
-      errorCode: stopSnapshot?.errorCode ?? failureErrorCode,
+      errorCode: stopSnapshot?.errorCode ?? (stoppedDuringFailure ? "cancelled" : failureErrorCode),
       finishedAt: new Date(),
       resultJson: mergeRunStopMetadataForAgent(agent, failureOutcome, {
         errorCode: failureErrorCode,

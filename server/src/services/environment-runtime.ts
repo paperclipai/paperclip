@@ -27,6 +27,7 @@ import {
   transientSandboxResumeFailure,
 } from "./reusable-sandbox-resume-replacement.js";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
+import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { HttpError } from "../errors.js";
 import { captureEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-diagnostics.js";
 import { createOwnedSandbox, recoverSandboxCreations, recoverablePluginCreation } from "./sandbox-creation-operations.js";
@@ -1450,7 +1451,7 @@ function createSandboxEnvironmentDriver(
     orphanCleanupSpoolDir?: string;
   } = {},
 ): EnvironmentRuntimeDriver {
-  const pluginWorkerManager = options.pluginWorkerManager;
+  const pluginWorkerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
   const pluginWorkerReadyTimeoutMs = options.pluginWorkerReadyTimeoutMs ?? DEFAULT_PLUGIN_SANDBOX_WORKER_READY_TIMEOUT_MS;
   const pluginWorkerReadyPollMs = options.pluginWorkerReadyPollMs ?? DEFAULT_PLUGIN_SANDBOX_WORKER_READY_POLL_MS;
   const pluginWorkerResumeWaitMs = options.pluginWorkerResumeWaitMs ?? DEFAULT_PLUGIN_SANDBOX_WORKER_RESUME_WAIT_MS;
@@ -4364,6 +4365,7 @@ export function environmentRuntimeService(
     orphanCleanupSpoolDir?: string;
   } = {},
 ) {
+  const pluginWorkerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
   const environmentsSvc = environmentService(db);
   let orphanRecoveryFlush: Promise<{ recovered: number; pending: number }> | null = null;
   const drivers = new Map<string, EnvironmentRuntimeDriver>();
@@ -4372,7 +4374,7 @@ export function environmentRuntimeService(
     createLocalEnvironmentDriver(db),
     createSshEnvironmentDriver(db),
     createSandboxEnvironmentDriver(db, {
-      pluginWorkerManager: options.pluginWorkerManager,
+      pluginWorkerManager,
       readOnlyInspection: options.readOnlyInspection,
       pluginWorkerReadyTimeoutMs: options.pluginWorkerReadyTimeoutMs,
       pluginWorkerReadyPollMs: options.pluginWorkerReadyPollMs,
@@ -4381,8 +4383,8 @@ export function environmentRuntimeService(
       orphanCleanupSpool: options.orphanCleanupSpool,
       orphanCleanupSpoolDir: options.orphanCleanupSpoolDir,
     }),
-    ...(options.pluginWorkerManager
-      ? [createPluginEnvironmentDriver(db, options.pluginWorkerManager)]
+    ...(pluginWorkerManager
+      ? [createPluginEnvironmentDriver(db, pluginWorkerManager)]
       : []),
   ];
 
@@ -4548,14 +4550,14 @@ export function environmentRuntimeService(
     },
 
     async supportsTasks(input: { lease: EnvironmentLease }) {
-      return options.pluginWorkerManager
-        ? pluginEnvironmentSupportsTasks(db, options.pluginWorkerManager, input.lease) : false;
+      return pluginWorkerManager
+        ? pluginEnvironmentSupportsTasks(db, pluginWorkerManager, input.lease) : false;
     },
 
     /** Dispatch plugin-provided Runner execution, including resource preparation and task lifecycle. */
     async task(input: Parameters<typeof executeEnvironmentTask>[2]) {
-      if (!options.pluginWorkerManager) throw new Error("Plugin-provided Runner execution worker manager unavailable");
-      return executeEnvironmentTask(db, options.pluginWorkerManager, input);
+      if (!pluginWorkerManager) throw new Error("Plugin-provided Runner execution worker manager unavailable");
+      return executeEnvironmentTask(db, pluginWorkerManager, input);
     },
 
     async acquireRunLease(input: {
@@ -4740,7 +4742,7 @@ export function environmentRuntimeService(
             continue;
           }
           if (!environment) {
-            if (leaseSnapshot.metadata?.driver === "plugin" && options.pluginWorkerManager) {
+            if (leaseSnapshot.metadata?.driver === "plugin" && pluginWorkerManager) {
               const receipt = await requireDriverKey("plugin").retryPendingSandboxTeardown!({ environment: null, lease: leaseSnapshot });
               await environmentsSvc.releaseLease(leaseSnapshot.id, status, { cleanupStatus: "success",
                 remoteExecutionTermination: remoteTerminationReceipt(leaseSnapshot, receipt),
@@ -4988,15 +4990,15 @@ export function environmentRuntimeService(
         await recoverSandboxCreations(db, async operation => {
           const allocationCreation = recoverablePluginCreation(operation);
           if (!operation.pluginId || (operation.metadata.sandboxProviderPlugin !== true && !allocationCreation)) return null;
-          if (!options.pluginWorkerManager) throw new Error("Sandbox creation recovery worker is unavailable");
+          if (!pluginWorkerManager) throw new Error("Sandbox creation recovery worker is unavailable");
           const plugin = await pluginRegistryService(db).getById(operation.pluginId);
           const driver = plugin?.manifestJson.environmentDrivers?.find(value => value.driverKey === operation.driverKey);
           if (driver?.creationOperationVersion !== 1) return null;
-          if (!options.pluginWorkerManager.isRunning(operation.pluginId) ||
-            !options.pluginWorkerManager.getWorker(operation.pluginId)?.supportedMethods.includes("environmentInspectLease")) {
+          if (!pluginWorkerManager.isRunning(operation.pluginId) ||
+            !pluginWorkerManager.getWorker(operation.pluginId)?.supportedMethods.includes("environmentInspectLease")) {
             throw new Error("Sandbox creation recovery worker is unavailable");
           }
-          if (allocationCreation) return options.pluginWorkerManager.call(operation.pluginId, "environmentInspectLease", {
+          if (allocationCreation) return pluginWorkerManager.call(operation.pluginId, "environmentInspectLease", {
             driverKey: operation.driverKey, companyId: operation.companyId, environmentId: operation.originalEnvironmentId,
             config: operation.config, providerLeaseId: operation.id, creationOperation: { id: operation.id, runId: operation.runId },
             leaseMetadata: { ...operation.metadata, runId: operation.runId },
@@ -5023,14 +5025,14 @@ export function environmentRuntimeService(
             const actual = readConfigValueAtPath({ ...resolved }, path);
             if (typeof actual !== "string" || createHash("sha256").update(actual).digest("hex") !== expected) return null;
           }
-          return options.pluginWorkerManager.call(operation.pluginId, "environmentInspectLease", {
+          return pluginWorkerManager.call(operation.pluginId, "environmentInspectLease", {
             driverKey: operation.driverKey, companyId: operation.companyId, environmentId: operation.originalEnvironmentId,
             config: stripSandboxProviderEnvelope(resolved), providerLeaseId: operation.id,
             creationOperation: { id: operation.id, runId: operation.runId },
           });
         }, operation => {
           const contextId = operation.metadata.runnerTaskCreationContextId;
-          if (typeof contextId === "string") options.pluginWorkerManager?.recoverStartupAcquisition?.(contextId, operation.id);
+          if (typeof contextId === "string") pluginWorkerManager?.recoverStartupAcquisition?.(contextId, operation.id);
         });
         return flushDeferredEnvironmentCleanup(db, Array.from(drivers.values())
           .flatMap(driver => driver.flushDeferredOrphanCleanups ? [driver.flushDeferredOrphanCleanups] : []));
@@ -5266,7 +5268,7 @@ export function environmentRuntimeService(
     },
 
     async readLoginCredential(input: { environment: Environment; lease: EnvironmentLease }): Promise<Buffer> {
-      return readPluginLoginCredential({ db, workerManager: options.pluginWorkerManager, ...input });
+      return readPluginLoginCredential({ db, workerManager: pluginWorkerManager, ...input });
     },
 
     async execute(input: EnvironmentDriverExecuteInput): Promise<PluginEnvironmentExecuteResult> {
