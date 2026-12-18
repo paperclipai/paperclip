@@ -572,7 +572,7 @@ it("survives a mid-run controller restart over SSH by reconnecting to the saved 
 });
 
 describe("listen_ws launch-preparation overlap", () => {
-  it("overlaps checkpoint registration concurrently with artifact preparation while preserving artifacts-before-ingress order", async () => {
+  it("runs beforeConnect fail-closed before overlapping checkpoint persistence with artifact preparation while preserving artifacts-before-ingress order", async () => {
     let arrived = 0;
     let releaseBoth!: () => void;
     const barrier = new Promise<void>(resolve => { releaseBoth = resolve; });
@@ -582,17 +582,22 @@ describe("listen_ws launch-preparation overlap", () => {
       await Promise.race([
         barrier,
         new Promise<never>((_resolve, reject) =>
-          setTimeout(() => reject(new Error("expected checkpoint registration and artifact preparation to overlap concurrently")), 1_000),
+          setTimeout(() => reject(new Error("expected checkpoint persistence and artifact preparation to overlap concurrently")), 1_000),
         ),
       ]);
     };
 
     const order: string[] = [];
     const ingressEndpoint = endpoint();
+    const persistence = { db: {} as never, bootId: "boot-overlap", authorityRunId: "run-a" };
+    transport.checkpoint.mockImplementationOnce(async () => {
+      await arrive();
+    });
     const driver = createNativeRunnerExecutionDriver({
       binding,
       runnerIngressAuthorized: true,
       processStarted: Promise.resolve(),
+      controllerPersistence: persistence,
       target: {
         ...sandbox(),
         getRunnerIngressEndpoint: async () => {
@@ -601,7 +606,7 @@ describe("listen_ws launch-preparation overlap", () => {
         },
       } as AdapterExecutionTarget,
       beforeConnect: async () => {
-        await arrive();
+        order.push("beforeConnect");
       },
       prepareRemote: async () => {
         await arrive();
@@ -611,28 +616,54 @@ describe("listen_ws launch-preparation overlap", () => {
 
     const registration = await driver.controlPlaneRegistration!(authority);
     expect(arrived).toBe(2);
-    expect(order).toEqual(["artifacts", "ingress"]);
+    expect(order).toEqual(["beforeConnect", "artifacts", "ingress"]);
     expect(registration.connection).toMatchObject({ mode: "listen" });
     await registration.release();
   });
 
-  it("closes an acquired ingress endpoint when checkpoint registration fails and skips ingress when artifact preparation fails", async () => {
-    const ingressClose = vi.fn(async () => undefined);
+  it("fails closed on beforeConnect refusal without staging artifacts or acquiring ingress", async () => {
+    const beforeConnectError = new Error("recovery_revalidation_refused");
+    const prepareRemote = vi.fn(async () => undefined);
+    const getRunnerIngressEndpoint = vi.fn(async () => endpoint());
+    const driver = createNativeRunnerExecutionDriver({
+      binding,
+      runnerIngressAuthorized: true,
+      processStarted: Promise.resolve(),
+      controllerPersistence: { db: {} as never, bootId: "boot-deny", authorityRunId: "run-a" },
+      target: {
+        ...sandbox(),
+        getRunnerIngressEndpoint,
+      } as AdapterExecutionTarget,
+      beforeConnect: async () => {
+        throw beforeConnectError;
+      },
+      prepareRemote,
+    });
+
+    await expect(driver.controlPlaneRegistration!(authority)).rejects.toBe(beforeConnectError);
+    expect(prepareRemote).not.toHaveBeenCalled();
+    expect(getRunnerIngressEndpoint).not.toHaveBeenCalled();
+    expect(transport.checkpoint).not.toHaveBeenCalled();
+  });
+
+  it("closes an acquired ingress endpoint when checkpoint persistence fails and skips ingress when artifact preparation fails", async () => {
+    const ingressClose = vi.fn(async () => {
+      throw new Error("close_failed");
+    });
     const ingressEndpoint = { ...endpoint(), close: ingressClose };
     const checkpointError = new Error("checkpoint_registration_denied");
     const artifactError = new Error("artifact_prepare_failed");
 
+    transport.checkpoint.mockRejectedValueOnce(checkpointError);
     const driverCheckpointFail = createNativeRunnerExecutionDriver({
       binding,
       runnerIngressAuthorized: true,
       processStarted: Promise.resolve(),
+      controllerPersistence: { db: {} as never, bootId: "boot-fail", authorityRunId: "run-a" },
       target: {
         ...sandbox(),
         getRunnerIngressEndpoint: async () => ingressEndpoint,
       } as AdapterExecutionTarget,
-      beforeConnect: async () => {
-        throw checkpointError;
-      },
       prepareRemote: async () => undefined,
     });
 
@@ -644,6 +675,7 @@ describe("listen_ws launch-preparation overlap", () => {
       binding,
       runnerIngressAuthorized: true,
       processStarted: Promise.resolve(),
+      controllerPersistence: { db: {} as never, bootId: "boot-art-fail", authorityRunId: "run-a" },
       target: {
         ...sandbox(),
         getRunnerIngressEndpoint,
