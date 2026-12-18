@@ -517,4 +517,79 @@ describe.skipIf(!support.supported)("attentionService.taskQuestions fast-path", 
     expect(fastItems[0]!.resolverAudience?.createdByAgentName).toBe("Question Asker");
     expect(fastItems).toEqual(fullQuestionItems);
   });
+
+  it("drops a question that is archived concurrently between summary enrichment and syncItems", async () => {
+    const issueId = randomUUID();
+    const racingInteractionId = randomUUID();
+    const createdAt = new Date(FIXED_NOW_MS - 45_000);
+
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Concurrent archive parity task",
+      identifier: "TQ-40",
+      status: "in_progress",
+      createdByUserId: viewerUserId,
+      createdAt,
+      updatedAt: createdAt,
+    });
+    await db.insert(issueThreadInteractions).values({
+      id: racingInteractionId,
+      companyId,
+      issueId,
+      kind: "ask_user_questions",
+      status: "pending",
+      title: "Racing archived question",
+      payload: questionPayload("race-q", "Will archive mid-read"),
+      createdByAgentId: creatorAgentId,
+      createdAt,
+      updatedAt: createdAt,
+    });
+
+    const client = db.$client as unknown as { unsafe: (...args: unknown[]) => unknown };
+    const rawUnsafe = client.unsafe;
+    const origUnsafe = rawUnsafe.bind(client);
+    let injectedArchive = false;
+    client.unsafe = (query: unknown, params?: unknown, opts?: unknown) => {
+      const pending = origUnsafe(query, params, opts) as { values?: () => Promise<unknown> };
+      if (
+        !injectedArchive
+        && typeof query === "string"
+        && /from\s+"decision_retention"/i.test(query)
+        && /"archived_at"\s+is\s+not\s+null/i.test(query)
+        && typeof pending.values === "function"
+      ) {
+        injectedArchive = true;
+        const origValues = pending.values.bind(pending);
+        pending.values = async () => {
+          const rows = await origValues();
+          await origUnsafe(
+            `insert into "decision_retention" ("company_id", "source_kind", "source_id", "source_activity_at", "archived_at") values ($1, $2, $3, $4, $5)`,
+            [
+              companyId,
+              "issue_thread_interaction",
+              racingInteractionId,
+              createdAt.toISOString(),
+              new Date(FIXED_NOW_MS - 1_000).toISOString(),
+            ],
+          );
+          return rows;
+        };
+      }
+      return pending;
+    };
+
+    try {
+      const svc = attentionService(db, { now: () => FIXED_NOW_MS });
+      const items = await svc.taskQuestions(companyId, [issueId], {
+        actor,
+        userId: viewerUserId,
+        precomputedReadCondition: sql<boolean>`${issues.id} = ${issueId}`,
+      });
+      expect(injectedArchive).toBe(true);
+      expect(items).toEqual([]);
+    } finally {
+      client.unsafe = rawUnsafe;
+    }
+  });
 });

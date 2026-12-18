@@ -334,6 +334,16 @@ export function applyAttentionItemDismissalState<TDismissal>(params: {
   item.dismissal = activeDismissalState(dismissals, item, now);
 }
 
+function isVisibleAttentionQuestion(
+  item: Pick<AttentionItem, "archivedAt" | "snoozedUntil">,
+  now: number,
+  timestamp: (value: Date | string | null | undefined) => number,
+): boolean {
+  if (Boolean(item.archivedAt)) return false;
+  if (item.snoozedUntil && timestamp(item.snoozedUntil) > now) return false;
+  return true;
+}
+
 export async function loadTaskQuestions<TDismissal, TAudienceCtx extends { issueStatus?: string | null }>(
   db: Db,
   companyId: string,
@@ -461,11 +471,9 @@ export async function loadTaskQuestions<TDismissal, TAudienceCtx extends { issue
 
   if (viewMatchedItems.length === 0) return [];
 
-  const activeItems = applySummaryEnrichmentFlags(viewMatchedItems, summaryEnriched).filter((item) => {
-    if (Boolean(item.archivedAt)) return false;
-    if (item.snoozedUntil && deps.timestamp(item.snoozedUntil) > now) return false;
-    return true;
-  });
+  const activeItems = applySummaryEnrichmentFlags(viewMatchedItems, summaryEnriched).filter((item) =>
+    isVisibleAttentionQuestion(item, now, deps.timestamp),
+  );
   if (activeItems.length === 0) return [];
 
   activeItems.sort(deps.compareAttentionItems);
@@ -481,8 +489,12 @@ export async function loadTaskQuestions<TDismissal, TAudienceCtx extends { issue
     now,
     { queueRows, triageRows, retentionBySource },
   );
+  const visibleItems = enrichedCandidates.filter((item) =>
+    isVisibleAttentionQuestion(item, now, deps.timestamp),
+  );
+  if (visibleItems.length === 0) return [];
 
-  const items = enrichedCandidates
+  const items = visibleItems
     .sort(deps.compareAttentionItems)
     .map((item, index) => ({ ...item, rank: index + 1 }));
 
