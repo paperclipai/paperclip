@@ -1,3 +1,4 @@
+import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
@@ -7,6 +8,7 @@ import { updateAgentConfigurationInTransaction } from "../services/agent-configu
 import { approvals, issueApprovals } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
+import { clearMembershipReadCacheForDb } from "../services/membership-read-cache.js";
 // Background plan observations have their own provider-fixture coverage. Runtime
 // auth tests must not send the selected fixture credentials to a real provider.
 vi.mock("../services/subscription-refresh.js", () => ({ refreshSubscriptionConnection: vi.fn().mockResolvedValue(undefined) }));
@@ -21,7 +23,12 @@ import { mkdtemp, realpath, rm, access, readFile, writeFile, stat } from "node:f
 import os from "node:os";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
-import { createDb, type Db, activityLog, companies, agents, agentTaskSessions, heartbeatRuns, companyMemberships, connectionGrants, toolApplications, connectionGrantDelegations, connectionGrantMembers, toolConnections, toolConnectionInstalls, aiConnectionDefaults, aiProviderDefaults, adapterAuthSessions, environments, plugins, issues, issueThreadInteractions, issueRecoveryActions, connectionIntentDeliveries, agentWakeupRequests, companySecrets, companySecretVersions, secretAccessEvents, userSecretDefinitions, principalPermissionGrants } from "@paperclipai/db";
+import { createDb, type Db, activityLog, companies, agents, agentTaskSessions, heartbeatRuns, nativeRunFinalizations, companyMemberships, connectionGrants, toolApplications, connectionGrantDelegations, connectionGrantMembers, toolConnections, toolConnectionInstalls, toolInvocations, aiConnectionDefaults, aiProviderDefaults, adapterAuthSessions, environments, plugins, issues, issueThreadInteractions, issueRecoveryActions, connectionIntentDeliveries, agentWakeupRequests, companySecrets, companySecretVersions, secretAccessEvents, userSecretDefinitions, principalPermissionGrants } from "@paperclipai/db";
+import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
+import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
+import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
+import { PROCESS_IDENTITY_RECORDED } from "../services/native-local-process-stop.js";
+import { issueService } from "../services/issues.js";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
 import { quotaCredentialRecoveryPath, quotaCredentialRecovery, quotaCredentialHash } from "../services/quota-credential-recovery.js";
@@ -1748,7 +1755,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, saved.grantId));
     await expect(service.select({ ...input, binding: selected, userId: "alice", adapterType: "codex_local", model: "openai/gpt-5.4" })).rejects.toThrow("Reconnect");
   });
-  it.each(["openrouter", "gateway"] as const)("preserves Claude custom headers for managed %s connections", async (kind) => {
+  it.each([["openrouter", false], ["gateway", false], ["openrouter", true], ["gateway", true]] as const)("preserves Claude custom headers for managed %s connections (restricted instance %s)", async (kind, restricted) => {
     const provider = kind === "openrouter" ? "openrouter" : "anthropic";
     const routing = { kind, protocol: "messages", auth: "bearer", ...(kind === "gateway" ? { baseUrl: "https://gateway.example/v1" } : {}), models: [] } as const;
     const saved = await service.save(companyId, "alice", { provider, method: "api_key", name: `Headers ${kind}`, ownership: "personal", allAgents: true, agentIds: [], routing: { ...routing, models: [] } }, "fixture-credential");
@@ -1757,13 +1764,14 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     const reference = { type: "secret_ref", secretId: randomUUID(), version: "latest" };
     const inherited = process.env.ANTHROPIC_CUSTOM_HEADERS;
     process.env.ANTHROPIC_CUSTOM_HEADERS = "X-Gateway-Route: inherited-route";
+    const restoreRestriction = setHostProcessRestriction(() => restricted);
     try {
       for (const adapterType of ["claude_local", "paperclip_runner"]) {
         for (const configured of [customHeaders, reference, undefined]) {
           const runtime = await prepareManagedAiRuntime(db, { companyId, agentId, responsibleUserId: "alice", binding: selected, adapterType,
             config: { provider: "acpx", acpxAgent: "claude", env: configured === undefined ? {} : { ANTHROPIC_CUSTOM_HEADERS: configured } } });
           try {
-            const effective = configured ?? process.env.ANTHROPIC_CUSTOM_HEADERS;
+            const effective = configured ?? (restricted ? "" : process.env.ANTHROPIC_CUSTOM_HEADERS);
             const expected = kind === "openrouter" && typeof effective === "string"
               ? openRouterClaudeHeaders(effective)
               : configured;
@@ -1772,6 +1780,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
         }
       }
     } finally {
+      restoreRestriction();
       if (inherited === undefined) delete process.env.ANTHROPIC_CUSTOM_HEADERS;
       else process.env.ANTHROPIC_CUSTOM_HEADERS = inherited;
     }
@@ -2659,6 +2668,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       await db.insert(connectionGrants).values(ids.map(connectionId => ({ ...grant, id: randomUUID(), connectionId })));
       selects.mockClear();
       invalidateInstanceSettingsCache();
+      clearMembershipReadCacheForDb(db);
       const large = await request(app).get(url);
       largeQueries = selects.mock.calls.length;
       expect(large.status).toBe(200);
@@ -3514,6 +3524,566 @@ describe("AI connection recovery delivery", () => {
         expect(issue.status).toBe(scenario === "closed task" ? "done" : "blocked");
       }
     }, 30000,
+  );
+
+  it.each([
+    "adopt",
+    "automatic",
+    "escalated_hold",
+    "encrypted_receipt",
+    "saved_stopped_pid",
+    "liveness_only",
+    "live_process_pid",
+    "manual_block",
+    "assignee_block",
+    "different_blocker",
+    "uncertain_action",
+    "replay_blocked_fence",
+    "unconfirmed_tool",
+    "unknown_api_receipt",
+    "retained_workspace_files",
+    "newer_failure",
+  ] as const)(
+    "recovers runtime native provider authentication blocks and dismisses the auth interruption banner (%s)",
+    async (mode) => {
+      const userId = `runtime-auth-${randomUUID()}`;
+      const runtimeAgentId = randomUUID();
+      const issueId = randomUUID();
+      const failedRunId = randomUUID();
+      const runStartedAt = new Date(Date.now() - 2_000);
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: userId,
+        status: "active",
+        membershipRole: "member",
+      });
+      await db.insert(agents).values({
+        id: runtimeAgentId,
+        companyId,
+        name: "Native Claude Agent",
+        status: "active",
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" },
+        runtimeConfig: mode === "adopt" ? {} : { aiConnection: { provider: "anthropic", method: "subscription", mode: "responsible_user" } },
+      });
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Recover blocked runtime authentication failure",
+        status: "blocked",
+        statusVersion: 2,
+        assigneeAgentId: runtimeAgentId,
+        responsibleUserId: userId,
+      });
+      const encryptedReceiptMaterial =
+        mode === "encrypted_receipt"
+          ? (await localEncryptedProvider.createSecret({
+              value: JSON.stringify({ ok: true, status: 201, outcome: "applied" }),
+            })).material
+          : undefined;
+      const deadPid = 2_000_000_001;
+      const recordedPid =
+        mode === "saved_stopped_pid"
+          ? deadPid
+          : mode === "live_process_pid"
+            ? process.pid
+            : null;
+      await db.insert(heartbeatRuns).values({
+        id: failedRunId,
+        companyId,
+        agentId: runtimeAgentId,
+        runtimeMode: "native",
+        nativeIssueId: issueId,
+        nativePhase: "terminal_failure",
+        status: "failed",
+        createdAt: runStartedAt,
+        startedAt: runStartedAt,
+        finishedAt: new Date(runStartedAt.getTime() + 500),
+        processPid: recordedPid,
+        processGroupId: recordedPid,
+        processStartedAt: recordedPid ? runStartedAt : null,
+        processHostHash: recordedPid ? currentProcessSpaceHash() : null,
+        livenessState: "blocked",
+        errorCode: "native_provider_terminal_failed",
+        error: "Not logged in · Please run /login",
+        responsibleUserId: userId,
+        contextSnapshot: {},
+        resultJson: {
+          providerFailure: {
+            schema: "paperclip.provider-failure.v1",
+            provider: "anthropic",
+            phase: "turn",
+            category: "authentication",
+            retryability: "requires_action",
+            message: "Not logged in",
+          },
+          ...(mode === "encrypted_receipt"
+            ? {
+                apiToolReceipts: {
+                  "call-1": {
+                    state: "completed",
+                    operationId: "op-encrypted-1",
+                    digest: "digest-1",
+                    encryptedResult: encryptedReceiptMaterial,
+                  },
+                },
+              }
+            : {}),
+          ...(mode === "unknown_api_receipt"
+            ? {
+                apiToolReceipts: {
+                  "call-1": {
+                    state: "completed",
+                    operationId: "op-unknown-1",
+                    digest: "digest-1",
+                    result: { ok: false, status: null, error: "api_outcome_unknown", outcome: "unknown" },
+                  },
+                },
+              }
+            : {}),
+          ...(mode === "retained_workspace_files"
+            ? {
+                workspaceRestoreFailure: "restore_failed",
+                workspaceRestoreRecovery: {
+                  schema: "paperclip.workspace-restore-recovery.v1",
+                },
+              }
+            : {}),
+        },
+      });
+      await db.insert(activityLog).values({
+        companyId,
+        actorType: "system",
+        actorId: mode === "assignee_block" ? "native-status-committer" : "heartbeat",
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: issueId,
+        runId: failedRunId,
+        details:
+          mode === "assignee_block"
+            ? {
+                toStatus: "blocked",
+                source: "native_status_decision",
+                reasonCode: "missing_requirements",
+              }
+            : {
+                status: "blocked",
+                _previous: { status: "in_progress" },
+              },
+      });
+      if (recordedPid) {
+        await appendHeartbeatRunEvent(db, {
+          companyId,
+          runId: failedRunId,
+          agentId: runtimeAgentId,
+          eventType: PROCESS_IDENTITY_RECORDED,
+          payload: {
+            targetKind: "local",
+            hostname: os.hostname(),
+            processPid: recordedPid,
+            processGroupId: recordedPid,
+            processStartedAt: runStartedAt.toISOString(),
+          },
+        });
+      }
+      if (mode === "unconfirmed_tool") {
+        await db.insert(toolInvocations).values({
+          companyId,
+          runId: failedRunId,
+          issueId,
+          agentId: runtimeAgentId,
+          toolName: "github.create_issue",
+          riskLevel: "write",
+          status: "pending",
+        });
+      }
+      await db.insert(nativeRunFinalizations).values({
+        runId: failedRunId,
+        companyId,
+        issueId,
+        phase: "terminal_failure",
+        recoveryState: "blocked",
+        failureCode: "native_provider_terminal_failed",
+        failureDetail: { message: "Not logged in" },
+        attempt: 1,
+        controllerGeneration: 1,
+      });
+      if (mode !== "liveness_only") {
+        const recoveryCause =
+          mode === "different_blocker"
+            ? "workspace_validation_failed"
+            : mode === "uncertain_action"
+              ? "uncertain_external_action"
+              : "native_provider_terminal_failed";
+        if (mode === "replay_blocked_fence") {
+          await db.insert(issueRecoveryActions).values({
+            companyId,
+            sourceIssueId: issueId,
+            kind: "active_run_watchdog",
+            status: "resolved",
+            outcome: "handed_back",
+            resolvedAt: new Date(runStartedAt.getTime() + 600),
+            ownerType: "board",
+            returnOwnerAgentId: runtimeAgentId,
+            cause: "native_provider_terminal_failed",
+            fingerprint: `native-auth-retained-fence:${failedRunId}`,
+            nextAction: "Reconcile action outcomes before replaying.",
+            evidence: {
+              runId: failedRunId,
+              automaticRecovery: { policy: "preserve_without_replay_v1", replay: "blocked", runId: failedRunId },
+            },
+          });
+        }
+        const createdAction = await issueRecoveryActionService(db).upsertSourceScoped({
+          companyId,
+          sourceIssueId: issueId,
+          kind: "active_run_watchdog",
+          ownerType: "board",
+          returnOwnerAgentId: runtimeAgentId,
+          cause: recoveryCause,
+          fingerprint: `native-auth:${failedRunId}`,
+          nextAction: "Sign in to Claude",
+          evidence: {
+            runId: failedRunId,
+            nativeFailureBlock: { runId: failedRunId, statusVersion: 2 },
+          },
+        });
+        if (mode === "escalated_hold") {
+          await db
+            .update(issueRecoveryActions)
+            .set({ status: "escalated" })
+            .where(eq(issueRecoveryActions.id, createdAction.id));
+        }
+      }
+
+      const intents = connectionIntentService(db);
+      const card = await intents.requestForRunAuthFailure(failedRunId);
+      expect(card?.interactionId).toBeTruthy();
+
+      const [blockedBefore] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(await taskInterruptionPresentation(db, blockedBefore!)).toMatchObject({
+        responsibility: "user",
+        state: "waiting_for_user",
+        userAction: "reconnect",
+        providerFailure: expect.objectContaining({
+          provider: "anthropic",
+          category: "authentication",
+          message: "Not logged in",
+        }),
+      });
+
+      const account = await service.save(
+        companyId,
+        userId,
+        {
+          provider: "anthropic",
+          method: "subscription",
+          ownership: "personal",
+          name: `Claude subscription ${mode}`,
+          apiKey: "fixture-oauth-token",
+          agentIds: mode === "adopt" ? [] : [runtimeAgentId],
+          allAgents: false,
+        },
+        `fixture-token-${mode}`,
+      );
+      await service.setDefault(companyId, userId, account.grantId);
+
+      if (mode === "manual_block") {
+        await issueService(db).update(issueId, { status: "in_progress", actorUserId: userId });
+        await issueService(db).update(issueId, { status: "blocked", actorUserId: userId });
+        await db.insert(activityLog).values({
+          companyId,
+          actorType: "user",
+          actorId: userId,
+          action: "issue.updated",
+          entityType: "issue",
+          entityId: issueId,
+          details: { status: "blocked", _previous: { status: "in_progress" } },
+        });
+      }
+      if (mode === "newer_failure") {
+        await db.insert(heartbeatRuns).values({
+          companyId,
+          agentId: runtimeAgentId,
+          runtimeMode: "native",
+          nativeIssueId: issueId,
+          status: "failed",
+          finishedAt: new Date(Date.now() + 1_000),
+          createdAt: new Date(Date.now() + 1_000),
+          errorCode: "workspace_unavailable",
+          contextSnapshot: {},
+        });
+      }
+
+      if (mode === "automatic") {
+        await satisfiedConnectionIntentService(db).sweepPending();
+      } else {
+        const [agentRow] = await db.select().from(agents).where(eq(agents.id, runtimeAgentId));
+        await intents.complete(card!.interactionId!, account.connectionId, userId, {
+          ...(mode === "adopt"
+            ? {
+                validatedAdoption: {
+                  agentUpdatedAt: agentRow!.updatedAt,
+                  binding: { provider: "anthropic", method: "subscription", mode: "responsible_user" },
+                },
+              }
+            : {}),
+        });
+      }
+
+      if (mode !== "newer_failure") {
+        const [beforeDeliverIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+        const beforeDeliverInterruption = await taskInterruptionPresentation(db, beforeDeliverIssue!);
+        if (
+          mode === "retained_workspace_files"
+          || mode === "uncertain_action"
+          || mode === "different_blocker"
+          || mode === "replay_blocked_fence"
+        ) {
+          expect(beforeDeliverInterruption).toMatchObject({
+            responsibility: "system",
+            state: "failed",
+            userAction: null,
+          });
+          expect(beforeDeliverInterruption?.providerFailure).toBeUndefined();
+        } else {
+          expect(beforeDeliverInterruption).toMatchObject({
+            responsibility: "system",
+            state: "resolved",
+            canRetry: false,
+            userAction: null,
+          });
+          expect(beforeDeliverInterruption?.providerFailure).toBeUndefined();
+        }
+      }
+
+      const wakeup = vi.fn(async (_agentId, opts) => {
+        await db.insert(agentWakeupRequests).values({
+          companyId,
+          agentId: runtimeAgentId,
+          source: "automation",
+          status: "queued",
+          idempotencyKey: opts.idempotencyKey,
+        });
+        return null;
+      });
+      const delivery = connectionIntentDeliveryService(db, { wakeup } as never);
+      await delivery.deliver(card!.interactionId!);
+
+      const [afterIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      if (
+        mode === "adopt"
+        || mode === "automatic"
+        || mode === "escalated_hold"
+        || mode === "encrypted_receipt"
+        || mode === "saved_stopped_pid"
+        || mode === "liveness_only"
+      ) {
+        expect(afterIssue!.status).toBe("in_progress");
+        const remainingOpen = await db
+          .select({ id: issueRecoveryActions.id })
+          .from(issueRecoveryActions)
+          .where(and(
+            eq(issueRecoveryActions.companyId, companyId),
+            eq(issueRecoveryActions.sourceIssueId, issueId),
+            sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+          ));
+        expect(remainingOpen).toHaveLength(0);
+        const [finalization] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, failedRunId));
+        expect(finalization?.failureDetail).toMatchObject({ replacementDenied: "ai_connection_restored" });
+        expect(wakeup).toHaveBeenCalledTimes(1);
+        expect(wakeup).toHaveBeenCalledWith(
+          runtimeAgentId,
+          expect.objectContaining({
+            contextSnapshot: expect.objectContaining({
+              issueId,
+              interactionId: card!.interactionId,
+              forceFreshSession: true,
+            }),
+          }),
+        );
+      } else {
+        expect(afterIssue!.status).toBe("blocked");
+        expect(wakeup).not.toHaveBeenCalled();
+        if (mode !== "newer_failure") {
+          const afterInterruption = await taskInterruptionPresentation(db, afterIssue!);
+          expect(afterInterruption).toMatchObject({
+            responsibility: "system",
+            state: "failed",
+            userAction: null,
+          });
+          expect(afterInterruption?.providerFailure).toBeUndefined();
+        }
+        if (mode === "replay_blocked_fence") {
+          const [fencedAction] = await db
+            .select()
+            .from(issueRecoveryActions)
+            .where(and(
+              eq(issueRecoveryActions.companyId, companyId),
+              eq(issueRecoveryActions.sourceIssueId, issueId),
+              eq(issueRecoveryActions.fingerprint, `native-auth-retained-fence:${failedRunId}`),
+            ));
+          expect(fencedAction?.evidence).toMatchObject({
+            automaticRecovery: { replay: "blocked" },
+          });
+        }
+      }
+    },
+    30000,
+  );
+
+  it(
+    "keeps an unanswered question waiting for the user when an accepted AI connection card clears an old resolved restore hold",
+    async () => {
+      const userId = `runtime-auth-question-${randomUUID()}`;
+      const runtimeAgentId = randomUUID();
+      const issueId = randomUUID();
+      const priorRunId = randomUUID();
+      const failedRunId = randomUUID();
+      const runStartedAt = new Date(Date.now() - 2_000);
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: userId,
+        status: "active",
+        membershipRole: "member",
+      });
+      await db.insert(agents).values({
+        id: runtimeAgentId,
+        companyId,
+        name: "Native Claude Question Agent",
+        status: "active",
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" },
+        runtimeConfig: { aiConnection: { provider: "anthropic", method: "subscription", mode: "responsible_user" } },
+      });
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Preserve unanswered question after AI sign-in",
+        status: "in_progress",
+        statusVersion: 2,
+        assigneeAgentId: runtimeAgentId,
+        responsibleUserId: userId,
+      });
+      await db.insert(issueRecoveryActions).values({
+        companyId,
+        sourceIssueId: issueId,
+        kind: "active_run_watchdog",
+        status: "resolved",
+        outcome: "handed_back",
+        resolvedAt: new Date(runStartedAt.getTime() - 1_000),
+        ownerType: "board",
+        returnOwnerAgentId: runtimeAgentId,
+        cause: "workspace_restore_failed",
+        fingerprint: `resolved-restore-hold:${priorRunId}`,
+        nextAction: "Workspace files were already recovered.",
+        evidence: {
+          runId: priorRunId,
+          workspaceRestoreRecovery: {
+            schema: "paperclip.workspace-restore-recovery.v1",
+            status: "recovered",
+            recoveredAt: new Date(runStartedAt.getTime() - 1_000).toISOString(),
+          },
+        },
+      });
+      await db.insert(heartbeatRuns).values({
+        id: failedRunId,
+        companyId,
+        agentId: runtimeAgentId,
+        runtimeMode: "native",
+        nativeIssueId: issueId,
+        nativePhase: "terminal_failure",
+        status: "failed",
+        createdAt: runStartedAt,
+        startedAt: runStartedAt,
+        finishedAt: new Date(runStartedAt.getTime() + 500),
+        livenessState: "blocked",
+        errorCode: "native_provider_terminal_failed",
+        error: "Not logged in · Please run /login",
+        responsibleUserId: userId,
+        contextSnapshot: {},
+        resultJson: {
+          providerFailure: {
+            schema: "paperclip.provider-failure.v1",
+            provider: "anthropic",
+            phase: "turn",
+            category: "authentication",
+            retryability: "requires_action",
+            message: "Not logged in",
+          },
+        },
+      });
+      const [questionRow] = await db
+        .insert(issueThreadInteractions)
+        .values({
+          companyId,
+          issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          continuationPolicy: "wake_assignee",
+          payload: {
+            version: 1,
+            supersedeOnUserComment: false,
+            questions: [
+              {
+                id: "scope",
+                prompt: "Choose the scope",
+                selectionMode: "single",
+                required: true,
+                options: [
+                  { id: "small", label: "Small" },
+                  { id: "full", label: "Full" },
+                ],
+              },
+            ],
+          },
+        })
+        .returning();
+
+      const intents = connectionIntentService(db);
+      const card = await intents.requestForRunAuthFailure(failedRunId);
+      expect(card?.interactionId).toBeTruthy();
+      const account = await service.save(
+        companyId,
+        userId,
+        {
+          provider: "anthropic",
+          method: "subscription",
+          ownership: "personal",
+          name: "Claude subscription question gate",
+          apiKey: "fixture-oauth-token",
+          agentIds: [runtimeAgentId],
+          allAgents: false,
+        },
+        "fixture-token-question",
+      );
+      await intents.complete(card!.interactionId!, account.connectionId, userId);
+
+      const [currentIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const withPendingQuestion = await taskInterruptionPresentation(db, currentIssue!);
+      expect(withPendingQuestion).toMatchObject({
+        responsibility: "user",
+        state: "waiting_for_user",
+        userAction: "question",
+      });
+      expect(withPendingQuestion?.providerFailure).toBeUndefined();
+
+      await db
+        .update(issueThreadInteractions)
+        .set({ status: "accepted" })
+        .where(eq(issueThreadInteractions.id, questionRow!.id));
+      const afterQuestionAnswered = await taskInterruptionPresentation(db, currentIssue!);
+      expect(afterQuestionAnswered).toMatchObject({
+        responsibility: "system",
+        state: "resolved",
+        canRetry: false,
+        userAction: null,
+      });
+      expect(afterQuestionAnswered?.providerFailure).toBeUndefined();
+    },
+    30000,
   );
 });
 

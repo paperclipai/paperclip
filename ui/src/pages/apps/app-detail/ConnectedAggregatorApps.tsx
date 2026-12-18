@@ -9,6 +9,7 @@ import { toolsApi } from "@/api/tools";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { queryKeys } from "@/lib/queryKeys";
+import { aggregatorAppsQueryOptions } from "../aggregator-apps-query";
 import { AppLogo } from "../AppLogo";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
@@ -17,16 +18,14 @@ const catalogBySlug = new Map(AGGREGATOR_APP_CATALOG.map(app => [app.slug, app])
 export function ConnectedAggregatorApps({ connection }: { connection: ToolConnection }) {
   const queryClient = useQueryClient();
   const { userId, settled, failed } = useAccountIdentity();
-  const queryKey = queryKeys.tools.aggregatorApps(connection.id, userId);
   const firstRefreshFor = useRef<string | null>(null);
   const identityKey = JSON.stringify([connection.id, userId]);
-  const query = useQuery({
-    queryKey,
-    queryFn: () => toolsApi.listAggregatorApps(connection.id),
-    enabled: settled,
-    refetchOnWindowFocus: "always",
-    refetchInterval: query => query.state.data?.sync.status === "syncing" ? 1500 : 60_000,
-  });
+  const query = useQuery(
+    aggregatorAppsQueryOptions(connection.id, userId, {
+      enabled: settled,
+      queryClient,
+    }),
+  );
   const queryView = useQueryView(query);
   const refresh = useMutation({
     mutationFn: (_viewingUserId: string | null) => toolsApi.syncAggregatorApps(connection.id, true),

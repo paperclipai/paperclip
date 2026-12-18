@@ -38,7 +38,7 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
 
   async function compare(companyId: string, filters: IssueFilters) {
     const svc = issueService(ctx.db);
-    const scan = await svc.list(companyId, filters);
+    const scan = await svc.list(companyId, { ...filters, touchedCandidates: "scan" });
     const ranked = await svc.list(companyId, { ...filters, touchedCandidates: "participation" });
     expect(ranked.map((row) => row.id)).toEqual(scan.map((row) => row.id));
     expect(JSON.parse(JSON.stringify(ranked))).toEqual(JSON.parse(JSON.stringify(scan)));
@@ -487,7 +487,10 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
         if (prop === "execute") {
           return async (...args: Parameters<typeof target.execute>) => {
             const res = await target.execute(...args);
-            bucketExecCalls += 1;
+            const rows = Array.isArray(res) ? res : Array.from(res as Iterable<unknown>);
+            if (rows.some((row) => (row as { id?: string } | null)?.id === critFresh)) {
+              bucketExecCalls += 1;
+            }
             // After the critical bucket's atomic query finishes, move `critFresh` into `high`.
             if (!downgraded && bucketExecCalls === 1) {
               downgraded = true;
@@ -796,9 +799,10 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
         svc.list(companyId, { ...baseHourly, sortField: "created", sortDir: "desc", limit: 2 }),
       );
       expect(captured.result.map((row) => row.id)).toEqual([newerCommentOnlyId, newerSplitMatchId]);
-      expect(captured.queries.some((q) => q.query.includes("remaining_probe AS MATERIALIZED"))).toBe(true);
+      const phase1Query = captured.queries.find((q) => q.query.includes("remaining_probe AS MATERIALIZED"));
+      expect(phase1Query).toBeDefined();
       expect(captured.queries.some((q) => q.query.includes("task_search.score"))).toBe(false);
-      expect(captured.queries.some((q) => q.query.includes("LEFT JOIN LATERAL"))).toBe(false);
+      expect(phase1Query!.query.includes("LEFT JOIN LATERAL")).toBe(false);
 
       // Lowered-cap parity tests covering `resolveWithinCutoff` overflow and Stage 3b (`prefix_ids`) hit, fall-through, and exhaustion.
       const doneConditions = [eq(issues.companyId, companyId), eq(issues.status, "done"), readCondition];
@@ -1094,6 +1098,12 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       expect(participation.result.length).toBeGreaterThan(0);
       const participationQuery = participation.queries.find((q) => q.query.includes("participant_ids AS MATERIALIZED"));
       expect(participationQuery).toBeDefined();
+      // Literal positive integer LIMITs must be inlined so PostgreSQL generic plans see exact row bounds.
+      expect(participationQuery!.query).toContain("LIMIT 20");
+      expect(participationQuery!.query).toContain("LIMIT 2501");
+      expect(participationQuery!.query).not.toMatch(/LIMIT \$\d+/i);
+      // Early archive reactivation probes must bound by `> ea.archived_at` instead of scanning pre-archive history.
+      expect(participationQuery!.query).not.toContain("early_status_logs AS MATERIALIZED");
       const participationNodes = await explainGenericPlan(planDb, participationQuery!);
       for (const expectedIndex of [
         "issues_company_human_origin_creator_idx",
@@ -2032,5 +2042,386 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     expect(JSON.parse(JSON.stringify(priorityBoundaryPage))).toEqual(
       JSON.parse(JSON.stringify(megaPriorityReference.slice(10, 30))),
     );
+
+    const { result: unboundedMegaPriority, queries: unboundedQueries } = await captureClientQueries(ctx.db, () =>
+      svc.list(companyId, {
+        ...baseFilters,
+        sortField: undefined,
+        sortDir: undefined,
+        limit: undefined,
+        offset: 0,
+      }),
+    );
+    expect(unboundedQueries.some((q) => q.query.includes("unbounded_comments_agg AS MATERIALIZED"))).toBe(true);
+    expect(JSON.parse(JSON.stringify(unboundedMegaPriority))).toEqual(
+      JSON.parse(JSON.stringify(megaPriorityReference)),
+    );
+  });
+
+  it("handles priority buckets between 1500 and 3000 rows in a single adaptive query with exact parity and indexed generic plans", async () => {
+    const companyId = randomUUID();
+    const userId = `adaptive-${randomUUID()}`;
+    await ctx.db.insert(companies).values({
+      id: companyId,
+      name: "Adaptive Priority",
+      issuePrefix: `A${companyId.slice(0, 6).toUpperCase()}`,
+    });
+
+    await ctx.db.execute(sql`
+      INSERT INTO issues (
+        id, company_id, title, status, priority, scope, visibility,
+        created_by_user_id, created_at, updated_at
+      )
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        'High #' || g,
+        CASE WHEN g <= 1800 THEN 'todo' ELSE 'done' END,
+        CASE WHEN g <= 20 THEN 'critical' WHEN g <= 1820 THEN 'high' ELSE 'medium' END,
+        'board',
+        'open',
+        ${userId},
+        TIMESTAMP WITH TIME ZONE '2026-10-01T00:00:00Z' + (g * interval '1 minute'),
+        TIMESTAMP WITH TIME ZONE '2026-10-01T00:00:00Z' + (g * interval '1 minute')
+      FROM generate_series(1, 2200) AS g
+    `);
+
+    const oldestHighRows = await ctx.db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(eq(issues.companyId, companyId))
+      .orderBy(issues.updatedAt)
+      .limit(50);
+    const boostedByCommentId = oldestHighRows[25]!.id;
+    const boostedByLogId = oldestHighRows[26]!.id;
+    const notBoostedByReadId = oldestHighRows[27]!.id;
+
+    await ctx.db.insert(issueComments).values({
+      companyId,
+      issueId: boostedByCommentId,
+      authorUserId: userId,
+      authorType: "user",
+      body: "recent boost comment",
+      createdAt: new Date("2026-10-03T12:00:00Z"),
+    });
+    await ctx.db.insert(activityLog).values([
+      {
+        companyId,
+        entityType: "issue",
+        entityId: boostedByLogId,
+        actorType: "user",
+        actorId: userId,
+        action: "issue.updated",
+        createdAt: new Date("2026-10-03T11:00:00Z"),
+      },
+      {
+        companyId,
+        entityType: "issue",
+        entityId: notBoostedByReadId,
+        actorType: "user",
+        actorId: userId,
+        action: "issue.read_marked",
+        createdAt: new Date("2026-10-03T13:00:00Z"),
+      },
+      {
+        companyId,
+        entityType: "issue",
+        entityId: "not-a-valid-uuid",
+        actorType: "user",
+        actorId: userId,
+        action: "issue.updated",
+        createdAt: new Date("2026-10-03T14:00:00Z"),
+      },
+    ]);
+
+    const readCondition = await issueReadSqlCondition(ctx.db, {
+      type: "board",
+      source: "cloud_tenant",
+      userId,
+      authorizingUserId: userId,
+      isInstanceAdmin: false,
+    } as never);
+    const svc = issueService(ctx.db);
+    const activeFilters: IssueFilters = {
+      readCondition,
+      status: "todo",
+      listProjection: "index",
+      includeRoutineExecutions: true,
+    };
+
+    const fullActive = await svc.list(companyId, activeFilters);
+
+    const uncapped = await captureClientQueries(ctx.db, () =>
+      svc.list(companyId, { ...activeFilters, limit: 100, offset: 0 }),
+    );
+    expect(uncapped.result.map((r) => r.id)).toEqual(fullActive.slice(0, 100).map((r) => r.id));
+    expect(JSON.parse(JSON.stringify(uncapped.result))).toEqual(JSON.parse(JSON.stringify(fullActive.slice(0, 100))));
+    expect(uncapped.result.map((r) => r.id)).toContain(boostedByCommentId);
+    expect(uncapped.result.map((r) => r.id)).toContain(boostedByLogId);
+    expect(uncapped.result.map((r) => r.id)).not.toContain(notBoostedByReadId);
+    expect(uncapped.queries.some((q) => q.query.includes("recent_log_issues AS MATERIALIZED"))).toBe(false);
+
+    const noiseIssueId = oldestHighRows[40]!.id;
+    await ctx.db.execute(sql`
+      INSERT INTO issue_comments (
+        id, company_id, issue_id, author_user_id, author_type, body, created_at, updated_at
+      )
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        ${noiseIssueId}::uuid,
+        ${userId},
+        'user',
+        'noise-' || g,
+        TIMESTAMP WITH TIME ZONE '2026-10-03T00:00:00Z' + (g * interval '1 second'),
+        TIMESTAMP WITH TIME ZONE '2026-10-03T00:00:00Z' + (g * interval '1 second')
+      FROM generate_series(1, 2600) AS g
+    `);
+    await ctx.db.execute(sql`ANALYZE issues`);
+    await ctx.db.execute(sql`ANALYZE issue_comments`);
+    await ctx.db.execute(sql`ANALYZE activity_log`);
+
+    const fullActiveAfterNoise = await svc.list(companyId, activeFilters);
+    const planDb = createDb(ctx.connectionString, { maxConnections: 1 });
+    try {
+      const capped = await captureClientQueries(planDb, () =>
+        issueService(planDb).list(companyId, { ...activeFilters, limit: 100, offset: 0 }),
+      );
+      expect(capped.result.map((r) => r.id)).toEqual(fullActiveAfterNoise.slice(0, 100).map((r) => r.id));
+      expect(JSON.parse(JSON.stringify(capped.result))).toEqual(JSON.parse(JSON.stringify(fullActiveAfterNoise.slice(0, 100))));
+      expect(capped.queries.some((q) => q.query.includes("recent_log_issues AS MATERIALIZED"))).toBe(false);
+
+      const narrowQuery = capped.queries.find(
+        (q) => q.query.includes("recent_company_comments AS MATERIALIZED") && q.params.includes("high"),
+      );
+      expect(narrowQuery).toBeDefined();
+      const nodes = await explainGenericPlan(planDb, narrowQuery!);
+      expect(
+        nodes.some((n) => n.index === "issue_comments_company_created_at_idx" && (n.loops ?? 0) > 0),
+        `nodes: ${JSON.stringify(nodes)}`,
+      ).toBe(true);
+      expect(
+        nodes.some((n) => n.index === "activity_log_company_issue_created_idx" && (n.loops ?? 0) > 0),
+        `nodes: ${JSON.stringify(nodes)}`,
+      ).toBe(true);
+      expect(nodes.some((n) => n.type === "Seq Scan" && n.relation === "issue_comments")).toBe(false);
+      expect(nodes.some((n) => n.type === "Seq Scan" && n.relation === "activity_log")).toBe(false);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("routes default touchedByUserId and unreadForUserId through participation candidates with priority-bucket cutoff parity", async () => {
+    const companyId = randomUUID();
+    const userA = `user-a-${randomUUID()}`;
+    const userB = `user-b-${randomUUID()}`;
+    await ctx.db.insert(companies).values({
+      id: companyId,
+      name: "Default Participation Dispatch",
+      issuePrefix: `DP${companyId.slice(0, 5).toUpperCase()}`,
+    });
+    const [agent] = await ctx.db.insert(agents).values({
+      companyId,
+      name: "Worker",
+      adapterType: "process",
+      status: "active",
+    }).returning();
+    const [project] = await ctx.db.insert(projects).values({
+      companyId,
+      name: "Priority Project",
+      status: "in_progress",
+    }).returning();
+
+    const makeIssue = async (
+      title: string,
+      priority: "critical" | "high" | "medium" | "low",
+      minute: number,
+      overrides: Partial<typeof issues.$inferInsert> = {},
+    ) => {
+      const [row] = await ctx.db.insert(issues).values({
+        companyId,
+        title,
+        status: "todo",
+        priority,
+        originKind: "manual",
+        createdByUserId: userA,
+        createdAt: at(0),
+        updatedAt: at(minute),
+        ...overrides,
+      }).returning();
+      return row!.id;
+    };
+
+    const critVisible = await makeIssue("crit-visible", "critical", 10, { projectId: project!.id });
+    const critArchivedReactivated = await makeIssue("crit-archived-reactivated", "critical", 5);
+    const critArchivedQuiet = await makeIssue("crit-archived-quiet", "critical", 20);
+    await ctx.db.insert(issueInboxArchives).values([
+      { companyId, issueId: critArchivedReactivated, userId: userA, archivedAt: at(6) },
+      { companyId, issueId: critArchivedQuiet, userId: userA, archivedAt: at(900) },
+    ]);
+    await ctx.db.insert(issueComments).values({
+      companyId,
+      issueId: critArchivedReactivated,
+      authorUserId: userB,
+      authorType: "user",
+      body: "reactivating critical issue",
+      createdAt: at(7),
+    });
+
+    await makeIssue("high-1", "high", 30, { projectId: project!.id });
+    await makeIssue("high-2", "high", 25);
+
+    const mediumIds: string[] = [];
+    for (let i = 0; i < 12; i++) {
+      mediumIds.push(await makeIssue(`med-${i}`, "medium", 40 + i, {
+        projectId: i % 2 === 0 ? project!.id : null,
+      }));
+    }
+    const medBoostedByComment = mediumIds[0]!;
+    const medBoostedByLog = mediumIds[1]!;
+    const medTiedAtCutoff = mediumIds[2]!;
+    await ctx.db.insert(issueComments).values({
+      companyId,
+      issueId: medBoostedByComment,
+      authorAgentId: agent!.id,
+      authorType: "agent",
+      body: "late agent comment",
+      createdAt: at(500),
+    });
+    await ctx.db.insert(activityLog).values({
+      companyId,
+      entityType: "issue",
+      entityId: medBoostedByLog,
+      actorType: "agent",
+      actorId: agent!.id,
+      action: "issue.updated",
+      details: { status: "in_progress" },
+      createdAt: at(490),
+    });
+    await ctx.db.insert(issueComments).values({
+      companyId,
+      issueId: medTiedAtCutoff,
+      authorAgentId: agent!.id,
+      authorType: "agent",
+      body: "tie at cutoff",
+      createdAt: at(50),
+    });
+
+    for (let i = 0; i < 8; i++) {
+      await makeIssue(`low-${i}`, "low", 800 + i);
+    }
+
+    const otherOnly = await makeIssue("other-only", "critical", 950, { createdByUserId: userB });
+    await ctx.db.insert(issueComments).values({
+      companyId,
+      issueId: otherOnly,
+      authorAgentId: agent!.id,
+      authorType: "agent",
+      body: "not touched by A",
+      createdAt: at(960),
+    });
+
+    const dualTouched = await makeIssue("dual-touched", "high", 28, { createdByUserId: userA });
+    await ctx.db.insert(issueComments).values([
+      {
+        companyId,
+        issueId: dualTouched,
+        authorUserId: userB,
+        authorType: "user",
+        body: "user B participates",
+        createdAt: at(29),
+      },
+      {
+        companyId,
+        issueId: dualTouched,
+        authorAgentId: agent!.id,
+        authorType: "agent",
+        body: "unread for both",
+        createdAt: at(600),
+      },
+    ]);
+    await ctx.db.insert(issueComments).values({
+      companyId,
+      issueId: critVisible,
+      authorAgentId: agent!.id,
+      authorType: "agent",
+      body: "unread on crit",
+      createdAt: at(610),
+    });
+    await ctx.db.insert(issueReadStates).values({
+      companyId,
+      issueId: medBoostedByComment,
+      userId: userA,
+      lastReadAt: at(700),
+    });
+
+    const svc = issueService(ctx.db);
+    const readCondition = sql<boolean>`true`;
+
+    const checkParity = async (
+      filters: IssueFilters,
+      expectParticipationQuery: boolean,
+      expectPriorityBounds: boolean,
+    ) => {
+      const scanRows = await svc.list(companyId, { ...filters, touchedCandidates: "scan" });
+      const captured = await captureClientQueries(ctx.db, () => svc.list(companyId, filters));
+      expect(captured.result.map((r) => r.id)).toEqual(scanRows.map((r) => r.id));
+      expect(JSON.parse(JSON.stringify(captured.result))).toEqual(JSON.parse(JSON.stringify(scanRows)));
+      expect(captured.queries.some((q) => q.query.includes("participant_ids AS MATERIALIZED"))).toBe(expectParticipationQuery);
+      if (expectPriorityBounds) {
+        expect(captured.queries.some((q) => q.query.includes("priority_bounds AS MATERIALIZED"))).toBe(true);
+      }
+      return captured.result;
+    };
+
+    const defaultTouched = await checkParity(
+      { readCondition, touchedByUserId: userA, limit: 8, offset: 0 },
+      true,
+      true,
+    );
+    expect(defaultTouched.map((r) => r.id)).toContain(medBoostedByComment);
+    expect(defaultTouched.map((r) => r.id)).toContain(medBoostedByLog);
+
+    await checkParity(
+      { readCondition, touchedByUserId: userA, limit: 5, offset: 3 },
+      true,
+      true,
+    );
+    await checkParity(
+      { readCondition, touchedByUserId: userA, inboxArchivedByUserId: userA, limit: 6, offset: 0 },
+      true,
+      true,
+    );
+    await checkParity(
+      { readCondition, touchedByUserId: userA, projectId: project!.id, limit: 5, offset: 0 },
+      true,
+      true,
+    );
+    await checkParity(
+      { readCondition, touchedByUserId: userA, sortField: "updated", sortDir: "desc", limit: 6, offset: 0 },
+      true,
+      false,
+    );
+    await checkParity(
+      { readCondition, touchedByUserId: userA, sortField: "created", sortDir: "desc", limit: 6, offset: 0 },
+      true,
+      false,
+    );
+    await checkParity(
+      { readCondition, unreadForUserId: userA, limit: 5, offset: 0 },
+      true,
+      true,
+    );
+    await checkParity(
+      { readCondition, touchedByUserId: userA, unreadForUserId: userA, limit: 5, offset: 0 },
+      true,
+      true,
+    );
+    const crossUser = await checkParity(
+      { readCondition, touchedByUserId: userA, unreadForUserId: userB, limit: 5, offset: 0 },
+      true,
+      true,
+    );
+    expect(crossUser.map((r) => r.id)).toEqual([dualTouched]);
   });
 });

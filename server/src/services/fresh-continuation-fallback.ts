@@ -8,8 +8,7 @@ import {
 } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
-import { taskHistoryReadsForRun } from "./queued-comment-delivery.js";
-import { undeliveredLegacyUserCommentIds } from "./explicit-native-continuation.js";
+import { taskHistoryReadsForRun, undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../agent-run-cancellation.js";
 import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";

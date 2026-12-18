@@ -1,10 +1,11 @@
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
+import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../../assigned-mcp-invalidation-guard.js";
 import { writeToolConnectionHealthChange } from "../../tool-connection-health-notifications.js";
 import type { ActorInfo, DbTransaction } from "../types.js";
 import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { createOAuthClientProtocol, storedOAuthTokenEndpointAuthMethod } from "./client.js";
 import { oauthConfig, normalizeOauthScopes, resolveGrantedOauthScopes } from "./metadata.js";
-import { GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE, googleWorkspaceEffectiveScopes, googleWorkspaceSubmittedScopesIn, isGoogleWorkspaceScopeGrant } from "@paperclipai/shared";
+import { GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE, googleWorkspaceEffectiveScopes, googleWorkspaceSubmittedScopesIn, isGoogleWorkspaceScopeGrant, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
 import { emitConnectionUpdated } from "../../connector-telemetry.js";
 import { deleteGoogleContentWhenAccessEnds } from "../connections/google-content-retention.js";
 import { connectionHasOAuthCredential } from "../connections/first-sign-in.js";
@@ -259,22 +260,24 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
                   actorForSecret(credentialActor),
                 );
               }
-              const [committed] = await tx
-                .update(connectionGrants)
-                .set({
-                  providerTenant: sql`jsonb_set(coalesce(${connectionGrants.providerTenant}, '{}'::jsonb), '{oauth}', (coalesce(${connectionGrants.providerTenant}->'oauth', '{}'::jsonb) || ${JSON.stringify(oauthUpdates)}::jsonb) - 'refreshLease')`,
-                  status: "active",
-                  updatedAt: now(),
-                })
-                .where(
-                  and(
-                    eq(connectionGrants.id, grant.id),
-                    eq(connectionGrants.companyId, grant.companyId),
-                    eq(connectionGrants.status, "active"),
-                    sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${lease.leaseId}`,
-                  ),
-                )
-                .returning();
+              const [committed] = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+                tx
+                  .update(connectionGrants)
+                  .set({
+                    providerTenant: sql`jsonb_set(coalesce(${connectionGrants.providerTenant}, '{}'::jsonb), '{oauth}', (coalesce(${connectionGrants.providerTenant}->'oauth', '{}'::jsonb) || ${JSON.stringify(oauthUpdates)}::jsonb) - 'refreshLease')`,
+                    status: "active",
+                    updatedAt: now(),
+                  })
+                  .where(
+                    and(
+                      eq(connectionGrants.id, grant.id),
+                      eq(connectionGrants.companyId, grant.companyId),
+                      eq(connectionGrants.status, "active"),
+                      sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${lease.leaseId}`,
+                    ),
+                  )
+                  .returning(),
+              );
               return committed;
             });
             if (!updated)
@@ -514,10 +517,10 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
           throw error;
         }
 
-        if (connection.config.sourceTemplateKey === "google-workspace") {
+        if (isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey)) {
           token.scope = googleWorkspaceSubmittedScopesIn(normalizeOauthScopes(token.scope)).join(" ");
         }
-        if (connection.config.sourceTemplateKey === "google-workspace"
+        if (isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey)
           && !isGoogleWorkspaceScopeGrant(normalizeOauthScopes(token.scope))) {
           await db.update(connectionGrants).set({ status: "needs_reauthorization", updatedAt: now() })
             .where(and(eq(connectionGrants.id, grant.id), eq(connectionGrants.companyId, connection.companyId)));
@@ -591,7 +594,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
             unrequestedScopes: grantOauth.unrequestedScopes,
           },
         });
-        if (connection.config.sourceTemplateKey === "google-workspace") {
+        if (isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey)) {
           refreshed.scopes = googleWorkspaceEffectiveScopes(normalizeOauthScopes(grantOauth.requestedScopes ?? grantOauth.scopes), refreshed.scopes);
         }
         const oauthUpdates = {
@@ -606,23 +609,26 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
             tokenType: token.tokenType,
             refreshedAt: now().toISOString(),
         };
-        const commitGrant = (tx: Db, access: ToolCredentialSecretRef) => tx
-          .update(connectionGrants)
-          .set({
-            providerTenant: sql`jsonb_set(coalesce(${connectionGrants.providerTenant}, '{}'::jsonb), '{oauth}', (coalesce(${connectionGrants.providerTenant}->'oauth', '{}'::jsonb) || ${JSON.stringify(oauthUpdates)}::jsonb) - 'refreshLease')`,
-            credentialSecretRefs: credentialSecretRefsWith(access),
-            status: "active",
-            updatedAt: now(),
-          })
-          .where(
-            and(
-              eq(connectionGrants.id, grant.id),
-              eq(connectionGrants.companyId, grant.companyId),
-              eq(connectionGrants.status, "active"),
-              sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${lease.leaseId}`,
-            ),
-          )
-          .returning();
+        const commitGrant = (tx: Db, access: ToolCredentialSecretRef) =>
+          withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+            tx
+              .update(connectionGrants)
+              .set({
+                providerTenant: sql`jsonb_set(coalesce(${connectionGrants.providerTenant}, '{}'::jsonb), '{oauth}', (coalesce(${connectionGrants.providerTenant}->'oauth', '{}'::jsonb) || ${JSON.stringify(oauthUpdates)}::jsonb) - 'refreshLease')`,
+                credentialSecretRefs: credentialSecretRefsWith(access),
+                status: "active",
+                updatedAt: now(),
+              })
+              .where(
+                and(
+                  eq(connectionGrants.id, grant.id),
+                  eq(connectionGrants.companyId, grant.companyId),
+                  eq(connectionGrants.status, "active"),
+                  sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${lease.leaseId}`,
+                ),
+              )
+              .returning(),
+          );
         const [updated] = machineSignIn
           ? await withAccountHomeSecretMutationLock(undefined, connection.companyId, () =>
             writeToolConnectionHealthChange(db, connection, async (tx) => {
@@ -676,19 +682,21 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
               },
             },
           };
-          await db
-            .update(toolConnections)
-            .set({
-              config: nextConfig,
-              transportConfig: nextConfig,
-              updatedAt: now(),
-            })
-            .where(
-              and(
-                eq(toolConnections.id, latestConnection.id),
-                eq(toolConnections.companyId, latestConnection.companyId),
+          await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+            db
+              .update(toolConnections)
+              .set({
+                config: nextConfig,
+                transportConfig: nextConfig,
+                updatedAt: now(),
+              })
+              .where(
+                and(
+                  eq(toolConnections.id, latestConnection.id),
+                  eq(toolConnections.companyId, latestConnection.companyId),
+                ),
               ),
-            );
+          );
         }
         const previousKeys = new Set(
           grant.credentialSecretRefs.map(

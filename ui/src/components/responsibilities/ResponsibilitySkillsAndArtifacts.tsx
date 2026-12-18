@@ -16,7 +16,7 @@ function SectionHeading({ id, title, count, question, action }: { id: string; ti
     <div className="flex flex-wrap items-end justify-between gap-2">
       <div className="flex min-w-0 flex-col gap-1">
         <h2 id={id} className="text-base font-semibold text-foreground">
-          {title} <span className="text-sm font-normal tabular-nums text-muted-foreground">{count}</span>
+          {title} <span className="count-badge text-sm font-normal tabular-nums text-muted-foreground">{count}</span>
         </h2>
         <p className="text-sm text-muted-foreground">{question}</p>
       </div>

@@ -23,7 +23,7 @@ its existing implementation is broken.
 | Telegram | [December 10, 2026 baseline](#telegram-december-10-2026) | All eleven core experiences (Q01–Q11), 5-step setup wizard, `/connect` self-service linking, long-polling transport, server restart recovery, and removal cleanup observed live in Telegram Desktop against a local candidate; limited scope below. |
 | Speko | Not yet indexed | Establish applicable conversational paths and equivalents for controls; no qualification claim here. |
 | AgentMail | Not yet indexed | Include email reply and authenticated handoff behavior; no qualification claim here. |
-| iMessage Photon | Not yet indexed | Audit all applicable question paths; no qualification claim here. |
+| iMessage Photon | [December 12, 2026 baseline](#imessage-photon-december-12-2026) | All eleven core experiences (Q01–Q11), native iMessage polls, multi-question sequential drafts, planning + confirmation rejection reasons, inbound/outbound media (PNG, HEIC preview, PDF), >5,600-char multipart replies, two-way tapback reactions, pause/resume, offline restart catch-up, and pending-sender confirmation observed live in macOS `Messages.app` against a local candidate; limited scope below. |
 
 Do not turn an untested native path into “unsupported” or “not applicable.”
 Research provider capabilities before choosing a response path. A text/reply-only
@@ -172,6 +172,39 @@ correlated with persisted Paperclip DB records.
 `getWebhookInfo.url` was `""`, confirmed zero bot-token leaks across server logs
 and API responses, stopped the isolated dev server, and deleted temporary local
 credentials and embedded DB files.
+
+## iMessage Photon: December 12, 2026
+
+**Scope:** live macOS `Messages.app` DM ↔ Photon Cloud Pro shared allocation ↔
+local Paperclip candidate (`http://localhost:3129`, embedded PostgreSQL) with a
+live `paperclip_runner`/`codex` agent (`PhotonBot`) plus deterministic Q03–Q11
+interaction fixtures on the same live Photon endpoint. Verified end-to-end
+alongside two-way tapback reactions (`👀` receipt reactions + inbound tapbacks),
+5-message rapid bursts, hard server kill + offline catch-up recovery, pause/resume
+cutoff, `/status` and `/new` task control, inbound PNG (with `U+FFFC` stripping),
+real HEIC-to-JPEG preview conversion, inbound PDF, outbound PNG upload/delivery,
+5,609-char Unicode multipart splitting, and plan document (`key: plan`) +
+confirmation rejection workflows.
+
+| ID | Path exercised in macOS `Messages.app` | Observed functional result | Good / best feasible | Scope notes |
+| --- | --- | --- | --- | --- |
+| Q01 | Free-text prompt + `/answer` / direct reply | Pass after repair | ✓ / ✓ | Removed spurious `1. Type an answer` placeholder line for free-text questions; exact custom text saved and delivered to `PhotonBot`. |
+| Q02 | Native iMessage poll (`client.polls.create`) + `/answer` fallback | Pass | ✓ / ✓ | Option descriptions and `(recommended)` labels preserved in text prompt alongside native Photon poll; single continuation wake verified. |
+| Q03 | Numbered 12-option text prompt (>10 poll limit) + `/answer` | Pass | ✓ / ✓ | Selected option 11 (`reg_11`) cleanly via `/answer <ref>.1 11`; settled in place. |
+| Q04 | Multi-select numbered prompt + comma-separated `/answer` | Pass | ✓ / ✓ | Selected `1, 3` (`["web", "mac"]`); exact multi-selection saved and settled. |
+| Q05 | Numbered choices + custom text (`allowOther: true`) | Pass | ✓ / ✓ | Replied with custom text `"CockroachDB"` via `/answer`; saved to `otherText` and settled. |
+| Q06 | Free-text prompt with semver regex validation (`^v\d+\.\d+\.\d+$`) | Pass | ✓ / ✓ | Invalid `"not-semver"` returned punctuated validation error and kept interaction pending; corrected `"v2.5.0"` saved and settled. |
+| Q07 | Native Accept/Reject poll + `/answer` with `rejectRequiresReason` | Pass | ✓ / ✓ | Reject without reason stayed pending and prompted for reason; reject with reason resolved `rejected` and woke `PhotonBot` to revise the saved `plan` document. |
+| Q08 | Checklist prompt with `[checked]` defaults & bounds + `/answer` | Pass after repair | ✓ / ✓ | Fixed `chat-interaction-publications.ts` provider filter so Q08–Q11 publish to Photon; over-selection (`1, 2, 3`) rejected cleanly with bounds message; `1, 2` saved exact `["staging", "canary"]`. |
+| Q09 | Published item-verdicts handoff + Paperclip resolution + in-chat settlement | Pass after repair | ✓ / ✓ | Resolving via `POST /api/issues/:id/interactions/:id/verdicts` published settled verdicts (`Two-way tapback reactions: approve`, `Q01-Q11 interactions: approve`) to Apple Messages. |
+| Q10 | Numbered task proposals + `/answer <ref>.1 1` (or `Accept`/`Dismiss`) | Pass after repair | ✓ / ✓ | Selecting `1` created child issue `PHO-6` (`Publish Photon operator guide`), skipped unselected task, and settled cleanly. |
+| Q11 | Connection request card + safe `"Not now"` decline (chat `Accept` blocked) | Pass after repair | ✓ / ✓ | Sending `Accept` in chat was blocked with guidance to review in Paperclip; sending `Not now` declined via `connectionIntentService.decline` with zero connection grant. Also caught and fixed a `PhotonReceiver` silent-stall bug on transient `attachment_not_ready` errors. |
+
+**Remaining scope:** live testing used a Photon Pro shared allocation (DM-only);
+dedicated Business lines and iMessage group chats are covered by automated
+integration suites (`server/src/__tests__/photon/channel.integration.test.ts`).
+Cloud idle-sleep handoff and wake-on-message require staging Cloud verification
+against a disposable hosted workspace.
 
 ### Lessons behind the quality bar
 

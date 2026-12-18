@@ -1,4 +1,4 @@
-import { APP_STORE_DEFINITIONS, aiConnectionRouterAppDefinition, appSupportsCatalogSetup, pluginAppSlug } from "@paperclipai/shared";
+import { APP_STORE_DEFINITIONS, aiConnectionRouterAppDefinition, aiProviderPluginAppDefinition, appSupportsCatalogSetup, pluginAppSlug } from "@paperclipai/shared";
 import { describe, expect, it } from "vitest";
 import {
   MCP_DIRECT_OAUTH_CONNECT_SLUGS,
@@ -63,9 +63,10 @@ describe("app connect policy", () => {
   });
 
   it("admits hidden providers only for known-provider retained setup routes", () => {
-    expect(canEnterAppsConnect(new URLSearchParams("source=monday"))).toBe(false);
-    expect(canEnterAppsConnect(new URLSearchParams("source=monday&resume=connection-1"))).toBe(true);
-    expect(canEnterAppsConnect(new URLSearchParams("source=monday&reconnect=connection-1"))).toBe(true);
+    expect(canEnterAppsConnect(new URLSearchParams("source=monday"))).toBe(true);
+    expect(canEnterAppsConnect(new URLSearchParams("source=clickup"))).toBe(false);
+    expect(canEnterAppsConnect(new URLSearchParams("source=clickup&resume=connection-1"))).toBe(true);
+    expect(canEnterAppsConnect(new URLSearchParams("source=clickup&reconnect=connection-1"))).toBe(true);
     expect(canEnterAppsConnect(new URLSearchParams("source=unknown&resume=connection-1"))).toBe(false);
   });
 
@@ -86,6 +87,18 @@ describe("app connect policy", () => {
     expect(canEnterAppsConnect(params)).toBe(true);
     expect(canEnterAppsConnect(new URLSearchParams("source=ai-router-invalid"))).toBe(false);
     expect(canEnterAppsConnect(new URLSearchParams("source=ai-router-1"))).toBe(false);
+  });
+
+  it("lets installed AI provider plugins reach host catalog validation", () => {
+    const provider = aiProviderPluginAppDefinition("example.ai-provider", {
+      name: "Example AI",
+      description: "Managed AI provider",
+      protocol: "chat",
+    });
+    const params = new URL(appSourceConnectHref(provider.slug), "http://paperclip.test").searchParams;
+    expect(canEnterAppsConnect(params)).toBe(true);
+    expect(canEnterAppsConnect(new URLSearchParams("source=ai-provider-invalid"))).toBe(false);
+    expect(canEnterAppsConnect(new URLSearchParams("source=ai-provider-1"))).toBe(false);
   });
 
   it("lets plugin-provided connectors reach host catalog validation", () => {
@@ -129,7 +142,7 @@ describe("app connect policy", () => {
     expect(canEnterAppsConnect(new URLSearchParams("source=agentmail"))).toBe(true);
     expect(canEnterAppsConnect(new URLSearchParams("source=speko"))).toBe(true);
     expect(canEnterAppsConnect(new URLSearchParams("source=slack"))).toBe(true);
-    for (const source of ["slackbot", "discord", "telegram", "microsoft-teams"]) {
+    for (const source of ["slackbot", "discord", "telegram", "microsoft-teams", "imessage-photon"]) {
       expect(canEnterAppsConnect(new URLSearchParams({ source })), source).toBe(false);
       expect(canEnterAppsConnect(new URLSearchParams({ source, reconnect: "connection-1" })), source).toBe(false);
       expect(canEnterAppsConnect(new URLSearchParams({ source }), { chatConnectorsEnabled: true }), source).toBe(true);

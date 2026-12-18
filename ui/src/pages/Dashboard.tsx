@@ -1,3 +1,5 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
+import { DashboardListRow } from "../components/DashboardListRow";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { useAccountIdentity } from "@/api/companies-query";
 import { AgentIdentity } from "../components/AgentIdentity";
@@ -9,7 +11,8 @@ import { Link } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { dashboardApi } from "../api/dashboard";
 import { activityApi } from "../api/activity";
-import { accessApi } from "../api/access";
+import { companyUserDirectoryQueryOptions } from "../lib/companyUserDirectoryQuery";
+import { heartbeatsApi } from "../api/heartbeats";
 import { issuesApi } from "../api/issues";
 import { agentsApi } from "../api/agents";
 import { buildCompanyUserProfileMap } from "../lib/company-members";
@@ -29,6 +32,7 @@ import { cn, formatCents } from "../lib/utils";
 import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
 import { Bot, CircleDot, DollarSign, ShieldCheck, LayoutDashboard, PauseCircle } from "lucide-react";
 import { ActiveAgentsPanel } from "../components/ActiveAgentsPanel";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { ChartCard, RunActivityChart, PriorityChart, IssueStatusChart, SuccessRateChart } from "../components/ActivityCharts";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
@@ -38,10 +42,68 @@ import { InlineBanner } from "../components/InlineBanner";
 import type { Agent, CompactIssue, Issue, IssueSummary } from "@paperclipai/shared";
 import { PluginSlotOutlet } from "@/plugins/slots";
 import { SmokeLabDashboardCard } from "../components/SmokeLabDashboardCard";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
 const DASHBOARD_ACTIVITY_LIMIT = 10;
 const DASHBOARD_RECENT_TASK_LIMIT = 10;
+const DASHBOARD_VISIBLE_AGENT_CARDS = 4;
+const DASHBOARD_FOLLOWER_LIVE_RUNS_WAIT_MS = 250;
+const EMPTY_ISSUE_IDS: string[] = [];
+
+type SummaryBatchQueryOptions = {
+  queryKey: ReturnType<typeof queryKeys.issues.summaryBatch>;
+  queryFn: (context: { signal: AbortSignal }) => Promise<IssueSummary[]>;
+  staleTime: number;
+};
+
+async function loadDashboardRecentSummaries(params: {
+  companyId: string;
+  recentIds: readonly string[];
+  visibleAgentIssueIds: readonly string[];
+  visibleErrored: boolean;
+  visibleQueryOptions: SummaryBatchQueryOptions;
+  queryClient: ReturnType<typeof useQueryClient>;
+  signal: AbortSignal;
+}): Promise<IssueSummary[]> {
+  const {
+    companyId,
+    recentIds,
+    visibleAgentIssueIds,
+    visibleErrored,
+    visibleQueryOptions,
+    queryClient,
+    signal,
+  } = params;
+  if (visibleErrored || visibleAgentIssueIds.length === 0) {
+    return issuesApi.summaries(companyId, recentIds, { signal });
+  }
+  const visibleSet = new Set(visibleAgentIssueIds);
+  const coveredIds = recentIds.filter((id) => visibleSet.has(id));
+  const uncoveredIds = recentIds.filter((id) => !visibleSet.has(id));
+  if (coveredIds.length === 0) {
+    return issuesApi.summaries(companyId, recentIds, { signal });
+  }
+  const [visibleResult, uncoveredResult] = await Promise.allSettled([
+    queryClient.fetchQuery(visibleQueryOptions),
+    uncoveredIds.length > 0
+      ? issuesApi.summaries(companyId, uncoveredIds, { signal })
+      : Promise.resolve<IssueSummary[]>([]),
+  ]);
+  if (visibleResult.status === "fulfilled") {
+    if (uncoveredResult.status === "rejected") throw uncoveredResult.reason;
+    const visibleById = new Map(visibleResult.value.map((summary) => [summary.id, summary]));
+    const coveredSummaries = coveredIds
+      .map((id) => visibleById.get(id))
+      .filter((summary): summary is IssueSummary => summary !== undefined);
+    return [...coveredSummaries, ...uncoveredResult.value];
+  }
+  if (uncoveredResult.status === "fulfilled") {
+    const retryCovered = await issuesApi.summaries(companyId, coveredIds, { signal });
+    return [...retryCovered, ...uncoveredResult.value];
+  }
+  return issuesApi.summaries(companyId, recentIds, { signal });
+}
 
 export function recentTaskIndexRows(issues: readonly CompactIssue[]): CompactIssue[] {
   const recent: Array<{ issue: CompactIssue; at: number }> = [];
@@ -168,6 +230,82 @@ export function Dashboard() {
   const dashboardView = useQueryView(dashboardQuery);
   usePublishSharedQueryData(sharedDashboard, data, dashboardUpdatedAt);
 
+  const { userId: accountUserId, settled: accountSettled, failed: accountFailed } = useAccountIdentity();
+
+  const dashboardLiveRunsKey = [
+    ...queryKeys.liveRuns(selectedCompanyId!),
+    "dashboard",
+    { minRunCount: DASHBOARD_VISIBLE_AGENT_CARDS, fetchLimit: undefined, dedupeLinkedTasks: true },
+  ] as const;
+  const sharedDashboardLiveRuns = useSharedPollingQuery({
+    companyId: selectedCompanyId,
+    resourceKey: `live-runs:dashboard:${DASHBOARD_VISIBLE_AGENT_CARDS}:default:true`,
+    queryKey: dashboardLiveRunsKey,
+    enabled: !!selectedCompanyId,
+    leaderOnly: true,
+  });
+  const dashboardLiveRunsQuery = useQuery({
+    queryKey: dashboardLiveRunsKey,
+    queryFn: () =>
+      heartbeatsApi.liveRunsForCompany(selectedCompanyId!, {
+        minCount: DASHBOARD_VISIBLE_AGENT_CARDS,
+        limit: undefined,
+        distinctTasks: true,
+      }),
+    enabled: Boolean(selectedCompanyId) && sharedDashboardLiveRuns.enabled,
+    staleTime: 5_000,
+  });
+  const { data: dashboardLiveRuns, dataUpdatedAt: dashboardLiveRunsUpdatedAt } = dashboardLiveRunsQuery;
+  const dashboardLiveRunsView = useQueryView(dashboardLiveRunsQuery);
+  usePublishSharedQueryData(sharedDashboardLiveRuns, dashboardLiveRuns, dashboardLiveRunsUpdatedAt);
+
+  const visibleAgentIssueIds = useMemo(() => {
+    if (!dashboardLiveRuns || dashboardLiveRuns.length === 0) return EMPTY_ISSUE_IDS;
+    const seenIssueIds = new Set<string>();
+    const visibleIssueIds = new Set<string>();
+    let visibleRunCount = 0;
+    for (const run of dashboardLiveRuns) {
+      if (run.issueId) {
+        if (seenIssueIds.has(run.issueId)) continue;
+        seenIssueIds.add(run.issueId);
+      }
+      visibleRunCount += 1;
+      if (run.issueId) visibleIssueIds.add(run.issueId);
+      if (visibleRunCount >= DASHBOARD_VISIBLE_AGENT_CARDS) break;
+    }
+    return visibleIssueIds.size > 0 ? [...visibleIssueIds].sort() : EMPTY_ISSUE_IDS;
+  }, [dashboardLiveRuns]);
+  const visibleAgentSummariesQueryOptions = useMemo<SummaryBatchQueryOptions>(
+    () => ({
+      queryKey: queryKeys.issues.summaryBatch(selectedCompanyId!, accountUserId, visibleAgentIssueIds),
+      queryFn: ({ signal }) => issuesApi.summaries(selectedCompanyId!, visibleAgentIssueIds, { signal }),
+      staleTime: 30_000,
+    }),
+    [selectedCompanyId, accountUserId, visibleAgentIssueIds],
+  );
+  const visibleAgentSummariesQuery = useQuery({
+    ...visibleAgentSummariesQueryOptions,
+    enabled: Boolean(selectedCompanyId) && accountSettled && visibleAgentIssueIds.length > 0,
+  });
+  const visibleAgentSummariesView = useQueryView(visibleAgentSummariesQuery);
+
+  const dashboardSummaryReady =
+    !isLoading && !dashboardQuery.isPending && dashboardView.kind !== "reconnecting";
+  const liveRunsReady =
+    !sharedDashboardLiveRuns.enabled ||
+    (!dashboardLiveRunsQuery.isPending && dashboardLiveRunsView.kind !== "reconnecting");
+  const visibleAgentSummariesReady =
+    visibleAgentIssueIds.length === 0 ||
+    Boolean(accountFailed) ||
+    (accountSettled &&
+      !visibleAgentSummariesQuery.isPending &&
+      visibleAgentSummariesView.kind !== "reconnecting");
+  usePageContentReady(
+    !selectedCompanyId ||
+      dashboardView.kind === "error" ||
+      (dashboardSummaryReady && liveRunsReady && visibleAgentSummariesReady),
+  );
+
   const activityQueryKey = [...queryKeys.activity(selectedCompanyId!), { limit: DASHBOARD_ACTIVITY_LIMIT }] as const;
   const sharedActivity = useSharedPollingQuery({
     companyId: selectedCompanyId,
@@ -187,13 +325,61 @@ export function Dashboard() {
     queryFn: ({ signal }) => issuesApi.listCompact(selectedCompanyId!, { projection: "index" }, { signal }),
     enabled: !!selectedCompanyId,
   });
-  const { userId: accountUserId, settled: accountSettled } = useAccountIdentity();
+  const [followerLiveRunsWaitElapsed, setFollowerLiveRunsWaitElapsed] = useState(false);
+  useEffect(() => {
+    setFollowerLiveRunsWaitElapsed(false);
+    if (!selectedCompanyId || sharedDashboardLiveRuns.enabled || dashboardLiveRuns !== undefined || dashboardLiveRunsQuery.isError) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setFollowerLiveRunsWaitElapsed(true);
+    }, DASHBOARD_FOLLOWER_LIVE_RUNS_WAIT_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [selectedCompanyId, sharedDashboardLiveRuns.enabled, dashboardLiveRuns, dashboardLiveRunsQuery.isError]);
+
   const recentIndexRows = useMemo(() => recentTaskIndexRows(issues ?? []), [issues]);
   const recentIds = useMemo(() => recentIndexRows.map((issue) => issue.id).sort(), [recentIndexRows]);
-  const { data: recentSummaries } = useQuery({
-    queryKey: queryKeys.issues.summaryBatch(selectedCompanyId!, accountUserId, recentIds),
-    queryFn: ({ signal }) => issuesApi.summaries(selectedCompanyId!, recentIds, { signal }),
-    enabled: !!selectedCompanyId && accountSettled && recentIds.length > 0,
+  const recentMatchesVisible = useMemo(
+    () =>
+      visibleAgentIssueIds.length === recentIds.length &&
+      visibleAgentIssueIds.every((id, index) => id === recentIds[index]),
+    [visibleAgentIssueIds, recentIds],
+  );
+  const visibleSummariesFailed = visibleAgentSummariesView.kind === "error";
+  const useVisibleOnlyForRecent = recentMatchesVisible && !visibleSummariesFailed;
+  const dashboardLiveRunsSettled =
+    dashboardLiveRuns !== undefined ||
+    dashboardLiveRunsQuery.isError ||
+    (!sharedDashboardLiveRuns.enabled && followerLiveRunsWaitElapsed);
+  const recentSummariesQueryKey = useMemo(
+    () =>
+      recentMatchesVisible && visibleSummariesFailed
+        ? ([...queryKeys.issues.summaryBatch(selectedCompanyId!, accountUserId, recentIds), "fallback"] as const)
+        : queryKeys.issues.summaryBatch(selectedCompanyId!, accountUserId, recentIds),
+    [selectedCompanyId, accountUserId, recentIds, recentMatchesVisible, visibleSummariesFailed],
+  );
+  const recentSummariesQuery = useQuery({
+    queryKey: recentSummariesQueryKey,
+    queryFn: ({ signal }) =>
+      loadDashboardRecentSummaries({
+        companyId: selectedCompanyId!,
+        recentIds,
+        visibleAgentIssueIds,
+        visibleErrored: visibleSummariesFailed,
+        visibleQueryOptions: visibleAgentSummariesQueryOptions,
+        queryClient,
+        signal,
+      }),
+    enabled:
+      !!selectedCompanyId &&
+      accountSettled &&
+      dashboardLiveRunsSettled &&
+      recentIds.length > 0 &&
+      !useVisibleOnlyForRecent,
+    staleTime: 30_000,
+    placeholderData: (previousData) => previousData,
   });
 
   const { data: projects } = useQuery({
@@ -201,20 +387,35 @@ export function Dashboard() {
     enabled: !!selectedCompanyId,
   });
 
-  const { data: companyMembers } = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId!),
-    queryFn: () => accessApi.listUserDirectory(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
-  });
+  const { data: companyMembers } = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId));
 
   const userProfileMap = useMemo(
     () => buildCompanyUserProfileMap(companyMembers?.users),
     [companyMembers?.users],
   );
 
+  const mergedRecentSummaries = useMemo(() => {
+    if (useVisibleOnlyForRecent) return visibleAgentSummariesQuery.data;
+    const recent = recentSummariesQuery.data;
+    const visible = visibleAgentSummariesQuery.data;
+    if (!recent?.length) return visible;
+    if (!visible?.length) return recent;
+    const merged = new Map<string, IssueSummary>();
+    const visibleIsFresher = visibleAgentSummariesQuery.dataUpdatedAt >= recentSummariesQuery.dataUpdatedAt;
+    for (const summary of visibleIsFresher ? recent : visible) merged.set(summary.id, summary);
+    for (const summary of visibleIsFresher ? visible : recent) merged.set(summary.id, summary);
+    return [...merged.values()];
+  }, [
+    useVisibleOnlyForRecent,
+    recentSummariesQuery.data,
+    recentSummariesQuery.dataUpdatedAt,
+    visibleAgentSummariesQuery.data,
+    visibleAgentSummariesQuery.dataUpdatedAt,
+  ]);
+
   const recentIssues = useMemo(
-    () => withTaskSummaries(recentIndexRows, recentSummaries),
-    [recentIndexRows, recentSummaries],
+    () => withTaskSummaries(recentIndexRows, mergedRecentSummaries),
+    [recentIndexRows, mergedRecentSummaries],
   );
   const recentActivity = useMemo(() => (activity ?? []).slice(0, 10), [activity]);
 
@@ -294,8 +495,8 @@ export function Dashboard() {
   }, [issues]);
 
   const agentName = (id: string | null) => {
-    if (!id || !agents) return null;
-    return agents.find((a) => a.id === id)?.name ?? null;
+    if (!id) return null;
+    return agentMap.get(id)?.name ?? null;
   };
 
   if (!selectedCompanyId) {
@@ -378,16 +579,16 @@ export function Dashboard() {
       ) : null}
 
       {hasNoAgents && (
-        <div className="flex items-center justify-between gap-3 rounded-md border border-amber-300 bg-amber-50 px-4 py-3 dark:border-amber-500/25 dark:bg-amber-950/60">
+        <div className={`flex items-center justify-between gap-3 rounded-md border ${uiStyle("border-amber-300 bg-amber-50 px-4 py-3 dark:border-amber-500/25 dark:bg-amber-950/60", "border-warning/30 bg-warning-surface px-4 py-3")}`}>
           <div className="flex items-center gap-2.5">
-            <Bot className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
-            <p className="text-sm text-amber-900 dark:text-amber-100">
+            <Bot className={uiStyle("h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0", "h-4 w-4 text-warning shrink-0")} />
+            <p className={uiStyle("text-sm text-amber-900 dark:text-amber-100", "text-sm text-warning")}>
               You have no agents.
             </p>
           </div>
           <button
             onClick={() => openOnboarding({ initialStep: 3, companyId: selectedCompanyId! })}
-            className="text-sm font-medium text-amber-700 hover:text-amber-900 dark:text-amber-300 dark:hover:text-amber-100 underline underline-offset-2 shrink-0"
+            className={`text-sm font-medium ${uiStyle("text-amber-700 hover:text-amber-900 dark:text-amber-300 dark:hover:text-amber-100", "text-warning hover:text-foreground")} underline underline-offset-2 shrink-0`}
           >
             Create one here
           </button>
@@ -399,19 +600,19 @@ export function Dashboard() {
       {data && (
         <>
           {data.budgets.activeIncidents > 0 ? (
-            <div className="flex items-start justify-between gap-3 rounded-xl border border-red-500/20 bg-(image:--gradient-extract-1) px-4 py-3">
+            <div className={`flex items-start justify-between gap-3 rounded-xl border ${uiStyle("border-red-500/20", "border-destructive/30")} bg-(image:--gradient-extract-1) px-4 py-3`}>
               <div className="flex items-start gap-2.5">
-                <PauseCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-700 dark:text-red-300" />
+                <PauseCircle className={uiStyle("mt-0.5 h-4 w-4 shrink-0 text-red-700 dark:text-red-300", "mt-0.5 h-4 w-4 shrink-0 text-destructive")} />
                 <div>
-                  <p className="text-sm font-medium text-red-950 dark:text-red-50">
+                  <p className={uiStyle("text-sm font-medium text-red-950 dark:text-red-50", "text-sm font-medium text-destructive")}>
                     {data.budgets.activeIncidents} active budget incident{data.budgets.activeIncidents === 1 ? "" : "s"}
                   </p>
-                  <p className="text-xs text-red-900/70 dark:text-red-100/70">
+                  <p className={uiStyle("text-xs text-red-900/70 dark:text-red-100/70", "text-xs text-destructive")}>
                     {data.budgets.pausedAgents} agents paused · {data.budgets.pausedProjects} projects paused · {data.budgets.pendingApprovals} pending budget approvals
                   </p>
                 </div>
               </div>
-              <Link to="/costs" className="text-sm underline underline-offset-2 text-red-900 dark:text-red-100">
+              <Link to="/costs" className={`text-sm underline underline-offset-2 ${uiStyle("text-red-900 dark:text-red-100", "text-destructive")}`}>
                 Open budgets
               </Link>
             </div>
@@ -503,7 +704,7 @@ export function Dashboard() {
             itemClassName="rounded-lg border bg-card p-4 shadow-sm"
           />
 
-          <div className="grid md:grid-cols-2 gap-4">
+          <div className={uiStyle("grid md:grid-cols-2 gap-4", "dashboard-recent-lists grid gap-4")}>
             {/* Recent Activity */}
             {recentActivity.length > 0 && (
               <div className="min-w-0">
@@ -511,9 +712,10 @@ export function Dashboard() {
                   Recent Activity
                 </h3>
                 <Card className="@container block py-0 divide-y divide-border overflow-hidden">
-                  {designSandbox ? <ActivityList events={recentActivity} agentMap={agentMap} userProfileMap={userProfileMap} entityNameMap={entityNameMap} entityTitleMap={entityTitleMap} rowClassName={event => animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined} /> : recentActivity.map((event) => (
+                  {designSandbox && !uiRefresh ? <ActivityList events={recentActivity} agentMap={agentMap} userProfileMap={userProfileMap} entityNameMap={entityNameMap} entityTitleMap={entityTitleMap} rowClassName={event => animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined} /> : recentActivity.map((event) => (
                     <ActivityRow
                       key={event.id}
+                      appearance={uiRefresh ? "dashboard" : "default"}
                       event={event}
                       agentMap={agentMap}
                       userProfileMap={userProfileMap}
@@ -536,7 +738,25 @@ export function Dashboard() {
                   <p className="text-sm text-muted-foreground">No tasks yet.</p>
                 </Card>
               ) : (
-                designSandbox ? <Card className="block overflow-hidden py-0">
+                uiRefresh ? (
+                  <Card className="@container block divide-y divide-border overflow-hidden py-0">
+                    {recentIssues.map((issue) => {
+                      const agent = issue.assigneeAgentId && agentMap.get(issue.assigneeAgentId);
+                      return (
+                        <DashboardListRow
+                          key={issue.id}
+                          to={`/issues/${issue.identifier ?? issue.id}`}
+                          leading={<StatusIcon {...taskStatusIconProps(issue)} />}
+                          identifier={issue.identifier ?? issue.id.slice(0, 8)}
+                          timestamp={issue.updatedAt}
+                          metadata={agent && <AgentIdentity agent={agent} size="sm" className="w-1/5 max-w-24 shrink-0" />}
+                        >
+                          <span className={ANALYTICS_WORK_CONTENT_CLASS}>{issue.title}</span>
+                        </DashboardListRow>
+                      );
+                    })}
+                  </Card>
+                ) : designSandbox ? <Card className="block overflow-hidden py-0">
                   <TaskSummaryList issues={recentIssues.slice(0, 10)} />
                 </Card> : <Card className="@container block py-0 divide-y divide-border overflow-hidden">
                   {recentIssues.slice(0, 10).map((issue) => (
@@ -551,7 +771,7 @@ export function Dashboard() {
                         </span>
                         <span className="flex min-w-0 flex-1 flex-col gap-1 @xl:contents">
                           <span className="flex min-w-0 items-baseline gap-2 @xl:contents">
-                            <span className="min-w-0 flex-1 truncate text-sm leading-6" title={issue.title}>
+                            <span className={cn("min-w-0 flex-1 truncate text-sm leading-6", ANALYTICS_WORK_CONTENT_CLASS)} title={issue.title}>
                               {issue.title}
                             </span>
                             <span className="ml-auto shrink-0 truncate text-right font-mono text-(length:--text-micro) text-muted-foreground @xl:col-start-4 @xl:row-start-1 @xl:w-(--dashboard-list-id-width)">
@@ -561,9 +781,10 @@ export function Dashboard() {
                           <span className="flex min-h-6 min-w-0 items-center gap-2 @xl:contents">
                             <span className="flex min-w-0 flex-1 items-center @xl:col-start-3 @xl:row-start-1 @xl:self-center">
                               {issue.assigneeAgentId && (() => {
-                                const name = agentName(issue.assigneeAgentId);
+                                const assignedAgent = agentMap.get(issue.assigneeAgentId);
+                                const name = assignedAgent?.name ?? null;
                                 return name
-                                  ? <AgentIdentity agent={agents?.find(agent => agent.id === issue.assigneeAgentId) ?? { id: issue.assigneeAgentId ?? undefined, name }} size="sm" className="max-w-32" />
+                                  ? <AgentIdentity agent={assignedAgent ?? { id: issue.assigneeAgentId ?? undefined, name }} size="sm" className="max-w-32" />
                                   : null;
                               })()}
                             </span>

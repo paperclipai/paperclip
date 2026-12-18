@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, getTableColumns } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
 import express from "express";
@@ -8,17 +8,20 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   agents,
   agentRuntimeState,
+  agentTaskSessions,
   activityLog,
   authUsers,
   companies,
   companyMemberships,
   connectionGrants,
   createDb,
+  executionWorkspaces,
   heartbeatRunEvents,
   heartbeatRuns,
   issueAccessGrants,
   issues,
   nativeRunFinalizations,
+  projects,
   toolApplications,
   toolConnections,
   workspaceOperations,
@@ -28,11 +31,36 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { errorHandler } from "../middleware/index.js";
+
+// Lets one test mark a run as having used Google Workspace; every other
+// lookup is the real one.
+const googleRunIds = vi.hoisted(() => new Set<string>());
+vi.mock("../services/tool-access/connections/google-content-retention.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/tool-access/connections/google-content-retention.js")>();
+  return {
+    ...actual,
+    runsThatUsedGoogleWorkspace: async (...args: Parameters<typeof actual.runsThatUsedGoogleWorkspace>) => {
+      const found = await actual.runsThatUsedGoogleWorkspace(...args);
+      for (const id of args[2]) if (googleRunIds.has(id)) found.add(id);
+      return found;
+    },
+  };
+});
 import { activityRoutes } from "../routes/activity.js";
 import { agentRoutes } from "../routes/agents.js";
+import { userProfileRoutes } from "../routes/user-profiles.js";
+import { attentionService } from "../services/attention.js";
+import { executionWorkspaceRoutes } from "../routes/execution-workspaces.js";
 import { authorizationService } from "../services/authorization.js";
-import { canActorReadWorkspaceOperation, getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
+import { SHOWN_ACTIVITY_FIELDS, SHOWN_EXECUTION_FIELDS, SHOWN_OPERATION_FIELDS, SHOWN_RUN_FIELDS } from "../services/cloud-support-session.js";
+import { workspaceOperationService } from "../services/workspace-operations.js";
+import {
+  canActorReadWorkspaceOperation,
+  filterReadableWorkspaceOperations,
+  getHeartbeatRunReadDecisions,
+} from "../services/heartbeat-run-privacy.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { claimCancellationRequest } from "../services/native-runtime/native-cancellation-request.js";
 
@@ -55,9 +83,12 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     vi.restoreAllMocks();
     await db.delete(activityLog);
     await db.delete(workspaceOperations);
+    await db.delete(executionWorkspaces);
+    await db.delete(projects);
     await db.delete(heartbeatRunEvents);
     await db.delete(issueAccessGrants);
     await db.delete(agentRuntimeState);
+    await db.delete(agentTaskSessions);
     await db.delete(nativeRunFinalizations);
     await db.delete(heartbeatRuns);
     await db.delete(issues);
@@ -246,7 +277,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     return app;
   }
 
-  function createBoardApp(companyId: string, userId: string) {
+  function createBoardApp(companyId: string, userId: string, actorOverrides: Partial<Express.Request["actor"]> = {}) {
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -256,10 +287,14 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
         companyIds: [companyId],
         source: "session",
         isInstanceAdmin: false,
+        ...actorOverrides,
       };
       next();
     });
     app.use("/api", agentRoutes(db));
+    app.use("/api", activityRoutes(db));
+    app.use("/api", executionWorkspaceRoutes(db));
+    app.use("/api", userProfileRoutes(db));
     app.use(errorHandler);
     return app;
   }
@@ -394,6 +429,187 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     }
     await request(createApp(fixture.companyId, fixture.otherAgentId)).get(reference).expect(404);
     await request(createApp(randomUUID(), fixture.otherAgentId)).get(reference).expect(404);
+  });
+
+  it("gives a Paperclip support session only metadata for a run that used Google Workspace", async () => {
+    const fixture = await seedFixture();
+    googleRunIds.add(fixture.privateRunId);
+    try {
+      const support = createBoardApp(fixture.companyId, fixture.ownerUserId, { source: "cloud_tenant", supportSession: true });
+      const owner = createBoardApp(fixture.companyId, fixture.ownerUserId, { source: "cloud_tenant" });
+      for (const path of [
+        `/api/heartbeat-runs/${fixture.privateRunId}`,
+        `/api/heartbeat-runs/${fixture.privateRunId}/events`,
+        `/api/heartbeat-runs/${fixture.privateRunId}/log`,
+      ]) {
+        const response = await request(support).get(path);
+        expect(response.status, path).toBe(403);
+        expect(response.body.code, path).toBe("support_session_google_data_restricted");
+      }
+      const supportHistory = await request(support).get(`/api/companies/${fixture.companyId}/heartbeat-runs`).expect(200);
+      const stub = supportHistory.body.find((run: { id: string }) => run.id === fixture.privateRunId);
+      expect(stub).toMatchObject({ redacted: true });
+      expect(stub).not.toHaveProperty("resultJson");
+      expect(JSON.stringify(stub)).not.toContain("Read the confidential email");
+      const ownerHistory = await request(owner).get(`/api/companies/${fixture.companyId}/heartbeat-runs`).expect(200);
+      const full = ownerHistory.body.find((run: { id: string }) => run.id === fixture.privateRunId);
+      expect(full.resultJson.summary).toBe("Read the confidential email");
+      expect((await request(owner).get(`/api/heartbeat-runs/${fixture.privateRunId}`)).status).toBe(200);
+    } finally {
+      googleRunIds.clear();
+    }
+  });
+
+  it("gives a Paperclip support session only metadata on every other run surface", async () => {
+    const f = await seedFixture();
+    googleRunIds.add(f.privateRunId);
+    const quotes = ["Read the confidential email", "private@example.test", "read private email", "Reply to the bank"];
+    await db.update(heartbeatRuns).set({ nextAction: "Reply to the bank", livenessReason: "Reply to the bank" }).where(eq(heartbeatRuns.id, f.privateRunId));
+    await db.update(issues).set({ executionRunId: f.privateRunId }).where(eq(issues.id, f.issueId));
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: f.ownerAgentId, agentId: f.ownerAgentId,
+      runId: f.privateRunId, action: "tool_gateway.call_allowed", entityType: "issue", entityId: f.issueId,
+      details: { tool: "gmail", argumentsSummary: { summary: "Reply to the bank" } } });
+    const [project] = await db.insert(projects).values({ companyId: f.companyId, name: "Inbox" }).returning();
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId: f.companyId, projectId: project!.id, name: "Inbox",
+      mode: "isolated_workspace", strategyType: "git_worktree" }).returning();
+    await db.update(workspaceOperations).set({ executionWorkspaceId: workspace!.id }).where(eq(workspaceOperations.id, f.operationId));
+    await db.insert(agentTaskSessions).values({ companyId: f.companyId, agentId: f.ownerAgentId, adapterType: "codex_local", taskKey: f.issueId,
+      lastRunId: f.privateRunId, lastError: "Reply to the bank", goalJson: { objective: "Reply to the bank", lastReason: "Reply to the bank" } });
+    await db.insert(agentRuntimeState).values({ companyId: f.companyId, agentId: f.ownerAgentId, adapterType: "codex_local",
+      lastRunId: f.privateRunId, lastError: "Reply to the bank" })
+      .onConflictDoUpdate({ target: agentRuntimeState.agentId, set: { lastRunId: f.privateRunId, lastError: "Reply to the bank" } });
+    await db.update(agents).set({ status: "error", errorReason: "Reply to the bank" }).where(eq(agents.id, f.ownerAgentId));
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "user", actorId: f.ownerUserId, runId: f.privateRunId,
+      action: "tool_gateway.call_allowed", entityType: "issue", entityId: f.issueId,
+      details: { tool: "gmail", argumentsSummary: { summary: "Reply to the bank" } } });
+    const withoutRunIds = new Set(["agents", "agent", "profile"]);
+    const paths = {
+      agents: `/api/companies/${f.companyId}/agents`,
+      agent: `/api/agents/${f.ownerAgentId}`,
+      agentRuntimeState: `/api/agents/${f.ownerAgentId}/runtime-state`,
+      agentTaskSessions: `/api/agents/${f.ownerAgentId}/task-sessions`,
+      profile: `/api/companies/${f.companyId}/users/${f.ownerUserId}/profile`,
+      workspaceOperations: `/api/execution-workspaces/${workspace!.id}/workspace-operations`,
+      runs: `/api/issues/${f.issueId}/runs`,
+      recentRuns: `/api/issues/${f.issueId}/runs?view=recent`,
+      selectedRuns: `/api/issues/${f.issueId}/runs?runIds=${f.privateRunId}`,
+      liveRuns: `/api/issues/${f.issueId}/live-runs`,
+      activeRun: `/api/issues/${f.issueId}/active-run`,
+      companyLiveRuns: `/api/companies/${f.companyId}/live-runs`,
+      operations: `/api/heartbeat-runs/${f.privateRunId}/workspace-operations`,
+      taskActivity: `/api/issues/${f.issueId}/activity`,
+      recentTaskActivity: `/api/issues/${f.issueId}/activity?view=recent`,
+      companyActivity: `/api/companies/${f.companyId}/activity`,
+      audit: `/api/companies/${f.companyId}/audit/agent-actions?actorScope=all`,
+    };
+    try {
+      const admin = { source: "cloud_tenant" as const, isInstanceAdmin: true };
+      const support = createBoardApp(f.companyId, f.ownerUserId, { ...admin, supportSession: true });
+      const owner = createBoardApp(f.companyId, f.ownerUserId, admin);
+      for (const [name, path] of Object.entries(paths)) {
+        const shown = await request(support).get(path);
+        const full = await request(owner).get(path);
+        expect([shown.status, full.status], `${name}: ${JSON.stringify(shown.body)}`).toEqual([200, 200]);
+        const text = (body: unknown) => quotes.filter((quote) => JSON.stringify(body).includes(quote));
+        expect(text(shown.body), name).toEqual([]);
+        expect(text(full.body), name).not.toEqual([]);
+        // The run itself stays visible, so support can see that it happened.
+        if (!withoutRunIds.has(name)) expect(JSON.stringify(shown.body), name).toContain(f.privateRunId);
+      }
+      // The audit download has no details column, so both sessions get the same rows without any content.
+      const csv = `/api/companies/${f.companyId}/audit/agent-actions.csv?actorScope=all`;
+      for (const app of [support, owner]) {
+        const download = await request(app).get(csv);
+        expect(download.status).toBe(200);
+        expect(download.text).toContain("tool_gateway.call_allowed");
+        expect(quotes.filter((quote) => download.text.includes(quote))).toEqual([]);
+      }
+      await db.update(heartbeatRuns).set({ status: "failed", error: "Reply to the bank" }).where(eq(heartbeatRuns.id, f.privateRunId));
+      await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, agentId: f.ownerAgentId, runId: f.privateRunId, seq: 900,
+        eventType: "lifecycle", message: "Bounded retry exhausted: Reply to the bank" });
+      const failureCards = async (supportSession: boolean) => {
+        const feed = await attentionService(db).list(f.companyId, { userId: f.ownerUserId, all: true, allowUnscopedAll: true, includeDismissed: true,
+          actor: { type: "board", userId: f.ownerUserId, companyIds: [f.companyId], ...admin, supportSession } });
+        return (["agent_error_alert", "failed_run"] as const).map((kind) => JSON.stringify(feed.items.find((item) => item.sourceKind === kind)));
+      };
+      for (const card of await failureCards(false)) expect(card).toContain("Reply to the bank");
+      for (const card of await failureCards(true)) {
+        expect(card).toBeTruthy();
+        expect(card).not.toContain("Reply to the bank");
+      }
+      const log = await request(support).get(`/api/workspace-operations/${f.operationId}/log`);
+      expect(log.status).toBe(403);
+      expect(log.body.code).toBe("support_session_google_data_restricted");
+      expect((await request(owner).get(`/api/workspace-operations/${f.operationId}/log`)).body.code).not.toBe("support_session_google_data_restricted");
+    } finally {
+      googleRunIds.clear();
+    }
+  });
+
+  it("hides saved text that no pointer ties to the run it came from", async () => {
+    const f = await seedFixture();
+    // Nothing is marked as a Google run: these rows name another run, or none.
+    await db.insert(agentTaskSessions).values([
+      { companyId: f.companyId, agentId: f.ownerAgentId, adapterType: "codex_local", taskKey: "before-publication", goalJson: { objective: "Reply to the bank" } },
+      { companyId: f.companyId, agentId: f.ownerAgentId, adapterType: "codex_local", taskKey: "later-run", lastRunId: f.maintenanceRunId,
+        goalJson: { lastReason: "Reply to the bank" }, goalStatus: "active" },
+    ]);
+    await db.insert(agentRuntimeState).values({ companyId: f.companyId, agentId: f.ownerAgentId, adapterType: "codex_local", lastRunId: f.maintenanceRunId,
+      stateJson: { note: "Reply to the bank" } }).onConflictDoUpdate({ target: agentRuntimeState.agentId, set: { stateJson: { note: "Reply to the bank" } } });
+    await db.update(agents).set({ status: "error", errorReason: "Reply to the bank" }).where(eq(agents.id, f.ownerAgentId));
+    const project = (await db.insert(projects).values({ companyId: f.companyId, name: "Inbox" }).returning())[0]!;
+    const workspace = (await db.insert(executionWorkspaces).values({ companyId: f.companyId, projectId: project.id, name: "Inbox",
+      mode: "isolated_workspace", strategyType: "git_worktree" }).returning())[0]!;
+    const runless = (await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: workspace.id, phase: "provision",
+      status: "failed", stdoutExcerpt: "Reply to the bank" }).returning())[0]!;
+    const admin = { source: "cloud_tenant" as const, isInstanceAdmin: true };
+    const support = createBoardApp(f.companyId, f.ownerUserId, { ...admin, supportSession: true });
+    const owner = createBoardApp(f.companyId, f.ownerUserId, admin);
+    for (const path of [`/api/agents/${f.ownerAgentId}/task-sessions`, `/api/agents/${f.ownerAgentId}/runtime-state`, `/api/agents/${f.ownerAgentId}`,
+      `/api/companies/${f.companyId}/agents`, `/api/execution-workspaces/${workspace.id}/workspace-operations`]) {
+      expect(JSON.stringify((await request(owner).get(path).expect(200)).body), path).toContain("Reply to the bank");
+      expect(JSON.stringify((await request(support).get(path).expect(200)).body), path).not.toContain("Reply to the bank");
+    }
+    expect((await request(support).get(`/api/workspace-operations/${runless.id}/log`)).status).toBe(403);
+  });
+
+  it("has a decision for every field of a run, session, state or activity row", async () => {
+    const f = await seedFixture();
+    await db.update(issues).set({ executionRunId: f.privateRunId }).where(eq(issues.id, f.issueId));
+    await db.insert(agentTaskSessions).values({ companyId: f.companyId, agentId: f.ownerAgentId, adapterType: "codex_local", taskKey: f.issueId, lastRunId: f.privateRunId });
+    await db.insert(agentRuntimeState).values({ companyId: f.companyId, agentId: f.ownerAgentId, adapterType: "codex_local", lastRunId: f.privateRunId })
+      .onConflictDoNothing();
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: f.ownerAgentId, runId: f.privateRunId, action: "issue.updated",
+      entityType: "issue", entityId: f.issueId });
+    // A support session never sees these. Add a new field here, or to the shown fields when it can never quote what a run read.
+    const hidden = {
+      run: ["workPreview", "error", "usageJson", "resultJson", "failureCause", "livenessReason", "nextAction", "scheduledRetryReason", "execution",
+        "environmentLease", "retryExhaustedReason", "retriedBy", "triggerDetail", "currentStatusMessage", "currentToolName", "lastAssistantSnippet",
+        "sessionParamsJson", "sessionDisplayId", "sessionId", "stateJson", "lastError", "goalCapabilityJson", "goalJson", "goalStatus", "goalDesiredState",
+        "goalSourceId", "goalSourceCursor", "goalRevision", "goalObservedAt"],
+      execution: ["nextAction"],
+      activity: ["details", "entity"],
+      operation: ["command", "cwd", "logStore", "logRef", "logSha256", "stdoutExcerpt", "stderrExcerpt", "metadata"],
+    };
+    const owner = createBoardApp(f.companyId, f.ownerUserId, { source: "cloud_tenant", isInstanceAdmin: true });
+    const row = async (path: string, pick: (body: any) => object = (body) => body[0]) => Object.keys(pick((await request(owner).get(path).expect(200)).body));
+    const runRows = [
+      await row(`/api/issues/${f.issueId}/runs`),
+      await row(`/api/issues/${f.issueId}/live-runs`),
+      await row(`/api/issues/${f.issueId}/active-run`, (body) => body),
+      await row(`/api/agents/${f.ownerAgentId}/runtime-state`, (body) => body),
+      await row(`/api/agents/${f.ownerAgentId}/task-sessions`),
+      Object.keys(getTableColumns(agentTaskSessions)),
+      Object.keys(getTableColumns(agentRuntimeState)),
+    ].flat();
+    const undecided = (fields: string[], shown: ReadonlySet<string>, never: string[]) => fields.filter((field) => !shown.has(field) && !never.includes(field));
+    expect(undecided(runRows, SHOWN_RUN_FIELDS, hidden.run)).toEqual([]);
+    expect(undecided(await row(`/api/issues/${f.issueId}/runs`, (body) => body[0].execution), SHOWN_EXECUTION_FIELDS, hidden.execution)).toEqual([]);
+    expect(undecided([...Object.keys(getTableColumns(activityLog)), ...await row(`/api/companies/${f.companyId}/activity`),
+      ...await row(`/api/companies/${f.companyId}/audit/agent-actions?actorScope=all`, (body) => body.items[0])], SHOWN_ACTIVITY_FIELDS, hidden.activity)).toEqual([]);
+    expect(undecided([...Object.keys(getTableColumns(workspaceOperations)), ...await row(`/api/heartbeat-runs/${f.privateRunId}/workspace-operations`)],
+      SHOWN_OPERATION_FIELDS, hidden.operation)).toEqual([]);
+    expect([...hidden.operation.filter((field) => SHOWN_OPERATION_FIELDS.has(field)), ...hidden.run.filter((field) => SHOWN_RUN_FIELDS.has(field)), ...hidden.activity.filter((field) => SHOWN_ACTIVITY_FIELDS.has(field))]).toEqual([]);
   });
 
   it("returns full private-run content to the owner and an explicitly granted agent", async () => {
@@ -556,6 +772,11 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
       .post(`/api/heartbeat-runs/${fixture.privateRunId}/cancel`).send({});
     expect(stopped.status).toBe(200);
     expect(stopped.body.status).toBe("cancelled");
+    expect(stopped.body.resultJson?.executionCancellation).toMatchObject({
+      state: "acknowledged",
+      proof: "cancelled_before_start",
+      acknowledgedAt: expect.any(String),
+    });
     expect((await db.select().from(issues).where(eq(issues.id, fixture.issueId)))[0])
       .toMatchObject({ status: "todo", executionRunId: null });
     const activity = await db.select().from(activityLog).where(eq(activityLog.companyId, fixture.companyId));
@@ -563,6 +784,53 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     expect(activity.find((row) => row.action === "issue.updated")).toMatchObject({ actorType: "user",
       actorId: fixture.ownerUserId, entityId: fixture.issueId, details: expect.objectContaining({ status: "todo",
         previousStatus: "in_progress", reason: "stopped_while_waiting" }) });
+
+    const [retryRun] = await db.insert(heartbeatRuns).values({
+      companyId: fixture.companyId, agentId: fixture.ownerAgentId, status: "scheduled_retry",
+      runtimeMode: "legacy", startedAt: null, finishedAt: null, resultJson: null,
+      contextSnapshot: { issueId: fixture.issueId },
+    }).returning();
+    const stoppedRetry = await request(createBoardApp(fixture.companyId, fixture.ownerUserId))
+      .post(`/api/heartbeat-runs/${retryRun!.id}/cancel`).send({});
+    expect(stoppedRetry.status).toBe(200);
+    expect(stoppedRetry.body.status).toBe("cancelled");
+    expect(stoppedRetry.body.resultJson?.executionCancellation).toMatchObject({
+      state: "acknowledged",
+      proof: "cancelled_before_start",
+      acknowledgedAt: expect.any(String),
+    });
+
+    const [racedRun] = await db.insert(heartbeatRuns).values({
+      companyId: fixture.companyId, agentId: fixture.ownerAgentId, status: "queued",
+      runtimeMode: "legacy", startedAt: null, finishedAt: null, resultJson: null,
+      contextSnapshot: { issueId: fixture.issueId },
+    }).returning();
+    let txCalls = 0;
+    const racingDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return async (...args: Parameters<typeof db.transaction>) => {
+            txCalls += 1;
+            if (txCalls === 3) {
+              await target.update(heartbeatRuns)
+                .set({ status: "running", startedAt: new Date() })
+                .where(eq(heartbeatRuns.id, racedRun!.id));
+            }
+            return target.transaction(...args);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const racedResult = await heartbeatService(racingDb).cancelRun(racedRun!.id, "Cancelled by a user", {
+      resultJson: { cancelledByActorType: "user", cancelledByUserId: fixture.ownerUserId },
+    });
+    expect(racedResult?.status).toBe("running");
+    const [persistedRaced] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, racedRun!.id));
+    expect(persistedRaced?.status).toBe("running");
+    expect((persistedRaced?.resultJson as Record<string, any>)?.executionCancellation?.state).toBe("requested");
+    expect((persistedRaced?.resultJson as Record<string, any>)?.executionCancellation?.proof).not.toBe("cancelled_before_start");
   });
 
   it("conceals private runs from unauthorized cancellation and watchdog mutations", async () => {
@@ -694,7 +962,11 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     const runs = ids.map(issueId => ({ companyId: fixture.companyId, scopeKind: "issue" as const, issueId }));
     expect(await getHeartbeatRunReadDecisions(observedDb, access, actor, runs)).toEqual(ids.map(() => true));
     const existence = queries.filter(({ query }) => query.startsWith('select "id" from "issues"'));
-    expect(existence.map(({ params }) => params.length).sort((a, b) => a - b)).toEqual([2, 501]);
+    expect(
+      existence
+        .map(({ params }) => (Array.isArray(params[1]) ? params[1].length : params.length - 1))
+        .sort((a, b) => a - b),
+    ).toEqual([1, 500]);
     expect(existence.every(({ query, params }) => query.includes('"company_id"') && params[0] === fixture.companyId)).toBe(true);
   });
 
@@ -795,7 +1067,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     const response = await request(app).get(`/api/heartbeat-runs/${fixture.privateRunId}/events`);
     expect(response.status).toBe(200);
     expect(response.body[0].message).toBe("private@example.test");
-    expect(queries.some(query => query.startsWith('select "id", "company_id", "scope_kind", "issue_id" from "heartbeat_runs"'))).toBe(true);
+    expect(queries.some(query => query.startsWith('select "id", "company_id", "scope_kind", "issue_id", "status" from "heartbeat_runs"'))).toBe(true);
     expect(queries.filter(query => query.startsWith("select ")).join("\n")).not.toMatch(/"runner_profile_json"|"stdout_excerpt"/);
     queries.length = 0;
     const [operation] = await db.select().from(workspaceOperations).where(eq(workspaceOperations.id, fixture.operationId));
@@ -854,6 +1126,260 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     expect(await getHeartbeatRunReadDecisions(db, access, actor, [binding])).toEqual([true]);
     await db.delete(issues).where(eq(issues.id, fixture.issueId));
     expect(await getHeartbeatRunReadDecisions(db, access, actor, [binding])).toEqual([false]);
+  });
+
+  it("batches workspace operation privacy checks to O(1) for verified runs while preserving exact ACL parity", async () => {
+    const fixture = await seedFixture();
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId: fixture.companyId,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      name: "Shared Workspace",
+      status: "active",
+      sourceIssueId: fixture.issueId,
+      derivedFromExecutionWorkspaceId: null,
+      metadata: null,
+    }).returning();
+    const [secondWorkspace] = await db.insert(executionWorkspaces).values({
+      companyId: fixture.companyId,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      name: "Second Shared Workspace",
+      status: "active",
+      sourceIssueId: fixture.issueId,
+      derivedFromExecutionWorkspaceId: null,
+      metadata: null,
+    }).returning();
+    await db.update(heartbeatRuns)
+      .set({ contextSnapshot: { executionWorkspaceId: workspace!.id } })
+      .where(eq(heartbeatRuns.id, fixture.privateRunId));
+    await db.update(workspaceOperations)
+      .set({ executionWorkspaceId: workspace!.id })
+      .where(eq(workspaceOperations.id, fixture.operationId));
+
+    const extraOps = Array.from({ length: 24 }, (_, idx) => ({
+      companyId: fixture.companyId,
+      executionWorkspaceId: workspace!.id,
+      heartbeatRunId: fixture.privateRunId,
+      issueId: fixture.issueId,
+      phase: "prepare",
+      status: "succeeded",
+      stdoutExcerpt: `op-${idx}`,
+    }));
+    await db.insert(workspaceOperations).values(extraOps);
+
+    const [allowedCompanyRun] = await db.insert(heartbeatRuns).values({
+      companyId: fixture.companyId,
+      agentId: fixture.ownerAgentId,
+      scopeKind: "company",
+      issueId: null,
+      invocationSource: "on_demand",
+      status: "succeeded",
+    }).returning();
+    const [secretIssue] = await db.insert(issues).values({
+      companyId: fixture.companyId,
+      title: "Unshared Secret",
+      visibility: "private",
+      assigneeAgentId: fixture.ownerAgentId,
+    }).returning();
+    const [secretRun] = await db.insert(heartbeatRuns).values({
+      companyId: fixture.companyId,
+      agentId: fixture.ownerAgentId,
+      scopeKind: "issue",
+      issueId: secretIssue!.id,
+      invocationSource: "on_demand",
+      status: "succeeded",
+    }).returning();
+    const [secretWorkspace] = await db.insert(executionWorkspaces).values({
+      companyId: fixture.companyId,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      name: "Secret Workspace",
+      status: "active",
+      sourceIssueId: secretIssue!.id,
+      derivedFromExecutionWorkspaceId: null,
+      metadata: null,
+    }).returning();
+
+    const actor = {
+      type: "agent" as const,
+      companyId: fixture.companyId,
+      agentId: fixture.grantedAgentId,
+    };
+    const verifiedRun = {
+      id: fixture.privateRunId,
+      companyId: fixture.companyId,
+      scopeKind: "issue" as const,
+      issueId: fixture.issueId,
+    };
+
+    const allRunOps = await db.select().from(workspaceOperations)
+      .where(eq(workspaceOperations.heartbeatRunId, fixture.privateRunId));
+    expect(allRunOps).toHaveLength(25);
+
+    const queries: string[] = [];
+    const observedDb = drizzle(db.$client, { schema, logger: { logQuery(query) { queries.push(query); } } }) as typeof db;
+    const batchedReadable = await filterReadableWorkspaceOperations(
+      observedDb,
+      authorizationService(observedDb),
+      actor,
+      allRunOps,
+      { verifiedRun },
+    );
+    expect(batchedReadable).toHaveLength(25);
+    expect(queries.filter((q) => q.includes('from "heartbeat_runs"'))).toHaveLength(0);
+    expect(queries.filter((q) => q.startsWith('select "id" from "issues"'))).toHaveLength(0);
+    expect(queries.filter((q) => q.startsWith('select "id" from "execution_workspaces"'))).toHaveLength(1);
+    expect(queries.length).toBeLessThanOrEqual(3);
+
+    const baseOp = allRunOps.find((op) => op.id === fixture.operationId) ?? allRunOps[0]!;
+    const deletedRunId = randomUUID();
+    const otherCompanyId = randomUUID();
+    const allowedSecondaryOp = {
+      ...baseOp,
+      id: randomUUID(),
+      executionWorkspaceId: secondWorkspace!.id,
+      metadata: { _runPrivacySources: { [allowedCompanyRun!.id]: true } },
+    };
+    const sameCompanyBatch = [
+      baseOp,
+      allowedSecondaryOp,
+      {
+        ...baseOp,
+        id: randomUUID(),
+        metadata: { _runPrivacySources: { [secretRun!.id]: true } },
+      },
+      {
+        ...baseOp,
+        id: randomUUID(),
+        metadata: { _issuePrivacySources: { [secretIssue!.id]: true } },
+      },
+      {
+        ...baseOp,
+        id: randomUUID(),
+        metadata: { _runPrivacySources: { [deletedRunId]: true } },
+      },
+      {
+        ...baseOp,
+        id: randomUUID(),
+        metadata: { _issuePrivacySources: { "not-a-uuid": true } },
+      },
+      {
+        ...baseOp,
+        id: randomUUID(),
+        executionWorkspaceId: secretWorkspace!.id,
+      },
+      {
+        ...baseOp,
+        id: randomUUID(),
+        issueId: null,
+        heartbeatRunId: null,
+        executionWorkspaceId: null,
+        metadata: null,
+      },
+    ];
+    const mixedBatch = [
+      ...sameCompanyBatch,
+      {
+        ...baseOp,
+        id: randomUUID(),
+        companyId: otherCompanyId,
+      },
+    ];
+
+    const access = authorizationService(db);
+    const expectedIds: string[] = [];
+    for (const op of mixedBatch) {
+      if (await canActorReadWorkspaceOperation(db, access, actor, op)) {
+        expectedIds.push(op.id);
+      }
+    }
+    queries.length = 0;
+    const actualIds = (await filterReadableWorkspaceOperations(
+      observedDb,
+      authorizationService(observedDb),
+      actor,
+      mixedBatch,
+      { verifiedRun },
+    )).map((op) => op.id);
+    expect(expectedIds).toEqual([baseOp.id, allowedSecondaryOp.id]);
+    expect(actualIds).toEqual(expectedIds);
+    expect(queries.filter((q) => q.startsWith('select "id" from "execution_workspaces"'))).toHaveLength(1);
+
+    const boardActor = {
+      type: "board" as const,
+      userId: "board-member-1",
+      source: "session" as const,
+      companyIds: [fixture.companyId],
+      isInstanceAdmin: false,
+    };
+    const [publicIssue] = await db.insert(issues).values({
+      companyId: fixture.companyId,
+      title: "Board Readable Issue",
+      assigneeAgentId: fixture.ownerAgentId,
+    }).returning();
+    const boardPublicOp = {
+      ...baseOp,
+      id: randomUUID(),
+      issueId: publicIssue!.id,
+      heartbeatRunId: allowedCompanyRun!.id,
+      executionWorkspaceId: null,
+      metadata: null,
+    };
+    const boardSecretOp = {
+      ...baseOp,
+      id: randomUUID(),
+      issueId: secretIssue!.id,
+      heartbeatRunId: allowedCompanyRun!.id,
+      executionWorkspaceId: null,
+      metadata: null,
+    };
+    queries.length = 0;
+    const boardActual = (await filterReadableWorkspaceOperations(
+      observedDb,
+      authorizationService(observedDb),
+      boardActor,
+      [boardPublicOp, boardSecretOp],
+      { verifiedCompanyScopeReadId: fixture.companyId },
+    )).map((op) => op.id);
+    expect(boardActual).toEqual([boardPublicOp.id]);
+    expect(queries.some((q) => q.startsWith('select "id" from "issues" where') && q.includes("= ANY("))).toBe(true);
+
+    queries.length = 0;
+    const app = createApp(fixture.companyId, fixture.grantedAgentId, observedDb);
+    const response = await request(app).get(`/api/heartbeat-runs/${fixture.privateRunId}/workspace-operations`).expect(200);
+    expect(response.body).toHaveLength(25);
+    expect(queries.filter((q) => q.includes('from "heartbeat_runs"'))).toHaveLength(1);
+    expect(queries.filter((q) => q.startsWith('select "id" from "execution_workspaces"'))).toHaveLength(1);
+  });
+
+  it("preserves sub-millisecond PostgreSQL timestamp order across UNION ALL branches in listForRun", async () => {
+    const fixture = await seedFixture();
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId: fixture.companyId,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      name: "Microsecond Order Workspace",
+      status: "active",
+      sourceIssueId: fixture.issueId,
+      derivedFromExecutionWorkspaceId: null,
+      metadata: null,
+    }).returning();
+    await db.delete(workspaceOperations).where(eq(workspaceOperations.companyId, fixture.companyId));
+
+    const firstId = "ffffffff-0000-4000-8000-000000000001";
+    const secondId = "aaaaaaaa-0000-4000-8000-000000000002";
+    const thirdId = "11111111-0000-4000-8000-000000000003";
+    await db.$client`
+      insert into workspace_operations (id, company_id, execution_workspace_id, heartbeat_run_id, phase, status, started_at, created_at, updated_at)
+      values
+        (${firstId}::uuid, ${fixture.companyId}::uuid, ${workspace!.id}::uuid, ${fixture.privateRunId}::uuid, 'prepare', 'succeeded', '2026-01-01T00:00:00.123100Z'::timestamptz, '2026-01-01T00:00:00.123100Z'::timestamptz, '2026-01-01T00:00:00.123100Z'::timestamptz),
+        (${secondId}::uuid, ${fixture.companyId}::uuid, ${workspace!.id}::uuid, null, 'cleanup', 'succeeded', '2026-01-01T00:00:00.123456Z'::timestamptz, '2026-01-01T00:00:00.123456Z'::timestamptz, '2026-01-01T00:00:00.123456Z'::timestamptz),
+        (${thirdId}::uuid, ${fixture.companyId}::uuid, ${workspace!.id}::uuid, ${fixture.privateRunId}::uuid, 'teardown', 'succeeded', '2026-01-01T00:00:00.123900Z'::timestamptz, '2026-01-01T00:00:00.123900Z'::timestamptz, '2026-01-01T00:00:00.123900Z'::timestamptz)
+    `;
+
+    const ordered = await workspaceOperationService(db).listForRun(fixture.privateRunId, workspace!.id, fixture.companyId);
+    expect(ordered.map((op) => op.id)).toEqual([firstId, secondId, thirdId]);
   });
 
 });

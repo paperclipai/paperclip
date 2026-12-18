@@ -2126,15 +2126,25 @@ function createInMemoryStorageService(): StorageService {
   return {
     provider: "local_disk",
     async putFile(input) {
-      if (!Buffer.isBuffer(input.body)) {
-        throw new Error("Expected Buffer body in test storage");
+      let body: Buffer;
+      if ("byteSize" in input) {
+        const chunks: Buffer[] = [];
+        for await (const chunk of input.body) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        body = Buffer.concat(chunks);
+        expect(body.length).toBe(input.byteSize);
+        expect(createHash("sha256").update(body).digest("hex")).toBe(input.sha256);
+        expect(typeof input.sourceFile).toBe("string");
+      } else {
+        body = Buffer.from(input.body);
       }
       const safeName = (input.originalFilename || "blob").replace(/[^a-zA-Z0-9._-]+/g, "_");
       const objectKey =
         input.objectKey ??
         `${input.companyId}/${input.namespace}/${randomUUID()}-${safeName}`;
       objects.set(objectKey, {
-        body: Buffer.from(input.body),
+        body,
         contentType: input.contentType,
         createdAt: new Date(),
       });
@@ -2142,8 +2152,8 @@ function createInMemoryStorageService(): StorageService {
         provider: "local_disk",
         objectKey,
         contentType: input.contentType,
-        byteSize: input.body.length,
-        sha256: createHash("sha256").update(input.body).digest("hex"),
+        byteSize: body.length,
+        sha256: createHash("sha256").update(body).digest("hex"),
         originalFilename: input.originalFilename,
       };
     },
@@ -2418,6 +2428,20 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       .set("x-test-user-id", ownerUserId)
       .expect(200);
     expect(afterDeleteRes.body.properties.media).toHaveLength(0);
+
+    // Streaming upload > 10 MiB succeeds under the 1 GB record attachment ceiling
+    const largeMp4 = Buffer.alloc(11 * 1024 * 1024, 0x42);
+    const largeUploadRes = await request(app)
+      .post(`/api/companies/${companyId}/records/${recordId}/attachments`)
+      .set("Authorization", `Bearer ${agentToken}`)
+      .field("column", "media")
+      .attach("file", largeMp4, {
+        filename: "walkthrough-11mb.mp4",
+        contentType: "video/mp4",
+      })
+      .expect(201);
+    expect(largeUploadRes.body.attachment.byteSize).toBe(largeMp4.length);
+    expect(largeUploadRes.body.attachment.filename).toBe("walkthrough-11mb.mp4");
   });
 
   it("enforces restricted-database read permissions on GET /api/assets/:assetId/content and blocks cross-database asset exfiltration", async () => {
@@ -2780,5 +2804,364 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
         .set("Authorization", `Bearer ${scopedToken}`)
         .expect(404);
     }
+  });
+
+  it("tracks document revision history with no-op dedupe, delta compression, restore, and property change audit log", async () => {
+    const app = createAttachmentTestApp();
+
+    // Create a target restricted database to verify relation title redaction in history
+    const secretDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "audit/secret-targets",
+        name: "Secret Targets",
+        accessMode: "restricted",
+      })
+      .expect(201);
+
+    const secretRecRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${secretDbRes.body.id}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Top Secret Partner" })
+      .expect(201);
+
+    const mainDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "audit/specs",
+        name: "Specs",
+        columns: [
+          {
+            key: "status",
+            name: "Status",
+            kind: "status",
+            config: {
+              options: [
+                { key: "draft", label: "Draft", group: "not_started" },
+                { key: "in_review", label: "In Review", group: "active" },
+              ],
+            },
+          },
+          {
+            key: "tags",
+            name: "Tags",
+            kind: "multi_select",
+            config: {
+              options: [
+                { key: "urgent", label: "Urgent" },
+                { key: "backend", label: "Backend" },
+              ],
+            },
+          },
+          {
+            key: "partner",
+            name: "Partner",
+            kind: "relation",
+            relationTargetDatabase: secretDbRes.body.id,
+          },
+        ],
+      })
+      .expect(201);
+
+    const baseDoc =
+      "# Audit Spec\n\n" +
+      "This is a detailed specification document used to verify keyframe and forward delta storage.\n".repeat(
+        25,
+      );
+
+    // 1. Create record with initial properties + body
+    const createRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${mainDbRes.body.id}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        title: "Initial Spec",
+        recordKey: "spec-1",
+        properties: { status: "draft", tags: ["backend"] },
+        body: baseDoc,
+      })
+      .expect(201);
+    const recordId = createRes.body.id as string;
+    const docId = createRes.body.document.documentId as string;
+
+    // 2. No-op document save should NOT create rev 2 or a new history entry
+    const noopDocRes = await request(app)
+      .put(`/api/companies/${companyId}/records/${recordId}/document`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ body: baseDoc })
+      .expect(200);
+    expect(noopDocRes.body.document.latestRevisionNumber).toBe(1);
+
+    // 3. Patch properties (title + status + multi_select tags)
+    await request(app)
+      .patch(`/api/companies/${companyId}/records/${recordId}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        title: "Final Spec",
+        properties: { status: "in_review", tags: ["urgent"] },
+      })
+      .expect(200);
+
+    // 4. No-op upsert should NOT add an empty record_changes row
+    const histBeforeNoop = await request(app)
+      .get(`/api/companies/${companyId}/records/${recordId}/history`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    const countBeforeNoop = histBeforeNoop.body.entries.length;
+
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${mainDbRes.body.id}/records/upsert`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        recordKey: "spec-1",
+        title: "Final Spec",
+        properties: { status: "in_review", tags: ["urgent"] },
+        body: baseDoc,
+      })
+      .expect(200);
+
+    const histAfterNoop = await request(app)
+      .get(`/api/companies/${companyId}/records/${recordId}/history`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(histAfterNoop.body.entries.length).toBe(countBeforeNoop);
+
+    // 5. Link restricted relation and verify redaction for uninvited user
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${recordId}/relations`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ column: "partner", targetRecords: [secretRecRes.body.id] })
+      .expect(200);
+
+    const ownerHist = await request(app)
+      .get(`/api/companies/${companyId}/records/${recordId}/history?kind=relations_changed`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(ownerHist.body.entries).toHaveLength(1);
+    expect(ownerHist.body.entries[0].relatedRecordTitles[secretRecRes.body.id]).toEqual({
+      title: "Top Secret Partner",
+      redacted: false,
+    });
+
+    const uninvitedHist = await request(app)
+      .get(`/api/companies/${companyId}/records/${recordId}/history?kind=relations_changed`)
+      .set("x-test-user-id", uninvitedUserId)
+      .expect(200);
+    expect(uninvitedHist.body.entries[0].relatedRecordTitles[secretRecRes.body.id]).toEqual({
+      title: "Private record",
+      redacted: true,
+    });
+
+    // 6. Perform 11 incremental document edits (revs 2..12) to exercise delta + keyframe storage
+    const expectedBodies = new Map<number, string>([[1, baseDoc]]);
+    let currentBody = baseDoc;
+    for (let rev = 2; rev <= 12; rev += 1) {
+      currentBody = `${currentBody}\n- Incremental note #${rev}`;
+      expectedBodies.set(rev, currentBody);
+      const putRes = await request(app)
+        .put(`/api/companies/${companyId}/records/${recordId}/document`)
+        .set("x-test-user-id", ownerUserId)
+        .send({ body: currentBody, changeSummary: `Edit #${rev}` })
+        .expect(200);
+      expect(putRes.body.document.latestRevisionNumber).toBe(rev);
+    }
+
+    // Verify storage_mode directly in DB: rev 1 & rev 11 are snapshots, rev 2..10 & rev 12 are deltas
+    const storedRevRows = await db
+      .select({
+        revisionNumber: documentRevisions.revisionNumber,
+        storageMode: documentRevisions.storageMode,
+        baseRevisionNumber: documentRevisions.baseRevisionNumber,
+      })
+      .from(documentRevisions)
+      .where(eq(documentRevisions.documentId, docId))
+      .orderBy(asc(documentRevisions.revisionNumber));
+
+    expect(storedRevRows).toHaveLength(12);
+    expect(storedRevRows[0]).toMatchObject({ revisionNumber: 1, storageMode: "snapshot", baseRevisionNumber: null });
+    expect(storedRevRows[1]).toMatchObject({ revisionNumber: 2, storageMode: "delta", baseRevisionNumber: 1 });
+    expect(storedRevRows[9]).toMatchObject({ revisionNumber: 10, storageMode: "delta", baseRevisionNumber: 1 });
+    expect(storedRevRows[10]).toMatchObject({ revisionNumber: 11, storageMode: "snapshot", baseRevisionNumber: null });
+    expect(storedRevRows[11]).toMatchObject({ revisionNumber: 12, storageMode: "delta", baseRevisionNumber: 11 });
+
+    // Metadata-only list omits body by default
+    const revMetaList = await request(app)
+      .get(`/api/companies/${companyId}/records/${recordId}/document/revisions?limit=5`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(revMetaList.body.revisions).toHaveLength(5);
+    expect(revMetaList.body.revisions[0].revisionNumber).toBe(12);
+    expect(revMetaList.body.revisions[0].body).toBeUndefined();
+    expect(revMetaList.body.revisions[0].bodyLength).toBe(expectedBodies.get(12)!.length);
+    expect(revMetaList.body.nextCursor).toBeTruthy();
+
+    // includeBody=true reconstructs every delta revision accurately
+    const revFullList = await request(app)
+      .get(`/api/companies/${companyId}/records/${recordId}/document/revisions?includeBody=true&limit=20`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(revFullList.body.revisions).toHaveLength(12);
+    for (const rev of revFullList.body.revisions) {
+      expect(rev.body).toBe(expectedBodies.get(rev.revisionNumber));
+    }
+
+    // Single revision GET reconstructs an intermediate delta revision (rev 5) by UUID and by revisionNumber
+    const rev5Meta = revFullList.body.revisions.find((r: { revisionNumber: number }) => r.revisionNumber === 5);
+    const rev5Res = await request(app)
+      .get(`/api/companies/${companyId}/records/${recordId}/document/revisions/${rev5Meta.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(rev5Res.body.body).toBe(expectedBodies.get(5));
+
+    const rev5ByNumberRes = await request(app)
+      .get(`/api/companies/${companyId}/records/${recordId}/document/revisions/5`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(rev5ByNumberRes.body.id).toBe(rev5Meta.id);
+    expect(rev5ByNumberRes.body.body).toBe(expectedBodies.get(5));
+
+    // Restoring the latest revision returns 409
+    const latestMeta = revFullList.body.revisions[0];
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${recordId}/document/revisions/${latestMeta.id}/restore`)
+      .set("x-test-user-id", ownerUserId)
+      .send({})
+      .expect(409);
+
+    // Restoring rev 5 appends rev 13 with rev 5's body and logs a document_updated history entry
+    const restoreRes = await request(app)
+      .post(`/api/companies/${companyId}/records/${recordId}/document/revisions/${rev5Meta.id}/restore`)
+      .set("x-test-user-id", ownerUserId)
+      .send({})
+      .expect(200);
+    expect(restoreRes.body.restoredFromRevisionNumber).toBe(5);
+    expect(restoreRes.body.document.latestRevisionNumber).toBe(13);
+    expect(restoreRes.body.document.body).toBe(expectedBodies.get(5));
+
+    const latestHistory = await request(app)
+      .get(`/api/companies/${companyId}/records/${recordId}/history?limit=1`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(latestHistory.body.entries[0].eventKind).toBe("document_updated");
+    expect(latestHistory.body.entries[0].changes[0]).toMatchObject({
+      field: "document",
+      fromRevisionNumber: 12,
+      toRevisionNumber: 13,
+      restoredFromRevisionNumber: 5,
+    });
+
+    // 7. Mixed title + body patch is returned under ?kind=document_updated
+    const mixedBody = `${expectedBodies.get(5)!}\n- Mixed edit`;
+    await request(app)
+      .patch(`/api/companies/${companyId}/records/${recordId}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Final Spec v2", body: mixedBody })
+      .expect(200);
+
+    const docFilteredHist = await request(app)
+      .get(`/api/companies/${companyId}/records/${recordId}/history?kind=document_updated&limit=5`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(docFilteredHist.body.entries[0].eventKind).toBe("updated");
+    expect(
+      docFilteredHist.body.entries[0].changes.some(
+        (c: { field?: string; toRevisionNumber?: number }) =>
+          c.field === "document" && c.toRevisionNumber === 14,
+      ),
+    ).toBe(true);
+
+    // 8. Task link history: initial relations + issueIds on create, dedupe repeated links,
+    //    generation bump on link/unlink, and redaction of hidden/private tasks
+    const [publicTask] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "Public linked task",
+        status: "todo",
+        issueNumber: 501,
+        identifier: `HIS-${randomUUID().slice(0, 4).toUpperCase()}-501`,
+      })
+      .returning();
+    const [privateTask] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "Private secret task",
+        status: "todo",
+        issueNumber: 502,
+        identifier: `HIS-${randomUUID().slice(0, 4).toUpperCase()}-502`,
+      })
+      .returning();
+
+    const createdWithLinks = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${mainDbRes.body.id}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        title: "Record with initial links",
+        properties: { partner: [secretRecRes.body.id] },
+        issueIds: [publicTask!.id],
+      })
+      .expect(201);
+    const linkedRecordId = createdWithLinks.body.id as string;
+
+    const createdHist = await request(app)
+      .get(`/api/companies/${companyId}/records/${linkedRecordId}/history`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(createdHist.body.entries).toHaveLength(1);
+    expect(createdHist.body.entries[0].eventKind).toBe("created");
+    expect(
+      createdHist.body.entries[0].changes.some(
+        (c: { kind?: string; added?: string[] }) =>
+          c.kind === "relation" && c.added?.includes(secretRecRes.body.id),
+      ),
+    ).toBe(true);
+    expect(
+      createdHist.body.entries[0].changes.some(
+        (c: { field?: string; added?: Array<{ issueId?: string }> }) =>
+          c.field === "issues" && c.added?.some((i) => i.issueId === publicTask!.id),
+      ),
+    ).toBe(true);
+
+    // Repeated identical link is a no-op (no duplicate history entry)
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${linkedRecordId}/issues`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ issueId: publicTask!.id, relationship: "related" })
+      .expect(200);
+    const histAfterRepeatLink = await request(app)
+      .get(`/api/companies/${companyId}/records/${linkedRecordId}/history`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(histAfterRepeatLink.body.entries).toHaveLength(1);
+
+    // Link second task and then hide it; history must redact hidden task ref
+    const linkPrivateRes = await request(app)
+      .post(`/api/companies/${companyId}/records/${linkedRecordId}/issues`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ issueId: privateTask!.id, relationship: "work" })
+      .expect(200);
+    expect(linkPrivateRes.body.generation).toBeGreaterThan(createdWithLinks.body.generation);
+
+    // Mark privateTask hidden (simulating private/hidden task not visible via issue:read/hiddenAt)
+    await db
+      .update(issues)
+      .set({ hiddenAt: new Date() })
+      .where(eq(issues.id, privateTask!.id));
+
+    const redactedIssueHist = await request(app)
+      .get(`/api/companies/${companyId}/records/${linkedRecordId}/history?kind=issues_changed`)
+      .set("x-test-user-id", uninvitedUserId)
+      .expect(200);
+    const privateEntry = redactedIssueHist.body.entries.find(
+      (e: { eventKind: string }) => e.eventKind === "issues_changed",
+    );
+    expect(privateEntry).toBeTruthy();
+    expect(privateEntry.changes[0]).toEqual({
+      field: "issues",
+      added: [{ issueId: null, identifier: null, redacted: true }],
+      removed: [],
+    });
   });
 });

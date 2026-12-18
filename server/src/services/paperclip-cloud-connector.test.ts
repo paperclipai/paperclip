@@ -538,6 +538,50 @@ describe("Paperclip Cloud connector", () => {
   });
 
   it.each([
+    ["https://authenticate.dreamdata.io/oauth/2.1/authorize?client_id=client&state=broker-state", true],
+    ["https://mcp.dreamdata.io/oauth/2.1/authorize", false],
+    ["https://authenticate.dreamdata.io/authorize", false],
+  ])("validates Dreamdata's exact OAuth 2.1 authorization endpoint %s", async (authorizationUrl, accepted) => {
+    const keys = config();
+    const connector = createPaperclipCloudConnector({
+      config: keys.config,
+      request: vi.fn(async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        const claims = JSON.parse(Buffer.from(body.request.split(".")[1], "base64url").toString("utf8"));
+        expect(claims).toMatchObject({
+          prv: "dreamdata",
+          prf: "dreamdata.mcp",
+          scp: ["read", "reports:write", "audiences:write", "dashboards:write"],
+        });
+        return Response.json({
+          confirmationUrl: "https://my.example.test/connections/confirm?session=test",
+          authorizationUrl,
+          expiresAt: "2099-01-01T00:00:00Z",
+        });
+      }) as typeof fetch,
+    });
+    const result = connector.startAuthorization({
+      subject,
+      companyId,
+      profile: "dreamdata.mcp",
+      returnUri: "https://paperclip.example.test/api/tools/oauth/cloud-connector/callback",
+      returnState: "state",
+    });
+    if (accepted) await expect(result).resolves.toMatchObject({ authorizationUrl });
+    else await expect(result).rejects.toMatchObject({ code: "CONNECTOR_BAD_RESPONSE" });
+  });
+
+  it("offers Dreamdata managed sign-in only when dreamdata.mcp is advertised and falls back to local OAuth otherwise", () => {
+    const dreamdata = APP_DEFINITIONS.find((app) => app.slug === "dreamdata")!;
+    const advertised = appWithPaperclipCloudConnectorAvailability(dreamdata, ["dreamdata.mcp"], true);
+    expect(advertised.methods.map((method) => method.key)).toEqual(["managed", "mcp-oauth"]);
+    expect(advertised.ownershipAvailability?.platform_shared).toBe(true);
+    const unavailable = appWithPaperclipCloudConnectorAvailability(dreamdata, [], true);
+    expect(unavailable.methods.map((method) => method.key)).toEqual(["mcp-oauth"]);
+    expect(unavailable.ownershipAvailability?.platform_shared).toBe(false);
+  });
+
+  it.each([
     ["https://www.linkedin.com/oauth/v2/authorization?client_id=client&state=broker-state", true],
     ["https://api.linkedin.com/oauth/v2/authorization", false],
     ["https://www.linkedin.com/other", false],
@@ -1133,6 +1177,51 @@ describe("Slack form normal connector terminal reply contracts", () => {
     reply = { releasedAckDigest: "d".repeat(64) };
     await expect(call({ acceptedAckReceipt: "a.b.c" })).rejects.toBeInstanceOf(PaperclipCloudConnectorError);
     await expect(call({})).rejects.toBeInstanceOf(PaperclipCloudConnectorError);
+  });
+});
+
+describe("Photon authenticated receiver capability (controlled HTTP responses)", () => {
+  it("distinguishes a valid legacy absence from supported version one using the normal signed status request", async () => {
+    const keys = config();
+    for (const supported of [false, true]) {
+      const request = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as { request: string };
+        const claims = JSON.parse(Buffer.from(body.request.split(".")[1]!, "base64url").toString());
+        expect(claims).toMatchObject({ iss: instanceId, op: "status", sub: "instance-capabilities", cid: "instance-capabilities" });
+        return Response.json({ active: true, status: "active", profiles: [], ...(supported ? { photonReceiver: { version: 1 } } : {}) });
+      });
+      const connector = createPaperclipCloudConnector({ config: keys.config, request });
+      await expect(connector.photonReceiverAvailable()).resolves.toBe(supported);
+    }
+  });
+  it("treats explicit disabled Photon enrollment as unavailable while retaining version one compatibility", async () => {
+    const keys = config();
+    for (const enrollmentEnabled of [undefined, true, false]) {
+      const connector = createPaperclipCloudConnector({ config: keys.config, request: async () => Response.json({ active: true, status: "active", profiles: [],
+        photonReceiver: { version: 1, ...(enrollmentEnabled === undefined ? {} : { enrollmentEnabled }) } }) });
+      await expect(connector.photonReceiverAvailable()).resolves.toBe(enrollmentEnabled !== false);
+    }
+  });
+  it("never turns uncertain authority or malformed status into local fallback", async () => {
+    const keys = config();
+    const bodies = [
+      { active: false, status: "suspended", profiles: [] },
+      { active: true, status: "active" },
+      { active: true, status: "active", profiles: [42] },
+      { active: true, status: "active", profiles: [], photonReceiver: null },
+      { active: true, status: "active", profiles: [], photonReceiver: { version: 2 } },
+      ...[null, "false", 0, {}, []].map(enrollmentEnabled => ({ active: true, status: "active", profiles: [], photonReceiver: { version: 1, enrollmentEnabled } })),
+    ];
+    for (const body of bodies) {
+      const connector = createPaperclipCloudConnector({ config: keys.config, request: async () => Response.json(body) });
+      await expect(connector.photonReceiverAvailable()).rejects.toBeInstanceOf(Error);
+    }
+    for (const status of [401, 403, 503]) {
+      const connector = createPaperclipCloudConnector({ config: keys.config, request: async () => Response.json({ error: "REAUTHORIZATION_REQUIRED" }, { status }) });
+      await expect(connector.photonReceiverAvailable()).rejects.toBeInstanceOf(Error);
+    }
+    const connector = createPaperclipCloudConnector({ config: keys.config, request: async () => { throw new Error("controlled network interruption"); } });
+    await expect(connector.photonReceiverAvailable()).rejects.toBeInstanceOf(Error);
   });
 });
 

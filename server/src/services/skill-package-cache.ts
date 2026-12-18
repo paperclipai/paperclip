@@ -7,9 +7,23 @@ import { ensureSkillCacheDirectory } from "./skill-version-cache.js";
 const MAX_BYTES = 512 * 1024 * 1024;
 const MAX_PACKAGES = 64;
 const used = new Map<string, number>();
+const activePackages = new Map<string, number>();
 export function touchSkillPackage(directory: string) {
   if (used.size >= 4096) used.delete(used.keys().next().value!);
   used.set(directory, Date.now());
+}
+export function isSkillPackageActive(directory: string): boolean {
+  return (activePackages.get(directory) ?? 0) > 0;
+}
+export async function withActiveSkillPackage<T>(directory: string, action: () => Promise<T>): Promise<T> {
+  activePackages.set(directory, (activePackages.get(directory) ?? 0) + 1);
+  try {
+    return await action();
+  } finally {
+    const remaining = (activePackages.get(directory) ?? 1) - 1;
+    if (remaining <= 0) activePackages.delete(directory);
+    else activePackages.set(directory, remaining);
+  }
 }
 
 /** Called only after a cold fill, under the company cache lock. Never on a warm
@@ -58,14 +72,14 @@ export async function trimSkillPackageCache(db: Db, companyId: string, directory
   for (const entry of entries.sort((a, b) => a.lastUsed - b.lastUsed)) {
     if (bytes <= MAX_BYTES && count <= MAX_PACKAGES) break;
     if (signal.aborted || attempted >= 2) break;
-    if (entry.location === directory) continue;
+    if (entry.location === directory || activePackages.has(entry.location)) continue;
     attempted++;
     // A storage outage must not discard the last recoverable copy. Keep the
     // excess until the next cold fill can confirm a durable copy independently.
     if (byId.has(entry.id) && !await verifyDurable(entry.id, signal)) break;
     let removed = false;
     await removeVerified(async () => {
-      if ((used.get(entry.location) ?? entry.lastUsed) > entry.lastUsed) return;
+      if (activePackages.has(entry.location) || (used.get(entry.location) ?? entry.lastUsed) > entry.lastUsed) return;
       await fs.rm(entry.location, { recursive: true, force: true });
       await fs.rm(path.join(parent, `${entry.id}.json`), { force: true });
       used.delete(entry.location);

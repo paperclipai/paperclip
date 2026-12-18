@@ -54,6 +54,7 @@ const apiPrefixes: Record<string, string> = {
   "computer-file-uploads.ts": "/api",
   "connection-intents.ts": "/api",
   "connection-event-wake.ts": "/",
+  "photon-link-previews.ts": "/",
   "ephemeral-enrollment.ts": "/api",
   "costs.ts": "/api",
   "dashboard.ts": "/api",
@@ -107,6 +108,8 @@ const apiPrefixes: Record<string, string> = {
   "summary-slots.ts": "/api",
   "status-cards.ts": "/api",
   "records.ts": "/api",
+  "records-history.ts": "/api",
+  "coordination.ts": "/api",
   "tailscale-connections.ts": "/api",
   "responsibilities.ts": "/api",
   "responsibility-areas.ts": "/api",
@@ -121,6 +124,7 @@ const apiPrefixes: Record<string, string> = {
   "tool-access.ts": "/api",
   "voice-sessions.ts": "/api",
   "tool-gateway.ts": "/api",
+  "tool-timings.ts": "/api",
   "user-profiles.ts": "/api",
   "workspace-preferences.ts": "/api",
   "workload-identity.ts": "/api",
@@ -141,7 +145,10 @@ const HTTP_METHODS = new Set([
   "patch",
   "trace",
 ]);
-const explicitOpenApiCoverageExclusions = new Set<string>();
+const explicitOpenApiCoverageExclusions = new Set<string>([
+  // Serves the board's sandboxed frame host and parser Worker, not API operations.
+  "sandboxed-frame.ts",
+]);
 
 const explicitOpenApiOperationCoverageExclusions = new Set([
   // Exact Cloud-control signed action; ordinary board/agent credentials cannot invoke it.
@@ -187,6 +194,8 @@ const explicitOpenApiOperationCoverageExclusions = new Set([
   "POST /api/chat-webhooks/{publicId}/{provider}",
   "POST /api/voice-webhooks/{publicId}/events",
   "POST /api/voice-webhooks/{publicId}/tools",
+  "GET /p/{token}",
+  "GET /p/{token}/card.png",
 ]);
 
 // The set of contract-first routes whose OpenAPI document leads the mounted
@@ -223,6 +232,7 @@ function normalizeExpressPath(routePath: string) {
 
 function resolveMountedPath(file: string, prefix: string, routePath: string) {
   if (file === "connection-event-wake.ts") return routePath;
+  if (file === "photon-link-previews.ts") return routePath;
   if (file === "workload-identity.ts" && routePath.startsWith("/oidc/")) return routePath;
   if (file === "agent-setup-progress.ts" && routePath.startsWith("/api/")) return routePath;
   if (file === "public-mcp.ts" && (routePath.startsWith("/mcp/oauth/") || routePath.startsWith("/.well-known/"))) return routePath;
@@ -441,6 +451,7 @@ describe("openapi routes", () => {
       ["/api/agent-setup-progress/{id}/checklist", "put"],
       ["/api/agent-setup-progress/{id}/items/{key}", "post"],
       ["/api/agent-setup-progress/{id}/finish", "post"],
+      ["/api/agent-setup-progress/{id}/oauth-client", "post"],
     ] as const) {
       const operation = spec.paths[path][method];
       expect(operation.security, `${method} ${path}`).toEqual([{ AgentSetupTokenAuth: [] }]);
@@ -1577,7 +1588,14 @@ describe("openapi routes", () => {
   it("documents auth and reviewed response-code invariants", () => {
     const { spec } = loadSpecRoutes();
 
-    expect(spec.paths["/api/openapi.json"].get.security).toEqual([]);
+    expect(spec.paths["/api/openapi.json"].get.security).toEqual([
+      { BoardSessionAuth: [] },
+      { BoardApiKeyAuth: [] },
+      { AgentBearerAuth: [] },
+    ]);
+    expect(spec.paths["/api/openapi.json"].get["x-paperclip-authorization"]).toEqual({
+      actor: "board_or_agent",
+    });
     expect(
       spec.paths["/runtime-tools/github/credentials"].post.security,
     ).toEqual([{ RuntimeToolsBearerAuth: [] }]);
@@ -1798,4 +1816,44 @@ it("documents canonical saved-resource links in catalog team install responses",
   expect(schema.required).toContain("resourceLinks");
   expect(schema.properties.resourceLinks.items.properties.kind.enum).toEqual(["agent", "project", "routine"]);
   expect(schema.properties.resourceLinks.items.required).toEqual(["kind", "id", "name", "href"]);
+});
+
+describe("GET /api/openapi.json deployment-mode authentication", () => {
+  it("requires an authenticated actor in authenticated mode while keeping local_trusted open", async () => {
+    const buildModeApp = (
+      deploymentMode: "local_trusted" | "authenticated",
+      actorType?: "none" | "board" | "agent",
+    ) => {
+      const app = express();
+      if (actorType) {
+        app.use((req, _res, next) => {
+          req.actor = { type: actorType } as typeof req.actor;
+          next();
+        });
+      }
+      app.use("/api", openApiRoutes({ deploymentMode }));
+      app.use(errorHandler);
+      return app;
+    };
+
+    await request(buildModeApp("local_trusted", "none"))
+      .get("/api/openapi.json")
+      .expect(200);
+
+    await request(buildModeApp("authenticated"))
+      .get("/api/openapi.json")
+      .expect(401);
+
+    await request(buildModeApp("authenticated", "none"))
+      .get("/api/openapi.json")
+      .expect(401);
+
+    await request(buildModeApp("authenticated", "board"))
+      .get("/api/openapi.json")
+      .expect(200);
+
+    await request(buildModeApp("authenticated", "agent"))
+      .get("/api/openapi.json")
+      .expect(200);
+  });
 });

@@ -3,13 +3,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BrowserAnalyticsConfig } from "@paperclipai/shared";
 import {
+  areFeatureFlagsLoaded,
   buildPostHogInitOptions,
   cancelPendingProductAnalytics,
   captureProductAnalyticsEvent,
+  getFeatureFlag,
+  getFeatureFlagPayload,
+  REFRESH_SESSION_REPLAY_EVENT,
+  refreshSessionReplay,
   resetProductAnalyticsForTest,
   scrubCapturedEvent,
   setProductAnalyticsUser,
   startProductAnalytics,
+  type FeatureFlagValue,
   type ProductAnalyticsClient,
 } from "./product-analytics";
 
@@ -169,6 +175,9 @@ describe("product analytics", () => {
     expect(options).toMatchObject({
       api_host: "/_ph",
       ui_host: "https://us.posthog.com",
+      persistence: "localStorage",
+      cross_subdomain_cookie: false,
+      secure_cookie: true,
       person_profiles: "identified_only",
       capture_pageview: "history_change",
       capture_pageleave: true,
@@ -283,5 +292,73 @@ describe("product analytics", () => {
         initial_onboarding_variant: "free_inference_1",
       },
     );
+  });
+
+  it("reads feature flags and payloads once onFeatureFlags fires and returns undefined when uninitialized", async () => {
+    let onFlags: ((keys: string[], variants: Record<string, FeatureFlagValue>) => void) | null = null;
+    const getFlag = vi.fn((key: string) => (key === "board-exp" ? "v2" : undefined));
+    const getPayload = vi.fn((key: string) => (key === "board-exp" ? { label: "New" } : undefined));
+    Object.assign(client, {
+      onFeatureFlags: (cb: (keys: string[], variants: Record<string, FeatureFlagValue>) => void) => {
+        onFlags = cb;
+      },
+      getFeatureFlag: getFlag,
+      getFeatureFlagPayload: getPayload,
+    });
+
+    expect(areFeatureFlagsLoaded()).toBe(false);
+    expect(getFeatureFlag("board-exp")).toBeUndefined();
+
+    startProductAnalytics(config, { load, schedule });
+    scheduled!();
+    await flush();
+    expect(areFeatureFlagsLoaded()).toBe(false);
+
+    onFlags!(["board-exp"], { "board-exp": "v2" });
+    expect(areFeatureFlagsLoaded()).toBe(true);
+    expect(getFeatureFlag("board-exp", { sendEvent: false })).toBe("v2");
+    expect(getFlag).toHaveBeenCalledWith("board-exp", { send_event: false });
+    expect(getFeatureFlagPayload("board-exp")).toEqual({ label: "New" });
+  });
+
+  it("restarts active session recording and notifies plugin-analytics on refreshSessionReplay", async () => {
+    const events: string[] = [];
+    const onRefresh = (event: Event) => events.push(event.type);
+    window.addEventListener(REFRESH_SESSION_REPLAY_EVENT, onRefresh);
+    try {
+      // Dispatches the refresh custom event even when Core analytics is inactive
+      // (Cloud Phase 2/3 plugin-analytics owns the PostHog client).
+      refreshSessionReplay();
+      expect(events).toEqual(["paperclip:refresh-session-replay"]);
+
+      const stopSessionRecording = vi.fn();
+      const startSessionRecording = vi.fn();
+      Object.assign(client, { stopSessionRecording, startSessionRecording });
+      startProductAnalytics(config, { load, schedule });
+      scheduled!();
+      await flush();
+
+      refreshSessionReplay();
+      expect(stopSessionRecording).toHaveBeenCalledTimes(1);
+      expect(startSessionRecording).toHaveBeenCalledTimes(1);
+      expect(events).toEqual([
+        "paperclip:refresh-session-replay",
+        "paperclip:refresh-session-replay",
+      ]);
+
+      // A throwing window listener on the refresh event is isolated so Core recording still restarts.
+      const faultyWindowListener = () => {
+        throw new Error("plugin window listener boom");
+      };
+      vi.spyOn(window, "dispatchEvent").mockImplementationOnce(() => {
+        faultyWindowListener();
+        return true;
+      });
+      expect(() => refreshSessionReplay()).not.toThrow();
+      expect(stopSessionRecording).toHaveBeenCalledTimes(2);
+      expect(startSessionRecording).toHaveBeenCalledTimes(2);
+    } finally {
+      window.removeEventListener(REFRESH_SESSION_REPLAY_EVENT, onRefresh);
+    }
   });
 });

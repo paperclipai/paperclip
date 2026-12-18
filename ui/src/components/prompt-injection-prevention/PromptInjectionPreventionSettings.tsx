@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PROMPT_INJECTION_DEFAULT_MODEL, updatePromptInjectionPreventionSchema,
   type PromptInjectionPreventionSettings, type UpdatePromptInjectionPrevention,
@@ -88,18 +88,38 @@ export function PromptInjectionPreventionSettingsView({ settings, choices, model
 }
 export function PromptInjectionPreventionSettingsSection({ companyId }: { companyId: string }) {
   const client = useQueryClient(), key = ["prompt-injection-prevention", companyId];
-  const query = useQuery({ queryKey: key, queryFn: () => promptInjectionPreventionApi.settings(companyId) });
-  const [adding, setAdding] = useState(false), [newlyConnectedId, setNewlyConnectedId] = useState<string | null>(null), [connectionId, setConnectionId] = useState<string | null>(null);
-  const models = useQuery({ queryKey: ["prompt-injection-models", companyId, connectionId],
-    queryFn: () => promptInjectionPreventionApi.models(companyId, connectionId!), enabled: Boolean(connectionId) });
+  const query = useQuery({
+    queryKey: key,
+    queryFn: () => promptInjectionPreventionApi.settings(companyId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+  });
+  const [adding, setAdding] = useState(false);
+  const [newlyConnectedId, setNewlyConnectedId] = useState<string | null>(null);
+  const [selectedConnection, setSelectedConnection] = useState<{ companyId: string; value: string | null } | null>(null);
+  const defaultConnectionId = query.data?.canManage ? (query.data.settings?.connectionId ?? null) : null;
+  const connectionId = selectedConnection?.companyId === companyId ? selectedConnection.value : defaultConnectionId;
+  const models = useQuery({
+    queryKey: ["prompt-injection-models", companyId, connectionId],
+    queryFn: () => promptInjectionPreventionApi.models(companyId, connectionId!),
+    enabled: Boolean(connectionId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+  });
   const revision = JSON.stringify(query.data?.settings ?? { companyId });
   const test = useMutation({ mutationFn: (_revision: string) => promptInjectionPreventionApi.test(companyId),
     onSettled: () => { void client.invalidateQueries({ predicate: q => String(q.queryKey[0]).includes("cost") }); } });
   const resetTest = test.reset;
   useEffect(() => { resetTest(); }, [revision, companyId, resetTest]);
-  useEffect(() => { setAdding(false); setNewlyConnectedId(null); setConnectionId(null); }, [companyId]);
+  useEffect(() => { setAdding(false); setNewlyConnectedId(null); }, [companyId]);
   const save = useMutation({ mutationFn: (data: UpdatePromptInjectionPrevention) => promptInjectionPreventionApi.update(companyId, data),
     onSuccess: settings => { test.reset(); client.setQueryData(key, { ...query.data, settings }); } });
+  const handleConnectionChange = useCallback((nextId: string | null) => {
+    setSelectedConnection(prev => {
+      const current = prev?.companyId === companyId ? prev.value : defaultConnectionId;
+      return current === nextId ? prev : { companyId, value: nextId };
+    });
+  }, [companyId, defaultConnectionId]);
   if (query.isPending) return <p className="text-sm text-muted-foreground">Loading prompt injection settings…</p>;
   if (query.error) return <div role="alert" className="space-y-2"><p className="text-sm text-destructive">Could not load prompt injection settings.</p><Button variant="outline" onClick={() => void query.refetch()}>Try again</Button></div>;
   if (!query.data?.canManage || !query.data.settings) return null;
@@ -107,7 +127,9 @@ export function PromptInjectionPreventionSettingsSection({ companyId }: { compan
     <PromptInjectionPreventionSettingsView key={companyId} settings={query.data.settings} choices={query.data.choices} models={models.data}
       newlyConnectedId={newlyConnectedId} saving={save.isPending} testing={test.isPending}
       error={save.error?.message ?? test.error?.message ?? (models.error ? "Could not load model suggestions. You can still enter and save a model ID." : null)}
-      result={test.variables === revision ? test.data : null} onConnectionChange={setConnectionId} onDraftChange={resetTest}
+      result={test.variables === revision ? test.data : null}
+      onConnectionChange={handleConnectionChange}
+      onDraftChange={resetTest}
       onSave={value => save.mutate(value)} onTest={() => test.mutate(revision)} onAdd={() => setAdding(true)} />
     <Dialog open={adding} onOpenChange={setAdding}>
       <DialogContent className="sm:max-w-2xl max-h-(--sz-85vh) overflow-y-auto">

@@ -52,8 +52,13 @@ import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { NativeSelect } from "@/components/ui/select";
 import { Link } from "@/lib/router";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
-import { recordOptionChipStyle, type IndexedRecordOption } from "./record-utils";
+import {
+  isRecordUuidLike,
+  recordOptionChipStyle,
+  type IndexedRecordOption,
+} from "./record-utils";
 
 export function RecordColumnIcon({
   kind,
@@ -169,7 +174,7 @@ export function RecordBreadcrumbsNav({
   trailing?: ReactNode;
 }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2">
+    <div className={cn("flex flex-wrap items-center justify-between gap-2", ANALYTICS_WORK_CONTENT_CLASS)}>
       <nav aria-label="Database breadcrumb" className="flex flex-wrap items-center gap-1.5 text-sm">
         {crumbs.map((crumb, idx) => {
           const isLast = idx === crumbs.length - 1;
@@ -254,7 +259,7 @@ export function RecordHorizontalScrollArea({
     <div
       ref={ref}
       onScroll={handleScroll}
-      className={cn("scrollbar-while-scrolling overflow-x-auto", className)}
+      className={cn("scrollbar-while-scrolling overflow-x-auto overscroll-x-contain", className)}
     >
       {children}
     </div>
@@ -378,12 +383,12 @@ export function RecordFolderTreeRail({
                   variant="ghost"
                   size="icon-xs"
                   aria-label={`Actions for folder ${node.path}`}
-                  className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
+                  className="shrink-0 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
                 >
                   <MoreHorizontal className="size-3.5" />
                 </Button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
+              <DropdownMenuContent align="end" className={ANALYTICS_WORK_CONTENT_CLASS}>
                 <DropdownMenuItem onClick={() => onRenameFolder(node.path)}>
                   <Pencil className="size-3.5" />
                   Rename
@@ -405,7 +410,7 @@ export function RecordFolderTreeRail({
   return (
     <aside
       aria-label="Database folders"
-      className="w-full shrink-0 md:w-(--sz-folder-rail)"
+      className={cn("w-full shrink-0 md:w-(--sz-folder-rail)", ANALYTICS_WORK_CONTENT_CLASS)}
     >
       <ul className="space-y-0.5">
         <li>
@@ -551,7 +556,13 @@ export function RecordViewToolbarActions({
             <ListFilter className="size-3.5" />
           </Button>
         </PopoverTrigger>
-        <PopoverContent align="end" className="w-72 space-y-3 p-3">
+        <PopoverContent
+          align="end"
+          className={cn(
+            "w-72 max-h-(--sz-record-popover-max-h) max-w-(--sz-record-popover-max-w) space-y-3 overflow-y-auto p-3",
+            ANALYTICS_WORK_CONTENT_CLASS,
+          )}
+        >
           <form onSubmit={handleAddFilter} className="space-y-2.5">
             <div className="space-y-1">
               <Label htmlFor="record-filter-field" className="text-xs">
@@ -682,7 +693,13 @@ export function RecordViewToolbarActions({
             <ArrowUpDown className="size-3.5" />
           </Button>
         </PopoverTrigger>
-        <PopoverContent align="end" className="w-64 space-y-2.5 p-3">
+        <PopoverContent
+          align="end"
+          className={cn(
+            "w-64 max-w-(--sz-record-popover-max-w) space-y-2.5 p-3",
+            ANALYTICS_WORK_CONTENT_CLASS,
+          )}
+        >
           <div className="text-xs font-medium text-foreground">Sort by</div>
           <div className="flex items-center gap-1.5">
             <NativeSelect
@@ -770,7 +787,7 @@ export function RecordViewToolbarActions({
             }}
             placeholder="Type to search…"
             aria-label="Search records"
-            className="h-7 w-44 pr-6 pl-7 text-base md:text-xs"
+            className="h-7 w-36 pr-6 pl-7 text-base sm:w-44 md:text-xs"
           />
           {search ? (
             <button
@@ -810,12 +827,21 @@ export function RecordActiveFiltersRow({
   columns,
   filters,
   onFiltersChange,
+  userLabels,
+  agentLabels,
+  relationLabels,
 }: {
   columns: readonly RecordColumn[];
   filters: readonly RecordFilterClause[];
   onFiltersChange: (next: RecordFilterClause[]) => void;
+  userLabels?: ReadonlyMap<string, string>;
+  agentLabels?: ReadonlyMap<string, string>;
+  relationLabels?: ReadonlyMap<string, string>;
 }) {
   if (filters.length === 0) return null;
+
+  const findColumn = (field: string): RecordColumn | undefined =>
+    columns.find((c) => c.key === field || c.id === field);
 
   const fieldLabel = (field: string): string => {
     if (field === "title") return "Title";
@@ -823,35 +849,89 @@ export function RecordActiveFiltersRow({
     if (field === "hasLinkedTasks") return "Has linked tasks";
     if (field === "updatedAt") return "Updated";
     if (field === "createdAt") return "Created";
-    const col = columns.find((c) => c.key === field || c.id === field);
-    return col?.name ?? field;
+    return findColumn(field)?.name ?? field;
+  };
+
+  const formatSingleValue = (
+    raw: unknown,
+    col: RecordColumn | undefined,
+  ): { text: string; humanLabel: boolean } => {
+    const str = String(raw);
+    if (!col) return { text: str, humanLabel: false };
+    if (col.kind === "relation") {
+      const resolved = relationLabels?.get(str);
+      if (resolved) return { text: resolved, humanLabel: true };
+      if (isRecordUuidLike(str)) return { text: "Linked record", humanLabel: true };
+      return { text: str, humanLabel: false };
+    }
+    if (col.kind === "select" || col.kind === "status" || col.kind === "multi_select") {
+      const opt = col.config?.options?.find(
+        (o) => o.id === str || o.key === str || o.key.toLowerCase() === str.toLowerCase(),
+      );
+      if (opt) return { text: opt.label, humanLabel: true };
+    }
+    if (col.kind === "user") {
+      const resolved = userLabels?.get(str);
+      if (resolved) return { text: resolved, humanLabel: true };
+    }
+    if (col.kind === "agent") {
+      const resolved = agentLabels?.get(str);
+      if (resolved) return { text: resolved, humanLabel: true };
+    }
+    return { text: str, humanLabel: false };
+  };
+
+  const formatClauseValue = (
+    clause: RecordFilterClause,
+  ): { text: string; humanLabel: boolean } | null => {
+    if (clause.value === undefined) return null;
+    const col = findColumn(clause.field);
+    if (Array.isArray(clause.value)) {
+      const parts = clause.value.map((item) => formatSingleValue(item, col));
+      return {
+        text: parts.map((p) => p.text).join(", "),
+        humanLabel: parts.every((p) => p.humanLabel),
+      };
+    }
+    return formatSingleValue(clause.value, col);
   };
 
   return (
-    <div className="flex flex-wrap items-center gap-1.5">
-      {filters.map((clause, idx) => (
-        <Badge
-          key={`${clause.field}-${clause.operator}-${idx}`}
-          variant="secondary"
-          className="gap-1.5 pr-1 text-xs font-normal"
-        >
-          <span>{fieldLabel(clause.field)}</span>
-          <span className="text-muted-foreground">
-            {FILTER_OPERATOR_LABELS[clause.operator]}
-          </span>
-          {clause.value !== undefined ? (
-            <span className="font-mono text-xs">{String(clause.value)}</span>
-          ) : null}
-          <button
-            type="button"
-            aria-label={`Remove filter on ${fieldLabel(clause.field)}`}
-            onClick={() => onFiltersChange(filters.filter((_, i) => i !== idx))}
-            className="inline-flex size-4 items-center justify-center rounded-full hover:bg-accent"
+    <div className={cn("flex flex-wrap items-center gap-1.5", ANALYTICS_WORK_CONTENT_CLASS)}>
+      {filters.map((clause, idx) => {
+        const formattedValue = formatClauseValue(clause);
+        return (
+          <Badge
+            key={`${clause.field}-${clause.operator}-${idx}`}
+            variant="secondary"
+            className="gap-1.5 pr-1 text-xs font-normal"
           >
-            <X className="size-3" />
-          </button>
-        </Badge>
-      ))}
+            <span>{fieldLabel(clause.field)}</span>
+            <span className="text-muted-foreground">
+              {FILTER_OPERATOR_LABELS[clause.operator]}
+            </span>
+            {formattedValue ? (
+              <span
+                className={
+                  formattedValue.humanLabel
+                    ? "font-medium text-foreground"
+                    : "font-mono text-xs"
+                }
+              >
+                {formattedValue.text}
+              </span>
+            ) : null}
+            <button
+              type="button"
+              aria-label={`Remove filter on ${fieldLabel(clause.field)}`}
+              onClick={() => onFiltersChange(filters.filter((_, i) => i !== idx))}
+              className="inline-flex size-4 items-center justify-center rounded-full hover:bg-accent"
+            >
+              <X className="size-3" />
+            </button>
+          </Badge>
+        );
+      })}
       <Button
         type="button"
         variant="ghost"

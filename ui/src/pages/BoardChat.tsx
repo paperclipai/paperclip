@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import {
   useEffect,
@@ -51,7 +52,7 @@ const BOARD_CHAT_MARKDOWN_CLASS =
   "max-w-full overflow-visible [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto";
 
 const boardChatBubbleShell =
-  "min-w-0 max-w-(--pct-85) break-words px-3 py-2 text-sm overflow-x-auto overflow-y-visible";
+  `min-w-0 max-w-(--pct-85) break-words ${uiStyle("px-3 py-2 text-sm", "px-3.5 py-2 text-copy")} overflow-x-auto overflow-y-visible`;
 
 /** First-letter(s) fallback for an agent with no icon. */
 function agentInitials(name: string): string {
@@ -74,7 +75,7 @@ function TypingBubble() {
       <div
         className={cn(
           boardChatBubbleShell,
-          "bg-card border border-border text-foreground [border-radius:14px_14px_14px_4px]",
+          `bg-card border border-border text-foreground ${uiStyle("[border-radius:14px_14px_14px_4px]", "rounded-2xl rounded-bl-tail")}`,
         )}
       >
         <span className="typing-dots" aria-label="typing">
@@ -767,7 +768,7 @@ export function BoardChat() {
                       <div
                         className={cn(
                           boardChatBubbleShell,
-                          "bg-card border border-border text-foreground [border-radius:14px_14px_14px_4px]",
+                          `bg-card border border-border text-foreground ${uiStyle("[border-radius:14px_14px_14px_4px]", "rounded-2xl rounded-bl-tail")}`,
                         )}
                       >
                         <MarkdownBody className={BOARD_CHAT_MARKDOWN_CLASS}>{welcomeBody}</MarkdownBody>
@@ -803,7 +804,7 @@ export function BoardChat() {
                       <div
                         className={cn(
                           boardChatBubbleShell,
-                          "bg-blue-600 text-white [border-radius:14px_14px_4px_14px]",
+                          uiStyle("bg-blue-600 text-white [border-radius:14px_14px_4px_14px]", "bg-(--liveness-blue) text-white rounded-2xl rounded-br-tail"),
                         )}
                       >
                         {comment.body ?? ""}
@@ -824,7 +825,7 @@ export function BoardChat() {
                     <div
                       className={cn(
                         boardChatBubbleShell,
-                        "bg-card border border-border text-foreground [border-radius:14px_14px_14px_4px]",
+                        `bg-card border border-border text-foreground ${uiStyle("[border-radius:14px_14px_14px_4px]", "rounded-2xl rounded-bl-tail")}`,
                       )}
                     >
                       <MarkdownBody className={BOARD_CHAT_MARKDOWN_CLASS}>
@@ -858,7 +859,7 @@ export function BoardChat() {
                   <div
                     className={cn(
                       boardChatBubbleShell,
-                      "bg-blue-600 text-white [border-radius:14px_14px_4px_14px]",
+                      uiStyle("bg-blue-600 text-white [border-radius:14px_14px_4px_14px]", "bg-(--liveness-blue) text-white rounded-2xl rounded-br-tail"),
                     )}
                   >
                     {optimisticMessage}
@@ -875,7 +876,7 @@ export function BoardChat() {
                   <div
                     className={cn(
                       boardChatBubbleShell,
-                      "bg-card border border-border text-foreground [border-radius:14px_14px_14px_4px]",
+                      `bg-card border border-border text-foreground ${uiStyle("[border-radius:14px_14px_14px_4px]", "rounded-2xl rounded-bl-tail")}`,
                     )}
                   >
                     <MarkdownBody className={BOARD_CHAT_MARKDOWN_CLASS}>{streamingText}</MarkdownBody>
@@ -910,7 +911,7 @@ export function BoardChat() {
                   <div
                     className={cn(
                       boardChatBubbleShell,
-                      "bg-destructive/10 border border-destructive/30 text-destructive [border-radius:14px_14px_14px_4px]",
+                      `bg-destructive/10 border border-destructive/30 text-destructive ${uiStyle("[border-radius:14px_14px_14px_4px]", "rounded-2xl rounded-bl-tail")}`,
                     )}
                   >
                     {errorText}

@@ -18,7 +18,9 @@ import type {
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Link } from "@/lib/router";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn, formatDate } from "@/lib/utils";
+import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import {
   RecordColumnIcon,
   RecordHorizontalScrollArea,
@@ -104,8 +106,10 @@ function renderCardPropertyValue(params: {
           >
             {att.mediaKind === "image" ? (
               <img
-                src={att.contentPath}
+                src={withArtifactThumbnailSize(att.contentPath, 32) ?? att.contentPath}
                 alt=""
+                loading="lazy"
+                decoding="async"
                 className="size-3.5 shrink-0 rounded-xs object-cover"
               />
             ) : att.mediaKind === "video" ? (
@@ -273,9 +277,10 @@ function BoardCardMediaCover({ attachment }: { attachment: RecordHydratedAttachm
     return (
       <div className="overflow-hidden rounded-md border border-border/60 bg-muted/30">
         <img
-          src={attachment.contentPath}
+          src={withArtifactThumbnailSize(attachment.contentPath, 512) ?? attachment.contentPath}
           alt={attachment.filename}
           loading="lazy"
+          decoding="async"
           className="aspect-video w-full object-cover"
         />
       </div>
@@ -548,8 +553,8 @@ export function RecordBoardView({
   };
 
   return (
-    <div className="space-y-2">
-      <RecordHorizontalScrollArea className="flex items-start gap-3 pb-2">
+    <div className={cn("space-y-2", ANALYTICS_WORK_CONTENT_CLASS)}>
+      <RecordHorizontalScrollArea className="flex snap-x snap-mandatory items-start gap-3 pb-2 sm:snap-none">
       {lanes.map((lane) => {
         const dotVar = lane.option
           ? recordOptionCssVar(lane.option)
@@ -579,7 +584,7 @@ export function RecordBoardView({
             onDrop={readOnly ? undefined : (e) => handleDropOnLane(e, lane.optionKey)}
             style={recordBoardLaneSurfaceStyle(lane.option, settings.colorColumns)}
             className={cn(
-              "flex shrink-0 flex-col gap-2 rounded-lg border p-2 transition-colors",
+              "flex max-w-full shrink-0 snap-start flex-col gap-2 rounded-lg border p-2 transition-colors",
               laneWidthClass,
               settings.colorColumns ? "border-border" : "border-transparent bg-muted/20",
               isDragTarget && "ring-2 ring-ring/50",

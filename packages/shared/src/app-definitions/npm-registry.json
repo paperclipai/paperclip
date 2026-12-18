@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "slug": "npm-registry",
+  "name": "npm Registry",
+  "description": "Search npm packages, inspect version manifests and dist-tags, and query weekly or daily download analytics via the public npm Registry and Downloads APIs.",
+  "categories": [
+    "developer",
+    "analytics"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/npm-registry.svg"
+  },
+  "urlPatterns": [
+    "https://www.npmjs.com/*",
+    "https://registry.npmjs.org/*",
+    "https://api.npmjs.org/*"
+  ],
+  "docsUrl": "https://github.com/npm/registry/blob/main/docs/REGISTRY-API.md",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://github.com/npm/registry/blob/main/docs/REGISTRY-API.md",
+    "read": [
+      "npm_registry_search_packages",
+      "npm_registry_get_package_version",
+      "npm_registry_get_dist_tags",
+      "npm_registry_get_downloads_point",
+      "npm_registry_get_downloads_range"
+    ],
+    "write": [],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "npm-registry-default-v1",
+    "version": 1,
+    "text": "Use this read-only npm Registry integration to search public packages, inspect specific version manifests and dist-tags, and analyze package adoption via aggregate or daily download statistics. Keep search pagination bounded, use exact scoped or unscoped package names, and report API errors or rate limits honestly without retrying in a tight loop."
+  },
+  "methods": [
+    {
+      "key": "public-api",
+      "label": "Connect npm Registry",
+      "transport": "rest_api",
+      "auth": "none",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect to the public read-only npm Registry and Downloads APIs with zero credentials.",
+      "defaults": {
+        "serverUrl": "https://registry.npmjs.org"
+      },
+      "guidanceMd": "No API key or sign-in is required. Paperclip connects directly to the public read-only npm Registry (`https://registry.npmjs.org`) and npm Downloads API (`https://api.npmjs.org`).",
+      "riskTier": "S1",
+      "consoleLinks": {
+        "docs": "https://github.com/npm/registry/blob/main/docs/REGISTRY-API.md"
+      }
+    }
+  ]
+}

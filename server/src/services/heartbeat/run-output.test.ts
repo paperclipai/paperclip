@@ -521,4 +521,52 @@ describe("secret-bound environment values in local run output", () => {
     expect(persistedEvents).toContain("***REDACTED***");
     expect(persistedEvents).toContain(plain);
   });
+
+  it("batches redacted adapter events through appendRunEventBatch and falls back when unavailable", async () => {
+    const secret = "sk_live_synthetic_batch_secret_987654321";
+    const row = { ...newRunRow };
+    const appendRunEvent = vi.fn(async () => undefined);
+    const appendRunEventBatch = vi.fn(async () => undefined);
+    const baseInput = {
+      run: row as Run,
+      runId: row.id!,
+      issueId: null,
+      runLogStore: {
+        begin: async () => ({ store: "local_file" as const, logRef: "company/agent/run.ndjson" }),
+        append: async () => 0,
+        enqueue: undefined,
+        flush: async () => undefined,
+      },
+      identityRedactor: createAgentIdentityRedactor(undefined, [secret]),
+      secretKeys: new Set<string>(),
+      appendRunEvent: appendRunEvent as never,
+      getCurrentUserRedactionOptions: async () => ({ enabled: false }),
+    };
+
+    const batchedOutput = createHeartbeatRunOutput(createRunRowDb(row), {
+      ...baseInput,
+      appendRunEventBatch: appendRunEventBatch as never,
+    });
+    const batchedHandlers = await batchedOutput.begin(row as Run);
+    await batchedHandlers.onAdapterEventBatch([
+      { eventType: "   ", message: "ignored" },
+      { eventType: "run.performance.span", stream: "system", level: "info", message: `span ${secret}`, payload: { span: "a", secret } },
+      { eventType: "run.performance.span", stream: "system", level: "info", message: "span b", payload: { span: "b" } },
+    ]);
+    expect(appendRunEventBatch).toHaveBeenCalledTimes(1);
+    expect(appendRunEvent).not.toHaveBeenCalled();
+    const [, batch] = appendRunEventBatch.mock.calls[0] as unknown as [Run, Array<{ message?: string; payload?: Record<string, unknown> }>];
+    expect(batch).toHaveLength(2);
+    expect(batch[0]?.message).toBe("span ***REDACTED***");
+    expect(batch[0]?.payload).toEqual({ span: "a", secret: "***REDACTED***" });
+    expect(batch[1]?.payload).toEqual({ span: "b" });
+
+    const fallbackOutput = createHeartbeatRunOutput(createRunRowDb(row), baseInput);
+    const fallbackHandlers = await fallbackOutput.begin(row as Run);
+    await fallbackHandlers.onAdapterEventBatch([
+      { eventType: "run.performance.span", message: "one" },
+      { eventType: "run.performance.span", message: "two" },
+    ]);
+    expect(appendRunEvent).toHaveBeenCalledTimes(2);
+  });
 });

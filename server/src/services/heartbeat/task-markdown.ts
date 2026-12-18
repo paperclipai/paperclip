@@ -87,6 +87,12 @@ export function buildPaperclipTaskMarkdown(input: {
   // Experimental areas and responsibilities: true renders the chat directive for the
   // responsibility tools, false the "turned off" note, undefined neither.
   responsibilitiesEnabled?: boolean;
+  // Experimental Code Mode (enableCodeMode): true renders the directive
+  // instructing native Runner agents to compose multi-call workflows in run_paperclip_script.
+  codeModeEnabled?: boolean;
+  // Server-resolved runtime capability: excludes profiles whose tool catalog
+  // omits run_paperclip_script (such as Muse or native completion reviews).
+  codeModeToolAvailable?: boolean;
   // Experimental routine offers (enableResponsibilities) for a task that may
   // be offered as a routine; the server still enforces every guardrail.
   routineSuggestionsEnabled?: boolean;
@@ -104,6 +110,7 @@ export function buildPaperclipTaskMarkdown(input: {
   // Experimental dashboard conversation (enableResponsibilities): the
   // standing instructions for the agent drafting or changing a person's Dashboard.
   responsibilityDashboardGuidance?: string | null;
+  responsibilityStandardsGuidance?: string | null;
   // false builds the compact variant used for resume deltas, where the session
   // already received the description with the assignment.
   includeDescription?: boolean;
@@ -199,6 +206,15 @@ export function buildPaperclipTaskMarkdown(input: {
   if (input.externalChatProvider === "slack") {
     lines.push(...slackChatAgentGuidance(input.nativeRunner === true, input.slackCommand));
   }
+  if (input.externalChatProvider === "imessage-photon") {
+    lines.push(
+      "",
+      "iMessage formatting:",
+      "This reply will be delivered to Apple Messages (iMessage), which renders plain text only and does not render Markdown.",
+      "Write concise, conversational plain text. Do not use Markdown syntax such as **bold**, *italics*, `backticks`, [label](url) links, # headings, or Markdown tables.",
+      "When sharing links, write the bare URL after a short label (for example: Pull requests: https://github.com/pulls) so Apple Messages turns it into a clean tap-able link. For short lists, use simple bullet lines with • or numbered lines.",
+    );
+  }
   if (input.externalChatProvider && input.nativeRunner) {
     lines.push(
       "",
@@ -265,7 +281,7 @@ export function buildPaperclipTaskMarkdown(input: {
         "",
         "Task clarification directive:",
         "A task may begin with only a description. Inspect the available task description, plan, conversation, prior answers, and relevant references before asking for more context. If the outcome and success criteria are clear enough to act, proceed without a setup checklist or ritual questions. Do not invent material user intent or success criteria that the available context does not establish.",
-        'When a missing decision materially changes the outcome, scope, or what counts as success, ask one focused question at a time in this task using request_human_input with interactionKind: "questions", payload.questions, resolverPolicy: "human_only", continuationPolicy: "wake_assignee", a concise title and prompt, and a stable idempotencyKey. This creates an ask_user_questions card here; do not send the user to a separate chat or create a replacement task. Offer useful choices or a recommended default when appropriate, while letting the user supply their own answer.',
+        'When a missing decision materially changes the outcome, scope, or what counts as success, ask one focused question at a time in this task using request_human_input with interactionKind: "questions", payload.questions, continuationPolicy: "wake_assignee", a concise title and prompt, and a stable idempotencyKey (omit resolverPolicy). This creates an ask_user_questions card here; do not send the user to a separate chat or create a replacement task. Offer useful choices or a recommended default when appropriate, while letting the user supply their own answer.',
         "Reuse an existing relevant pending question instead of creating another. Follow the task question guidance above for answered, historical, or dismissed requests. Continue independent work, but wait for the missing answer before dependent work; an unanswered question is not consent to your proposed default. When the answer arrives, incorporate it into this task and continue without asking for the same information again.",
       );
     }
@@ -286,6 +302,9 @@ export function buildPaperclipTaskMarkdown(input: {
     }
     if (input.responsibilityDashboardGuidance) {
       lines.push("", "Dashboard conversation:", input.responsibilityDashboardGuidance);
+    }
+    if (input.responsibilityStandardsGuidance) {
+      lines.push("", "Responsibility standards:", input.responsibilityStandardsGuidance);
     }
     if (input.nativeRunner && (input.coordinatorWorkspace || requiredQualityReview(issue.executionPolicy))) {
       lines.push("", "Requested quality review:", REQUIRED_QUALITY_REVIEW_GUIDANCE);
@@ -382,6 +401,19 @@ export function buildPaperclipTaskMarkdown(input: {
         "",
         "Accepted plan directive:",
         "Implement the accepted plan on this issue. Follow any task assignments explicitly included in the approved plan. Plan acceptance alone does not require subtasks.",
+      );
+    }
+    const codeModeToolAvailable =
+      input.codeModeToolAvailable ??
+      (input.nativeRunner === true && input.codeModeEnabled === true);
+    if (codeModeToolAvailable && issue.workMode !== "skill_test" && !input.onboardingGreeting) {
+      const effectiveWorkMode = issue.workMode ?? "standard";
+      lines.push(
+        "",
+        "Code Mode directive:",
+        effectiveWorkMode === "standard"
+          ? "Code Mode (`run_paperclip_script`) is enabled. Whenever a task involves querying, paginating, cross-referencing, filtering, or batch-updating multiple Paperclip tasks, records, or app-connector items, use `run_paperclip_script` (`await paperclip.<toolName>(...)`, `Promise.all`, loops) to compose those tool calls and reduce the output inside the sandbox in a single turn instead of making many individual tool calls."
+          : "Code Mode (`run_paperclip_script`) is enabled in read-only mode for this work mode. Whenever a task involves querying, paginating, cross-referencing, or filtering multiple Paperclip tasks, records, or app-connector items, use `run_paperclip_script` with `readOnly: true` (`await paperclip.<toolName>(...)`, `Promise.all`, loops) to compose those read-only tool calls and reduce the output inside the sandbox in a single turn instead of making many individual tool calls.",
       );
     }
     if (rejectedPlan) {

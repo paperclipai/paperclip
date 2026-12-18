@@ -446,6 +446,135 @@ export function createCursorSubagentNormalizer() {
   };
 }
 
+/**
+ * Canonical delegation/item id for a Cursor subagent tool call.
+ * Shared across `tool_call` (`_toolName: "task"`), `cursor/task`, and
+ * `cursor/subagent_update` so live "Running" cards settle cleanly to "Done".
+ */
+export function cursorDelegationId(toolCallId: string): string {
+  return stableId(toolCallId);
+}
+
+type TrackedCursorTaskSubagent = {
+  role: string | null;
+  model: string | null;
+  summary: string | null;
+  prompt: string | null;
+};
+
+function cursorShortText(value: unknown, max: number): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed && !trimmed.includes("\0") ? trimmed.slice(0, max) : null;
+}
+
+function cursorTaskSummaryFromTitle(title: unknown): string | null {
+  const raw = cursorShortText(title, 4_000);
+  if (!raw) return null;
+  const stripped = raw.replace(/^Task:\s*/i, "").trim();
+  return stripped || raw;
+}
+
+function cursorTaskSubagentRole(value: unknown): string | null {
+  if (typeof value === "string") return cursorShortText(value, 160);
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    return cursorShortText((value as Record<string, unknown>).custom, 160);
+  }
+  return null;
+}
+
+function cursorTaskDurationMs(rawOutput: unknown): number | undefined {
+  if (rawOutput === null || typeof rawOutput !== "object" || Array.isArray(rawOutput)) return undefined;
+  const duration = (rawOutput as Record<string, unknown>).durationMs;
+  return typeof duration === "number" && Number.isSafeInteger(duration) && duration >= 0 ? duration : undefined;
+}
+
+function cursorTaskIsBackground(rawOutput: unknown): boolean {
+  return rawOutput !== null && typeof rawOutput === "object" && !Array.isArray(rawOutput)
+    && (rawOutput as Record<string, unknown>).isBackground === true;
+}
+
+function cursorTaskStatus(status: unknown): "running" | "completed" | "failed" | "interrupted" {
+  const normalized = typeof status === "string" ? status.toLowerCase() : "";
+  if (normalized === "completed") return "completed";
+  if (normalized === "failed" || normalized === "error") return "failed";
+  if (normalized === "cancelled" || normalized === "canceled" || normalized === "interrupted") return "interrupted";
+  return "running";
+}
+
+/**
+ * Tracks Cursor's live `session/update: tool_call` / `tool_call_update` frames
+ * for `_toolName === "task"` and projects them into canonical `delegation.*`
+ * events keyed by `cursorDelegationId(toolCallId)` — matching `cursor/task`.
+ */
+export function createCursorTaskSubagentTracker() {
+  const tracked = new Map<string, TrackedCursorTaskSubagent>();
+  return (event: {
+    type?: string;
+    tag?: string;
+    toolCallId?: string;
+    kind?: unknown;
+    title?: unknown;
+    status?: unknown;
+    rawInput?: unknown;
+    rawOutput?: unknown;
+  }): CanonicalProviderEvent | null => {
+    if (event.type !== "tool_call" || typeof event.toolCallId !== "string" || !event.toolCallId || event.toolCallId.length > 1_000 || event.toolCallId.includes("\0")) {
+      return null;
+    }
+    const rawInput = event.rawInput !== null && typeof event.rawInput === "object" && !Array.isArray(event.rawInput)
+      ? (event.rawInput as Record<string, unknown>)
+      : {};
+    const toolName = typeof rawInput._toolName === "string" ? rawInput._toolName.toLowerCase() : "";
+    const existing = tracked.get(event.toolCallId);
+    if (!existing && toolName !== "task") return null;
+
+    const next: TrackedCursorTaskSubagent = {
+      role: cursorTaskSubagentRole(rawInput.subagentType) ?? existing?.role ?? null,
+      model: cursorShortText(rawInput.model, 240) ?? existing?.model ?? null,
+      summary: cursorShortText(rawInput.description, 4_000) ?? cursorTaskSummaryFromTitle(event.title) ?? existing?.summary ?? null,
+      prompt: cursorShortText(rawInput.prompt, 4_000) ?? existing?.prompt ?? null,
+    };
+    if (!existing && tracked.size >= 256) {
+      const oldest = tracked.keys().next().value;
+      if (oldest !== undefined) tracked.delete(oldest);
+    }
+    tracked.set(event.toolCallId, next);
+
+    const rawStatus = cursorTaskStatus(event.status);
+    const background = cursorTaskIsBackground(event.rawOutput);
+    const status = rawStatus === "completed" && background ? "running" : rawStatus;
+    const durationMs = status === "running" ? undefined : cursorTaskDurationMs(event.rawOutput);
+    const itemId = stableId(event.toolCallId);
+    const eventType = status === "running"
+      ? !existing && event.tag === "tool_call"
+        ? "delegation.started"
+        : "delegation.updated"
+      : "delegation.completed";
+    const activitySummary = durationMs === undefined ? null : `Duration: ${durationMs} ms`;
+    return {
+      eventType,
+      itemId,
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: itemId,
+        action: "spawn",
+        status,
+        children: [{
+          childId: itemId,
+          role: next.role,
+          model: next.model,
+          status,
+          summary: next.summary,
+          activitySummary,
+          prompt: next.prompt,
+          result: null,
+        }],
+      },
+    };
+  };
+}
+
 function notice(id: string, category: string, summary: string, severity: "info" | "warning" = "info"): CanonicalProviderEvent {
   const itemId = stableId(id);
   return { eventType: "provider.notice.recorded", itemId, payload: {

@@ -1,21 +1,29 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { environmentLeases, heartbeatRunWatchdogDecisions, heartbeatRuns, issues, nativeRunFinalizations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/index.js";
 import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
+import { listCompanyLiveRuns } from "../services/company-live-runs.js";
 import { hasPendingRunCleanup, pendingRunCleanupRunIds } from "../services/execution-blocker.js";
+import { executionProjectionsForRuns } from "../services/execution-projection.js";
 import {
   canActorReadHeartbeatRun, getHeartbeatRunReadDecisions, redactHeartbeatRunListRow,
 } from "../services/heartbeat-run-privacy.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { createLiveRunsReadTiming } from "../services/live-runs-timing.js";
+import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "../services/native-runtime/status-arbiter.js";
 import {
   ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS, ACTIVE_RUN_OUTPUT_SUSPICION_THRESHOLD_MS, recoveryService,
 } from "../services/recovery/service.js";
+import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
+import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { createSystemRecovery, failSystemRecovery, SystemRecoveryFailure } from "../services/system-recovery-state.js";
+import { captureClientQueries, explainGenericPlan, type CapturedQuery, type GenericPlanNode } from "./helpers/query-plan.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 import {
   ISSUE_READ_VISIBILITY_ACTORS, seedIssueReadVisibilityFixture, type IssueReadVisibilityActorName,
@@ -247,6 +255,24 @@ describeEmbeddedPostgres("live runs read in a bounded number of statements", () 
     expect(second.statements.length).toBeLessThanOrEqual(20);
   });
 
+  it("folds board read decisions and watchdog output-silence lookups into the live-runs query without leaking internal columns", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    const rec = recording();
+    const res = await liveRuns(f.actors["board member"], f.companyId, rec.db);
+    expect(res.status).toBe(200);
+    const body = res.body as Array<Record<string, unknown>>;
+    expect(body.length).toBeGreaterThan(0);
+    for (const row of body) {
+      expect("_wdSilence" in row).toBe(false);
+      expect("_canRead" in row).toBe(false);
+    }
+    expect(rec.statements.filter((stmt) => /^select distinct on \("heartbeat_run_watchdog_decisions"/i.test(stmt))).toHaveLength(0);
+    expect(rec.statements.filter((stmt) => /^select distinct on \("issues"\."origin_id"\)/i.test(stmt))).toHaveLength(0);
+    expect(rec.statements.filter((stmt) => /^select "id" from "issues" where/i.test(stmt))).toHaveLength(0);
+    expect(rec.statements.length).toBeLessThanOrEqual(14);
+  });
+
   it("batches predecessor cleanup checks identically to single-run checks and emits Server-Timing on issue live runs", async () => {
     const taskId = f.publicIds[0]!;
     const predActiveLeaseId = randomUUID();
@@ -394,5 +420,562 @@ describeEmbeddedPostgres("live runs read in a bounded number of statements", () 
       .find((row) => row.id === queuedWithPendingPredId);
     expect(queuedRow?.execution?.phase).toBe("queued");
     expect(queuedRow?.execution?.cause).toBe("previous_run_settling");
+  });
+
+  it("skips privacy SQL subqueries and projects reads for instance-admin/local-board decideReadsForActors while preserving dashboard conversation privacy", async () => {
+    const dashboardIssueId = randomUUID();
+    await ctx.db.insert(issues).values({
+      id: dashboardIssueId,
+      companyId: f.companyId,
+      title: "Personal dashboard conversation",
+      status: "todo",
+      originKind: "responsibility_dashboard",
+      originId: f.users.owner,
+      responsibleUserId: f.users.owner,
+    });
+    const resources = [
+      { type: "issue" as const, companyId: f.companyId, issueId: f.publicIds[0]!, projectId: f.openProjectId },
+      { type: "issue" as const, companyId: f.companyId, issueId: f.unreadablePrivateIds[0]!, projectId: null },
+      { type: "issue" as const, companyId: f.companyId, issueId: f.privateProjectIssueIds[0]!, projectId: f.privateProjectId },
+      { type: "issue" as const, companyId: f.companyId, issueId: dashboardIssueId, projectId: null },
+      { type: "project" as const, companyId: f.companyId, projectId: f.privateProjectId },
+    ];
+
+    for (const actorName of ["instance admin", "local implicit board"] as const) {
+      const actor = f.actors[actorName];
+      const { db, statements } = recording();
+      const [batched] = await authorizationService(db).decideReadsForActors([actor], resources);
+      const singles = await Promise.all(resources.map((resource) =>
+        authorizationService(ctx.db).decide({
+          actor,
+          action: resource.type === "project" ? "project:read" : "issue:read",
+          resource,
+        }),
+      ));
+      expect(batched!.map((d) => ({ allowed: d.allowed, reason: d.reason }))).toEqual(
+        singles.map((d) => ({ allowed: d.allowed, reason: d.reason })),
+      );
+      // Personal dashboard conversation owned by f.users.owner is still denied to other board actors.
+      expect(batched![3]!.allowed).toBe(false);
+      expect(batched![3]!.reason).toBe("deny_dashboard_conversation_private");
+      expect(statements.some((s) => /from "projects"/i.test(s))).toBe(false);
+      expect(statements.some((s) => /privacy_ancestors/i.test(s))).toBe(false);
+    }
+
+    // Non-admin actors (including cloud_tenant) keep exact parity across private issues and projects.
+    for (const actorName of ["board owner", "cloud tenant owner", "board admin"] as const) {
+      const actor = f.actors[actorName];
+      const [batched] = await authorizationService(ctx.db).decideReadsForActors([actor], resources);
+      const singles = await Promise.all(resources.map((resource) =>
+        authorizationService(ctx.db).decide({
+          actor,
+          action: resource.type === "project" ? "project:read" : "issue:read",
+          resource,
+        }),
+      ));
+      expect(batched!.map((d) => ({ allowed: d.allowed, reason: d.reason }))).toEqual(
+        singles.map((d) => ({ allowed: d.allowed, reason: d.reason })),
+      );
+    }
+  });
+
+  it("uses narrow ID-first active selection, fixed-arity uuid arrays, and literal partial-index predicates under force_generic_plan", async () => {
+    const perfFixture = await seedIssueReadVisibilityFixture(ctx.db, { publicCount: 6 });
+    await ctx.db.delete(heartbeatRuns).where(eq(heartbeatRuns.companyId, perfFixture.companyId));
+    const tBase = NOW.getTime() - 6 * HOUR;
+    await ctx.db.insert(heartbeatRuns).values(
+      Array.from({ length: 180 }, (_, idx) => ({
+        id: randomUUID(),
+        companyId: perfFixture.companyId,
+        agentId: perfFixture.readerAgentId,
+        scopeKind: "issue" as const,
+        issueId: perfFixture.publicIds[idx % perfFixture.publicIds.length]!,
+        nativeIssueId: perfFixture.publicIds[idx % perfFixture.publicIds.length]!,
+        status: "succeeded",
+        runtimeMode: "native" as const,
+        createdAt: new Date(tBase + idx * 1000),
+        startedAt: new Date(tBase + idx * 1000 + 100),
+        finishedAt: new Date(tBase + idx * 1000 + 500),
+        contextSnapshot: { issueId: perfFixture.publicIds[idx % perfFixture.publicIds.length]!, bigPayload: "x".repeat(512) },
+        resultJson: { costUsd: 0.01, bigResult: "y".repeat(512) },
+      })),
+    );
+    const runningRunId = randomUUID();
+    const queuedRunId = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values([
+      {
+        id: runningRunId,
+        companyId: perfFixture.companyId,
+        agentId: perfFixture.readerAgentId,
+        scopeKind: "issue",
+        issueId: perfFixture.publicIds[0]!,
+        status: "running",
+        runtimeMode: "legacy",
+        createdAt: new Date(NOW.getTime() - 2 * 60_000),
+        startedAt: new Date(NOW.getTime() - 60_000),
+        contextSnapshot: { issueId: perfFixture.publicIds[0]! },
+      },
+      {
+        id: queuedRunId,
+        companyId: perfFixture.companyId,
+        agentId: perfFixture.assigneeAgentId,
+        scopeKind: "issue",
+        issueId: perfFixture.publicIds[1]!,
+        status: "queued",
+        runtimeMode: "legacy",
+        createdAt: new Date(NOW.getTime() - 30_000),
+        contextSnapshot: { issueId: perfFixture.publicIds[1]! },
+      },
+    ]);
+    await ctx.db.insert(issues).values([
+      {
+        companyId: perfFixture.companyId,
+        title: "Active watchdog eval",
+        status: "todo",
+        identifier: "EVAL-GENERIC-1",
+        originKind: "stale_active_run_evaluation",
+        originId: runningRunId,
+      },
+      ...Array.from({ length: 160 }, (_, idx) => ({
+        companyId: perfFixture.companyId,
+        title: `Background task ${idx}`,
+        status: "todo",
+      })),
+    ]);
+    await ctx.db.execute(sql`analyze heartbeat_runs; analyze issues;`);
+
+    const liveCapture = await captureClientQueries(ctx.db, () =>
+      request(app(perfFixture.actors["board member"], ctx.db))
+        .get(`/api/companies/${perfFixture.companyId}/live-runs?limit=10`),
+    );
+    expect(liveCapture.result.status).toBe(200);
+    expect((liveCapture.result.body as Array<{ id: string }>).map((r) => r.id)).toEqual([runningRunId, queuedRunId]);
+
+    const mainLiveQuery = liveCapture.queries.find((q) => q.query.includes("\"_wdSilence\""))!;
+    expect(mainLiveQuery).toBeDefined();
+    expect(mainLiveQuery.query).toContain("'queued', 'running'");
+    expect(mainLiveQuery.query).toContain("'stale_active_run_evaluation'");
+    expect(mainLiveQuery.query).toMatch(/limit 10\b/i);
+    // Legacy-only runs skip native_run_finalizations completely.
+    expect(liveCapture.queries.some((q) => q.query.includes("from \"native_run_finalizations\""))).toBe(false);
+
+    async function explainOnSingleSession(captured: CapturedQuery): Promise<GenericPlanNode[]> {
+      const reserved = await (ctx.db.$client as unknown as { reserve: () => Promise<{ release: () => void; unsafe: (...args: unknown[]) => Promise<unknown[]> }> }).reserve();
+      try {
+        const pinnedDb = { $client: Object.assign((strings: TemplateStringsArray, ...vals: unknown[]) => {
+          let text = strings[0] ?? "";
+          vals.forEach((_v, idx) => { text += `$${idx + 1}${strings[idx + 1] ?? ""}`; });
+          return reserved.unsafe(text, vals);
+        }, { unsafe: reserved.unsafe.bind(reserved) }) } as unknown as typeof ctx.db;
+        return await explainGenericPlan(pinnedDb, captured);
+      } finally {
+        reserved.release();
+      }
+    }
+
+    const livePlan = await explainOnSingleSession(mainLiveQuery);
+    expect(livePlan.some((node) => node.index === "issues_active_stale_run_evaluation_uq")).toBe(true);
+
+    const distinctCapture = await captureClientQueries(ctx.db, () =>
+      request(app(perfFixture.actors["board member"], ctx.db))
+        .get(`/api/companies/${perfFixture.companyId}/live-runs?distinctTasks=true&limit=4`),
+    );
+    expect(distinctCapture.result.status).toBe(200);
+    expect(distinctCapture.result.body).toHaveLength(4);
+    const distinctFetchQuery = distinctCapture.queries.find((q) => q.query.includes("\"_wdSilence\""))!;
+    expect(distinctFetchQuery.query.toLowerCase()).toContain("= any(");
+    expect(distinctFetchQuery.query.toLowerCase()).toContain("::uuid[])");
+
+    // Concurrent identical requests coalesce onto the same in-flight DB read wave.
+    const coalescedCapture = await captureClientQueries(ctx.db, () =>
+      Promise.all([
+        request(app(perfFixture.actors["board member"], ctx.db))
+          .get(`/api/companies/${perfFixture.companyId}/live-runs?limit=10`),
+        request(app(perfFixture.actors["board member"], ctx.db))
+          .get(`/api/companies/${perfFixture.companyId}/live-runs?limit=10`),
+      ]),
+    );
+    expect(coalescedCapture.result[0].status).toBe(200);
+    expect(coalescedCapture.result[1].status).toBe(200);
+    expect(coalescedCapture.result[0].body).toEqual(coalescedCapture.result[1].body);
+    expect(coalescedCapture.queries.filter((q) => q.query.includes("\"_wdSilence\""))).toHaveLength(1);
+
+    // Seed an owner-only private active run and a skill_test active run to prove
+    // concurrent reads with different actors or supportSession flags never share
+    // a coalesced DB read or leak unredacted private/support-restricted fields.
+    const skillTestIssueId = randomUUID();
+    await ctx.db.insert(issues).values({
+      id: skillTestIssueId,
+      companyId: perfFixture.companyId,
+      title: "Skill test task",
+      status: "todo",
+      originKind: "skill_test",
+    });
+    const privateRunId = randomUUID();
+    const skillTestRunId = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values([
+      {
+        id: privateRunId,
+        companyId: perfFixture.companyId,
+        agentId: perfFixture.readerAgentId,
+        scopeKind: "issue",
+        issueId: perfFixture.ownedPrivateIds[0]!,
+        status: "running",
+        runtimeMode: "legacy",
+        nextAction: "owner-only private next action",
+        createdAt: new Date(NOW.getTime() - 15_000),
+        startedAt: new Date(NOW.getTime() - 10_000),
+        contextSnapshot: { issueId: perfFixture.ownedPrivateIds[0]! },
+        resultJson: { costUsd: 0.09 },
+      },
+      {
+        id: skillTestRunId,
+        companyId: perfFixture.companyId,
+        agentId: perfFixture.assigneeAgentId,
+        scopeKind: "issue",
+        issueId: skillTestIssueId,
+        status: "running",
+        runtimeMode: "legacy",
+        nextAction: "skill-test private next action",
+        createdAt: new Date(NOW.getTime() - 12_000),
+        startedAt: new Date(NOW.getTime() - 8_000),
+        contextSnapshot: { issueId: skillTestIssueId },
+        resultJson: { costUsd: 0.05 },
+      },
+    ]);
+
+    const crossActorCapture = await captureClientQueries(ctx.db, () =>
+      Promise.all([
+        request(app(perfFixture.actors["board owner"], ctx.db))
+          .get(`/api/companies/${perfFixture.companyId}/live-runs?limit=10`),
+        request(app(perfFixture.actors["board member"], ctx.db))
+          .get(`/api/companies/${perfFixture.companyId}/live-runs?limit=10`),
+      ]),
+    );
+    expect(crossActorCapture.result[0].status).toBe(200);
+    expect(crossActorCapture.result[1].status).toBe(200);
+    expect(crossActorCapture.queries.filter((q) => q.query.includes("\"_wdSilence\""))).toHaveLength(2);
+    const ownerPrivateRow = (crossActorCapture.result[0].body as Array<Record<string, unknown>>).find((r) => r.id === privateRunId)!;
+    const memberPrivateRow = (crossActorCapture.result[1].body as Array<Record<string, unknown>>).find((r) => r.id === privateRunId)!;
+    expect(ownerPrivateRow.redacted).toBeUndefined();
+    expect(ownerPrivateRow.issueId).toBe(perfFixture.ownedPrivateIds[0]);
+    expect(ownerPrivateRow.nextAction).toBe("owner-only private next action");
+    expect(ownerPrivateRow.outputSilence).toBeDefined();
+    expect(memberPrivateRow.redacted).toBe(true);
+    expect(memberPrivateRow.issueId).toBeUndefined();
+    expect(memberPrivateRow.nextAction).toBeUndefined();
+    expect(memberPrivateRow.outputSilence).toBeUndefined();
+
+    const supportSessionActor: AuthorizationActor = {
+      ...perfFixture.actors["cloud tenant owner"],
+      supportSession: true,
+    };
+    const supportFlagCapture = await captureClientQueries(ctx.db, () =>
+      Promise.all([
+        request(app(perfFixture.actors["cloud tenant owner"], ctx.db))
+          .get(`/api/companies/${perfFixture.companyId}/live-runs?limit=10`),
+        request(app(supportSessionActor, ctx.db))
+          .get(`/api/companies/${perfFixture.companyId}/live-runs?limit=10`),
+      ]),
+    );
+    expect(supportFlagCapture.result[0].status).toBe(200);
+    expect(supportFlagCapture.result[1].status).toBe(200);
+    expect(supportFlagCapture.queries.filter((q) => q.query.includes("\"_wdSilence\""))).toHaveLength(2);
+    const tenantOwnerSkillRow = (supportFlagCapture.result[0].body as Array<Record<string, unknown>>).find((r) => r.id === skillTestRunId)!;
+    const supportSkillRow = (supportFlagCapture.result[1].body as Array<Record<string, unknown>>).find((r) => r.id === skillTestRunId)!;
+    expect(tenantOwnerSkillRow.redacted).toBeUndefined();
+    expect(tenantOwnerSkillRow.issueId).toBe(skillTestIssueId);
+    expect(tenantOwnerSkillRow.nextAction).toBe("skill-test private next action");
+    expect(supportSkillRow.redacted).toBe(true);
+    expect(supportSkillRow.issueId).toBeUndefined();
+    expect(supportSkillRow.nextAction).toBeUndefined();
+
+    // Direct in-process coalesced callers receive deep-cloned row trees so nested
+    // mutations on one caller's response cannot corrupt a sibling caller's payload.
+    const liveDeps = {
+      db: ctx.db,
+      access: authorizationService(ctx.db),
+      heartbeat: heartbeatService(ctx.db),
+      runRedactions: createRunSecretRedactionRegistry(ctx.db),
+      executionProjectionsForRuns,
+    };
+    const makeDirectInput = () => ({
+      companyId: perfFixture.companyId,
+      actor: perfFixture.actors["board owner"],
+      viewerUserId: perfFixture.actors["board owner"].userId ?? null,
+      limit: 10,
+      targetRunCount: 0,
+      distinctTasks: false,
+      timing: createLiveRunsReadTiming({ "live_runs.mode": "live", "live_runs.limit": 10, "live_runs.min_count": 0 }),
+    });
+    const directCoalesced = await captureClientQueries(ctx.db, () =>
+      Promise.all([
+        listCompanyLiveRuns(liveDeps, makeDirectInput()),
+        listCompanyLiveRuns(liveDeps, makeDirectInput()),
+      ]),
+    );
+    expect(directCoalesced.queries.filter((q) => q.query.includes("\"_wdSilence\""))).toHaveLength(1);
+    const [firstRows, secondRows] = directCoalesced.result as [Array<Record<string, any>>, Array<Record<string, any>>];
+    expect(firstRows[0]).not.toBe(secondRows[0]);
+    const origSilenceLevel = secondRows[0]!.outputSilence?.level;
+    const origAppearanceIcon = secondRows[0]!.agentAppearance?.icon;
+    if (firstRows[0]!.outputSilence) firstRows[0]!.outputSilence.level = "mutated";
+    if (firstRows[0]!.agentAppearance) firstRows[0]!.agentAppearance.icon = "mutated-icon";
+    expect(secondRows[0]!.outputSilence?.level).toBe(origSilenceLevel);
+    expect(secondRows[0]!.agentAppearance?.icon).toBe(origAppearanceIcon);
+  });
+
+  it("executes pendingRunCleanupRunIds in 1 narrow query and latestSettled via O(K) lateral LIMIT 1 probes under force_generic_plan", async () => {
+    const perfFixture = await seedIssueReadVisibilityFixture(ctx.db, { publicCount: 6 });
+    const historyIssueId = perfFixture.publicIds[0]!;
+    const ctxOnlyIssueId = perfFixture.publicIds[1]!;
+    const responseWaitIssueId = perfFixture.publicIds[2]!;
+    const tBase = NOW.getTime() - 4 * HOUR;
+
+    let expectedNewestNativeSettledId = "";
+    let expectedNewestCtxSettledId = "";
+    const historyRows = Array.from({ length: 120 }, (_, idx) => {
+      const id = randomUUID();
+      if (idx === 119) expectedNewestNativeSettledId = id;
+      return {
+        id,
+        companyId: perfFixture.companyId,
+        agentId: perfFixture.readerAgentId,
+        scopeKind: "issue" as const,
+        issueId: historyIssueId,
+        nativeIssueId: historyIssueId,
+        status: "succeeded",
+        runtimeMode: "native" as const,
+        createdAt: new Date(tBase + idx * 1000),
+        startedAt: new Date(tBase + idx * 1000 + 100),
+        finishedAt: new Date(tBase + idx * 1000 + 500),
+        contextSnapshot: { issueId: historyIssueId },
+      };
+    });
+    const ctxHistoryRows = Array.from({ length: 60 }, (_, idx) => {
+      const id = randomUUID();
+      if (idx === 59) expectedNewestCtxSettledId = id;
+      return {
+        id,
+        companyId: perfFixture.companyId,
+        agentId: perfFixture.assigneeAgentId,
+        scopeKind: "issue" as const,
+        issueId: ctxOnlyIssueId,
+        nativeIssueId: null,
+        status: "failed",
+        runtimeMode: "legacy" as const,
+        createdAt: new Date(tBase + idx * 1000),
+        startedAt: new Date(tBase + idx * 1000 + 100),
+        finishedAt: new Date(tBase + idx * 1000 + 500),
+        contextSnapshot: { issueId: ctxOnlyIssueId },
+      };
+    });
+    await ctx.db.insert(heartbeatRuns).values([...historyRows, ...ctxHistoryRows]);
+
+    const recoveredCleanupRunId = randomUUID();
+    const stoppedEphemeralRunId = randomUUID();
+    const responseWaitRunId = randomUUID();
+    const queuedOnHistoryRunId = randomUUID();
+    const queuedOnCtxRunId = randomUUID();
+    const decisionId = randomUUID();
+    await ctx.db.update(issues)
+      .set({ status: "in_progress", lastStatusDecisionId: decisionId })
+      .where(eq(issues.id, responseWaitIssueId));
+
+    await ctx.db.insert(heartbeatRuns).values([
+      {
+        id: recoveredCleanupRunId,
+        companyId: perfFixture.companyId,
+        agentId: perfFixture.readerAgentId,
+        scopeKind: "issue",
+        issueId: perfFixture.publicIds[3]!,
+        nativeIssueId: perfFixture.publicIds[3]!,
+        status: "failed",
+        runtimeMode: "native",
+        createdAt: new Date(NOW.getTime() - 5 * 60_000),
+        finishedAt: new Date(NOW.getTime() - 4 * 60_000),
+      },
+      {
+        id: stoppedEphemeralRunId,
+        companyId: perfFixture.companyId,
+        agentId: perfFixture.readerAgentId,
+        scopeKind: "issue",
+        issueId: perfFixture.publicIds[4]!,
+        nativeIssueId: perfFixture.publicIds[4]!,
+        status: "failed",
+        runtimeMode: "native",
+        createdAt: new Date(NOW.getTime() - 5 * 60_000),
+        finishedAt: new Date(NOW.getTime() - 4 * 60_000),
+      },
+      {
+        id: responseWaitRunId,
+        companyId: perfFixture.companyId,
+        agentId: perfFixture.readerAgentId,
+        scopeKind: "issue",
+        issueId: responseWaitIssueId,
+        nativeIssueId: responseWaitIssueId,
+        status: "succeeded",
+        runtimeMode: "native",
+        createdAt: new Date(NOW.getTime() - 2 * 60_000),
+        finishedAt: new Date(NOW.getTime() - 60_000),
+        resultJson: {
+          finalizationPhase: "committed",
+          finalizationReasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON,
+        },
+      },
+      {
+        id: queuedOnHistoryRunId,
+        companyId: perfFixture.companyId,
+        agentId: perfFixture.readerAgentId,
+        scopeKind: "issue",
+        issueId: historyIssueId,
+        nativeIssueId: historyIssueId,
+        status: "queued",
+        runtimeMode: "native",
+        createdAt: new Date(NOW.getTime() - 10_000),
+        contextSnapshot: { issueId: historyIssueId },
+      },
+      {
+        id: queuedOnCtxRunId,
+        companyId: perfFixture.companyId,
+        agentId: perfFixture.assigneeAgentId,
+        scopeKind: "issue",
+        issueId: ctxOnlyIssueId,
+        nativeIssueId: null,
+        status: "queued",
+        runtimeMode: "legacy",
+        createdAt: new Date(NOW.getTime() - 9_000),
+        contextSnapshot: { issueId: ctxOnlyIssueId },
+      },
+    ]);
+    await ctx.db.insert(nativeRunFinalizations).values({
+      companyId: perfFixture.companyId,
+      runId: responseWaitRunId,
+      issueId: responseWaitIssueId,
+      phase: "committed",
+    });
+
+    const recoveredLeaseId = randomUUID();
+    const stoppedEphemeralLeaseId = randomUUID();
+    await ctx.db.insert(environmentLeases).values([
+      {
+        id: recoveredLeaseId,
+        companyId: perfFixture.companyId,
+        issueId: perfFixture.publicIds[3]!,
+        heartbeatRunId: recoveredCleanupRunId,
+        leasePolicy: "retain_on_failure",
+        provider: "daytona",
+        providerLeaseId: "sbx-recovered-1",
+        status: "pending_cleanup",
+        releasedAt: new Date(NOW.getTime() - 3 * 60_000),
+        metadata: {
+          hugeUntouchedPayload: "z".repeat(4096),
+          workspaceRecoveryCleanup: {
+            runId: recoveredCleanupRunId,
+            stopReceipt: remoteTerminationReceipt(
+              {
+                id: recoveredLeaseId,
+                companyId: perfFixture.companyId,
+                heartbeatRunId: recoveredCleanupRunId,
+                provider: "daytona",
+                providerLeaseId: "sbx-recovered-1",
+              },
+              { providerLeaseId: "sbx-recovered-1", state: "stopped" },
+            ),
+          },
+        },
+      },
+      {
+        id: stoppedEphemeralLeaseId,
+        companyId: perfFixture.companyId,
+        issueId: perfFixture.publicIds[4]!,
+        heartbeatRunId: stoppedEphemeralRunId,
+        leasePolicy: "ephemeral",
+        provider: "daytona",
+        providerLeaseId: "sbx-ephemeral-1",
+        status: "pending_cleanup",
+        releasedAt: new Date(NOW.getTime() - 3 * 60_000),
+        metadata: {
+          hugeUntouchedPayload: "w".repeat(4096),
+          runnerTaskLease: true,
+          runnerTaskExecutionStopped: true,
+          remoteExecutionTermination: remoteTerminationReceipt(
+            {
+              id: stoppedEphemeralLeaseId,
+              companyId: perfFixture.companyId,
+              heartbeatRunId: stoppedEphemeralRunId,
+              provider: "daytona",
+              providerLeaseId: "sbx-ephemeral-1",
+            },
+            { providerLeaseId: "sbx-ephemeral-1", state: "stopped" },
+          ),
+        },
+      },
+      {
+        companyId: perfFixture.companyId,
+        issueId: ctxOnlyIssueId,
+        heartbeatRunId: expectedNewestCtxSettledId,
+        provider: "local",
+        status: "active",
+      },
+    ]);
+    await ctx.db.execute(sql`analyze heartbeat_runs; analyze environment_leases; analyze issues;`);
+
+    const cleanupIds = [
+      expectedNewestNativeSettledId,
+      expectedNewestCtxSettledId,
+      recoveredCleanupRunId,
+      stoppedEphemeralRunId,
+    ];
+    const singles = await Promise.all(cleanupIds.map((id) => hasPendingRunCleanup(ctx.db, perfFixture.companyId, id)));
+    expect(singles).toEqual([false, true, false, false]);
+
+    const cleanupCapture = await captureClientQueries(ctx.db, () =>
+      pendingRunCleanupRunIds(ctx.db, perfFixture.companyId, cleanupIds),
+    );
+    expect(cleanupIds.map((id) => cleanupCapture.result.has(id))).toEqual(singles);
+    expect(cleanupCapture.queries).toHaveLength(1);
+    expect(cleanupCapture.queries[0]!.query.toLowerCase()).not.toContain("from \"environment_leases\" where \"environment_leases\".\"company_id\" = $1 and \"environment_leases\".\"heartbeat_run_id\" in");
+
+    const projCapture = await captureClientQueries(ctx.db, () =>
+      executionProjectionsForRuns(
+        ctx.db,
+        perfFixture.companyId,
+        [responseWaitRunId, queuedOnHistoryRunId, queuedOnCtxRunId],
+        NOW,
+      ),
+    );
+    expect(projCapture.result.get(responseWaitRunId)?.label).toBe("Completed");
+    expect(projCapture.result.get(queuedOnHistoryRunId)?.cause).toBeNull();
+    expect(projCapture.result.get(queuedOnCtxRunId)?.cause).toBe("previous_run_settling");
+
+    // Merged `owners` + `responseWaitIssues` reads `from "issues"` once (excluding routineHolders alias `waiting`).
+    const directIssueSelects = projCapture.queries.filter((q) =>
+      /^select .* from "issues" where/i.test(q.query.trim()),
+    );
+    expect(directIssueSelects).toHaveLength(1);
+
+    const latestSettledQuery = projCapture.queries.find((q) => q.query.toLowerCase().includes("unnest(") && q.query.toLowerCase().includes("lateral"))!;
+    expect(latestSettledQuery).toBeDefined();
+    const reserved = await (ctx.db.$client as unknown as { reserve: () => Promise<{ release: () => void; unsafe: (...args: unknown[]) => Promise<unknown[]> }> }).reserve();
+    let settledPlan: GenericPlanNode[];
+    try {
+      const pinnedDb = { $client: Object.assign((strings: TemplateStringsArray, ...vals: unknown[]) => {
+        let text = strings[0] ?? "";
+        vals.forEach((_v, idx) => { text += `$${idx + 1}${strings[idx + 1] ?? ""}`; });
+        return reserved.unsafe(text, vals);
+      }, { unsafe: reserved.unsafe.bind(reserved) }) } as unknown as typeof ctx.db;
+      settledPlan = await explainGenericPlan(pinnedDb, latestSettledQuery);
+    } finally {
+      reserved.release();
+    }
+    expect(settledPlan.some((node) => node.type === "Limit")).toBe(true);
+    expect(
+      settledPlan.some((node) =>
+        node.index === "heartbeat_runs_company_native_issue_created_idx"
+        || node.index === "heartbeat_runs_company_ctx_issue_created_idx",
+      ),
+    ).toBe(true);
+    expect(settledPlan.some((node) => node.index === "heartbeat_runs_company_agent_created_id_idx")).toBe(false);
   });
 });
