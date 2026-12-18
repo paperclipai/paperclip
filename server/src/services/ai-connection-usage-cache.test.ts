@@ -132,23 +132,43 @@ describe("shared usage cache", () => {
     expect(h.request).toHaveBeenCalledTimes(2);
   });
 
-  it("stores a check under the credential it used when the credential rotates mid-check", async () => {
+  it("restarts a check under the rotated credential before calling the provider", async () => {
     const h = harness();
     const key = (secretVersion: number) => aiConnectionUsageCacheKey({
       companyId: "company", grantId: "grant", secretId: "secret", secretVersion, grantUpdatedAt: new Date(0),
     });
-    h.request.mockResolvedValueOnce(status(429, { "Retry-After": "300" }));
-    // The caller read version 1 for the key, but the credential resolved at version 2.
-    const throttled = await h.cache.observe(key(1), async () => {
+    // The credential resolves at version 2 for every check, but the first
+    // caller read version 1 for its key and resolves only when released.
+    let release!: () => void;
+    const slowResolve = new Promise<void>((resolve) => { release = resolve; });
+    let firstResolve = true;
+    const probe = async (_signal: AbortSignal, started: string) => {
+      if (firstResolve) { firstResolve = false; await slowResolve; }
+      if (started !== key(2)) return { restartUnder: key(2) };
       const { usage, retryAfterMs } = await probeAiConnectionUsageDetailed(metadata, "rotated-token", { request: h.request });
-      return { usage: { ...identity, ...usage } as AiConnectionUsage, retryAfterMs, key: key(2) };
-    });
+      return { usage: { ...identity, ...usage } as AiConnectionUsage, retryAfterMs };
+    };
+    h.request.mockResolvedValueOnce(status(429, { "Retry-After": "300" })).mockResolvedValue(ok());
+    const stale = h.cache.observe(key(1), probe);
+    // A caller that already reads version 2 is throttled meanwhile.
+    const throttled = await h.cache.observe(key(2), probe);
     expect(throttled).toMatchObject({ errorCode: "rate_limited" });
-    expect(h.cache.peek(key(1))).toBeUndefined();
-    // The next caller reads the new version and honours the backoff just returned.
-    h.advance(MINUTE);
-    expect(await h.observe(key(2))).toBe(throttled);
+    release();
+    // The late check joins that backoff instead of calling the provider and replacing it.
+    expect(await stale).toBe(throttled);
     expect(h.request).toHaveBeenCalledTimes(1);
+    expect(h.cache.peek(key(1))).toBeUndefined();
+    h.advance(MINUTE);
+    expect(await h.cache.observe(key(2), probe)).toBe(throttled);
+    expect(h.request).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives up when the credential keeps changing during a check", async () => {
+    const h = harness();
+    let version = 0;
+    await expect(h.cache.observe("v0", async () => ({ restartUnder: `v${++version}` }))).rejects.toThrow(/kept changing/);
+    expect(version).toBe(3);
+    expect(h.request).not.toHaveBeenCalled();
   });
 
   it("backs off a 401 and does not cache checks that never reached the provider", async () => {
