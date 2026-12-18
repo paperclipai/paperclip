@@ -1229,6 +1229,7 @@ describe("Codex app-server Codex driver", () => {
       },
     });
     // Follow-up sendInput on turn B starts a new child turn -> must bind to turn B
+    // and must NOT inherit delayed child-turn-a's result on turn B completion.
     transport.push("item/completed", {
       threadId: "thread-1",
       turnId: turnB.turnId,
@@ -1239,6 +1240,30 @@ describe("Codex app-server Codex driver", () => {
         status: "completed",
         senderThreadId: "thread-1",
         receiverThreadIds: [childA],
+      },
+    });
+    // Even if a delayed child-turn-a final_answer arrives AFTER sendInput, it
+    // must stay on turn A and must not pollute turn B's subAgentActivity completion.
+    transport.push("item/completed", {
+      threadId: childA,
+      turnId: "child-turn-a",
+      item: {
+        id: "msg-delayed-after-send",
+        type: "agentMessage",
+        phase: "final_answer",
+        text: "late result from turn A after sendInput",
+      },
+    });
+    transport.push("item/completed", {
+      threadId: "thread-1",
+      turnId: turnB.turnId,
+      item: {
+        type: "subAgentActivity",
+        model: null,
+        id: "subagent-completed-b",
+        kind: "completed",
+        agentThreadId: childA,
+        agentPath: "/root/read_alpha",
       },
     });
     transport.push("turn/started", {
@@ -1266,12 +1291,19 @@ describe("Codex app-server Codex driver", () => {
         event.eventType === "delegation.completed" &&
         (event.payload.children as Array<Record<string, unknown>>)?.[0]?.result === "late result from turn A",
     );
+    const turnBSubagentCompletion = eventsB.find(
+      (event) =>
+        event.eventType === "delegation.completed" &&
+        event.turnId === turnB.turnId &&
+        !(event.payload.children as Array<Record<string, unknown>>)?.[0]?.result,
+    );
     const followup = eventsB.find(
       (event) =>
         event.eventType === "delegation.completed" &&
         (event.payload.children as Array<Record<string, unknown>>)?.[0]?.result === "follow-up result for turn B",
     );
     expect(delayed?.turnId).toBe(turnA.turnId);
+    expect(turnBSubagentCompletion).toBeDefined();
     expect(followup?.turnId).toBe(turnB.turnId);
     await session.close({ reason: "fixture complete" });
   });

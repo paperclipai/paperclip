@@ -3,6 +3,7 @@ import { codexRateLimitSnapshot, rateLimitNoticeEvent, rateLimitSnapshotChanged 
 import { classifyCodexNotification } from "./codex-notification-identity.js";
 import { paperclipWorkspaceFileReferencesFromText } from "../../live/workspace-file-reference.js";
 import {
+  type CodexSubagentMetadata,
   canonicalProviderEventsFromCodex,
   canonicalProviderEventsFromCodexDescendant,
   isCanonicalProviderEventType,
@@ -358,12 +359,31 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
           identity.turnId,
         );
         if (resolvedOwner.emit) {
+          const isDelayedEarlierTurn =
+            state.activeTurnId !== null &&
+            resolvedOwner.turnId !== undefined &&
+            resolvedOwner.turnId !== state.activeTurnId;
+          let subagentsForFrame = state.codexSubagents;
+          if (isDelayedEarlierTurn) {
+            // Do not let a delayed event from an earlier root turn overwrite the
+            // active turn's subagent progress/result cache.
+            const isolated = new Map<string, CodexSubagentMetadata>();
+            const rawKey = identity.threadId ?? "";
+            const safeKey = rawKey.replace(/[^A-Za-z0-9._:-]/g, "-").slice(0, 160);
+            for (const candidate of [rawKey, safeKey]) {
+              const existing = candidate ? state.codexSubagents.get(candidate) : undefined;
+              if (candidate && existing) {
+                isolated.set(candidate, { ...existing });
+              }
+            }
+            subagentsForFrame = isolated;
+          }
           for (const canonical of canonicalProviderEventsFromCodexDescendant(
             notification.method,
             notification.params,
             {
               workingDirectory: state.workspaceRoots,
-              codexSubagents: state.codexSubagents,
+              codexSubagents: subagentsForFrame,
             },
           )) {
             state.emit(canonical.eventType, canonical.payload, {
