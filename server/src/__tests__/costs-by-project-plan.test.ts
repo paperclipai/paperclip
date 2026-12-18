@@ -4,7 +4,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
   agents,
+  authUsers,
   companies,
+  companyMemberships,
   costEvents,
   createDb,
   heartbeatRuns,
@@ -38,6 +40,8 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
     await db.delete(issues);
     await db.delete(projects);
     await db.delete(agents);
+    await db.delete(companyMemberships);
+    await db.delete(authUsers);
     await db.delete(companies);
   });
 
@@ -512,6 +516,355 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
       const issueNodes = nodes.filter((n) => n["Relation Name"] === "issues");
       expect(issueNodes.length).toBeGreaterThan(0);
       expect(issueNodes.every((n) => Number(n["Actual Loops"] ?? 0) === 0)).toBe(true);
+    } finally {
+      await planDb.$client.end();
+    }
+  });
+
+  it("uses covering index-only scan on heartbeat_runs in costService.byUser with zero heap fetches and full attribution parity", async () => {
+    const fixture = await seedByProjectCompanyFixture(db, {
+      label: "ByUserCovering",
+      includeForeignCompany: true,
+    });
+    const now = new Date("2026-06-15T12:00:00.000Z");
+    const otherAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: otherAgentId,
+      companyId: fixture.companyId,
+      name: "Secondary Agent",
+      role: "engineer",
+      status: "idle",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+
+    await db.insert(authUsers).values([
+      { id: "alice", name: "Alice", email: "alice@example.com", image: "https://img/alice.png", createdAt: now, updatedAt: now },
+      { id: "bob", name: "Bob", email: "bob@example.com", image: null, createdAt: now, updatedAt: now },
+      { id: "carol", name: "Carol", email: "carol@example.com", image: null, createdAt: now, updatedAt: now },
+    ]);
+    await db.insert(companyMemberships).values([
+      { companyId: fixture.companyId, principalType: "user", principalId: "alice", status: "active" },
+      { companyId: fixture.companyId, principalType: "user", principalId: "bob", status: "active" },
+      { companyId: fixture.companyId, principalType: "user", principalId: "carol", status: "suspended" },
+      { companyId: fixture.companyId, principalType: "user", principalId: "local-board", status: "active" },
+    ]);
+
+    const foreignRunId = randomUUID();
+    const wrongAgentRunId = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      {
+        id: foreignRunId,
+        companyId: fixture.foreignCompanyId!,
+        agentId: fixture.agentId,
+        status: "succeeded",
+        responsibleUserId: "alice",
+      },
+      {
+        id: wrongAgentRunId,
+        companyId: fixture.companyId,
+        agentId: otherAgentId,
+        status: "succeeded",
+        responsibleUserId: "alice",
+      },
+    ]);
+
+    await db.execute(sql`
+      with seeded_runs as (
+        insert into heartbeat_runs (
+          company_id,
+          agent_id,
+          status,
+          responsible_user_id,
+          context_snapshot,
+          result_json,
+          created_at,
+          finished_at
+        )
+        select
+          ${fixture.companyId}::uuid,
+          ${fixture.agentId}::uuid,
+          'succeeded',
+          case
+            when g <= 900 then 'alice'
+            when g <= 1100 then 'carol'
+            when g <= 1150 then 'local-board'
+            else null
+          end,
+          jsonb_build_object('padding', repeat('x', 2048), 'seq', g),
+          jsonb_build_object('summary', repeat('y', 2048), 'seq', g),
+          case
+            when g <= 600 then '2026-06-01T00:00:00.000Z'::timestamptz + (g || ' minutes')::interval
+            else '2026-06-10T00:00:00.000Z'::timestamptz + ((g - 600) || ' minutes')::interval
+          end,
+          case
+            when g <= 600 then '2026-06-01T00:01:00.000Z'::timestamptz + (g || ' minutes')::interval
+            else '2026-06-10T00:01:00.000Z'::timestamptz + ((g - 600) || ' minutes')::interval
+          end
+        from generate_series(1, 1200) g
+        returning id, responsible_user_id, created_at
+      )
+      insert into cost_events (
+        company_id,
+        agent_id,
+        heartbeat_run_id,
+        responsible_user_id,
+        usage_kind,
+        provider,
+        biller,
+        billing_type,
+        cost_status,
+        model,
+        input_tokens,
+        cached_input_tokens,
+        output_tokens,
+        cost_cents,
+        occurred_at
+      )
+      select
+        ${fixture.companyId}::uuid,
+        ${fixture.agentId}::uuid,
+        r.id,
+        null,
+        'agent',
+        'openai',
+        'openai',
+        'metered_api',
+        'reported',
+        'gpt-5',
+        10,
+        2,
+        5,
+        3,
+        r.created_at
+      from seeded_runs r
+    `);
+
+    await db.insert(costEvents).values([
+      {
+        companyId: fixture.companyId,
+        agentId: fixture.agentId,
+        heartbeatRunId: null,
+        responsibleUserId: "bob",
+        usageKind: "decision",
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "estimated",
+        model: "gpt-5",
+        inputTokens: 40,
+        cachedInputTokens: 10,
+        outputTokens: 20,
+        costCents: 15,
+        occurredAt: new Date("2026-06-14T12:00:00.000Z"),
+      },
+      {
+        companyId: fixture.companyId,
+        agentId: fixture.agentId,
+        heartbeatRunId: foreignRunId,
+        responsibleUserId: null,
+        usageKind: "agent",
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "reported",
+        model: "gpt-5",
+        inputTokens: 10,
+        cachedInputTokens: 0,
+        outputTokens: 5,
+        costCents: 7,
+        occurredAt: new Date("2026-06-14T13:00:00.000Z"),
+      },
+      {
+        companyId: fixture.companyId,
+        agentId: fixture.agentId,
+        heartbeatRunId: wrongAgentRunId,
+        responsibleUserId: null,
+        usageKind: "agent",
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "unpriced",
+        model: "gpt-5",
+        inputTokens: 20,
+        cachedInputTokens: 0,
+        outputTokens: 5,
+        costCents: 0,
+        occurredAt: new Date("2026-06-14T14:00:00.000Z"),
+      },
+    ]);
+
+    const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    try {
+      await planDb.execute(sql`vacuum (freeze, analyze) heartbeat_runs, cost_events, company_memberships, "user"`);
+
+      const allTimeCapture = await captureClientQueries(planDb, () =>
+        costService(planDb).byUser(fixture.companyId, { allTime: true }),
+      );
+      expect(allTimeCapture.queries).toHaveLength(1);
+      expect(allTimeCapture.result.activeUserCount).toBe(2);
+      expect(allTimeCapture.result.rows).toEqual([
+        {
+          userId: "alice",
+          userName: "Alice",
+          userImage: "https://img/alice.png",
+          eventCount: 900,
+          estimatedEventCount: 0,
+          unpricedEventCount: 0,
+          costCents: 2700,
+          costCentsExact: "2700.0000000",
+          inputTokens: 7200,
+          cachedInputTokens: 1800,
+          outputTokens: 4500,
+          runCount: 900,
+        },
+        {
+          userId: "carol",
+          userName: "Carol",
+          userImage: null,
+          eventCount: 200,
+          estimatedEventCount: 0,
+          unpricedEventCount: 0,
+          costCents: 600,
+          costCentsExact: "600.0000000",
+          inputTokens: 1600,
+          cachedInputTokens: 400,
+          outputTokens: 1000,
+          runCount: 200,
+        },
+        {
+          userId: null,
+          userName: null,
+          userImage: null,
+          eventCount: 102,
+          estimatedEventCount: 0,
+          unpricedEventCount: 1,
+          costCents: 307,
+          costCentsExact: "307.0000000",
+          inputTokens: 830,
+          cachedInputTokens: 200,
+          outputTokens: 510,
+          runCount: 100,
+        },
+        {
+          userId: "bob",
+          userName: "Bob",
+          userImage: null,
+          eventCount: 1,
+          estimatedEventCount: 1,
+          unpricedEventCount: 0,
+          costCents: 15,
+          costCentsExact: "15.0000000",
+          inputTokens: 30,
+          cachedInputTokens: 10,
+          outputTokens: 20,
+          runCount: 0,
+        },
+      ]);
+
+      const allTimePlan = flattenRawPlan(await explainGenericPlanTree(planDb, allTimeCapture.queries[0]!));
+      const allTimeHrNodes = allTimePlan.filter((n) => n["Relation Name"] === "heartbeat_runs");
+      expect(allTimeHrNodes.length).toBeGreaterThan(0);
+      expect(
+        allTimeHrNodes.reduce(
+          (sum, n) => sum + Number(n["Actual Rows"] ?? 0) * Math.max(1, Number(n["Actual Loops"] ?? 1)),
+          0,
+        ),
+      ).toBeGreaterThan(0);
+      expect(
+        allTimeHrNodes.every(
+          (n) =>
+            n["Node Type"] === "Index Only Scan" &&
+            n["Index Name"] === "heartbeat_runs_company_id_agent_responsible_user_idx" &&
+            Number(n["Heap Fetches"] ?? 0) === 0,
+        ),
+      ).toBe(true);
+
+      const sevenDayCapture = await captureClientQueries(planDb, () =>
+        costService(planDb).byUser(fixture.companyId, {
+          from: new Date("2026-06-08T12:00:00.000Z"),
+          to: now,
+        }),
+      );
+      expect(sevenDayCapture.queries).toHaveLength(1);
+      expect(sevenDayCapture.result.activeUserCount).toBe(2);
+      expect(sevenDayCapture.result.rows).toEqual([
+        {
+          userId: "alice",
+          userName: "Alice",
+          userImage: "https://img/alice.png",
+          eventCount: 300,
+          estimatedEventCount: 0,
+          unpricedEventCount: 0,
+          costCents: 900,
+          costCentsExact: "900.0000000",
+          inputTokens: 2400,
+          cachedInputTokens: 600,
+          outputTokens: 1500,
+          runCount: 300,
+        },
+        {
+          userId: "carol",
+          userName: "Carol",
+          userImage: null,
+          eventCount: 200,
+          estimatedEventCount: 0,
+          unpricedEventCount: 0,
+          costCents: 600,
+          costCentsExact: "600.0000000",
+          inputTokens: 1600,
+          cachedInputTokens: 400,
+          outputTokens: 1000,
+          runCount: 200,
+        },
+        {
+          userId: null,
+          userName: null,
+          userImage: null,
+          eventCount: 102,
+          estimatedEventCount: 0,
+          unpricedEventCount: 1,
+          costCents: 307,
+          costCentsExact: "307.0000000",
+          inputTokens: 830,
+          cachedInputTokens: 200,
+          outputTokens: 510,
+          runCount: 100,
+        },
+        {
+          userId: "bob",
+          userName: "Bob",
+          userImage: null,
+          eventCount: 1,
+          estimatedEventCount: 1,
+          unpricedEventCount: 0,
+          costCents: 15,
+          costCentsExact: "15.0000000",
+          inputTokens: 30,
+          cachedInputTokens: 10,
+          outputTokens: 20,
+          runCount: 0,
+        },
+      ]);
+      const sevenDayPlan = flattenRawPlan(await explainGenericPlanTree(planDb, sevenDayCapture.queries[0]!));
+      const sevenDayHrNodes = sevenDayPlan.filter((n) => n["Relation Name"] === "heartbeat_runs");
+      expect(sevenDayHrNodes.length).toBeGreaterThan(0);
+      expect(
+        sevenDayHrNodes.reduce(
+          (sum, n) => sum + Number(n["Actual Rows"] ?? 0) * Math.max(1, Number(n["Actual Loops"] ?? 1)),
+          0,
+        ),
+      ).toBeGreaterThan(0);
+      expect(
+        sevenDayHrNodes.every(
+          (n) =>
+            n["Node Type"] === "Index Only Scan" &&
+            n["Index Name"] === "heartbeat_runs_company_id_agent_responsible_user_idx" &&
+            Number(n["Heap Fetches"] ?? 0) === 0,
+        ),
+      ).toBe(true);
     } finally {
       await planDb.$client.end();
     }

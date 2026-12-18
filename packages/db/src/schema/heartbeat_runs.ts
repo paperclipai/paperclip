@@ -406,5 +406,13 @@ export const heartbeatRuns = pgTable(
         table.id.desc().nullsFirst(),
       )
       .concurrently(),
+    companyIdAgentResponsibleUserIdx: index("heartbeat_runs_company_id_agent_responsible_user_idx")
+      .on(
+        table.agentId,
+        table.companyId,
+        table.id,
+        table.responsibleUserId,
+      )
+      .concurrently(),
   }),
 );
