@@ -28,22 +28,13 @@ export function dashboardService(db: Db) {
   const budgets = budgetService(db);
   return {
     summary: async (companyId: string) => {
-      // This lookup only reads the company row. Rebuild it after a transient
-      // disconnect; do not replay the later summary or budget workflows.
-      const company = await retryIdempotentDatabaseOperation(() => db
-        .select()
-        .from(companies)
-        .where(eq(companies.id, companyId))
-        .then((rows) => rows[0] ?? null));
-
-      if (!company) throw notFound("Company not found");
-
       const now = new Date();
       const monthStart = getUtcMonthStart(now);
       const runActivityDays = getRecentUtcDateKeys(now, DASHBOARD_RUN_ACTIVITY_DAYS);
       const runActivityStart = new Date(`${runActivityDays[0]}T00:00:00.000Z`);
 
       const [
+        company,
         agentRows,
         taskRows,
         pendingApprovals,
@@ -51,6 +42,11 @@ export function dashboardService(db: Db) {
         runActivityRows,
         budgetCounts,
       ] = await Promise.all([
+        retryIdempotentDatabaseOperation(() => db
+          .select({ budgetMonthlyCents: companies.budgetMonthlyCents })
+          .from(companies)
+          .where(eq(companies.id, companyId))
+          .then((rows) => rows[0] ?? null)),
         retryIdempotentDatabaseOperation(() => db
           .select({ status: agents.status, count: sql<number>`count(*)` })
           .from(agents)
@@ -86,16 +82,19 @@ export function dashboardService(db: Db) {
               WHERE company_id = ${companyId}
                 AND created_at >= ${runActivityStart.toISOString()}::timestamptz
             ),
+            retry_edges AS MATERIALIZED (
+              SELECT id, status, retry_of_run_id
+              FROM window_runs
+              WHERE retry_of_run_id IS NOT NULL
+            ),
             recovered_runs(id) AS (
               SELECT retry_of_run_id
-              FROM window_runs
+              FROM retry_edges
               WHERE status = 'succeeded'
-                AND retry_of_run_id IS NOT NULL
               UNION
-              SELECT wr.retry_of_run_id
+              SELECT re.retry_of_run_id
               FROM recovered_runs rr
-              JOIN window_runs wr ON wr.id = rr.id
-              WHERE wr.retry_of_run_id IS NOT NULL
+              JOIN retry_edges re ON re.id = rr.id
             )
           SELECT
             to_char(run.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date,
@@ -115,6 +114,8 @@ export function dashboardService(db: Db) {
         }>>,
         budgets.dashboardCounts(companyId),
       ]);
+
+      if (!company) throw notFound("Company not found");
 
       const agentCounts: Record<string, number> = {
         active: 0,

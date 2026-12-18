@@ -87,8 +87,8 @@ describe("dashboard read connection recovery", () => {
         pendingApprovals: 3,
       });
       expect(test.companyParameters).toEqual([[companyId], [companyId]]);
-      expect(test.reads.slice(0, 2)).toEqual(["companies", "companies"]);
-      expect(test.reads.slice(2).sort()).toEqual(["agents", "approvals", "cost_events", "issues"]);
+      expect(test.reads.filter((entry) => entry === "companies")).toHaveLength(2);
+      expect(test.reads.filter((entry) => entry !== "companies").sort()).toEqual(["agents", "approvals", "cost_events", "issues"]);
       expect(test.execute).toHaveBeenCalledTimes(1);
       expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
     },
@@ -101,30 +101,33 @@ describe("dashboard read connection recovery", () => {
     expect(dashboardCounts).toHaveBeenCalledTimes(1);
   });
 
-  it("propagates the final failure after three attempts without starting later work", async () => {
+  it("propagates the final failure after three attempts without replaying sibling reads", async () => {
     const failures = [disconnected(), disconnected(), disconnected()];
     const test = fixture(failures);
     await expect(test.service.summary(companyId)).rejects.toBe(failures[2]);
-    expect(test.reads).toEqual(["companies", "companies", "companies"]);
-    expect(test.execute).not.toHaveBeenCalled();
-    expect(dashboardCounts).not.toHaveBeenCalled();
+    expect(test.reads.filter((entry) => entry === "companies")).toHaveLength(3);
+    expect(test.reads.filter((entry) => entry !== "companies").sort()).toEqual(["agents", "approvals", "cost_events", "issues"]);
+    expect(test.execute).toHaveBeenCalledTimes(1);
+    expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
   });
 
   it.each([new Error("write CONNECTION_CLOSED"), disconnected("28P01"), disconnected("23505")])(
     "does not retry message-only, authentication, or constraint errors", async (error) => {
       const test = fixture([error]);
       await expect(test.service.summary(companyId)).rejects.toBe(error);
-      expect(test.reads).toEqual(["companies"]);
-      expect(test.execute).not.toHaveBeenCalled();
-      expect(dashboardCounts).not.toHaveBeenCalled();
+      expect(test.reads.filter((entry) => entry === "companies")).toHaveLength(1);
+      expect(test.reads.filter((entry) => entry !== "companies").sort()).toEqual(["agents", "approvals", "cost_events", "issues"]);
+      expect(test.execute).toHaveBeenCalledTimes(1);
+      expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
     },
   );
 
   it("retains the missing-company error without retrying", async () => {
     const test = fixture([], { missingCompany: true });
     await expect(test.service.summary(companyId)).rejects.toMatchObject({ status: 404 });
-    expect(test.reads).toEqual(["companies"]);
-    expect(dashboardCounts).not.toHaveBeenCalled();
+    expect(test.reads.filter((entry) => entry === "companies")).toHaveLength(1);
+    expect(test.reads.filter((entry) => entry !== "companies").sort()).toEqual(["agents", "approvals", "cost_events", "issues"]);
+    expect(dashboardCounts).toHaveBeenCalledExactlyOnceWith(companyId);
   });
 
   it("does not replay the budget counts query when it loses a connection", async () => {
