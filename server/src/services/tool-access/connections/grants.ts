@@ -39,7 +39,7 @@ export function createConnectionGrants(db: Db, { getConnectionRow, assertSecretR
     listConnectionGrants: async (
       idOrUid: string,
       companyId?: string,
-      existingConnection?: typeof toolConnections.$inferSelect,
+      existingConnection?: Pick<typeof toolConnections.$inferSelect, "id" | "companyId"> & { uid?: string },
     ) => {
       const connection =
         existingConnection
@@ -88,7 +88,7 @@ export function createConnectionGrants(db: Db, { getConnectionRow, assertSecretR
                 ),
             ]);
       return {
-        connection: { id: connection.id, uid: connection.uid },
+        connection: { id: connection.id, uid: connection.uid ?? "" },
         grants: grants.map((grant) => ({
           ...toConnectionGrant(grant),
           members: members.filter((member) => member.grantId === grant.id),

@@ -7,6 +7,7 @@ import { desc, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { toolCatalogEntries, toolConnections } from "@paperclipai/db";
 import type { ToolCatalogEntry } from "@paperclipai/shared";
+import { isUuidLike } from "@paperclipai/shared";
 
 import { logger } from "../../../middleware/logger.js";
 import { isIdleTaskDrainActive, trackIdleWork } from "../../task-admission.js";
@@ -24,19 +25,46 @@ export function createToolCatalogReader(db: Db, options: { catalogCacheTtlMs?: n
       companyId?: string,
       actor?: ActorInfo,
       existingConnection?: typeof toolConnections.$inferSelect,
-      listOptions?: { staleWhileRevalidate?: boolean },
+      listOptions?: { staleWhileRevalidate?: boolean; prefetchCatalog?: boolean },
     ): Promise<ToolCatalogEntry[]> => {
-      const connection =
-        existingConnection
-        && (existingConnection.id === connectionId || existingConnection.uid === connectionId)
-        && (companyId === undefined || existingConnection.companyId === companyId)
-          ? existingConnection
-          : await getConnectionRow(connectionId, companyId);
-      let rows = await db
-        .select()
-        .from(toolCatalogEntries)
-        .where(eq(toolCatalogEntries.connectionId, connection.id))
-        .orderBy(desc(toolCatalogEntries.updatedAt));
+      const canPrefetchCatalog =
+        !existingConnection
+        && Boolean(listOptions?.prefetchCatalog)
+        && isUuidLike(connectionId);
+      let connection: typeof toolConnections.$inferSelect;
+      let rows: Array<typeof toolCatalogEntries.$inferSelect>;
+      if (canPrefetchCatalog) {
+        const catalogPromise = db
+          .select()
+          .from(toolCatalogEntries)
+          .where(eq(toolCatalogEntries.connectionId, connectionId))
+          .orderBy(desc(toolCatalogEntries.updatedAt))
+          .then((result) => result);
+        catalogPromise.catch(() => undefined);
+        [connection, rows] = await Promise.all([
+          getConnectionRow(connectionId, companyId),
+          catalogPromise,
+        ]);
+        if (connection.id !== connectionId) {
+          rows = await db
+            .select()
+            .from(toolCatalogEntries)
+            .where(eq(toolCatalogEntries.connectionId, connection.id))
+            .orderBy(desc(toolCatalogEntries.updatedAt));
+        }
+      } else {
+        connection =
+          existingConnection
+          && (existingConnection.id === connectionId || existingConnection.uid === connectionId)
+          && (companyId === undefined || existingConnection.companyId === companyId)
+            ? existingConnection
+            : await getConnectionRow(connectionId, companyId);
+        rows = await db
+          .select()
+          .from(toolCatalogEntries)
+          .where(eq(toolCatalogEntries.connectionId, connection.id))
+          .orderBy(desc(toolCatalogEntries.updatedAt));
+      }
       // Native provider catalogs change with the deployed code. Upgrade saved
       // connections too; an earlier catalog must not survive merely because
       // REST discovery has no remote MCP cache timer.

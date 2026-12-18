@@ -86,7 +86,7 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
   async function listConnectionInstalls(
     connectionId: string,
     companyId?: string,
-    existingConnection?: typeof toolConnections.$inferSelect,
+    existingConnection?: Pick<typeof toolConnections.$inferSelect, "id" | "companyId"> & { uid?: string },
   ): Promise<ToolConnectionInstall[]> {
     const connection =
       existingConnection
