@@ -260,7 +260,7 @@ const DEFAULT_AUTO_STOP_INTERVAL_MINUTES = 15;
 // provider backstop always fires strictly after the host's own idle handling:
 // effective auto-stop >= ceil(warm idle) + this margin. Idle sandboxes still
 // stop; only the backstop moves later by the margin.
-export const DEFAULT_WARM_RUNNER_IDLE_TIMEOUT_MS = 300_000;
+export const DEFAULT_WARM_RUNNER_IDLE_TIMEOUT_MS = 1_800_000;
 export const WARM_IDLE_AUTO_STOP_MARGIN_MINUTES = 5;
 
 // A remote runner keeps working while its controller is offline, but Daytona

@@ -894,7 +894,7 @@ describe("native runner lifecycle changes before lease acquisition", () => {
     });
     expect(providerSupportsReusableLeases).toHaveBeenCalledTimes(probed ? 1 : 0);
     expect(acquireRunLease.mock.calls[0][0].environment.config.reuseLease).toBe(warm);
-    expect(acquireRunLease.mock.calls[0][0].warmRunnerIdleTimeoutMs).toBe(warm ? 300_000 : undefined);
+    expect(acquireRunLease.mock.calls[0][0].warmRunnerIdleTimeoutMs).toBe(warm ? 1_800_000 : undefined);
     expect(environment.config.reuseLease).toBe(false);
   });
 
