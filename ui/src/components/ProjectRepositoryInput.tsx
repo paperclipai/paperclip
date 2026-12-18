@@ -7,14 +7,28 @@ import { useQueryView } from "./QueryView";
 
 export const repositoryOptionsKey = (companyId: string) => ["project-repositories", companyId] as const;
 
-export function ProjectRepositoryInput({ companyId, selected, onChange, onConnect, disabled }: {
+export const PROJECT_REPOSITORY_OPTIONS_STALE_TIME_MS = 5 * 60_000;
+
+export function useProjectRepositoryOptions(companyId: string, options?: { enabled?: boolean }) {
+  return useQuery({
+    queryKey: repositoryOptionsKey(companyId),
+    queryFn: () => projectsApi.repositoryOptions(companyId),
+    enabled: Boolean(companyId) && (options?.enabled ?? true),
+    staleTime: PROJECT_REPOSITORY_OPTIONS_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+  });
+}
+
+export function ProjectRepositoryInput({ companyId, selected, onChange, onConnect, disabled, defaultId, onDefaultChange }: {
   companyId: string;
+  defaultId?: string;
+  onDefaultChange?: (id: string) => void;
   selected: ProjectRepository[];
   onChange: (repos: ProjectRepository[]) => void;
   onConnect: () => void;
   disabled?: boolean;
 }) {
-  const query = useQuery({ queryKey: repositoryOptionsKey(companyId), queryFn: () => projectsApi.repositoryOptions(companyId), staleTime: 30_000 });
+  const query = useProjectRepositoryOptions(companyId);
   // Read through the shared view so cached options stay visible while a transient
   // refetch fails; only a no-data failure lands in the error state with Retry.
   const view = useQueryView(query);
@@ -25,7 +39,7 @@ export function ProjectRepositoryInput({ companyId, selected, onChange, onConnec
     : !view.data.repositories.length ? "empty" : "ready";
   return <div className="flex min-w-0 flex-col gap-3">
     <RepositoryEditor selected={selected.map((repo) => query.data?.repositories.find((available) => available.id === repo.id) ?? repo)} onChange={onChange} available={query.data?.repositories} state={state}
-      onRetry={() => view.retry()} onConnect={onConnect} disabled={disabled} />
+      onRetry={() => view.retry()} onConnect={onConnect} disabled={disabled} defaultId={defaultId} onDefaultChange={onDefaultChange} />
     {!!query.data?.failedConnectionCount && query.data.repositories.length > 0 && <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-destructive">
       Some GitHub connections could not load. Reconnect them in Apps or try again.
       <Button type="button" variant="ghost" size="sm" disabled={view.isFetching} onClick={() => view.retry()}>Try again</Button>

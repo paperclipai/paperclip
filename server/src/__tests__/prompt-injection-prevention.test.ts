@@ -1,4 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+vi.mock("../services/openrouter-models.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/openrouter-models.js")>();
+  return {
+    ...actual,
+    warmOpenRouterModelsCache: vi.fn(),
+  };
+});
 import { randomUUID } from "node:crypto";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";

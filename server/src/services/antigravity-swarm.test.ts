@@ -7,13 +7,13 @@ import { antigravitySwarmRefusal, isAntigravitySwarmExecution, requestedAntigrav
 const antigravity = { adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "antigravity", model: "gemini-3.8-flash-low" } };
 
 describe("trusted /swarm for Google Antigravity", () => {
-  it("is available only when the experimental flag is on, for a local Antigravity assignee", () => {
+  it("is available only when the experimental flag is on, for local and remote Antigravity assignees", () => {
     expect(antigravitySwarmRefusal({ enabled: true, agent: antigravity })).toBeNull();
     expect(antigravitySwarmRefusal({ enabled: false, agent: antigravity })).toMatch(/not turned on/);
     expect(antigravitySwarmRefusal({ enabled: true, agent: null })).toMatch(/Google Antigravity agent/);
     expect(antigravitySwarmRefusal({ enabled: true, agent: { adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "claude" } } }))
       .toMatch(/Google Antigravity agent/);
-    expect(antigravitySwarmRefusal({ enabled: true, agent: antigravity, remote: true })).toMatch(/this computer/);
+    expect(antigravitySwarmRefusal({ enabled: true, agent: antigravity, remote: true })).toBeNull();
     expect(antigravitySwarmRefusal({ enabled: true, agent: antigravity, planning: true })).toMatch(/Plan mode/);
     // Helpers change files: only a standard task runs a swarm (allow-list), never ask or skill_test.
     expect(antigravitySwarmRefusal({ enabled: true, agent: antigravity, workMode: "standard" })).toBeNull();

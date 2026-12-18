@@ -40,20 +40,26 @@ export async function callProjectTool(input: {
   else if (input.name === "create_project") {
     body = createProjectSchema.extend({ idempotencyKey: z.string().min(1).max(255) }).parse(args);
   } else if (input.name === "create_task") {
+    const normalizeNullableId = (value: unknown) =>
+      value === "null" || value === "undefined" ? null : value;
     const key = z.string().min(1).max(150).parse(args.idempotencyKey);
+    const parentTaskId = normalizeNullableId(args.parentTaskId);
+    const assigneeActorId = normalizeNullableId(args.assigneeActorId);
+    const assigneeUserId = normalizeNullableId(args.assigneeUserId);
     path = `/companies/${input.companyId}/issues`;
     body = createIssueSchema.parse({
       title: args.title, description: args.description, priority: args.priority,
-      projectId: args.projectId, initialPlan: args.initialPlan,
+      projectId: normalizeNullableId(args.projectId),
+      initialPlan: normalizeNullableId(args.initialPlan),
       ...(args.requiredQualityReview !== undefined ? {
         executionPolicy: { requiredQualityReview: requiredQualityReviewSchema.parse(args.requiredQualityReview) },
       } : {}),
-      assigneeAgentId: args.assigneeActorId ?? (args.assigneeUserId ? null : input.agentId),
-      assigneeUserId: args.assigneeUserId,
+      assigneeAgentId: assigneeActorId ?? (assigneeUserId ? null : input.agentId),
+      assigneeUserId,
       // An explicit parent goes through the route's depth placement and
       // authorization; a conversation itself is never a parent.
-      parentId: typeof args.parentTaskId === "string" && args.parentTaskId
-        ? args.parentTaskId
+      parentId: typeof parentTaskId === "string" && parentTaskId
+        ? parentTaskId
         : (input.conversation ? null : input.issueId),
       // Same rule as the native tool: backlog is honored and never wakes an
       // agent; otherwise unresolved blockers make the task blocked.

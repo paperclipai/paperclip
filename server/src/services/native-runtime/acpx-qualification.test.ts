@@ -29,7 +29,7 @@ describe("host ACPX qualification admission", () => {
       vi.stubEnv(ANTIGRAVITY_CANDIDATE_ADMISSION_ENV, host);
       vi.stubEnv(ACPX_QUALIFICATION_ENV, host);
       const config = { provider: "acpx", acpxAgent: "antigravity", model: "exact-model" };
-      expect(QUALIFIED_ACPX_PROFILES.antigravity.agentProfileVersion).toBe(2);
+      expect(QUALIFIED_ACPX_PROFILES.antigravity.agentProfileVersion).toBe(3);
       expect(QUALIFIED_ACPX_PROFILES.antigravity.qualificationStatus).not.toBe("pending");
       expect(resolvePaperclipRunnerProviderProfile(config, { companyId: "candidate-company" })).toMatchObject(config);
       expect(resolvePaperclipRunnerNativeProviderInput({ companyId: "candidate-company", backend: "acpx_runtime", adapterConfig: config }))
@@ -97,8 +97,8 @@ describe("host ACPX qualification admission", () => {
         .toMatchObject({ acpxAgent: "claude", model });
     }
   });
-  it("admits GPT-6.2 because the qualified ACPX runtime is Codex 0.170.0", () => {
-    expect(QUALIFIED_ACPX_PROFILES.codex.agentRuntimeVersion).toBe("0.170.0");
+  it("admits GPT-6.2 because the qualified ACPX runtime is Codex 0.177.4", () => {
+    expect(QUALIFIED_ACPX_PROFILES.codex.agentRuntimeVersion).toBe("0.177.4");
     for (const model of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra"]) {
       expect(resolvePaperclipRunnerProviderProfile({ provider: "acpx", acpxAgent: "codex", model }))
         .toMatchObject({ acpxAgent: "codex", model });

@@ -2,7 +2,7 @@ import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { and, eq, sql } from "drizzle-orm";
 import type { PgColumn } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
-import { cases, companies, issues } from "@paperclipai/db";
+import { companies, issues } from "@paperclipai/db";
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -101,21 +101,19 @@ export async function pickAvailableIssuePrefix(
 }
 
 /**
- * Rewrites the stored issue and case identifiers of one company onto a new
- * prefix.
+ * Rewrites the stored issue identifiers of one company onto a new prefix.
  *
- * Issue identifiers mint as `${prefix}-${issueNumber}` and case identifiers as
- * `${prefix}-C${caseNumber}`, so both start with `${prefix}-` and one head
- * comparison covers both tables. Only the prefix is replaced; the separator and
- * the number after it are preserved. The statements run in the caller's
- * transaction so the company row and its identifiers move together.
+ * Issue identifiers mint as `${prefix}-${issueNumber}`. Only the prefix is
+ * replaced; the separator and the number after it are preserved. The statement
+ * runs in the caller's transaction so the company row and its identifiers move
+ * together.
  */
 export async function rekeyCompanyIssueIdentifiers(
   tx: IssuePrefixWriteDb,
   input: { companyId: string; fromPrefix: string; toPrefix: string },
-): Promise<{ issues: number; cases: number }> {
+): Promise<{ issues: number }> {
   const { companyId, fromPrefix, toPrefix } = input;
-  if (fromPrefix === toPrefix) return { issues: 0, cases: 0 };
+  if (fromPrefix === toPrefix) return { issues: 0 };
 
   const legacyHead = `${fromPrefix}-`;
   // An exact head comparison rather than LIKE, so a stored prefix is never read
@@ -135,11 +133,5 @@ export async function rekeyCompanyIssueIdentifiers(
     .where(and(eq(issues.companyId, companyId), matchesLegacyHead(issues.identifier)))
     .returning({ id: issues.id });
 
-  const rekeyedCases = await tx
-    .update(cases)
-    .set({ identifier: sql`${toPrefix} || substring(${cases.identifier} from ${tailStart})` })
-    .where(and(eq(cases.companyId, companyId), matchesLegacyHead(cases.identifier)))
-    .returning({ id: cases.id });
-
-  return { issues: rekeyedIssues.length, cases: rekeyedCases.length };
+  return { issues: rekeyedIssues.length };
 }

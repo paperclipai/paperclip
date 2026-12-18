@@ -2,7 +2,14 @@ import type { PluginWorkspaceParams, PluginWorkspacePrepareParams, PluginWorkspa
 import type { PluginEnvironmentTaskParams, PluginEnvironmentTaskResult } from "./environment-tasks.js";
 import type { PluginAgentRuntimeState, PluginAgentRuntimeIdentity } from "./types.js";
 import type { AgentLifecycleRequest, AgentLifecycleResult, RunStartupStage } from "@paperclipai/shared";
-import type { AiConnectionRouterRequest, AiConnectionRouterResult } from "@paperclipai/shared";
+import type {
+  AiConnectionRouterRequest,
+  AiConnectionRouterResult,
+  AiProviderCatalogResult,
+  AiProviderRevokeRequest,
+  AiProviderRuntimeRequest,
+  AiProviderRuntimeResult,
+} from "@paperclipai/shared";
 /**
  * JSON-RPC 2.0 message types and protocol helpers for the host ↔ worker IPC
  * channel.
@@ -1164,18 +1171,18 @@ export interface PluginLoginPtyInputParams {
   data: string;
 }
 
-/** Read the fixed Codex result of a bound login allocation; never an arbitrary path. */
+/** Read the fixed result of a bound login allocation; never an arbitrary path. */
 export interface PluginLoginPtyReadCredentialParams {
   driverKey: string;
   companyId: string;
   environmentId: string;
   providerLeaseId: string;
-  loginCommandKey: "codex";
+  loginCommandKey: PluginLoginCommandKey;
 }
 
 export interface PluginLoginPtyReadCredentialResult {
-  kind: "codex-auth-json";
-  authJson: string;
+  kind: "auth-file";
+  content: string;
 }
 
 /** The stop request. It carries the worker session identifier. */
@@ -1469,6 +1476,9 @@ export interface HostToWorkerMethods {
     result: DetectExternalObjectsResult,
   ];
   routeAiConnection: [params: AiConnectionRouterRequest, result: AiConnectionRouterResult];
+  getAiProviderCatalog: [params: Record<string, never>, result: AiProviderCatalogResult];
+  prepareAiProviderRuntime: [params: AiProviderRuntimeRequest, result: AiProviderRuntimeResult];
+  revokeAiProviderRuntime: [params: AiProviderRevokeRequest, result: void];
   resolveExternalObject: [
     params: ResolveExternalObjectParams,
     result: PluginExternalObjectResolveResult,
@@ -1614,6 +1624,9 @@ export const HOST_TO_WORKER_OPTIONAL_METHODS: readonly HostToWorkerMethodName[] 
   "listConnectorTools",
   "detectExternalObjects",
   "routeAiConnection",
+  "getAiProviderCatalog",
+  "prepareAiProviderRuntime",
+  "revokeAiProviderRuntime",
   "resolveExternalObject",
   "refreshExternalObjects",
   "environmentValidateConfig",

@@ -654,7 +654,7 @@ export function approvalRoutes(
       return;
     }
     if (!req.actor.userId) {
-      res.status(403).json({ error: "Board user context required" });
+      res.status(403).json({ error: "User context required" });
       return;
     }
     const { approval } = await cancelApprovalAndNotify({

@@ -84,13 +84,13 @@ const QUALIFIED_CLAUDE_DARWIN_RUNTIMES = {
 
 const QUALIFIED_CODEX_LINUX_X64_RUNTIME = Object.freeze({
   runtimePackageName: "@openai/codex",
-  runtimePackageVersion: "0.170.0",
+  runtimePackageVersion: "0.177.4",
   packageName: "@openai/codex-linux-x64",
-  packageVersion: "0.170.0-linux-x64",
-  dependencyDeclaration: "npm:@openai/codex@0.170.0-linux-x64",
+  packageVersion: "0.177.4-linux-x64",
+  dependencyDeclaration: "npm:@openai/codex@0.177.4-linux-x64",
   relativeExecutable: "vendor/x86_64-unknown-linux-musl/bin/codex",
   executableDigest:
-    "sha256:880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971",
+    "sha256:3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f",
   environmentVariable: "CODEX_PATH",
 });
 
@@ -116,7 +116,7 @@ const QUALIFIED_CLAUDE_PROVIDER_DEPENDENCIES = Object.freeze([
   }),
   Object.freeze({
     packageName: "zod",
-    packageVersion: "4.4.3",
+    packageVersion: "4.6.7",
     dependencyDeclaration: "^4.0.0",
   }),
 ]);
@@ -505,6 +505,7 @@ export interface VerifiedAcpxInstallation {
  */
 export async function verifyNativeAcpxInstallation(
   input: NativeAcpxDistributionInput,
+  options?: { resolveExtraArguments?: () => readonly string[] },
 ): Promise<VerifiedAcpxInstallation> {
   const declaration: NativeAcpxDistributionInput = Object.freeze({
     ...input, fixedArguments: Object.freeze([...input.fixedArguments]),
@@ -514,8 +515,15 @@ export async function verifyNativeAcpxInstallation(
     commandDigest: `sha256:${declaration.expectedClosureSha256}`,
     agentServerPackageJsonPath: declaration.manifestPath,
     agentRuntimePackageJsonPath: null,
-    async openCommand(options?: { signal?: AbortSignal }): Promise<VerifiedAcpxCommandLease> {
-      const native = await createNativeAcpxDistributionSnapshot(declaration, entries, options?.signal);
+    async openCommand(open?: { signal?: AbortSignal }): Promise<VerifiedAcpxCommandLease> {
+      const extraArgs = options?.resolveExtraArguments ? options.resolveExtraArguments() : [];
+      if (!Array.isArray(extraArgs) || extraArgs.length > 64 || extraArgs.some(arg => typeof arg !== "string" || arg.length > 16_384 || arg.includes("\0"))) {
+        throw new Error("Native ACPX launch arguments are invalid");
+      }
+      const effectiveDeclaration = extraArgs.length > 0
+        ? Object.freeze({ ...declaration, fixedArguments: Object.freeze([...declaration.fixedArguments, ...extraArgs]) })
+        : declaration;
+      const native = await createNativeAcpxDistributionSnapshot(effectiveDeclaration, entries, open?.signal);
       const lease = commandLease(
         native.snapshot.roots[0]!, NATIVE_ACPX_BOOTSTRAP_NAME, "commonjs",
         native.bootstrap, native.commandDirectory, [], 0, "commonjs", [],

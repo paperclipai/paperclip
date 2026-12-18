@@ -10,9 +10,12 @@ import { readNativeControllerRecoveryInventory } from "../native-runtime/native-
 import { readNativeFinalizationUpgradeReadiness } from "../native-runtime/native-finalization-upgrade-readiness.js";
 import { NATIVE_PREPARATION_FENCING_VERSION } from "../native-runtime/native-active-runs.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-local-process-stop.js";
+import { HttpError } from "../../errors.js";
+import { markTransientUpgradeReadinessCensusMiss } from "./upgrade-readiness-census-miss.js";
 
 const MAX_UPGRADE_RUNS = 1_000;
 const POST_RESULT_INSPECTION_BUDGET_MS = 2_000;
+const CENSUS_BUDGET_FAILURES: Record<string, string> = { "57014": "statement_timeout", "55P03": "lock_timeout" };
 /** `unsavedWakes`: pending wakes whose wake and run have not committed. A caller
  * that does not report it leaves every pending wake unsaved. */
 type Counters = { activeRuns: number; pendingWakes: number; unsavedWakes?: number; draining: boolean };
@@ -22,6 +25,7 @@ type Candidate = { id: string; recoverable: boolean; restartable?: boolean; reta
 /** Cloud repeats this probe, so an unchanged header is not read or decrypted again.
  * A row revision means something in one database only: each handle has its own memo. */
 const upgradeHeaders = new WeakMap<Db, ReturnType<typeof createNativeRunnerUpgradeHeaderMemo>>();
+const consecutiveCensusMisses = new WeakMap<Db, number>();
 
 /** An observation for Cloud's optional rollout policy, never execution authority.
  * Only explicit upgrade probes read the database; ordinary drain reads stay local.
@@ -41,8 +45,10 @@ export async function readUpgradeReadiness(db: Db, input: {
   const before = input.counters();
   const beforeIds = [...input.activeRunIds];
   const owner = await currentNativeControllerIdentity();
+  const censusStarted = performance.now();
   const rows = await db.transaction(async tx => {
     await tx.execute(sql`set local statement_timeout = '2s'`);
+    await tx.execute(sql`set local lock_timeout = '1s'`);
     return tx.execute<Candidate & { companyId: string; issueId: string; runnerId: string; sessionId: string; workspace: unknown; remoteWorkspace: unknown; hasRemoteWorkspace: boolean; hasResult: boolean; pluginLeaseId: string | null; headerRevision: string | null; material: Record<string, unknown> | null }>(sql`
     select q.id, q."companyId", q."issueId", q."runnerId", q."sessionId", q.workspace, q."remoteWorkspace",
       q."hasRemoteWorkspace", q."pluginLeaseId", q."hasResult", q."retainedUnowned", q.recoverable, q.restartable,
@@ -71,7 +77,7 @@ export async function readUpgradeReadiness(db: Db, input: {
       and f.lease_owner is not null and f.controller_generation > 0
       and f.phase = 'observed' and f.result_id is null and f.failure_code is null
       and c.run_id is not null
-    ) is true as recoverable, (
+    ) is true as recoverable, case when (
       -- Nothing has reached a runner or a provider: no process identity, no provider
       -- session, no checkpoint, no dispatched runner task and no execution-start event
       -- (the executor records the start request before any backend may spawn a runner).
@@ -84,10 +90,11 @@ export async function readUpgradeReadiness(db: Db, input: {
           and r.runner_profile_json->>'nativePreparationFencingVersion' = ${String(NATIVE_PREPARATION_FENCING_VERSION)}
           and f.phase = 'observed' and f.result_id is null and f.failure_code is null)
         or (r.runtime_mode = 'legacy' and r.execution_stage = 'preparing' and r.controller_boot_id is not null))
-      and not exists (select 1 from heartbeat_run_events e
+    ) is true
+      then not exists (select 1 from heartbeat_run_events e
         where e.company_id = r.company_id and e.run_id = r.id and (e.source_event_id is not null
           or e.event_type in ('adapter.invoke', ${PROCESS_START_REQUESTED}, ${PROCESS_IDENTITY_RECORDED}, 'tool.execution.started')))
-    ) is true as restartable
+      else false end as restartable
     from heartbeat_runs r join agents a on a.id = r.agent_id and a.company_id = r.company_id
     left join native_run_finalizations f on f.run_id = r.id and f.company_id = r.company_id
     left join native_runner_checkpoints c on c.run_id = r.id and c.company_id = r.company_id
@@ -103,7 +110,15 @@ export async function readUpgradeReadiness(db: Db, input: {
       order by l.created_at desc limit 1) p on true
     where r.status = 'running'
     limit ${MAX_UPGRADE_RUNS + 1}) q ${header.join}`);
-  }, { accessMode: "read only" });
+  }, { accessMode: "read only" }).catch(error => {
+    const consecutiveMisses = (consecutiveCensusMisses.get(db) ?? 0) + 1;
+    const failure = censusBudgetFailure(error, performance.now() - censusStarted, headers.known !== "{}", consecutiveMisses);
+    if (!failure) throw error;
+    consecutiveCensusMisses.set(db, consecutiveMisses);
+    if (consecutiveMisses === 1) markTransientUpgradeReadinessCensusMiss(failure);
+    throw failure;
+  });
+  consecutiveCensusMisses.delete(db);
   const candidates: Candidate[] = [];
   for (const row of rows) {
     const remote = remoteWorkspaceRunReferenceSchema.safeParse(row.remoteWorkspace);
@@ -137,6 +152,19 @@ export async function readUpgradeReadiness(db: Db, input: {
     recoverableRuns: summary.recoverableRuns, blockingRuns: summary.blockingRuns,
     retainedBlockedRuns: summary.retainedBlockedRuns, truncated: summary.truncated,
   }, retained } };
+}
+
+function censusBudgetFailure(error: unknown, elapsedMs: number, rememberedHeaders: boolean, consecutiveMisses: number) {
+  let reason: string | undefined;
+  for (let cause = error, depth = 0; cause && typeof cause === "object" && depth < 4 && !reason; depth++) {
+    reason = CENSUS_BUDGET_FAILURES[String((cause as { code?: unknown }).code)];
+    cause = (cause as { cause?: unknown }).cause;
+  }
+  if (!reason) return undefined;
+  const failure = new HttpError(503, "Upgrade readiness census did not finish within its database budget", {
+    code: "upgrade_readiness_census_unavailable", reason, elapsedMs: Math.round(elapsedMs), rememberedHeaders, consecutiveMisses });
+  failure.cause = error;
+  return failure;
 }
 
 export function summarizeUpgradeReadiness(input: {

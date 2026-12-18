@@ -15,6 +15,7 @@ export const PAPERCLIP_RUNNER_DEFAULT_MODELS = {
   acpx: "claude-opus-5-5",
   opencode: "openrouter/deepseek/deepseek-v4-flash-0731",
 } as const;
+export const PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL = "grok-4.7" as const;
 
 export interface PaperclipRunnerPermissionOption<
   TMode extends string = string,
@@ -190,12 +191,41 @@ export function resolvePaperclipRunnerModel(
     : PAPERCLIP_RUNNER_DEFAULT_MODELS[provider];
 }
 
-export function resolvePaperclipRunnerIdleTimeoutMs(value: unknown): number {
-  return typeof value === "number" &&
+export const PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_ENV = "PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS";
+export const PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MIN_MS = 30_000;
+export const PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MAX_MS = 1_800_000;
+
+export function resolveDefaultPaperclipRunnerIdleTimeoutMs(
+  env: Record<string, string | undefined> = typeof process !== "undefined" ? process.env : {},
+): number {
+  const raw = env[PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_ENV]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    return PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS;
+  }
+  return Math.min(
+    PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MAX_MS,
+    Math.max(PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MIN_MS, parsed),
+  );
+}
+
+export function resolvePaperclipRunnerIdleTimeoutMs(
+  value: unknown,
+  defaultMs = PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS,
+): number {
+  if (
+    typeof value === "number" &&
     Number.isSafeInteger(value) &&
     value > 0 &&
     value <= PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS
-    ? value
+  ) {
+    return value;
+  }
+  return Number.isSafeInteger(defaultMs) &&
+    defaultMs > 0 &&
+    defaultMs <= PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS
+    ? defaultMs
     : PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS;
 }
 
@@ -233,7 +263,7 @@ export function paperclipRunnerTransitionConfig(
   const converted: Record<string, unknown> = {
     provider,
     model: provider === "acpx" && previousAdapterType === "grok_local"
-      ? typeof previousModel === "string" && previousModel.trim() && previousModel.trim() !== "grok-build" ? previousModel.trim() : "grok-4.7"
+      ? typeof previousModel === "string" && previousModel.trim() && previousModel.trim() !== "grok-build" ? previousModel.trim() : PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL
       : provider === "acpx" && previousAdapterType === "pi_local"
       ? typeof previousModel === "string" ? previousModel.trim() : ""
       : resolvePaperclipRunnerModel(

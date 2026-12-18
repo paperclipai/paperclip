@@ -99,6 +99,7 @@ const trigger = {
 
 const mockRoutineService = vi.hoisted(() => ({
   list: vi.fn(),
+  listAutocomplete: vi.fn(),
   get: vi.fn(),
   getDetail: vi.fn(),
   getDescriptionDocument: vi.fn(),
@@ -223,6 +224,9 @@ describe("routine routes", () => {
     vi.clearAllMocks();
     mockGetTelemetryClient.mockReturnValue({ track: vi.fn() });
     mockRoutineService.list.mockResolvedValue([routine]);
+    mockRoutineService.listAutocomplete.mockResolvedValue([
+      { id: routine.id, title: routine.title, status: routine.status },
+    ]);
     mockRoutineService.create.mockResolvedValue(routine);
     mockRoutineService.get.mockResolvedValue(routine);
     mockRoutineService.getTrigger.mockResolvedValue(trigger);
@@ -514,6 +518,7 @@ describe("routine routes", () => {
       agentId,
       userId: null,
       runId: "88888888-8888-4888-8888-888888888888",
+      requester: expect.objectContaining({ type: "agent", agentId }),
     });
     expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
       action: "routine.revision_restored",
@@ -801,5 +806,69 @@ describe("routine routes", () => {
       });
       throw error;
     }
+  });
+
+  it("uses the lightweight autocomplete projection when view=autocomplete is requested", async () => {
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+    });
+
+    const res = await request(app).get(`/api/companies/${companyId}/routines?view=autocomplete`);
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([{ id: routineId, title: "Daily routine", status: "active" }]);
+    expect(mockRoutineService.listAutocomplete).toHaveBeenCalledWith(companyId, { ownerUserId: undefined });
+    expect(mockRoutineService.list).not.toHaveBeenCalled();
+  });
+
+  it("keeps the default full routine list when view is omitted", async () => {
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+    });
+
+    const res = await request(app).get(`/api/companies/${companyId}/routines`);
+
+    expect(res.status).toBe(200);
+    expect(mockRoutineService.list).toHaveBeenCalledWith(companyId, { ownerUserId: undefined });
+    expect(mockRoutineService.listAutocomplete).not.toHaveBeenCalled();
+  });
+
+  it("rejects unknown view values with 400", async () => {
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+    });
+
+    const res = await request(app).get(`/api/companies/${companyId}/routines?view=unknown`);
+
+    expect(res.status).toBe(400);
+    expect(mockRoutineService.list).not.toHaveBeenCalled();
+    expect(mockRoutineService.listAutocomplete).not.toHaveBeenCalled();
+  });
+
+  it("enforces company access on view=autocomplete", async () => {
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: ["99999999-9999-4999-8999-999999999999"],
+    });
+
+    const res = await request(app).get(`/api/companies/${companyId}/routines?view=autocomplete`);
+
+    expect(res.status).toBe(403);
+    expect(mockRoutineService.listAutocomplete).not.toHaveBeenCalled();
   });
 });

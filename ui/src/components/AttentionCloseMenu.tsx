@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { AlarmClock, Archive, ArrowRightLeft, Ban, Clock, MoreHorizontal, ExternalLink, RotateCcw, UserRound } from "lucide-react";
 import type { AttentionItem } from "@paperclipai/shared";
@@ -303,7 +304,7 @@ export function SnoozeSubmenu({ onSnooze, label = "Snooze for me" }: { onSnooze:
             value={customValue}
             onChange={(e) => setCustomValue(e.target.value)}
             aria-label="Snooze until"
-            className="w-full rounded-sm border border-border bg-background px-2 py-1 text-xs"
+            className={`w-full rounded-sm border ${uiStyle("border-border", "field-outline")} bg-background px-2 py-1 text-xs`}
           />
           <Button type="button" size="xs" disabled={!customValue} onClick={applyCustom}>
             Snooze until…

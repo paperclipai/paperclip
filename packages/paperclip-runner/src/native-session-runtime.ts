@@ -24,6 +24,8 @@ import {
   PROVIDER_ATTACH_REFUSED,
   PROVIDER_SIDE_EFFECT_PENDING,
   PROVIDER_STATE_INCOMPATIBLE,
+  causeChainMatches,
+  isEnvironmentTaskRunnerRevisionMismatch,
   type HarnessThreadGoal,
 } from "./contracts/harness-driver.js";
 import {
@@ -1235,7 +1237,7 @@ async function consumeTurn(
   supersededTerminal?: (event: PrpEvent, signal: AbortSignal) => Promise<boolean>,
   providerTurnWaitOptions?: ProviderTurnWaitOptions,
   resumedProviderTurnWait?: PrpEvent,
-  checkpointProviderTurn?: (signal: AbortSignal, sourceSeq: number) => Promise<unknown>,
+  checkpointProviderTurn?: (signal: AbortSignal, sourceSeq: number, startedTurnId?: string) => Promise<unknown>,
 ) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const providerTurnWait = createProviderTurnWait({
@@ -1520,7 +1522,7 @@ async function consumeTurn(
       }
       providerTurnWait.observe(event);
       if (event.eventType === "turn.started" && payload.origin === "provider") {
-        await checkpointProviderTurn?.(appendAbort.signal, event.sourceSeq);
+        await checkpointProviderTurn?.(appendAbort.signal, event.sourceSeq, event.turnId);
         appendAbort.signal.throwIfAborted();
       }
       const eventGoal = goalFromEvent(event);
@@ -2769,15 +2771,37 @@ export async function executeNativeSession(
             reason: "driver does not support recovery",
           };
     if (!recovery.recovered || !recovery.session) {
+      // Server-owned listener-close errors come from @paperclipai/server across the package boundary.
+      const listenerClosed = causeChainMatches(
+        recovery.cause,
+        (entry) => entry instanceof Error && entry.name === "LocalRuntimeApiListenerClosedError",
+      );
+      if (options.startup?.signal?.aborted || listenerClosed) {
+        throw recovery.cause instanceof Error
+          ? recovery.cause
+          : new Error(`native_session_recovery_failed: ${recovery.reason ?? "unknown"}`, { cause: recovery.cause });
+      }
+      const recoveryErrorOptions =
+        recovery.cause !== undefined ? { cause: recovery.cause } : undefined;
+      if (isEnvironmentTaskRunnerRevisionMismatch(recovery.cause)) {
+        const failure = new Error(
+          `native_session_recovery_failed: ${recovery.reason ?? "unknown"}`,
+          recoveryErrorOptions,
+        );
+        if (recovery.runnerExitConfirmed === true) {
+          Object.defineProperty(failure, "runnerExitConfirmed", { value: true, enumerable: false });
+        }
+        throw failure;
+      }
       // A deterministic refusal left the saved state unchanged and repeats on
       // every retry. A replacement would archive that state and, with a pending
       // side-effecting call, could repeat or lose the external action. Stop here
       // for an operator regardless of the checkpoint's replacement policy.
       if (recovery.failureClass === PROVIDER_SIDE_EFFECT_PENDING) {
-        throw new NativeProviderSideEffectPendingError(recovery.reason ?? "unknown");
+        throw new NativeProviderSideEffectPendingError(recovery.reason ?? "unknown", recoveryErrorOptions);
       }
       if (recovery.failureClass === PROVIDER_ATTACH_REFUSED) {
-        throw new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown");
+        throw new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown", recoveryErrorOptions);
       }
       const governedWaitFollowUpLostState = !replacementAllowed && await governedWaitFollowUpMayStartFresh({
         input,
@@ -2793,10 +2817,11 @@ export async function executeNativeSession(
         runnerProvedSavedStateGone(providerRecoveryCheckpoint, recovery, Boolean(checkpointedInterruption));
       if (!replacementAllowed && !governedWaitFollowUpLostState && !confirmedStateLoss) {
         if (recovery.failureClass === PROVIDER_STATE_INCOMPATIBLE) {
-          throw new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown");
+          throw new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown", recoveryErrorOptions);
         }
         const failure = new Error(
           `native_session_recovery_failed: ${recovery.reason ?? "unknown"}`,
+          recoveryErrorOptions,
         );
         if (recovery.runnerExitConfirmed === true) {
           Object.defineProperty(failure, "runnerExitConfirmed", { value: true, enumerable: false });
@@ -3054,6 +3079,7 @@ export async function executeNativeSession(
     };
     let restartContinuationStarted = false;
     let ownTurnId: string | null = null;
+    let providerStartedTurnId: string | null = null;
     let borrowedContinuationTurnId: string | null = null;
     let restartContinuationTurnId: string | null = null;
     let settleStartupDecision: () => void = () => undefined;
@@ -3115,7 +3141,7 @@ export async function executeNativeSession(
     const resumeInterruptedTurn = async (event: PrpEvent, signal: AbortSignal) => {
       if (await requestContinuationDisposition(event, signal)) return true;
       const restoredAtStartup = recovered && options.resumeInterruptedTurn === true &&
-        event.turnId === persistedSession?.activeTurnId;
+        (event.turnId === persistedSession?.activeTurnId || event.turnId === providerStartedTurnId);
       // The task turn this execution started is its own, whether the session
       // was opened fresh or resumed from a warm or recovered checkpoint.
       const restoredInThisExecution = ownTurnId !== null && event.turnId === ownTurnId;
@@ -3321,7 +3347,10 @@ export async function executeNativeSession(
               supersededByRestartContinuation,
               options.providerTurnWait,
               resumedProviderTurnWait,
-              checkpoint,
+              (signal, sourceSeq, startedTurnId) => {
+                providerStartedTurnId = startedTurnId ?? providerStartedTurnId;
+                return checkpoint(signal, sourceSeq);
+              },
             )
           : Promise.resolve({
               event: recoveryTerminal,

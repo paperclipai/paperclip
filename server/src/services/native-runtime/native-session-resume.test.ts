@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import {
+  agentWakeupRequests,
   agents,
   companies,
   completionContracts,
@@ -24,6 +25,8 @@ import {
   nativeHarnessBackups,
   nativeRunFinalizations,
   nativeRunResults,
+  statusDecisions,
+  workspaceOperations,
 } from "@paperclipai/db";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -42,6 +45,7 @@ import {
   defaultCapabilityRunnerdBinary,
   executeNativeSession,
   parseNativeExecutionInput,
+  recoverToolCallback,
   type NativeExecutionInput,
   type NativeSession,
 } from "../../vendor/paperclip-runner/index.js";
@@ -52,8 +56,19 @@ import {
 import {
   appendRetainedNativeCleanupEvent,
   createRunnerdBackend,
+  nativeControllerMigrationDescriptor,
+  nativeSessionFailureDisposition,
+  nativeSessionFailureSourceCode,
   retainedNativeCleanupJournalMatches,
 } from "./native-session-executor.js";
+import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+import { NativeRunCoordinatorStore } from "./native-run-coordinator-store.js";
+import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
+import {
+  CONTROL_PLANE_CONFORMANCE_OPEN,
+  CONTROL_PLANE_CONFORMANCE_RESULT,
+  CONTROL_PLANE_CONFORMANCE_TERMINAL,
+} from "../../vendor/paperclip-runner/testing.js";
 import * as publicationSignals from "../chat-publication-reconciliation.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import {
@@ -61,10 +76,14 @@ import {
   REUSE_CHAT_ATTACHMENT_TOOL_DEFINITION,
 } from "./chat-attachment-reuse.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
+import { resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { clearRunProviderStateUnsaved, markAcceptedRunProviderStateUnsaved } from "./native-provider-state-unsaved.js";
 import {
   buildNativeExecutionWithCheckpoint,
   findNativeSessionResumeRun,
+  LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
+  LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+  legacyV21CodexToolContractFingerprintForTarget,
   NATIVE_PROVIDER_SIDE_EFFECT_PENDING,
   NATIVE_PROVIDER_STATE_INCOMPATIBLE,
   NATIVE_PROVIDER_STATE_UNSAVED_KEY,
@@ -75,6 +94,7 @@ import {
   nativeSessionProviderEvidence,
   prepareNativeSessionBootstrapPersistence,
   rebindNativeSessionCheckpoint,
+  resolveValidLockedToolContractFingerprint,
   selectNativeSessionResumeRun,
 } from "./native-session-resume.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
@@ -312,11 +332,485 @@ describe("a source whose saved provider session the runner proved incompatible",
     expect(result.execution.binding.executionWorkspaceId).toBe(current.binding.executionWorkspaceId);
     expect(result.execution.workspace).toEqual(current.workspace);
   });
+
+  it("upgrades an in-flight previous-release case_handoff run through real result and recovery paths without retrying", async () => {
+    const database = await startEmbeddedPostgresTestDatabase("paperclip-native-retired-case-handoff-cutover-");
+    const db = createDb(database.connectionString);
+    try {
+      const contractId = "73000000-0000-4000-8000-000000000004";
+      const inFlightPortRunId = "73000000-0000-4000-8000-000000000005";
+      const inFlightRecoveryRunId = "73000000-0000-4000-8000-000000000006";
+      const followUpRunId = "73000000-0000-4000-8000-000000000007";
+      const at = (second: number) => new Date(Date.UTC(2026, 11, 11, 16, 0, second));
+      const baseSource = previousRun();
+      const retiredResult = {
+        ...CONTROL_PLANE_CONFORMANCE_RESULT,
+        reportedWorkDisposition: "yielded" as const,
+        summary: "Handed off in previous release",
+        continuation: {
+          kind: "case_handoff",
+          summary: "Transfer case ownership",
+          idempotencyKey: "case-handoff:cutover-1",
+          handoffId: "73000000-0000-4000-8000-000000000099",
+        },
+      };
+      const yieldedTerminal = {
+        ...CONTROL_PLANE_CONFORMANCE_TERMINAL,
+        reportedWorkDisposition: "yielded" as const,
+      };
+      const savedWorkspaceId = "73000000-0000-4000-8000-000000000088";
+      const runExecution = (runId: string) =>
+        execution(runId, "/workspace", "standard", { id: savedWorkspaceId });
+      const savedWorkspace = runExecution(inFlightRecoveryRunId).workspace;
+      const savedCheckpointFor = (runId: string) => ({
+        ...(baseSource.runnerProfileJson.sessionCheckpoint as Record<string, unknown>),
+        identity: {
+          ...((baseSource.runnerProfileJson.sessionCheckpoint as { identity: Record<string, unknown> }).identity),
+          runId,
+        },
+        semanticResult: retiredResult,
+      });
+
+      await db.insert(companies).values({ id: companyId, name: "Case cutover", issuePrefix: "CUT" });
+      await db.insert(agents).values({
+        id: agentId,
+        companyId,
+        name: "Cutover agent",
+        adapterType: "codex_local",
+        status: "running",
+      });
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Upgrade in-flight case_handoff run",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+        workMode: "standard",
+      });
+      await db.insert(completionContracts).values({
+        id: contractId,
+        companyId,
+        issueId,
+        revision: 1,
+        schemaVersion: "paperclip.completion-contract.v1",
+        policyVersion: "phase6-v1",
+        risk: "standard",
+        completionAuthority: "server_arbiter",
+        incompleteCriteriaPolicy: "preserve_non_terminal",
+        contractJson: {
+          revision: CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.contractRevision,
+          objective: "Upgrade in-flight case_handoff run",
+          criteria: CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.criteria.map((criterion) => ({
+            id: criterion.criterionId,
+            requirement: criterion.summary ?? "Satisfy criterion",
+          })),
+        },
+        canonicalSha256: "cutover-contract-sha",
+        createdByActorType: "system",
+        createdByActorId: "test",
+      });
+
+      // 1. Deploy lands mid-run before result acceptance: an in-flight runner
+      // submitting a previous-release case_handoff result through the real
+      // control-plane port is refused permanently and keeps its checkpoint & workspace.
+      const portCheckpoint = savedCheckpointFor(inFlightPortRunId);
+      await db.insert(heartbeatRuns).values({
+        ...baseSource,
+        id: inFlightPortRunId,
+        status: "running",
+        errorCode: null,
+        runtimeMode: "native",
+        nativeIssueId: issueId,
+        nativeSessionId: normalizedSessionId,
+        runnerInstanceId: contractId,
+        completionContractId: contractId,
+        completionContractSha256: "cutover-contract-sha",
+        contextSnapshot: { issueId },
+        createdAt: at(1),
+        runnerProfileJson: {
+          ...baseSource.runnerProfileJson,
+          nativeExecutionInput: runExecution(inFlightPortRunId),
+          sessionCheckpoint: portCheckpoint,
+        },
+      });
+      const port = new PaperclipControlPlanePort(db, {
+        companyId,
+        issueId,
+        runId: inFlightPortRunId,
+        agentId,
+        sessionId: normalizedSessionId,
+        completionContractId: contractId,
+        completionContractSha256: "cutover-contract-sha",
+        sourceInstanceId: contractId,
+        controlPlaneSourceInstanceId: "cutover-port",
+      });
+      await port.openRun({
+        ...CONTROL_PLANE_CONFORMANCE_OPEN,
+        identity: { companyId, issueId, runId: inFlightPortRunId, agentId, sessionId: normalizedSessionId },
+        sourceInstanceId: contractId,
+      });
+      let portRefusal: unknown;
+      try {
+        await port.completeRun({
+          result: retiredResult as unknown as typeof CONTROL_PLANE_CONFORMANCE_RESULT,
+          terminal: yieldedTerminal,
+          callerResultId: "in-flight-retired-result",
+        });
+      } catch (error) {
+        portRefusal = error;
+      }
+      const portCode = nativeSessionFailureSourceCode(portRefusal);
+      expect(portCode).toBe(NATIVE_PROVIDER_STATE_INCOMPATIBLE);
+      expect(portCode).not.toBe("native_session_interrupted");
+      expect(nativeSessionFailureDisposition(1, at(2), portCode)).toMatchObject({
+        phase: "terminal_failure",
+        failureCode: NATIVE_PROVIDER_STATE_INCOMPATIBLE,
+        nextAttemptAt: null,
+      });
+      await expect(db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, inFlightPortRunId)))
+        .resolves.toHaveLength(0);
+      const [portRunAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, inFlightPortRunId));
+      const portExecutionAfter = (portRunAfter?.runnerProfileJson as { nativeExecutionInput: NativeExecutionInput }).nativeExecutionInput;
+      expect(portExecutionAfter.binding.executionWorkspaceId).toBe(savedWorkspaceId);
+      expect(portExecutionAfter.workspace).toEqual(savedWorkspace);
+      expect((portRunAfter?.runnerProfileJson as Record<string, unknown>)?.sessionCheckpoint).toEqual(portCheckpoint);
+      // Retire this first fixture run as terminal so the second in-flight run owns finalization.
+      await db.update(heartbeatRuns).set({
+        status: "failed",
+        errorCode: NATIVE_PROVIDER_STATE_INCOMPATIBLE,
+        nativePhase: "terminal_failure",
+        finishedAt: at(2),
+      }).where(eq(heartbeatRuns.id, inFlightPortRunId));
+      await db.update(nativeRunFinalizations).set({
+        phase: "terminal_failure",
+        failureCode: NATIVE_PROVIDER_STATE_INCOMPATIBLE,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        nextAttemptAt: null,
+      }).where(eq(nativeRunFinalizations.runId, inFlightPortRunId));
+
+      // 2. Deploy/restart lands mid-run AFTER the previous release persisted an
+      // accepted case_handoff result while the run was still running and unfinalized.
+      const recoveryCheckpoint = savedCheckpointFor(inFlightRecoveryRunId);
+      await db.insert(heartbeatRuns).values({
+        ...baseSource,
+        id: inFlightRecoveryRunId,
+        status: "running",
+        errorCode: null,
+        runtimeMode: "native",
+        nativeIssueId: issueId,
+        nativeSessionId: normalizedSessionId,
+        runnerInstanceId: contractId,
+        completionContractId: contractId,
+        completionContractSha256: "cutover-contract-sha",
+        contextSnapshot: { issueId },
+        createdAt: at(5),
+        runnerProfileJson: {
+          ...baseSource.runnerProfileJson,
+          nativeExecutionInput: runExecution(inFlightRecoveryRunId),
+          sessionCheckpoint: recoveryCheckpoint,
+        },
+      });
+      await db.update(issues).set({
+        checkoutRunId: inFlightRecoveryRunId,
+        executionRunId: inFlightRecoveryRunId,
+      }).where(eq(issues.id, issueId));
+      const recoveryPort = new PaperclipControlPlanePort(db, {
+        companyId,
+        issueId,
+        runId: inFlightRecoveryRunId,
+        agentId,
+        sessionId: normalizedSessionId,
+        completionContractId: contractId,
+        completionContractSha256: "cutover-contract-sha",
+        sourceInstanceId: contractId,
+        controlPlaneSourceInstanceId: "cutover-recovery",
+      });
+      await recoveryPort.openRun({
+        ...CONTROL_PLANE_CONFORMANCE_OPEN,
+        identity: { companyId, issueId, runId: inFlightRecoveryRunId, agentId, sessionId: normalizedSessionId },
+        sourceInstanceId: contractId,
+      });
+      await recoveryPort.completeRun({
+        result: CONTROL_PLANE_CONFORMANCE_RESULT,
+        terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL,
+        callerResultId: "previous-release-accepted-result",
+      });
+      // Rewrite the stored accepted row into the exact previous-release case_handoff shape.
+      const [acceptedRow] = await db.select().from(nativeRunResults)
+        .where(eq(nativeRunResults.runId, inFlightRecoveryRunId));
+      await db.update(nativeRunResults).set({
+        resultJson: {
+          ...(acceptedRow!.resultJson as Record<string, unknown>),
+          result: retiredResult,
+          terminal: yieldedTerminal,
+        },
+      }).where(eq(nativeRunResults.id, acceptedRow!.id));
+      await db.insert(workspaceOperations).values({
+        companyId,
+        heartbeatRunId: inFlightRecoveryRunId,
+        issueId,
+        phase: "workspace_finalize",
+        status: "succeeded",
+      });
+
+      // Coordinator reattachment to the stored result refuses permanently by name.
+      const coordinatorStore = new NativeRunCoordinatorStore(db, {
+        companyId,
+        issueId,
+        agentId,
+        runId: inFlightRecoveryRunId,
+        runnerSourceInstanceId: contractId,
+        normalizedSessionId,
+        completionContractId: contractId,
+        completionContractSha256: "cutover-contract-sha",
+        completionContractRevision: CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.contractRevision,
+        completionContractCriterionIds: CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.criteria.map(
+          (criterion) => criterion.criterionId,
+        ),
+      });
+      let storeRefusal: unknown;
+      try {
+        await coordinatorStore.readCompletedRun();
+      } catch (error) {
+        storeRefusal = error;
+      }
+      expect(nativeSessionFailureSourceCode(storeRefusal)).toBe(NATIVE_PROVIDER_STATE_INCOMPATIBLE);
+
+      // Resuming the in-flight run through the real finalization recovery path
+      // records the permanent refusal once, preserves checkpoint & workspace, and never retries.
+      await expect(reconcileNativeFinalizations(db, [inFlightRecoveryRunId])).resolves.toEqual([
+        expect.objectContaining({ phase: "committed" }),
+      ]);
+      const [finalizationAfter] = await db.select().from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, inFlightRecoveryRunId));
+      expect(finalizationAfter).toMatchObject({
+        phase: "committed",
+        failureCode: null,
+        nextAttemptAt: null,
+      });
+      const [decisionAfter] = await db.select().from(statusDecisions)
+        .where(eq(statusDecisions.runId, inFlightRecoveryRunId));
+      expect(decisionAfter).toMatchObject({
+        toStatus: "blocked",
+        reasonCode: "retired_case_handoff_continuation",
+        applicationState: "applied",
+      });
+      const [issueAfter] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(issueAfter).toMatchObject({
+        status: "blocked",
+        checkoutRunId: null,
+        executionRunId: null,
+        unblockDescriptor: {
+          owner: "board",
+          action: expect.stringContaining("Cases and case handoffs were retired"),
+        },
+      });
+      // No retry wake is queued, and subsequent recovery sweeps keep the single committed decision without retrying.
+      await expect(db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)))
+        .resolves.toHaveLength(0);
+      for (const sweep of [
+        () => reconcileNativeFinalizations(db),
+        () => reconcileNativeFinalizations(db, [inFlightRecoveryRunId]),
+      ]) {
+        await expect(sweep()).resolves.toEqual([
+          expect.objectContaining({
+            runId: inFlightRecoveryRunId,
+            phase: "committed",
+            attempt: 1,
+            decisionId: decisionAfter!.id,
+            nextAttemptAt: null,
+            failureCode: null,
+          }),
+        ]);
+      }
+      await expect(db.select().from(statusDecisions).where(eq(statusDecisions.runId, inFlightRecoveryRunId)))
+        .resolves.toHaveLength(1);
+      await expect(db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)))
+        .resolves.toHaveLength(0);
+
+      // Saved checkpoint and workspace remain intact on the upgraded run.
+      const [recoveredRun] = await db.select().from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, inFlightRecoveryRunId));
+      expect(recoveredRun).toMatchObject({
+        status: "succeeded",
+        nativePhase: "committed",
+        resultJson: expect.objectContaining({
+          finalizationPhase: "committed",
+          finalizationReasonCode: "retired_case_handoff_continuation",
+        }),
+      });
+      const recoveredExecution = (recoveredRun!.runnerProfileJson as { nativeExecutionInput: NativeExecutionInput }).nativeExecutionInput;
+      expect(recoveredExecution.binding.executionWorkspaceId).toBe(savedWorkspaceId);
+      expect(recoveredExecution.workspace).toEqual(savedWorkspace);
+      expect((recoveredRun!.runnerProfileJson as Record<string, unknown>).sessionCheckpoint)
+        .toEqual(recoveryCheckpoint);
+      await expect(db.select().from(workspaceOperations)
+        .where(eq(workspaceOperations.heartbeatRunId, inFlightRecoveryRunId)))
+        .resolves.toEqual([expect.objectContaining({ phase: "workspace_finalize", status: "succeeded" })]);
+
+      // An explicit follow-up run selects the upgraded run from Postgres, refuses to
+      // rebind its retired checkpoint, and starts fresh in the preserved workspace.
+      await db.insert(heartbeatRuns).values({
+        id: followUpRunId,
+        companyId,
+        agentId,
+        status: "running",
+        runtimeMode: "native",
+        nativeIssueId: issueId,
+        nativeSessionId: normalizedSessionId,
+        createdAt: at(10),
+        runnerProfileJson: {},
+      });
+      const selected = await findNativeSessionResumeRun(db, {
+        companyId,
+        agentId,
+        issueId,
+        normalizedSessionId,
+        currentRunId: followUpRunId,
+        beforeCreatedAt: at(10),
+      });
+      expect(selected?.id).toBe(inFlightRecoveryRunId);
+      const current = runExecution(followUpRunId);
+      expect(rebindNativeSessionCheckpoint({ previousRun: selected!, currentExecution: current })).toBeNull();
+      const rebuilt = buildNativeExecutionWithCheckpoint({
+        previousRun: selected,
+        normalizedSessionId,
+        buildExecution: ({ normalizedSessionId: sessionId, resumedSession }) => {
+          const built = runExecution(followUpRunId);
+          built.session.normalizedSessionId = sessionId;
+          built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
+          return built;
+        },
+      });
+      expect(rebuilt.checkpoint).toBeNull();
+      expect(rebuilt.normalizedSessionId).not.toBe(normalizedSessionId);
+      expect(rebuilt.execution.task.prompt).toContain("complete handoff");
+      expect(rebuilt.execution.binding.executionWorkspaceId).toBe(savedWorkspaceId);
+      expect(rebuilt.execution.workspace).toEqual(current.workspace);
+    } finally {
+      await db.$client.end({ timeout: 1 });
+      await database.cleanup();
+    }
+  }, 60_000);
+});
+
+describe("a source whose provider session ended with a failed terminal", () => {
+  // Its finalization rests at terminal_failure without a result, which the
+  // per-turn retirement proof never accepts. Resuming would bind the follow-up
+  // to that owner's state root and fail every later message the same way.
+  it("continues the task in a fresh provider session with the same workspace", () => {
+    const current = execution(currentRunId);
+    const source = { ...previousRun(), errorCode: "native_provider_terminal_failed" };
+    expect(rebindNativeSessionCheckpoint({ previousRun: source, currentExecution: current })).toBeNull();
+    const buildExecution = vi.fn(({ normalizedSessionId: sessionId, resumedSession }) => {
+      const built = execution(currentRunId);
+      built.session.normalizedSessionId = sessionId;
+      built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
+      return built;
+    });
+    const result = buildNativeExecutionWithCheckpoint({ previousRun: source, normalizedSessionId, buildExecution });
+    expect(result.checkpoint).toBeNull();
+    expect(result.normalizedSessionId).not.toBe(normalizedSessionId);
+    expect(result.execution.session.normalizedSessionId).toBe(result.normalizedSessionId);
+    expect(result.execution.task.prompt).toContain("complete handoff");
+    expect(result.execution.binding.executionWorkspaceId).toBe(current.binding.executionWorkspaceId);
+    expect(result.execution.workspace).toEqual(current.workspace);
+  });
+
+  it("still resumes a source whose provider terminal is not a failed session", () => {
+    const current = execution(currentRunId);
+    for (const errorCode of [null, "native_session_interrupted", "native_runner_process_exited", "native_continuation_requires_reconciliation"]) {
+      expect(rebindNativeSessionCheckpoint({ previousRun: { ...previousRun(), errorCode }, currentExecution: current }), String(errorCode))
+        .toMatchObject({ sessionId: "provider-thread-123", identity: { runId: currentRunId, sessionId: normalizedSessionId } });
+    }
+  });
+});
+
+describe("a source stopped because a newer GitHub review replaced it", () => {
+  it("starts the replacement review in a fresh provider session with the same workspace", () => {
+    const current = execution(currentRunId);
+    const source = { ...previousRun(), errorCode: "github_review_superseded" };
+    expect(rebindNativeSessionCheckpoint({ previousRun: source, currentExecution: current })).toBeNull();
+    const buildExecution = vi.fn(({ normalizedSessionId: sessionId, resumedSession }) => {
+      const built = execution(currentRunId);
+      built.session.normalizedSessionId = sessionId;
+      built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
+      return built;
+    });
+    const result = buildNativeExecutionWithCheckpoint({ previousRun: source, normalizedSessionId, buildExecution });
+    expect(result.checkpoint).toBeNull();
+    expect(result.normalizedSessionId).not.toBe(normalizedSessionId);
+    expect(result.execution.session.normalizedSessionId).toBe(result.normalizedSessionId);
+    expect(result.execution.task.prompt).toContain("complete handoff");
+    expect(result.execution.binding.executionWorkspaceId).toBe(current.binding.executionWorkspaceId);
+    expect(result.execution.workspace).toEqual(current.workspace);
+  });
+
+  it("still resumes a source stopped for any other reason", () => {
+    const current = execution(currentRunId);
+    for (const errorCode of ["cancelled", "issue_reassigned", "company_emergency_stop"]) {
+      expect(rebindNativeSessionCheckpoint({ previousRun: { ...previousRun(), errorCode }, currentExecution: current }), errorCode)
+        .toMatchObject({ sessionId: "provider-thread-123", identity: { runId: currentRunId, sessionId: normalizedSessionId } });
+    }
+  });
+});
+
+describe("a source whose restart recovery was blocked", () => {
+  it("continues the task in a fresh provider session with the same workspace", () => {
+    const current = execution(currentRunId);
+    const source = { ...previousRun(), errorCode: "native_restart_recovery_blocked" };
+    expect(rebindNativeSessionCheckpoint({ previousRun: source, currentExecution: current })).toBeNull();
+    const buildExecution = vi.fn(({ normalizedSessionId: sessionId, resumedSession }) => {
+      const built = execution(currentRunId);
+      built.session.normalizedSessionId = sessionId;
+      built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
+      return built;
+    });
+    const result = buildNativeExecutionWithCheckpoint({ previousRun: source, normalizedSessionId, buildExecution });
+    expect(result.checkpoint).toBeNull();
+    expect(result.normalizedSessionId).not.toBe(normalizedSessionId);
+    expect(result.execution.session.normalizedSessionId).toBe(result.normalizedSessionId);
+    expect(result.execution.task.prompt).toContain("complete handoff");
+    expect(result.execution.binding.executionWorkspaceId).toBe(current.binding.executionWorkspaceId);
+    expect(result.execution.workspace).toEqual(current.workspace);
+  });
+});
+
+describe("a source that a fresh continuation replaced", () => {
+  it("continues the task in a fresh provider session with the same workspace", () => {
+    const current = execution(currentRunId);
+    const source = { ...previousRun(), errorCode: "native_session_interrupted", supersededByFreshContinuation: true };
+    expect(rebindNativeSessionCheckpoint({ previousRun: source, currentExecution: current })).toBeNull();
+    const buildExecution = vi.fn(({ normalizedSessionId: sessionId, resumedSession }) => {
+      const built = execution(currentRunId);
+      built.session.normalizedSessionId = sessionId;
+      built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
+      return built;
+    });
+    const result = buildNativeExecutionWithCheckpoint({ previousRun: source, normalizedSessionId, buildExecution });
+    expect(result.checkpoint).toBeNull();
+    expect(result.normalizedSessionId).not.toBe(normalizedSessionId);
+    expect(result.execution.session.normalizedSessionId).toBe(result.normalizedSessionId);
+    expect(result.execution.task.prompt).toContain("complete handoff");
+    expect(result.execution.binding.executionWorkspaceId).toBe(current.binding.executionWorkspaceId);
+    expect(result.execution.workspace).toEqual(current.workspace);
+  });
+
+  it("still resumes an interrupted source that no fresh continuation replaced", () => {
+    const current = execution(currentRunId);
+    for (const supersededByFreshContinuation of [false, undefined]) {
+      expect(rebindNativeSessionCheckpoint({
+        previousRun: { ...previousRun(), errorCode: "native_session_interrupted", supersededByFreshContinuation },
+        currentExecution: current,
+      })).toMatchObject({ sessionId: "provider-thread-123", identity: { runId: currentRunId, sessionId: normalizedSessionId } });
+    }
+  });
 });
 
 describe("a session saved by the previous Claude or Codex ACPX runtime", () => {
-  // The previous release bundled Agent SDK 0.3.286 and Codex 0.160.0 behind the
-  // same bridge command digests. The saved provider records that runtime, so the
+  // Earlier releases bundled Agent SDK 0.3.286 and Codex 0.160.0 or 0.170.0 behind
+  // the same bridge command digests. The saved provider records that runtime, so the
   // next run after the upgrade starts a fresh provider session in the same
   // workspace instead of resuming a conversation the new runtime cannot restore.
   const acpxExecution = (runId: string, acpxAgent: "claude" | "codex", model: string) =>
@@ -343,6 +837,7 @@ describe("a session saved by the previous Claude or Codex ACPX runtime", () => {
   it.each([
     ["claude", "claude-opus-5-5", "0.3.286"],
     ["codex", "gpt-6.1-sol", "0.160.0"],
+    ["codex", "gpt-6.3-astra", "0.170.0"],
   ] as const)("starts a fresh %s provider session in the same workspace", (acpxAgent, model, priorRuntime) => {
     const current = acpxExecution(currentRunId, acpxAgent, model);
     const sameRelease = sourceWith(acpxExecution(previousRunId, acpxAgent, model));
@@ -1671,10 +2166,458 @@ const recoveryFakeCodex = resolve(
         await database.cleanup();
       }
     }, 60_000);
+
+    it("starts every follow-up after a failed provider terminal in a fresh session, past unstarted follow-ups", async () => {
+      const database = await startEmbeddedPostgresTestDatabase("paperclip-native-terminal-failed-source-");
+      const db = createDb(database.connectionString);
+      try {
+        await db.insert(companies).values({ id: companyId, name: "Failed provider terminal", issuePrefix: "NFT" });
+        await db.insert(agents).values({ id: agentId, companyId, name: "Native runner" });
+        await db.insert(issues).values({ id: issueId, companyId, title: "Keep answering the chat" });
+        const at = (second: number) => new Date(Date.UTC(2026, 11, 7, 23, 0, second));
+        // The source's turn failed in its provider: no result, a failed terminal,
+        // and a finalization that rests at terminal_failure.
+        const failed = previousRun();
+        const failedCheckpoint = { ...failed.runnerProfileJson.sessionCheckpoint, semanticResult: null, activeTurnId: null,
+          terminal: { schema: "paperclip.prp.terminal.v1", turnTerminalState: "failed", runTerminalState: "failed",
+            reportedWorkDisposition: "yielded" } };
+        const source = { ...failed, runnerProfileJson: { ...failed.runnerProfileJson, sessionCheckpoint: failedCheckpoint } };
+        await db.insert(heartbeatRuns).values({ ...source, status: "failed", errorCode: "native_provider_terminal_failed",
+          runtimeMode: "native", nativeIssueId: issueId, runnerInstanceId: randomUUID(), createdAt: at(0) });
+        await db.insert(nativeRunFinalizations).values({ runId: previousRunId, companyId, issueId, phase: "terminal_failure",
+          failureCode: "native_provider_terminal_failed", resultId: null });
+        // The next chat message inherited that checkpoint and failed before any
+        // provider or controller work, holding only the inherited copy.
+        const unstartedId = randomUUID();
+        const inherited = rebindNativeSessionCheckpoint({ previousRun: { ...source, errorCode: null },
+          currentExecution: execution(unstartedId) });
+        expect(inherited).not.toBeNull();
+        await db.insert(heartbeatRuns).values({ id: unstartedId, companyId, agentId, status: "failed",
+          errorCode: "native_continuation_requires_reconciliation", runtimeMode: "native", nativeIssueId: issueId,
+          nativeSessionId: normalizedSessionId, createdAt: at(2),
+          resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+          runnerProfileJson: { nativeToolContractFingerprint: NATIVE_TOOL_CONTRACT_FINGERPRINT,
+            nativeExecutionInput: execution(unstartedId), sessionCheckpoint: inherited } });
+        await db.insert(nativeRunFinalizations).values({ runId: unstartedId, companyId, issueId, phase: "terminal_failure",
+          failureCode: "native_continuation_requires_reconciliation", resultId: null });
+        await db.insert(heartbeatRuns).values({ id: currentRunId, companyId, agentId, status: "running", runtimeMode: "native",
+          nativeIssueId: issueId, nativeSessionId: normalizedSessionId, createdAt: at(10), runnerProfileJson: {} });
+        const selection = { companyId, agentId, issueId, normalizedSessionId, currentRunId, beforeCreatedAt: at(10) };
+        const buildExecution = ({ normalizedSessionId: sessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) => {
+          const built = execution(currentRunId);
+          built.session.normalizedSessionId = sessionId;
+          built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
+          return built;
+        };
+
+        const selected = await findNativeSessionResumeRun(db, selection);
+        expect(selected).toMatchObject({ id: previousRunId, errorCode: "native_provider_terminal_failed" });
+        const admission = buildNativeExecutionWithCheckpoint({ previousRun: selected, normalizedSessionId, buildExecution });
+        // A new session id names a new runner state root, so the follow-up never
+        // meets the failed owner that per-turn retirement refuses to retire.
+        expect(admission.checkpoint).toBeNull();
+        expect(admission.normalizedSessionId).not.toBe(normalizedSessionId);
+        expect(admission.execution.session.normalizedSessionId).toBe(admission.normalizedSessionId);
+        expect(admission.execution.task.prompt).toContain("complete handoff");
+
+        // Any other failure of the same source keeps resuming its provider session.
+        await db.update(heartbeatRuns).set({ errorCode: "native_session_interrupted" }).where(eq(heartbeatRuns.id, previousRunId));
+        const interrupted = await findNativeSessionResumeRun(db, selection);
+        expect(interrupted?.id).toBe(previousRunId);
+        expect(buildNativeExecutionWithCheckpoint({ previousRun: interrupted, normalizedSessionId, buildExecution }))
+          .toMatchObject({ normalizedSessionId, checkpoint: { sessionId: "provider-thread-123", identity: { runId: currentRunId } } });
+      } finally {
+        await database.cleanup();
+      }
+    }, 60_000);
+
+    it("starts the replacement GitHub review in a fresh session after the superseded review was stopped mid-turn", async () => {
+      const database = await startEmbeddedPostgresTestDatabase("paperclip-native-superseded-review-source-");
+      const db = createDb(database.connectionString);
+      try {
+        await db.insert(companies).values({ id: companyId, name: "Superseded review", issuePrefix: "NSR" });
+        await db.insert(agents).values({ id: agentId, companyId, name: "Native runner" });
+        await db.insert(issues).values({ id: issueId, companyId, title: "Review the pull request" });
+        const at = (second: number) => new Date(Date.UTC(2026, 11, 12, 20, 22, second));
+        const stopped = previousRun();
+        const stoppedCheckpoint = { ...stopped.runnerProfileJson.sessionCheckpoint, semanticResult: null, activeTurnId: null,
+          terminal: { schema: "paperclip.prp.terminal.v1", turnTerminalState: "cancelled", runTerminalState: "cancelled",
+            reportedWorkDisposition: "yielded" } };
+        const source = { ...stopped, runnerProfileJson: { ...stopped.runnerProfileJson, sessionCheckpoint: stoppedCheckpoint } };
+        await db.insert(heartbeatRuns).values({ ...source, status: "cancelled", errorCode: "github_review_superseded",
+          runtimeMode: "native", nativeIssueId: issueId, runnerInstanceId: randomUUID(), createdAt: at(0) });
+        await db.insert(nativeRunFinalizations).values({ runId: previousRunId, companyId, issueId, phase: "terminal_failure",
+          failureCode: "native_retry_cancelled", resultId: null });
+        await db.insert(heartbeatRuns).values({ id: currentRunId, companyId, agentId, status: "running", runtimeMode: "native",
+          nativeIssueId: issueId, nativeSessionId: normalizedSessionId, createdAt: at(10), runnerProfileJson: {} });
+        const selection = { companyId, agentId, issueId, normalizedSessionId, currentRunId, beforeCreatedAt: at(10) };
+        const buildExecution = ({ normalizedSessionId: sessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) => {
+          const built = execution(currentRunId);
+          built.session.normalizedSessionId = sessionId;
+          built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
+          return built;
+        };
+
+        const selected = await findNativeSessionResumeRun(db, selection);
+        expect(selected).toMatchObject({ id: previousRunId, status: "cancelled", errorCode: "github_review_superseded" });
+        const admission = buildNativeExecutionWithCheckpoint({ previousRun: selected, normalizedSessionId, buildExecution });
+        expect(admission.checkpoint).toBeNull();
+        expect(admission.normalizedSessionId).not.toBe(normalizedSessionId);
+        expect(admission.execution.session.normalizedSessionId).toBe(admission.normalizedSessionId);
+        expect(admission.execution.task.prompt).toContain("complete handoff");
+        expect(admission.execution.binding.executionWorkspaceId).toBe(execution(currentRunId).binding.executionWorkspaceId);
+
+        await db.update(heartbeatRuns).set({ errorCode: "cancelled" }).where(eq(heartbeatRuns.id, previousRunId));
+        const userStopped = await findNativeSessionResumeRun(db, selection);
+        expect(userStopped?.id).toBe(previousRunId);
+        expect(buildNativeExecutionWithCheckpoint({ previousRun: userStopped, normalizedSessionId, buildExecution }))
+          .toMatchObject({ normalizedSessionId, checkpoint: { sessionId: "provider-thread-123", identity: { runId: currentRunId } } });
+      } finally {
+        await database.cleanup();
+      }
+    }, 60_000);
+
+    it("starts every chat follow-up after a blocked restart recovery in a fresh session, past unstarted follow-ups", async () => {
+      const database = await startEmbeddedPostgresTestDatabase("paperclip-native-restart-blocked-source-");
+      const db = createDb(database.connectionString);
+      try {
+        await db.insert(companies).values({ id: companyId, name: "Blocked restart recovery", issuePrefix: "NRB" });
+        await db.insert(agents).values({ id: agentId, companyId, name: "Native runner" });
+        await db.insert(issues).values({ id: issueId, companyId, title: "Keep answering the chat" });
+        const at = (second: number) => new Date(Date.UTC(2026, 11, 16, 21, 30, second));
+        const blocked = previousRun();
+        const blockedCheckpoint = { ...blocked.runnerProfileJson.sessionCheckpoint, semanticResult: null, activeTurnId: null,
+          terminal: null, terminalTurns: [] };
+        const source = { ...blocked, runnerProfileJson: { ...blocked.runnerProfileJson, sessionCheckpoint: blockedCheckpoint } };
+        await db.insert(heartbeatRuns).values({ ...source, status: "failed", errorCode: "native_restart_recovery_blocked",
+          error: "native_interruption_deadline_exceeded", runtimeMode: "native", nativeIssueId: issueId,
+          runnerInstanceId: randomUUID(), createdAt: at(0), resultJson: { workspaceRestoreFailure: "restore_failed" } });
+        await db.insert(nativeRunFinalizations).values({ runId: previousRunId, companyId, issueId, phase: "terminal_failure",
+          failureCode: "native_restart_recovery_blocked", resultId: null });
+        const unstartedId = randomUUID();
+        const inherited = rebindNativeSessionCheckpoint({ previousRun: { ...source, errorCode: null },
+          currentExecution: execution(unstartedId) });
+        expect(inherited).not.toBeNull();
+        await db.insert(heartbeatRuns).values({ id: unstartedId, companyId, agentId, status: "failed",
+          errorCode: "native_continuation_requires_reconciliation", error: "native_controller_recovery_unsupported:metadata_format",
+          runtimeMode: "native", nativeIssueId: issueId, nativeSessionId: normalizedSessionId, createdAt: at(2),
+          resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+          runnerProfileJson: { nativeToolContractFingerprint: NATIVE_TOOL_CONTRACT_FINGERPRINT,
+            nativeExecutionInput: execution(unstartedId), sessionCheckpoint: inherited } });
+        await db.insert(nativeRunFinalizations).values({ runId: unstartedId, companyId, issueId, phase: "terminal_failure",
+          failureCode: "native_continuation_requires_reconciliation", resultId: null });
+        await db.insert(heartbeatRuns).values({ id: currentRunId, companyId, agentId, status: "running", runtimeMode: "native",
+          nativeIssueId: issueId, nativeSessionId: normalizedSessionId, createdAt: at(10), runnerProfileJson: {} });
+        const selection = { companyId, agentId, issueId, normalizedSessionId, currentRunId, beforeCreatedAt: at(10) };
+        const buildExecution = ({ normalizedSessionId: sessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) => {
+          const built = execution(currentRunId);
+          built.session.normalizedSessionId = sessionId;
+          built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
+          return built;
+        };
+
+        const selected = await findNativeSessionResumeRun(db, selection);
+        expect(selected).toMatchObject({ id: previousRunId, errorCode: "native_restart_recovery_blocked" });
+        await expect(resolveNativeControllerRecovery(db, { companyId, agentId, issueId, normalizedSessionId, currentRunId }))
+          .resolves.toEqual({ kind: "unsupported", reason: "metadata_format" });
+        const admission = buildNativeExecutionWithCheckpoint({ previousRun: selected, normalizedSessionId, buildExecution });
+        expect(admission.checkpoint).toBeNull();
+        expect(admission.normalizedSessionId).not.toBe(normalizedSessionId);
+        expect(admission.execution.session.normalizedSessionId).toBe(admission.normalizedSessionId);
+        expect(admission.execution.task.prompt).toContain("complete handoff");
+        expect(admission.execution.binding.executionWorkspaceId).toBe(execution(currentRunId).binding.executionWorkspaceId);
+        await db.update(heartbeatRuns).set({ nativeSessionId: admission.normalizedSessionId }).where(eq(heartbeatRuns.id, currentRunId));
+        await expect(resolveNativeControllerRecovery(db, { companyId, agentId, issueId,
+          normalizedSessionId: admission.normalizedSessionId, currentRunId })).resolves.toEqual({ kind: "no_prior_execution" });
+      } finally {
+        await database.cleanup();
+      }
+    }, 60_000);
+
+    it("starts a chat follow-up in a fresh session when a fresh continuation replaced its source", async () => {
+      const database = await startEmbeddedPostgresTestDatabase("paperclip-native-superseded-source-");
+      const db = createDb(database.connectionString);
+      try {
+        await db.insert(companies).values({ id: companyId, name: "Superseded source", issuePrefix: "NSS" });
+        await db.insert(agents).values({ id: agentId, companyId, name: "Native runner" });
+        await db.insert(issues).values({ id: issueId, companyId, title: "Keep answering the chat" });
+        const at = (second: number) => new Date(Date.UTC(2026, 11, 17, 11, 30, second));
+        const interrupted = previousRun();
+        const interruptedCheckpoint = { ...interrupted.runnerProfileJson.sessionCheckpoint, semanticResult: null, activeTurnId: null,
+          terminal: null, terminalTurns: [] };
+        const source = { ...interrupted, runnerProfileJson: { ...interrupted.runnerProfileJson, sessionCheckpoint: interruptedCheckpoint } };
+        await db.insert(heartbeatRuns).values({ ...source, status: "failed", errorCode: "native_session_interrupted",
+          error: "runner_ingress_unavailable: runnerd process failed: runner_harness_state_mismatch: resumed_unavailable",
+          runtimeMode: "native", nativeIssueId: issueId, runnerInstanceId: randomUUID(), createdAt: at(0),
+          resultJson: { workspaceRestoreFailure: "restore_failed", freshContinuationSupersededAt: at(20).toISOString() } });
+        await db.insert(nativeRunFinalizations).values({ runId: previousRunId, companyId, issueId, phase: "terminal_failure",
+          failureCode: "native_session_interrupted", resultId: null });
+        await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId, agentId, status: "succeeded", runtimeMode: "native",
+          nativeIssueId: issueId, nativeSessionId: randomUUID(), retryOfRunId: previousRunId, createdAt: at(21), runnerProfileJson: {} });
+        await db.insert(heartbeatRuns).values({ id: currentRunId, companyId, agentId, status: "running", runtimeMode: "native",
+          nativeIssueId: issueId, nativeSessionId: normalizedSessionId, createdAt: at(50), runnerProfileJson: {} });
+        const buildExecution = ({ normalizedSessionId: sessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) => {
+          const built = execution(currentRunId);
+          built.session.normalizedSessionId = sessionId;
+          built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
+          return built;
+        };
+
+        const selected = await findNativeSessionResumeRun(db, { companyId, agentId, issueId, normalizedSessionId,
+          currentRunId, beforeCreatedAt: at(50) });
+        expect(selected).toMatchObject({ id: previousRunId, errorCode: "native_session_interrupted", supersededByFreshContinuation: true });
+        const admission = buildNativeExecutionWithCheckpoint({ previousRun: selected, normalizedSessionId, buildExecution });
+        expect(admission.checkpoint).toBeNull();
+        expect(admission.normalizedSessionId).not.toBe(normalizedSessionId);
+        expect(admission.execution.session.normalizedSessionId).toBe(admission.normalizedSessionId);
+        expect(admission.execution.task.prompt).toContain("complete handoff");
+        expect(admission.execution.binding.executionWorkspaceId).toBe(execution(currentRunId).binding.executionWorkspaceId);
+
+        await db.update(heartbeatRuns).set({ resultJson: { workspaceRestoreFailure: "restore_failed" } })
+          .where(eq(heartbeatRuns.id, previousRunId));
+        const unreplaced = await findNativeSessionResumeRun(db, { companyId, agentId, issueId, normalizedSessionId,
+          currentRunId, beforeCreatedAt: at(10) });
+        expect(unreplaced).toMatchObject({ id: previousRunId, supersededByFreshContinuation: false });
+        expect(buildNativeExecutionWithCheckpoint({ previousRun: unreplaced, normalizedSessionId, buildExecution }).checkpoint)
+          .not.toBeNull();
+      } finally {
+        await database.cleanup();
+      }
+    }, 60_000);
+
+    it("upgrades an interrupted in-flight v21 run without repeating completed scriptToolReceipts across v22 restart", async () => {
+      const database = await startEmbeddedPostgresTestDatabase("paperclip-native-v21-in-flight-cutover-");
+      const db = createDb(database.connectionString);
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "a".repeat(64));
+      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "v21-in-flight-cutover-secret");
+      try {
+        const deployedV21Fingerprint = "sha256:e9b5326c52c9c6831a39ee164858918e27cf6f66eb7766e3c4fa454f271c8445";
+        const inFlightRunId = randomUUID();
+        const followUpId = randomUUID();
+        await db.insert(companies).values({ id: companyId, name: "v21 in-flight cutover", issuePrefix: "V21" });
+        await db.insert(agents).values({ id: agentId, companyId, name: "Native runner", status: "running", adapterType: "paperclip_runner" });
+        await db.insert(issues).values({
+          id: issueId,
+          companyId,
+          title: "Preserve in-flight v21 run",
+          assigneeAgentId: agentId,
+          status: "in_progress",
+        });
+        const inFlightExecution = execution(inFlightRunId);
+        const inFlightCheckpoint = {
+          ...(previousRun().runnerProfileJson.sessionCheckpoint as Record<string, unknown>),
+          sessionId: "provider-thread-v21",
+          providerSessionId: "provider-thread-v21",
+          identity: { companyId, agentId, issueId, runId: inFlightRunId, sessionId: normalizedSessionId },
+          activeTurnId: "turn-v21-active",
+          pendingRuntimeRequests: [],
+        };
+        await db.insert(heartbeatRuns).values({
+          id: inFlightRunId,
+          companyId,
+          agentId,
+          status: "running",
+          runtimeMode: "native",
+          nativeIssueId: issueId,
+          nativeSessionId: normalizedSessionId,
+          runnerInstanceId: randomUUID(),
+          createdAt: new Date(Date.UTC(2026, 11, 16, 12, 0, 0)),
+          runnerProfileJson: {
+            nativeExecutionInput: inFlightExecution,
+            nativeToolContractFingerprint: deployedV21Fingerprint,
+            sessionCheckpoint: inFlightCheckpoint,
+          },
+        });
+        await db.update(issues).set({ executionRunId: inFlightRunId }).where(eq(issues.id, issueId));
+
+        // Pre-deploy v21 executes run_paperclip_script and commits a task + encrypted receipt.
+        const v21Authority = new PaperclipRunnerToolAuthority(db, {
+          companyId,
+          agentId,
+          issueId,
+          runId: inFlightRunId,
+          codeModeEnabled: true,
+        });
+        const scriptArgs = {
+          idempotencyKey: "v21-in-flight-cutover-key",
+          code: `
+            const child = await paperclip.create_task({
+              title: "Created before v22 restart",
+              idempotencyKey: "v21-child-task-1",
+            });
+            return { childTitle: child.title ?? "Created before v22 restart" };
+          `,
+        };
+        const firstResult = await v21Authority.execute({
+          tool: "run_paperclip_script",
+          callId: "v21-call-1",
+          arguments: scriptArgs,
+        });
+        expect(firstResult).toMatchObject({ result: { childTitle: "Created before v22 restart" } });
+        expect(await db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(2);
+
+        // Server restarts onto v22 (enableCodeMode defaults to false). Recovery preserves
+        // the saved v21 session descriptor and replays completed scriptToolReceipts without repeating work.
+        const [savedInFlight] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, inFlightRunId));
+        const profile = savedInFlight!.runnerProfileJson as Record<string, unknown>;
+        expect(profile.nativeToolContractFingerprint).toBe(deployedV21Fingerprint);
+        expect(() =>
+          nativeControllerMigrationDescriptor(inFlightExecution, profile.nativeToolContractFingerprint),
+        ).not.toThrow();
+
+        const restartedAuthority = new PaperclipRunnerToolAuthority(db, {
+          companyId,
+          agentId,
+          issueId,
+          runId: inFlightRunId,
+          codeModeEnabled: false,
+        });
+        await expect(
+          recoverToolCallback({
+            runId: inFlightRunId,
+            call: { tool: "run_paperclip_script", callId: "restarted-retry-call", arguments: scriptArgs },
+            admission: "earlier_controller",
+            recover: () =>
+              restartedAuthority.recover({
+                tool: "run_paperclip_script",
+                callId: "restarted-retry-call",
+                arguments: scriptArgs,
+              }),
+          }),
+        ).resolves.toEqual({ result: firstResult });
+        expect(await db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(2);
+
+        // Once the upgraded run completes cleanly, the next follow-up turn rotates to v22.
+        await db
+          .update(heartbeatRuns)
+          .set({ status: "succeeded", finishedAt: new Date(Date.UTC(2026, 11, 16, 12, 1, 0)) })
+          .where(eq(heartbeatRuns.id, inFlightRunId));
+        await db.insert(heartbeatRuns).values({
+          id: followUpId,
+          companyId,
+          agentId,
+          status: "running",
+          runtimeMode: "native",
+          nativeIssueId: issueId,
+          nativeSessionId: normalizedSessionId,
+          createdAt: new Date(Date.UTC(2026, 11, 16, 12, 2, 0)),
+          runnerProfileJson: {},
+        });
+        const selected = await findNativeSessionResumeRun(db, {
+          companyId,
+          agentId,
+          issueId,
+          normalizedSessionId,
+          currentRunId: followUpId,
+          beforeCreatedAt: new Date(Date.UTC(2026, 11, 16, 12, 2, 0)),
+        });
+        expect(selected?.id).toBe(inFlightRunId);
+        const nextTurn = buildNativeExecutionWithCheckpoint({
+          previousRun: selected,
+          normalizedSessionId,
+          codeModeEnabled: false,
+          buildExecution: ({ normalizedSessionId: nextSessionId }) => {
+            const nextExecution = execution(followUpId);
+            return { ...nextExecution, session: { ...nextExecution.session, normalizedSessionId: nextSessionId } };
+          },
+        });
+        expect(nextTurn.checkpoint).toBeNull();
+        expect(nextTurn.normalizedSessionId).not.toBe(normalizedSessionId);
+      } finally {
+        vi.unstubAllEnvs();
+        await database.cleanup();
+      }
+    }, 60_000);
   },
 );
 
 describe("rebindNativeSessionCheckpoint", () => {
+  it("preserves legacy v21 Codex contract compatibility only when the target run already locked v21 for that target", () => {
+    expect(legacyV21CodexToolContractFingerprintForTarget("local")).toBe(
+      LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
+    );
+    expect(LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT).toBe(
+      "sha256:e9b5326c52c9c6831a39ee164858918e27cf6f66eb7766e3c4fa454f271c8445",
+    );
+    expect(LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT).toBe(
+      legacyV21CodexToolContractFingerprintForTarget("remote"),
+    );
+    expect(LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT).not.toBe(
+      LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
+    );
+
+    const priorRemoteV21 = previousRun({
+      nativeToolContractFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+    });
+    const current = execution(currentRunId);
+    expect(
+      rebindNativeSessionCheckpoint({
+        previousRun: priorRemoteV21,
+        currentExecution: current,
+        executionTargetKind: "remote",
+        codeModeEnabled: false,
+        lockedCurrentToolContractFingerprint: LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      }),
+    ).not.toBeNull();
+    // Unlocked or v22 current runs must continue rotating legacy v21 sources.
+    expect(
+      rebindNativeSessionCheckpoint({
+        previousRun: priorRemoteV21,
+        currentExecution: current,
+        executionTargetKind: "remote",
+        codeModeEnabled: false,
+      }),
+    ).toBeNull();
+    // Target mismatch (local fingerprint locked against remote source) fails closed.
+    expect(
+      rebindNativeSessionCheckpoint({
+        previousRun: priorRemoteV21,
+        currentExecution: current,
+        executionTargetKind: "remote",
+        codeModeEnabled: false,
+        lockedCurrentToolContractFingerprint: LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
+      }),
+    ).toBeNull();
+
+    // Locked v22 runs retain their admitted v22 contract across mid-run enableCodeMode toggles,
+    // while unrecognized or foreign-provider fingerprints are rejected.
+    const remoteV22True = nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: true });
+    const remoteV22False = nativeToolContractFingerprintForTarget("remote", "codex", { codeModeEnabled: false });
+    const remoteOpenCodeTrue = nativeToolContractFingerprintForTarget("remote", "opencode", { codeModeEnabled: true });
+    expect(
+      rebindNativeSessionCheckpoint({
+        previousRun: previousRun({ nativeToolContractFingerprint: remoteV22True }),
+        currentExecution: current,
+        executionTargetKind: "remote",
+        codeModeEnabled: false,
+        lockedCurrentToolContractFingerprint: remoteV22True,
+      }),
+    ).not.toBeNull();
+    expect(
+      rebindNativeSessionCheckpoint({
+        previousRun: previousRun({ nativeToolContractFingerprint: remoteV22False }),
+        currentExecution: current,
+        executionTargetKind: "remote",
+        codeModeEnabled: true,
+        lockedCurrentToolContractFingerprint: remoteV22False,
+      }),
+    ).not.toBeNull();
+    expect(
+      resolveValidLockedToolContractFingerprint({
+        executionTargetKind: "remote",
+        providerKind: "codex",
+        lockedFingerprint: remoteOpenCodeTrue,
+      }),
+    ).toBeUndefined();
+    expect(
+      resolveValidLockedToolContractFingerprint({
+        executionTargetKind: "remote",
+        providerKind: "codex",
+        lockedFingerprint: "sha256:" + "0".repeat(64),
+      }),
+    ).toBeUndefined();
+  });
+
   it("rotates a carried session id when no checkpoint source exists", () => {
     const calls: boolean[] = [];
     const result = buildNativeExecutionWithCheckpoint({
@@ -2080,6 +3023,18 @@ describe("rebindNativeSessionCheckpoint", () => {
       retainedFingerprint:
         "sha256:c46f05862e87525db392ebf3157d50c424d6e7010e5640680d0ec5075723d7f5",
     },
+    {
+      contract: "sandboxed run_paperclip_script tool",
+      // Deployed v20 threads did not declare run_paperclip_script.
+      retainedFingerprint:
+        "sha256:1ab8753aa806daf932b5058ee79046f024966566c5253f97bc9e31f11abae160",
+    },
+    {
+      contract: "Code Mode experimental enableCodeMode gate",
+      // Deployed v21 threads unconditionally advertised run_paperclip_script.
+      retainedFingerprint:
+        "sha256:e9b5326c52c9c6831a39ee164858918e27cf6f66eb7766e3c4fa454f271c8445",
+    },
   ])(
     "refreshes retained $contract without changing the Paperclip task or prior history",
     ({ contract, retainedFingerprint }) => {
@@ -2161,9 +3116,25 @@ describe("rebindNativeSessionCheckpoint", () => {
   it.each([
     ["codex", "sha256:07b116cd7f04b0c9a53b87818a910be32682d5df6181c2019cb1ba8e0077be99"],
     ["opencode", "sha256:310dd0367d7157669e9fbf4c41698372a9977ef94183330317167fe07a8987cb"],
-  ] as const)("keeps a remote %s checkpoint that already relayed its assigned gateway", (providerKind, retainedFingerprint) => {
-    expect(nativeToolContractFingerprintForTarget("remote", providerKind)).toBe(retainedFingerprint);
+  ] as const)("refreshes a remote %s checkpoint saved before full-context paging", (providerKind, retainedFingerprint) => {
+    expect(nativeToolContractFingerprintForTarget("remote", providerKind)).not.toBe(retainedFingerprint);
     expect(nativeToolContractFingerprintForTarget("local", providerKind)).not.toBe(retainedFingerprint);
+    const prior = previousRun({ nativeToolContractFingerprint: retainedFingerprint });
+    const saved = structuredClone(prior);
+    const calls: boolean[] = [];
+    const result = buildNativeExecutionWithCheckpoint({ previousRun: prior, normalizedSessionId,
+      executionTargetKind: "remote", toolRefreshOnResume: false,
+      buildExecution: options => {
+        calls.push(options.resumedSession);
+        const current = execution(currentRunId);
+        return { ...current, session: { ...current.session, normalizedSessionId: options.normalizedSessionId },
+          task: { ...current.task, prompt: options.resumedSession ? "Retained context" : "Fresh context with paged tools" } };
+      },
+    });
+    expect(calls).toEqual([true, false]);
+    expect(result.checkpoint).toBeNull();
+    expect(result.execution.task.prompt).toBe("Fresh context with paged tools");
+    expect(prior).toEqual(saved);
   });
 
   it("binds the provider tool catalog to the local or remote execution target", () => {
@@ -2196,6 +3167,50 @@ describe("rebindNativeSessionCheckpoint", () => {
         executionTargetKind: "remote",
       }),
     ).toBeNull();
+  });
+
+  it("rotates checkpoints when enableCodeMode toggles in either direction", () => {
+    for (const [prevEnabled, nextEnabled] of [
+      [false, true],
+      [true, false],
+    ] as const) {
+      const priorFingerprint = nativeToolContractFingerprintForTarget("local", "codex", {
+        codeModeEnabled: prevEnabled,
+      });
+      const currentFingerprint = nativeToolContractFingerprintForTarget("local", "codex", {
+        codeModeEnabled: nextEnabled,
+      });
+      expect(currentFingerprint).not.toBe(priorFingerprint);
+      const prior = previousRun({ nativeToolContractFingerprint: priorFingerprint });
+      const modes: boolean[] = [];
+      const rotated = buildNativeExecutionWithCheckpoint({
+        previousRun: prior,
+        normalizedSessionId,
+        codeModeEnabled: nextEnabled,
+        buildExecution: (options) => {
+          modes.push(options.resumedSession);
+          const current = execution(currentRunId);
+          return {
+            ...current,
+            session: { ...current.session, normalizedSessionId: options.normalizedSessionId },
+          };
+        },
+      });
+      expect(modes).toEqual([true, false]);
+      expect(rotated.checkpoint).toBeNull();
+      expect(rotated.normalizedSessionId).not.toBe(normalizedSessionId);
+    }
+
+    const enabledFingerprint = nativeToolContractFingerprintForTarget("local", "codex", {
+      codeModeEnabled: true,
+    });
+    expect(
+      rebindNativeSessionCheckpoint({
+        previousRun: previousRun({ nativeToolContractFingerprint: enabledFingerprint }),
+        currentExecution: execution(currentRunId),
+        codeModeEnabled: true,
+      }),
+    ).not.toBeNull();
   });
 
 

@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { agents, heartbeatRuns, projects } from "@paperclipai/db";
 import {
   LOW_TRUST_REVIEW_PRESET,
+  type SchemaBlock,
   type SourceTrustMetadata,
 } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
@@ -28,6 +29,55 @@ export type SourceTrustIssueContext = {
 
 export function isLowTrustQuarantined(sourceTrust: SourceTrustMetadata | null | undefined): boolean {
   return sourceTrust?.preset === LOW_TRUST_REVIEW_PRESET && sourceTrust.disposition === "quarantined";
+}
+
+export type MaterializableSchemaBlockCandidate = {
+  block: SchemaBlock;
+  sourceTrust?: SourceTrustMetadata | null;
+  authoredInCurrentRequest?: boolean;
+};
+
+/**
+ * Decides whether a schema block candidate may satisfy a completion gate (`readable`)
+ * and whether it may be materialized onto higher-trust `issues.schemaBlocks` (`materializable`).
+ */
+export function evaluateSchemaBlockCandidateTrust(input: {
+  sourceTrust?: SourceTrustMetadata | null;
+  authoredInCurrentRequest?: boolean;
+  actorSourceTrust?: SourceTrustMetadata | null;
+}): { readable: boolean; materializable: boolean } {
+  if (isLowTrustQuarantined(input.actorSourceTrust)) {
+    return { readable: true, materializable: false };
+  }
+  if (input.authoredInCurrentRequest) {
+    return { readable: true, materializable: true };
+  }
+  const candidateTrusted = !isLowTrustQuarantined(input.sourceTrust);
+  return { readable: candidateTrusted, materializable: candidateTrusted };
+}
+
+export function selectMaterializableResultBlock<
+  T extends {
+    sourceTrust?: SourceTrustMetadata | null;
+    authoredInCurrentRequest?: boolean;
+  },
+>(
+  candidates: readonly T[],
+  options: { actorSourceTrust?: SourceTrustMetadata | null },
+): { selected: T | null; materializable: T | null } {
+  for (const candidate of candidates) {
+    const trust = evaluateSchemaBlockCandidateTrust({
+      sourceTrust: candidate.sourceTrust,
+      authoredInCurrentRequest: candidate.authoredInCurrentRequest,
+      actorSourceTrust: options.actorSourceTrust,
+    });
+    if (!trust.readable) continue;
+    return {
+      selected: candidate,
+      materializable: trust.materializable ? candidate : null,
+    };
+  }
+  return { selected: null, materializable: null };
 }
 
 export function redactQuarantinedBodyForHigherTrust<T extends { body?: string | null; sourceTrust?: SourceTrustMetadata | null }>(
@@ -94,12 +144,19 @@ export function buildPromotedSourceTrust(input: {
   };
 }
 
-export async function resolveActorSourceTrustForIssue(input: {
+export type ActorSourceTrustResolution =
+  | { kind: "standard"; sourceTrust: null }
+  | { kind: "low_trust_review"; sourceTrust: SourceTrustMetadata }
+  | { kind: "unverified_run"; sourceTrust: SourceTrustMetadata };
+
+export async function resolveActorSourceTrustStateForIssue(input: {
   db: Db;
   issue: SourceTrustIssueContext;
   actor: SourceTrustActor;
-}): Promise<SourceTrustMetadata | null> {
-  if (input.actor.actorType !== "agent" || !input.actor.agentId) return null;
+}): Promise<ActorSourceTrustResolution> {
+  if (input.actor.actorType !== "agent" || !input.actor.agentId) {
+    return { kind: "standard", sourceTrust: null };
+  }
 
   const [agent, project, run] = await Promise.all([
     input.db
@@ -134,12 +191,16 @@ export async function resolveActorSourceTrustForIssue(input: {
   ]);
 
   if (input.actor.runId && (!run || run.agentId !== input.actor.agentId)) {
-    // Fail closed: an unknown or mismatched run cannot prove higher trust, so tag the write as quarantined.
-    return buildLowTrustSourceTrust({
-      issueId: input.issue.id,
-      runId: input.actor.runId,
-      agentId: input.actor.agentId,
-    });
+    // Fail closed on writes: an unknown or mismatched run cannot prove higher trust, so tag the write as quarantined.
+    // Callers on read paths use `kind` via `isPositivelyLowTrustReaderForIssue` so unverifiable runs also fail closed.
+    return {
+      kind: "unverified_run",
+      sourceTrust: buildLowTrustSourceTrust({
+        issueId: input.issue.id,
+        runId: input.actor.runId,
+        agentId: input.actor.agentId,
+      }),
+    };
   }
 
   const runContext = readObject(run?.contextSnapshot);
@@ -164,10 +225,33 @@ export async function resolveActorSourceTrustForIssue(input: {
   if (resolution.kind === "denied") {
     throw forbidden(resolution.detail);
   }
-  if (resolution.kind !== "low_trust_review") return null;
-  return buildLowTrustSourceTrust({
-    issueId: input.issue.id,
-    runId: input.actor.runId,
-    agentId: input.actor.agentId,
-  });
+  if (resolution.kind !== "low_trust_review") {
+    return { kind: "standard", sourceTrust: null };
+  }
+  return {
+    kind: "low_trust_review",
+    sourceTrust: buildLowTrustSourceTrust({
+      issueId: input.issue.id,
+      runId: input.actor.runId,
+      agentId: input.actor.agentId,
+    }),
+  };
+}
+
+export async function resolveActorSourceTrustForIssue(input: {
+  db: Db;
+  issue: SourceTrustIssueContext;
+  actor: SourceTrustActor;
+}): Promise<SourceTrustMetadata | null> {
+  const resolved = await resolveActorSourceTrustStateForIssue(input);
+  return resolved.sourceTrust;
+}
+
+export async function isPositivelyLowTrustReaderForIssue(input: {
+  db: Db;
+  issue: SourceTrustIssueContext;
+  actor: SourceTrustActor;
+}): Promise<boolean> {
+  const resolved = await resolveActorSourceTrustStateForIssue(input);
+  return resolved.kind === "low_trust_review";
 }

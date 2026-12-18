@@ -6,7 +6,8 @@ import { AiConnectionSelect } from "./AiConnectionSelect";
 import { replayLeaks } from "@/lib/analytics/replay-recording.test-utils";
 import type { ComponentProps } from "react";
 
-vi.mock("@/pages/apps/AppLogo", () => ({ AppLogo: () => null }));
+const appLogoMock = vi.fn((_props: Record<string, unknown>) => null);
+vi.mock("@/pages/apps/AppLogo", () => ({ AppLogo: (props: Record<string, unknown>) => appLogoMock(props) }));
 
 let root: Root;
 let container: HTMLDivElement;
@@ -62,6 +63,29 @@ it.each(["anthropic", "openai", "google", "openrouter"] as const)("offers %s API
   expect(options.some(option => option.textContent?.includes("Supported API account"))).toBe(true);
 });
 
+it.each(["anthropic", "openai", "google", "xai", "openrouter"] as const)("offers %s API accounts for OpenCode before a model is chosen", async provider => {
+  const options = await openConnections({ adapterType: "opencode_local", connections: [{
+    id: "key", grantId: "grant", companyId: "company", provider, method: "api_key",
+    name: "Supported OpenCode API account", ownership: "shared", status: "connected",
+  }] });
+  expect(options.some(option => option.textContent?.includes("Supported OpenCode API account"))).toBe(true);
+});
+
+it("offers Antigravity API keys for Google OpenCode models and rejects Antigravity subscriptions", async () => {
+  const connections = [
+    { id: "google-key", grantId: "grant-key", companyId: "company", provider: "google" as const, method: "api_key" as const,
+      name: "Antigravity API key", ownership: "shared" as const, status: "connected" as const },
+    { id: "google-sub", grantId: "grant-sub", companyId: "company", provider: "google" as const, method: "subscription" as const,
+      name: "Antigravity OAuth", ownership: "shared" as const, status: "connected" as const },
+  ];
+  const googleOptions = await openConnections({ adapterType: "opencode_local", model: "google/gemini-2.5-flash", connections });
+  expect(googleOptions.some(option => option.textContent?.includes("Antigravity API key"))).toBe(true);
+  expect(googleOptions.some(option => option.textContent?.includes("Antigravity OAuth"))).toBe(false);
+
+  const openaiOptions = await openConnections({ adapterType: "opencode_local", model: "openai/gpt-5", connections });
+  expect(openaiOptions.some(option => option.textContent?.includes("Antigravity API key"))).toBe(false);
+});
+
 it("uses the actual default account's sign-in method for harness compatibility", async () => {
   const options = await openConnections({ adapterType: "gemini_local", requirement: { companyId: "company", provider: "google" }, connections: [{
     id: "google", grantId: "grant", companyId: "company", provider: "google", method: "subscription",
@@ -102,4 +126,101 @@ it("masks the selected connection in the trigger and the account labels in the o
   expect(replayLeaks("ivo.castellan@example.test", document.body)).toEqual({ rendered: true, recorded: false });
   expect(replayLeaks("wren.halloway@example.test", document.body)).toEqual({ rendered: true, recorded: false });
   expect(replayLeaks("Connect an account", document.body)).toEqual({ rendered: true, recorded: false });
+});
+
+it("passes plugin provider logoUrl and darkLogoUrl to AppLogo for plugin-backed connections", async () => {
+  appLogoMock.mockClear();
+  const pluginKey = "fixture.managed-ai";
+  const connections = [{
+    id: "plugin-conn",
+    grantId: "plugin-grant",
+    companyId: "company",
+    provider: "openai" as const,
+    method: "api_key" as const,
+    name: "Company Managed AI",
+    ownership: "shared" as const,
+    status: "connected" as const,
+    routing: {
+      kind: "plugin" as const,
+      pluginKey,
+      protocol: "chat" as const,
+      auth: "bearer" as const,
+      harnesses: ["opencode_local" as const],
+      models: [{ id: "default", label: "Default" }],
+    },
+  }];
+  const pluginProviders = [{
+    pluginKey,
+    slug: "ai-provider-fixture",
+    name: "Managed AI",
+    description: "Managed AI models",
+    protocol: "chat" as const,
+    logoUrl: "/brands/apps/paperclip.svg",
+    darkLogoUrl: "/brands/apps/paperclip-dark.svg",
+    harnesses: ["opencode_local" as const],
+    available: true,
+    models: [{ id: "default", label: "Default" }],
+  }];
+  await openConnections({
+    adapterType: "opencode_local",
+    connections,
+    pluginProviders,
+    value: {
+      provider: "openai",
+      method: "api_key",
+      mode: "shared",
+      connectionId: "plugin-conn",
+      grantId: "plugin-grant",
+    },
+  });
+  expect(appLogoMock).toHaveBeenCalledWith(expect.objectContaining({
+    name: "Managed AI",
+    logoUrl: "/brands/apps/paperclip.svg",
+    darkLogoUrl: "/brands/apps/paperclip-dark.svg",
+  }));
+});
+
+it("hides managed-harness connections with hideFromPlugins from manual connection selection", async () => {
+  const pluginKey = "fixture.hidden-managed-ai";
+  const connections = [{
+    id: "hidden-plugin-conn",
+    grantId: "hidden-plugin-grant",
+    companyId: "company",
+    provider: "openai" as const,
+    method: "api_key" as const,
+    name: "Managed AI",
+    ownership: "shared" as const,
+    status: "connected" as const,
+    routing: {
+      kind: "plugin" as const,
+      pluginKey,
+      protocol: "chat" as const,
+      auth: "bearer" as const,
+      harnesses: ["opencode_local" as const],
+      models: [{ id: "default", label: "Default" }],
+    },
+  }];
+  const pluginProviders = [{
+    pluginKey,
+    slug: "ai-provider-hidden",
+    name: "Managed AI",
+    description: "Managed AI models",
+    protocol: "chat" as const,
+    harnesses: ["opencode_local" as const],
+    managedHarness: {
+      baseHarness: "opencode_local" as const,
+      label: "Managed AI",
+      hideFromPlugins: true,
+      hideModelSelector: true,
+      autoEnable: true,
+    },
+    available: true,
+    models: [{ id: "default", label: "Default" }],
+  }];
+  const options = await openConnections({
+    adapterType: "opencode_local",
+    connections,
+    pluginProviders,
+  });
+  expect(options.some((option) => option.textContent?.includes("Managed AI"))).toBe(false);
 });

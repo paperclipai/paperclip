@@ -47,6 +47,8 @@ export {
   inspectStagedRunAttachment,
   inspectRetainedRunInstructions,
   inspectStagedRunAttachmentHeader,
+  inspectReconcilableSuspendReceiptState,
+  type ReconcilableSuspendReceipt,
   type StagedRunAttachment,
   type DurablePrpControlPlaneOptions,
   type DurablePrpCheckpoint,
@@ -72,6 +74,7 @@ export {
   interruptedToolCallbackOutcome,
   recoverToolCallback,
   toolCallbackOwnedByThisProcess,
+  toolCallbackRunningInThisProcess,
 } from "./control-plane/orphaned-tool-callback.js";
 export type { DurableRecoveryIdentity } from "./control-plane/prp-transport-types.js";
 export * from "./drivers/codex/app-server-transport.js";
@@ -109,6 +112,7 @@ export {
   revertUnattachedRelaunchRotation,
   probeNativeRunnerEnvironment,
   NativeEnvironmentProbeCleanupError,
+  NativeEnvironmentProbeInterruptedError,
   runnerCodexDynamicToolsFit,
   defaultCapabilityRunnerdBinary,
   defaultCapabilityRunnerdBinaryAsync,
@@ -162,3 +166,9 @@ export { archiveCursorCloudSessionCheckpoint } from "./drivers/cursor-cloud/chec
 export { readProviderFailure, type ProviderFailure } from "./contracts/provider-failure.generated.js";
 export { providerFailureFromError } from "./drivers/provider-failure.js";
 export { SAFE_ERROR_CAUSE_PATTERN, safeErrorCauseCode } from "./control-plane/safe-error-cause.js";
+export {
+  isNativeRunnerCheckpointOwnershipLossCode,
+  nativeRunnerCheckpointError,
+  type NativeRunnerCheckpointErrorCode,
+} from "./control-plane/checkpoint-errors.js";
+export { materializeNativeRuntimeSkills } from "./drivers/runtime-context-materializer.js";

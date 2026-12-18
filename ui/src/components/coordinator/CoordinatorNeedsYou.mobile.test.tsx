@@ -232,6 +232,13 @@ describe("CoordinatorNeedsYou mobile review sheet", () => {
 
     await renderInbox();
 
+    const ownership = container.querySelector("[data-attention-context]");
+    const action = container.querySelector("[data-attention-type-label]");
+    expect(ownership?.querySelector("[data-attention-audience]")?.textContent).toBe("For you");
+    expect(ownership?.firstElementChild?.textContent).toBe("For you");
+    expect(ownership && action && (ownership.compareDocumentPosition(action) & Node.DOCUMENT_POSITION_FOLLOWING)).toBeTruthy();
+    expect(ownership?.querySelector("[data-attention-close-menu]")?.classList.contains("size-11")).toBe(true);
+
     const openArtifactButton = container.querySelector<HTMLButtonElement>('button[aria-label="Open Plan"]');
     expect(openArtifactButton).not.toBeNull();
 

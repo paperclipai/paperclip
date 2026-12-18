@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
 import { useEffect, useMemo, useState } from "react";
 import { Link, Navigate, useLocation, useNavigate, useParams } from "@/lib/router";
@@ -53,6 +54,7 @@ import {
 import { useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { safeExternalHttpUrl } from "@/lib/safe-url";
+import { useRecordRoutineRunInRecents } from "@/hooks/useRecordRoutineRunInRecents";
 
 type WorkspaceFormState = {
   name: string;
@@ -445,7 +447,7 @@ export function RuntimeProvisionStatusValue({
   if (status.kind === "deferred") {
     return (
       <div className="flex flex-col gap-1">
-        <StatusPill className="border-amber-500/40 text-amber-600 dark:text-amber-400">Deferred</StatusPill>
+        <StatusPill className={uiStyle("border-amber-500/40 text-amber-600 dark:text-amber-400", "border-warning/30 text-warning")}>Deferred</StatusPill>
         <span className="text-xs text-muted-foreground">
           Runs once before the first runtime-service start.
         </span>
@@ -462,7 +464,7 @@ export function RuntimeProvisionStatusValue({
   }
   if (status.kind === "provisioned") {
     return (
-      <StatusPill className="border-emerald-500/40 text-emerald-600 dark:text-emerald-400">
+      <StatusPill className={uiStyle("border-emerald-500/40 text-emerald-600 dark:text-emerald-400", "border-success/30 text-success")}>
         Provisioned{status.at ? ` · ${formatDateTime(status.at)}` : ""}
       </StatusPill>
     );
@@ -666,6 +668,7 @@ function ExecutionWorkspaceRoutinesList({
     [routinesQuery.data],
   );
 
+  const recordRoutineRunInRecents = useRecordRoutineRunInRecents();
   const runRoutine = useMutation({
     mutationFn: ({ id, data }: { id: string; data?: RoutineRunDialogSubmitData }) => routinesApi.run(id, {
       ...(data?.variables && Object.keys(data.variables).length > 0 ? { variables: data.variables } : {}),
@@ -682,7 +685,8 @@ function ExecutionWorkspaceRoutinesList({
     onMutate: ({ id }) => {
       setRunningRoutineId(id);
     },
-    onSuccess: async (_, { id }) => {
+    onSuccess: async (run, { id }) => {
+      recordRoutineRunInRecents(run);
       setRunDialogRoutine(null);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["routines", workspace.companyId] }),

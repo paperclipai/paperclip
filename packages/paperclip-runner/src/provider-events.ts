@@ -487,11 +487,15 @@ function withBoundedAcpMeta<T extends AcpRuntimeEventShape>(event: T): T {
  * title as the literal `tool call`, so consumers must restore lifecycle
  * identity before translating the event into a durable protocol record.
  */
-/** Grok omits message IDs. A tool boundary ends its preceding output segment.
- * Thoughts never become output and tool progress cannot fragment output chunks.
- * Create one normalizer per turn; native IDs, when present, remain authoritative.
+/** ACPX harnesses such as Grok and Antigravity omit message IDs on streamed
+ * output chunks. A tool boundary ends the preceding output segment so pre-tool
+ * commentary stays distinct from the post-tool answer. Thoughts never become
+ * output and tool progress cannot fragment output chunks. Create one normalizer
+ * per turn; native IDs, when present, remain authoritative.
  */
-export function createGrokMessageNormalizer<T extends AcpRuntimeEventShape>(): (event: T) => T {
+export function createAcpxToolBoundaryMessageNormalizer<T extends AcpRuntimeEventShape>(
+  prefix: string,
+): (event: T) => T {
   let segment = 0;
   let hasOutput = false;
   let boundary = false;
@@ -500,8 +504,12 @@ export function createGrokMessageNormalizer<T extends AcpRuntimeEventShape>(): (
     if (event.type !== "text_delta" || event.stream === "thought" || event.tag === "agent_thought_chunk") return event;
     if (boundary) { segment += 1; boundary = false; }
     hasOutput = true;
-    return { ...event, messageId: event.messageId || `grok-output-${segment}` };
+    return { ...event, messageId: event.messageId || `${prefix}-output-${segment}` };
   };
+}
+
+export function createGrokMessageNormalizer<T extends AcpRuntimeEventShape>(): (event: T) => T {
+  return createAcpxToolBoundaryMessageNormalizer<T>("grok");
 }
 
 export function createAcpxToolEventNormalizer<
@@ -935,6 +943,212 @@ function researchSources(
   });
 }
 
+function codexDelegationStatus(
+  raw: string,
+  fallback: "running" | "waiting" | "completed" | "failed" | "interrupted" | "closed",
+): "running" | "waiting" | "completed" | "failed" | "interrupted" | "closed" {
+  switch (raw) {
+    case "completed":
+    case "done":
+    case "succeeded":
+      return "completed";
+    case "failed":
+    case "error":
+      return "failed";
+    case "cancelled":
+    case "interrupted":
+      return "interrupted";
+    case "closed":
+      return "closed";
+    case "waiting":
+      return "waiting";
+    case "inProgress":
+    case "in_progress":
+    case "running":
+    case "pending":
+    case "started":
+      return "running";
+    default:
+      return fallback;
+  }
+}
+
+function codexAgentPathSummary(agentPath: string): {
+  role: string | null;
+  summary: string | null;
+} {
+  const cleaned = agentPath
+    .trim()
+    .replace(/^\/root\//, "")
+    .replace(/^\/+/, "")
+    .replace(/\/+$/, "");
+  if (!cleaned) return { role: null, summary: null };
+  const segments = cleaned.split("/").filter(Boolean);
+  const last = segments.at(-1) ?? cleaned;
+  return {
+    role: last.slice(0, 160) || null,
+    summary: cleaned.slice(0, 4000) || null,
+  };
+}
+
+function codexCollabFallbackChildStatus(
+  action: "spawn" | "message" | "resume" | "wait" | "close",
+  callStatus: "running" | "waiting" | "completed" | "failed" | "interrupted" | "closed",
+  completed: boolean,
+): "running" | "waiting" | "completed" | "failed" | "interrupted" | "closed" {
+  if (callStatus === "failed" || callStatus === "interrupted") return callStatus;
+  if (action === "close") return completed ? "closed" : "running";
+  if (action === "wait") return completed ? "running" : "waiting";
+  return "running";
+}
+
+function codexDelegationEventType(
+  action: "spawn" | "message" | "resume" | "wait" | "close",
+  status: "running" | "waiting" | "completed" | "failed" | "interrupted" | "closed",
+): "delegation.started" | "delegation.updated" | "delegation.completed" {
+  if (status === "running") {
+    return action === "spawn" ? "delegation.started" : "delegation.updated";
+  }
+  if (status === "waiting") return "delegation.updated";
+  return "delegation.completed";
+}
+
+function codexDelegationEvents(
+  item: Record<string, unknown>,
+  itemId: string,
+  completed: boolean,
+): CanonicalProviderEvent[] {
+  if (text(item.type) === "subAgentActivity") {
+    const agentThreadId = text(item.agentThreadId);
+    const delegationId = safeId(agentThreadId, itemId);
+    const childStatus = codexDelegationStatus(
+      text(item.kind),
+      completed ? "completed" : "running",
+    );
+    const eventType = codexDelegationEventType("spawn", childStatus);
+    const { role, summary: pathSummary } = codexAgentPathSummary(text(item.agentPath));
+    const promptText = text(item.prompt).slice(0, 4000) || null;
+    const summary =
+      (text(item.summary) || pathSummary || promptText || role)?.slice(0, 4000) ?? null;
+    const model = text(item.model).slice(0, 240) || null;
+    const activitySummary =
+      text(item.activitySummary, text(item.message)).slice(0, 4000) || null;
+    const resultText = text(item.result).slice(0, 4000) || null;
+    const children = agentThreadId
+      ? [
+          {
+            childId: delegationId,
+            role,
+            model,
+            status: childStatus,
+            summary,
+            activitySummary,
+            ...(promptText ? { prompt: promptText } : {}),
+            ...(resultText ? { result: resultText } : {}),
+          },
+        ]
+      : [];
+    return [
+      {
+        eventType,
+        payload: {
+          schema: "paperclip.delegation.v1",
+          delegationId,
+          action: "spawn",
+          status: childStatus,
+          children,
+        },
+        itemId: delegationId,
+      },
+    ];
+  }
+
+  const tool = text(item.tool, "spawnAgent");
+  const action: "spawn" | "message" | "resume" | "wait" | "close" =
+    tool === "sendInput"
+      ? "message"
+      : tool === "resumeAgent"
+        ? "resume"
+        : tool === "closeAgent"
+          ? "close"
+          : tool === "wait"
+            ? "wait"
+            : "spawn";
+  const callStatus = codexDelegationStatus(
+    text(item.status),
+    completed ? "completed" : "running",
+  );
+  const fallbackChildStatus = codexCollabFallbackChildStatus(
+    action,
+    callStatus,
+    completed,
+  );
+  const itemPrompt = text(item.prompt).slice(0, 4000) || null;
+  const itemModel = text(item.model).slice(0, 240) || null;
+  const agentsStates = record(item.agentsStates);
+  const childIds: string[] = [];
+  const seen = new Set<string>();
+  const pushChildId = (value: unknown) => {
+    if (typeof value !== "string") return;
+    const trimmed = value.trim();
+    if (!trimmed || seen.has(trimmed) || childIds.length >= 64) return;
+    seen.add(trimmed);
+    childIds.push(trimmed);
+  };
+  if (Array.isArray(item.receiverThreadIds)) {
+    for (const id of item.receiverThreadIds) pushChildId(id);
+  }
+  for (const id of Object.keys(agentsStates)) pushChildId(id);
+
+  if (childIds.length === 0) {
+    return [
+      {
+        eventType: completed ? "delegation.completed" : "delegation.started",
+        payload: {
+          schema: "paperclip.delegation.v1",
+          delegationId: itemId,
+          action,
+          status: callStatus,
+          children: [],
+        },
+        itemId,
+      },
+    ];
+  }
+
+  return childIds.map((rawId) => {
+    const state = record(agentsStates[rawId]);
+    const childId = safeId(rawId, "codex-child");
+    const childStatus = codexDelegationStatus(
+      text(state.status),
+      fallbackChildStatus,
+    );
+    const resultText = text(state.result).slice(0, 4000) || null;
+    const child = {
+      childId,
+      role: text(state.role, text(state.nickname)).slice(0, 160) || null,
+      model: text(state.model, itemModel ?? "").slice(0, 240) || null,
+      status: childStatus,
+      summary: text(state.summary, itemPrompt ?? "").slice(0, 4000) || null,
+      activitySummary:
+        text(state.activitySummary, text(state.message)).slice(0, 4000) || null,
+      ...(itemPrompt ? { prompt: itemPrompt } : {}),
+      ...(resultText ? { result: resultText } : {}),
+    };
+    return {
+      eventType: codexDelegationEventType(action, childStatus),
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: childId,
+        action,
+        status: childStatus,
+        children: [child],
+      },
+      itemId: childId,
+    };
+  });
+}
+
 /** Maps qualified Codex app-server notifications to bounded canonical PRP events. */
 export function canonicalProviderEventsFromCodex(
   method: string,
@@ -1136,23 +1350,7 @@ export function canonicalProviderEventsFromCodex(
     (method === "item/started" || completed) &&
     (type === "collabAgentToolCall" || type === "subAgentActivity")
   ) {
-    return [
-      {
-        eventType: completed ? "delegation.completed" : "delegation.started",
-        payload: {
-          schema: "paperclip.delegation.v1",
-          delegationId: itemId,
-          action: text(item.tool, "spawnAgent")
-            .replace("spawnAgent", "spawn")
-            .replace("sendInput", "message")
-            .replace("resumeAgent", "resume")
-            .replace("closeAgent", "close"),
-          status: completed ? "completed" : "running",
-          children: [],
-        },
-        itemId,
-      },
-    ];
+    return codexDelegationEvents(item, itemId, completed);
   }
   if (method === "model/rerouted") {
     return [
@@ -1476,10 +1674,16 @@ export function canonicalProviderEventsFromOpenCodePart(
   const nativeStatus = text(state.status).toLowerCase().replaceAll("_", "-");
   const status = canonicalStatus(state.status, "running");
   if (["tool", "tool-call", "tool_call", "bash", "command"].includes(type)) {
+    const toolStatus = status === "failed" && record(state.metadata).interrupted === true
+      ? "interrupted"
+      : status;
     const tool = canonicalOpenCodeDisplayToolName(
       text(part.tool, text(part.name, type)),
       text(part.callID, text(part.callId)),
     );
+    if (["tool", "tool-call", "tool_call"].includes(type) && tool.toLowerCase() === "task") {
+      return [openCodeTaskDelegationEvent(part, state, itemId, nativeStatus, status)];
+    }
     // OpenCode places terminal tool failures in `state.error`, not `output`.
     // Preserve the bounded provider message so a failed row is actionable.
     const outputOwner: [Record<string, unknown>, string] | null =
@@ -1509,11 +1713,11 @@ export function canonicalProviderEventsFromOpenCodePart(
       target: null,
       namespace: null,
       readOnly: /read|search|grep|find|list|glob/i.test(tool),
-      status,
+      status: toolStatus,
       durationMs: integer(state.time),
       exitCode: openCodeToolExitCode(part, state),
       progress:
-        status === "running" ? text(state.title).slice(0, 4000) || null : null,
+        toolStatus === "running" ? text(state.title).slice(0, 4000) || null : null,
       ...boundedOutput(
         output,
         outputOwner ? omittedProviderText(...outputOwner) : null,
@@ -1522,7 +1726,7 @@ export function canonicalProviderEventsFromOpenCodePart(
     const eventType =
       nativeStatus === "pending"
         ? "tool.execution.started"
-        : status === "running"
+        : toolStatus === "running"
           ? "tool.execution.progressed"
           : "tool.execution.completed";
     return [{ eventType, payload, itemId }];
@@ -1547,20 +1751,7 @@ export function canonicalProviderEventsFromOpenCodePart(
     ];
   }
   if (["subtask", "task"].includes(type)) {
-    return [
-      {
-        eventType:
-          status === "running" ? "delegation.updated" : "delegation.completed",
-        payload: {
-          schema: "paperclip.delegation.v1",
-          delegationId: itemId,
-          action: "spawn",
-          status: status === "cancelled" ? "interrupted" : status,
-          children: [],
-        },
-        itemId,
-      },
-    ];
+    return [openCodeTaskDelegationEvent(part, state, itemId, nativeStatus, status)];
   }
   if (["compaction", "context-compaction"].includes(type)) {
     return [
@@ -1579,6 +1770,76 @@ export function canonicalProviderEventsFromOpenCodePart(
     ];
   }
   return [];
+}
+
+function openCodeTaskResultText(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const match = /<task_result>\s*([\s\S]*?)\s*<\/task_result>/i.exec(trimmed);
+  const extracted = (match?.[1] ?? trimmed).trim();
+  return extracted ? extracted.slice(0, 4000) : null;
+}
+
+/** Normalizes OpenCode's builtin `task` tool call and `subtask` parts into `paperclip.delegation.v1`. */
+function openCodeTaskDelegationEvent(
+  part: Record<string, unknown>,
+  state: Record<string, unknown>,
+  itemId: string,
+  nativeStatus: string,
+  status: ReturnType<typeof canonicalStatus>,
+): CanonicalProviderEvent {
+  const input = record(state.input);
+  const metadata = record(state.metadata);
+  const childStatus =
+    status === "failed" && metadata.interrupted === true
+      ? "interrupted"
+      : status === "cancelled"
+        ? "interrupted"
+        : status;
+  const rawOutput =
+    typeof state.output === "string"
+      ? state.output
+      : typeof part.output === "string"
+        ? part.output
+        : typeof state.error === "string"
+          ? state.error
+          : "";
+  const role = text(input.subagent_type, text(input.subagentType, text(part.agent))).slice(0, 160) || null;
+  const model = text(input.model, text(metadata.model)).slice(0, 160) || null;
+  const summary = text(input.description, text(state.title, text(part.description))).slice(0, 4000) || null;
+  const prompt = text(input.prompt, text(part.prompt)).slice(0, 4000) || null;
+  const titleProgress = text(state.title).slice(0, 4000) || null;
+  const activitySummary =
+    childStatus === "running" && titleProgress && titleProgress !== summary
+      ? titleProgress
+      : null;
+  return {
+    eventType:
+      nativeStatus === "pending"
+        ? "delegation.started"
+        : childStatus === "running"
+          ? "delegation.updated"
+          : "delegation.completed",
+    payload: {
+      schema: "paperclip.delegation.v1",
+      delegationId: itemId,
+      action: "spawn",
+      status: childStatus,
+      children: [
+        {
+          childId: itemId,
+          role,
+          model,
+          status: childStatus,
+          summary,
+          activitySummary,
+          prompt,
+          result: childStatus === "running" ? null : openCodeTaskResultText(rawOutput),
+        },
+      ],
+    },
+    itemId,
+  };
 }
 
 /** Maps ACPX's bounded public runtime events; raw ACP JSON-RPC never enters PRP. */
@@ -1666,7 +1927,23 @@ export function canonicalProviderEventsFromAcpxRuntimeEvent(
   if (event.type === "tool_call") {
     const status = canonicalStatus(event.status, "running");
     const subagent = (event as AcpxSubagentAnnotations).paperclipSubagent;
-    if (subagent) return [acpxSubagentDelegationEvent(event, subagent, status, itemId)];
+    const settlesSeparateDelegation =
+      subagent?.delegationId !== undefined &&
+      safeId(subagent.delegationId, itemId) !== itemId;
+    if (subagent && !settlesSeparateDelegation) {
+      return [acpxSubagentDelegationEvent(event, subagent, status, itemId)];
+    }
+    const settledSubagents = (event as AcpxSubagentAnnotations).paperclipSettledSubagents;
+    const settledEvents = settledSubagents?.length
+      ? settledSubagents.map((settled) =>
+          acpxSubagentDelegationEvent(
+            { ...event, tag: "tool_call_update", toolCallId: settled.toolCallId },
+            settled.subagent,
+            canonicalStatus(settled.subagent.state, "completed"),
+            safeId(settled.toolCallId, "acpx-item"),
+          ),
+        )
+      : [];
     const parentToolCallId = (event as AcpxSubagentAnnotations).paperclipParentToolCallId;
     const output =
       typeof event.rawOutput === "string"
@@ -1724,17 +2001,23 @@ export function canonicalProviderEventsFromAcpxRuntimeEvent(
       ...(fileChanges ? { fileChanges } : {}),
     };
     const terminal = status !== "running";
-    return [
-      {
-        eventType: terminal
-          ? "tool.execution.completed"
-          : event.tag === "tool_call"
-            ? "tool.execution.started"
-            : "tool.execution.progressed",
-        payload,
-        itemId,
-      },
-    ];
+    const toolExecutionEvent: CanonicalProviderEvent = {
+      eventType: terminal
+        ? "tool.execution.completed"
+        : event.tag === "tool_call"
+          ? "tool.execution.started"
+          : "tool.execution.progressed",
+      payload,
+      itemId,
+    };
+    if (subagent && settlesSeparateDelegation) {
+      return [
+        toolExecutionEvent,
+        acpxSubagentDelegationEvent(event, subagent, status, itemId),
+        ...settledEvents,
+      ];
+    }
+    return [toolExecutionEvent, ...settledEvents];
   }
   const claudeHook = claudeHookCanonicalEvent(event);
   if (claudeHook) return [claudeHook];
@@ -1784,13 +2067,14 @@ export function canonicalProviderEventsFromAcpxRuntimeEvent(
   return [];
 }
 
-/** A Claude Agent/Task call is a delegation with one child, keyed by the call. */
+/** A delegated subagent call (Claude Agent/Task, Antigravity invoke_subagent/swarm) with one child. */
 function acpxSubagentDelegationEvent(
   event: AcpRuntimeEventShape,
   subagent: AcpxSubagentIdentity,
   status: ReturnType<typeof canonicalStatus>,
   itemId: string,
 ): CanonicalProviderEvent {
+  const delegationId = subagent.delegationId ? safeId(subagent.delegationId, itemId) : itemId;
   // An async subagent outlives its tool call; its own state wins.
   const childStatus =
     subagent.state ??
@@ -1810,12 +2094,12 @@ function acpxSubagentDelegationEvent(
         : "delegation.completed",
     payload: {
       schema: "paperclip.delegation.v1",
-      delegationId: itemId,
+      delegationId,
       action: "spawn",
       status: childStatus,
       children: [
         {
-          childId: itemId,
+          childId: delegationId,
           role: subagent.role,
           model: subagent.model,
           status: childStatus,
@@ -1826,7 +2110,7 @@ function acpxSubagentDelegationEvent(
         },
       ],
     },
-    itemId,
+    itemId: delegationId,
   };
 }
 
