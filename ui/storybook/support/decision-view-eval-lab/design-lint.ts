@@ -46,12 +46,20 @@ export function lintDecisionView(input: {
     });
   }
 
-  // 2. No Submit / Cancel buttons inside the sandboxed iframe
-  const hasSubmitCancelBtn =
+  // 2. No Submit / Cancel buttons inside the sandboxed iframe (allow quiet .pv-ghost-btn inline disclosure cancel)
+  const hasSubmitBtn =
     /<button\b[^>]*type=["']submit["']/i.test(scrubbed) ||
-    /<button\b[^>]*>[\s\S]{0,60}?\b(submit|cancel|confirm decision)\b[\s\S]{0,60}?<\/button>/i.test(
+    /<button\b[^>]*>[\s\S]{0,60}?\b(submit|confirm decision|cancel review|cancel decision)\b[\s\S]{0,60}?<\/button>/i.test(
       scrubbed,
     );
+  const hasOuterCancelBtn = [
+    ...scrubbed.matchAll(/<button\b([^>]*)>([\s\S]{0,40}?)<\/button>/gi),
+  ].some(
+    ([, attrs, label]) =>
+      /^\s*cancel\s*$/i.test(label.replace(/<[^>]+>/g, "")) &&
+      !/\bpv-ghost-btn\b/.test(attrs),
+  );
+  const hasSubmitCancelBtn = hasSubmitBtn || hasOuterCancelBtn;
   if (hasSubmitCancelBtn) {
     findings.push({
       ruleId: "no-submit-cancel-buttons",
