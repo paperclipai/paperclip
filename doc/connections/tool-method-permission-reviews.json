@@ -7098,6 +7098,27 @@
       "reviewedAt": "2026-12-10",
       "liveProof": "not-run",
       "evidenceLimit": "Acts as the automatic fallback method when Paperclip Cloud's dreamdata.mcp profile is not advertised, supporting RFC 7591 dynamic client registration on Dreamdata-allowlisted self-hosted callbacks and customer-supplied OAuth client credentials under Advanced (from mcp-feedback@dreamdata.io). Dreamdata's OAuth server uses a closed client/redirect-URI allowlist and does not support CIMD (client_id_metadata_document_supported: false). Public MCP and OAuth 2.1 metadata verified live on 2026-12-10; account-bound live OAuth proof pending allowlist approval."
+    },
+    {
+      "app": "hindsight",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "profile",
+        "email",
+        "offline_access"
+      ],
+      "capability": "provider-controlled",
+      "supportedActions": "Recall and save memory in the organization selected at provider consent. A bank argument selects a bank; the grant reaches every bank in that organization.",
+      "evidence": [
+        "https://docs.hindsight.ai/cloud/mcp/",
+        "https://api.hindsight.ai/.well-known/oauth-protected-resource",
+        "https://api.hindsight.ai/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-10-09",
+      "liveProof": "not-run"
     }
   ]
 }

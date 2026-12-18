@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { classifyRisk } from "../services/tool-access.js";
 import { COGNEE_STDIO_TEMPLATE, cogneeCloudUrl, callCogneeCloud } from "../services/cognee-connection.js";
@@ -16,6 +17,66 @@ describe("memory tool governance", () => {
     ["honcho", "set_metadata", "destructive"],
   ])("classifies %s %s even with a misleading read hint", (provider, name, expected) => {
     expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, provider)).toBe(expected);
+  });
+  it.each([
+    "delete_bank", "clear_memories", "invalidate_memory", "clear_mental_model", "delete_mental_model",
+    "delete_directive", "delete_document", "update_document", "delete_memory", "delete_page_node",
+    "delete_knowledge_bank", "delete_knowledge_document",
+  ])("keeps Hindsight %s destructive with or without provider hints", (name) => {
+    for (const annotations of [undefined, { readOnlyHint: true }, { readOnlyHint: false, destructiveHint: false }]) {
+      expect(classifyRisk({ name, annotations }, "hindsight")).toBe("destructive");
+    }
+  });
+  it.each([
+    ["recall", "read"], ["reflect", "read"], ["list_banks", "read"], ["search_docs", "read"],
+    ["retain", "write"], ["update_memory", "write"], ["cancel_operation", "write"],
+    ["future_unknown_action", "write"],
+  ])("classifies Hindsight %s as %s", (name, expected) => {
+    expect(classifyRisk({ name }, "hindsight")).toBe(expected);
+  });
+  describe("Hindsight tool inventory", () => {
+    type InventoryTool = { name: string; schemaHash: string; risk: string; status: string; parameters: string[] };
+    const inventory = JSON.parse(readFileSync(new URL("../../../doc/connections/memory-tool-inventory.json", import.meta.url), "utf8")) as {
+      providers: Array<{ provider: string; tools: InventoryTool[] }>;
+    };
+    const tools = inventory.providers.find((provider) => provider.provider === "hindsight")?.tools ?? [];
+    const risks = Object.fromEntries(tools.map((tool) => [tool.name, tool.risk]));
+
+    it("lists the reviewed subset with the destructive tools marked destructive", () => {
+      expect(tools.map((tool) => tool.name).sort()).toEqual([
+        "clear_memories", "delete_bank", "get_bank", "invalidate_memory", "list_banks",
+        "list_memories", "recall", "reflect", "retain",
+      ]);
+      expect(risks).toEqual({
+        retain: "write", recall: "read", reflect: "read", list_banks: "read", get_bank: "read", list_memories: "read",
+        clear_memories: "destructive", invalidate_memory: "destructive", delete_bank: "destructive",
+      });
+      for (const tool of tools) {
+        expect(tool.schemaHash).toMatch(/^[0-9a-f]{64}$/);
+        expect(tool.status).toBe("active");
+      }
+    });
+
+    it("agrees with the classifier, and destructive tools stay destructive under any provider hint", () => {
+      for (const tool of tools) {
+        expect(classifyRisk({ name: tool.name }, "hindsight")).toBe(tool.risk);
+        if (tool.risk !== "destructive") continue;
+        for (const annotations of [{ readOnlyHint: true }, { readOnlyHint: false, destructiveHint: false }]) {
+          expect(classifyRisk({ name: tool.name, annotations }, "hindsight")).toBe("destructive");
+        }
+      }
+    });
+
+    it("classifies tools outside the inventory from the reviewed list, not the inventory", () => {
+      for (const [name, expected] of [
+        ["get_memory", "read"], ["list_documents", "read"], ["delete_document", "destructive"], ["delete_memory", "destructive"],
+        ["sync_retain", "write"], ["create_bank", "write"], ["update_bank", "write"], ["cancel_operation", "write"],
+        ["future_unknown_action", "write"],
+      ] as const) {
+        expect(risks[name]).toBeUndefined();
+        expect(classifyRisk({ name }, "hindsight")).toBe(expected);
+      }
+    });
   });
   it("keeps the approved Cognee bridge free of runtime package resolution", () => {
     expect(COGNEE_STDIO_TEMPLATE.command).toBeNull();

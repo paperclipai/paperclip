@@ -1,7 +1,7 @@
 # Experimental memory connectors
 
 Enable **Settings → Experimental → Memory connectors**, then open **Connectors**
-and choose Mem0, Zep, Supermemory, Cognee, or Honcho. The flag defaults to off.
+and choose Mem0, Zep, Supermemory, Cognee, Honcho, or Hindsight. The flag defaults to off.
 It hides catalog setup and rejects new curated setup and initial OAuth-start
 requests on the server. Existing connections keep running and can reconnect or
 rotate credentials without re-enabling the toggle.
@@ -25,13 +25,17 @@ Official documentation and public endpoint discovery checked September 24, 2026.
 | [Supermemory](https://supermemory.ai/docs/supermemory-mcp/mcp) | Remote MCP, `https://mcp.supermemory.ai/mcp`, OAuth | Sign in and select the workspace, read/write access, and optional container tags offered by Supermemory. Developer API keys are separate from hosted MCP sign-in. |
 | [Cognee](https://docs.cognee.ai/cognee-cloud/connections/cloud-mcp) | Bundled Cloud API bridge, Cloud API key | Copy the tenant API Base URL and key from Cognee Cloud → API Keys. Requires an active Cloud workspace. The bundled bridge works in public deployments without a local MCP runtime host. |
 | [Honcho](https://honcho.dev/docs/v3/guides/integrations/mcp) | Remote MCP, `https://mcp.honcho.dev`, Bearer API key | Create an organization and API key in the Honcho dashboard. Configure the required workspace in Paperclip; it is projected into workspace-scoped tool arguments. Peer and session selectors follow provider/task context. |
+| [Hindsight](https://docs.hindsight.ai/cloud/mcp/) | Remote MCP, `https://api.hindsight.ai/mcp`, OAuth | Sign in and choose the organization to authorize. Memory is organized into banks; a bank argument selects a bank and the grant reaches every bank in the authorized organization. Authorize an organization containing only the banks agents should see. |
 
 Zep and Supermemory use user grants, the existing PKCE OAuth broker, and automatic
 client registration/discovery. Zep advertises its authorization server at
 `https://api.getzep.com/v1/oauth`, with `graph:read graph:write` scopes.
 Supermemory advertises `https://api.supermemory.ai/api/auth`, with
-`openid profile email offline_access`. Neither requires Paperclip ID or a new
-Paperclip-hosted credential service.
+`openid profile email offline_access`. Hindsight advertises
+`https://api.hindsight.ai`, with the same
+`openid profile email offline_access` scopes, a `registration_endpoint` for
+automatic client registration and `S256` code challenges. None of the three
+requires Paperclip ID or a new Paperclip-hosted credential service.
 
 Cognee does not advertise a hosted MCP endpoint. Paperclip bundles a narrow
 Cloud API bridge for `remember`, `recall`, and `forget`, matching the reviewed
@@ -71,12 +75,16 @@ Unknown actions are treated as writes. Supermemory's `add_memory` can either
 save or forget, so the whole action is destructive. Cognee exposes only the
 reviewed `remember`, `recall`, and `forget` schemas from version 0.5.5, not the
 package's broader administration tools.
+Hindsight uses the reviewed tool list in
+`scripts/app-definition-overrides/hindsight.json`: its delete and clear actions,
+`invalidate_memory`, and `update_document` are destructive, and unlisted actions
+are writes held for review.
 
 | Reviewed family | Examples | Risk |
 | --- | --- | --- |
-| Retrieval | Mem0 `search_memories`, `get_memories`, `list_events`; Supermemory `search_memory`, `get_profile`; Cognee `recall` | Read |
-| Store/update | Mem0 `add_memory`, `update_memory`; Zep add-memory tools; Cognee `remember`; Honcho create/update tools | Write |
-| Delete/forget | Mem0 `delete_memory`, `delete_all_memories`, `delete_entities`; Supermemory `add_memory`; Cognee `forget` | Destructive |
+| Retrieval | Mem0 `search_memories`, `get_memories`, `list_events`; Supermemory `search_memory`, `get_profile`; Cognee `recall`; Hindsight `recall`, `reflect` | Read |
+| Store/update | Mem0 `add_memory`, `update_memory`; Zep add-memory tools; Cognee `remember`; Honcho create/update tools; Hindsight `retain`, `update_memory` | Write |
+| Delete/forget | Mem0 `delete_memory`, `delete_all_memories`, `delete_entities`; Supermemory `add_memory`; Cognee `forget`; Hindsight `delete_bank`, `clear_memories`, `invalidate_memory` | Destructive |
 
 The existing default policy remains **Allowed** for active actions, including
 writes and deletion. Operators can narrow access or set **Ask first**. Connection
@@ -98,7 +106,14 @@ separately below; mocked tests and Storybook are not live proof.
 
 The [sanitized live tool inventory](memory-tool-inventory.json) records every
 discovered name, schema hash, parameter name, and risk classification for the
-five connected providers (82 tools total).
+five connected providers (82 tools total). Hindsight is listed as a nine-tool
+reviewed subset of the 50 tools its hosted MCP server exposed on 2026-12-18: the
+destructive `clear_memories`, `invalidate_memory`, and `delete_bank`, plus the
+core `retain`, `recall`, `reflect`, `list_banks`, `get_bank`, and `list_memories`.
+The inventory only records that subset. It is not the permission policy: Hindsight
+tools are classified from the reviewed tool list in the app definition, so omitted
+tools keep their own risk (for example `get_memory` is a read and `delete_document`
+is destructive), and only tools absent from that list default to a write.
 
 Live observations from the isolated `codex/memory-connectors` checkout:
 

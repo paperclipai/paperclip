@@ -1,6 +1,6 @@
 {
   "observedOn": "2026-09-24",
-  "note": "Live discovery, not proof that every action executes. Active tools require a granted agent. Allowed is the existing default; provider consent and operator policies can narrow it. Cognee exposes only three reviewed tools. All five providers have authenticated discovery; this does not imply every action was executed.",
+  "note": "Live discovery, not proof that every action executes. Active tools require a granted agent. Allowed is the existing default; provider consent and operator policies can narrow it. Cognee exposes only three reviewed tools. All five providers have authenticated discovery; this does not imply every action was executed. Hindsight lists only a nine-tool reviewed subset of the 50 tools its hosted MCP server exposed on 2026-12-18: the destructive tools plus the core read and write paths. This subset is a record, not the permission policy: Hindsight tools are classified from the reviewed tool list in the app definition, so omitted tools keep their own risk and only tools absent from that list default to a write.",
   "providers": [
     {
       "provider": "mem0",
@@ -942,6 +942,140 @@
           "status": "active",
           "parameters": [
             "workspace_id"
+          ]
+        }
+      ]
+    },
+    {
+      "provider": "hindsight",
+      "tools": [
+        {
+          "name": "retain",
+          "schemaHash": "07ec4a8f36711d830eaff557f63ed2ced5a77602775214e2529bf66c4adb23be",
+          "risk": "write",
+          "status": "active",
+          "parameters": [
+            "content",
+            "context",
+            "timestamp",
+            "tags",
+            "metadata",
+            "document_id",
+            "bank_id",
+            "strategy",
+            "update_mode"
+          ]
+        },
+        {
+          "name": "recall",
+          "schemaHash": "e2fd4e2c79cc5cbb4cd96a668570375d451788ee150859fa9ec7ac66ab3b9d0e",
+          "risk": "read",
+          "status": "active",
+          "parameters": [
+            "query",
+            "max_tokens",
+            "budget",
+            "types",
+            "prefer_observations",
+            "tags",
+            "tags_match",
+            "tag_groups",
+            "query_timestamp",
+            "min_scores",
+            "temporal_window",
+            "rerank",
+            "include_chunks",
+            "max_chunk_tokens",
+            "include_entities",
+            "max_entity_tokens",
+            "include_source_facts",
+            "max_source_facts_tokens",
+            "bank_id"
+          ]
+        },
+        {
+          "name": "reflect",
+          "schemaHash": "c76650716101cab5f24938a4f5a7c5104e5b4f771da1e654f78e52258aa1fd45",
+          "risk": "read",
+          "status": "active",
+          "parameters": [
+            "query",
+            "context",
+            "budget",
+            "max_tokens",
+            "response_schema",
+            "tags",
+            "tags_match",
+            "apply_all_directives",
+            "include_based_on",
+            "include_trace",
+            "bank_id"
+          ]
+        },
+        {
+          "name": "list_banks",
+          "schemaHash": "16564ef6e11bed1e0f7fefe7965fe7721709c04a01cd4f9ae491ce73d051db83",
+          "risk": "read",
+          "status": "active",
+          "parameters": [
+            "query",
+            "limit",
+            "offset"
+          ]
+        },
+        {
+          "name": "get_bank",
+          "schemaHash": "e79f16bbe44bb91b4ff5f91e820517171f97e0bf5ce3d5f5c1b6907d61c837cd",
+          "risk": "read",
+          "status": "active",
+          "parameters": [
+            "bank_id"
+          ]
+        },
+        {
+          "name": "list_memories",
+          "schemaHash": "398c51c9fc4720e9b15ddd6034217ab2880541aa99bcb66fcee5ed434a53d4dd",
+          "risk": "read",
+          "status": "active",
+          "parameters": [
+            "type",
+            "q",
+            "limit",
+            "offset",
+            "bank_id",
+            "tags",
+            "tags_match"
+          ]
+        },
+        {
+          "name": "clear_memories",
+          "schemaHash": "c1104d96bcd58435573bb63f7e44378ce1fcb471d666e4dcc6aa34fa0adeebaa",
+          "risk": "destructive",
+          "status": "active",
+          "parameters": [
+            "type",
+            "bank_id"
+          ]
+        },
+        {
+          "name": "invalidate_memory",
+          "schemaHash": "f5789b3f3b46d3656966bd647ccd0028369584a38961bcfac070c9a031ba6d1e",
+          "risk": "destructive",
+          "status": "active",
+          "parameters": [
+            "memory_id",
+            "reason",
+            "restore",
+            "bank_id"
+          ]
+        },
+        {
+          "name": "delete_bank",
+          "schemaHash": "e79f16bbe44bb91b4ff5f91e820517171f97e0bf5ce3d5f5c1b6907d61c837cd",
+          "risk": "destructive",
+          "status": "active",
+          "parameters": [
+            "bank_id"
           ]
         }
       ]
