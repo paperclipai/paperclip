@@ -1392,7 +1392,7 @@ struct CodexProviderState {
     settled_provider_turn_ids: std::collections::BTreeSet<String>,
     #[serde(default)]
     descendant_thread_ids: std::collections::BTreeSet<String>,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     descendant_owner_turns: std::collections::BTreeMap<String, String>,
     #[serde(skip)]
     descendant_child_turn_owners: std::collections::BTreeMap<(String, String), String>,
@@ -1679,6 +1679,16 @@ impl CodexProviderState {
                 .descendant_thread_ids
                 .iter()
                 .any(|id| id.is_empty() || id.len() > 240)
+            || self.descendant_owner_turns.len() > crate::codex_provider::MAX_DESCENDANT_THREAD_IDS
+            || self
+                .descendant_owner_turns
+                .iter()
+                .any(|(child_id, turn_id)| {
+                    child_id.is_empty()
+                        || child_id.len() > 240
+                        || turn_id.is_empty()
+                        || turn_id.len() > 240
+                })
             || self.schema != PROVIDER_STATE_SCHEMA
             || !matches!(
                 self.lifecycle.as_str(),
@@ -5720,8 +5730,9 @@ impl CodexCommandExecutor {
                     // Bind each child turn once to the root turn that spawned or continued
                     // it, so delayed events from earlier work never leak into a newer turn
                     // while follow-up sendInput/resumeAgent turns reach the active turn.
-                    // Fail closed if the bounded child-turn ownership table is full.
-                    let mut child_turn_capacity_exhausted = false;
+                    // Fail closed if the bounded child-turn ownership table is full or if a
+                    // pre-existing restored descendant has no recorded owner for an active turn.
+                    let mut unowned_or_full = false;
                     let owner_turn = child.as_ref().and_then(|child_id| {
                         if let Some(child_turn_id) = child_turn.as_ref() {
                             let key = (child_id.clone(), child_turn_id.clone());
@@ -5731,14 +5742,19 @@ impl CodexCommandExecutor {
                             if state.descendant_child_turn_owners.len()
                                 >= crate::codex_provider::MAX_DESCENDANT_THREAD_IDS * 2
                             {
-                                child_turn_capacity_exhausted = true;
+                                unowned_or_full = true;
                                 return None;
                             }
-                            let resolved = state
-                                .descendant_owner_turns
-                                .get(child_id)
-                                .cloned()
-                                .or_else(|| state.active_provider_turn_id.clone());
+                            let resolved = state.descendant_owner_turns.get(child_id).cloned();
+                            let resolved = match resolved {
+                                Some(owner) => Some(owner),
+                                None if newly_known => state.active_provider_turn_id.clone(),
+                                None if state.active_provider_turn_id.is_some() => {
+                                    unowned_or_full = true;
+                                    None
+                                }
+                                None => None,
+                            };
                             if let Some(owner) = resolved.as_ref() {
                                 state
                                     .descendant_child_turn_owners
@@ -5746,10 +5762,17 @@ impl CodexCommandExecutor {
                             }
                             resolved
                         } else {
-                            state.descendant_owner_turns.get(child_id).cloned()
+                            let resolved = state.descendant_owner_turns.get(child_id).cloned();
+                            if resolved.is_none()
+                                && !newly_known
+                                && state.active_provider_turn_id.is_some()
+                            {
+                                unowned_or_full = true;
+                            }
+                            resolved
                         }
                     });
-                    let belongs_to_other_turn = child_turn_capacity_exhausted
+                    let belongs_to_other_turn = unowned_or_full
                         || owner_turn.as_deref().is_some_and(|owner| {
                             state
                                 .active_provider_turn_id

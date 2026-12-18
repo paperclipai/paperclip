@@ -122,6 +122,7 @@ function rememberCodexDescendantThreads(
             state.descendantOwnerTurnByThread.size < MAX_DESCENDANT_THREAD_IDS)
     ) {
       state.descendantOwnerTurnByThread.set(id, ownerTurnId);
+      state.restoredUnownedDescendants.delete(id);
     }
   };
   const addDescendant = (id: unknown, overwriteOwner: boolean) => {
@@ -187,7 +188,17 @@ function resolveDescendantOwnerTurn(
       return { emit: false, turnId: undefined };
     }
   }
-  const owner = state.descendantOwnerTurnByThread.get(childThreadId) ?? state.activeTurnId ?? undefined;
+  const rememberedOwner = state.descendantOwnerTurnByThread.get(childThreadId);
+  if (
+    rememberedOwner === undefined &&
+    state.restoredUnownedDescendants.has(childThreadId) &&
+    state.activeTurnId !== null
+  ) {
+    // A descendant restored from a prior session generation has no proven
+    // ownership in a newly started turn until that turn explicitly continues it.
+    return { emit: false, turnId: undefined };
+  }
+  const owner = rememberedOwner ?? state.activeTurnId ?? undefined;
   if (childTurnKey && owner) {
     state.descendantOwnerTurnByChildTurn.set(childTurnKey, owner);
   }

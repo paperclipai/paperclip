@@ -205,6 +205,7 @@ export abstract class CodexSessionState {
   readonly descendantThreadIds = new Set<string>();
   readonly descendantOwnerTurnByThread = new Map<string, string>();
   readonly descendantOwnerTurnByChildTurn = new Map<string, string>();
+  readonly restoredUnownedDescendants = new Set<string>();
   readonly codexSubagents = new Map<string, CodexSubagentMetadata>();
   currentGoal: HarnessThreadGoal | null = null;
   interruptQueued = false;
@@ -279,6 +280,9 @@ export abstract class CodexSessionState {
     this.currentGoal = input.goal === undefined ? null : structuredClone(input.goal);
     for (const entry of input.lineage ?? [input.opened.lineage]) {
       this.lineageByThread.set(entry.threadId, structuredClone(entry));
+      if (input.resumed && entry.threadId !== input.opened.threadId) {
+        this.restoredUnownedDescendants.add(entry.threadId);
+      }
     }
     if (!this.lineageByThread.has(input.opened.lineage.threadId)) {
       this.lineageByThread.set(
