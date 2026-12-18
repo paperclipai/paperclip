@@ -22,7 +22,7 @@ import {
 import { describeError } from "@/api/errors";
 import { recordsApi, useRecordDetailMutations } from "@/api/records";
 import { EmptyState } from "@/components/EmptyState";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { RecordDetailContent } from "@/components/records/RecordDetailContent";
 import { RecordsExperimentalGate } from "@/components/records/RecordsExperimentalGate";
 import { Button } from "@/components/ui/button";
@@ -38,6 +38,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useToastActions } from "@/context/ToastContext";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import {
   buildCompanyUserLabelMap,
   buildMarkdownMentionOptions,
@@ -103,6 +104,11 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
     recordsDatabasesQueryOptions(selectedCompanyId),
   );
   const queryView = useQueryView(databasesQuery);
+  usePageContentReady(
+    isQueryViewSettled(queryView.kind),
+    null,
+    { enabled: Boolean(selectedCompanyId) },
+  );
 
   const allDatabases = databasesQuery.data?.databases ?? [];
 
@@ -617,6 +623,7 @@ export function RecordDetail() {
         companyId={selectedCompanyId!}
         record={record}
         database={database}
+        databaseLoading={Boolean(dbRef) && databaseQuery.isPending}
         columns={database?.columns ?? []}
         userLabels={userLabels}
         agentLabels={agentLabels}
@@ -691,6 +698,19 @@ export function RecordPathRoute() {
 
     return { kind: "not_found" as const };
   }, [databasesQuery.data, normalizedSplat]);
+
+  usePageContentReady(
+    isQueryViewSettled(queryView.kind),
+    null,
+    {
+      enabled: Boolean(
+        selectedCompanyId
+        && normalizedSplat
+        && resolution?.kind !== "database"
+        && resolution?.kind !== "folder",
+      ),
+    },
+  );
 
   useEffect(() => {
     if (resolution?.kind === "not_found") {

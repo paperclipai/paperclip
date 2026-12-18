@@ -40,7 +40,7 @@ import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQ
 import {
   createChatBootstrapConcurrencyLimiter,
   readIssueChatBootstrapItems,
-  readRecentCommentWindowsForIssues,
+  readRecentCommentWindowsWithSidecarsForIssues,
 } from "../services/issue-chat-bootstrap.js";
 import { registerIssueDocumentBatchRoute } from "./issue-document-batch.js";
 import { pullRequestWorkProductsQueryError, pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
@@ -4143,7 +4143,9 @@ export function issueRoutes(
     if (typeof svc.getReadAccessContextById !== "function") {
       return getIssueById(req, id);
     }
-    if (req.method !== "GET") return svc.getReadAccessContextById(id);
+    if (req.method !== "GET" && !(req.method === "POST" && /^\/issues\/[^/]+\/read\/?$/.test(req.path))) {
+      return svc.getReadAccessContextById(id);
+    }
     return memoizeIssueReadAccessContext(req, id, () => svc.getReadAccessContextById(id));
   }
 
@@ -8410,8 +8412,11 @@ export function issueRoutes(
     const identifier = normalizeIssueReferenceIdentifier(rawId);
     if (identifier) {
       if (
-        req.method === "GET"
-        && /^\/issues\/[^/]+\/(?:comments|work-products|attachments|interactions|feedback-votes|feedback-traces|runner-goal)\/?$/.test(req.path)
+        (
+          (req.method === "GET"
+            && /^\/issues\/[^/]+\/(?:comments|work-products|attachments|interactions|feedback-votes|feedback-traces|runner-goal)\/?$/.test(req.path))
+          || (req.method === "POST" && /^\/issues\/[^/]+\/read\/?$/.test(req.path))
+        )
         && typeof svc.getReadAccessContextById === "function"
       ) {
         const context = await memoizeIssueReadAccessContext(
@@ -9082,58 +9087,23 @@ export function issueRoutes(
     const interactionsSvc = issueThreadInteractionService(db);
 
     const readBatchedCommentsAndFacts = async () => {
-      const commentWindowsByIssue = await readRecentCommentWindowsForIssues(db, companyId, readableIssues);
-
-      const swarmCandidateIssueIds: string[] = [];
-      const swarmCandidateActorIds = new Set<string>();
-      let minSwarmCandidateMs: number | null = null;
-      const redactionIssueIds: string[] = [];
-      const commentIdsByIssue = new Map<string, string[]>();
-      const minCreatedAtByIssue = new Map<string, Date>();
-      const inputFactsFloorSlackMs = 60_000;
-
-      for (const issue of readableIssues) {
-        const window = commentWindowsByIssue.get(issue.id)!;
-        if (window.comments.length > 0) {
-          redactionIssueIds.push(issue.id);
-          let minIssueCommentMs: number | null = null;
-          let issueHasSwarmCandidate = false;
-          for (const comment of window.comments) {
-            const commentMs = comment.createdAt instanceof Date
-              ? comment.createdAt.getTime()
-              : Date.parse(String(comment.createdAt));
-            if (Number.isFinite(commentMs)) {
-              minIssueCommentMs = minIssueCommentMs === null ? commentMs : Math.min(minIssueCommentMs, commentMs);
-            }
-            if (comment.authorUserId && !comment.authorAgentId) {
-              issueHasSwarmCandidate = true;
-              swarmCandidateActorIds.add(comment.authorUserId);
-              if (Number.isFinite(commentMs)) {
-                minSwarmCandidateMs = minSwarmCandidateMs === null ? commentMs : Math.min(minSwarmCandidateMs, commentMs);
-              }
-            }
-          }
-          if (issueHasSwarmCandidate) {
-            swarmCandidateIssueIds.push(issue.id);
-          }
-          if (minIssueCommentMs !== null) {
-            minCreatedAtByIssue.set(issue.id, new Date(minIssueCommentMs - inputFactsFloorSlackMs));
-          }
-        }
-        commentIdsByIssue.set(
-          issue.id,
-          window.comments.map((comment) => comment.id).sort(),
-        );
-      }
-
-      const [swarmMarkersByIssue, redactForIssueInBatch, inputFactsByIssue] = await Promise.all([
-        loadAntigravitySwarmCommentMarkersForIssues(db, companyId, swarmCandidateIssueIds, {
-          actorIds: [...swarmCandidateActorIds],
-          minCreatedAt: minSwarmCandidateMs !== null ? new Date(minSwarmCandidateMs - inputFactsFloorSlackMs) : null,
-        }),
-        runRedactions.prepareRedactorForIssues(companyId, redactionIssueIds),
-        activitySvc.inputFactsForIssues(companyId, commentIdsByIssue, { minCreatedAtByIssue }),
-      ]);
+      const {
+        commentWindowsByIssue,
+        swarmMarkers: swarmMarkersByIssue,
+        redactor: redactForIssueInBatch,
+        inputFacts: inputFactsByIssue,
+      } = await readRecentCommentWindowsWithSidecarsForIssues(db, companyId, readableIssues, {
+        loadSwarmMarkers: (inputs) =>
+          loadAntigravitySwarmCommentMarkersForIssues(db, companyId, inputs.swarmCandidateIssueIds, {
+            actorIds: inputs.swarmCandidateActorIds,
+            minCreatedAt: inputs.minSwarmCandidateCreatedAt,
+          }),
+        prepareRedactor: (inputs) => runRedactions.prepareRedactorForIssues(companyId, inputs.redactionIssueIds),
+        loadInputFacts: (inputs) =>
+          activitySvc.inputFactsForIssues(companyId, inputs.commentIdsByIssue, {
+            minCreatedAtByIssue: inputs.minCreatedAtByIssue,
+          }),
+      });
 
       const emptyMarkers: ReadonlySet<string> = new Set<string>();
       const recentCommentsByIssue = new Map<string, Awaited<ReturnType<typeof readRecentComments>>>();
@@ -14039,21 +14009,10 @@ export function issueRoutes(
 
   router.post("/issues/:id/read", async (req, res) => {
     const id = req.params.id as string;
-    const issue = await getAccessibleResource(
-      req,
-      res,
-      svc.getById(id),
-      "Issue not found",
-    );
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, id), "Issue not found");
     if (!issue) return;
-    if (req.actor.type !== "board") {
-      res.status(403).json({ error: "User authentication required" });
-      return;
-    }
-    if (!req.actor.userId) {
-      res.status(403).json({ error: "User context required" });
-      return;
-    }
+    if (req.actor.type !== "board") { res.status(403).json({ error: "User authentication required" }); return; }
+    if (!req.actor.userId) { res.status(403).json({ error: "User context required" }); return; }
     const input = markIssueReadSchema.parse(req.body ?? {});
     let readAt: Date | SQL = new Date();
     if (input.throughCommentId) {
@@ -14065,24 +14024,12 @@ export function issueRoutes(
       if (!comment) throw notFound("Chat message not found");
       readAt = sql`${comment.createdAt}::timestamptz`;
     }
-    const readState = await svc.markRead(
-      issue.companyId,
-      issue.id,
-      req.actor.userId,
-      readAt,
-    );
+    const readState = await svc.markRead(issue.companyId, issue.id, req.actor.userId, readAt);
     const actor = getActorInfo(req);
     await logActivity(db, {
-      companyId: issue.companyId,
-      actorType: actor.actorType,
-      actorId: actor.actorId,
-      agentId: actor.agentId,
-      runId: actor.runId,
-      agentApiKeyId: actor.agentApiKeyId,
-      action: "issue.read_marked",
-      entityType: "issue",
-      entityId: issue.id,
-      details: { userId: req.actor.userId, lastReadAt: readState.lastReadAt },
+      companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId,
+      runId: actor.runId, agentApiKeyId: actor.agentApiKeyId, action: "issue.read_marked",
+      entityType: "issue", entityId: issue.id, details: { userId: req.actor.userId, lastReadAt: readState.lastReadAt },
     });
     res.json(readState);
   });

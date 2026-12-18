@@ -301,7 +301,9 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     [activeOverrides?.filters, activeSavedView?.filters],
   );
 
-  const urlFilterOverride = searchParams.get(RECORD_URL_FILTER_OVERRIDE_PARAM) === "1";
+  const urlFilterOverride =
+    !isPendingUrlViewForDatabase &&
+    searchParams.get(RECORD_URL_FILTER_OVERRIDE_PARAM) === "1";
 
   const urlFilters = useMemo(
     () =>

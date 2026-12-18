@@ -270,11 +270,11 @@ describe("authenticated activity notifications", () => {
       const bobMessage = once(bob, "message");
       publishLiveEvent({ companyId: "company", type: "activity.logged", payload: {
         action: "recent_tasks.removed", entityType: "company", entityId: "company",
-        actorType: "user", actorId: "bob", details: { userId: "bob" },
+        actorType: "user", actorId: "bob", details: { userId: "bob", clientMutationId: "mut-bob-01" },
       } });
       await bobMessage;
       expect(bobMessages).toHaveLength(1);
-      expect(bobMessages[0]).toMatchObject({ payload: { action: "recent_tasks.removed" } });
+      expect(bobMessages[0]).toMatchObject({ payload: { action: "recent_tasks.removed", clientMutationId: "mut-bob-01" } });
     } finally {
       alice.terminate(); bob.terminate();
       await new Promise<void>((resolve) => server.close(() => resolve()));

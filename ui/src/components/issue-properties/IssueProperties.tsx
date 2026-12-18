@@ -25,6 +25,7 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { accessApi } from "../../api/access";
 import { agentsApi } from "../../api/agents";
+import { agentRuntimeStateQueryOptions } from "../../lib/agent-runtime-state-query";
 import { authApi } from "../../api/auth";
 import { executionWorkspacesApi } from "../../api/execution-workspaces";
 import { instanceSettingsApi } from "../../api/instanceSettings";
@@ -527,30 +528,27 @@ export function IssueProperties({
 
   const { data: allIssues, isFetching: isFetchingIssuePickerIssues } = useQuery({
     queryKey: queryKeys.issues.list(companyId!),
-    queryFn: () => issuesApi.list(companyId!),
+    queryFn: ({ signal }) => issuesApi.list(companyId!, undefined, { signal }),
     enabled: !!companyId && (parentOpen || (blockedByOpen && normalizedBlockedBySearch.length === 0)),
+    staleTime: 30_000,
   });
 
   const { data: searchedBlockedByIssues, isFetching: isFetchingSearchedBlockedByIssues } = useQuery({
     queryKey: companyId
       ? queryKeys.issues.search(companyId, normalizedBlockedBySearch, undefined, ISSUE_BLOCKER_SEARCH_LIMIT)
       : ["issues", "blocker-search", normalizedBlockedBySearch, ISSUE_BLOCKER_SEARCH_LIMIT],
-    queryFn: () => issuesApi.list(companyId!, {
-      q: normalizedBlockedBySearch,
-      limit: ISSUE_BLOCKER_SEARCH_LIMIT,
-    }),
+    queryFn: ({ signal }) => issuesApi.list(companyId!, { q: normalizedBlockedBySearch, limit: ISSUE_BLOCKER_SEARCH_LIMIT }, { signal }),
     enabled: !!companyId && blockedByOpen && normalizedBlockedBySearch.length > 0,
+    staleTime: 30_000,
   });
 
   const { data: searchedParentIssues, isFetching: isFetchingSearchedParentIssues } = useQuery({
     queryKey: companyId
       ? queryKeys.issues.search(companyId, normalizedParentSearch, undefined, ISSUE_BLOCKER_SEARCH_LIMIT)
       : ["issues", "blocker-search", normalizedParentSearch, ISSUE_BLOCKER_SEARCH_LIMIT],
-    queryFn: () => issuesApi.list(companyId!, {
-      q: normalizedParentSearch,
-      limit: ISSUE_BLOCKER_SEARCH_LIMIT,
-    }),
+    queryFn: ({ signal }) => issuesApi.list(companyId!, { q: normalizedParentSearch, limit: ISSUE_BLOCKER_SEARCH_LIMIT }, { signal }),
     enabled: !!companyId && parentOpen && normalizedParentSearch.length > 0,
+    staleTime: 30_000,
   });
 
   const unarchiveFromInbox = useMutation({
@@ -768,16 +766,14 @@ export function IssueProperties({
       : paneTab;
   const propertiesTabActive = !ownsPaneTabs || activePaneTab === "properties";
   const assigneeRuntimeAgentId = issue.assigneeAgentId ?? null;
-  const { data: assigneeRuntimeState, isLoading: assigneeRuntimeStateLoading } = useQuery({
-    queryKey: queryKeys.agents.runtimeState(assigneeRuntimeAgentId ?? ""),
-    queryFn: () => agentsApi.runtimeState(assigneeRuntimeAgentId!, companyId ?? undefined),
-    // Optional detail: a 403 for board users without agent management access
-    // is not retried by the shared policy and simply hides the row. Defer
-    // until the Properties body is actually visible to the user.
-    enabled: !!assigneeRuntimeAgentId && !!companyId && propertiesTabActive && isPanelSurfaceVisible,
-    staleTime: ISSUE_PROPERTIES_DETAIL_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-  });
+  const { data: assigneeRuntimeState, isLoading: assigneeRuntimeStateLoading } = useQuery(
+    agentRuntimeStateQueryOptions({
+      agentId: assigneeRuntimeAgentId,
+      companyId,
+      enabled: Boolean(companyId && propertiesTabActive && isPanelSurfaceVisible),
+      staleTime: ISSUE_PROPERTIES_DETAIL_STALE_TIME_MS,
+    }),
+  );
   const assigneeRateLimits = readProviderRateLimits(assigneeRuntimeState?.stateJson);
   const assigneeRateLimitAgent = assigneeRuntimeAgentId ? agents?.find((agent) => agent.id === assigneeRuntimeAgentId) : null;
   const projectLink = (id: string | null) => {

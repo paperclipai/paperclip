@@ -65,6 +65,7 @@ import {
 import { createClaudeSubagentLineageTracker } from "../../claude-subagent-lineage.js";
 import { createAntigravitySubagentLineageTracker } from "./antigravity-subagent-lineage.js";
 import { createGrokSubagentLineageTracker } from "../../grok-subagent-lineage.js";
+import { createCursorTaskSubagentTracker } from "./cursor-extensions.js";
 import {
   canonicalRunnerToolName,
   type RunnerToolCall,
@@ -1567,11 +1568,24 @@ class CodexAcpxSession implements HarnessSession {
       const trackSubagents = this.#agent === "claude"
         ? createClaudeSubagentLineageTracker<AcpRuntimeEvent>(activity.toolExecutionId ?? ((id) => id))
         : this.#grokSubagents ?? antigravitySubagents ?? ((event: AcpRuntimeEvent) => event);
+      const trackCursorTaskSubagents = this.#agent === "cursor"
+        ? createCursorTaskSubagentTracker()
+        : null;
       const projectToolEvent = activity.createToolEventProjection?.() ?? ((event: AcpRuntimeEvent) => event);
       for await (const raw of turn.events) {
         toolEvidence?.tool(raw);
         const event = projectToolEvent(raw);
         if (!event) continue;
+        const cursorDelegation = trackCursorTaskSubagents?.(event) ?? null;
+        if (cursorDelegation) {
+          try {
+            validateAcpxRichEvent(cursorDelegation);
+            this.#emit(cursorDelegation.eventType, cursorDelegation.payload, { turnId, itemId: cursorDelegation.itemId });
+          } catch {
+            // Display-only delegation projection must never fail the provider turn.
+          }
+          continue;
+        }
         const projected = activity.toolExecutionId && event.type === "tool_call" && typeof event.toolCallId === "string"
           ? { ...event, toolCallId: activity.toolExecutionId(event.toolCallId) } : event;
         this.#mapRuntimeEvent(normalizeMessage(trackSubagents(normalizeToolEvent(projected))), turnId, ++index);
