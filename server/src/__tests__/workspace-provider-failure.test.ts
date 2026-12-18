@@ -237,7 +237,7 @@ describe("workspace provider call failures", () => {
     ]) expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: failure }))).toBeNull();
   });
 
-  it("retries a retryable provider error with null or generic retryable reason as incomplete storage", async () => {
+  it("retries a retryable provider error with null reason as incomplete storage while leaving unmapped reasons null", async () => {
     const unclassifiedProvider = workspaceProviderCallFailure(
       new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "private provider failure" }),
     );
@@ -247,7 +247,7 @@ describe("workspace provider call failures", () => {
     for (const reason of ["context_changed", "deadline_exceeded"] as const) {
       const failure = workspaceProviderCallFailure(await providerRejection(new PluginWorkspaceOperationError(reason, "private detail")));
       expect(failure.summary()).toEqual({ kind: "provider", reason, retryable: true });
-      expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: failure }))).toBe("workspace_storage_incomplete");
+      expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: failure }))).toBeNull();
     }
 
     const nonRetryable = workspaceProviderCallFailure(await providerRejection(new PluginWorkspaceOperationError("credential_unavailable", "private detail")));

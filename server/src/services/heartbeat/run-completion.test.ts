@@ -2634,6 +2634,17 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
   });
 
+  it("keeps sandbox disk-full precedence when a RemoteWorkspaceOperationError reports both disk=full and git=network", async () => {
+    const f = await fixture();
+    const err = new RemoteWorkspaceOperationError(
+      "remote_workspace_operation_failed: operation=prepare exit=1; remote_workspace_prepare_failed: stage=clone disk=full git=network exit=128 program=git",
+    );
+    await f.completion.failRunSetup(f.setup(err));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({ status: "failed", errorCode: "sandbox_disk_full" });
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
   it("does not classify non-auth, non-network RemoteWorkspaceOperationError as github_auth_required or provider_transport_failed", async () => {
     const f = await fixture();
     const err = new RemoteWorkspaceOperationError(

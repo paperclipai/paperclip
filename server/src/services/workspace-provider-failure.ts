@@ -194,7 +194,7 @@ export function findRetryableWorkspaceStorageSetupCode(error: unknown): Workspac
   const failure = direct ? direct.summary() : findWorkspaceProviderFailureSummary(error);
   if (failure?.kind !== "provider" || !failure.retryable) return null;
   if (!failure.reason) return WORKSPACE_STORAGE_INCOMPLETE_CODE;
-  return RETRYABLE_PROVIDER_REASON_TO_SETUP_CODE[failure.reason] ?? WORKSPACE_STORAGE_INCOMPLETE_CODE;
+  return RETRYABLE_PROVIDER_REASON_TO_SETUP_CODE[failure.reason] ?? null;
 }
 
 /**
