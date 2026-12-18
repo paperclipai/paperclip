@@ -133,7 +133,15 @@ import {
   loadAttentionSourceLanes,
   readRecord,
   type BlockedAttentionIssue,
+  type InteractionLaneRow,
 } from "./attention-source-lanes.js";
+import {
+  interactionLabel,
+  interactionRequestKind,
+  interactionResolverAudience,
+  interactionVerbs,
+  loadTaskQuestions,
+} from "./attention-task-questions.js";
 import {
   ATTENTION_READ_CONCURRENCY,
   createStatementLimitedDb,
@@ -146,7 +154,7 @@ import {
   type AttentionSummaryCacheStore,
 } from "./attention-summary-cache.js";
 
-export { invalidateAttentionSummaryCache };
+export { interactionLabel, interactionResolverAudience, invalidateAttentionSummaryCache };
 
 const ATTENTION_SOURCE_KINDS: AttentionSourceKind[] = [
   "approval",
@@ -882,18 +890,6 @@ function interactionDetail(input: {
  * What a confirmation is about (PAP-775), so the Needs You feed can pick the
  * card design before the interaction itself loads.
  */
-function interactionRequestKind(kind: string, payload: Record<string, unknown>): AttentionRequestKind | null {
-  const has = (key: string) => Object.keys(readRecord(payload[key])).length > 0;
-  if (kind === "connection_intent") return has("accessRequest") ? "access" : "connection";
-  if (kind !== "request_confirmation") return null;
-  if (has("toolAction")) return "tool_action";
-  if (has("secretProposal")) return "secret";
-  if (has("connectionAuthorization")) return "connection";
-  const target = readRecord(payload.target);
-  if (target.type === "issue_attachment" || (target.type === "issue_document" && target.key !== "plan")) return "deliverable";
-  return null;
-}
-
 function issueHref(prefix: string, issue: Pick<IssueSubjectRow, "id" | "identifier">) {
   return `/${prefix}/issues/${issue.identifier ?? issue.id}`;
 }
@@ -1237,116 +1233,55 @@ export function approvalTitle(type: string, payload: Record<string, unknown>) {
   return type.replaceAll("_", " ");
 }
 
-export function interactionLabel(kind: string) {
-  switch (kind) {
-    case "request_confirmation":
-      return "Confirmation requested";
-    case "request_checkbox_confirmation":
-      return "Selection confirmation requested";
-    case "ask_user_questions":
-      return "Questions need answers";
-    case "suggest_tasks":
-      return "Suggested tasks need a decision";
-    case "request_item_verdicts":
-      return "Item verdicts need a decision";
-    case "request_decision_view":
-      return "Interactive review needs a decision";
-    default:
-      return "Interaction needs a decision";
-  }
-}
-
-function interactionVerbs(kind: string, payload: Record<string, unknown>) {
-  if (kind === "ask_user_questions") {
-    return decisionVerbs({
-      id: "respond",
-      label: "Respond",
-      description: "Submit answers to the pending questions.",
-    });
-  }
-  if (kind === "request_decision_view") {
-    const submitLabel = typeof payload.submitLabel === "string" && payload.submitLabel.trim()
-      ? payload.submitLabel.trim()
-      : "Submit decision";
-    return decisionVerbs({
-      id: "decision",
-      label: submitLabel,
-      description: "Submit your structured decision from the interactive review.",
-    });
-  }
-  if (kind === "request_confirmation") {
-    const acceptLabel = typeof payload.acceptLabel === "string" && payload.acceptLabel.trim()
-      ? payload.acceptLabel.trim()
-      : "Confirm";
-    const rejectLabel = typeof payload.rejectLabel === "string" && payload.rejectLabel.trim()
-      ? payload.rejectLabel.trim()
-      : "Decline";
-    return decisionVerbs(
-      {
-        id: "accept",
-        label: acceptLabel,
-        description: "Accept the pending confirmation.",
+function buildInteractionItem(params: {
+  companyId: string;
+  prefix: string;
+  interaction: InteractionLaneRow;
+  issue: IssueSummaryRow | IssueSubjectRow;
+  payload: Record<string, unknown>;
+  companyAgentMap: ReadonlyMap<string, { name: string }>;
+}): AttentionItem {
+  const { companyId, prefix, interaction, issue, payload, companyAgentMap } = params;
+  const isPlanTarget = interaction.kind === "request_confirmation" && isPlanDocumentTarget(payload);
+  return createItem({
+    companyId,
+    sourceKind: "issue_thread_interaction",
+    subject: {
+      kind: "interaction",
+      id: interaction.id,
+      companyId,
+      title: isPlanTarget ? `Plan approval - ${issue.title}` : interaction.title ?? interaction.summary ?? interactionLabel(interaction.kind),
+      identifier: null,
+      status: interaction.status,
+      href: `${issueHref(prefix, issue)}#interaction-${interaction.id}`,
+      metadata: {
+        kind: interaction.kind,
+        issueId: interaction.issueId,
+        createdByAgentId: interaction.createdByAgentId,
+        createdByUserId: interaction.createdByUserId,
+        isPlanTarget,
+        targetDocumentKey: isPlanTarget ? "plan" : null,
+        requestKind: interactionRequestKind(interaction.kind, payload),
       },
-      {
-        id: "reject",
-        label: rejectLabel,
-        description: "Decline the pending confirmation.",
-      },
-    );
-  }
-  return decisionVerbs(
-    {
-      id: "accept",
-      label: "Accept",
-      description: "Accept the pending interaction.",
     },
-    {
-      id: "reject",
-      label: "Reject",
-      description: "Reject the pending interaction and provide a reason when required.",
-    },
-  );
-}
-
-/**
- * The resolver audience carried by an `issue_thread_interaction` feed row
- * (PAP-17287). A collapsed queue row offers Accept/Reject long before anything
- * fetches the interaction itself, so the audience the server will enforce has
- * to ride along with the item — the queue must never ask for a decision without
- * saying whose decision it is.
- *
- * Facts only. The stored columns are canonicalized through the same helper the
- * resolution evaluator uses, so a pre-migration row cannot read as `Anyone`
- * here while the API still treats it as `not_creator`.
- */
-export function interactionResolverAudience(
-  row: {
-    addresseeAgentId: string | null;
-    addresseeUserId?: string | null;
-    createdByAgentId: string | null;
-    requestedResolverPolicy: string;
-    effectiveResolverPolicy: string;
-    resolverPolicyProvenance: string | null;
-    effectiveResolverPolicySource: string | null;
-  },
-  agentName: (agentId: string) => string | null,
-): AttentionResolverAudience {
-  const provenance = (row.resolverPolicyProvenance
-    ?? (row.requestedResolverPolicy === "board_only" || row.requestedResolverPolicy === "board_or_agents"
-      ? "legacy_inherited_restriction"
-      : "inherited")) as IssueThreadInteractionResolverPolicyProvenance;
-  return {
-    requestedResolverPolicy: canonicalizeStoredResolverPolicy(row.requestedResolverPolicy, provenance),
-    effectiveResolverPolicy: canonicalizeStoredResolverPolicy(row.effectiveResolverPolicy, provenance),
-    effectiveResolverPolicySource:
-      (row.effectiveResolverPolicySource ?? "requested") as IssueThreadInteractionEffectiveResolverPolicySource,
-    resolverPolicyProvenance: provenance,
-    addresseeAgentId: row.addresseeAgentId,
-    addresseeUserId: row.addresseeUserId ?? null,
-    addresseeName: row.addresseeAgentId ? agentName(row.addresseeAgentId) : null,
-    createdByAgentId: row.createdByAgentId,
-    createdByAgentName: row.createdByAgentId ? agentName(row.createdByAgentId) : null,
-  };
+    whyNow: `${interactionLabel(interaction.kind)} on an issue thread.`,
+    decisionVerbs: interactionVerbs(interaction.kind, payload),
+    inlineResolvable: true,
+    entryRule: "issue_thread_interactions.status = 'pending'",
+    exitRule: "Interaction resolves, expires, fails, or is cancelled.",
+    dedupKey: `interaction:${interaction.id}`,
+    severity: "medium",
+    activityAt: toIso(interaction.updatedAt),
+    createdAt: toIso(interaction.createdAt),
+    updatedAt: toIso(interaction.updatedAt),
+    relatedIssue: issueSubject(prefix, issue),
+    ...issueContext(issue),
+    detail: null,
+    resolverAudience: interactionResolverAudience(
+      interaction,
+      (agentId) => companyAgentMap.get(agentId)?.name ?? null,
+    ),
+  });
 }
 
 function budgetObservedPercent(amountObserved: number, amountLimit: number) {
@@ -2053,7 +1988,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
     Math.max(Math.trunc(serviceOptions.openDecisionLimit ?? OPEN_DECISION_DEFAULT_LIMIT), 1),
     OPEN_DECISION_MAX_LIMIT,
   );
-  async function list(companyId: string, options: AttentionListOptions = {}, questionIssueIds?: readonly string[]): Promise<AttentionFeed> {
+  async function list(companyId: string, options: AttentionListOptions = {}): Promise<AttentionFeed> {
       if (options.all && !options.queue && !options.allowUnscopedAll) {
         throw badRequest("all requires a queue filter");
       }
@@ -2127,9 +2062,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         collected.push(item);
       };
 
-      const includeApprovals = !questionIssueIds && !options.excludeSources?.includes("approval");
-      const includeAllSources = !questionIssueIds;
-      const includeJoins = includeAllSources && !options.excludeSources?.includes("join_request");
+      const includeApprovals = !options.excludeSources?.includes("approval");
+      const includeAllSources = true;
+      const includeJoins = !options.excludeSources?.includes("join_request");
 
       const {
         pre: {
@@ -2169,7 +2104,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         includeJoins,
         all: options.all,
         openDecisionLimit,
-        questionIssueIds,
       });
 
       const getExecutionIssue = (issueId: string | null | undefined): IssueSummaryRow | IssueSubjectRow | null => {
@@ -2236,57 +2170,25 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         const issue = getInteractionIssue(interaction.issueId);
         if (!issue) continue;
         const payload = readRecord(interaction.payload);
-        const isPlanTarget = interaction.kind === "request_confirmation" && isPlanDocumentTarget(payload);
-        const dedupKey = `interaction:${interaction.id}`;
+        const item = buildInteractionItem({
+          companyId,
+          prefix,
+          interaction,
+          issue,
+          payload,
+          companyAgentMap,
+        });
         if (!summaryOnly) {
-          contextIssueIdByDedupKey.set(dedupKey, interaction.issueId);
-          imageIssueIdByDedupKey.set(dedupKey, interaction.issueId);
-          interactionDetailMetaByDedupKey.set(dedupKey, {
+          contextIssueIdByDedupKey.set(item.dedupKey, interaction.issueId);
+          imageIssueIdByDedupKey.set(item.dedupKey, interaction.issueId);
+          interactionDetailMetaByDedupKey.set(item.dedupKey, {
             kind: interaction.kind,
             payload,
             issueId: interaction.issueId,
             issue,
           });
         }
-        add(createItem({
-          companyId,
-          sourceKind: "issue_thread_interaction",
-          subject: {
-            kind: "interaction",
-            id: interaction.id,
-            companyId,
-            title: isPlanTarget && issue ? `Plan approval - ${issue.title}` : interaction.title ?? interaction.summary ?? interactionLabel(interaction.kind),
-            identifier: null,
-            status: interaction.status,
-            href: issue ? `${issueHref(prefix, issue)}#interaction-${interaction.id}` : null,
-            metadata: {
-              kind: interaction.kind,
-              issueId: interaction.issueId,
-              createdByAgentId: interaction.createdByAgentId,
-              createdByUserId: interaction.createdByUserId,
-              isPlanTarget,
-              targetDocumentKey: isPlanTarget ? "plan" : null,
-              requestKind: interactionRequestKind(interaction.kind, payload),
-            },
-          },
-          whyNow: `${interactionLabel(interaction.kind)} on an issue thread.`,
-          decisionVerbs: interactionVerbs(interaction.kind, payload),
-          inlineResolvable: true,
-          entryRule: "issue_thread_interactions.status = 'pending'",
-          exitRule: "Interaction resolves, expires, fails, or is cancelled.",
-          dedupKey,
-          severity: "medium",
-          activityAt: toIso(interaction.updatedAt),
-          createdAt: toIso(interaction.createdAt),
-          updatedAt: toIso(interaction.updatedAt),
-          relatedIssue: issue ? issueSubject(prefix, issue) : null,
-          ...issueContext(issue),
-          detail: null,
-          resolverAudience: interactionResolverAudience(
-            interaction,
-            (agentId) => companyAgentMap.get(agentId)?.name ?? null,
-          ),
-        }), { issueId: interaction.issueId, addresseeUserId: interaction.addresseeUserId }, {
+        add(item, { issueId: interaction.issueId, addresseeUserId: interaction.addresseeUserId }, {
           content: interaction.changeContent,
           since: interaction.createdAt,
           required: interaction.required,
@@ -3254,11 +3156,38 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
   }
   return {
     list: (companyId: string, options: AttentionListOptions = {}) => list(companyId, options),
-    taskQuestions: async (companyId: string, issueIds: readonly string[], options: { actor: AuthorizationActor; userId: string; precomputedReadCondition?: SQL<boolean> }): Promise<AttentionItem[]> => {
-      if (issueIds.length === 0) return [];
-      const feed = await list(companyId, { ...options, all: true, allowUnscopedAll: true }, issueIds);
-      return feed.items;
-    },
+    taskQuestions: (
+      companyId: string,
+      issueIds: readonly string[],
+      options: { actor: AuthorizationActor; userId: string; precomputedReadCondition?: SQL<boolean> },
+    ): Promise<AttentionItem[]> =>
+      loadTaskQuestions(
+        db,
+        companyId,
+        issueIds,
+        options,
+        serviceOptions.now?.() ?? Date.now(),
+        {
+          createReadDb: (sourceDb) => createStatementLimitedDb(sourceDb, ATTENTION_READ_CONCURRENCY),
+          loadCompanyAttentionConfig,
+          dismissalByKey,
+          resolveIssueAudienceContextMap,
+          resolveAttentionAudience,
+          resolveAttentionStale,
+          escalateStaleAudience,
+          attentionChangeFingerprint,
+          activeDismissalState,
+          compareAttentionItems,
+          buildInteractionItem,
+          enrichAttentionItems,
+          interactionDetail,
+          resolveBlockingIssue,
+          issueImages,
+          readMetadataAgentId,
+          readMetadataRequesterUserId,
+          timestamp,
+        },
+      ),
     summary: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing"> = {}): Promise<AttentionSummary> => {
       const loadColdSummary = async ({ background }: { background: boolean }): Promise<AttentionSummary> => {
         const { items: _items, nextCursor: _cursor, ...summary } = await list(companyId, {
