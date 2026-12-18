@@ -95,6 +95,11 @@ export function invalidateSkillRequestCache(db: object, companyId: string): void
   }
 }
 
+/** The project bindings that grant access to a company's project-scoped skill source. */
+function sourceBindingRule(companyId: string) {
+  return and(eq(projectSkillSources.companyId, companyId), isNotNull(projectSkillSources.sourceId))!;
+}
+
 export function skillAccessService(db: Db, actor = currentSkillActor()) {
   function canReadCompany(companyId: string) {
     return actor?.type !== 'none' && !(actor?.type === 'agent' && actor.companyId !== companyId)
@@ -103,7 +108,7 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
   }
   async function projectIds(companyId: string, sourceId?: string) {
     const bindings = await db.select({ sourceId: projectSkillSources.sourceId, projectId: projectSkillSources.projectId })
-      .from(projectSkillSources).where(and(eq(projectSkillSources.companyId, companyId), isNotNull(projectSkillSources.sourceId),
+      .from(projectSkillSources).where(and(sourceBindingRule(companyId),
         ...(sourceId ? [eq(projectSkillSources.sourceId, sourceId)] : [])));
     if (!actor) return bindings;
     const access = authorizationService(db);
@@ -120,10 +125,10 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
     const sources = await db.select({
       id: companySkillSources.id,
       scope: companySkillSources.accessScope,
-      // Columns are qualified explicitly: a single-table select renders them unqualified.
-      projectIds: sql<string[] | null>`case when "company_skill_sources"."access_scope" = 'company' then null else (
-        select json_agg(distinct "bound"."project_id") from "project_skill_sources" as "bound"
-        where "bound"."company_id" = ${companyId} and "bound"."source_id" = "company_skill_sources"."id") end`,
+      // The outer column is qualified explicitly: a single-table select renders it unqualified.
+      projectIds: sql<string[] | null>`case when ${companySkillSources.accessScope} = 'company' then null else (
+        select json_agg(distinct ${projectSkillSources.projectId}) from ${projectSkillSources}
+        where ${sourceBindingRule(companyId)} and ${projectSkillSources.sourceId} = "company_skill_sources"."id") end`,
     }).from(companySkillSources).where(eq(companySkillSources.companyId, companyId));
     const boundProjectIds = [...new Set(sources.flatMap(source => source.scope === 'company' ? [] : source.projectIds ?? []))];
     if (!boundProjectIds.length) {

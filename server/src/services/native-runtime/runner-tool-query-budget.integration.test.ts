@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
-import { companies, companySkills, companySkillSources, documents, issueDocuments, issues, projectSkillSources } from "@paperclipai/db";
+import { activityLog, companies, companySkills, companySkillSources, documents, heartbeatRuns, issueDocuments, issues, projectSkillSources } from "@paperclipai/db";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
 import { documentService } from "../documents.js";
@@ -113,6 +113,31 @@ describe("runner tool query budget", () => {
     const startedAudit = queries.findIndex(query => /^insert into "activity_log"/.test(query));
     expect(startedAudit).toBeGreaterThan(binds[0]!);
     expect(startedAudit).toBeLessThan(binds[1]!);
+  });
+
+  it("records a refused download and runs no host command when authority ends during the storage read", async () => {
+    const phases: string[] = [];
+    const runner = { execute: async (input: { args?: string[] }) => {
+      phases.push(JSON.parse(input.args!.at(-1)!).phase);
+      return { exitCode: 0, signal: null, stdout: "ok", stderr: "", timedOut: false, pid: null, startedAt: null };
+    } };
+    const f = await server.fixture({ connectionScenario: "fresh" });
+    // The run is cancelled while storage returns the artifact.
+    const storage = Object.create(f.storage) as typeof f.storage;
+    storage.getObject = async (...args: Parameters<typeof f.storage.getObject>) => {
+      await server.db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, f.runId));
+      return f.storage.getObject(...args);
+    };
+    const authority = new PaperclipRunnerToolAuthority(server.db, { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+      runId: f.runId, apiUrl: f.apiUrl, storage, apiToolsEnabled: true, executionTargetKind: "remote", workspaceRoot: "/remote/workspace",
+      installRemoteArtifact: createArtifactInstaller("/remote/workspace", runner) });
+    const bytes = Buffer.from("API escape hatch fixture\n");
+    await expect(authority.execute({ tool: "download_artifact", callId: randomUUID(), arguments: { artifactId: f.artifactId,
+      destination: "sample-copy.txt", byteSize: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") } })).rejects.toThrow();
+    expect(phases).toEqual([]);
+    const audits = await server.db.select({ details: activityLog.details }).from(activityLog)
+      .where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "runner.artifact_install")));
+    expect(audits.map(row => (row.details as { outcome?: string }).outcome).sort()).toEqual(["refused", "started"]);
   });
 
   it("binds once for get_identity", async () => {
