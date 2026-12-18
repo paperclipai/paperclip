@@ -130,6 +130,50 @@ describe("shouldReconcileOnInitialHealthyOpen for audit and artifacts feeds", ()
       shouldReconcileOnInitialHealthyOpen(
         COMPANY_ID,
         {
+          queryKey: queryKeys.records.databases(COMPANY_ID),
+          state: { data: { databases: [], folders: [] }, dataUpdatedAt: freshUpdatedAt, fetchStatus: "idle" },
+        },
+        { now: NOW },
+      ),
+    ).toBe(false);
+
+    expect(
+      shouldReconcileOnInitialHealthyOpen(
+        COMPANY_ID,
+        {
+          queryKey: queryKeys.records.detail(COMPANY_ID, "rec-1"),
+          state: { data: { id: "rec-1" }, dataUpdatedAt: freshUpdatedAt, fetchStatus: "idle" },
+        },
+        { now: NOW },
+      ),
+    ).toBe(true);
+
+    expect(
+      shouldReconcileOnInitialHealthyOpen(
+        COMPANY_ID,
+        {
+          queryKey: queryKeys.records.history(COMPANY_ID, "rec-1"),
+          state: { data: [], dataUpdatedAt: freshUpdatedAt, fetchStatus: "idle" },
+        },
+        { now: NOW },
+      ),
+    ).toBe(true);
+
+    expect(
+      shouldReconcileOnInitialHealthyOpen(
+        COMPANY_ID,
+        {
+          queryKey: queryKeys.records.documentRevisions(COMPANY_ID, "rec-1"),
+          state: { data: [], dataUpdatedAt: freshUpdatedAt, fetchStatus: "idle" },
+        },
+        { now: NOW },
+      ),
+    ).toBe(true);
+
+    expect(
+      shouldReconcileOnInitialHealthyOpen(
+        COMPANY_ID,
+        {
           queryKey: queryKeys.records.query(COMPANY_ID, "aeo/queries", { limit: 100 }),
           state: { data: { pages: [], pageParams: [] }, dataUpdatedAt: staleUpdatedAt, fetchStatus: "idle" },
         },

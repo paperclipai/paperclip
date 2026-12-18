@@ -929,7 +929,7 @@ function isInitialOpenFreshSkippableQuery(
     // reads still reconcile.
     startsWithQueryKey(queryKey, ["audit", companyId]) ||
     startsWithQueryKey(queryKey, ["artifacts", companyId]) ||
-    startsWithQueryKey(queryKey, queryKeys.records.all(companyId))
+    (queryKey[0] === "records" && queryKey[1] === companyId && (queryKey[2] === "databases" || queryKey[2] === "database" || queryKey[2] === "query" || queryKey[2] === "list"))
   );
 }
 

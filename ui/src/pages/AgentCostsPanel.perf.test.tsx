@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CostByAgent, CostByAgentModel } from "@paperclipai/shared";
+import { costsByAgentModelQueryOptions, costsByAgentQueryOptions } from "@/lib/costs-queries";
 import { queryKeys } from "@/lib/queryKeys";
 import { AgentCostsPanel } from "./AgentCostsPanel";
 
@@ -259,5 +260,29 @@ describe("AgentCostsPanel shared cost cache and abort propagation", () => {
         "Atlas's costs could not be loaded",
       );
     });
+  });
+
+  it("shares by-agent and by-agent-model cache entries with Costs overview queries (1x fetch across both surfaces)", async () => {
+    const now = new Date();
+    const mtdFrom = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+
+    await client.fetchQuery(costsByAgentQueryOptions(COMPANY_ID, mtdFrom, "mtd", mtdFrom, now.toISOString()));
+    await client.fetchQuery(costsByAgentModelQueryOptions(COMPANY_ID, mtdFrom, "mtd", mtdFrom, now.toISOString()));
+    expect(mockCostsApi.byAgent).toHaveBeenCalledTimes(1);
+    expect(mockCostsApi.byAgentModel).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <AgentCostsPanel agentId="agent-1" agentName="Atlas" companyId={COMPANY_ID} />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("claude-sonnet-4");
+    });
+    expect(mockCostsApi.byAgent).toHaveBeenCalledTimes(1);
+    expect(mockCostsApi.byAgentModel).toHaveBeenCalledTimes(1);
   });
 });

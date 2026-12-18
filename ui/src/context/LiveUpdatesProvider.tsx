@@ -3248,7 +3248,7 @@ function canUseLiveSession(sessionStatus: string, hasSession: boolean, deploymen
 export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
   const { visible } = usePageVisibility();
   const wasHidden = useRef(!visible);
-  const openedSocketScopeRef = useRef<string | null>(null);
+  const openedSocketScopesRef = useRef<Set<string>>(new Set());
   const hasNeededSocketRecovery = useRef(!visible);
   const { selectedCompanyId, selectedCompany } = useCompany();
   const queryClient = useQueryClient();
@@ -3430,8 +3430,8 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         // too. Reconcile that gap as well as reconnects: events are not replayed.
         // Skip freshly booted company-wide lists and seed the spaced lanes'
         // baseline so mount reads are not immediately doubled 1 second later.
-        const initialHealthyOpen = openedSocketScopeRef.current !== socketScopeKey && !hasNeededSocketRecovery.current;
-        openedSocketScopeRef.current = socketScopeKey;
+        const initialHealthyOpen = !openedSocketScopesRef.current.has(socketScopeKey) && !hasNeededSocketRecovery.current;
+        openedSocketScopesRef.current.add(socketScopeKey);
         // Browser lists stop polling on an empty result. A reconcile that joins
         // an older read needs one more read after it. Scan before reconciling,
         // so the reconcile's own reads are not followed up again.

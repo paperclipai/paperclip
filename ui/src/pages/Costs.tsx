@@ -43,6 +43,7 @@ import { useCloudInstance } from "../hooks/useCloudInstance";
 import { useDateRange, PRESET_KEYS, PRESET_LABELS } from "../hooks/useDateRange";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
 import { usePageContentReady } from "../hooks/usePageContentReady";
+import { costsByAgentModelQueryOptions, costsByAgentQueryOptions } from "../lib/costs-queries";
 import { retainQuotaWindows } from "../lib/quota-refresh";
 import { costReportQueryCompanyId, queryKeys } from "../lib/queryKeys";
 import { billingTypeDisplayName, cn, formatCents, formatTokens, providerDisplayName } from "../lib/utils";
@@ -420,8 +421,12 @@ export function Costs({
   } = useQuery({
     queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "overview"],
     queryFn: async ({ signal }) => {
+      const byAgentOptions = costsByAgentQueryOptions(companyId, reportQueryFrom, reportQueryTo, from || undefined, to || undefined);
+      const overviewInvalidated = queryClient.getQueryState([...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "overview"])?.isInvalidated;
       const [byAgent, byProject] = await Promise.all([
-        costsApi.byAgent(companyId, from || undefined, to || undefined, { signal }),
+        overviewInvalidated
+          ? costsApi.byAgent(companyId, from || undefined, to || undefined, { signal }).then((rows) => { queryClient.setQueryData(byAgentOptions.queryKey, rows, { updatedAt: Date.now() }); return rows; })
+          : queryClient.fetchQuery(byAgentOptions),
         costsApi.byProject(companyId, from || undefined, to || undefined, { signal }),
       ]);
       return { byAgent, byProject };
@@ -445,17 +450,9 @@ export function Costs({
     error: agentModelError,
     refetch: refetchAgentModels,
   } = useQuery({
-    queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "by-agent-model"],
-    queryFn: ({ signal }) => costsApi.byAgentModel(companyId, from || undefined, to || undefined, { signal }),
-    enabled:
-      !!selectedCompanyId &&
-      customReady &&
-      showSummaryChrome &&
-      activeMainTab === "overview" &&
-      expandedAgents.size > 0,
+    ...costsByAgentModelQueryOptions(companyId, reportQueryFrom, reportQueryTo, from || undefined, to || undefined),
+    enabled: !!selectedCompanyId && customReady && showSummaryChrome && activeMainTab === "overview" && expandedAgents.size > 0,
     placeholderData: keepPreviousPeriodData(companyId),
-    refetchInterval: 30_000,
-    staleTime: 10_000,
   });
 
   const modelEventTotal = useMemo(

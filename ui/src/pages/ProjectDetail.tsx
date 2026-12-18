@@ -37,6 +37,7 @@ import { buildProjectWorkspaceSummaries } from "../lib/project-workspaces-tab";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import { projectRouteRef } from "../lib/utils";
 import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
+import { PROJECT_ISSUES_STALE_TIME_MS, projectIssuesQueryOptions, projectWorkspaceIssuesQueryOptions } from "./project-detail/project-issues-query";
 import { PROJECT_ICONS } from "../lib/project-icons";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { Button } from "@/components/ui/button";
@@ -278,24 +279,7 @@ function ProjectPluginOperationsList({ projectId, companyId, pluginKey, issuesQu
 
 /* ── Main project page ── */
 
-const PROJECT_ISSUES_STALE_TIME_MS = 30_000;
 const PROJECT_ISSUES_PAGE_LIMIT = 500;
-
-function projectIssuesQueryOptions(
-  companyId: string | null | undefined,
-  projectId: string | null | undefined,
-  includeAgentCreatedTasks: boolean,
-  projection?: "index",
-) {
-  const baseKey = queryKeys.issues.listByProject(companyId ?? "__none__", projectId ?? "__none__");
-  return {
-    queryKey: projection ? ([...baseKey, includeAgentCreatedTasks, projection] as const) : ([...baseKey, includeAgentCreatedTasks] as const),
-    queryFn: ({ signal }: { signal?: AbortSignal }) =>
-      issuesApi.listAll(companyId!, { projectId: projectId!, includeRoutineExecutions: true, includeAgentCreatedTasks, ...(projection ? { projection } : {}) }, { signal }),
-    staleTime: PROJECT_ISSUES_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-  };
-}
 
 export function ProjectDetail() {
   const { companyPrefix, projectId, filter } = useParams<{
@@ -383,7 +367,7 @@ export function ProjectDetail() {
     ...projectIssuesQueryOptions(resolvedCompanyId, resolvedProjectId, showAgentCreatedTasks),
     queryFn: async ({ signal }) => {
       const issues = await issuesApi.listAll(resolvedCompanyId!, { projectId: resolvedProjectId!, includeRoutineExecutions: true, includeAgentCreatedTasks: showAgentCreatedTasks }, { signal });
-      if (showAgentCreatedTasks) queryClient.setQueryData(projectIssuesQueryOptions(resolvedCompanyId, resolvedProjectId, true, "index").queryKey, issues, { updatedAt: Date.now() });
+      if (showAgentCreatedTasks) queryClient.setQueryData(projectWorkspaceIssuesQueryOptions(resolvedCompanyId, resolvedProjectId).queryKey, issues, { updatedAt: Date.now() });
       return issues;
     },
     enabled: Boolean(activeTab === "list" && resolvedCompanyId && resolvedProjectId),
@@ -429,7 +413,7 @@ export function ProjectDetail() {
     ? queryClient.getQueryState<Issue[]>(projectIssuesQueryOptions(resolvedCompanyId, resolvedProjectId, true).queryKey)
     : undefined;
   const workspaceTabIssuesQuery = useQuery({
-    ...projectIssuesQueryOptions(resolvedCompanyId, resolvedProjectId, true, "index"),
+    ...projectWorkspaceIssuesQueryOptions(resolvedCompanyId, resolvedProjectId),
     initialData: () => (fullWorkspaceIssuesState?.data !== undefined && !fullWorkspaceIssuesState.isInvalidated ? fullWorkspaceIssuesState.data : undefined),
     initialDataUpdatedAt: () => (fullWorkspaceIssuesState?.data !== undefined && !fullWorkspaceIssuesState.isInvalidated ? fullWorkspaceIssuesState.dataUpdatedAt : undefined),
     enabled: Boolean(resolvedCompanyId && resolvedProjectId && isolatedWorkspacesEnabled && shouldFetchUnfilteredWorkspaceIssues),

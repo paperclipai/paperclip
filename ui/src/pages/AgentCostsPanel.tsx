@@ -2,14 +2,13 @@ import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Coins, DollarSign, PlayCircle, ReceiptText } from "lucide-react";
 import type { CostByAgent, CostByAgentModel } from "@paperclipai/shared";
-import { costsApi } from "../api/costs";
 import { CostAmount } from "../components/CostAmount";
 import { EmptyState } from "../components/EmptyState";
 import { MetricCard } from "../components/MetricCard";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { Button } from "@/components/ui/button";
 import { useDateRange, PRESET_KEYS, PRESET_LABELS } from "../hooks/useDateRange";
-import { queryKeys } from "../lib/queryKeys";
+import { costsByAgentModelQueryOptions, costsByAgentQueryOptions } from "../lib/costs-queries";
 import { billingTypeDisplayName, formatCents, formatTokens, providerDisplayName } from "../lib/utils";
 
 export function agentCostRow(rows: readonly CostByAgent[] | undefined, agentId: string): CostByAgent | null {
@@ -22,28 +21,18 @@ export function agentModelCostRows(rows: readonly CostByAgentModel[] | undefined
     .sort((a, b) => b.costCents - a.costCents);
 }
 
-const AGENT_COSTS_STALE_TIME_MS = 30_000;
-
 export function AgentCostsPanel({ agentId, agentName, companyId }: { agentId: string; agentName: string; companyId: string }) {
   const { preset, setPreset, customFrom, setCustomFrom, customTo, setCustomTo, from, to, customReady } = useDateRange();
   const reportFrom = ["custom", "mtd", "ytd"].includes(preset) ? from || undefined : undefined;
   const reportTo = preset === "custom" ? to || undefined : preset;
   const enabled = Boolean(companyId) && customReady;
   const byAgentQuery = useQuery({
-    queryKey: [...queryKeys.costs(companyId, reportFrom, reportTo), "by-agent"],
-    queryFn: ({ signal }) => costsApi.byAgent(companyId, from || undefined, to || undefined, { signal }),
+    ...costsByAgentQueryOptions(companyId, reportFrom, reportTo, from || undefined, to || undefined),
     enabled,
-    staleTime: AGENT_COSTS_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-    refetchInterval: AGENT_COSTS_STALE_TIME_MS,
   });
   const byAgentModelQuery = useQuery({
-    queryKey: [...queryKeys.costs(companyId, reportFrom, reportTo), "by-agent-model"],
-    queryFn: ({ signal }) => costsApi.byAgentModel(companyId, from || undefined, to || undefined, { signal }),
+    ...costsByAgentModelQueryOptions(companyId, reportFrom, reportTo, from || undefined, to || undefined),
     enabled,
-    staleTime: AGENT_COSTS_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-    refetchInterval: AGENT_COSTS_STALE_TIME_MS,
   });
   const row = useMemo(() => agentCostRow(byAgentQuery.data, agentId), [byAgentQuery.data, agentId]);
   const models = useMemo(() => agentModelCostRows(byAgentModelQuery.data, agentId), [byAgentModelQuery.data, agentId]);
