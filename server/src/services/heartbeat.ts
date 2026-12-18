@@ -4984,6 +4984,7 @@ export function heartbeatService(
         assignedWork: {
           listSuspects: async (scope, cursor, limit) => recovery.assignedWork.listSuspects(
             { ...scope, createdAfter: await getWorktreeExecutionCutoff() }, cursor, limit),
+          prefetchBatch: recovery.assignedWork.prefetchBatch,
           checkIssue: recovery.assignedWork.checkIssue,
         },
         schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,

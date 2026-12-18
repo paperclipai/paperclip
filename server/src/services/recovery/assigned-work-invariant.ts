@@ -147,6 +147,7 @@ export type AssignedWorkFacts = {
     queuedStall?: { personWork: boolean; replacement: boolean; queuedSince: Date } | null }>;
   latestRun: {
     id: string;
+    agentId?: string | null;
     status: string;
     runtimeMode?: string | null;
     errorCode: string | null;

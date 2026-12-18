@@ -2582,7 +2582,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
    */
   async function decide(
     input: ToolAccessDecisionInput,
-    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision;
+    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: Pick<ToolAccessDecision, "policyExplanation">;
       /** Receives the context of each uncached decision this call makes. */
       captureContext?: (context: DecidedToolAccessContext) => void } = {},
   ): Promise<ToolAccessDecision> {
@@ -2595,7 +2595,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
   async function decideInternal(
     input: ToolAccessDecisionInput,
-    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision;
+    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: Pick<ToolAccessDecision, "policyExplanation">;
       captureContext?: (context: DecidedToolAccessContext) => void },
     consumedRateAdmissions: ConsumedRateAdmission[],
   ): Promise<ToolAccessDecision> {
@@ -2754,9 +2754,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           if (admittedRates?.some(admission => admission.policyId === policy.id && admission.versionHash === versionHash)) continue;
           const shared = options.sharedRateDecision?.policyExplanation?.consumedRateAdmissions;
           const bucketKey = `${policy.id}:${rateBucket(rateLimitRule(policy)!, ctx)}`;
-          if (input.consumeRateLimit === true && Array.isArray(shared) && shared.some(item => isRecord(item)
+          if (Array.isArray(shared) && shared.some(item => isRecord(item)
             && item.policyId === policy.id && item.versionHash === versionHash && item.bucketKey === bucketKey)) {
-            consumedRateAdmissions.push({ policyId: policy.id, versionHash, bucketKey });
+            if (input.consumeRateLimit === true) consumedRateAdmissions.push({ policyId: policy.id, versionHash, bucketKey });
             continue;
           }
           const state = await enforceRateLimit(policy, ctx, input.consumeRateLimit === true);
@@ -2975,6 +2975,14 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     }
   }
 
+  async function findInvocationByKey(companyId: string, idempotencyKey: string) {
+    const [existing] = await db.select().from(toolInvocations).where(and(
+      eq(toolInvocations.companyId, companyId),
+      eq(toolInvocations.idempotencyKey, idempotencyKey),
+    ));
+    return existing;
+  }
+
   async function recordInvocation(
     input: ToolAccessDecisionInput,
     accessDecision: ToolAccessDecision,
@@ -2994,10 +3002,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       ? `${unscopedIdempotencyKey}:opened_by:${sha256(sessionOpener)}`
       : unscopedIdempotencyKey;
     if (idempotencyKey) {
-      const [existing] = await db.select().from(toolInvocations).where(and(
-        eq(toolInvocations.companyId, input.companyId),
-        eq(toolInvocations.idempotencyKey, idempotencyKey),
-      ));
+      const existing = await findInvocationByKey(input.companyId, idempotencyKey);
       if (existing) return { invocation: existing, replayed: true, actionRequest: null };
     }
     const unattributedEarlierOperation = () => conflict(
@@ -3647,6 +3652,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     admitInvocation,
     writeAudit,
     recordInvocation,
+    findInvocationByKey,
     summarizeAndRedact,
     listPolicies,
     reorderPolicies,

@@ -3,14 +3,14 @@ import { randomUUID } from "node:crypto";
 import { resolve, join } from "node:path";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { eq, sql } from "drizzle-orm";
-import { environmentLeases, environments, heartbeatRuns, nativeRunFinalizations, issueRecoveryActions, issues, completionContracts, nativeRunResults, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
+import { environmentLeases, environments, heartbeatRuns, nativeRunFinalizations, issues, completionContracts, nativeRunResults, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { beforeAll, expect, it, vi } from "vitest";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { DurablePrpControlPlane, createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary, canonicalNativeRuntimeContextDigest } from "../../vendor/paperclip-runner/index.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
-import { reconcileNativeFinalizations, claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
+import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
 import { prepareNativeWorkspaceSync } from "./native-workspace-sync.js";
 import { workspaceOperationService } from "../workspace-operations.js";
 import type { EnvironmentLease } from "@paperclipai/shared";
@@ -100,34 +100,36 @@ describeEmbeddedPostgres("native runner restart recovery: preparation", () => {
           if (message.error) { clearTimeout(deadline); reject(new Error(message.error)); }
         });
       });
-      expect(result).toMatchObject({ commands: 0, errorMessage: "local_runtime_api_listener_unavailable" });
+      expect(result).toMatchObject({
+        commands: 0,
+        errorName: "NativeControllerDetachedForRestartError",
+        errorMessage: "native_controller_detached_for_restart",
+      });
       expect(await exited).toBe(0);
       const [handoff] = await fixture.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, fixture.runId));
-      if (mode === "provider event") {
-        expect(handoff).toMatchObject({ phase: "terminal_failure", nextAttemptAt: null,
-          failureDetail: { recoveryMode: "ambiguous_state", providerSessionEstablished: true } });
-        expect(await claimNativeSessionResumptions({ db: fixture.db, runnerInstanceId: "no-provider-replay",
-          runIds: [fixture.runId], deferIneligible: false })).toHaveLength(0);
-        return;
-      }
-      expect(handoff).toMatchObject({ phase: "retryable_failure", attempt: 1,
-        failureDetail: { originalFailureCode: "local_runtime_api_listener_unavailable", recoveryMode: "bootstrap_retry",
-          providerSessionEstablished: false, providerEventsExist: false, checkpointExists: false } });
+      expect(handoff).toMatchObject({ phase: "observed", recoveryState: "awaiting_runner_reattach", attempt: 1, failureCode: null });
       if (mode === "cancelled task") {
         await fixture.db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, fixture.issueId));
       }
-      const claims = (await Promise.all(["successor-a", "successor-b"].map(runnerInstanceId =>
-        claimNativeSessionResumptions({ db: fixture.db, runnerInstanceId, runIds: [fixture.runId],
-          now: new Date(handoff.nextAttemptAt!.getTime() + 1), deferIneligible: false }),
+      const claims = (await Promise.all(["successor-a", "successor-b"].map(name =>
+        claimNativeRestartRecoveries({
+          db: fixture.db,
+          runIds: [fixture.runId],
+          restartKind: "graceful",
+          controller: { bootId: `next-${name}`, pid: process.pid, processStartedAt: new Date() },
+        }),
       ))).flat();
-      if (mode === "cancelled task") { expect(claims).toHaveLength(0); return; }
-      expect(claims).toHaveLength(1);
+      const runnableClaims = claims.filter(claim => claim.kind === "bootstrap_incomplete");
+      if (mode === "provider event" || mode === "cancelled task") {
+        expect(runnableClaims).toHaveLength(0);
+        return;
+      }
+      expect(runnableClaims).toHaveLength(1);
+      expect(runnableClaims[0]).toMatchObject({ kind: "bootstrap_incomplete" });
       const [run] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
       expect(run).toMatchObject({ status: "running", nativeSessionId: fixture.native.normalizedSessionId });
-      const [action] = await fixture.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, fixture.issueId));
-      expect(action).toMatchObject({ ownerType: "agent", ownerAgentId: agentId });
       if (process.env.PAPERCLIP_TEST_DRAIN_CONTINUATION === "1") {
-        const claim = claims[0];
+        const claim = runnableClaims[0]!;
         const root = join(runtimeRoot, `continued-${fixture.runId}`);
         const home = join(root, "codex-home");
         await mkdir(home, { recursive: true });

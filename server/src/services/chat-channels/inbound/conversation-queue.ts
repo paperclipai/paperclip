@@ -60,7 +60,7 @@ import type {
   Message,
   Thread,
 } from "chat";
-import { DELIVERY_PROCESSING_STALE_MS, deliveryContentWasRedacted, setupDestinationActivationSuppressed, normalizedDeliveryThreadId, normalizedLifecycleTargetEventId, normalizedLifecycleEffect, deliveryReady, conversationDeliveryOrder, pendingInboundWakeupCondition, openConversationDeliveryIds, lifecycleRuntimeFence } from "./delivery-ledger.js";
+import { DELIVERY_PROCESSING_STALE_MS, deliveryContentWasRedacted, setupDestinationActivationSuppressed, normalizedDeliveryThreadId, normalizedLifecycleTargetEventId, normalizedLifecycleEffect, deliveryReady, conversationDeliveryOrder, pendingInboundWakeupCondition, openConversationDeliveryIds, openGlobalDeliveryIds, lifecycleRuntimeFence } from "./delivery-ledger.js";
 import { columnPlaceholder, preparedStatement } from "../../prepared-statements.js";
 import type { createChatMessageLifecycle } from "./lifecycle.js";
 import type { LiveInboundMessage } from "../runtime-types.js";
@@ -177,6 +177,7 @@ const nextInboundDeliveryAtStatement = preparedStatement((db) =>
     .from(chatDeliveries)
     .where(
       and(
+        inArray(chatDeliveries.id, openGlobalDeliveryIds()),
         sql`not exists (select 1 from chat_endpoints e where e.id = ${chatDeliveries.endpointId} and e.provider = 'agentmail')`,
         or(
           sql`${chatDeliveries.normalizedEvent}->'lifecycle' is not null`,

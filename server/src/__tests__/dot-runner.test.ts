@@ -1,4 +1,6 @@
 import { applyPendingMigrations } from "@paperclipai/db";
+import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createGrokRoutineDispatcher } from "../services/grok-bot/dispatcher.js";
 import { grokRoutineService } from "../services/grok-bot/routine.js";
@@ -125,7 +127,7 @@ describe("durable Dot Runner integration", () => {
     })).toMatchObject({ kind: "native", profile: { backend: "openai_dot_mcp" } });
   });
 
-  async function fixture(options: { cloudOrigin?: string; provider?: "openai_dot" | "grok_bot" } = {}) {
+  async function fixture(options: { cloudOrigin?: string; provider?: "openai_dot" | "grok_bot"; now?: () => number } = {}) {
     const provider = options.provider ?? "openai_dot";
     if (provider === "grok_bot") await instanceSettingsService(db).updateExperimental({ enableGrokBot: true, enableNativeRunner: true });
     const userId = randomUUID();
@@ -768,6 +770,58 @@ describe("durable Dot Runner integration", () => {
       await f.events.unsubscribe(f.principal, f.subscription); await f.events.stop();
     }
   }, 30000);
+
+  it.each(["offered", "accepted", "fenced", "expired"] as const)("sends one pickup reminder only for a current unaccepted Dot offer (%s)", async state => {
+    let now = Date.now();
+    const f = await fixture({ now: () => now });
+    const extraSubscription = { ...f.subscription, delivery: { ...f.subscription.delivery, url: "https://example.com/dot-secondary-hook" } };
+    if (state === "offered") await f.events.subscribe(f.principal, extraSubscription);
+    const initialDeliveryCount = state === "offered" ? 2 : 1;
+    const { run, assignment } = await offeredWork(f);
+    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, run.id));
+    const notifications = () => f.received.filter(event => event.data?.kind === "assignment");
+    const wake = vi.fn();
+    const unsubscribeWork = subscribeDatabaseWork(db, DELIVERY_QUEUES.dotEvents, (event, hints) => {
+      if (event === "settled" && hints?.has(`binding:${f.snapshot.bindingId}`)) wake();
+    });
+    try {
+      await f.events.tick();
+      expect(notifications()).toHaveLength(initialDeliveryCount);
+      const first = await f.broker.mailbox(f.principal);
+      const original = first.items.find(item => item.assignmentId === assignment.id)!;
+
+      if (state === "accepted" || state === "fenced") {
+        await db.update(dotRunnerAssignments).set({ status: state }).where(eq(dotRunnerAssignments.id, assignment.id));
+      } else if (state === "expired") {
+        await db.update(dotRunnerAssignments).set({ acceptBy: new Date(now) }).where(eq(dotRunnerAssignments.id, assignment.id));
+      }
+      now += 60_000;
+      await f.events.tick(null);
+      expect(wake).toHaveBeenCalledTimes(state === "offered" ? 1 : 0);
+      if (wake.mock.calls.length) await f.events.tick({ after: null, ids: [`binding:${f.snapshot.bindingId}`] });
+      const pending = (await f.broker.mailbox(f.principal, first.nextCursor)).items;
+      if (state === "offered") {
+        expect(pending).toMatchObject([{ kind: "assignment", assignmentId: assignment.id, references: original.references }]);
+        expect(notifications()).toHaveLength(4);
+        for (const notification of notifications().slice(2)) {
+          expect(notification.data.mailboxItemId).toBe(pending[0]?.id);
+          expect(notification.eventId).not.toBe(notifications()[0]?.eventId);
+        }
+      } else {
+        expect(pending).toEqual([]);
+        expect(notifications()).toHaveLength(1);
+      }
+      now += 60_000;
+      await f.events.tick();
+      expect(notifications()).toHaveLength(state === "offered" ? 4 : 1);
+      expect(await db.select({ id: dotRunnerAssignments.id }).from(dotRunnerAssignments).where(eq(dotRunnerAssignments.bindingId, f.snapshot.bindingId))).toEqual([{ id: assignment.id }]);
+    } finally {
+      unsubscribeWork();
+      if (state === "offered") await f.events.unsubscribe(f.principal, extraSubscription);
+      await f.events.unsubscribe(f.principal, f.subscription);
+      await f.events.stop();
+    }
+  });
 
   it("delivers deduplicated follow-up references only for the accepted current assignment", async () => {
     const f = await fixture(), { run, assignment } = await offeredWork(f);
