@@ -709,7 +709,7 @@ export async function createAssignedMcpTools(input: {
       // Keep offsets anchored to the pinned catalog while fresh grants only
       // decide which entries are returned from that stable sequence.
       const matches = [...tools].filter(([, { tool }]) => permits(tool)).filter(([name, { tool }]) =>
-        terms.every(term => `${name} ${tool.displayName} ${tool.description}`.toLowerCase().includes(term)))
+        terms.every(term => `${name} ${tool.name} ${tool.displayName} ${tool.description}`.toLowerCase().includes(term)))
         .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
       const page: ToolDefinition[] = [];
       let nextOffset = offset;
