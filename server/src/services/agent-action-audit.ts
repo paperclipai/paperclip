@@ -52,6 +52,69 @@ function excerpt(value: string, maxLength = 280) {
   return normalized.length <= maxLength ? normalized : `${normalized.slice(0, maxLength - 1)}…`;
 }
 
+const auditBaseSelect = {
+  id: activityLog.id,
+  companyId: activityLog.companyId,
+  actorType: activityLog.actorType,
+  actorId: activityLog.actorId,
+  action: activityLog.action,
+  entityType: activityLog.entityType,
+  entityId: activityLog.entityId,
+  agentId: activityLog.agentId,
+  runId: activityLog.runId,
+  details: activityLog.details,
+  createdAt: activityLog.createdAt,
+  cursorCreatedAt: sql<string>`to_char(${activityLog.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`.as("cursor_created_at"),
+};
+
+function queryAllAuditPage(
+  db: Db,
+  conditions: Parameters<typeof and>,
+  pageLimit: number,
+) {
+  return db.select({
+    ...auditBaseSelect,
+    responsibleUserId: activityLog.responsibleUserId,
+  }).from(activityLog).where(and(...conditions))
+    .orderBy(desc(activityLog.createdAt), desc(activityLog.id))
+    .limit(pageLimit);
+}
+
+function queryResponsibleUserAuditPage(
+  db: Db,
+  companyId: string,
+  responsibleUserId: string,
+  conditions: Parameters<typeof and>,
+  pageLimit: number,
+) {
+  const directArm = db.select({
+    ...auditBaseSelect,
+    responsibleUserId: activityLog.responsibleUserId,
+  }).from(activityLog).where(and(
+    ...conditions,
+    eq(activityLog.responsibleUserId, responsibleUserId),
+  )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(pageLimit);
+
+  const legacyRunArm = db.select({
+    ...auditBaseSelect,
+    responsibleUserId: heartbeatRuns.responsibleUserId,
+  }).from(activityLog).innerJoin(heartbeatRuns, and(
+    eq(heartbeatRuns.companyId, companyId),
+    eq(heartbeatRuns.id, activityLog.runId),
+  )).where(and(
+    ...conditions,
+    isNull(activityLog.responsibleUserId),
+    isNotNull(activityLog.runId),
+    eq(heartbeatRuns.companyId, companyId),
+    eq(heartbeatRuns.responsibleUserId, responsibleUserId),
+  )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(pageLimit);
+
+  const candidates = unionAll(directArm, legacyRunArm).as("agent_action_audit_candidates");
+  return db.select().from(candidates)
+    .orderBy(desc(candidates.createdAt), desc(candidates.id))
+    .limit(pageLimit);
+}
+
 export function agentActionAuditService(db: Db) {
   return {
     list: async (filters: AgentActionAuditFilters) => {
@@ -82,54 +145,15 @@ export function agentActionAuditService(db: Db) {
       }
 
       const pageLimit = sqlPositiveIntLiteral(filters.limit + 1) as unknown as number;
-      const baseSelect = {
-        id: activityLog.id,
-        companyId: activityLog.companyId,
-        actorType: activityLog.actorType,
-        actorId: activityLog.actorId,
-        action: activityLog.action,
-        entityType: activityLog.entityType,
-        entityId: activityLog.entityId,
-        agentId: activityLog.agentId,
-        runId: activityLog.runId,
-        details: activityLog.details,
-        createdAt: activityLog.createdAt,
-        cursorCreatedAt: sql<string>`to_char(${activityLog.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`.as("cursor_created_at"),
-      };
-
       const rows = filters.responsibleUserId
-        ? await (() => {
-          const directArm = db.select({
-            ...baseSelect,
-            responsibleUserId: activityLog.responsibleUserId,
-          }).from(activityLog).where(and(
-            ...conditions,
-            eq(activityLog.responsibleUserId, filters.responsibleUserId),
-          )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(pageLimit);
-          const legacyRunArm = db.select({
-            ...baseSelect,
-            responsibleUserId: heartbeatRuns.responsibleUserId,
-          }).from(activityLog).innerJoin(heartbeatRuns, and(
-            eq(heartbeatRuns.companyId, filters.companyId),
-            eq(heartbeatRuns.id, activityLog.runId),
-          )).where(and(
-            ...conditions,
-            isNull(activityLog.responsibleUserId),
-            isNotNull(activityLog.runId),
-            eq(heartbeatRuns.companyId, filters.companyId),
-            eq(heartbeatRuns.responsibleUserId, filters.responsibleUserId),
-          )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(pageLimit);
-          const candidates = unionAll(directArm, legacyRunArm).as("agent_action_audit_candidates");
-          return db.select().from(candidates)
-            .orderBy(desc(candidates.createdAt), desc(candidates.id))
-            .limit(pageLimit);
-        })()
-        : await db.select({
-          ...baseSelect,
-          responsibleUserId: activityLog.responsibleUserId,
-        }).from(activityLog).where(and(...conditions))
-          .orderBy(desc(activityLog.createdAt), desc(activityLog.id))
-          .limit(pageLimit);
+        ? await queryResponsibleUserAuditPage(
+          db,
+          filters.companyId,
+          filters.responsibleUserId,
+          conditions,
+          pageLimit,
+        )
+        : await queryAllAuditPage(db, conditions, pageLimit);
 
       const page = rows.slice(0, filters.limit);
       if (page.length === 0) {
@@ -144,11 +168,9 @@ export function agentActionAuditService(db: Db) {
       const documentEntityIds = [...new Set(page
         .filter((row) => row.entityType === "issue_document")
         .map((row) => row.entityId))];
-      const fallbackRunIds = filters.responsibleUserId
-        ? []
-        : [...new Set(page
-          .filter((row) => row.responsibleUserId == null && row.runId != null)
-          .map((row) => row.runId!))];
+      const fallbackRunIds = [...new Set(page
+        .filter((row) => row.responsibleUserId == null && row.runId != null)
+        .map((row) => row.runId!))];
       const [commentRows, issueRows, documentRows, fallbackRunRows, redactDetails] = await Promise.all([
         commentEntityIds.length === 0 ? Promise.resolve([]) : db.select({
           id: issueComments.id, body: issueComments.body, issueId: issues.id, identifier: issues.identifier, title: issues.title,

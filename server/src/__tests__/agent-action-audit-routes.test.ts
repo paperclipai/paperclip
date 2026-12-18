@@ -596,8 +596,13 @@ describePostgres("agent action audit routes", () => {
   });
 
   it("scans activity_log_company_created_idx without joining heartbeat_runs on actorScope=all and batches fallback run lookups", async () => {
-    const { company, agent, run } = await seed();
+    const { company, agent, otherAgent, run } = await seed();
     await db.delete(activityLog);
+    const secondRun = await db.insert(heartbeatRuns).values({
+      companyId: company.id,
+      agentId: otherAgent.id,
+      responsibleUserId: "legacy-user-2",
+    }).returning().then((rows) => rows[0]!);
     const base = new Date("2026-07-17T00:00:00.000Z").getTime();
     const bulkRows = Array.from({ length: 320 }, (_, i) => ({
       companyId: company.id,
@@ -607,8 +612,8 @@ describePostgres("agent action audit routes", () => {
       entityType: "company",
       entityId: company.id,
       agentId: agent.id,
-      runId: i === 319 ? run.id : null,
-      responsibleUserId: i === 319 ? null : "direct-user",
+      runId: i === 319 ? run.id : i === 318 ? secondRun.id : null,
+      responsibleUserId: i >= 318 ? null : "direct-user",
       createdAt: new Date(base + i * 1000),
     }));
     await db.insert(activityLog).values(bulkRows);
@@ -628,7 +633,11 @@ describePostgres("agent action audit routes", () => {
 
       expect(result.items).toHaveLength(10);
       expect(result.items[0]!.responsibleUserId).toBe("legacy-user");
-      expect(result.items[1]!.responsibleUserId).toBe("direct-user");
+      expect(result.items[1]!.responsibleUserId).toBe("legacy-user-2");
+      expect(result.items[2]!.responsibleUserId).toBe("direct-user");
+      expect(
+        queries.filter((q) => q.query.toLowerCase().includes('from "heartbeat_runs"')),
+      ).toHaveLength(1);
 
       const primaryQuery = queries.find((q) => q.query.toLowerCase().includes('from "activity_log"'));
       expect(primaryQuery).toBeDefined();
