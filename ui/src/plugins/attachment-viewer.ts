@@ -53,8 +53,10 @@ export function useAttachmentViewerSlot(attachment: ViewableAttachment | null | 
   return { slot, ready: slot !== null && !isLoading, pending };
 }
 
+const noViewers = (): ResolvedPluginSlot[] => [];
+
 export function useOpensInTaskPanel(enabled: boolean): (attachment: ViewableAttachment) => boolean {
-  const { slots } = usePluginSlots({ slotTypes: ["attachmentViewer"], enabled });
+  const { slots } = usePluginSlots({ slotTypes: ["attachmentViewer"], enabled, select: enabled ? undefined : noViewers });
   return useCallback(
     (attachment: ViewableAttachment) => enabled && (isTextAttachment(attachment) || findAttachmentViewer(slots, attachment) !== null),
     [enabled, slots],
