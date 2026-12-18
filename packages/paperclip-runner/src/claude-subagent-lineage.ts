@@ -51,6 +51,8 @@ export interface AcpxSettledSubagent {
 
 export interface AcpxSubagentAnnotations {
   paperclipSubagent?: AcpxSubagentIdentity;
+  /** Multiple subagents spawned by a single tool call (e.g. Antigravity `swarm(add)` with `n > 1` or `tasks`). */
+  paperclipSubagents?: readonly AcpxSubagentIdentity[];
   paperclipParentToolCallId?: string;
   paperclipSettledSubagents?: readonly AcpxSettledSubagent[];
 }

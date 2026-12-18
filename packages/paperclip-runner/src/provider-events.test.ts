@@ -1717,4 +1717,62 @@ describe("edit file changes", () => {
     });
     expect(validatePrpEvent(envelope(wait!)).ok).toBe(true);
   });
+
+  it("emits one paperclip.delegation.v1 event per entry when paperclipSubagents is populated", () => {
+    const mapped = canonicalProviderEventsFromAcpxRuntimeEvent(
+      {
+        type: "tool_call",
+        tag: "tool_call",
+        toolCallId: "call_multi",
+        status: "in_progress",
+        paperclipSubagents: [
+          {
+            delegationId: "call_multi:1",
+            role: "worker-1",
+            description: "Task 1",
+            prompt: "Do task 1",
+            model: "gemini-3-pro",
+            progress: null,
+            async: true,
+            state: "running",
+            result: null,
+          },
+          {
+            delegationId: "call_multi:2",
+            role: "worker-2",
+            description: "Task 2",
+            prompt: "Do task 2",
+            model: "gemini-3-pro",
+            progress: null,
+            async: true,
+            state: "running",
+            result: null,
+          },
+        ],
+      },
+      "fallback",
+      "turn-1",
+    );
+    expect(mapped).toHaveLength(2);
+    expect(mapped[0]).toMatchObject({
+      eventType: "delegation.started",
+      itemId: "call_multi:1",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "call_multi:1",
+        children: [{ childId: "call_multi:1", role: "worker-1", status: "running" }],
+      },
+    });
+    expect(mapped[1]).toMatchObject({
+      eventType: "delegation.started",
+      itemId: "call_multi:2",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "call_multi:2",
+        children: [{ childId: "call_multi:2", role: "worker-2", status: "running" }],
+      },
+    });
+    expect(validatePrpEvent(envelope(mapped[0]!)).ok).toBe(true);
+    expect(validatePrpEvent(envelope(mapped[1]!)).ok).toBe(true);
+  });
 });
