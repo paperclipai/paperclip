@@ -43,9 +43,18 @@ jobs:
         with:
           node-version: 24.21.0
           package-manager-cache: false
-      - name: Resolve the PR lockfile before hashing runtime inputs
-        if: github.event_name == 'pull_request'
-        run: pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile
+      - name: Resolve stale lockfile before hashing runtime inputs
+        run: |
+          set -euo pipefail
+          if ! pnpm install --frozen-lockfile --lockfile-only --offline --ignore-scripts; then
+            pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile
+            changed="$(git status --porcelain)"
+            if [ -n "$changed" ] && printf '%s\n' "$changed" | grep -Fvq ' pnpm-lock.yaml'; then
+              echo "Unexpected files changed during lockfile resolution:"
+              echo "$changed"
+              exit 1
+            fi
+          fi
       - name: Find an identical runtime from a successful master image build
         id: cached
         env:
