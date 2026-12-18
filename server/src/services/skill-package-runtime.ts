@@ -36,6 +36,36 @@ function originalFiles(version: StoredSkillVersion, manifest: SkillPackageManife
     return { ...file, ...mapping, encoding: mapping.encoding ?? file.encoding };
   });
 }
+const POPULATE_CONCURRENCY = 24;
+
+async function runBoundedPool<T>(
+  items: readonly T[],
+  concurrency: number,
+  work: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIndex = 0;
+  let hasError = false;
+  let firstError: unknown;
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (!hasError) {
+      const index = nextIndex++;
+      if (index >= items.length) return;
+      try {
+        await work(items[index]!);
+      } catch (error) {
+        if (!hasError) {
+          hasError = true;
+          firstError = error;
+        }
+        return;
+      }
+    }
+  }));
+  if (hasError) throw firstError;
+}
+
 export function skillPackageRuntime(db: Db) {
   const store = skillPackageStore(db);
   function readOriginalFile(version: StoredSkillVersion, sourcePath: string, maxBytes?: number, projected?: ProjectedFile) {
@@ -120,13 +150,21 @@ export function skillPackageRuntime(db: Db) {
     });
     async function populate(staging: string) {
       async function write(root?: string) {
+        const parentDirs = new Set<string>();
         for (const file of files) {
-          const target = path.join(staging, file.path);
-          await fs.mkdir(path.dirname(target), { recursive: true });
-          if (file.generated) await fs.writeFile(target, file.generated);
-          else await fs.copyFile(path.join(root!, file.sourcePath!), target);
-          await fs.chmod(target, file.executable ? 0o555 : 0o444);
+          const dir = path.dirname(path.join(staging, file.path));
+          if (dir !== staging) parentDirs.add(dir);
         }
+        await runBoundedPool([...parentDirs], POPULATE_CONCURRENCY, async dir => {
+          await fs.mkdir(dir, { recursive: true });
+        });
+        await runBoundedPool(files, POPULATE_CONCURRENCY, async file => {
+          const target = path.join(staging, file.path);
+          const mode = file.executable ? 0o555 : 0o444;
+          if (file.generated) await fs.writeFile(target, file.generated, { mode });
+          else await fs.copyFile(path.join(root!, file.sourcePath!), target);
+          await fs.chmod(target, mode);
+        });
       }
       if (!packageId || files.every(file => file.generated)) return write();
       if (direct) return extractSkillPackageArchive(direct.archive, staging, direct.manifest);

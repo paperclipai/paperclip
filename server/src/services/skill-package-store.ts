@@ -66,12 +66,16 @@ type PackageFillOutcome = { published: true } | { published: false; root: string
 type PackageFill = {
   work: Promise<void>;
   controller: AbortController;
+  startedAt: number;
   subscribers: number;
   stagingWaiters: number;
   published: boolean;
   outcome: Promise<PackageFillOutcome>;
   notifyIdle: () => void;
 };
+function isTimeoutError(error: unknown): boolean {
+  return error instanceof Error && error.name === "TimeoutError";
+}
 const packageFills = new WeakMap<Db, Map<string, PackageFill>>();
 function awaitWithCancellation<T>(
   promise: Promise<T>,
@@ -1081,6 +1085,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     cancellation: AbortSignal | undefined,
     readFromDirectory: (root: string, signal: AbortSignal) => Promise<T>,
     allowPublishedRetry = true,
+    allowTimeoutRetry = true,
   ): Promise<T> {
     const directory = skillPackagePaths(row.companyId, row.id).directory;
     const cached = await withPackageIo(
@@ -1111,6 +1116,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       let notifyIdle = () => {};
       const created: PackageFill = {
         controller,
+        startedAt: Date.now(),
         subscribers: 1,
         stagingWaiters: 0,
         published: false,
@@ -1202,6 +1208,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     }
 
     const current = entry;
+    const joinedAt = Date.now();
     current.subscribers++;
     current.stagingWaiters++;
     let subscriberReleased = false;
@@ -1219,15 +1226,41 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     };
 
     try {
-      const outcome = await awaitWithCancellation(current.outcome, cancellation, () => {
-        releaseStagingWaiter();
-        releaseSubscriber();
-        if (current.subscribers === 0 && !current.published) {
-          if (pending!.get(key) === current) pending!.delete(key);
-          current.controller.abort(cancellation!.reason);
-          return current.work.then(() => undefined, () => undefined);
+      let outcome: PackageFillOutcome;
+      try {
+        outcome = await awaitWithCancellation(current.outcome, cancellation, () => {
+          releaseStagingWaiter();
+          releaseSubscriber();
+          if (current.subscribers === 0 && !current.published) {
+            if (pending!.get(key) === current) pending!.delete(key);
+            current.controller.abort(cancellation!.reason);
+            return current.work.then(() => undefined, () => undefined);
+          }
+        });
+      } catch (error) {
+        // A late subscriber that joined an already-running fill near expiry
+        // should get one fresh attempt instead of inheriting the owner's timeout.
+        if (
+          allowTimeoutRetry
+          && !cancellation?.aborted
+          && isTimeoutError(error)
+          && joinedAt > current.startedAt
+          && Date.now() - joinedAt < PACKAGE_IO_DEADLINE_MS
+        ) {
+          releaseStagingWaiter();
+          releaseSubscriber();
+          return readFromPackageOrFallback(
+            row,
+            manifest,
+            allowRecovery,
+            cancellation,
+            readFromDirectory,
+            allowPublishedRetry,
+            false,
+          );
         }
-      });
+        throw error;
+      }
       if (outcome.published) {
         releaseStagingWaiter();
         const publishedRead = await withActiveSkillPackage(
