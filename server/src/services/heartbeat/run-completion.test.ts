@@ -18,7 +18,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { createNativeRunLogCoverageVerifier, formatNativeRunLogEvent } from "../native-runtime/native-run-log-export.js";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, approvals, issueApprovals, budgetReservations, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, approvals, issueApprovals, budgetIncidents, budgetPolicies, budgetReservations, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -65,6 +65,7 @@ import { SshWorkspacePathUnavailableError } from "../ssh-workspace-path-reason.j
 import { RepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { ManagedProjectAuthCheckUnavailableError } from "../managed-project-auth-check-unavailable-error.js";
 import { failedPreparationOwnsBoundedRetry } from "../failed-preparation-retry.js";
+import { deliverBudgetResumeContinuations, markBudgetCancelledWorkForResume } from "../budget-resume-continuation.js";
 
 vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
 vi.mock("../../sentry.js", async importOriginal => {
@@ -2829,5 +2830,89 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
         .where(eq(heartbeatRuns.retryOfRunId, fCreateErr.run.id))).toEqual([]);
     }
+  });
+
+  it("settles a governance pause stop as cancelled without an aborted signal and preserves budget-resume continuation", async () => {
+    const f = await fixture({}, `BP${randomUUID().slice(0, 6)}`);
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Paused during plugin prepare",
+      status: "in_progress",
+      assigneeAgentId: f.agent.id,
+    }).returning();
+    await db.update(heartbeatRuns).set({
+      issueId: issue.id,
+      contextSnapshot: { issueId: issue.id },
+      resultJson: {
+        cancellation: {
+          reason: "Agent lifecycle stop requested",
+          source: "control_plane",
+          expected: true,
+          initiator: { type: "system" },
+          recordedAt: new Date().toISOString(),
+        },
+        pauseStop: {
+          holds: ["company_paused"],
+          companyPauseReason: "budget",
+        },
+      },
+    }).where(eq(heartbeatRuns.id, f.run.id));
+    const pausedRun = (await read(f.run.id))!;
+    expect(f.controller.signal.aborted).toBe(false);
+
+    await f.completion.failRun({
+      ...f.failure(new Error("Plugin Runner operation failed; reconcile the saved task")),
+      run: pausedRun,
+      issueId: issue.id,
+    });
+
+    const persisted = await read(f.run.id);
+    expect(persisted?.status).toBe("cancelled");
+    expect(persisted?.errorCode).toBe("cancelled");
+    expect(persisted?.resultJson).toMatchObject({
+      pauseStop: { holds: ["company_paused"], companyPauseReason: "budget" },
+      cancellation: { reason: "Agent lifecycle stop requested", expected: true },
+    });
+
+    const [policy] = await db.insert(budgetPolicies).values({
+      companyId: f.run.companyId,
+      scopeType: "company",
+      scopeId: f.run.companyId,
+      windowKind: "calendar_month_utc",
+      amount: 1,
+      hardStopEnabled: true,
+      isActive: true,
+    }).returning();
+    const [incident] = await db.insert(budgetIncidents).values({
+      companyId: f.run.companyId,
+      policyId: policy!.id,
+      scopeType: "company",
+      scopeId: f.run.companyId,
+      metric: "billed_cents",
+      windowKind: "calendar_month_utc",
+      windowStart: new Date(Date.now() - 86_400_000),
+      windowEnd: new Date(Date.now() + 86_400_000),
+      thresholdType: "hard",
+      amountLimit: 1,
+      amountObserved: 0,
+      createdAt: new Date(Date.now() - 60_000),
+    }).returning();
+
+    await markBudgetCancelledWorkForResume(db, {
+      companyId: f.run.companyId,
+      scopeType: "company",
+      scopeId: f.run.companyId,
+      incidentId: incident!.id,
+      incidentOpenedAt: incident!.createdAt,
+      actorUserId: "local-board",
+      actorSource: "local_implicit",
+    });
+    await deliverBudgetResumeContinuations(db);
+
+    const wakes = await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, f.run.companyId),
+      eq(agentWakeupRequests.reason, "task_retry"),
+    ));
+    expect(wakes.some(wake => wake.payload?.issueId === issue.id)).toBe(true);
   });
 });
