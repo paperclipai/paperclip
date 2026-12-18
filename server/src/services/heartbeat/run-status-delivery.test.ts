@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRuns } from "@paperclipai/db";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { publishLiveEvent } from "../live-events.js";
 import { deliverExecutionStatuses } from "../execution-status-delivery.js";
@@ -53,6 +53,7 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat.run.status deli
     await db.insert(heartbeatRuns).values({
       companyId: company.id, agentId: agent.id, status: "failed", runtimeMode: "legacy",
       runtimeModeResolvedAt: new Date(), errorCode: "adapter_failed", finishedAt,
+      error: 'Failed query: update heartbeat_runs set status = $1\nparams: ["leaked_param_value"]',
       executionStatusDeliveryId: deliveryId,
     });
     await expect(deliverExecutionStatuses(db, { publish: publishLiveEvent as never }))
@@ -63,6 +64,7 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat.run.status deli
       finishedAt: finishedAt.toISOString(),
       deliveryId,
     });
+    expect(call?.[0]?.payload?.error).toBe("Database query failed");
   });
 
   it("keeps a newer pending delivery written after the immediate publish", async () => {
@@ -72,9 +74,18 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat.run.status deli
     let swap: Promise<unknown> | null = null;
     vi.mocked(publishLiveEvent).mockImplementation((input) => {
       if (!swap && input?.type === "heartbeat.run.status") {
-        swap = db.update(heartbeatRuns)
-          .set({ executionStatusDeliveryId: newer })
-          .where(eq(heartbeatRuns.id, run.id));
+        swap = db.transaction(async (tx) => {
+          await tx
+            .select({ id: heartbeatRuns.id })
+            .from(heartbeatRuns)
+            .where(eq(heartbeatRuns.id, run.id))
+            .for("update");
+          await tx.execute(sql`select pg_sleep(0.1)`);
+          await tx
+            .update(heartbeatRuns)
+            .set({ executionStatusDeliveryId: newer })
+            .where(eq(heartbeatRuns.id, run.id));
+        });
       }
       return undefined as never;
     });
