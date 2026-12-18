@@ -3,13 +3,19 @@ import { agentWakeupRequests, agents, heartbeatRuns, issueRecoveryActions, issue
 import type { AttentionItem, AttentionProviderLimit, AttentionRunHistoryEntry } from "@paperclipai/shared";
 import { alias } from "drizzle-orm/pg-core";
 import { createHash } from "node:crypto";
-import { textAsUuid } from "../database-id-filter.js";
+import { sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
 import { attentionIssueCondition } from "./issue-visibility.js";
 
-const taskId = sql<string>`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.nativeIssueId}::text,
-  ${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId')`;
-const taskIdUuid = sql<string | null>`coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId},
-  ${textAsUuid(sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId')`)})`;
+const taskId = sql<string>`case
+  when ${heartbeatRuns.issueId} is not null then ${heartbeatRuns.issueId}::text
+  when ${heartbeatRuns.nativeIssueId} is not null then ${heartbeatRuns.nativeIssueId}::text
+  else coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId')
+end`;
+const taskIdUuid = sql<string | null>`case
+  when ${heartbeatRuns.issueId} is not null then ${heartbeatRuns.issueId}
+  when ${heartbeatRuns.nativeIssueId} is not null then ${heartbeatRuns.nativeIssueId}
+  else ${textAsUuid(sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId')`)}
+end`;
 const account = sql<string | null>`coalesce(nullif(${heartbeatRuns.contextSnapshot}#>>'{aiConnection,subscriptionId}', ''),
   nullif(${heartbeatRuns.contextSnapshot}#>>'{aiConnection,connectionId}', ''))`;
 
@@ -180,6 +186,19 @@ export function groupProviderLimits(items: AttentionItem[], legacyDismissals?: R
 
 /** Only load diagnostic history when opened. Every run must join a task the board actor may read. */
 export function attentionRunHistoryQuery(db: Db, companyId: string, readCondition: SQL, before?: { at: string; id: string }) {
+  const matchedIssue = sql`lateral (
+    select
+      ${issues.id} as "task_id",
+      ${issues.title} as "task_title",
+      ${issues.identifier} as "task_identifier",
+      ${issues.status} as "task_status"
+    from ${issues}
+    where ${issues.companyId} = ${companyId}
+      and ${issues.id} = ${taskIdUuid}
+      and ${attentionIssueCondition()}
+      and ${readCondition}
+    limit 1
+  ) as "matched_issue"`;
   const topRuns = db.$with("top_runs").as(
     db.select({
       runId: sql<string>`${heartbeatRuns.id}`.as("run_id"),
@@ -188,22 +207,20 @@ export function attentionRunHistoryQuery(db: Db, companyId: string, readConditio
       runCreatedAt: sql<Date>`${heartbeatRuns.createdAt}`.as("run_created_at"),
       code: sql<string | null>`${heartbeatRuns.errorCode}`.as("run_error_code"),
       taskKey: sql<string>`${taskId}`.as("task_key"),
-      taskId: sql<string>`${issues.id}`.as("task_id"),
-      taskTitle: sql<string>`${issues.title}`.as("task_title"),
-      identifier: sql<string | null>`${issues.identifier}`.as("task_identifier"),
-      status: sql<string>`${issues.status}`.as("task_status"),
+      taskId: sql<string>`"matched_issue"."task_id"`.as("task_id"),
+      taskTitle: sql<string>`"matched_issue"."task_title"`.as("task_title"),
+      identifier: sql<string | null>`"matched_issue"."task_identifier"`.as("task_identifier"),
+      status: sql<string>`"matched_issue"."task_status"`.as("task_status"),
     })
       .from(heartbeatRuns)
-      .innerJoin(issues, and(eq(issues.companyId, companyId), eq(issues.id, taskIdUuid)))
+      .innerJoin(matchedIssue, sql`true`)
       .where(and(
         eq(heartbeatRuns.companyId, companyId),
         sql`(${heartbeatRuns.status} in ('failed', 'timed_out') or ${heartbeatRuns.errorCode} = 'provider_limit_wait')`,
-        attentionIssueCondition(),
-        readCondition,
         before ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (${before.at}::timestamptz, ${before.id}::uuid)` : undefined,
       ))
       .orderBy(sql`${heartbeatRuns.createdAt} desc nulls last`, sql`${heartbeatRuns.id} desc nulls last`)
-      .limit(100),
+      .limit(sqlPositiveIntLiteral(100) as unknown as number),
   );
   return db.with(topRuns).select({
     runId: topRuns.runId,
