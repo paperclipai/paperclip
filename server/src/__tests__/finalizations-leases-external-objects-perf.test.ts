@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   companies,
@@ -640,6 +640,9 @@ describe("finalizations, leases, and external_objects scan storm regressions", (
     });
 
     let resolveCount = 0;
+    const realDateNow = Date.now.bind(Date);
+    let clockOffsetMs = 0;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => realDateNow() + clockOffsetMs);
     const svc = externalObjectService(db, {
       github: false,
       resolvers: [
@@ -648,8 +651,9 @@ describe("finalizations, leases, and external_objects scan storm regressions", (
           objectType: "ticket",
           resolve: async () => {
             resolveCount += 1;
-            // Take longer than the 1s TTL so nextRefreshAt (computed from start `now`) is already <= Date.now()
-            await new Promise((r) => setTimeout(r, 1_100));
+            // Advance Date.now() past the 1s TTL (computed from `new Date()` at refresh start)
+            // without sleeping on the real clock.
+            clockOffsetMs = 2_000;
             return {
               ok: true,
               snapshot: {
@@ -674,7 +678,7 @@ describe("finalizations, leases, and external_objects scan storm regressions", (
       const worker = svc.registerRefreshWork(coordinator, () => true);
       await worker.ready;
       // Let the persistRefresh() settled notification trigger a reload pass.
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 100));
       expect(errors).toEqual([]);
       expect(resolveCount).toBe(1);
       const nextWake = coordinator.nextWakeAt();
@@ -682,6 +686,7 @@ describe("finalizations, leases, and external_objects scan storm regressions", (
       expect(nextWake! - Date.now()).toBeGreaterThan(2_000);
     } finally {
       await coordinator.stop();
+      nowSpy.mockRestore();
     }
   });
 });
