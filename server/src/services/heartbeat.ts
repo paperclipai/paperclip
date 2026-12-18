@@ -1725,8 +1725,8 @@ export function heartbeatService(
   const {
     triggerIssueMonitor,
     tickTimers: tickScheduledTimers,
-    tickAgentTimers,
-    nextAgentTimerAt,
+    tickAgentTimers: tickScheduledAgentTimers,
+    nextAgentTimerAt: nextScheduledAgentTimerAt,
     tickIssueMonitors,
     nextIssueMonitorAt,
     recoverActiveSessionGoals,
@@ -1745,6 +1745,36 @@ export function heartbeatService(
     nextTimerHeartbeatAt,
     claimDueTimerHeartbeat,
   });
+
+  async function tickAgentTimers(
+    now = new Date(),
+    canContinue: () => boolean = () => true,
+  ) {
+    const result = await tickScheduledAgentTimers(now, canContinue);
+    if (!canContinue()) return result;
+    const dueAgents = await providerAdmission.listDueAgentIds(now, {
+      includeUnscheduled: false,
+    });
+    let enqueued = result.enqueued;
+    let skipped = result.skipped;
+    for (const { agentId } of dueAgents) {
+      if (!canContinue()) break;
+      const dispatched = await startNextQueuedRunForAgent(agentId);
+      if (dispatched.length > 0) enqueued += dispatched.length;
+      else skipped += 1;
+    }
+    return { checked: result.checked + dueAgents.length, enqueued, skipped };
+  }
+
+  async function nextAgentTimerAt(now = new Date()) {
+    const [scheduledAt, providerAt] = await Promise.all([
+      nextScheduledAgentTimerAt(now),
+      providerAdmission.nextQueuedAdmissionAt(),
+    ]);
+    if (scheduledAt === null) return providerAt;
+    if (providerAt === null) return scheduledAt;
+    return Math.min(scheduledAt, providerAt);
+  }
 
   async function tickTimers(now = new Date()) {
     const result = await tickScheduledTimers(now);

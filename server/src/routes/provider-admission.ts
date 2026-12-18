@@ -46,6 +46,29 @@ export const putProviderAdmissionLaneSchema = z
   })
   .strict();
 
+export const providerAdmissionLaneResponseSchema = z
+  .object({
+    id: z.string().uuid(),
+    laneKey: providerAdmissionLaneKeySchema,
+    selector: z
+      .object({ adapterType: z.string().trim().min(1).max(80) })
+      .strict()
+      .nullable(),
+    enabled: z.boolean(),
+    reserveBasisPoints: z.number().int(),
+    reservationBasisPoints: z.number().int(),
+    snapshotMaxAgeSeconds: z.number().int(),
+    windowId: z.string().nullable(),
+    providerUsedBasisPoints: z.number().int().nullable(),
+    observedAt: z.string().datetime().nullable(),
+    resetAt: z.string().datetime().nullable(),
+    nextAdmissibleAt: z.string().datetime().nullable(),
+    createdAt: z.string().datetime(),
+    updatedAt: z.string().datetime(),
+    agentIds: z.array(z.string().uuid()),
+  })
+  .strict();
+
 export function providerAdmissionLaneResponse(
   lane: typeof providerAdmissionLanes.$inferSelect,
   agentIds: string[],

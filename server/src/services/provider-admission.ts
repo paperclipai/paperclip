@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -179,14 +179,6 @@ export function providerAdmissionService(db: Db) {
       }
       if (!lane.enabled) return { outcome: "disabled" as const };
 
-      const existing = await tx
-        .select({ status: providerAdmissionReservations.status })
-        .from(providerAdmissionReservations)
-        .where(eq(providerAdmissionReservations.runId, run.id))
-        .limit(1)
-        .then((rows) => rows[0] ?? null);
-      if (existing?.status === "reserved") return { outcome: "already_reserved" as const };
-
       const wake = run.wakeupRequestId
         ? await tx
             .select({
@@ -218,6 +210,22 @@ export function providerAdmissionService(db: Db) {
       if (windowError) {
         return { outcome: "deferred" as const, reason: windowError, retryAt: null, laneKey: lane.laneKey };
       }
+
+      const existing = await tx
+        .select({
+          laneId: providerAdmissionReservations.laneId,
+          windowId: providerAdmissionReservations.windowId,
+          status: providerAdmissionReservations.status,
+        })
+        .from(providerAdmissionReservations)
+        .where(eq(providerAdmissionReservations.runId, run.id))
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (
+        existing?.status === "reserved" &&
+        existing.laneId === lane.id &&
+        existing.windowId === lane.windowId
+      ) return { outcome: "already_reserved" as const };
 
       await reconcileReleasedReservations(tx, lane);
       const inFlightBasisPoints = await tx
@@ -322,17 +330,26 @@ export function providerAdmissionService(db: Db) {
       );
   }
 
-  async function listDueAgentIds(now = new Date()) {
+  async function listDueAgentIds(
+    now = new Date(),
+    options: { includeUnscheduled?: boolean } = {},
+  ) {
+    const includeUnscheduled = options.includeUnscheduled ?? true;
     const dueLanes = await db
       .select()
       .from(providerAdmissionLanes)
       .where(
         and(
           eq(providerAdmissionLanes.enabled, true),
-          or(
-            isNull(providerAdmissionLanes.nextAdmissibleAt),
-            lte(providerAdmissionLanes.nextAdmissibleAt, now),
-          ),
+          includeUnscheduled
+            ? or(
+                isNull(providerAdmissionLanes.nextAdmissibleAt),
+                lte(providerAdmissionLanes.nextAdmissibleAt, now),
+              )
+            : and(
+                isNotNull(providerAdmissionLanes.nextAdmissibleAt),
+                lte(providerAdmissionLanes.nextAdmissibleAt, now),
+              ),
         ),
       );
     if (dueLanes.length === 0) return [];
@@ -360,5 +377,45 @@ export function providerAdmissionService(db: Db) {
       .map((agent) => ({ agentId: agent.agentId }));
   }
 
-  return { admitRun, releaseRun, completeRun, listDueAgentIds };
+  async function nextQueuedAdmissionAt(): Promise<number | null> {
+    const lanes = await db
+      .select()
+      .from(providerAdmissionLanes)
+      .where(
+        and(
+          eq(providerAdmissionLanes.enabled, true),
+          isNotNull(providerAdmissionLanes.nextAdmissibleAt),
+        ),
+      )
+      .orderBy(asc(providerAdmissionLanes.nextAdmissibleAt));
+    if (lanes.length === 0) return null;
+    const queuedAgents = await db
+      .selectDistinct({
+        adapterType: agents.adapterType,
+        bindingLaneId: providerAdmissionBindings.laneId,
+      })
+      .from(heartbeatRuns)
+      .innerJoin(agents, eq(agents.id, heartbeatRuns.agentId))
+      .leftJoin(
+        providerAdmissionBindings,
+        eq(providerAdmissionBindings.agentId, agents.id),
+      )
+      .where(eq(heartbeatRuns.status, "queued"));
+    for (const lane of lanes) {
+      if (
+        queuedAgents.some(
+          (agent) => lane.id === agent.bindingLaneId || matchesSelector(lane, agent),
+        )
+      ) return lane.nextAdmissibleAt!.getTime();
+    }
+    return null;
+  }
+
+  return {
+    admitRun,
+    releaseRun,
+    completeRun,
+    listDueAgentIds,
+    nextQueuedAdmissionAt,
+  };
 }

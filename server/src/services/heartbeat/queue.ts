@@ -5821,8 +5821,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           )
           .orderBy(desc(heartbeatRuns.createdAt))
           .for("update");
-        const currentTarget = currentCandidates.find((candidate) =>
-          isSameTaskScope(runTaskKey(candidate), wakeScopeKey),
+        const currentTarget = currentCandidates.find(
+          (candidate) =>
+            isSameTaskScope(runTaskKey(candidate), wakeScopeKey) &&
+            !hasRetainedExternalChatRetry(candidate.contextSnapshot) &&
+            !wakeChatConversationsConflict(
+              candidate.contextSnapshot,
+              enrichedContextSnapshot,
+            ),
         );
         if (currentTarget) {
           const mergedContextSnapshot = mergeCoalescedContextSnapshot(

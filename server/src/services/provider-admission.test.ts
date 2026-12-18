@@ -163,7 +163,7 @@ const support = await getEmbeddedPostgresTestSupport();
 
     /** covers: AC-3 (spec: SOL-23440 design-note §2/§5) */
     it("AC-3: atomically admits one concurrent reservation and replays it after restart", async () => {
-      const { companyId, agentId, now } = await seedLane();
+      const { companyId, agentId, lane, now } = await seedLane();
       const [first, second] = await Promise.all([
         createRun(companyId, agentId),
         createRun(companyId, agentId),
@@ -181,6 +181,33 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(
         await providerAdmissionService(db).admitRun(reservedRun, now),
       ).toEqual({ outcome: "already_reserved" });
+
+      await db
+        .update(providerAdmissionLanes)
+        .set({ observedAt: new Date(now.getTime() - 301_000) })
+        .where(eq(providerAdmissionLanes.id, lane.id));
+      expect(await providerAdmissionService(db).admitRun(reservedRun, now)).toMatchObject({
+        outcome: "deferred",
+        reason: "provider_snapshot_stale",
+      });
+      await db
+        .update(providerAdmissionLanes)
+        .set({
+          windowId: "weekly:two",
+          observedAt: now,
+          resetAt: new Date(now.getTime() + 2 * 86_400_000),
+          nextAdmissibleAt: null,
+        })
+        .where(eq(providerAdmissionLanes.id, lane.id));
+      expect(await providerAdmissionService(db).admitRun(reservedRun, now)).toEqual({
+        outcome: "reserved",
+      });
+      expect(
+        await db
+          .select({ windowId: providerAdmissionReservations.windowId })
+          .from(providerAdmissionReservations)
+          .where(eq(providerAdmissionReservations.runId, reservedRun.id)),
+      ).toEqual([{ windowId: "weekly:two" }]);
       expect(
         await db
           .select()
@@ -193,6 +220,13 @@ const support = await getEmbeddedPostgresTestSupport();
           new Date(now.getTime() + 2 * 86_400_000),
         ),
       ).toEqual([{ agentId }]);
+
+      await db
+        .update(heartbeatRuns)
+        .set({ status: "queued" })
+        .where(eq(heartbeatRuns.id, reservedRun.id));
+      const nextAdmissionAt = await providerAdmissionService(db).nextQueuedAdmissionAt();
+      expect(nextAdmissionAt).toBeTypeOf("number");
     });
 
     /** covers: AC-4 (spec: SOL-23440 design-note §2/§5) */

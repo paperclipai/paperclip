@@ -31,6 +31,7 @@ import {
 } from "./experimental-api-paths.js";
 import { registerRecordOpenApiRoutes } from "./openapi-records.js";
 import {
+  providerAdmissionLaneResponseSchema,
   providerAdmissionLaneKeySchema,
   putProviderAdmissionLaneSchema,
 } from "./provider-admission.js";
@@ -7966,6 +7967,41 @@ registry.registerPath({
 });
 
 // ─── Instance settings ────────────────────────────────────────────────────────
+
+registry.registerPath({
+  method: "get",
+  path: "/api/instance/provider-admission/lanes",
+  tags: ["instance"],
+  summary: "List provider-admission lanes",
+  description:
+    "Instance admins only. Returns normalized quota windows, pacing state, and secret-free adapter or agent bindings.",
+  responses: {
+    200: r.ok(z.array(providerAdmissionLaneResponseSchema)),
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/instance/provider-admission/lanes/{laneKey}",
+  tags: ["instance"],
+  summary: "Create or update a provider-admission lane",
+  description:
+    "Instance admins only. Installs a trusted normalized provider window and secret-free adapter or agent bindings.",
+  request: {
+    params: z.object({ laneKey: providerAdmissionLaneKeySchema }),
+    body: jsonBody(putProviderAdmissionLaneSchema),
+  },
+  responses: {
+    200: r.ok(providerAdmissionLaneResponseSchema),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+  },
+});
 
 // Agents cannot read or write experimental settings; the person turns a feature on in the UI.
 const EXPERIMENTAL_SETTINGS_PAGE = "Instance experimental features (for example Decisions via enableDecisions) are turned on or off by an instance admin in "
