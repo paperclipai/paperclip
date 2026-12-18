@@ -1,5 +1,5 @@
 import { useEffect, useMemo } from "react";
-import { queryOptions, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { focusManager, queryOptions, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { humanizeConnectionDisplayName } from "@paperclipai/shared";
 import { useCompany } from "@/context/CompanyContext";
 import { queryKeys } from "@/lib/queryKeys";
@@ -26,7 +26,7 @@ function registerPendingActionRequestsPoller(queryClient: QueryClient, companyId
   } else {
     const queryKey = queryKeys.tools.actionRequests(companyId, "pending");
     const timerId = setInterval(() => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if ((typeof document !== "undefined" && document.visibilityState === "hidden") || !focusManager.isFocused()) return;
       void queryClient.refetchQueries({ queryKey, type: "active" });
     }, PENDING_TOOL_ACTION_REQUESTS_POLL_MS);
     byCompany.set(companyId, { count: 1, timerId });

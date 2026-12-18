@@ -165,6 +165,7 @@ describe("pendingToolActionRequestsQueryOptions and review queue polling dedupe"
     queryClient.clear();
     container.remove();
     vi.useRealTimers();
+    focusManager.setFocused(undefined);
     visibilityState = "visible";
   });
 
@@ -249,10 +250,22 @@ describe("pendingToolActionRequestsQueryOptions and review queue polling dedupe"
     visibilityState = "visible";
     await act(async () => {
       focusManager.setFocused(false);
+      await vi.advanceTimersByTimeAsync(40_000);
+    });
+    await flushMicrotasks();
+    expect(api.listActionRequests).toHaveBeenCalledTimes(4);
+
+    await act(async () => {
       focusManager.setFocused(true);
     });
     await flushMicrotasks();
     expect(api.listActionRequests).toHaveBeenCalledTimes(4);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    await flushMicrotasks();
+    expect(api.listActionRequests).toHaveBeenCalledTimes(5);
 
     await act(async () => {
       await queryClient.invalidateQueries({
@@ -260,7 +273,7 @@ describe("pendingToolActionRequestsQueryOptions and review queue polling dedupe"
       });
     });
     await flushMicrotasks();
-    expect(api.listActionRequests).toHaveBeenCalledTimes(5);
+    expect(api.listActionRequests).toHaveBeenCalledTimes(6);
 
     await act(async () => {
       root?.render(
@@ -273,6 +286,6 @@ describe("pendingToolActionRequestsQueryOptions and review queue polling dedupe"
       await vi.advanceTimersByTimeAsync(60_000);
     });
     await flushMicrotasks();
-    expect(api.listActionRequests).toHaveBeenCalledTimes(5);
+    expect(api.listActionRequests).toHaveBeenCalledTimes(6);
   });
 });
