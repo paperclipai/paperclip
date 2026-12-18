@@ -19839,6 +19839,7 @@ async function createRunnerdBackendWithinSessionClaim(
     : undefined;
   const canPrefetchPluginResume = Boolean(
     canPrefetchPluginTaskReads &&
+    hasMatchingPriorDescription &&
     !input.retainedPluginTaskOwner &&
     !input.remoteWarmRecovery &&
     !input.relaunchReleased &&
@@ -19847,6 +19848,12 @@ async function createRunnerdBackendWithinSessionClaim(
     prefetchedPluginPrior.environmentLeaseId !== remoteTarget.leaseId,
   );
   const runtimeContextForRehydrate = "runtimeContext" in input.execution ? input.execution.runtimeContext : undefined;
+  const reviewRunPromise = timeController("review_run", () =>
+    input.db.select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+      .from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.id, input.execution.binding.runId),
+        eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+      )).limit(1).then((rows) => rows[0]));
   const [
     ,
     preparedWakeComments,
@@ -19869,12 +19876,7 @@ async function createRunnerdBackendWithinSessionClaim(
           input.db,
           input.execution.binding,
         )),
-    timeController("review_run", () =>
-      input.db.select({ contextSnapshot: heartbeatRuns.contextSnapshot })
-        .from(heartbeatRuns).where(and(
-          eq(heartbeatRuns.id, input.execution.binding.runId),
-          eq(heartbeatRuns.companyId, input.execution.binding.companyId),
-        )).limit(1).then((rows) => rows[0])),
+    reviewRunPromise,
     input.prepareRunnerEnvironment
       ? timeController("runner_env", () => Promise.resolve().then(() => input.prepareRunnerEnvironment!()))
       : Promise.resolve(input.runnerEnvironment),
@@ -19912,8 +19914,12 @@ async function createRunnerdBackendWithinSessionClaim(
       ? museRunnerBroker(input.db).authorizingUserIdForBinding(input.execution.provider.binding)
       : Promise.resolve(undefined),
     canPrefetchPluginTaskReads && !needsResumedStopBeforeDescribe && !hasMatchingPriorDescription && pluginTask
-      ? timeController("plugin_task_describe", async () =>
-          environmentTaskResultSchema.parse(await pluginTask({ kind: "describe" })))
+      ? reviewRunPromise.then((reviewRow) => {
+          if (readNativeReviewAssignmentContext(reviewRow?.contextSnapshot)) return undefined;
+          input.executionContext?.signal.throwIfAborted();
+          return timeController("plugin_task_describe", async () =>
+            environmentTaskResultSchema.parse(await pluginTask({ kind: "describe" })));
+        })
       : Promise.resolve(undefined),
     canPrefetchPluginResume && prefetchedPluginPrior && remoteTarget?.leaseId
       ? timeController("plugin_task_resume_lookup", () =>
