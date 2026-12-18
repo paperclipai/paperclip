@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as realDelay } from "node:timers/promises";
 import type { Db } from "@paperclipai/db";
 import {
-  activityLog, applyPendingMigrations, reconcileDatabaseWork, agents, agentSessionGoalActions, agentTaskSessions, companies, createDb,
+  activityLog, applyPendingMigrations, reconcileDatabaseWork, agents, agentSessionGoalActions, agentTaskSessions, agentWakeupRequests, companies, createDb,
   completionContracts, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults,
 } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
@@ -514,11 +514,19 @@ describe.skipIf(!postgres.supported)("heartbeat scheduling database boundary", (
     const f = await fixture("process");
     enableTimer(f.deps);
     await db.update(issues).set({ monitorNextCheckAt: null }).where(eq(issues.id, f.issue.id));
-    await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id, status,
-      invocationSource: "assignment" });
+    const [live] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id, status,
+      invocationSource: "assignment" }).returning();
+    expect(await f.scheduler.tickTimers(now)).toEqual({ checked: 1, enqueued: 0, skipped: 1 });
     expect(await f.scheduler.tickTimers(now)).toEqual({ checked: 1, enqueued: 0, skipped: 1 });
     expect(f.deps.claimDueTimerHeartbeat).not.toHaveBeenCalled();
     expect(f.deps.enqueueWakeup).not.toHaveBeenCalled();
+    expect((await db.select().from(agents).where(eq(agents.id, f.agent.id)))[0])
+      .toMatchObject({ lastHeartbeatAt: f.agent.lastHeartbeatAt });
+    const requests = await db.select().from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.agentId, f.agent.id));
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ status: "skipped", reason: "heartbeat.timer.agent_busy",
+      payload: { heartbeatSkip: { runId: live!.id, status } } });
   });
 
   it("enforces worktree cutoffs and agent invokability before timer claims", async () => {

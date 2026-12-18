@@ -1,6 +1,6 @@
 import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
-import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
+import { and, eq, inArray, not, notInArray, or, sql } from "drizzle-orm";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
 
 export class AgentRunSlotsFull extends Error {
@@ -37,13 +37,23 @@ export async function findLiveAgentRun(db: Pick<Db, "select">, input: { companyI
 
 export async function agentRunLimitReached(
   db: Pick<Db, "select">,
-  input: { companyId: string; agentId: string; excludeRunIds?: readonly string[] },
+  input: { companyId: string; agentId: string; excludeRunIds?: readonly string[];
+    heldBehindIssueIds?: readonly string[] },
 ) {
   const excluded = (input.excludeRunIds ?? []).filter(id => isUuidLike(id));
+  const heldBehind = (input.heldBehindIssueIds ?? []).filter(id => isUuidLike(id));
   const [live] = await db.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
     inArray(heartbeatRuns.status, ["running", "queued", "scheduled_retry"]),
     excluded.length ? notInArray(heartbeatRuns.id, excluded) : undefined,
+    heldBehind.length ? not(sql`coalesce(${and(
+      eq(heartbeatRuns.status, "queued"),
+      or(
+        inArray(heartbeatRuns.issueId, heldBehind),
+        inArray(heartbeatRuns.nativeIssueId, heldBehind),
+        inArray(sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`, heldBehind),
+      ),
+    )!}, false)`) : undefined,
   ));
   const [agent] = await db.select({ limit: maxConcurrentRunsSql() }).from(agents)
     .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)));
