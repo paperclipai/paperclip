@@ -1229,6 +1229,11 @@ function groupInboxWorkItemsWithNesting(
 
   return [...mergedGroups.values()]
     .sort((a, b) => {
+      if (groupBy === "type") {
+        const aIndex = inboxWorkItemKindOrder.indexOf(a.key as InboxWorkItem["kind"]);
+        const bIndex = inboxWorkItemKindOrder.indexOf(b.key as InboxWorkItem["kind"]);
+        if (aIndex !== bIndex) return aIndex - bIndex;
+      }
       const timestampDiff = b.latestTimestamp - a.latestTimestamp;
       if (timestampDiff !== 0) return timestampDiff;
       return (a.label ?? "").localeCompare(b.label ?? "");

@@ -628,6 +628,23 @@ describe("inbox helpers", () => {
     expect(workspaceSections[0]?.childrenByIssueId.get(parentIssue.id)?.map((issue) => issue.id)).toEqual([childIssue.id]);
   });
 
+  it("keeps the fixed type section order when nesting is enabled", () => {
+    const issue = makeIssue("older-issue", true);
+    issue.lastActivityAt = new Date("2026-03-11T01:00:00.000Z");
+    const approval = makeApprovalWithTimestamps(
+      "newer-approval",
+      "pending",
+      "2026-03-11T05:00:00.000Z",
+    );
+    const items = getInboxWorkItems({ issues: [issue], approvals: [approval] });
+
+    const flatSections = buildGroupedInboxSections(items, "type", {});
+    expect(flatSections.map((section) => section.key)).toEqual(["issue", "approval"]);
+
+    const nestedSections = buildGroupedInboxSections(items, "type", {}, { nestingEnabled: true });
+    expect(nestedSections.map((section) => section.key)).toEqual(["issue", "approval"]);
+  });
+
   it("stops cyclic child issue traversal when building keyboard navigation", () => {
     const parentIssue = makeIssue("parent", true);
     const childIssue = makeIssue("child", true);
