@@ -13,10 +13,13 @@ const mockCloudInferenceGetStatus = vi.fn();
 const mockCloudInferenceTrackTelemetry = vi.fn().mockResolvedValue(undefined);
 const mockAgentsList = vi.fn();
 const mockAgentsCreate = vi.fn();
+const mockAgentsGet = vi.fn();
 const mockAgentsUpdate = vi.fn();
 const mockAgentsHire = vi.fn();
 const mockGetExperimental = vi.fn();
 const mockAiConnectionsList = vi.fn<() => Promise<AiConnectionList>>();
+
+let queryClientRef: QueryClient | null = null;
 
 vi.mock("@/api/auth", () => ({
   authApi: {
@@ -41,7 +44,7 @@ vi.mock("../api/agents", () => ({
   agentsApi: {
     list: (...args: unknown[]) => mockAgentsList(...args),
     create: (...args: unknown[]) => mockAgentsCreate(...args),
-    get: vi.fn(),
+    get: (...args: unknown[]) => mockAgentsGet(...args),
     hire: (...args: unknown[]) => mockAgentsHire(...args),
     update: (...args: unknown[]) => mockAgentsUpdate(...args),
     testEnvironment: vi.fn(),
@@ -114,6 +117,7 @@ async function flushQueries(ticks = 8) {
 
 function mountWizard() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  queryClientRef = client;
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -138,6 +142,14 @@ beforeEach(() => {
   vi.clearAllMocks();
   window.localStorage.clear();
   mockAgentsList.mockResolvedValue([]);
+  mockAgentsGet.mockResolvedValue({
+    id: "agent-managed-1",
+    companyId: "company-1",
+    name: "Ada",
+    adapterType: "paperclip_runner",
+    adapterConfig: { provider: "opencode" },
+    runtimeConfig: { heartbeat: { enabled: true, intervalSec: 600 } },
+  });
   mockAgentsCreate.mockResolvedValue({
     id: "draft-1",
     companyId: "company-1",
@@ -364,5 +376,106 @@ describe("OnboardingWizard managed AI harness", () => {
       radio.textContent?.trim(),
     );
     expect(labels).not.toContain("Managed AI");
+  });
+
+  it("preserves existing heartbeat settings and resolves runner when reconnecting via managed AI harness", async () => {
+    await advanceToStep4();
+
+    // First hire through Managed AI to reach Step 5 (sets createdAgentId)
+    const firstTile = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
+      (radio) => radio.textContent?.trim() === "Managed AI",
+    );
+    expect(firstTile).toBeDefined();
+    act(() => {
+      firstTile!.click();
+    });
+    await flushQueries();
+    act(() => {
+      findButton("Continue")!.click();
+    });
+    await flushQueries();
+    expect(findButton("Get started")).toBeDefined();
+
+    // Walk back from Step 5 to Step 4 and reconnect the existing agent
+    act(() => {
+      findButton("Back")!.click();
+    });
+    await flushQueries();
+    const backToPicker = findButton("Back");
+    if (backToPicker && document.body.textContent?.includes("Managed AI is ready")) {
+      act(() => {
+        backToPicker.click();
+      });
+      await flushQueries();
+    }
+
+    const managedTile = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
+      (radio) => radio.textContent?.trim() === "Managed AI",
+    );
+    expect(managedTile).toBeDefined();
+    act(() => {
+      managedTile!.click();
+    });
+    await flushQueries();
+
+    const continueBtn = findButton("Continue");
+    expect(continueBtn).toBeDefined();
+    act(() => {
+      continueBtn!.click();
+    });
+    await flushQueries();
+
+    expect(mockAgentsGet).toHaveBeenCalledWith("agent-managed-1", "company-1");
+    expect(mockAgentsUpdate).toHaveBeenCalledWith(
+      "agent-managed-1",
+      expect.objectContaining({
+        adapterType: "opencode_local",
+        runner: "auto",
+        runtimeConfig: expect.objectContaining({
+          heartbeat: expect.objectContaining({ enabled: true, intervalSec: 600 }),
+          aiConnection: {
+            mode: "shared",
+            provider: "openai",
+            method: "api_key",
+            connectionId: "conn-managed-1",
+            grantId: "grant-managed-1",
+          },
+        }),
+      }),
+      "company-1",
+    );
+  });
+
+  it("returns to the source picker instead of opening another provider if the selected managed harness disappears", async () => {
+    await advanceToStep4();
+
+    const managedTile = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
+      (radio) => radio.textContent?.trim() === "Managed AI",
+    );
+    expect(managedTile).toBeDefined();
+    act(() => {
+      managedTile!.click();
+    });
+    await flushQueries();
+    expect(document.body.textContent).toContain("Managed AI is ready");
+
+    // Simulate live refresh revoking/disabling the managed AI provider
+    mockAiConnectionsList.mockResolvedValueOnce({
+      currentUserId: "u1",
+      pools: [],
+      canManageConnections: true,
+      connections: [],
+      pluginProviders: [],
+    });
+    await act(async () => {
+      await queryClientRef!.invalidateQueries({ queryKey: ["ai-connections", "company-1"] });
+    });
+    await flushQueries();
+
+    // Must return to the full source picker rather than falling through to Claude/OpenAI sign-in
+    const radiosAfterRefresh = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
+    expect(radiosAfterRefresh.length).toBeGreaterThan(1);
+    expect(document.body.textContent).not.toContain("Sign in to Claude");
+    expect(document.body.textContent).not.toContain("Use an API key");
   });
 });

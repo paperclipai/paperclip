@@ -54,7 +54,6 @@ import {
 } from "@paperclipai/shared";
 import { connectionGrants, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import { aiConnectionService } from "../services/ai-connections.js";
-import { aiProviderPluginService } from "../services/ai-provider-plugin.js";
 import { probeCopilotConnection, probeCopilotExecutionTarget } from "../services/copilot-connection-probe.js";
 import { antigravityConnectionModels } from "../services/antigravity-connection-models.js";
 import { antigravityConnectionRefusal } from "../services/native-runtime/antigravity-connection-policy.js";
@@ -3295,7 +3294,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       { code: "paperclip_runner_acpx_agent_unavailable" });
     const poolId = asNonEmptyString(req.query.poolId);
     if (poolId) {
-      const pool = (await aiConnectionRouterService(db, options.pluginWorkerManager).selectable(companyId, responsibleUserForAiRequest(req) ?? "")).find(pool => pool.id === poolId);
+      const pool = (await aiConnectionRouterService(db).selectable(companyId, responsibleUserForAiRequest(req) ?? "")).find(pool => pool.id === poolId);
       if (!pool) throw unprocessable("Enable an accessible AI connection pool");
       const catalog = new Map<string, { id: string; label: string }>();
       for (const member of pool.members) {
@@ -3416,7 +3415,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (binding.mode === "router") {
       const settings = await import("../services/instance-settings.js");
       if (!(await settings.instanceSettingsService(db).getExperimental()).enableAiConnectionRouters) throw unprocessable("Ask your instance operator to enable AI connection routing.");
-      const pool = (await aiConnectionRouterService(db, options.pluginWorkerManager).selectable(companyId, responsibleUserForAiRequest(req) ?? "")).find((p) => p.id === binding.connectionId && p.enabled);
+      const pool = (await aiConnectionRouterService(db).selectable(companyId, responsibleUserForAiRequest(req) ?? "")).find((p) => p.id === binding.connectionId && p.enabled);
       if (!pool) throw unprocessable("Enable the selected connection pool");
       const userId = responsibleUserForAiRequest(req);
       const memberConnectionIds = new Set<string>();
@@ -3430,10 +3429,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
           const selection = await aiConnectionService(db).select({ companyId, agentId, userId, adapterType, binding: member.binding,
             model: runtime.config.model, runnerProvider: runtime.config.provider, acpxAgent: runtime.config.acpxAgent,
             allowUninstalledPersonal: newAgent, allowUninstalledShared });
-          const memberAiMeta = aiConnectionMetadataSchema.safeParse(selection.connection.config.ai);
-          if (memberAiMeta.success && memberAiMeta.data.routing?.kind === "plugin" && memberAiMeta.data.routing.pluginKey) {
-            await aiProviderPluginService(db, options.pluginWorkerManager).assertUserEligibleForPlugin(memberAiMeta.data.routing.pluginKey, userId);
-          }
           memberConnectionIds.add(selection.connection.id);
         } catch (error) {
           if (!(error instanceof HttpError && [403, 422].includes(error.status))) throw error;
@@ -3456,10 +3451,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
       throw error;
     });
     if (!selection) return undefined;
-    const selectedAiMeta = aiConnectionMetadataSchema.safeParse(selection.connection.config.ai);
-    if (selectedAiMeta.success && selectedAiMeta.data.routing?.kind === "plugin" && selectedAiMeta.data.routing.pluginKey) {
-      await aiProviderPluginService(db, options.pluginWorkerManager).assertUserEligibleForPlugin(selectedAiMeta.data.routing.pluginKey, userId);
-    }
     if (adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "antigravity") {
       // Refuse a connection its environment cannot run here, not as a failed run.
       const effectiveEnvironmentId = await resolveAdapterTestEnvironmentId(companyId, environmentId, adapterType);
@@ -4846,49 +4837,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
         rollbackAdapterType,
         rollbackAdapterConfig,
       );
-    }
-
-    const rollbackRuntimeConfig = asRecord(rollbackConfig.runtimeConfig);
-    const rollbackAiBinding = aiRuntimeConnectionBindingSchema.safeParse(rollbackRuntimeConfig?.aiConnection);
-    if (rollbackAiBinding.success) {
-      const binding = rollbackAiBinding.data;
-      const rollbackUserId = responsibleUserForAiRequest(req);
-      const pluginSvc = aiProviderPluginService(db, options.pluginWorkerManager);
-      if (binding.mode === "router") {
-        const poolId = binding.connectionId;
-        const pool = (await aiConnectionRouterService(db, options.pluginWorkerManager).list(existing.companyId)).find(
-          (entry) => entry.id === poolId,
-        );
-        if (pool && pool.members.length > 0) {
-          let usableMemberCount = 0;
-          let lastPluginError: unknown = null;
-          for (const member of pool.members) {
-            const memberConnectionId = "connectionId" in member.binding ? member.binding.connectionId : undefined;
-            const pluginKey = memberConnectionId
-              ? await pluginSvc.readConnectionPluginKey(existing.companyId, memberConnectionId)
-              : null;
-            if (!pluginKey) {
-              usableMemberCount += 1;
-              continue;
-            }
-            try {
-              await pluginSvc.assertUserEligibleForPlugin(pluginKey, rollbackUserId);
-              usableMemberCount += 1;
-            } catch (error) {
-              if (!(error instanceof HttpError && [403, 422].includes(error.status))) throw error;
-              lastPluginError = error;
-            }
-          }
-          if (usableMemberCount === 0 && lastPluginError) {
-            throw lastPluginError;
-          }
-        }
-      } else if ("connectionId" in binding && binding.connectionId) {
-        const pluginKey = await pluginSvc.readConnectionPluginKey(existing.companyId, binding.connectionId);
-        if (pluginKey) {
-          await pluginSvc.assertUserEligibleForPlugin(pluginKey, rollbackUserId);
-        }
-      }
     }
 
     const rollbackEnvironmentId = typeof rollbackConfig.defaultEnvironmentId === "string" ? rollbackConfig.defaultEnvironmentId : null;

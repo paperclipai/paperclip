@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { aiProviderCatalogResultSchema, isEmailAllowedForDomains } from "./ai-provider-plugin.js";
 import { APP_DEFINITIONS } from "./app-definitions.generated.js";
 import {
   getAppStoreDefinition,
@@ -227,48 +226,5 @@ describe("reviewed tool risk", () => {
 
   it("rejects a tool listed at two risk levels", () => {
     expect(appDefinitionSchema.safeParse({ ...circleback, reviewedTools: { ...review, write: ["SearchMeetings"] } }).success).toBe(false);
-  });
-});
-
-describe("AI provider email domain allowlists", () => {
-  it("normalizes and validates allowedUserEmailDomains on catalog payloads", () => {
-    const parsed = aiProviderCatalogResultSchema.parse({
-      available: true,
-      models: [{ id: "default", label: "Default" }],
-      allowedUserEmailDomains: ["  Example.ORG ", "corp.example.test"],
-    });
-    expect(parsed.allowedUserEmailDomains).toEqual(["example.org", "corp.example.test"]);
-  });
-
-  it.each([
-    ["@example.org"],
-    ["localhost"],
-    ["*.example.org"],
-    ["example..org"],
-    ["user@example.org"],
-    [""],
-  ])("rejects invalid allowedUserEmailDomains entry: %j", (domains) => {
-    expect(
-      aiProviderCatalogResultSchema.safeParse({
-        available: true,
-        models: [],
-        allowedUserEmailDomains: domains,
-      }).success,
-    ).toBe(false);
-  });
-
-  it("matches exact email domains case-insensitively and rejects lookalikes", () => {
-    const allowed = ["example.org"];
-    expect(isEmailAllowedForDomains("alice@example.org", allowed)).toBe(true);
-    expect(isEmailAllowedForDomains("  Alice@EXAMPLE.ORG  ", allowed)).toBe(true);
-    expect(isEmailAllowedForDomains("alice@notexample.org", allowed)).toBe(false);
-    expect(isEmailAllowedForDomains("alice@sub.example.org", allowed)).toBe(false);
-    expect(isEmailAllowedForDomains("alice@example.org.evil.test", allowed)).toBe(false);
-    expect(isEmailAllowedForDomains("alice@foo@example.org", allowed)).toBe(false);
-    expect(isEmailAllowedForDomains("@example.org", allowed)).toBe(false);
-    expect(isEmailAllowedForDomains(null, allowed)).toBe(false);
-    expect(isEmailAllowedForDomains(undefined, allowed)).toBe(false);
-    expect(isEmailAllowedForDomains(null, undefined)).toBe(true);
-    expect(isEmailAllowedForDomains("anyone@other.test", [])).toBe(true);
   });
 });

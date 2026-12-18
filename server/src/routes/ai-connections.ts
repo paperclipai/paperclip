@@ -163,7 +163,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
   const managementGuard = connectionManagementGuard(db, "ai");
   const service = aiConnectionService(db);
   const localLogin = localAiLoginService(db);
-  const pools = aiConnectionRouterService(db, options.pluginWorkerManager);
+  const pools = aiConnectionRouterService(db);
   const pluginProviders = aiProviderPluginService(db, options.pluginWorkerManager);
   router.get("/companies/:companyId/ai-connection-pools", managementGuard("connections:read", "GET /companies/:companyId/ai-connection-pools", { personal: true }), async (req, res) => {
     const companyId = req.params.companyId as string;
@@ -249,45 +249,12 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     const rawAccountsPromise = service.list(
       companyId, currentUserId, agentId as string | undefined,
     );
-    const listedPluginProvidersPromise = pluginProviders.listProviders({
-      companyId,
-      userId: currentUserId,
-      agentId: agentId as string | undefined,
-    }).then(async (providers) => {
-      const withManaged = providers.filter((provider) => Boolean(provider.managedConnection));
-      if (withManaged.length === 0) return providers;
-      const allowedManaged = await filterConnectionManagementRows(
-        db,
-        req,
-        "connections:read",
-        withManaged,
-        (provider) => ({ connectionId: provider.managedConnection!.connectionId }),
-      );
-      const allowedPluginKeys = new Set(allowedManaged.map((provider) => provider.pluginKey));
-      return providers.map((provider) =>
-        provider.managedConnection && !allowedPluginKeys.has(provider.pluginKey)
-          ? { ...provider, managedConnection: undefined }
-          : provider,
-      );
-    });
-    const eligibleAccountsPromise = Promise.all([rawAccountsPromise, listedPluginProvidersPromise]).then(
-      ([rawAccounts, providers]) => {
-        const availablePluginKeys = new Set(
-          providers.filter((provider) => provider.available).map((provider) => provider.pluginKey),
-        );
-        return rawAccounts.filter(
-          (account) =>
-            account.routing?.kind !== "plugin"
-            || Boolean(account.routing.pluginKey && availablePluginKeys.has(account.routing.pluginKey)),
-        );
-      },
-    );
     const [accounts, selectablePools, personalDefaultCapability, listedPluginProviders, canManageConnections] = await Promise.all([
-      eligibleAccountsPromise.then(eligibleAccounts =>
-        filterConnectionManagementRows(db, req, "connections:read", eligibleAccounts, account => ({ connectionId: account.id })),
+      rawAccountsPromise.then(rawAccounts =>
+        filterConnectionManagementRows(db, req, "connections:read", rawAccounts, account => ({ connectionId: account.id })),
       ),
-      eligibleAccountsPromise
-        .then(eligibleAccounts => pools.selectable(companyId, currentUserId, eligibleAccounts))
+      rawAccountsPromise
+        .then(rawAccounts => pools.selectable(companyId, currentUserId, rawAccounts))
         .then(rows => filterConnectionManagementRows(db, req, "connections:read", rows, pool => ({ connectionId: pool.id }))),
       req.actor.type === "board"
         ? viewer
@@ -297,7 +264,27 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
               operation: "PUT /companies/:companyId/ai-connections/default", readOnly: false,
             }, { mutation: false, readContext: context }).then(decision => decision.allowed)
         : Promise.resolve(undefined),
-      listedPluginProvidersPromise,
+      pluginProviders.listProviders({
+        companyId,
+        userId: currentUserId,
+        agentId: agentId as string | undefined,
+      }).then(async (providers) => {
+        const withManaged = providers.filter((provider) => Boolean(provider.managedConnection));
+        if (withManaged.length === 0) return providers;
+        const allowedManaged = await filterConnectionManagementRows(
+          db,
+          req,
+          "connections:read",
+          withManaged,
+          (provider) => ({ connectionId: provider.managedConnection!.connectionId }),
+        );
+        const allowedPluginKeys = new Set(allowedManaged.map((provider) => provider.pluginKey));
+        return providers.map((provider) =>
+          provider.managedConnection && !allowedPluginKeys.has(provider.pluginKey)
+            ? { ...provider, managedConnection: undefined }
+            : provider,
+        );
+      }),
       canManageAiConnections(db, req, companyId),
     ]);
     const connections = accounts.map(account => ({
@@ -408,7 +395,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       const attemptStartedAt = new Date();
       let effectiveInput = input;
       if (input.routing?.kind === "plugin") {
-        const resolved = await pluginProviders.resolveProviderForCreate(input.routing.pluginKey!, userId);
+        const resolved = await pluginProviders.resolveProviderForCreate(input.routing.pluginKey!);
         if (input.routing.protocol !== resolved.descriptor.protocol) {
           throw unprocessable(`The ${resolved.descriptor.name} provider requires the ${resolved.descriptor.protocol} protocol.`);
         }

@@ -80,46 +80,13 @@ export const aiProviderCatalogModelSchema = z.object({
 }).strict();
 export type AiProviderCatalogModel = z.infer<typeof aiProviderCatalogModelSchema>;
 
-const aiProviderEmailDomainSchema = z
-  .string()
-  .trim()
-  .toLowerCase()
-  .min(3)
-  .max(253)
-  .regex(/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/, {
-    message: "Allowed email domain must be a valid domain name without a leading @.",
-  });
-
 export const aiProviderCatalogResultSchema = z.object({
   available: z.boolean(),
   reason: z.string().trim().max(300).optional(),
   defaultModel: z.string().trim().min(1).max(256).optional(),
   models: z.array(aiProviderCatalogModelSchema).max(200).default([]),
-  /**
-   * Optional server-enforced allowlist of verified user email domains (e.g.
-   * `["example.com"]`) permitted to discover or bind this AI provider. Omitted
-   * or empty means any authorized company user may use it. Never exposed to
-   * browser clients in `AiProviderPluginSummary`.
-   */
-  allowedUserEmailDomains: z.array(aiProviderEmailDomainSchema).max(50).optional(),
 }).strict();
 export type AiProviderCatalogResult = z.infer<typeof aiProviderCatalogResultSchema>;
-
-export const AI_PROVIDER_RESTRICTED_REASON = "This AI provider is restricted to authorized accounts.";
-
-export function isEmailAllowedForDomains(
-  email: string | null | undefined,
-  allowedDomains?: readonly string[],
-): boolean {
-  if (!allowedDomains || allowedDomains.length === 0) return true;
-  if (!email) return false;
-  const normalized = email.trim().toLowerCase();
-  const atIndex = normalized.indexOf("@");
-  if (atIndex <= 0 || normalized.lastIndexOf("@") !== atIndex) return false;
-  const domain = normalized.slice(atIndex + 1);
-  if (!domain) return false;
-  return allowedDomains.some((allowed) => domain === allowed.trim().toLowerCase());
-}
 
 export const aiProviderRuntimeRequestSchema = z.object({
   companyId: z.string().min(1),

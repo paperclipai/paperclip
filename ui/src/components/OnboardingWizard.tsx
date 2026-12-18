@@ -1273,7 +1273,16 @@ function OnboardingWizardInner({
 
   const sourceSelected =
     sourcePicked &&
-    (Boolean(activeManagedHarness) || recommendedAdapters.some((opt) => opt.type === adapterType));
+    (selectedManagedHarnessKey
+      ? Boolean(activeManagedHarness)
+      : recommendedAdapters.some((opt) => opt.type === adapterType));
+  useEffect(() => {
+    if (selectedManagedHarnessKey && !activeManagedHarness) {
+      setSelectedManagedHarnessKey(null);
+      setSourcePicked(false);
+      setConnectPhase("idle");
+    }
+  }, [activeManagedHarness, selectedManagedHarnessKey]);
 
   const desktopOnboardingDestination = cloudInstance && mobileOnboardingViewport
     ? cloudDesktopOnboardingUrl(cloudInstance, window.location.origin)
@@ -1748,6 +1757,7 @@ function OnboardingWizardInner({
         ? activeManagedHarness
           ? {
               adapterType: activeManagedHarness.baseHarness,
+              runner: "auto",
               adapterConfig: buildManagedAiHarnessAdapterConfig(activeManagedHarness),
               defaultEnvironmentId: resolvedLoginEnvironmentId,
               runtimeConfig: buildSetupRuntimeConfig(undefined, managedAiHarnessBinding(activeManagedHarness)),
@@ -2245,6 +2255,7 @@ function OnboardingWizardInner({
             name: hireName,
             appearance: agentAppearance,
             adapterType: managed.baseHarness,
+            runner: "auto",
             adapterConfig: managedConfig,
             ...(restoredSetup?.companyId === companyId && restoredSetup.defaultEnvironmentId
               ? { defaultEnvironmentId: resolvedLoginEnvironmentId }
