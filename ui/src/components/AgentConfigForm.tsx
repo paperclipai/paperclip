@@ -1527,8 +1527,30 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
             : adapterConfig.provider === "acpx" && adapterConfig.acpxAgent === "claude" ? "claude_local"
               : adapterType
           : adapterType;
-        const environmentDriver = environmentList.find((environment) => environment.id === environmentId)?.driver ?? null;
-        return testAgentSetup({ companyId: selectedCompanyId, adapterType, providerAdapter, adapterConfig, agentId, aiConnection, environmentId, environmentDriver, ...testRunnerSelection });
+        let resolvedEnvironment = environmentId
+          ? environmentList.find((environment) => environment.id === environmentId)
+          : undefined;
+        if (environmentId && !resolvedEnvironment) {
+          try {
+            environmentList = await queryClient.ensureQueryData(companyEnvironmentsQuery(selectedCompanyId));
+            resolvedEnvironment = environmentList.find((environment) => environment.id === environmentId);
+          } catch {
+            throw new Error(
+              "Could not load environment details to determine how to test this agent. Retry the test.",
+            );
+          }
+        }
+        return testAgentSetup({
+          companyId: selectedCompanyId,
+          adapterType,
+          providerAdapter,
+          adapterConfig,
+          agentId,
+          aiConnection,
+          environmentId,
+          environmentDriver: resolvedEnvironment?.driver ?? null,
+          ...testRunnerSelection,
+        });
       }
       return agentsApi.testEnvironment(selectedCompanyId, adapterType, { adapterConfig, agentId, aiConnection, environmentId, ...testRunnerSelection });
     },
