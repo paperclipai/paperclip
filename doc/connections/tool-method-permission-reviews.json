@@ -3887,6 +3887,30 @@
       "liveProof": "verified-live: Connected live with a vaulted Loops API key against `https://app.loops.so/api/v1`, discovered 8 reviewed REST actions (5 read, 3 write) all defaulted to Allowed with Track D agent instructions enabled, and executed a strictly read-only, privacy-safe Paperclip Runner agent task (`CON-29`) calling only metadata endpoints (`loops_test_api_key`, `loops_list_mailing_lists`, `loops_list_contact_properties`, `loops_list_transactional_emails`) — returning team `Paperclip Labs`, 1 mailing list (`Beta access`), 44 contact properties, and 0 transactional emails with zero contact lookups or mutations. (contact lookup and write actions covered by unit tests rather than mutating the production workspace)"
     },
     {
+      "app": "lovable",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "offline",
+        "projects:read",
+        "projects:write",
+        "workspaces:read",
+        "workspaces:write",
+        "lovable:mcp"
+      ],
+      "capability": "write",
+      "supportedActions": "List and inspect Lovable workspaces and projects, create or remix projects from prompts, send iterative build messages, read and update project files and Lovable Cloud database state, and deploy projects via Lovable's official hosted MCP server.",
+      "evidence": [
+        "https://mcp.lovable.dev/.well-known/oauth-protected-resource",
+        "https://lovable.dev/.well-known/oauth-authorization-server/oauth",
+        "https://docs.lovable.dev/integrations/lovable-mcp-server",
+        "https://docs.lovable.dev/features/oauth-clients"
+      ],
+      "reviewedAt": "2026-12-17",
+      "liveProof": "not-run (protocol-verified: RFC 9728 protected-resource metadata 200 OK, RFC 8414 auth server metadata 200 OK with CIMD + PKCE S256, loopback DCR POST /oauth/register 201 Created, non-loopback HTTPS DCR 400 invalid_redirect_uri confirming customer OAuth fallback; no Lovable test account in vault for interactive browser OAuth sign-in)"
+    },
+    {
       "app": "lusha",
       "method": "mcp-api-key",
       "auth": "api_key",

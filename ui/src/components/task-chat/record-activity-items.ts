@@ -97,11 +97,13 @@ export interface TaskChatRecordActivityItem {
   timestamp: string;
   presentation: TaskChatRecordActivityPresentation;
   supplementaryNotices?: TaskChatRecordActivityCompanionNotice[];
+  onRetry?: () => Promise<void> | void;
 }
 
 export interface BuildRecordActivityOptions {
   failedRecordErrors?: ReadonlyMap<string, string>;
   omittedRecordIds?: ReadonlySet<string>;
+  onRetry?: () => Promise<void> | void;
 }
 
 function buildRecordSummary(
@@ -661,6 +663,7 @@ export function buildRecordActivityItems(
 ): TaskChatRecordActivityItem[] {
   const failedRecordErrors = options?.failedRecordErrors;
   const omittedRecordIds = options?.omittedRecordIds;
+  const onRetry = options?.onRetry;
   const receipts = extractRecordActivityReceipts(events);
   const bursts = groupReceiptsIntoBursts(receipts);
   const items: TaskChatRecordActivityItem[] = [];
@@ -729,6 +732,7 @@ export function buildRecordActivityItems(
         timestamp: latestTimestamp,
         presentation: buildReadablePresentation(readableEntries, hydrated, databasesById),
         ...(supplementaryNotices.length > 0 ? { supplementaryNotices } : {}),
+        ...(failedEntries.length > 0 && onRetry ? { onRetry } : {}),
       });
       continue;
     }
@@ -742,6 +746,7 @@ export function buildRecordActivityItems(
         timestamp: latestTimestamp,
         presentation: buildErrorCompanionNotice(failedEntries, databasesById, failedRecordErrors),
         ...(supplementaryNotices.length > 0 ? { supplementaryNotices } : {}),
+        ...(onRetry ? { onRetry } : {}),
       });
       continue;
     }

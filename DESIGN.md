@@ -316,8 +316,11 @@ Task rows show a quiet `Waiting` instead of the pulsing `Live`, and live counts
 count only started runs.
 This is presentation only; queue and execution authority stay unchanged. A saved
 message that starts this queued turn stays in history, including when it reopens an older
-task. This placement is not a consumption receipt. Later follow-ups remain in
-the composer queue with their existing edit, order and discard controls.
+task. This placement is not a consumption receipt. In Agent Chat, later follow-ups
+stay in the conversation as normal bubbles with a “Waiting for agent…” delivery
+status and their existing edit, order and discard controls. Automatic delivery
+does not require choosing Steer or Interrupt. Regular task threads keep later
+follow-ups in the compact composer queue.
 
 Queued messages render Markdown and show compact local attachment thumbnails.
 Keep paragraph boundaries and wrap thumbnails and controls within narrow rows.

@@ -473,15 +473,11 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             count(distinct hr.id)::int AS "runCount",
             sum(eg.cost_cents_numeric) AS sort_cost
           FROM event_groups AS eg
-          LEFT JOIN LATERAL (
-            SELECT h.id, h.responsible_user_id
-            FROM ${heartbeatRuns} AS h
-            WHERE eg.heartbeat_run_id IS NOT NULL
-              AND h.id = eg.heartbeat_run_id
-              AND h.company_id = ${companyId}
-              AND h.agent_id = eg.agent_id
-            LIMIT 1
-          ) AS hr ON true
+          LEFT JOIN ${heartbeatRuns} AS hr
+            ON eg.heartbeat_run_id IS NOT NULL
+            AND hr.id = eg.heartbeat_run_id
+            AND hr.company_id = ${companyId}
+            AND hr.agent_id = eg.agent_id
           -- Never resolve names through a foreign-company run or membership. Retain
           -- former members' historical spend; missing attribution remains in the total.
           -- The synthetic Board principal is not a person. Any historical charges

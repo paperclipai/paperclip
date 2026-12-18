@@ -3,7 +3,7 @@ import { QueryClient } from "@tanstack/react-query";
 import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, type HeartbeatRun } from "@paperclipai/shared";
 import { queryKeys } from "../lib/queryKeys";
 import { readSourceResolvedWatchdogFold } from "../lib/source-resolved-watchdog-fold";
-import { runMetrics } from "./AgentDetail";
+import { agentDetailHeaderAiAccountsQueryOptions, runMetrics } from "./AgentDetail";
 import { formatWindowCount } from "./agent-detail/overview-counts";
 import {
   OVERVIEW_ACTIVITY_LIMIT,
@@ -461,5 +461,106 @@ describe("AgentDetail overview query bounds", () => {
     expect(formatWindowCount({ count: 17, atLeast: false })).toBe("17");
     expect(formatWindowCount({ count: 200, atLeast: false })).toBe("200");
     expect(formatWindowCount({ count: 200, atLeast: true })).toBe("200+");
+  });
+
+  it("shares the company-wide ai-connections cache key for AgentDetail header and skips fetches during redirect or for non-plugin bindings", async () => {
+    const listAiConnections = vi.fn().mockResolvedValue({
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: [],
+      pools: [],
+      pluginProviders: [],
+    });
+
+    const sharedApiKeyBinding = {
+      mode: "shared" as const,
+      provider: "openai" as const,
+      method: "api_key" as const,
+      connectionId: "00000000-0000-4000-8000-000000000001",
+      grantId: "00000000-0000-4000-8000-000000000002",
+    };
+
+    // Skipped while redirecting to default tab or before canonical agent UUID resolves
+    expect(
+      agentDetailHeaderAiAccountsQueryOptions({
+        companyId: "company-1",
+        agentId: "agent-1",
+        adapterType: "opencode_local",
+        aiBinding: sharedApiKeyBinding,
+        isRedirectingToDefaultTab: true,
+        listAiConnections,
+      }).enabled,
+    ).toBe(false);
+    expect(
+      agentDetailHeaderAiAccountsQueryOptions({
+        companyId: "company-1",
+        agentId: null,
+        adapterType: "opencode_local",
+        aiBinding: sharedApiKeyBinding,
+        isRedirectingToDefaultTab: false,
+        listAiConnections,
+      }).enabled,
+    ).toBe(false);
+
+    // Skipped for subscription bindings, responsible_user bindings, and non-plugin harnesses
+    expect(
+      agentDetailHeaderAiAccountsQueryOptions({
+        companyId: "company-1",
+        agentId: "agent-1",
+        adapterType: "claude_local",
+        aiBinding: { ...sharedApiKeyBinding, provider: "anthropic", method: "subscription" },
+        isRedirectingToDefaultTab: false,
+        listAiConnections,
+      }).enabled,
+    ).toBe(false);
+    expect(
+      agentDetailHeaderAiAccountsQueryOptions({
+        companyId: "company-1",
+        agentId: "agent-1",
+        adapterType: "gemini_local",
+        aiBinding: sharedApiKeyBinding,
+        isRedirectingToDefaultTab: false,
+        listAiConnections,
+      }).enabled,
+    ).toBe(false);
+    expect(
+      agentDetailHeaderAiAccountsQueryOptions({
+        companyId: "company-1",
+        agentId: "agent-1",
+        adapterType: "opencode_local",
+        aiBinding: { mode: "responsible_user", provider: "openai", method: "api_key" },
+        isRedirectingToDefaultTab: false,
+        listAiConnections,
+      }).enabled,
+    ).toBe(false);
+
+    // Enabled for shared/delegated api_key bindings on supported plugin harnesses and shares company-wide key across agents
+    const agentAOptions = agentDetailHeaderAiAccountsQueryOptions({
+      companyId: "company-1",
+      agentId: "agent-1",
+      adapterType: "opencode_local",
+      aiBinding: sharedApiKeyBinding,
+      isRedirectingToDefaultTab: false,
+      listAiConnections,
+    });
+    const agentBOptions = agentDetailHeaderAiAccountsQueryOptions({
+      companyId: "company-1",
+      agentId: "agent-2",
+      adapterType: "claude_local",
+      aiBinding: { ...sharedApiKeyBinding, mode: "delegated", provider: "anthropic" },
+      isRedirectingToDefaultTab: false,
+      listAiConnections,
+    });
+
+    expect(agentAOptions.enabled).toBe(true);
+    expect(agentBOptions.enabled).toBe(true);
+    expect(agentAOptions.queryKey).toEqual(["ai-connections", "company-1"]);
+    expect(agentBOptions.queryKey).toEqual(["ai-connections", "company-1"]);
+
+    const queryClient = new QueryClient();
+    await queryClient.ensureQueryData(agentAOptions);
+    await queryClient.ensureQueryData(agentBOptions);
+    expect(listAiConnections).toHaveBeenCalledTimes(1);
+    expect(listAiConnections).toHaveBeenCalledWith("company-1");
   });
 });

@@ -6,8 +6,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { validateAcpxRichEvent } from "./profile-extensions.js";
 import { PAPERCLIP_QUESTION_RESPONSE_SCHEMA, type PaperclipQuestionAnswer } from "../../contracts/question-set.js";
 import {
-  createCursorNotificationNormalizer, createCursorProfileExtensionAdapter, createCursorSubagentNormalizer, cursorWorkspaceArtifactReference,
-  normalizeCursorPlanRequest, normalizeCursorQuestionRequest, normalizeCursorSubagentUpdate,
+  createCursorNotificationNormalizer, createCursorProfileExtensionAdapter, createCursorSubagentNormalizer, createCursorTaskSubagentTracker,
+  cursorDelegationId, cursorWorkspaceArtifactReference, normalizeCursorPlanRequest, normalizeCursorQuestionRequest, normalizeCursorSubagentUpdate,
 } from "./cursor-extensions.js";
 
 const response = (answers: Record<string, PaperclipQuestionAnswer>) => ({ schema: PAPERCLIP_QUESTION_RESPONSE_SCHEMA, answers });
@@ -225,5 +225,120 @@ describe("Cursor active-turn extension adapter", () => {
     const disconnected = await adapter.notification("cursor/subagent_update", { sessionId: "parent", update: { ...child, sessionUpdate: "subagent_state_update", state: "disconnected" } });
     expect(disconnected).toMatchObject([{ payload: { status: "failed", children: [{ status: "failed", activitySummary: expect.stringContaining("disconnected before settling") }] } }]);
     await expect(adapter.notification("cursor/subagent_update", { sessionId: "parent", childSessionId: "grandchild", parentSessionId: "wrong", update: {} })).rejects.toThrow("unknown parent");
+  });
+
+  it("maps live Cursor task tool_call frames to delegation.started/updated/completed keyed identically to cursor/task", async () => {
+    const toolCallId = "0_tool_57cf4165-6295-4ada-b751-5588de3fb";
+    const track = createCursorTaskSubagentTracker();
+    const normalize = createCursorNotificationNormalizer({ workspacePath: await workspace(), turnId: "turn" });
+
+    // Non-task tool calls are ignored.
+    expect(track({
+      type: "tool_call", tag: "tool_call", toolCallId: "read-1", title: "Read alpha.txt",
+      kind: "read", status: "pending", rawInput: { _toolName: "read_file", path: "alpha.txt" },
+    })).toBeNull();
+
+    // Live captured Cursor task tool_call -> delegation.started.
+    const started = track({
+      type: "tool_call", tag: "tool_call", toolCallId,
+      title: "Task: Read alpha.txt for secret word", kind: "other", status: "pending",
+      rawInput: {
+        _toolName: "task",
+        prompt: "Read the file `/tmp/ws/alpha.txt` and report its secret code word and line count.",
+        description: "Read alpha.txt for secret word",
+        subagentType: { unspecified: {} },
+      },
+    });
+    expect(started).toMatchObject({
+      eventType: "delegation.started",
+      itemId: cursorDelegationId(toolCallId),
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: cursorDelegationId(toolCallId),
+        action: "spawn",
+        status: "running",
+        children: [{
+          childId: cursorDelegationId(toolCallId),
+          role: null,
+          model: null,
+          status: "running",
+          summary: "Read alpha.txt for secret word",
+          prompt: "Read the file `/tmp/ws/alpha.txt` and report its secret code word and line count.",
+          activitySummary: null,
+          result: null,
+        }],
+      },
+    });
+    expect(() => validateAcpxRichEvent(started!)).not.toThrow();
+
+    // Delta tool_call_update in_progress preserves identity.
+    const inProgress = track({
+      type: "tool_call", tag: "tool_call_update", toolCallId, status: "in_progress",
+    });
+    expect(inProgress).toMatchObject({
+      eventType: "delegation.updated",
+      itemId: cursorDelegationId(toolCallId),
+      payload: {
+        delegationId: cursorDelegationId(toolCallId),
+        status: "running",
+        children: [{ summary: "Read alpha.txt for secret word", status: "running" }],
+      },
+    });
+    expect(() => validateAcpxRichEvent(inProgress!)).not.toThrow();
+
+    // Completed tool_call_update settles the delegation with duration.
+    const toolDone = track({
+      type: "tool_call", tag: "tool_call_update", toolCallId, status: "completed",
+      rawOutput: { durationMs: 31898, isBackground: false },
+    });
+    expect(toolDone).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: cursorDelegationId(toolCallId),
+      payload: {
+        delegationId: cursorDelegationId(toolCallId),
+        status: "completed",
+        children: [{
+          childId: cursorDelegationId(toolCallId),
+          status: "completed",
+          summary: "Read alpha.txt for secret word",
+          activitySummary: expect.stringContaining("Duration: 31898 ms"),
+        }],
+      },
+    });
+    expect(() => validateAcpxRichEvent(toolDone!)).not.toThrow();
+
+    // cursor/task arrival uses the exact same delegationId and itemId.
+    const [taskDone] = await normalize("cursor/task", {
+      toolCallId,
+      description: "Read alpha.txt for secret word",
+      prompt: "Read the file `/tmp/ws/alpha.txt` and report its secret code word and line count.",
+      subagentType: { unspecified: {} },
+      durationMs: 31898,
+    });
+    expect(taskDone!.itemId).toBe(started!.itemId);
+    expect(taskDone!.payload.delegationId).toBe(started!.payload.delegationId);
+    expect(taskDone!.eventType).toBe("delegation.completed");
+  });
+
+  it("keeps background Cursor task tool_call running until cursor/task settles it", () => {
+    const toolCallId = "bg_tool_1";
+    const track = createCursorTaskSubagentTracker();
+    track({
+      type: "tool_call", tag: "tool_call", toolCallId,
+      title: "Task: Background audit", status: "pending",
+      rawInput: { _toolName: "task", prompt: "Audit", description: "Background audit", subagentType: { custom: "research" } },
+    });
+    const launched = track({
+      type: "tool_call", tag: "tool_call_update", toolCallId, status: "completed",
+      rawOutput: { durationMs: 120, isBackground: true },
+    });
+    expect(launched).toMatchObject({
+      eventType: "delegation.updated",
+      payload: {
+        delegationId: cursorDelegationId(toolCallId),
+        status: "running",
+        children: [{ role: "research", status: "running", summary: "Background audit" }],
+      },
+    });
   });
 });

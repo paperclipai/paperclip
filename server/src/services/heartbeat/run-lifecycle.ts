@@ -27,9 +27,9 @@ import {
   shouldRequireIssueCommentForWake,
 } from "./queue.js";
 import {
-  HEARTBEAT_RUN_TERMINAL_STATUSES,
   DETACHED_PROCESS_ERROR_CODE,
 } from "./recovery.js";
+import { isHeartbeatRunTerminalStatus } from "./terminal-status.js";
 import { normalizeAgentNameKey } from "./retries.js";
 import {
   type RunSessionOutcome,
@@ -319,13 +319,7 @@ interface MaxTurnContinuationPolicy {
   delayMs: number;
 }
 
-export function isHeartbeatRunTerminalStatus(
-  status: string | null | undefined,
-): status is (typeof HEARTBEAT_RUN_TERMINAL_STATUSES)[number] {
-  return HEARTBEAT_RUN_TERMINAL_STATUSES.includes(
-    status as (typeof HEARTBEAT_RUN_TERMINAL_STATUSES)[number],
-  );
-}
+export { isHeartbeatRunTerminalStatus };
 
 export function isHeartbeatRunRuntimeStatusActive(
   status: string | null | undefined,

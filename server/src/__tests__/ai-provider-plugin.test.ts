@@ -34,7 +34,11 @@ import {
   type PaperclipPluginManifestV1,
 } from "@paperclipai/shared";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
-import { aiProviderPluginService, validatePluginAiBaseUrl } from "../services/ai-provider-plugin.js";
+import {
+  aiProviderPluginService,
+  resetAiProviderPluginCachesForTest,
+  validatePluginAiBaseUrl,
+} from "../services/ai-provider-plugin.js";
 import { availablePluginNames } from "../services/plugin-availability-notifications.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { fastResponseService } from "../services/fast-responses.js";
@@ -168,6 +172,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   workerRunning = true;
+  resetAiProviderPluginCachesForTest(db, workerManager);
   catalogHandler.mockClear();
   prepareHandler.mockClear();
   revokeHandler.mockClear();

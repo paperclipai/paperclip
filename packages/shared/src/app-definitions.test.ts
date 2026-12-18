@@ -866,6 +866,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "spreadjam" ||
           app.slug === "okara" ||
           app.slug === "kitful" ||
+          app.slug === "lovable" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
           expect(recommendedDefaultsForApp(app, method.key)).toEqual({
@@ -969,7 +970,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(316);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(317);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -6161,4 +6162,52 @@ it("exposes Marketstack in the app store with API-key read-only REST and Allowed
   ]);
   expect(app!.agentInstructions?.id).toBe("marketstack-default-v1");
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Lovable in the app store with hosted MCP OAuth (CIMD/DCR + customer fallback), reviewed tools, and Ask-first write/destructive defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "lovable");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/lovable.svg");
+  expect(app!.docsUrl).toBe("https://docs.lovable.dev/integrations/lovable-mcp-server");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr", "customer"],
+    grantKinds: ["user"],
+    riskTier: "S4",
+    defaults: {
+      serverUrl: "https://mcp.lovable.dev",
+      discoveryUrl: "https://mcp.lovable.dev/.well-known/oauth-protected-resource",
+      authorizationEndpoint: "https://lovable.dev/oauth/authorize",
+      tokenEndpoint: "https://lovable.dev/oauth/token",
+      scopesHint: [
+        "offline",
+        "projects:read",
+        "projects:write",
+        "workspaces:read",
+        "workspaces:write",
+        "lovable:mcp",
+      ],
+    },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.reviewedTools?.read).toEqual(
+    expect.arrayContaining(["list_workspaces", "list_projects", "get_project", "read_file", "get_diff"]),
+  );
+  expect(app!.reviewedTools?.write).toEqual(
+    expect.arrayContaining(["create_project", "send_message", "deploy_project", "remix_project"]),
+  );
+  expect(app!.reviewedTools?.destructive).toEqual(
+    expect.arrayContaining(["delete_workspace_skill", "query_database"]),
+  );
+  expect(app!.agentInstructions?.id).toBe("lovable-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: ["write", "destructive"],
+  });
 });

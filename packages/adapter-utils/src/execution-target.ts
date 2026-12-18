@@ -147,6 +147,13 @@ export interface AdapterSshExecutionTarget extends AdapterExecutionTargetWorkspa
   transport: "ssh";
   environmentId?: string | null;
   leaseId?: string | null;
+  sshLeaseBinding?: {
+    readonly providerLeaseId: string;
+    readonly host: string;
+    readonly port: number;
+    readonly username: string;
+    readonly remoteWorkspacePath: string;
+  };
   remoteCwd: string;
   spec: SshRemoteExecutionSpec;
 }

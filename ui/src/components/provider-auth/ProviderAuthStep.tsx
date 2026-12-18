@@ -203,7 +203,7 @@ export function ProviderAuthStep({
   hideBackButton = false,
   compactFooter = false,
   footerSecondaryAction,
-  disabled = false,
+  disabled: disabledByParent = false,
   externalBusy = false,
   externalProgressLabel = null,
   externalError = null,
@@ -353,6 +353,10 @@ export function ProviderAuthStep({
     onActiveMethodSync?.(method);
   }, [method, onActiveMethodSync]);
 
+  const reusingSubscription = method === "subscription" && Boolean(savedSubscription);
+  const disabled =
+    disabledByParent || (allowSavedCredentials && preparingEnvironment && !reusingSubscription);
+
   const authMethod = method === "api" ? "api_key" : "subscription";
   const reconnecting =
     Boolean(managedAccount?.intent.connectionId) &&
@@ -405,7 +409,9 @@ export function ProviderAuthStep({
       !managedAccount &&
       adapterType !== "antigravity_runtime" &&
       Boolean(companyId) &&
-      method === "subscription",
+      method === "subscription" &&
+      !savedKeys.loading &&
+      !savedSubscription,
   });
 
   // Keep an in-flight OAuth panel mounted even if a live ai-connections refresh arrives
@@ -486,6 +492,7 @@ export function ProviderAuthStep({
     companyId,
     subscriptionIntent,
     !needsLogin &&
+      !savedKeys.loading &&
       canUseLocalLogin &&
       method === "subscription" &&
       !savedSubscription &&
@@ -496,6 +503,7 @@ export function ProviderAuthStep({
 
   const localLoginPrimary = useLocalLoginPrimaryAction({
     enabled:
+      !savedKeys.loading &&
       !needsLogin &&
       method === "subscription" &&
       canUseLocalLogin &&
@@ -629,6 +637,7 @@ export function ProviderAuthStep({
       canLogin &&
       Boolean(environmentId) &&
       adapterType !== "antigravity_runtime" &&
+      !savedKeys.loading &&
       !savedSubscription &&
       !storedLogin.data &&
       !preparingEnvironment,
@@ -1069,7 +1078,7 @@ export function ProviderAuthStep({
       return {
         label: "Use saved subscription",
         icon: "arrow" as FooterPrimaryIcon,
-        disabled: disabled || savedKeys.loading || Boolean(storedLogin.isPending),
+        disabled: disabled || savedKeys.loading,
         onClick: () => void connect(),
       };
     }
@@ -1185,7 +1194,9 @@ export function ProviderAuthStep({
               value={savedSubscription?.id ?? ""}
               onChange={(id) => {
                 onDraftChanged?.();
-                signingInForNewSub.current = false;
+                if (id && (needsLogin || canUseLocalLogin) && !savedSubscription) {
+                  cancelRunningSignIn(true);
+                }
                 handedOff.current = false;
                 setSubscriptionId(id);
                 setError(null);
@@ -1193,7 +1204,7 @@ export function ProviderAuthStep({
               loading={false}
               error={false}
               kind="subscription"
-              disabled={busy || externalBusy || disabled}
+              disabled={busy || externalBusy || disabledByParent}
             />
           </div>
         )}
@@ -1270,6 +1281,8 @@ export function ProviderAuthStep({
                 </>
               )}
             </OnboardingLoginCard>
+          ) : savedSubscription && !needsLogin ? null : savedKeys.loading ? (
+            <p role="status" className="text-sm text-muted-foreground">Checking saved subscriptions…</p>
           ) : needsLogin && loginComputerError ? (
             <div className="space-y-2">
               <p role="alert" className="text-sm text-destructive">
@@ -1436,7 +1449,7 @@ export function ProviderAuthStep({
                 })();
               }}
             />
-          ) : savedSubscription ? null : localReady ? (
+          ) : localReady ? (
             <p role="status" className="text-sm text-muted-foreground">
               {combinedError
                 ? "Retry saving your connected account."

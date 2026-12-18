@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from "node:util";
 import { and, eq, ne, or } from "drizzle-orm";
 import {
   companies,
@@ -12,7 +11,6 @@ import {
 } from "@paperclipai/db";
 import {
   aiConnectionMetadataSchema,
-  aiProviderCatalogResultSchema,
   aiProviderPluginAppDefinition,
   aiProviderPluginDescriptorSchema,
   aiProviderPluginSlug,
@@ -30,9 +28,25 @@ import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { isLoopbackHost } from "../url-utils.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import {
+  createAiProviderCatalogReader,
+  deleteManagedProvisionedEntry,
+  invalidateAiProviderCatalogCache,
+  invalidateManagedConnectionCache,
+  managedConnectionConfigMatches,
+  resetAiProviderPluginCachesForTest,
+  setManagedProvisionedEntry,
+  verifyCachedManagedConnection,
+  type AiProviderCatalogCacheOptions,
+} from "./ai-provider-catalog-cache.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
-const CATALOG_RPC_TIMEOUT_MS = 5_000;
+export {
+  invalidateAiProviderCatalogCache,
+  invalidateManagedConnectionCache,
+  resetAiProviderPluginCachesForTest,
+};
+
 const PREPARE_RPC_TIMEOUT_MS = 15_000;
 const REVOKE_RPC_TIMEOUT_MS = 5_000;
 const inFlightManagedEnsure = new WeakMap<Db, Map<string, Promise<AiProviderPluginManagedConnection | null>>>();
@@ -89,9 +103,13 @@ function parseManifestDescriptor(manifest: {
 export function aiProviderPluginService(
   db: Db,
   workerManager?: PluginWorkerManager,
-  options?: { prepareTimeoutMs?: number },
+  options?: {
+    prepareTimeoutMs?: number;
+    catalogCache?: AiProviderCatalogCacheOptions;
+  },
 ) {
   const prepareTimeoutMs = options?.prepareTimeoutMs ?? PREPARE_RPC_TIMEOUT_MS;
+  const fetchCatalog = createAiProviderCatalogReader(workerManager, options?.catalogCache);
   async function requireReadyPlugin(pluginKey: string) {
     const [plugin] = await db.select().from(plugins).where(eq(plugins.pluginKey, pluginKey));
     const descriptor = parseManifestDescriptor(plugin?.manifestJson);
@@ -102,31 +120,6 @@ export function aiProviderPluginService(
       throw unprocessable("This AI provider plugin worker is currently unavailable. Retry in a moment.");
     }
     return { plugin, descriptor };
-  }
-
-  async function fetchCatalog(pluginId: string): Promise<AiProviderCatalogResult> {
-    if (!workerManager?.isRunning(pluginId)) {
-      return { available: false, reason: "The AI provider worker is currently unavailable.", models: [] };
-    }
-    try {
-      const raw = await withTimeout(
-        workerManager.call(pluginId, "getAiProviderCatalog", {}),
-        CATALOG_RPC_TIMEOUT_MS,
-        "Timed out loading AI provider catalog",
-      );
-      const parsed = aiProviderCatalogResultSchema.safeParse(raw);
-      if (!parsed.success) {
-        logger.warn({ pluginId }, "AI provider plugin returned an invalid catalog payload");
-        return { available: false, reason: "The AI provider returned an invalid catalog.", models: [] };
-      }
-      return parsed.data;
-    } catch (error) {
-      logger.warn(
-        { pluginId, err: error instanceof Error ? error.message : String(error) },
-        "Failed to load AI provider catalog from plugin worker",
-      );
-      return { available: false, reason: "The AI provider is temporarily unavailable.", models: [] };
-    }
   }
 
   async function canUserAccessOrganizationGrant(
@@ -258,30 +251,44 @@ export function aiProviderPluginService(
     if (!descriptor.managedHarness || descriptor.managedHarness.autoEnable === false) return null;
     if (!catalogState.available || catalogState.models.length === 0) return null;
 
+    const flightKey = `${companyId}:${pluginKey}`;
+    const slug = aiProviderPluginSlug(pluginKey);
+    const provider = managedProviderForProtocol(descriptor.protocol);
+    const routing = aiProviderRoutingSchema.parse({
+      kind: "plugin",
+      pluginKey,
+      protocol: descriptor.protocol,
+      ...(descriptor.harnesses?.length ? { harnesses: descriptor.harnesses } : {}),
+      models: catalogState.models,
+    });
+    const routingKey = JSON.stringify({ slug, provider, routing });
+    const cachedCheck = await verifyCachedManagedConnection(db, {
+      companyId,
+      flightKey,
+      slug,
+      provider,
+      routing,
+      routingKey,
+    });
+    if (cachedCheck.hit) return cachedCheck.value;
+
     let byKey = inFlightManagedEnsure.get(db);
     if (!byKey) {
       byKey = new Map();
       inFlightManagedEnsure.set(db, byKey);
     }
-    const flightKey = `${companyId}:${pluginKey}`;
     const existingFlight = byKey.get(flightKey);
     if (existingFlight) return existingFlight;
 
     const task = (async (): Promise<AiProviderPluginManagedConnection | null> => {
-      const slug = aiProviderPluginSlug(pluginKey);
       const managedUid = managedPluginConnectionUid(pluginKey);
-      const provider = managedProviderForProtocol(descriptor.protocol);
       const label = managedAiHarnessLabel({ name: descriptor.name, managedHarness: descriptor.managedHarness });
-      const routing = aiProviderRoutingSchema.parse({
-        kind: "plugin",
-        pluginKey,
-        protocol: descriptor.protocol,
-        ...(descriptor.harnesses?.length ? { harnesses: descriptor.harnesses } : {}),
-        models: catalogState.models,
-      });
 
       const postCommitPublications: ActivityPublication[] = [];
-      const ensured = await db.transaction(async (tx) => {
+      const { ensured, disabledPointer } = await db.transaction(async (tx): Promise<{
+        ensured: AiProviderPluginManagedConnection | null;
+        disabledPointer: AiProviderPluginManagedConnection | null;
+      }> => {
         const companyConnections = await tx
           .select()
           .from(toolConnections)
@@ -306,10 +313,27 @@ export function aiProviderPluginService(
 
         // Preserve explicit operator disable/archive instead of recreating or re-enabling access.
         if (connection && (connection.status !== "active" || !connection.enabled)) {
-          return null;
+          let pointer: AiProviderPluginManagedConnection | null = null;
+          if (managedConnectionConfigMatches(connection.config, { slug, provider, routing })) {
+            const [disabledGrant] = await tx
+              .select({ id: connectionGrants.id })
+              .from(connectionGrants)
+              .where(
+                and(
+                  eq(connectionGrants.companyId, companyId),
+                  eq(connectionGrants.connectionId, connection.id),
+                  eq(connectionGrants.kind, "organization"),
+                ),
+              )
+              .limit(1);
+            if (disabledGrant) {
+              pointer = { connectionId: connection.id, grantId: disabledGrant.id, provider, method: "api_key" };
+            }
+          }
+          return { ensured: null, disabledPointer: pointer };
         }
         if (!connection && matchingRows.length > 0) {
-          return null;
+          return { ensured: null, disabledPointer: null };
         }
 
         let createdConnection = false;
@@ -345,7 +369,7 @@ export function aiProviderPluginService(
             .limit(1);
           if (!app) {
             logger.warn({ companyId, pluginKey }, "Could not resolve tool application for managed AI provider plugin");
-            return null;
+            return { ensured: null, disabledPointer: null };
           }
 
           const insertedRows = await tx
@@ -386,7 +410,7 @@ export function aiProviderPluginService(
               .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.uid, managedUid)))
               .limit(1);
             if (!existingAfterConflict || existingAfterConflict.status !== "active" || !existingAfterConflict.enabled) {
-              return null;
+              return { ensured: null, disabledPointer: null };
             }
             connection = existingAfterConflict;
           }
@@ -395,13 +419,7 @@ export function aiProviderPluginService(
             ? connection.config
             : {}) as Record<string, unknown>;
           const currentAi = aiConnectionMetadataSchema.safeParse(currentConfig.ai);
-          const needsRoutingUpdate =
-            !currentAi.success
-            || currentAi.data.provider !== provider
-            || currentAi.data.method !== "api_key"
-            || !isDeepStrictEqual(currentAi.data.routing, routing)
-            || currentConfig.sourceTemplateKey !== slug;
-          if (needsRoutingUpdate) {
+          if (!managedConnectionConfigMatches(currentConfig, { slug, provider, routing })) {
             await tx
               .update(toolConnections)
               .set({
@@ -470,7 +488,12 @@ export function aiProviderPluginService(
 
         // Preserve explicit operator revocation of the organization grant.
         if (!grant || grant.status !== "active") {
-          return null;
+          return {
+            ensured: null,
+            disabledPointer: grant
+              ? { connectionId: connection.id, grantId: grant.id, provider, method: "api_key" }
+              : null,
+          };
         }
 
         if (createdConnection || connection.uid === managedUid) {
@@ -513,14 +536,24 @@ export function aiProviderPluginService(
         }
 
         return {
-          connectionId: connection.id,
-          grantId: grant.id,
-          provider,
-          method: "api_key" as const,
+          ensured: {
+            connectionId: connection.id,
+            grantId: grant.id,
+            provider,
+            method: "api_key" as const,
+          },
+          disabledPointer: null,
         };
       });
       for (const publication of postCommitPublications) {
         publishActivity(publication);
+      }
+      if (ensured) {
+        setManagedProvisionedEntry(db, flightKey, { ...ensured, routingKey });
+      } else if (disabledPointer) {
+        setManagedProvisionedEntry(db, flightKey, { ...disabledPointer, routingKey });
+      } else {
+        deleteManagedProvisionedEntry(db, flightKey);
       }
       return ensured;
     })().finally(() => {
@@ -558,7 +591,7 @@ export function aiProviderPluginService(
       return;
     }
     if (!workerManager.isRunning(plugin.id)) return;
-    const catalogState = await fetchCatalog(plugin.id);
+    const catalogState = await fetchCatalog(plugin.id, { forceRefresh: true });
     if (!catalogState.available || catalogState.models.length === 0) return;
     const activeCompanies = await db
       .select({ id: companies.id })
@@ -723,7 +756,7 @@ export function aiProviderPluginService(
 
   async function resolveProviderForCreate(pluginKey: string) {
     const { plugin, descriptor } = await requireReadyPlugin(pluginKey);
-    const state = await fetchCatalog(plugin.id);
+    const state = await fetchCatalog(plugin.id, { forceRefresh: true });
     if (!state.available) {
       throw unprocessable(state.reason || `${descriptor.name} is not currently available.`);
     }
@@ -754,7 +787,7 @@ export function aiProviderPluginService(
 
   async function prepareRuntime(pluginKey: string, request: AiProviderRuntimeRequest) {
     const { plugin, descriptor } = await requireReadyPlugin(pluginKey);
-    const currentCatalog = await fetchCatalog(plugin.id);
+    const currentCatalog = await fetchCatalog(plugin.id, { forceRefresh: true });
     if (!currentCatalog.available) {
       throw unprocessable(currentCatalog.reason || `${descriptor.name} is not currently available.`);
     }
@@ -856,8 +889,12 @@ export function aiProviderPluginService(
   }
 
   async function revokeAllForPlugin(pluginKey: string): Promise<void> {
+    invalidateManagedConnectionCache(db, undefined, pluginKey);
     if (!workerManager) return;
     const [plugin] = await db.select().from(plugins).where(eq(plugins.pluginKey, pluginKey));
+    if (plugin) {
+      invalidateAiProviderCatalogCache(workerManager, plugin.id);
+    }
     if (!plugin || !parseManifestDescriptor(plugin.manifestJson)) return;
     if (!workerManager.isRunning(plugin.id)) return;
     const rows = await db
@@ -918,6 +955,7 @@ export function aiProviderPluginService(
     const aiConfig = (row.config as Record<string, unknown>).ai;
     const parsed = aiConnectionMetadataSchema.safeParse(aiConfig);
     if (!parsed.success || parsed.data.routing?.kind !== "plugin" || !parsed.data.routing.pluginKey) return;
+    invalidateManagedConnectionCache(db, companyId, parsed.data.routing.pluginKey);
     await revoke(parsed.data.routing.pluginKey, {
       companyId,
       connectionId,

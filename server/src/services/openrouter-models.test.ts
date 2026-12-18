@@ -80,17 +80,21 @@ it("keeps contract failures and unrelated errors reportable", async () => {
   expect(isOpenRouterCatalogUnavailable(new HttpError(503, "Could not load OpenRouter models. Retry or enter a model ID manually.", { code: "openrouter_catalog_unavailable" }))).toBe(false);
 });
 
-it("serves cached models fresh for 10m, revalidates in background during the 60m stale window, and preserves cache on background failure", async () => {
+it("serves cached models fresh for 10m, revalidates in background with idle tracking during the 24h stale window, backs off on failure, and skips background work during idle drain", async () => {
   let nowMs = Date.parse("2026-12-16T00:00:00.000Z");
   const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
   let resolveRefresh!: (value: unknown) => void;
   let rejectSecondRefresh!: (reason?: unknown) => void;
+  let resolveThirdRefresh!: (value: unknown) => void;
   const fetchMock = vi.fn()
     .mockResolvedValueOnce({ ok: true, json: async () => ({ data: [{ id: "org/model-v1", name: "Model V1" }] }) })
     .mockImplementationOnce(() => new Promise((resolve) => { resolveRefresh = resolve; }))
     .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectSecondRefresh = reject; }))
-    .mockResolvedValueOnce({ ok: true, json: async () => ({ data: [{ id: "org/model-v3", name: "Model V3" }] }) });
+    .mockImplementationOnce(() => new Promise((resolve) => { resolveThirdRefresh = resolve; }))
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ data: [{ id: "org/model-v4", name: "Model V4" }] }) });
   vi.stubGlobal("fetch", fetchMock);
+
+  const { idleWorkSnapshot, startTaskDrain, stopTaskDrain } = await import("./task-admission.js");
 
   try {
     const { listOpenRouterModels } = await import("./openrouter-models.js");
@@ -104,32 +108,139 @@ it("serves cached models fresh for 10m, revalidates in background during the 60m
     expect(await listOpenRouterModels()).toEqual([{ id: "openrouter/org/model-v1", label: "Model V1" }]);
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    // 11m total -> past 10m fresh TTL, inside 60m SWR window: returns stale immediately and deduplicates background refresh
-    nowMs += 2 * 60_000;
+    // 2 hours later (>70m idle, inside 24h SWR window): returns stale immediately,
+    // deduplicates to 1 background refresh, and registers it with trackIdleWork
+    nowMs += 2 * 60 * 60_000;
+    const beforeRefreshActive = idleWorkSnapshot().active;
     const [staleA, staleB] = await Promise.all([listOpenRouterModels(), listOpenRouterModels()]);
     expect(staleA).toEqual([{ id: "openrouter/org/model-v1", label: "Model V1" }]);
     expect(staleB).toEqual([{ id: "openrouter/org/model-v1", label: "Model V1" }]);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(idleWorkSnapshot().active).toBe(beforeRefreshActive + 1);
 
-    // Complete background refresh -> subsequent call gets fresh v2
+    // Complete background refresh -> active idle work returns to baseline and subsequent call gets fresh v2
     resolveRefresh({ ok: true, json: async () => ({ data: [{ id: "org/model-v2", name: "Model V2" }] }) });
     await vi.waitFor(async () => {
+      expect(idleWorkSnapshot().active).toBe(beforeRefreshActive);
       expect(await listOpenRouterModels()).toEqual([{ id: "openrouter/org/model-v2", label: "Model V2" }]);
     });
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
-    // Advance into stale window again and fail the background refresh -> cache is NOT poisoned
-    nowMs += 11 * 60_000;
+    // Advance into stale window during idle drain -> serves stale immediately without starting background work
+    nowMs += 3 * 60 * 60_000;
+    startTaskDrain({ purpose: "idle" });
+    try {
+      expect(await listOpenRouterModels()).toEqual([{ id: "openrouter/org/model-v2", label: "Model V2" }]);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(idleWorkSnapshot().active).toBe(beforeRefreshActive);
+    } finally {
+      stopTaskDrain();
+    }
+
+    // Drain cleared -> background refresh starts and fails; cache is NOT poisoned and 30s backoff prevents retry storms
     expect(await listOpenRouterModels()).toEqual([{ id: "openrouter/org/model-v2", label: "Model V2" }]);
     expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(idleWorkSnapshot().active).toBe(beforeRefreshActive + 1);
     rejectSecondRefresh(new TypeError("network down"));
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await vi.waitFor(() => {
+      expect(idleWorkSnapshot().active).toBe(beforeRefreshActive);
+    });
 
-    // Past stale window (10m + 60m) -> blocks on fresh fetch and returns v3
-    nowMs += 65 * 60_000;
-    expect(await listOpenRouterModels()).toEqual([{ id: "openrouter/org/model-v3", label: "Model V3" }]);
+    // Repeated calls within 30s backoff serve stale v2 immediately without hammering OpenRouter
+    nowMs += 10_000;
+    expect(await listOpenRouterModels()).toEqual([{ id: "openrouter/org/model-v2", label: "Model V2" }]);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // After 30s backoff expires -> next stale call retries background refresh once
+    nowMs += 25_000;
+    expect(await listOpenRouterModels()).toEqual([{ id: "openrouter/org/model-v2", label: "Model V2" }]);
     expect(fetchMock).toHaveBeenCalledTimes(4);
+    resolveThirdRefresh({ ok: true, json: async () => ({ data: [{ id: "org/model-v3", name: "Model V3" }] }) });
+    await vi.waitFor(async () => {
+      expect(idleWorkSnapshot().active).toBe(beforeRefreshActive);
+      expect(await listOpenRouterModels()).toEqual([{ id: "openrouter/org/model-v3", label: "Model V3" }]);
+    });
+
+    // Past 10m + 24h hard expiry -> blocks synchronously on fresh fetch and returns v4
+    nowMs += 25 * 60 * 60_000;
+    expect(await listOpenRouterModels()).toEqual([{ id: "openrouter/org/model-v4", label: "Model V4" }]);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
   } finally {
+    stopTaskDrain();
+    dateNowSpy.mockRestore();
+  }
+});
+
+it("warmOpenRouterModelsCache prewarms cold/stale cache with idle tracking and respects freshness, coalescing, drain, and backoff", async () => {
+  let nowMs = Date.parse("2026-12-16T00:00:00.000Z");
+  const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+  let resolveWarm!: (value: unknown) => void;
+  let rejectWarm!: (reason?: unknown) => void;
+  const fetchMock = vi.fn()
+    .mockImplementationOnce(() => new Promise((resolve) => { resolveWarm = resolve; }))
+    .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectWarm = reject; }))
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ data: [{ id: "org/model-w2", name: "Warm V2" }] }) });
+  vi.stubGlobal("fetch", fetchMock);
+
+  const { idleWorkSnapshot, startTaskDrain, stopTaskDrain } = await import("./task-admission.js");
+
+  try {
+    const { listOpenRouterModels, warmOpenRouterModelsCache } = await import("./openrouter-models.js");
+    const baselineActive = idleWorkSnapshot().active;
+
+    // Skips warm while idle drain is active
+    startTaskDrain({ purpose: "idle" });
+    try {
+      warmOpenRouterModelsCache();
+      expect(fetchMock).toHaveBeenCalledTimes(0);
+      expect(idleWorkSnapshot().active).toBe(baselineActive);
+    } finally {
+      stopTaskDrain();
+    }
+
+    // Cold warm starts 1 tracked fetch and coalesces duplicate warm/list calls
+    warmOpenRouterModelsCache();
+    warmOpenRouterModelsCache();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(idleWorkSnapshot().active).toBe(baselineActive + 1);
+
+    const inflightList = listOpenRouterModels();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    resolveWarm({ ok: true, json: async () => ({ data: [{ id: "org/model-w1", name: "Warm V1" }] }) });
+    expect(await inflightList).toEqual([{ id: "openrouter/org/model-w1", label: "Warm V1" }]);
+    await vi.waitFor(() => {
+      expect(idleWorkSnapshot().active).toBe(baselineActive);
+    });
+
+    // No-op when cache is fresh
+    warmOpenRouterModelsCache();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Advance past fresh TTL; failed warm triggers 30s backoff without unhandled rejection
+    nowMs += 15 * 60_000;
+    warmOpenRouterModelsCache();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    rejectWarm(new TypeError("upstream timeout"));
+    await vi.waitFor(() => {
+      expect(idleWorkSnapshot().active).toBe(baselineActive);
+    });
+
+    // Backoff suppresses immediate retry
+    nowMs += 5_000;
+    warmOpenRouterModelsCache();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // After backoff, warm retries and populates fresh v2
+    nowMs += 30_000;
+    warmOpenRouterModelsCache();
+    await vi.waitFor(async () => {
+      expect(idleWorkSnapshot().active).toBe(baselineActive);
+      expect(await listOpenRouterModels()).toEqual([{ id: "openrouter/org/model-w2", label: "Warm V2" }]);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  } finally {
+    stopTaskDrain();
     dateNowSpy.mockRestore();
   }
 });

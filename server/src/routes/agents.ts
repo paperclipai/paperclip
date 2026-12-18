@@ -75,6 +75,12 @@ import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { createIssueLiveRunsReadTiming, createLiveRunsReadTiming } from "../services/live-runs-timing.js";
 import { returnStoppedWaitingTaskToTodo } from "../services/heartbeat/stopped-waiting-task.js";
 import { readPreloadedHeartbeatRunRedactions } from "../services/heartbeat/run-state.js";
+import {
+  hydrateAndRedactHeartbeatRun,
+  listAndRedactHeartbeatRunWorkspaceOperations,
+  readAndRedactHeartbeatRunEvents,
+  readAndRedactHeartbeatRunLog,
+} from "./heartbeat-run-read-helpers.js";
 import { Router, type NextFunction, type Request, type Response } from "express";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -7848,29 +7854,15 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!run) return;
     if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
     if (!(await assertRunReadAndContentAllowed(req, res, runId, run, { verifiedCompanyScopeReadId: run.companyId }))) return;
-    const decoratedRun = heartbeat.decorateActiveRunStatus(run);
-    const [
-      retryExhaustedReason,
-      execution,
-      identityHistory,
-      outputSilence,
-      currentUserRedactionOptions,
-    ] = await Promise.all([
-      heartbeat.getRetryExhaustedReason(runId),
-      executionProjectionForRun(db, run.companyId, run.id),
-      listRunIdentityContexts(db, run.companyId, run.id),
-      heartbeat.buildRunOutputSilence(run),
-      getCurrentUserRedactionOptions(),
-    ]);
-    res.json(await runRedactions.redactForRun(
-      run.companyId,
-      run.id,
-      redactCurrentUserValue(
-        { ...decoratedRun, execution, identityHistory, retryExhaustedReason, outputSilence },
-        currentUserRedactionOptions,
-      ),
-      req.actor.type === "board" ? getActorInfo(req).actorId : null,
-    ));
+    res.json(await hydrateAndRedactHeartbeatRun({
+      db,
+      heartbeat,
+      runRedactions,
+      getCurrentUserRedactionOptions,
+      runId,
+      run,
+      viewerUserId: req.actor.type === "board" ? getActorInfo(req).actorId : null,
+    }));
   });
 
   router.post("/heartbeat-runs/:runId/cancel", async (req, res) => {
@@ -8356,34 +8348,17 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!run) return;
     if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
     if (!(await assertRunReadAndContentAllowed(req, res, runId, run, { verifiedCompanyScopeReadId: run.companyId }))) return;
-
-    if (req.query.view === "plugin-panels") {
-      const [rawPanels, options] = await Promise.all([
-        readTaskPanelActivations(db, run.companyId, run.id),
-        getCurrentUserRedactionOptions(),
-      ]);
-      const panels = redactCurrentUserValue(rawPanels, options);
-      res.json(await runRedactions.redactForRun(run.companyId, run.id, panels.map(panel => redactEventPayload({ ...panel }))));
-      return;
-    }
-
-    const afterSeq = Number(req.query.afterSeq ?? 0);
-    const limit = Number(req.query.limit ?? 200);
-    const cursor = Number.isFinite(afterSeq) ? afterSeq : 0;
-    const pageLimit = Number.isFinite(limit) ? limit : 200;
-    const [events, currentUserRedactionOptions] = await Promise.all([
-      req.query.view === "conversation"
-        ? heartbeat.listEvents(runId, cursor, pageLimit, true)
-        : heartbeat.listEvents(runId, cursor, pageLimit),
-      getCurrentUserRedactionOptions(),
-    ]);
-    const redactedEvents = events.map((event) =>
-      redactCurrentUserValue({
-        ...event,
-        payload: redactEventPayload(event.payload),
-      }, currentUserRedactionOptions),
-    );
-    res.json(await runRedactions.redactForRun(run.companyId, run.id, redactedEvents));
+    res.json(await readAndRedactHeartbeatRunEvents({
+      db,
+      heartbeat,
+      runRedactions,
+      getCurrentUserRedactionOptions,
+      runId,
+      run,
+      view: req.query.view,
+      afterSeq: req.query.afterSeq,
+      limit: req.query.limit,
+    }));
   });
 
   router.get("/heartbeat-runs/:runId/log", async (req, res) => {
@@ -8393,21 +8368,21 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
     if (!(await assertRunReadAndContentAllowed(req, res, runId, run, { verifiedCompanyScopeReadId: run.companyId }))) return;
 
-    const offset = Number(req.query.offset ?? 0);
-    const limitBytes = readRunLogLimitBytes(req.query.limitBytes);
     const controller = new AbortController();
     const cancelRead = () => controller.abort();
     res.once("close", cancelRead);
     try {
-      const result = await heartbeat.readLog(run, {
-        offset: Number.isFinite(offset) ? offset : 0,
-        limitBytes,
-        ...(req.query.alignStartToRecord === "true" ? { alignStartToRecord: true } : {}),
+      const result = await readAndRedactHeartbeatRunLog({
+        heartbeat,
+        runRedactions,
+        run,
+        offset: req.query.offset,
+        limitBytes: readRunLogLimitBytes(req.query.limitBytes),
+        alignStartToRecord: req.query.alignStartToRecord === "true",
         signal: controller.signal,
       });
-
       res.set("Cache-Control", "no-cache, no-store");
-      res.json(await runRedactions.redactForRun(run.companyId, run.id, result));
+      res.json(result);
     } finally {
       res.off("close", cancelRead);
     }
@@ -8419,18 +8394,16 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!run) return;
     if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
     if (!(await assertRunReadAllowed(req, res, run, "Heartbeat run not found", { verifiedCompanyScopeReadId: run.companyId }))) return;
-
-    const executionWorkspaceId = asNonEmptyString(run.executionWorkspaceId);
-    const [operations, currentUserRedactionOptions] = await Promise.all([
-      workspaceOperations.listForRun(runId, executionWorkspaceId, run.companyId),
-      getCurrentUserRedactionOptions(),
-    ]);
-    const visibleOperations = await filterReadableWorkspaceOperations(db, access, req.actor, operations, {
-      verifiedRun: run,
-      verifiedCompanyScopeReadId: run.companyId,
-    });
-    const shown = await withoutGoogleOperationsForSupportSession(db, req.actor, run.companyId, visibleOperations);
-    res.json(redactCurrentUserValue(shown, currentUserRedactionOptions));
+    res.json(await listAndRedactHeartbeatRunWorkspaceOperations({
+      db,
+      access,
+      workspaceOperations,
+      getCurrentUserRedactionOptions,
+      actor: req.actor,
+      runId,
+      run,
+      executionWorkspaceId: asNonEmptyString(run.executionWorkspaceId),
+    }));
   });
 
   router.get("/workspace-operations/:operationId/log", async (req, res) => {

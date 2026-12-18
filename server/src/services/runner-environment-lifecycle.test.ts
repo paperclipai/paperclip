@@ -1,6 +1,19 @@
-import {describe,expect,it} from "vitest";
+import {afterEach,beforeEach,describe,expect,it} from "vitest";
 import {resolveHeartbeatNativeLifecyclePolicy} from "./heartbeat/native-lifecycle.js";
 import {resolveRunnerEnvironmentForRun,resolveWarmRunnerIdleTimeoutMsForRun,runnerLifecycleDefaultNeedsLeaseProbe} from "./runner-environment-lifecycle.js";
+
+let savedWarmIdleTimeoutEnv: string | undefined;
+beforeEach(() => {
+  savedWarmIdleTimeoutEnv = process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+  delete process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+});
+afterEach(() => {
+  if (savedWarmIdleTimeoutEnv === undefined) {
+    delete process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+  } else {
+    process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS = savedWarmIdleTimeoutEnv;
+  }
+});
 
 it.each([undefined,"codex","acpx","opencode"])("defaults plugin Runner execution to warm without provider gates: %s",provider=>{
  const environment={driver:"plugin" as const,config:{pluginKey:"fixture",driverKey:"tasks",driverConfig:{}}};

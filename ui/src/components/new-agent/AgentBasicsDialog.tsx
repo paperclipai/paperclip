@@ -377,7 +377,7 @@ export function AgentBasicsDialog({
       !experimental.isPending &&
       !general.isPending &&
       !caps.isPending &&
-      !preparingComputer,
+      activeAgent?.lifecycleState !== "pausing",
   );
 
   async function retryLoginComputer() {
