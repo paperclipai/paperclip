@@ -1,6 +1,7 @@
 import { type CodexUsageBaseline, codexRunUsage } from "./codex-usage-baseline.js";
 import type { ProviderRateLimitSnapshot } from "../provider-rate-limits.js";
 import { workspaceRootsFor } from "../../tool-file-changes.js";
+import type { CodexSubagentMetadata } from "../../provider-events.js";
 import type {
   HarnessRuntimeRequest,
   HarnessSessionRecoveryOptions,
@@ -202,6 +203,7 @@ export abstract class CodexSessionState {
   notificationIdentityDiagnostics = 0;
   readonly lineageByThread = new Map<string, HarnessThreadLineageEntry>();
   readonly descendantThreadIds = new Set<string>();
+  readonly codexSubagents = new Map<string, CodexSubagentMetadata>();
   currentGoal: HarnessThreadGoal | null = null;
   interruptQueued = false;
   steerSequence = 0;

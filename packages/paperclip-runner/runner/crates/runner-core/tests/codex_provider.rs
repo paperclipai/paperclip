@@ -8596,56 +8596,50 @@ fn durable_descendant_lineage_survives_capacity_and_provider_restoration() {
         .unwrap();
     let deadline = event_deadline();
     let mut completed = false;
-    let mut children = std::collections::BTreeSet::new();
     while std::time::Instant::now() < deadline && !completed {
         for event in poll_and_ack(&mut first).unwrap() {
             assert_ne!(event.event_type, "turn.failed");
-            if event.payload["classification"] == "descendant" {
-                children.insert(
-                    event.payload["receivedThreadId"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned(),
-                );
-            }
+            assert_ne!(
+                event.payload["classification"], "descendant",
+                "expected descendant notifications must not flood harness.diagnostic"
+            );
             completed |= event.event_type == "run.terminal";
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert!(
-        completed,
-        "descendant run did not complete; observed {} of 300 children",
-        children.len()
-    );
-    assert_eq!(children.len(), 300);
+    assert!(completed, "descendant run did not complete");
     first.shutdown().unwrap();
     drop(first);
 
+    let state_path = directory.join("codex-provider-state.json");
+    let persisted_before_restore: Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    let persisted_children = persisted_before_restore["descendantThreadIds"]
+        .as_array()
+        .expect("persisted descendantThreadIds");
+    assert_eq!(persisted_children.len(), 300);
+
     let mut restored = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
-    let deadline = event_deadline();
-    let mut child_seen = false;
-    while std::time::Instant::now() < deadline && !child_seen {
+    let restore_deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+    while std::time::Instant::now() < restore_deadline {
         for event in poll_and_ack(&mut restored).unwrap() {
             assert_ne!(event.event_type, "turn.failed");
             assert_ne!(
                 event.event_type, "run.terminal",
                 "child completion cannot complete the root"
             );
-            child_seen |= event.payload["classification"] == "descendant"
-                && event.payload["receivedThreadId"] == "descendant-299";
+            assert_ne!(
+                event.payload["classification"], "descendant",
+                "expected descendant notifications must not flood harness.diagnostic"
+            );
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert!(
-        child_seen,
-        "restoration must recognize an existing child's terminal without rediscovery"
-    );
     restored.shutdown().unwrap();
     drop(restored);
 
     // Seed the bounded persisted inventory instead of performing thousands of
     // redundant disk writes, then exercise the real overflow event and fencing.
-    let state_path = directory.join("codex-provider-state.json");
     let mut persisted: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     persisted["descendantThreadIds"] = json!((0..4096)
         .map(|index| format!("descendant-{index}"))

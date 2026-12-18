@@ -963,4 +963,208 @@ describe("Codex app-server Codex driver", () => {
     await session.close({ reason: "fixture complete" });
   });
 
+  it("forwards descendant child tools, progress, and results without descendant diagnostic floods or duplicate subAgentActivity events", async () => {
+    const transport = new FakeCodexTransport();
+    const session = await makeDriver([transport]).openSession({
+      runId: "run-codex-subagent-rich",
+      normalizedSessionId: "normalized-codex-subagent-rich",
+      workingDirectory: WORKSPACE,
+    });
+    const turn = await session.startTurn({
+      message: { role: "user", text: "Run helper agent." },
+    });
+    const childA = "01a28640-cd7f-7762-82b1-0092c1a26169";
+
+    transport.push("turn/started", {
+      threadId: "thread-1",
+      turn: { id: turn.turnId, status: "inProgress" },
+    });
+    // Both item/started and item/completed for kind:"started" -> only 1 delegation.started
+    for (const method of ["item/started", "item/completed"] as const) {
+      transport.push(method, {
+        threadId: "thread-1",
+        turnId: turn.turnId,
+        item: {
+          type: "subAgentActivity",
+          model: "gpt-5.6-sol",
+          reasoningEffort: "high",
+          id: "call_alpha",
+          kind: "started",
+          agentThreadId: childA,
+          agentPath: "/root/read_alpha",
+        },
+      });
+    }
+    // Empty wait must not emit a children:[] delegation event
+    for (const method of ["item/started", "item/completed"] as const) {
+      transport.push(method, {
+        threadId: "thread-1",
+        turnId: turn.turnId,
+        item: {
+          type: "collabAgentToolCall",
+          id: "call_wait_empty",
+          tool: "wait",
+          status: method === "item/completed" ? "completed" : "inProgress",
+          senderThreadId: "thread-1",
+          receiverThreadIds: [],
+          agentsStates: {},
+        },
+      });
+    }
+    transport.push("turn/started", {
+      threadId: childA,
+      turn: { id: "child-turn-a", status: "inProgress" },
+    });
+    transport.push("item/reasoning/summaryTextDelta", {
+      threadId: childA,
+      turnId: "child-turn-a",
+      itemId: "rs-child-1",
+      delta: "Reading alpha.txt",
+    });
+    transport.push("item/started", {
+      threadId: childA,
+      turnId: "child-turn-a",
+      item: { id: "cmd-child-1", type: "commandExecution", command: "cat alpha.txt", status: "inProgress" },
+    });
+    transport.push("item/completed", {
+      threadId: childA,
+      turnId: "child-turn-a",
+      item: {
+        id: "cmd-child-1",
+        type: "commandExecution",
+        command: "cat alpha.txt",
+        status: "completed",
+        exitCode: 0,
+        aggregatedOutput: "COBALT-FALCON-42",
+      },
+    });
+    transport.push("item/completed", {
+      threadId: childA,
+      turnId: "child-turn-a",
+      item: {
+        id: "msg-child-1",
+        type: "agentMessage",
+        phase: "commentary",
+        text: "Checked alpha.txt",
+      },
+    });
+    transport.push("item/completed", {
+      threadId: childA,
+      turnId: "child-turn-a",
+      item: {
+        id: "msg-child-2",
+        type: "agentMessage",
+        phase: "final_answer",
+        text: "alpha.txt: COBALT-FALCON-42",
+      },
+    });
+    transport.push("turn/completed", {
+      threadId: childA,
+      turn: { id: "child-turn-a", status: "completed", items: [] },
+    });
+    // Both item/started and item/completed for kind:"completed" with model:null
+    for (const method of ["item/started", "item/completed"] as const) {
+      transport.push(method, {
+        threadId: "thread-1",
+        turnId: turn.turnId,
+        item: {
+          type: "subAgentActivity",
+          model: null,
+          reasoningEffort: null,
+          id: "subagent-completed-a",
+          kind: "completed",
+          agentThreadId: childA,
+          agentPath: "/root/read_alpha",
+        },
+      });
+    }
+    transport.push("paperclip/runResult", {
+      threadId: "thread-1",
+      turnId: turn.turnId,
+      result,
+    });
+    transport.push("turn/completed", {
+      threadId: "thread-1",
+      turn: { id: turn.turnId, status: "completed", items: [] },
+    });
+
+    const events = await collectUntilTerminal(session.events());
+    expect(events.some((event) => event.eventType === "session.failed")).toBe(false);
+    expect(
+      events.filter(
+        (event) =>
+          event.eventType === "harness.diagnostic" &&
+          event.payload.code === "provider_notification_identity" &&
+          event.payload.classification === "descendant",
+      ),
+    ).toEqual([]);
+    expect(
+      events.filter(
+        (event) =>
+          event.eventType.startsWith("delegation.") &&
+          Array.isArray(event.payload.children) &&
+          event.payload.children.length === 0,
+      ),
+    ).toEqual([]);
+    expect(
+      events.filter(
+        (event) =>
+          event.eventType === "delegation.started" &&
+          event.payload.delegationId === childA,
+      ),
+    ).toHaveLength(1);
+    expect(
+      events.filter(
+        (event) =>
+          event.eventType === "tool.execution.started" &&
+          event.payload.executionId === "cmd-child-1" &&
+          event.payload.parentItemId === childA &&
+          event.turnId === turn.turnId,
+      ),
+    ).toHaveLength(1);
+    expect(
+      events.filter(
+        (event) =>
+          event.eventType === "tool.execution.completed" &&
+          event.payload.executionId === "cmd-child-1" &&
+          event.payload.parentItemId === childA &&
+          event.turnId === turn.turnId,
+      ),
+    ).toHaveLength(1);
+    const updates = events.filter(
+      (event) =>
+        event.eventType === "delegation.updated" &&
+        event.payload.delegationId === childA,
+    );
+    expect(
+      updates.some((event) => {
+        const child = (event.payload.children as Array<Record<string, unknown>>)[0];
+        return child?.activitySummary === "Reading alpha.txt" && child?.model === "gpt-5.6-sol";
+      }),
+    ).toBe(true);
+    expect(
+      updates.some((event) => {
+        const child = (event.payload.children as Array<Record<string, unknown>>)[0];
+        return child?.activitySummary === "Checked alpha.txt" && child?.model === "gpt-5.6-sol";
+      }),
+    ).toBe(true);
+    const completions = events.filter(
+      (event) =>
+        event.eventType === "delegation.completed" &&
+        event.payload.delegationId === childA,
+    );
+    expect(completions.length).toBeGreaterThanOrEqual(1);
+    const lastCompletionChild = (
+      completions.at(-1)?.payload.children as Array<Record<string, unknown>>
+    )[0];
+    expect(lastCompletionChild).toMatchObject({
+      childId: childA,
+      role: "read_alpha",
+      model: "gpt-5.6-sol",
+      status: "completed",
+      result: "alpha.txt: COBALT-FALCON-42",
+    });
+    await session.close({ reason: "fixture complete" });
+  });
+
 });

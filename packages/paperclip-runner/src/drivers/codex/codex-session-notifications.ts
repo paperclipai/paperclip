@@ -2,7 +2,11 @@ import { observeCodexUsage, codexRunUsage } from "./codex-usage-baseline.js";
 import { codexRateLimitSnapshot, rateLimitNoticeEvent, rateLimitSnapshotChanged } from "../provider-rate-limits.js";
 import { classifyCodexNotification } from "./codex-notification-identity.js";
 import { paperclipWorkspaceFileReferencesFromText } from "../../live/workspace-file-reference.js";
-import { canonicalProviderEventsFromCodex, isCanonicalProviderEventType } from "../../provider-events.js";
+import {
+  canonicalProviderEventsFromCodex,
+  canonicalProviderEventsFromCodexDescendant,
+  isCanonicalProviderEventType,
+} from "../../provider-events.js";
 import { harnessRuntimeRequestOutcome } from "../../contracts/harness-driver.js";
 import { isNativeRestartInterruption, NativeSessionProtocolIntegrityError } from "../../contracts/native-session-backend.js";
 import { isPrpAuthCredentialsUpdated, validatePrpStructuredRunResult } from "../../protocol/replay-contract.js";
@@ -277,21 +281,39 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
       return;
     }
     if (identity.classification !== "root") {
-      if (state.notificationIdentityDiagnostics < 32) {
-        state.notificationIdentityDiagnostics += 1;
-        state.emit("harness.diagnostic", {
-          code: "provider_notification_identity", method: notification.method.slice(0, 128),
-          classification: identity.classification,
-          expectedThreadId: state.opened.threadId, receivedThreadId: identity.threadId?.slice(0, 256) ?? null,
-          expectedTurnId: state.activeTurnId, receivedTurnId: identity.turnId?.slice(0, 256) ?? null,
-        });
-      }
-      if (identity.classification === "invalid_authority") {
-        state.failProtocol("thread_binding_mismatch", `Provider authoritative notification ${notification.method.slice(0, 128)} did not name its execution owner.`);
+      if (identity.classification === "descendant") {
+        // Expected descendant progress does not consume the identity diagnostic
+        // budget; forward bounded child tools, progress, and results instead.
+        for (const canonical of canonicalProviderEventsFromCodexDescendant(
+          notification.method,
+          notification.params,
+          {
+            workingDirectory: state.workspaceRoots,
+            codexSubagents: state.codexSubagents,
+          },
+        )) {
+          state.emit(canonical.eventType, canonical.payload, {
+            turnId: state.activeTurnId ?? undefined,
+            itemId: canonical.itemId,
+          });
+        }
+        if (!["thread/started", "thread/status/changed", "thread/closed"].includes(notification.method)) return;
+      } else {
+        if (state.notificationIdentityDiagnostics < 32) {
+          state.notificationIdentityDiagnostics += 1;
+          state.emit("harness.diagnostic", {
+            code: "provider_notification_identity", method: notification.method.slice(0, 128),
+            classification: identity.classification,
+            expectedThreadId: state.opened.threadId, receivedThreadId: identity.threadId?.slice(0, 256) ?? null,
+            expectedTurnId: state.activeTurnId, receivedTurnId: identity.turnId?.slice(0, 256) ?? null,
+          });
+        }
+        if (identity.classification === "invalid_authority") {
+          state.failProtocol("thread_binding_mismatch", `Provider authoritative notification ${notification.method.slice(0, 128)} did not name its execution owner.`);
+          return;
+        }
         return;
       }
-      if (identity.classification !== "descendant") return;
-      if (!["thread/started", "thread/status/changed", "thread/closed"].includes(notification.method)) return;
     }
     const params = notification.params;
     const turn = record(params.turn);
@@ -370,7 +392,10 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
       for (const canonical of canonicalProviderEventsFromCodex(
         notification.method,
         params,
-        { workingDirectory: state.workspaceRoots },
+        {
+          workingDirectory: state.workspaceRoots,
+          codexSubagents: state.codexSubagents,
+        },
       )) {
         const payload = canonical.eventType === "context.compacted"
           ? withCompactionSizes(state, canonical.payload)

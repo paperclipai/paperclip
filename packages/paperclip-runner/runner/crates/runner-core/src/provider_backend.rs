@@ -31,8 +31,9 @@ use crate::provider_bridge::{
     MAX_PENDING_CALLS, TOOL_SET_SCHEMA, UNDELIVERABLE_RESULT_CODE,
 };
 use crate::provider_events::{
-    codex_context_usage, normalize_codex_notification, normalize_codex_notification_in,
-    normalized_codex_terminal_event_type, with_terminal_outcome, NormalizedProviderEvent,
+    codex_context_usage, normalize_codex_descendant_notification_in, normalize_codex_notification,
+    normalize_codex_notification_with_subagents, normalized_codex_terminal_event_type,
+    with_terminal_outcome, CodexSubagentMetadata, NormalizedProviderEvent,
 };
 use crate::stable_identity::{is_stable_id, DURABLE_STABLE_ID_CHARS, SHORT_STABLE_ID_CHARS};
 
@@ -829,12 +830,15 @@ fn normalize_provider_notification(
         return Ok(events);
     }
     if method != "paperclip/runResult" {
-        return Ok(
-            normalize_codex_notification_in(method, params, Some(&state.config.cwd))
-                .into_iter()
-                .map(|event| relabel_provider_event(event, &state.config.provider))
-                .collect(),
-        );
+        return Ok(normalize_codex_notification_with_subagents(
+            method,
+            params,
+            Some(&state.config.cwd),
+            Some(&mut state.codex_subagents),
+        )
+        .into_iter()
+        .map(|event| relabel_provider_event(event, &state.config.provider))
+        .collect());
     }
     let (result, fingerprint, disposition) = validate_proxy_run_result(state, params)?;
     match (
@@ -1345,6 +1349,8 @@ struct CodexProviderState {
     settled_provider_turn_ids: std::collections::BTreeSet<String>,
     #[serde(default)]
     descendant_thread_ids: std::collections::BTreeSet<String>,
+    #[serde(skip)]
+    codex_subagents: std::collections::BTreeMap<String, CodexSubagentMetadata>,
     #[serde(default)]
     settled_provider_turn_filter: DurableReplayFilter,
     #[serde(default)]
@@ -1450,6 +1456,7 @@ impl CodexProviderState {
             completed_provider_turn_id: None,
             settled_provider_turn_ids: std::collections::BTreeSet::new(),
             descendant_thread_ids: std::collections::BTreeSet::new(),
+            codex_subagents: std::collections::BTreeMap::new(),
             settled_provider_turn_filter: DurableReplayFilter::default(),
             receipt_limit_diagnostic_emitted: false,
             receipt_limit_interrupt_pending: false,
@@ -5627,47 +5634,49 @@ impl CodexCommandExecutor {
                 }
                 CodexProviderEvent::DescendantNotification { method, params } => {
                     // Do not normalize a child's turn/completed as a root terminal.
-                    // Retain bounded lineage evidence without credential-bearing payloads.
+                    // Remember the child thread identity and forward bounded child
+                    // tools, progress, and results without flooding diagnostics.
                     let child = params
                         .get("threadId")
                         .or_else(|| params.pointer("/thread/id"))
-                        .and_then(Value::as_str)
-                        .map(|id| id.chars().take(256).collect::<String>());
-                    let root_thread = self
-                        .provider
-                        .as_ref()
-                        .map(|provider| provider.thread_id().to_owned());
-                    let root_turn = self
-                        .provider
-                        .as_ref()
-                        .and_then(CodexProvider::active_provider_turn_id)
-                        .map(str::to_owned);
-                    let child_turn = params
-                        .get("turnId")
-                        .or_else(|| params.pointer("/turn/id"))
                         .and_then(Value::as_str)
                         .map(|id| id.chars().take(256).collect::<String>());
                     let state = self
                         .state
                         .as_mut()
                         .expect("Codex state remains available while polling");
-                    if let Some(id) = child.as_ref() {
-                        state.descendant_thread_ids.insert(id.clone());
+                    let newly_known = child
+                        .as_ref()
+                        .is_some_and(|id| state.descendant_thread_ids.insert(id.clone()));
+                    let cwd = state.config.cwd.clone();
+                    let provider_name = state.config.provider.clone();
+                    let descendant_events: Vec<NormalizedProviderEvent> =
+                        normalize_codex_descendant_notification_in(
+                            &method,
+                            &params,
+                            Some(&cwd),
+                            Some(&mut state.codex_subagents),
+                        )
+                        .into_iter()
+                        .map(|event| relabel_provider_event(event, &provider_name))
+                        .collect();
+                    let emitted = !descendant_events.is_empty();
+                    if emitted {
+                        state.extend_events(descendant_events)?;
                     }
-                    state.extend_events(vec![NormalizedProviderEvent {
-                        event_type: "harness.diagnostic".to_owned(),
-                        priority: EventPriority::P1,
-                        payload: json!({ "code": "provider_notification_identity", "classification": "descendant",
-                            "method": method.chars().take(128).collect::<String>(), "receivedThreadId": child, "expectedThreadId": root_thread,
-                            "receivedTurnId": child_turn, "expectedTurnId": root_turn }),
-                    }])?;
-                    self.unsaved_frame_state.set(true);
+                    if newly_known || emitted {
+                        self.unsaved_frame_state.set(true);
+                    }
                     if let (Some(frame_id), Some(provider)) =
                         (trace_frame_id, self.provider.as_mut())
                     {
-                        provider.record_provider_trace_interpretation(frame_id,
-                            "codex.identity.descendant", "mapped", Vec::new(),
-                            "Provider-confirmed descendant progress has no root terminal or tool authority");
+                        provider.record_provider_trace_interpretation(
+                            frame_id,
+                            "codex.identity.descendant",
+                            if emitted { "mapped" } else { "ignored" },
+                            Vec::new(),
+                            "Provider-confirmed descendant progress has no root terminal or tool authority",
+                        );
                     }
                 }
                 CodexProviderEvent::Notification { method, params } => {
@@ -8576,6 +8585,7 @@ done
             completed_provider_turn_id: None,
             settled_provider_turn_ids: std::collections::BTreeSet::new(),
             descendant_thread_ids: std::collections::BTreeSet::new(),
+            codex_subagents: std::collections::BTreeMap::new(),
             settled_provider_turn_filter: DurableReplayFilter::default(),
             receipt_limit_diagnostic_emitted: false,
             receipt_limit_interrupt_pending: false,
