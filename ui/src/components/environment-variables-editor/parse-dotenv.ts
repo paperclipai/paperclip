@@ -23,8 +23,18 @@ function stripInlineComment(value: string): string {
 
 function unquote(raw: string): string {
   const trimmed = raw.trim();
-  const quoted = /^(["'])(.*?)\1(?:\s+#.*)?$/.exec(trimmed);
-  if (quoted) return quoted[2];
+  const quote = trimmed[0];
+  if (quote === '"' || quote === "'") {
+    for (let i = 1; i < trimmed.length; i++) {
+      if (trimmed[i] === "\\") {
+        // Skip the escaped character without changing the pasted value.
+        i++;
+      } else if (trimmed[i] === quote && /^\s+#/.test(trimmed.slice(i + 1))) {
+        return trimmed.slice(1, i);
+      }
+    }
+    if (trimmed.length >= 2 && trimmed.endsWith(quote)) return trimmed.slice(1, -1);
+  }
   return stripInlineComment(trimmed).trim();
 }
 

@@ -47,6 +47,19 @@ describe("parseDotenv", () => {
     ]);
   });
 
+  it("preserves escaped quotes before hashes without decoding backslashes", () => {
+    const text = [
+      String.raw`A="a \" # b"`,
+      String.raw`B='it\'s \' #1' # note`,
+      String.raw`C="path\\" # note`,
+    ].join("\n");
+    expect(parseDotenv(text)).toEqual([
+      { key: "A", value: String.raw`a \" # b` },
+      { key: "B", value: String.raw`it\'s \' #1` },
+      { key: "C", value: String.raw`path\\` },
+    ]);
+  });
+
   it("keeps `=` characters inside the value", () => {
     expect(parseDotenv("DB_URL=postgres://u:p@host/db?x=1")).toEqual([
       { key: "DB_URL", value: "postgres://u:p@host/db?x=1" },
