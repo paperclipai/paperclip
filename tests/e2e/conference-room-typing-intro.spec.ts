@@ -342,23 +342,30 @@ test.describe("Chat launch after onboarding wizard", () => {
       test(`measures the first displayed reply to the onboarding ${input}`, async ({ page, baseURL }) => {
         test.setTimeout(180_000);
         await installLaunchIntercepts(page, baseURL, true);
-        await page.route("**/api/auth/get-session", async route => {
-          const response = await route.fetch();
-          const session = await response.json();
-          await route.fulfill({ response, json: { ...session, browserAnalytics: {
-            token: "test", apiHost: "/analytics-fixture", uiHost: null, environment: "test",
-            stackId: "test", replayEnabled: false,
-          } } });
-        });
         const captures: { actor: string; properties: Record<string, string> }[] = [];
         await page.exposeFunction("recordChatDisplay", (actor: string, properties: Record<string, string>) => {
           captures.push({ actor, properties });
         });
-        await page.route("**/analytics-fixture/static/array.js", route => route.fulfill({
-          contentType: "text/javascript",
-          body: `window.posthog = { init() {}, register() {}, group() {}, reset() {}, identify(id) { this.actor = id; },
-            capture(event, properties) { if (event === 'agent_chat_reply_displayed') window.recordChatDisplay(this.actor, properties); } };`,
-        }));
+        await page.addInitScript(() => {
+          window.addEventListener("load", () => {
+            window.setTimeout(() => {
+              window.dispatchEvent(new CustomEvent("paperclip:product-analytics-client", {
+                detail: {
+                  userId: "local-board",
+                  client: {
+                    capture(event: string, properties: Record<string, string>) {
+                      if (event === "agent_chat_reply_displayed") {
+                        (window as unknown as {
+                          recordChatDisplay: (actor: string, properties: Record<string, string>) => void;
+                        }).recordChatDisplay("local-board", properties);
+                      }
+                    },
+                  },
+                },
+              }));
+            }, 0);
+          });
+        });
         await runOnboardingWizard(page, `E2E-ChatDisplay-${Date.now()}`);
         await expect(page).toHaveURL(/\/chats\/[^/]+$/);
         const choices = page.getByTestId("task-chat-composer-takeover");
