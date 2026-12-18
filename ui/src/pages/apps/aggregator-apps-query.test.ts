@@ -8,6 +8,7 @@ import {
   aggregatorAccountsRefetchInterval,
   aggregatorAppsQueryOptions,
   aggregatorAppsSyncQueryOptions,
+  shouldAutoSyncAggregatorApps,
 } from "./aggregator-apps-query";
 
 function responseWithStatus(status: AggregatorAppsResponse["sync"]["status"]): AggregatorAppsResponse {
@@ -75,5 +76,38 @@ describe("aggregatorApps refetch interval backoff and background polling", () =>
     expect(syncOptions.refetchIntervalInBackground).toBe(false);
     expect(syncOptions.refetchOnWindowFocus).toBe(false);
     expect(syncOptions.refetchInterval).toBe(AGGREGATOR_WARM_SYNC_INTERVAL_MS);
+  });
+
+  it("skips passive browse auto-sync when apps are populated and completed, while preserving cold bootstrap, errors, and detail pages", () => {
+    const populatedReady: AggregatorAppsResponse = {
+      ...responseWithStatus("ready"),
+      apps: [{ appSlug: "github" }] as AggregatorAppsResponse["apps"],
+      sync: {
+        ...responseWithStatus("ready").sync,
+        lastCompletedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+      },
+    };
+    const populatedNeverCompleted: AggregatorAppsResponse = {
+      ...populatedReady,
+      sync: { ...populatedReady.sync, lastCompletedAt: null },
+    };
+    const populatedErrored: AggregatorAppsResponse = {
+      ...populatedReady,
+      sync: { ...populatedReady.sync, status: "error" },
+    };
+    const emptyStale: AggregatorAppsResponse = {
+      ...responseWithStatus("ready"),
+      sync: {
+        ...responseWithStatus("ready").sync,
+        lastCompletedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+      },
+    };
+
+    expect(shouldAutoSyncAggregatorApps(populatedReady, { passiveBrowse: true })).toBe(false);
+    expect(shouldAutoSyncAggregatorApps(populatedReady, { passiveBrowse: false })).toBe(true);
+    expect(shouldAutoSyncAggregatorApps(emptyStale, { passiveBrowse: true })).toBe(true);
+    expect(shouldAutoSyncAggregatorApps(populatedNeverCompleted, { passiveBrowse: true })).toBe(true);
+    expect(shouldAutoSyncAggregatorApps(populatedErrored, { passiveBrowse: true })).toBe(true);
+    expect(shouldAutoSyncAggregatorApps(responseWithStatus("syncing"), { passiveBrowse: false })).toBe(false);
   });
 });
