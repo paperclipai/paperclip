@@ -214,6 +214,7 @@ export function sandboxProviderSupportsLoginPty(driver: Pick<PluginEnvironmentDr
 }
 
 export interface ReadyPluginEnvironmentDriver {
+  kind?: "sandbox_provider" | "environment_driver";
   pluginId: string;
   pluginKey: string;
   driverKey: string;
@@ -467,7 +468,7 @@ export async function resolvePluginSandboxProviderDriverById(input: {
 }
 
 export async function listReadyPluginEnvironmentDrivers(input: {
-  kind?: "sandbox_provider" | "environment_driver";
+  kind?: "sandbox_provider" | "environment_driver" | "all";
   db: Db;
   workerManager?: PluginWorkerManager;
   recoverMissingWorker?: ReadyPluginWorkerRecovery;
@@ -519,8 +520,13 @@ export async function listReadyPluginEnvironmentDrivers(input: {
     );
     rows.push(
       ...(plugin.manifestJson.environmentDrivers ?? [])
-        .filter((driver) => driver.kind === (input.kind ?? "sandbox_provider"))
+        .filter((driver) =>
+          input.kind === "all"
+            ? driver.kind === "sandbox_provider" || driver.kind === "environment_driver"
+            : driver.kind === (input.kind ?? "sandbox_provider"),
+        )
         .map((driver) => ({
+          kind: driver.kind as "sandbox_provider" | "environment_driver",
           pluginId: plugin.id,
           pluginKey: plugin.pluginKey,
           driverKey: driver.driverKey,

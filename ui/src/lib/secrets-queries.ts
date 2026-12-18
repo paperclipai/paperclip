@@ -1,4 +1,3 @@
-import type { QueryClient } from "@tanstack/react-query";
 import { secretsApi } from "../api/secrets";
 import { queryKeys } from "./queryKeys";
 
@@ -21,24 +20,12 @@ export function companySecretsQueryOptions(companyId: string | null | undefined)
 
 export function userSecretDefinitionsWithCoverageQueryOptions(
   companyId: string | null | undefined,
-  queryClient: QueryClient,
 ) {
   return {
     queryKey: companyId
-      ? queryKeys.secrets.userDefinitions(companyId)
+      ? ([...queryKeys.secrets.userDefinitions(companyId), "with-coverage"] as const)
       : (["user-secret-definitions", "__disabled__"] as const),
-    queryFn: async () => {
-      const definitions = await secretsApi.listUserSecretDefinitions(companyId!, { includeCoverage: true });
-      for (const definition of definitions) {
-        if (definition.coverage) {
-          queryClient.setQueryData(
-            queryKeys.secrets.userDefinitionCoverage(companyId!, definition.id),
-            definition.coverage,
-          );
-        }
-      }
-      return definitions;
-    },
+    queryFn: () => secretsApi.listUserSecretDefinitions(companyId!, { includeCoverage: true }),
     enabled: Boolean(companyId),
     ...SECRETS_READ_QUERY_OPTIONS,
   };

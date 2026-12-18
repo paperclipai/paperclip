@@ -227,36 +227,45 @@ describe("secrets & environments batch/parallel routes", () => {
     expect(experimentalCalledWhileListPending).toBe(true);
   });
 
-  it("overlaps sandbox provider and environment driver queries on GET /companies/:companyId/environments/capabilities", async () => {
-    let releaseFirst!: () => void;
-    let secondCalledWhileFirstPending = false;
-    let firstResolved = false;
+  it("loads sandbox providers and login drivers in one recovered snapshot call on GET /companies/:companyId/environments/capabilities", async () => {
+    mockListReadyPluginEnvironmentDrivers.mockResolvedValue([
+      {
+        kind: "sandbox_provider",
+        pluginId: "plugin-1",
+        pluginKey: "acme.dual",
+        driverKey: "cloud-sandbox",
+        displayName: "Cloud Sandbox",
+        reusableLeaseMethodsVerified: false,
+        loginAdapters: [],
+        configSchema: { type: "object", properties: {} },
+      },
+      {
+        kind: "environment_driver",
+        pluginId: "plugin-1",
+        pluginKey: "acme.dual",
+        driverKey: "agent-computer",
+        displayName: "Agent Computer",
+        reusableLeaseMethodsVerified: false,
+        supportsLoginPty: true,
+        loginAdapters: ["claude_local"],
+        configSchema: { type: "object", properties: {} },
+      },
+    ]);
 
-    mockListReadyPluginEnvironmentDrivers.mockImplementation((input?: { kind?: string }) => {
-      if (input?.kind === "environment_driver") {
-        secondCalledWhileFirstPending = !firstResolved;
-        return Promise.resolve([]);
-      }
-      return new Promise((resolve) => {
-        releaseFirst = () => {
-          firstResolved = true;
-          resolve([]);
-        };
-      });
-    });
-
-    const reqPromise = Promise.resolve(
-      request(createEnvironmentsApp(adminActor)).get("/api/companies/company-1/environments/capabilities"),
-    );
-
-    await vi.waitFor(() => {
-      expect(typeof releaseFirst).toBe("function");
-    });
-    releaseFirst();
-    const res = await reqPromise;
+    const res = await request(createEnvironmentsApp(adminActor))
+      .get("/api/companies/company-1/environments/capabilities");
 
     expect(res.status).toBe(200);
-    expect(secondCalledWhileFirstPending).toBe(true);
+    expect(mockListReadyPluginEnvironmentDrivers).toHaveBeenCalledTimes(1);
+    expect(mockListReadyPluginEnvironmentDrivers).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "all" }),
+    );
+    expect(res.body.sandboxProviders["cloud-sandbox"]).toBeDefined();
+    expect(res.body.sandboxProviders["agent-computer"]).toBeUndefined();
+    expect(res.body.loginPtyDrivers["acme.dual:agent-computer"]).toEqual({
+      supportsLoginPty: true,
+      loginAdapters: ["claude_local"],
+    });
   });
 
   it("computes batched coverage in one DB wave with exact member/value parity", async () => {

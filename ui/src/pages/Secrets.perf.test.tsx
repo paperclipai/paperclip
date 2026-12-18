@@ -221,7 +221,7 @@ describe("Company Settings & Secrets UI query cache hygiene", () => {
       refetchInterval?: number;
     }> = [
       { queryKey: queryKeys.secrets.list("company-1"), staleTime: 60_000 },
-      { queryKey: queryKeys.secrets.userDefinitions("company-1"), staleTime: 30_000 },
+      { queryKey: [...queryKeys.secrets.userDefinitions("company-1"), "with-coverage"], staleTime: 30_000 },
       { queryKey: queryKeys.secrets.myUserSecrets("company-1"), staleTime: 30_000 },
       { queryKey: queryKeys.secrets.providers("company-1"), staleTime: 5 * 60_000 },
       { queryKey: ["secret-provider-health", "company-1"], staleTime: 30_000, refetchInterval: 60_000 },
@@ -485,6 +485,77 @@ describe("Company Settings & Secrets UI query cache hygiene", () => {
     await vi.waitFor(() => {
       expect(mocks.pageContentReadyCalls.at(-1)).toBe(true);
     });
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("fetches batched coverage without N+1 even when plain user secret definitions are already warm in cache", async () => {
+    mocks.listUserSecretDefinitions.mockResolvedValue([
+      {
+        id: "def-1",
+        companyId: "company-1",
+        key: "github_token",
+        name: "GitHub Token",
+        description: null,
+        status: "active",
+        provider: "local_encrypted",
+        managedMode: "paperclip_managed",
+        providerConfigId: null,
+        providerMetadata: null,
+        usageGuidance: null,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        coverage: {
+          definitionId: "def-1",
+          configuredCount: 2,
+          inactiveCount: 0,
+          missingCount: 1,
+        },
+      },
+    ]);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(queryKeys.secrets.userDefinitions("company-1"), [
+      {
+        id: "def-1",
+        companyId: "company-1",
+        key: "github_token",
+        name: "GitHub Token",
+        description: null,
+        status: "active",
+        provider: "local_encrypted",
+        managedMode: "paperclip_managed",
+        providerConfigId: null,
+        providerMetadata: null,
+        usageGuidance: null,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+    ]);
+
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <QueryClientProvider client={queryClient}>
+            <Secrets />
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("2 of 3 added");
+    });
+
+    expect(mocks.listUserSecretDefinitions).toHaveBeenCalledTimes(1);
+    expect(mocks.listUserSecretDefinitions).toHaveBeenCalledWith("company-1", { includeCoverage: true });
+    expect(mocks.userSecretDefinitionCoverage).not.toHaveBeenCalled();
 
     await act(async () => {
       root.unmount();

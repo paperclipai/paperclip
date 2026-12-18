@@ -774,10 +774,9 @@ export function environmentRoutes(
 
   router.get("/companies/:companyId/environments/capabilities", async (req, res) => {
     assertCanReadInstanceEnvironments(req);
-    const [pluginDrivers, loginDrivers] = await Promise.all([
-      listReadyPluginEnvironmentDrivers({ db, workerManager: options.pluginWorkerManager, recoverMissingWorker: options.recoverMissingPluginWorker }),
-      listReadyPluginEnvironmentDrivers({ db, workerManager: options.pluginWorkerManager, kind: "environment_driver" }),
-    ]);
+    const readyDrivers = await listReadyPluginEnvironmentDrivers({ db, workerManager: options.pluginWorkerManager, recoverMissingWorker: options.recoverMissingPluginWorker, kind: "all" });
+    const pluginDrivers = readyDrivers.filter((driver) => driver.kind !== "environment_driver");
+    const loginDrivers = readyDrivers.filter((driver) => driver.kind === "environment_driver");
     const capabilities = getEnvironmentCapabilities(
       AGENT_ADAPTER_TYPES,
       {
