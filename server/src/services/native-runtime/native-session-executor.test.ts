@@ -5192,6 +5192,8 @@ describe("native harness persistence profiles", () => {
       excludeEntries: [
         `acpx/${sessionDirectory}/home/.npm`,
         `acpx/${sessionDirectory}/data/pnpm/store`,
+        `acpx/${sessionDirectory}/home/.codex/tmp`,
+        `acpx/${sessionDirectory}/home/.codex/.tmp`,
         `acpx/${sessionDirectory}/codex-home/tmp`,
         `acpx/${sessionDirectory}/codex-home/.tmp`,
         `acpx/${sessionDirectory}/codex-home/auth.json`,
@@ -5218,6 +5220,8 @@ describe("native harness persistence profiles", () => {
       excludeEntries: [
         `acpx/${sessionDirectory}/home/.npm`,
         `acpx/${sessionDirectory}/data/pnpm/store`,
+        `acpx/${sessionDirectory}/home/.codex/tmp`,
+        `acpx/${sessionDirectory}/home/.codex/.tmp`,
       ],
     });
   });
@@ -6104,6 +6108,52 @@ describe("remote provider checkpoint snapshots", () => {
         expect(await readFile(join(replacement, sessionPath, path), "utf8")).toBe(contents);
       for (const path of Object.keys(omitted))
         await expect(access(join(replacement, sessionPath, path))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("excludes Codex CLI tmp aliases from an ACPX checkpoint and restore without dropping Codex sessions", async () => {
+    const root = await mkdtemp(join(tmpdir(), "acpx-codex-tool-checkpoint-"));
+    try {
+      const live = join(root, "live", "acpx");
+      const backup = join(root, "backup", "acpx");
+      const replacement = join(root, "replacement", "acpx");
+      const sessionPath = `acpx/${acpxRuntimeSessionDirectoryName("company:agent/session 1")}`;
+      const session = join(live, sessionPath);
+      const aliasDirectory = join(session, "home/.codex/tmp/arg0/codex-arg0AbC123");
+      const aliasPath = join(aliasDirectory, "apply_patch");
+      const rolloutPath = join(session, "home/.codex/sessions/rollout.jsonl");
+      await mkdir(aliasDirectory, { recursive: true });
+      await mkdir(join(session, "home/.codex/sessions"), { recursive: true });
+      await symlink("/usr/lib/node_modules/@openai/codex/bin/codex", aliasPath);
+      await writeFile(rolloutPath, "codex-rollout");
+      const persistence = resolveNativeHarnessPersistenceProfile({
+        provider: { kind: "acpx", agent: "claude" },
+        session: { normalizedSessionId: "company:agent/session 1", driverKind: "acpx_runtime" },
+      } as unknown as NativeExecutionInputV1);
+      const excludeEntries = persistence.directories.find(entry => entry.name === "acpx")!.excludeEntries;
+      const execute = async ({ command, args }: { command: string; args: string[] }) => ({
+        exitCode: 0, timedOut: false, stdout: execFileSync(command, args, { encoding: "utf8" }), stderr: "",
+      });
+      const copy = async (operations: Array<{ files: Array<{ sourcePath: string; targetPath: string }> }>) => {
+        for (const operation of operations) for (const file of operation.files)
+          await cp(file.sourcePath, file.targetPath, { recursive: true });
+      };
+      await syncRemoteRunnerDirectoryOut({ runner: { execute, syncOut: copy } as never,
+        sourcePath: live, targetPath: backup, mode: 0o700, excludeEntries });
+      expect(await readFile(join(backup, sessionPath, "home/.codex/sessions/rollout.jsonl"), "utf8")).toBe("codex-rollout");
+      await expect(access(join(backup, sessionPath, "home/.codex/tmp"))).rejects.toMatchObject({ code: "ENOENT" });
+
+      await stageRemoteRunnerDirectory({
+        target: { kind: "remote", transport: "provider", remoteCwd: root, runner: { syncIn: copy } } as never,
+        runner: { syncIn: copy } as never,
+        sourcePath: backup,
+        targetPath: replacement,
+        mode: 0o700,
+        excludeEntries,
+      });
+      expect(await readFile(join(replacement, sessionPath, "home/.codex/sessions/rollout.jsonl"), "utf8")).toBe("codex-rollout");
+      await expect(access(join(replacement, sessionPath, "home/.codex/tmp"))).rejects.toMatchObject({ code: "ENOENT" });
+      expect((await lstat(aliasPath)).isSymbolicLink()).toBe(true);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
