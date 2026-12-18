@@ -35,6 +35,8 @@ export function useTaskBrowsers(issueId?: string, companyId?: string | null) {
     queryKey: taskBrowsersQueryKey(issueId),
     queryFn: () => browserUseApi.list(issueId!),
     enabled,
+    staleTime: 5_000,
+    refetchOnWindowFocus: false,
     refetchInterval: (query) => taskBrowsersRefetchInterval(connected, query.state),
     // The 3s poll cadence already retries reads; stacking the shared backoff
     // inside a tick only adds duplicate requests. The next tick refetches anyway.

@@ -12,7 +12,6 @@ export {
   type CreateComputerFileUploadSessionInput,
 } from "./validators/computer-file-upload.js";
 export type { InboxMineSnapshot, InboxSourceError } from "./types/inbox-mine.js";
-export { CASE_HANDOFF_STATES, handoffCaseSchema, agentCaseHandoffSchema, doneCaseHandoffSchema, caseWorkflowDocumentTextSchema, caseInitialDocumentSchema, caseInitialDocumentsSchema, type CaseInitialDocument, type CaseHandoffState, type CaseHandoffDestinationKind, type AgentCaseHandoffInput, type DoneCaseHandoffInput, type HandoffCaseInput, type HandoffCaseResult, type CaseHandoff, type CaseWorkflowTransition } from "./case-handoffs.js";
 export * from "./slack-app-manifest.js";
 export * from "./analytics-consent.js";
 export * from "./routine-suggestions.js";
@@ -106,6 +105,9 @@ export {
   connectionRequestInputSchema,
   completeConnectionIntentSchema,
   declineConnectionIntentSchema,
+  isRetiredSatisfiedConnectionIntent,
+  isSatisfiedConnectionIntent,
+  projectRepairedAiAuthInterruption,
   type ConnectionsSearchInput,
   type ConnectionRequestInput,
   type CompleteConnectionIntent,
@@ -363,6 +365,7 @@ export {
   resolveConnectionMethodServerUrl,
   setPluginAppDefinitions,
 } from "./app-definitions.js";
+export { policyGovernsAgent } from "./tool-policy-audience.js";
 export {
   connectionSourceSlug,
   isPluginAppSlug,
@@ -392,6 +395,7 @@ export * from "./google-sign-in-deployment.js";
 export * from "./github-connectors.js";
 export * from "./asana-connectors.js";
 export * from "./buffer-connectors.js";
+export * from "./dreamdata-connectors.js";
 export * from "./linkedin-connectors.js";
 export {
   BLOCKED_MCP_PROVIDERS,
@@ -580,6 +584,8 @@ export {
   ROUTINE_RUN_STATUSES,
   ROUTINE_RUN_SOURCES,
   PAUSE_REASONS,
+  AI_BILLING_POLICIES,
+  AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE,
   PROJECT_COLORS,
   APPROVAL_TYPES,
   APPROVAL_STATUSES,
@@ -597,6 +603,8 @@ export {
   BUDGET_SCOPE_TYPES,
   BUDGET_METRICS,
   BUDGET_WINDOW_KINDS,
+  BUDGET_RUN_ATTEMPT_TRIGGERS,
+  BUDGET_RUN_ATTEMPT_OUTCOMES,
   BUDGET_THRESHOLD_TYPES,
   BUDGET_INCIDENT_STATUSES,
   BUDGET_INCIDENT_RESOLUTION_ACTIONS,
@@ -717,6 +725,15 @@ export {
   type IssueThreadInteractionContinuationPolicy,
   REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT,
   REQUEST_ITEM_VERDICTS_ITEM_LIMIT,
+  REQUEST_DECISION_VIEW_MAX_HTML_BYTES,
+  REQUEST_DECISION_VIEW_MAX_DATA_BYTES,
+  REQUEST_DECISION_VIEW_MAX_MEDIA_COUNT,
+  REQUEST_DECISION_VIEW_MAX_MEDIA_VALUE_BYTES,
+  REQUEST_DECISION_VIEW_MAX_TOTAL_MEDIA_BYTES,
+  REQUEST_DECISION_VIEW_MAX_RESULT_VALUE_BYTES,
+  REQUEST_DECISION_VIEW_MAX_SUMMARY_CHARS,
+  REQUEST_DECISION_VIEW_MIN_HEIGHT,
+  REQUEST_DECISION_VIEW_MAX_HEIGHT,
   type BuiltInIssueOriginKind,
   type PluginIssueOriginKind,
   type IssueOriginKind,
@@ -782,6 +799,9 @@ export {
   type RoutineRunStatus,
   type RoutineRunSource,
   type PauseReason,
+  type AiBillingPolicy,
+  type BudgetRunAttemptTrigger,
+  type BudgetRunAttemptOutcome,
   type ApprovalType,
   type ApprovalStatus,
   type SecretProvider,
@@ -882,6 +902,8 @@ export {
 
 export type {
   Company,
+  CompanyStopStatus,
+  CompanyStopUnconfirmedLease,
   InteractionResolverGovernance,
   InteractionResolverKindGovernance,
   GenerateSummarySlotRequest,
@@ -1349,6 +1371,8 @@ export type {
   RequestItemVerdictsPayload,
   RequestItemVerdictsResultItem,
   RequestItemVerdictsResult,
+  RequestDecisionViewPayload,
+  RequestDecisionViewResult,
   AcceptedPlanDecompositionStatus,
   AcceptedPlanDecompositionChild,
   AcceptedPlanDecomposition,
@@ -1361,6 +1385,7 @@ export type {
   RequestConfirmationInteraction,
   RequestCheckboxConfirmationInteraction,
   RequestItemVerdictsInteraction,
+  RequestDecisionViewInteraction,
   ConnectionIntentInteraction,
   SuggestRoutineInteraction,
   ProposeResponsibilityBarInteraction,
@@ -1424,6 +1449,7 @@ export type {
   ResponsibilitySummarySource,
   Approval,
   ApprovalComment,
+  BudgetAttemptBreakdown,
   BudgetPolicy,
   BudgetPolicySummary,
   BudgetIncident,
@@ -1653,6 +1679,7 @@ export type {
   ToolConnectionTransport,
   ToolConnectionStatus,
   ToolConnectionKind,
+  ConnectionCredentialDestinations,
   VercelConnectCredentialReference,
   VercelConnectCredentialSummary,
   VercelConnectGrantReference,
@@ -1725,7 +1752,10 @@ export type {
   ToolProfileEntry,
   ToolProfileEntryEffect,
   ToolProfileEntrySelectorType,
+  ToolCatalogSummaryEntry,
   ToolProfileEffectiveSummary,
+  ToolProfileEffectiveSummaryView,
+  ToolProfileEffectiveConnectionsView,
   ToolProfileNewToolReviewDecision,
   ToolProfileNewToolReviewItem,
   ToolProfileNewToolsReview,
@@ -1755,6 +1785,8 @@ export type {
   McpConnectionCredentialRef,
   ToolApplication,
   ToolConnection,
+  ToolConnectionPermissionsView,
+  ToolConnectionPermissionsViewConfig,
   ToolCatalogEntry,
   ProviderToolIconEntry,
   ProviderToolIconsResponse,
@@ -1788,6 +1820,7 @@ export type {
   RoutineRunSummary,
   RoutineExecutionIssueOrigin,
   RoutineListItem,
+  RoutineAutocompleteItem,
   JsonSchema,
   PluginJobDeclaration,
   PluginWebhookDeclaration,
@@ -1807,6 +1840,7 @@ export type {
   PluginManagedSkillResolution,
   PluginManagedResourceKind,
   PluginManagedResourceRef,
+  IssuePluginChatEmbed,
   PluginUiSlotDeclaration,
   PluginLauncherActionDeclaration,
   PluginLauncherRenderDeclaration,
@@ -2063,6 +2097,8 @@ export {
   interactionResolverGovernanceSchema,
   updateCompanySchema,
   updateCompanyBrandingSchema,
+  emergencyStopCompanySchema,
+  emergencyResumeCompanySchema,
   feedbackTargetTypeSchema,
   feedbackTraceStatusSchema,
   feedbackVoteValueSchema,
@@ -2153,6 +2189,7 @@ export {
   addProjectAccessMemberSchema,
   createProjectWorkspaceSchema,
   updateProjectWorkspaceSchema,
+  isProjectWorkspaceSourceConfigured,
   type CreateProject,
   type UpdateProject,
   type AddProjectAccessMember,
@@ -2187,6 +2224,7 @@ export {
   type CompanySearchExtractQuery,
   type CompanySearchQuery,
   MAX_ISSUE_KV_LABELS,
+  MAX_ISSUE_SCHEMA_BLOCKS,
   createIssueSchema,
   issueSummariesQuerySchema,
   issueChatBootstrapQuerySchema,
@@ -2197,6 +2235,9 @@ export {
   createAcceptedPlanDecompositionSchema,
   resolveCreateIssueStatusDefault,
   createIssueLabelSchema,
+  updateIssueLabelSchema,
+  issueLabelColorSchema,
+  type UpdateIssueLabel,
   upsertIssueWatchdogSchema,
   issueBlockedInboxAttentionSchema,
   issueBlockedInboxIssueRefSchema,
@@ -2263,6 +2304,8 @@ export {
   requestItemVerdictsPayloadSchema,
   requestItemVerdictsResultItemSchema,
   requestItemVerdictsResultSchema,
+  requestDecisionViewPayloadSchema,
+  requestDecisionViewResultSchema,
   createIssueThreadInteractionSchema,
   acceptIssueThreadInteractionSchema,
   resolveConfirmationFromCommentSchema,
@@ -2273,6 +2316,7 @@ export {
   withdrawIssueThreadInteractionSchema,
   respondIssueThreadInteractionSchema,
   submitIssueThreadInteractionVerdictsSchema,
+  submitIssueThreadInteractionDecisionSchema,
   linkIssueApprovalSchema,
   createIssueAttachmentMetadataSchema,
   createIssueWorkProductSchema,
@@ -2341,6 +2385,7 @@ export {
   type WithdrawIssueThreadInteraction,
   type RespondIssueThreadInteraction,
   type SubmitIssueThreadInteractionVerdicts,
+  type SubmitIssueThreadInteractionDecision,
   type LinkIssueApproval,
   type CreateIssueAttachmentMetadata,
   type CreateIssueWorkProduct,
@@ -2498,6 +2543,7 @@ export {
   connectionTokenSubjectSchema,
   startConnectionAuthorizationSchema,
   createConnectionGrantDelegationSchema,
+  createConnectionInstallationSchema,
   replaceDedicatedAccountAgentsSchema,
   DEDICATED_ACCOUNT_SHARE_LIMIT,
   replaceConnectionGrantMembersSchema,
@@ -2528,6 +2574,8 @@ export {
   finishToolAppSchema,
   finalizeOAuthAccessSchema,
   startToolOAuthSchema,
+  completeToolOAuthCodeSchema,
+  type CompleteToolOAuthCode,
   updateToolApplicationSchema,
   createToolConnectionSchema,
   createToolMcpGatewaySchema,
@@ -3129,6 +3177,8 @@ export { resolveAgentInstructionCandidateSchema, type ResolveAgentInstructionCan
 
 export { isHeartbeatRunVisibleInMine, latestFailedRunsByAgent } from "./heartbeat-inbox.js";
 export * from "./browser-use.js";
+export * from "./schema-runtime.js";
+export * from "./sandboxed-frame.js";
 
 export * from "./types/skill-source.js";
 export * from "./validators/skill-source.js";
@@ -3141,6 +3191,7 @@ export * from "./mcp-setup.js";
 export * from "./money.js";
 export * from "./accounting.js";
 export * from "./ai-provider-routing.js";
+export * from "./ai-provider-plugin.js";
 export { aiConnectionRouterSlug, aiConnectionRouterAppDefinition, aiConnectionRouterPluginKey } from "./ai-connection-router.js";
 export { isAppAggregator, aggregatorManagementUrl, aggregatorAppsSyncSchema, aggregatorAppsRefreshSchema, arcadeDiscoverySetupSchema, type AggregatorAppSnapshot, type AggregatorAppsResponse, type ArcadeDiscoverySetupInput } from "./aggregator-apps.js";
 
@@ -3214,7 +3265,6 @@ export * from "./agent-observability.js";
 export * from "./prompt-injection-prevention.js";
 
 export * from "./workspace-provider.js";
-export * from "./workflows.js";
 export { isValidIanaTimeZone, updateWorkspacePreferenceSchema, WORKSPACE_PREFERENCE_TIME_ZONE_MAX_LENGTH, type UpdateWorkspacePreference, type WorkspacePreference } from "./workspace-preferences.js";
 export * from "./agent-configuration.js";
 export {
@@ -3250,3 +3300,11 @@ export * from "./cloud-inference.js";
 export * from "./onboarding-telemetry.js";
 export * from "./upstream-failure-codes.js";
 export * from "./headless/index.js";
+export * from "./unified-labels.js";
+export * from "./oauth-code-input.js";
+export * from "./types/records.js";
+export * from "./validators/records.js";
+export * from "./records-schema.js";
+export * from "./types/coordination.js";
+export * from "./validators/coordination.js";
+export * from "./coordination-cel.js";

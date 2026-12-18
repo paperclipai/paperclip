@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "slug": "open-library",
+  "name": "Open Library",
+  "description": "Search the Internet Archive Open Library catalog for books, authors, works, subjects, and ISBN bibliographic records with zero API keys required.",
+  "categories": [
+    "data",
+    "content"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/open-library.png"
+  },
+  "urlPatterns": [
+    "https://openlibrary.org/*"
+  ],
+  "docsUrl": "https://openlibrary.org/developers/api",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "open_library_get_author",
+      "open_library_get_subject",
+      "open_library_get_work",
+      "open_library_list_author_works",
+      "open_library_lookup_isbn",
+      "open_library_search_authors",
+      "open_library_search_books"
+    ]
+  },
+  "agentInstructions": {
+    "id": "open-library-default-v1",
+    "version": 1,
+    "text": "When working with Open Library: use read-only catalog searches, ISBN lookups, and work or author detail calls to verify bibliographic facts, keeping page limits small; no write actions are supported. Send only public book titles, author names, subjects, work/author IDs, or ISBNs—never private user data, credentials, or internal secrets. If a lookup returns not found or fails, report the error clearly and try an alternate title, author, or ISBN query rather than retrying the same request in a tight loop."
+  },
+  "methods": [
+    {
+      "key": "public-rest",
+      "label": "Connect Open Library",
+      "transport": "rest_api",
+      "auth": "none",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect directly to Open Library's public read-only catalog API with no API key required.",
+      "defaults": {
+        "serverUrl": "https://openlibrary.org"
+      },
+      "guidanceMd": "Open Library provides a free, public read-only REST API at `https://openlibrary.org` with no account or API key required. Click Connect to enable book, author, subject, and ISBN lookups for your agents.",
+      "riskTier": "S1",
+      "consoleLinks": {
+        "docs": "https://openlibrary.org/developers/api"
+      }
+    }
+  ]
+}

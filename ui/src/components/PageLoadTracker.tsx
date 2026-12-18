@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigationType } from "react-router-dom";
 import { authApi } from "@/api/auth";
 import { queryKeys } from "@/lib/queryKeys";
+import { usePluginSlots } from "@/plugins/slots";
 import {
   startBrowserTracingController,
   type BrowserTracingController,
@@ -28,7 +29,13 @@ export function PageLoadTracker({ routes }: { routes: ReactNode }) {
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
   });
-  const config = session?.browserTracing ?? null;
+  const overlaySlotsResult = usePluginSlots({
+    slotTypes: ["appShellOverlay"],
+  });
+  const handledByPlugin =
+    !overlaySlotsResult?.errorMessage &&
+    (overlaySlotsResult?.slots ?? []).some((slot) => slot.id === "cloud-observability");
+  const config = handledByPlugin ? null : (session?.browserTracing ?? null);
   const configKey = config ? JSON.stringify(config) : null;
   const location = useLocation();
   const navigationType = useNavigationType();

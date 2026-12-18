@@ -1,4 +1,4 @@
-import { issueDisplayStatusSql } from "./issue-display-status.js";
+import { issueDisplayStatusResolutionCtes } from "./issue-display-status.js";
 import { sql, type SQL } from "drizzle-orm";
 import { COMPANY_SEARCH_MAX_QUERY_LENGTH, COMPANY_SEARCH_MAX_TOKENS } from "@paperclipai/shared";
 import { visibleIssueCondition } from "./issue-visibility.js";
@@ -106,7 +106,9 @@ export function taskSearchDirectScoreExpr(search: TaskSearch, tier: "title" | "i
   const titleStarts = sql`issues.title ILIKE ${search.startsWithPattern}`;
   const titleTerms = taskSearchTitleTerms(search);
   const titleAll = sql`(${sql.join(titleTerms, sql` AND `)})`;
-  const wordCoverage = coverage(taskSearchWordTerms(search));
+  const wordCoverage = coverage(
+    taskSearchWordTerms(search).map((wordTerm, index) => sql`(${titleTerms[index]!} AND ${wordTerm})`),
+  );
   return sql`(
     CASE
       WHEN ${identExact} THEN 8000
@@ -146,8 +148,8 @@ export function taskSearchScore(search: TaskSearch): SQL<number> {
 }
 
 export type TaskSearchCtesOptions = {
-  /** Include `issueDisplayStatusSql()` projection (true for company search facets; false when caller only reads score). */
   includeDisplayStatus?: boolean;
+  includeFieldMatchFlags?: boolean;
   /** Optional caller filter on `issues` (only when unfiltered facets are not required, e.g. `issueService.list`). */
   scopeFilter?: SQL;
   /**
@@ -284,16 +286,18 @@ export function taskSearchCtes(
   options?: TaskSearchCtesOptions,
 ): SQL {
   const n = search.tokens.length;
-  const includeDisplayStatus = options?.includeDisplayStatus !== false;
+  const includeDisplayStatus = options?.includeDisplayStatus === true;
+  const includeFieldMatchFlags = options?.includeFieldMatchFlags === true;
   const scopeFilter = options?.scopeFilter;
-  const displayStatusExpr = includeDisplayStatus ? issueDisplayStatusSql() : sql`issues.status`;
+  const matchedBaseName = includeDisplayStatus ? sql`matched_base` : sql`matched`;
+  const inlineDisplayStatusColumn = includeDisplayStatus ? sql`` : sql`issues.status AS display_status, `;
 
   if (n === 0) {
     const emptyMatch = search.normalizedQuery.length === 0 ? sql`true` : sql`false`;
     return sql`
-      WITH matched AS MATERIALIZED (
+      WITH ${matchedBaseName} AS MATERIALIZED (
         SELECT issues.id, issues.identifier, issues.title,
-          issues.status, ${displayStatusExpr} AS display_status, issues.priority, issues.assignee_agent_id, issues.assignee_user_id,
+          issues.status, ${inlineDisplayStatusColumn}issues.priority, issues.assignee_agent_id, issues.assignee_user_id,
           issues.project_id, issues.created_at, issues.updated_at,
           false AS ident_exact, false AS ident_starts, false AS ident_phrase, false AS ident_token,
           false AS title_exact, false AS title_starts, false AS title_phrase, false AS title_token,
@@ -305,7 +309,7 @@ export function taskSearchCtes(
         WHERE ${emptyMatch}
           AND issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND ${readCondition ?? sql`true`}
           ${scopeFilter ? sql`AND ${scopeFilter}` : sql``}
-      )
+      )${includeDisplayStatus ? sql`, ${issueDisplayStatusResolutionCtes(companyId)}` : sql``}
     `;
   }
 
@@ -324,12 +328,14 @@ export function taskSearchCtes(
 
   const titleTerms = taskSearchTitleTerms(search);
   const issueTerms = taskSearchIssueTerms(search);
-  const wordTerms = taskSearchWordTerms(search);
+  const wordTerms = taskSearchWordTerms(search).map(
+    (wordTerm, index) => sql`(${titleTerms[index]!} AND ${wordTerm})`,
+  );
   const phraseMatch = (field: SQL) => sql`coalesce(${field} ILIKE ${search.containsPattern}, false)`;
   const identExact = taskSearchIdentExact(search);
   const identStarts = taskSearchIdentStarts(search);
   const issueBitmask = taskSearchIssueBitmask(search);
-  const { predicate: fuzzy } = taskSearchFuzzyCondition(search);
+  const { allowed: fuzzyAllowed, predicate: fuzzy } = taskSearchFuzzyCondition(search);
 
   // Carry flags, not potentially large bodies, through materialized stages.
   // Coverage and context flags come directly from the bitmasks instead of
@@ -341,19 +347,28 @@ export function taskSearchCtes(
     documentMaskExpr: SQL;
   }) => {
     const combinedMask = sql`(${input.issueMaskExpr} | ${input.commentMaskExpr} | ${input.documentMaskExpr})`;
-    return sql`
-      SELECT issues.id, issues.identifier, issues.title,
-        issues.status, ${displayStatusExpr} AS display_status, issues.priority, issues.assignee_agent_id, issues.assignee_user_id,
-        issues.project_id, issues.created_at, issues.updated_at,
-        ${identExact} AS ident_exact, ${identStarts} AS ident_starts,
+    const fieldFlags = includeFieldMatchFlags
+      ? sql`
         ${phraseMatch(sql`issues.identifier`)} AS ident_phrase,
         ${taskSearchFieldMatch(sql`issues.identifier`, search)} AS ident_token,
+        ${taskSearchFieldMatch(sql`issues.title`, search)} AS title_token,
+        ${phraseMatch(sql`issues.description`)} AS desc_phrase,
+        ${taskSearchFieldMatch(sql`issues.description`, search)} AS desc_token,`
+      : sql`
+        false AS ident_phrase,
+        false AS ident_token,
+        false AS title_token,
+        false AS desc_phrase,
+        false AS desc_token,`;
+    return sql`
+      SELECT issues.id, issues.identifier, issues.title,
+        issues.status, ${inlineDisplayStatusColumn}issues.priority, issues.assignee_agent_id, issues.assignee_user_id,
+        issues.project_id, issues.created_at, issues.updated_at,
+        ${identExact} AS ident_exact, ${identStarts} AS ident_starts,
         lower(issues.title) = ${search.phrase} AS title_exact,
         issues.title ILIKE ${search.startsWithPattern} AS title_starts,
         ${phraseMatch(sql`issues.title`)} AS title_phrase,
-        ${taskSearchFieldMatch(sql`issues.title`, search)} AS title_token,
-        ${phraseMatch(sql`issues.description`)} AS desc_phrase,
-        ${taskSearchFieldMatch(sql`issues.description`, search)} AS desc_token,
+        ${fieldFlags}
         ${coverage(titleTerms)} AS title_coverage,
         ${coverage(wordTerms)} AS title_word_coverage,
         ${popcountMask(input.issueMaskExpr, n)} AS issue_coverage,
@@ -365,6 +380,55 @@ export function taskSearchCtes(
         (${input.documentMaskExpr} <> 0) AS document_match
     `;
   };
+
+  const literalMatchesSelect = sql`
+    ${projectFlags({
+      fuzzyMatch: sql`false`,
+      issueMaskExpr: sql`lc.issue_mask`,
+      commentMaskExpr: sql`lc.comment_mask`,
+      documentMaskExpr: sql`lc.document_mask`,
+    })}
+    FROM literal_candidates lc
+    JOIN issues ON issues.id = lc.id
+    WHERE issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND ${readCondition ?? sql`true`}
+      ${scopeFilter ? sql`AND ${scopeFilter}` : sql``}
+  `;
+
+  const matchedCtes = fuzzyAllowed
+    ? sql`
+    literal_matches AS MATERIALIZED (
+      ${literalMatchesSelect}
+    ),
+    fuzzy_candidates AS MATERIALIZED (
+      SELECT issues.id FROM issues
+      WHERE NOT EXISTS (
+        SELECT 1 FROM literal_matches literal
+        ${fallbackFilters ? sql`JOIN issues ON issues.id = literal.id WHERE ${fallbackFilters}` : sql``}
+      )
+        AND issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND ${readCondition ?? sql`true`}
+        ${scopeFilter ? sql`AND ${scopeFilter}` : sql``}
+        AND ${fuzzy}
+    ),
+    ${matchedBaseName} AS MATERIALIZED (
+      SELECT * FROM literal_matches
+      UNION ALL
+      ${projectFlags({
+        fuzzyMatch: sql`true`,
+        issueMaskExpr: taskSearchBitmaskOf(issueTerms),
+        commentMaskExpr: sql`COALESCE(cm.mask, 0)`,
+        documentMaskExpr: sql`COALESCE(dm.mask, 0)`,
+      })}
+      FROM fuzzy_candidates fc
+      JOIN issues ON issues.id = fc.id
+      LEFT JOIN comment_masks cm ON cm.issue_id = issues.id
+      LEFT JOIN document_masks dm ON dm.issue_id = issues.id
+    )${includeDisplayStatus ? sql`,
+    ${issueDisplayStatusResolutionCtes(companyId)}` : sql``}`
+    : sql`
+    ${matchedBaseName} AS MATERIALIZED (
+      ${literalMatchesSelect}
+    )${includeDisplayStatus ? sql`,
+    ${issueDisplayStatusResolutionCtes(companyId)}` : sql``}`;
 
   // NOTE: Keep `WHERE` strictly on GIN-indexable `ILIKE` predicates (`identStarts`
   // already covers `identExact` without an unindexed `lower(identifier) = ...`
@@ -401,42 +465,6 @@ export function taskSearchCtes(
       HAVING ((bit_or(i_mask) | bit_or(c_mask) | bit_or(d_mask)) & ${fullTokenMask}) = ${fullTokenMask}
           OR (bit_or(i_mask) & ${identBit}) <> 0
     ),
-    literal_matches AS MATERIALIZED (
-      ${projectFlags({
-        fuzzyMatch: sql`false`,
-        issueMaskExpr: sql`lc.issue_mask`,
-        commentMaskExpr: sql`lc.comment_mask`,
-        documentMaskExpr: sql`lc.document_mask`,
-      })}
-      FROM literal_candidates lc
-      JOIN issues ON issues.id = lc.id
-      WHERE issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND ${readCondition ?? sql`true`}
-        ${scopeFilter ? sql`AND ${scopeFilter}` : sql``}
-    ),
-    fuzzy_candidates AS MATERIALIZED (
-      SELECT issues.id FROM issues
-      WHERE NOT EXISTS (
-        SELECT 1 FROM literal_matches literal
-        JOIN issues ON issues.id = literal.id
-        ${fallbackFilters ? sql`WHERE ${fallbackFilters}` : sql``}
-      )
-        AND issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND ${readCondition ?? sql`true`}
-        ${scopeFilter ? sql`AND ${scopeFilter}` : sql``}
-        AND ${fuzzy}
-    ),
-    matched AS MATERIALIZED (
-      SELECT * FROM literal_matches
-      UNION ALL
-      ${projectFlags({
-        fuzzyMatch: sql`true`,
-        issueMaskExpr: taskSearchBitmaskOf(issueTerms),
-        commentMaskExpr: sql`COALESCE(cm.mask, 0)`,
-        documentMaskExpr: sql`COALESCE(dm.mask, 0)`,
-      })}
-      FROM fuzzy_candidates fc
-      JOIN issues ON issues.id = fc.id
-      LEFT JOIN comment_masks cm ON cm.issue_id = issues.id
-      LEFT JOIN document_masks dm ON dm.issue_id = issues.id
-    )
+    ${matchedCtes}
   `;
 }

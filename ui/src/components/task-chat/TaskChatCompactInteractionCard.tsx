@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { ProjectGitAuthorizationRequestCard } from "@/components/ProjectGitAuthorizationRequestCard";
 import { itemVerdictHref } from "@/lib/item-verdict-links";
 import { Link } from "@/lib/router";
@@ -11,6 +12,7 @@ import {
 import {
   Check,
   CheckCircle2,
+  FileText,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -23,6 +25,7 @@ import {
   Plug,
   Repeat,
   LayoutList,
+  Layers,
   Search,
   Target,
   X,
@@ -31,6 +34,7 @@ import {
 import type { IssueDocument } from "@paperclipai/shared";
 import { InteractionPreparationNotice } from "@/components/InteractionPreparationNotice";
 import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
+import { DecisionViewCard } from "@/components/decision-view/DecisionViewCard";
 import { ToolActionAuditHashCopy } from "@/components/ToolActionAuditHashCopy";
 import { ConnectionIntentInteractionBody } from "@/features/connections/ConnectionIntentInteractionBody";
 import { RoutineSuggestionCard } from "@/components/RoutineSuggestionCard";
@@ -66,8 +70,11 @@ import {
 } from "@/lib/issue-thread-interactions";
 import { claimReviseDraftWork, clearReviseDraft, getReviseDraft, releaseReviseDraftWork, reviseDraftKey, updateReviseDraft, useReviseDraft } from "@/lib/revise-draft-store";
 import { cn } from "@/lib/utils";
+import { questionResponseForInteraction, questionSetForInteraction } from "@/lib/question-card";
+import { QuestionAnswerValue } from "./QuestionAnswerValue";
+import { hasTextConstraints } from "@/lib/question-card";
 import { interactionQuestionDraftKey, retireQuestionDraft } from "@/lib/question-draft";
-import { InteractionQuestionForm, questionSetForInteraction, questionResponseForInteraction } from "./InteractionQuestionForm";
+import { InteractionQuestionForm } from "./InteractionQuestionForm";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorTaskCommitment } from "@/components/coordinator/CoordinatorTaskCommitment";
 import { CoordinatorInteractionReceipt } from "@/components/coordinator/CoordinatorInteractionReceipt";
@@ -124,6 +131,11 @@ const KIND_COPY = {
     fallbackTitle: "Review items",
     label: "Review",
     icon: MessageSquareQuote,
+  },
+  request_decision_view: {
+    fallbackTitle: "Interactive review",
+    label: "Interactive review",
+    icon: Layers,
   },
   connection_intent: {
     fallbackTitle: "Connect service",
@@ -197,12 +209,13 @@ function InteractionShell({
   presentation: "timeline" | "takeover";
   children: ReactNode;
 }) {
+  const mobile = useTaskChatComposerTakeoverActions()?.mobile;
   const kind = KIND_COPY[interaction.kind];
   const Icon = kind.icon;
   const title = (
     <div className="flex min-w-0 items-center gap-2">
       <Icon aria-hidden className="h-4 w-4 shrink-0 text-muted-foreground" />
-      <strong className="min-w-0 truncate text-sm font-medium text-foreground">
+      <strong className={cn("min-w-0 text-sm font-medium text-foreground", mobile ? "line-clamp-2 break-words" : "truncate")}>
         {interaction.title ?? kind.fallbackTitle}
       </strong>
       {interaction.kind === "request_confirmation" &&
@@ -327,9 +340,25 @@ function CompactTarget({
     | RequestCheckboxConfirmationInteraction
     | RequestItemVerdictsInteraction;
 }) {
+  const mobile = useTaskChatComposerTakeoverActions()?.mobile;
   const target = interaction.payload.target;
   const label = targetLabel(interaction);
   if (!target || !label) return null;
+  if (mobile && target.type === "issue_document") {
+    return (
+      <a
+        href={decisionReceiptHref({ issueHref: "", interactionId: interaction.id, target })}
+        className="mt-1 flex min-h-11 items-center gap-2 rounded-lg border border-border px-3 py-2 text-foreground hover:bg-muted"
+      >
+        <FileText aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+        <span className="min-w-0 flex-1 break-words text-sm font-medium">{target.label ?? target.key}</span>
+        {target.revisionNumber != null && (
+          <span className="font-mono text-xs text-muted-foreground">v{target.revisionNumber}</span>
+        )}
+        <ChevronRight aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+      </a>
+    );
+  }
   const href = target.type === "issue_attachment"
     ? `/api/attachments/${encodeURIComponent(target.attachmentId)}/content`
     : target.href ? normalizeRequestConfirmationTargetHref(target.href)
@@ -454,9 +483,6 @@ function ReceiptDisclosure({
               question.options?.find((option) => option.id === optionId)
                 ?.label ?? optionId,
           );
-          const values = [...selected, answer?.text, answer?.customText].filter(
-            (value): value is string => Boolean(value),
-          );
           return (
             <div key={question.id}>
               {question.header ? (
@@ -470,9 +496,10 @@ function ReceiptDisclosure({
                   {question.helpText}
                 </p>
               ) : null}
-              <p className="mt-1 text-sm font-medium text-foreground">
-                Answer: {values.length > 0 ? values.join(", ") : "No answer"}
-              </p>
+              <div className="mt-1 text-sm text-foreground">
+                <span className="font-medium">Answer: </span>
+                <QuestionAnswerValue choices={selected} written={answer?.text ?? answer?.customText} plain={hasTextConstraints(question)} />
+              </div>
             </div>
           );
         })}
@@ -502,6 +529,17 @@ function ReceiptDisclosure({
               {interaction.payload.detailsMarkdown}
             </MarkdownBody>
           </div>
+        ) : null}
+      </div>
+    );
+  } else if (interaction.kind === "request_decision_view") {
+    request = (
+      <div>
+        <p className="text-sm text-foreground">{interaction.payload.prompt}</p>
+        {interaction.result?.summary ? (
+          <p className="mt-1 text-sm font-medium text-foreground">
+            {interaction.result.summary}
+          </p>
         ) : null}
       </div>
     );
@@ -1759,8 +1797,8 @@ function ItemVerdictsCard({
                 "min-w-24 justify-center capitalize",
                 verdict === "approve" &&
                   (draft?.verdict === verdict
-                    ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
-                    : "border-emerald-500/35 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"),
+                    ? uiStyle("border-emerald-500/60 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300", "border-success/30 bg-success-surface text-success hover:bg-success/15")
+                    : uiStyle("border-emerald-500/35 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300", "border-success/30 text-success hover:bg-success/15")),
                 verdict === "reject" &&
                   (draft?.verdict === verdict
                     ? "border-destructive/60 bg-destructive/15 text-destructive hover:bg-destructive/20"
@@ -1845,6 +1883,7 @@ export function TaskChatCompactInteractionCard({
   onSubmitInteractionAnswers,
   onCancelInteraction,
   onSubmitInteractionVerdicts,
+  onSubmitInteractionDecision,
   onUploadImage,
   externalReferences,
   presentation = "timeline",
@@ -1903,8 +1942,19 @@ export function TaskChatCompactInteractionCard({
   if (coordinatorEnabled && presentation === "timeline" && ["accepted", "answered", "rejected"].includes(interaction.status)
     && interaction.kind !== "connection_intent"
     && interaction.kind !== "request_item_verdicts"
+    && interaction.kind !== "request_decision_view"
     && !(interaction.kind === "request_confirmation" && (interaction.payload.toolAction || interaction.payload.secretProposal || interaction.payload.connectionAuthorization || interaction.payload.projectGitAuthorization))) {
     return <CoordinatorInteractionReceipt interaction={interaction} />;
+  }
+
+  if (interaction.kind === "request_decision_view") {
+    return (
+      <DecisionViewCard
+        interaction={interaction}
+        onSubmitDecision={onSubmitInteractionDecision}
+        onCancelDecision={onCancelInteraction}
+      />
+    );
   }
 
   if (interaction.kind === "suggest_routine") {

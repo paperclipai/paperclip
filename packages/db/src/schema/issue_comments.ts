@@ -81,6 +81,10 @@ export const issueComments = pgTable(
         sql`${table.authorUserId} IS NOT NULL AND ${table.authorAgentId} IS NULL AND ${table.derivedAuthorAgentId} IS NULL AND ${table.createdByRunId} IS NULL AND COALESCE(${table.authorType}, 'user') = 'user' AND (${table.metadata} IS NULL OR COALESCE(${table.metadata}->>'sourceChannel', '') = '')`,
       )
       .concurrently(),
+    companyAgentAuthorIdx: index("issue_comments_company_agent_author_idx")
+      .on(table.companyId, table.authorAgentId, table.issueId)
+      .where(sql`${table.authorAgentId} IS NOT NULL`)
+      .concurrently(),
     companyIssueHumanAuthorIdx: index("issue_comments_company_issue_human_author_idx")
       .on(table.companyId, table.issueId, table.createdAt, table.authorUserId)
       .where(

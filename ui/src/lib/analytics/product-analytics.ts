@@ -30,6 +30,15 @@ import {
   maskReplayText,
   redactAnalyticsUrl,
 } from "./privacy";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+import {
+  REFRESH_SESSION_REPLAY_EVENT,
+  notifyPluginSessionReplayRefresh,
+} from "./plugin-replay-bridge";
+
+export { REFRESH_SESSION_REPLAY_EVENT };
+
+export type FeatureFlagValue = boolean | string;
 
 /** The posthog-js calls this module makes. */
 export interface ProductAnalyticsClient {
@@ -48,6 +57,11 @@ export interface ProductAnalyticsClient {
   has_opted_out_capturing?(): boolean;
   startSessionRecording?(): void;
   stopSessionRecording?(): void;
+  getFeatureFlag?(key: string, options?: { send_event?: boolean }): FeatureFlagValue | undefined;
+  getFeatureFlagPayload?(key: string): unknown;
+  onFeatureFlags?(
+    callback: (flags: string[], variants: Record<string, FeatureFlagValue>) => void,
+  ): (() => void) | void;
 }
 
 /** An event as posthog-js hands it to `before_send`. */
@@ -62,6 +76,9 @@ export type CapturedEvent = {
 export type PostHogInitOptions = {
   api_host: string;
   ui_host?: string;
+  persistence: "localStorage";
+  cross_subdomain_cookie: boolean;
+  secure_cookie: boolean;
   person_profiles: "identified_only";
   capture_pageview: "history_change";
   capture_pageleave: boolean;
@@ -169,6 +186,12 @@ export function buildPostHogInitOptions(
   return {
     api_host: config.apiHost,
     ...(config.uiHost ? { ui_host: config.uiHost } : {}),
+    // Browser storage only: never set non-HttpOnly JavaScript cookies. Cookie
+    // flags stay explicitly hardened as defense in depth if a future SDK path
+    // ever consults cookie options.
+    persistence: "localStorage",
+    cross_subdomain_cookie: false,
+    secure_cookie: true,
     person_profiles: "identified_only",
     capture_pageview: "history_change",
     capture_pageleave: true,
@@ -241,6 +264,10 @@ type State = {
   loading: boolean;
   optedOutAtLoad: boolean;
   queued: QueuedProductEvent[];
+  flagsLoaded: boolean;
+  /** Matches `featureFlagIdentityVersion` once `onFeatureFlags` fires for the current identity. */
+  flagsIdentityVersion: number;
+  unsubscribeFeatureFlags: (() => void) | null;
 };
 
 type CaptureScope = { userId: string; onceKey: string };
@@ -259,6 +286,20 @@ let state: State | null = null;
 let wantedUser: ProductAnalyticsUser | null = null;
 let identifiedUserId: string | null = null;
 let preStartQueued: QueuedProductEvent[] = [];
+const featureFlagListeners = new Set<() => void>();
+let featureFlagsVersion = 0;
+let featureFlagIdentityVersion = 0;
+
+function notifyFeatureFlagListeners(): void {
+  featureFlagsVersion += 1;
+  for (const listener of [...featureFlagListeners]) {
+    try {
+      listener();
+    } catch {
+      // Analytics listeners must never break rendering.
+    }
+  }
+}
 
 function createAnalyticsState(config: BrowserAnalyticsConfig): State {
   return {
@@ -268,6 +309,9 @@ function createAnalyticsState(config: BrowserAnalyticsConfig): State {
     loading: false,
     optedOutAtLoad: false,
     queued: [],
+    flagsLoaded: false,
+    flagsIdentityVersion: -1,
+    unsubscribeFeatureFlags: null,
   };
 }
 
@@ -293,6 +337,8 @@ function applyIdentity(client: ProductAnalyticsClient, config: BrowserAnalyticsC
     }
     client.group(WORKSPACE_GROUP_TYPE, config.stackId);
     identifiedUserId = user.id;
+    featureFlagIdentityVersion += 1;
+    notifyFeatureFlagListeners();
     return;
   }
   if (identifiedUserId !== null) {
@@ -300,6 +346,9 @@ function applyIdentity(client: ProductAnalyticsClient, config: BrowserAnalyticsC
     client.reset();
     client.register(superProperties(config));
     identifiedUserId = null;
+    if (state) state.flagsLoaded = false;
+    featureFlagIdentityVersion += 1;
+    notifyFeatureFlagListeners();
   }
 }
 
@@ -312,7 +361,7 @@ function scopedCaptureAllowed() {
   const nav = navigator as Navigator & { globalPrivacyControl?: boolean };
   if (state?.optedOutAtLoad || nav.globalPrivacyControl || nav.doNotTrack === "1") return false;
   try {
-    const choice = window.localStorage.getItem("paperclip.analyticsConsent");
+    const choice = window.localStorage.getItem(DEVICE_STORAGE_KEYS.analyticsConsent);
     return choice !== "denied" && (!state?.config.consentRequired || choice === "granted");
   } catch {
     return false;
@@ -367,6 +416,13 @@ function initialize(current: State, client: ProductAnalyticsClient) {
   client.register(superProperties(config));
   current.client = client;
   applyIdentity(client, config);
+  const unsubscribe = client.onFeatureFlags?.(() => {
+    if (state !== current) return;
+    current.flagsLoaded = true;
+    current.flagsIdentityVersion = featureFlagIdentityVersion;
+    notifyFeatureFlagListeners();
+  });
+  current.unsubscribeFeatureFlags = typeof unsubscribe === "function" ? unsubscribe : null;
   flushQueuedProductEvents(current, client);
 }
 
@@ -414,6 +470,7 @@ export function startProductAnalytics(
  * It does nothing when replay is off or not loaded yet.
  */
 export function refreshSessionReplay(): void {
+  notifyPluginSessionReplayRefresh();
   const current = state;
   if (!current?.client || !current.config.replayEnabled) return;
   current.client.stopSessionRecording?.();
@@ -450,11 +507,77 @@ export function cancelPendingProductAnalytics(): void {
   state = null;
 }
 
+function featureFlagsReadyClient(): ProductAnalyticsClient | null {
+  if (!state?.client || !state.flagsLoaded) return null;
+  if (state.client.has_opted_out_capturing?.()) return null;
+  return state.client;
+}
+
+/**
+ * Returns the current PostHog feature flag value once posthog-js has loaded
+ * flags on Cloud, or `undefined` on self-hosted installs, while loading, or
+ * when opted out. Pass `sendEvent: false` for pure reads (such as inside
+ * render) so `$feature_flag_called` is only emitted on real exposure.
+ */
+export function getFeatureFlag(
+  key: string,
+  options: { sendEvent?: boolean } = {},
+): FeatureFlagValue | undefined {
+  try {
+    const client = featureFlagsReadyClient();
+    if (!client?.getFeatureFlag) return undefined;
+    const value = client.getFeatureFlag(
+      key,
+      options.sendEvent === false ? { send_event: false } : undefined,
+    );
+    return typeof value === "boolean" || typeof value === "string" ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Returns the optional JSON payload attached to a PostHog feature flag, or `undefined`. */
+export function getFeatureFlagPayload(key: string): unknown {
+  try {
+    const client = featureFlagsReadyClient();
+    if (!client?.getFeatureFlagPayload) return undefined;
+    return client.getFeatureFlagPayload(key);
+  } catch {
+    return undefined;
+  }
+}
+
+export function areFeatureFlagsLoaded(): boolean {
+  return featureFlagsReadyClient() !== null;
+}
+
+export function getFeatureFlagsVersion(): number {
+  return featureFlagsVersion;
+}
+
+export function getFeatureFlagIdentityVersion(): number {
+  if (!featureFlagsReadyClient() || !state) return -1;
+  return state.flagsIdentityVersion === featureFlagIdentityVersion
+    ? state.flagsIdentityVersion
+    : -1;
+}
+
+/** Subscribe to PostHog feature flag load and identity updates. */
+export function subscribeFeatureFlags(listener: () => void): () => void {
+  featureFlagListeners.add(listener);
+  return () => {
+    featureFlagListeners.delete(listener);
+  };
+}
+
 export function resetProductAnalyticsForTest(): void {
   capturedThisPage.clear();
+  state?.unsubscribeFeatureFlags?.();
   state?.cancelSchedule?.();
   state = null;
   wantedUser = null;
   identifiedUserId = null;
   preStartQueued = [];
+  featureFlagIdentityVersion = 0;
+  notifyFeatureFlagListeners();
 }

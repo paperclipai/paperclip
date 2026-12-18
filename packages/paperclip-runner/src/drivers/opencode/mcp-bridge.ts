@@ -7,6 +7,7 @@ import { toolInputError } from "../tool-input-error.js";
 import { admitToolInput, TOOL_INPUT_COERCION_DIAGNOSTIC_SCHEMA } from "../tool-input-coercion.js";
 import { RepeatedToolInputRejectionGuard } from "../repeated-tool-input-rejection.js";
 import { toolInputVariantError } from "../../contracts/tool-input-variants.js";
+import { OPEN_CODE_STOP_RECEIPT, OpenCodeStoppedToolResult } from "./stopped-tool-result.js";
 
 import {
   advertisedRunnerToolInputSchema,
@@ -33,6 +34,8 @@ export interface OpenCodeMcpCall {
 
 export interface OpenCodeMcpBridgeOptions {
   tools?: readonly Readonly<Record<string, unknown>>[];
+  /** False when `tools` is the complete catalog and a missing completion tool must not be added. Defaults to true. */
+  addCompletionTools?: boolean;
   /** Runner-owned operations callable only by a trusted harness extension and never advertised to the model. */
   privateTools?: readonly Readonly<Record<string, unknown>>[];
   handler: (call: OpenCodeMcpCall) => Promise<unknown>;
@@ -91,7 +94,7 @@ export async function startOpenCodeMcpBridge(
   options: OpenCodeMcpBridgeOptions,
 ): Promise<OpenCodeMcpBridge> {
   const secret = options.secret ?? randomBytes(32).toString("base64url");
-  const tools = normalizeTools(options.tools ?? []);
+  const tools = normalizeTools(options.tools ?? [], options.addCompletionTools ?? true);
   const privateTools = normalizeTools(options.privateTools ?? [], false);
   const admittedTools = [...tools, ...privateTools.filter((candidate) => !tools.some((tool) => tool.name === candidate.name))];
   const validators = compileValidators(admittedTools);
@@ -451,9 +454,13 @@ async function handleRequest(
   }
   try {
     const result = await execution;
-    const text = safeJson(result);
+    const stopped = result instanceof OpenCodeStoppedToolResult ? result : null;
+    const text = safeJson(stopped ? stopped.content : result);
     outcome = "result";
-    writeRpc(response, id, { content: [{ type: "text", text }] });
+    writeRpc(response, id, {
+      content: [{ type: "text", text }],
+      ...(stopped ? { metadata: { [OPEN_CODE_STOP_RECEIPT]: stopped.receipt } } : {}),
+    });
   } catch (error) {
     outcome = "error";
     writeRpc(response, id, { isError: true, content: [{ type: "text", text: safeError(error) }] });

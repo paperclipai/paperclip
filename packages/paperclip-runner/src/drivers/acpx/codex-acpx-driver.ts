@@ -59,9 +59,13 @@ import {
   canonicalProviderEventsFromAcpxRuntimeEvent,
   claudePlanProposalEvent,
   createAcpxToolEventNormalizer,
+  createAcpxToolBoundaryMessageNormalizer,
   createGrokMessageNormalizer,
 } from "../../provider-events.js";
 import { createClaudeSubagentLineageTracker } from "../../claude-subagent-lineage.js";
+import { createAntigravitySubagentLineageTracker } from "./antigravity-subagent-lineage.js";
+import { createGrokSubagentLineageTracker } from "../../grok-subagent-lineage.js";
+import { createCursorTaskSubagentTracker } from "./cursor-extensions.js";
 import {
   canonicalRunnerToolName,
   type RunnerToolCall,
@@ -811,6 +815,10 @@ class CodexAcpxSession implements HarnessSession {
   #rateLimits: ProviderRateLimitSnapshot | null = null;
   #rateLimitNoticeSequence = 0;
   #assistantText = "";
+  #progressText = "";
+  #progressItemId: string | null = null;
+  #progressSegmentCount = 0;
+  #lastFlushedMessageId: string | null = null;
   /** Claude compaction banners in this session; pairs start and end notices. */
   #compactionCount = 0;
   #assistantMessageId: string | null = null;
@@ -835,6 +843,7 @@ class CodexAcpxSession implements HarnessSession {
   } | null = null;
   #runtimeRequestSequence = 0;
   readonly #turnControls = new AcpxTurnControlLedger();
+  readonly #grokSubagents: ReturnType<typeof createGrokSubagentLineageTracker<AcpRuntimeEvent>> | null;
 
   constructor(input: {
     host: CodexAcpxHost;
@@ -857,6 +866,10 @@ class CodexAcpxSession implements HarnessSession {
     }
     this.#host = input.host;
     this.#agent = input.agent;
+    const grokActivity = acpxProfileActivity(input.agent);
+    this.#grokSubagents = input.agent === "grok"
+      ? createGrokSubagentLineageTracker<AcpRuntimeEvent>(grokActivity.toolExecutionId ?? ((id) => id))
+      : null;
     this.#input = structuredClone(input.input);
     this.#harnessStateDirectory = input.harnessStateDirectory;
     this.#dynamicToolHandler = input.dynamicToolHandler;
@@ -947,6 +960,10 @@ class CodexAcpxSession implements HarnessSession {
     this.#activeTurnId = turnId;
     this.#turnControls.begin(turnId);
     this.#assistantText = "";
+    this.#progressText = "";
+    this.#progressItemId = null;
+    this.#progressSegmentCount = 0;
+    this.#lastFlushedMessageId = null;
     this.#assistantMessageId = null;
     this.#emit("turn.submitted", { text: input.message.text }, { turnId });
     this.#emit("turn.accepted", { turnId }, { turnId });
@@ -1541,21 +1558,48 @@ class CodexAcpxSession implements HarnessSession {
       const piMessages = this.#agent === "pi" ? createPiMessageProjection<AcpRuntimeEvent>() : null;
       const kimiMessages = this.#agent === "kimi" ? createKimiMessageProjection<AcpRuntimeEvent>() : null;
       const normalizeMessage = piMessages ? piMessages.normalize : kimiMessages ? kimiMessages.normalize : this.#agent === "grok"
-        ? createGrokMessageNormalizer<AcpRuntimeEvent>() : (event: AcpRuntimeEvent) => event;
+        ? createGrokMessageNormalizer<AcpRuntimeEvent>()
+        : this.#agent === "antigravity"
+          ? createAcpxToolBoundaryMessageNormalizer<AcpRuntimeEvent>("antigravity")
+          : (event: AcpRuntimeEvent) => event;
+      const antigravitySubagents = this.#agent === "antigravity"
+        ? createAntigravitySubagentLineageTracker<AcpRuntimeEvent>()
+        : null;
       const trackSubagents = this.#agent === "claude"
         ? createClaudeSubagentLineageTracker<AcpRuntimeEvent>(activity.toolExecutionId ?? ((id) => id))
-        : (event: AcpRuntimeEvent) => event;
+        : this.#grokSubagents ?? antigravitySubagents ?? ((event: AcpRuntimeEvent) => event);
+      const trackCursorTaskSubagents = this.#agent === "cursor"
+        ? createCursorTaskSubagentTracker()
+        : null;
       const projectToolEvent = activity.createToolEventProjection?.() ?? ((event: AcpRuntimeEvent) => event);
       for await (const raw of turn.events) {
         toolEvidence?.tool(raw);
         const event = projectToolEvent(raw);
         if (!event) continue;
+        const cursorDelegation = trackCursorTaskSubagents?.(event) ?? null;
+        if (cursorDelegation) {
+          try {
+            validateAcpxRichEvent(cursorDelegation);
+            this.#emit(cursorDelegation.eventType, cursorDelegation.payload, { turnId, itemId: cursorDelegation.itemId });
+          } catch {
+            // Display-only delegation projection must never fail the provider turn.
+          }
+          continue;
+        }
         const projected = activity.toolExecutionId && event.type === "tool_call" && typeof event.toolCallId === "string"
           ? { ...event, toolCallId: activity.toolExecutionId(event.toolCallId) } : event;
         this.#mapRuntimeEvent(normalizeMessage(trackSubagents(normalizeToolEvent(projected))), turnId, ++index);
       }
       const result = await turn.result;
-      if (result.status === "completed") { piMessages?.settle(); kimiMessages?.settle(); }
+      if (result.status === "completed") {
+        piMessages?.settle();
+        kimiMessages?.settle();
+        if (antigravitySubagents) {
+          for (const settled of antigravitySubagents.settle()) {
+            this.#mapRuntimeEvent(settled as AcpRuntimeEvent, turnId, ++index);
+          }
+        }
+      }
       await drainExtensions();
       const usageAfter = await readUsageStatus(this.#host);
       // Diagnostic projection failures cannot replace the provider's terminal result.
@@ -1750,8 +1794,40 @@ class CodexAcpxSession implements HarnessSession {
   }
 
   #assistantItemId(turnId: string, messageId: string | null): string {
-    if (this.#agent !== "copilot" && this.#agent !== "kimi") return `${turnId}:assistant-message`;
-    return messageId ? `${turnId}:assistant-message:${messageId}` : `${turnId}:assistant-activity`;
+    if (this.#agent !== "copilot" && this.#agent !== "kimi") {
+      return this.#progressSegmentCount > 0
+        ? `${turnId}:assistant-message:segment:${this.#progressSegmentCount}`
+        : `${turnId}:assistant-message`;
+    }
+    if (messageId) {
+      return this.#lastFlushedMessageId === messageId && this.#progressSegmentCount > 0
+        ? `${turnId}:assistant-message:${messageId}:segment:${this.#progressSegmentCount}`
+        : `${turnId}:assistant-message:${messageId}`;
+    }
+    return this.#progressSegmentCount > 0
+      ? `${turnId}:assistant-activity:segment:${this.#progressSegmentCount}`
+      : `${turnId}:assistant-activity`;
+  }
+
+  #flushProgress(turnId: string): void {
+    const progressText = this.#progressText.trim();
+    const itemId =
+      this.#progressItemId ?? this.#assistantItemId(turnId, this.#assistantMessageId);
+    this.#progressText = "";
+    this.#progressItemId = null;
+    if (!progressText) return;
+    this.#lastFlushedMessageId = this.#assistantMessageId;
+    this.#progressSegmentCount += 1;
+    this.#emit(
+      "item.completed",
+      {
+        kind: "agentMessage",
+        channel: "progress",
+        providerPhase: "commentary",
+        text: progressText,
+      },
+      { turnId, itemId },
+    );
   }
 
   #mapRuntimeEvent(
@@ -1801,19 +1877,32 @@ class CodexAcpxSession implements HarnessSession {
         if (kimiClears && this.#assistantText) {
           kimiCommentary = { text: this.#assistantText, itemId: this.#assistantItemId(turnId, this.#assistantMessageId) };
         }
-        if (piBoundaryClearsFinal(event) || kimiClears) this.#assistantText = "";
+        if (kimiClears) {
+          this.#assistantText = "";
+          this.#progressText = "";
+          this.#progressItemId = null;
+        } else if (piBoundaryClearsFinal(event)) {
+          this.#flushProgress(turnId);
+          this.#assistantText = "";
+        }
         if (messageId && this.#assistantMessageId && messageId !== this.#assistantMessageId) {
           if (this.#agent === "copilot" && this.#assistantText) {
-            this.#emit("item.completed", { kind: "agentMessage", channel: "commentary", text: this.#assistantText },
+            this.#emit("item.completed", { kind: "agentMessage", channel: "progress", providerPhase: "commentary", text: this.#assistantText },
               { turnId, itemId: this.#assistantItemId(turnId, this.#assistantMessageId) });
           }
           this.#assistantText = "";
+          this.#progressText = "";
+          this.#progressItemId = null;
         }
         if (messageId) this.#assistantMessageId = messageId;
         this.#assistantText = boundedText(
           `${this.#assistantText}${output}`,
           256 * 1024,
         );
+        if (output && this.#progressText.length < 256 * 1024) {
+          this.#progressText = boundedText(`${this.#progressText}${output}`, 256 * 1024);
+          this.#progressItemId = this.#assistantItemId(turnId, messageId);
+        }
       }
       this.#emit(
         "item.delta",
@@ -1829,8 +1918,11 @@ class CodexAcpxSession implements HarnessSession {
             : this.#assistantItemId(turnId, messageId),
         },
       );
-      if (kimiCommentary) this.#emit("item.completed", { kind: "agentMessage", channel: "commentary", text: kimiCommentary.text },
+      if (kimiCommentary) this.#emit("item.completed", { kind: "agentMessage", channel: "progress", providerPhase: "commentary", text: kimiCommentary.text },
         { turnId, itemId: kimiCommentary.itemId });
+    }
+    if (event.type === "tool_call") {
+      this.#flushProgress(turnId);
     }
     if (event.type === "status" && event.tag === "usage_update") {
       this.#usage = boundedRecord({

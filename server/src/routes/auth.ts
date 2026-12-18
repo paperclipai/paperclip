@@ -8,7 +8,9 @@ import {
   currentUserProfileSchema,
   updateCurrentUserProfileSchema,
 } from "@paperclipai/shared";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { unauthorized } from "../errors.js";
+import { boardMutationGuard } from "../middleware/board-mutation-guard.js";
 import { validate } from "../middleware/validate.js";
 import { resolveSentryDsns } from "../sentry-dsn.js";
 import { resolveBrowserTracingConfig, warnOnce } from "../browser-tracing-config.js";
@@ -22,7 +24,8 @@ import {
 import { getDefaultCloudTrialInferenceController } from "../services/cloud-trial-inference.js";
 
 async function loadCurrentUserProfile(db: Db, userId: string) {
-  const user = await db
+  // A read-only lookup, so a dropped pooled connection can safely replay it.
+  const user = await retryIdempotentDatabaseOperation(() => db
     .select({
       id: authUsers.id,
       email: authUsers.email,
@@ -31,7 +34,7 @@ async function loadCurrentUserProfile(db: Db, userId: string) {
     })
     .from(authUsers)
     .where(eq(authUsers.id, userId))
-    .then((rows) => rows[0] ?? null);
+    .then((rows) => rows[0] ?? null));
 
   if (!user) {
     throw unauthorized("Signed-in user not found");
@@ -114,7 +117,7 @@ export function authRoutes(db: Db) {
     res.json(await loadCurrentUserProfile(db, req.actor.userId));
   });
 
-  router.patch("/profile", validate(updateCurrentUserProfileSchema), async (req, res) => {
+  router.patch("/profile", boardMutationGuard(), validate(updateCurrentUserProfileSchema), async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
       throw unauthorized("User authentication required");
     }

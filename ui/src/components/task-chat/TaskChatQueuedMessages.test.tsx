@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { appearanceForPalette } from "@paperclipai/shared";
 import type { IssueQueuedCommentEntry, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -9,6 +11,11 @@ import {
   TaskChatQueuedMessages,
   resolveQueuedMessageSender,
 } from "./TaskChatQueuedMessages";
+
+vi.mock("@/context/CompanyContext", async importOriginal => ({
+  ...await importOriginal<typeof import("@/context/CompanyContext")>(),
+  useCompany: () => ({ selectedCompany: null }),
+}));
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -256,6 +263,33 @@ describe("TaskChatQueuedMessages sender avatar", () => {
     container.remove();
   });
 
+  it("keeps the agent name and avatar in pending conversation bubbles as identities refresh", async () => {
+    const entry = makeEntry({ id: "q-agent", body: "Follow-up from agent", authorAgentId: "agent-pr" });
+    const render = (name: string, customAvatarAssetId: string) => root.render(
+      <MemoryRouter><ThemeProvider>
+        <TooltipProvider>
+          <TaskChatQueuedMessages
+            queue={makeQueue([entry])}
+            presentation="conversation"
+            agentMap={new Map([["agent-pr", { id: "agent-pr", name,
+              appearance: { ...appearanceForPalette("violet-ember"), customAvatarAssetId } }]])}
+            onEdit={vi.fn()}
+            onReorder={vi.fn(async () => {})}
+            onSteer={vi.fn(async () => {})}
+            onDiscard={vi.fn(async () => {})}
+          />
+        </TooltipProvider>
+      </ThemeProvider></MemoryRouter>,
+    );
+    await act(async () => render("PR Follow-up", "22222222-2222-4222-8222-222222222222"));
+    const bubble = () => container.querySelector('[data-conversation-message="agent"]');
+    expect(bubble()?.textContent).toContain("PR Follow-up");
+    expect(bubble()?.querySelector('img')?.getAttribute("src")).toContain("/api/assets/22222222-2222-4222-8222-222222222222/content");
+    await act(async () => render("Updated agent", "33333333-3333-4333-8333-333333333333"));
+    expect(bubble()?.textContent).toContain("Updated agent");
+    expect(bubble()?.querySelector('img')?.getAttribute("src")).toContain("/api/assets/33333333-3333-4333-8333-333333333333/content");
+  });
+
   it("shows avatars to the left of Interrupt only for messages from others and reveals names in tooltips", async () => {
     const ownEntry = makeEntry(
       { id: "q-own", body: "My own queued message", authorUserId: "user-me" },
@@ -362,5 +396,39 @@ describe("TaskChatQueuedMessages sender avatar", () => {
     expect(sender).not.toBeNull();
     expect(steerButton).not.toBeNull();
     expect(sender!.nextElementSibling).toBe(steerButton);
+  });
+
+  it("renders queued image previews with ?size=64 thumbnails and async decoding", async () => {
+    const imgEntry = makeEntry({
+      id: "q-img",
+      body: "Look at these:\n![shot.png](/api/attachments/att-1/content)\n![asset.png](/api/assets/asset-2/content)",
+      authorUserId: "user-me",
+    });
+
+    await act(async () => {
+      root.render(
+        <ThemeProvider>
+          <TooltipProvider>
+            <TaskChatQueuedMessages
+              queue={makeQueue([imgEntry])}
+              currentUserId="user-me"
+              onEdit={vi.fn()}
+              onReorder={vi.fn(async () => {})}
+              onSteer={vi.fn(async () => {})}
+              onInterrupt={vi.fn(async () => {})}
+              onDiscard={vi.fn(async () => {})}
+            />
+          </TooltipProvider>
+        </ThemeProvider>,
+      );
+    });
+
+    const imgs = Array.from(container.querySelectorAll<HTMLImageElement>('[aria-label="Queued images"] img'));
+    expect(imgs).toHaveLength(2);
+    expect(imgs[0]!.getAttribute("src")).toBe("/api/attachments/att-1/content?size=64");
+    expect(imgs[0]!.getAttribute("decoding")).toBe("async");
+    expect(imgs[0]!.getAttribute("loading")).toBe("lazy");
+    expect(imgs[1]!.getAttribute("src")).toBe("/api/assets/asset-2/content?size=64");
+    expect(imgs[1]!.getAttribute("decoding")).toBe("async");
   });
 });

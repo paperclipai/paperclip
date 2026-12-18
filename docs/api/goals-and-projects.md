@@ -98,6 +98,20 @@ Notes:
 - A workspace must include at least one of `cwd` or `repoUrl`.
 - For repo-only projects, omit `cwd` and provide `repoUrl`.
 
+### Repositories and the default repository
+
+```text
+PUT /api/projects/{projectId}/repositories
+{"repositoryIds": ["123", "456"], "defaultRepositoryId": "456"}
+```
+
+`repositoryIds` replaces the project's GitHub repositories. The optional
+`defaultRepositoryId` picks which of them becomes the project's primary
+workspace: the repository that gets the task worktree by default. It must be
+one of `repositoryIds`, or the request returns `400`. When you omit it, the
+current primary stays. If you remove the primary, the oldest remaining
+workspace becomes primary.
+
 ### GitHub authorization for private repositories
 
 Reuse an existing personal connection for background project provisioning:

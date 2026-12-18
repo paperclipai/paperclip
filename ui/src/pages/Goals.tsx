@@ -4,6 +4,7 @@ import { goalsApi } from "../api/goals";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { queryKeys } from "../lib/queryKeys";
 import { GoalTree } from "../components/GoalTree";
 import { EmptyState } from "../components/EmptyState";
@@ -11,6 +12,8 @@ import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { Button } from "@/components/ui/button";
 import { Target, Plus } from "lucide-react";
+
+const GOALS_STALE_TIME_MS = 60_000;
 
 export function Goals() {
   const { selectedCompanyId } = useCompany();
@@ -24,10 +27,18 @@ export function Goals() {
   const goalsQuery = useQuery({
     queryKey: queryKeys.goals.list(selectedCompanyId!),
     queryFn: () => goalsApi.list(selectedCompanyId!),
+    staleTime: GOALS_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     enabled: !!selectedCompanyId,
   });
   const { data: goals, isLoading } = goalsQuery;
   const goalsView = useQueryView(goalsQuery);
+  usePageContentReady(
+    !selectedCompanyId ||
+      (!isLoading && !goalsQuery.isPending && goalsView.kind !== "loading" && goalsView.kind !== "reconnecting"),
+    null,
+    { enabled: Boolean(selectedCompanyId) },
+  );
 
   if (!selectedCompanyId) {
     return <EmptyState placement="upper" icon={Target} message="Select an organization to view goals." />;

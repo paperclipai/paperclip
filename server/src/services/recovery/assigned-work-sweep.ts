@@ -6,7 +6,6 @@ import {
   agentWakeupRequests,
   agents,
   approvals,
-  caseHandoffs,
   companies,
   executionWorkspaces,
   heartbeatRuns,
@@ -32,8 +31,10 @@ import { issueTreeControlService } from "../issue-tree-control.js";
 import { taskInterruptionPresentations } from "../task-interruption-presentation.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { CHAT_CONTROL_RECOVERY_STOP_CODE, CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
-import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait.js";
+import { awaitingFirstUserInputSql } from "./onboarding-first-task-wait.js";
 import { workspaceRecoverySourceEligible } from "../workspace-recovery-source.js";
+import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, createAutomaticFollowUpPacing, type AutomaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
+import { personInputAwaitsContinuation } from "./person-input-awaiting-continuation.js";
 import { PENDING_CONTINUATION_BOUND_MS } from "../recovery-continuation-pacing.js";
 import { HELD_RECOVERY_WAKE_KEYS, queuedRecoveryRunsOf } from "../recovery-queue-admission.js";
 import { listPersonOriginSourceRunIds } from "../heartbeat/queued-run-line.js";
@@ -77,7 +78,7 @@ export const ASSIGNED_WORK_CONTINUATION_SOURCE = "issue.assigned_work_invariant"
 export const STRANDED_TRANSIENT_CONTINUED_OUTCOME = "stranded_transient_continued";
 /** Repairs per process per minute, so a deploy with many violations does not
  * start hundreds of runs at once. The rest are deferred, newest first. */
-export const ASSIGNED_WORK_REPAIRS_PER_MINUTE = 10;
+export const ASSIGNED_WORK_REPAIRS_PER_MINUTE = AUTOMATIC_FOLLOW_UPS_PER_MINUTE;
 /** Upper bound on tasks one report reads. */
 export const ASSIGNED_WORK_REPORT_LIMIT = 2_000;
 export const UNCHANGED_REFUSAL_MAX_WAIT_MS = 6 * 60 * 60_000;
@@ -106,6 +107,7 @@ type RunRow = Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "agentId
   | "scheduledRetryAt" | "controllerBootId" | "controllerLeaseExpiresAt" | "controllerProcess" | "resultJson"> & { issueId: string };
 
 export type AssignedWorkDeps = {
+  pacing?: AutomaticFollowUpPacing;
   enqueueWakeup: (agentId: string, opts: {
     source: "automation" | "assignment"; triggerDetail: "system"; reason: string;
     payload: Record<string, unknown>; requestedByActorType: "system"; requestedByActorId: null;
@@ -196,7 +198,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   const now = () => deps.now?.() ?? new Date();
   const proveOwner = deps.proveOwner ?? ((stamp: LocalOwnerStamp) => proveOwnerGone(stamp, { ...currentProcessProbe(), readOnly: true }));
   const passLog = createPassLog();
-  const repairTimes: number[] = [];
+  const pacing = deps.pacing ?? createAutomaticFollowUpPacing();
   const reportedStalledRuns = new Set<string>();
   const sweepTreeControl = issueTreeControlService(db);
 
@@ -239,7 +241,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     };
     const agentIds = [...new Set(issueRows.flatMap(issue => issue.assigneeAgentId ? [issue.assigneeAgentId] : []))];
     const blockedRows = issueRows.filter(issue => issue.status === "blocked");
-    const [activeRuns, latestRuns, wakes, chatWakes, nativePending, handoffs, goals, interactions, approvalRows,
+    const [activeRuns, latestRuns, wakes, chatWakes, nativePending, goals, interactions, approvalRows,
       blockerRows, resolvedBlockerRows, childRows, actionMap, agentRows, companyRows, onboardingRows, blockActivity, interruptions,
       savedWorkRows] = await Promise.all([
       database.select({ ...runColumns, createdAt: heartbeatRuns.createdAt, stalledQueued: queuedRunStalledSql(aliasedRun("heartbeat_runs"), at),
@@ -288,9 +290,6 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         or(inArray(nativeRunFinalizations.recoveryState, NATIVE_PENDING_RECOVERY_STATES),
           eq(nativeRunFinalizations.phase, "retryable_failure")),
         sql`coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') <> 'explicit_user_continuation'`)),
-      database.selectDistinct({ issueId: caseHandoffs.issueId }).from(caseHandoffs).where(and(eq(caseHandoffs.companyId, companyId),
-        inArray(caseHandoffs.issueId, ids), eq(caseHandoffs.destinationKind, "agent"),
-        inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch"]))),
       database.select({ taskKey: agentTaskSessions.taskKey, agentId: agentTaskSessions.agentId, goalStatus: agentTaskSessions.goalStatus,
         goalDesiredState: agentTaskSessions.goalDesiredState })
         .from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId), inArray(agentTaskSessions.taskKey, ids),
@@ -321,7 +320,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       agentIds.length ? database.select().from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))) : [],
       database.select({ status: companies.status, pauseReason: companies.pauseReason }).from(companies).where(eq(companies.id, companyId)),
       database.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, ids),
-        onboardingFirstTaskAwaitingUserSql(issues.companyId, issues.id, issues.originKind))),
+        awaitingFirstUserInputSql(issues.companyId, issues.id, issues.originKind))),
       blockedRows.length ? database.execute<{ issueId: string; actorType: string; actorId: string; agentId: string | null; details: unknown }>(sql`
         select requested.id as "issueId", latest.actor_type as "actorType", latest.actor_id as "actorId",
           latest.agent_id as "agentId", latest.details
@@ -359,7 +358,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
       finishedAt: heartbeatRuns.finishedAt, retryOfRunId: heartbeatRuns.retryOfRunId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
       contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson,
-      executionRecovery: sql<StrandedHoldRun["executionRecovery"]>`${heartbeatRuns.resultJson}->'executionRecovery'` })
+      executionRecovery: sql<StrandedHoldRun["executionRecovery"]>`${heartbeatRuns.resultJson}->'executionRecovery'`,
+      providerFailure: sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'`,
+      configurationIncomplete: sql<unknown>`${heartbeatRuns.resultJson}->'configurationIncomplete'` })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, strandedRunIds))) : [])
       .map(({ id, ...run }) => [id, run]));
     const writerPending = (run: { errorCode: string | null; error: string | null } | null | undefined) =>
@@ -428,7 +429,6 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       && (!row.leaseExpiresAt || row.leaseExpiresAt.getTime() < at.getTime() - NATIVE_STALL_MS)
       && row.updatedAt.getTime() < at.getTime() - NATIVE_STALL_MS).map(row => row.runId));
     const nativeIds = new Set(nativePending.filter(row => !stalledRunIds.has(row.runId)).map(row => row.issueId));
-    const handoffIds = new Set(handoffs.map(row => row.issueId));
     const epochMs = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
     const savedWorkByIssue = new Map<string, SavedWorkRecoveryFact>();
     for (const row of savedWorkRows) {
@@ -498,7 +498,6 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         } : null,
         pendingWakes: (wakeCounts.get(issue.id) ?? 0) + (chatWakeIds.has(issue.id) ? 1 : 0),
         nativeRecoveryPending: nativeIds.has(issue.id),
-        pendingHandoff: handoffIds.has(issue.id),
         // Only a goal that is running and still wanted running starts turns by
         // itself; a paused, blocked or stopped goal waits for its person.
         sessionGoal: goal ? (goal.goalStatus === "active" && goal.goalDesiredState !== "paused" ? "active" : "paused") : null,
@@ -672,6 +671,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     return check;
   }
 
+  const personInputWaits = async (issue: IssueRow) => Boolean(issue.assigneeAgentId)
+    && personInputAwaitsContinuation(db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId! });
+
   async function act(issue: IssueRow, facts: AssignedWorkFacts, verdict: AssignedWorkVerdict, at: Date): Promise<AssignedWorkCheck> {
     // A queued saved-work recovery is pending only for its bound: look again
     // when the bound ends, so an overdue recovery is started even if nothing
@@ -691,10 +693,14 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // sweep reports it and repairs only blocks that have no hold at all, so
     if (issue.status === "blocked" && facts.activeRecoveryAction && !facts.activeRecoveryAction.continuedBySweep) {
       const behindRefusedRun = facts.latestRun?.status === "cancelled" && facts.latestRun.errorCode === "execution_reconciliation_required";
-      const deferred = behindRefusedRun ? repairBudgetDeferral(at) : null;
-      if (deferred) return { verdict, outcome: "deferred_rate_limit", retryAt: deferred };
-      const refused = behindRefusedRun ? await continueFromSavedWork(issue, facts, at) : null;
-      if (refused?.kind === "continued") repairTimes.push(at.getTime());
+      const pace = behindRefusedRun && !await personInputWaits(issue) ? pacing.reserve(at) : null;
+      if (pace?.heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: pace.heldUntil };
+      let refused: Awaited<ReturnType<typeof continueFromSavedWork>> = null;
+      try {
+        if (behindRefusedRun) refused = await continueFromSavedWork(issue, facts, at);
+      } finally {
+        if (refused?.kind !== "continued") pace?.release();
+      }
       if (refused?.kind === "continued" || refused?.kind === "already_continued") return { verdict, outcome: "repaired", retryAt: null };
       if (refused?.kind === "backoff" || refused?.kind === "exact_recovery_pending")
         return { verdict, outcome: refused.kind === "backoff" ? "deferred_cap" : "waiting_on_recovery", retryAt: refused.retryAt };
@@ -735,15 +741,19 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       ...(refusals.count ? { message: CONTINUATION_REFUSED_AGAIN_MESSAGE } : {}) };
     // A small process-wide budget keeps a post-deploy backlog from starting
     // hundreds of runs at once. Deferred tasks come back on their deadline.
-    const budgetDeferral = repairBudgetDeferral(at);
-    if (budgetDeferral) return { verdict, outcome: "deferred_rate_limit", retryAt: budgetDeferral };
-    const heldUntil = facts.latestRun
-      ? await automaticRunCreationHeldUntil(db, issue.companyId, { issueId: issue.id, sourceRunId: facts.latestRun.id }) : null;
-    if (heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: heldUntil };
-    const claimed = await claimContinuation(issue, at);
+    const pace = await personInputWaits(issue) ? null : pacing.reserve(at);
+    if (pace?.heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: pace.heldUntil };
+    let claimed: Awaited<ReturnType<typeof claimContinuation>> | null = null;
+    try {
+      const heldUntil = facts.latestRun
+        ? await automaticRunCreationHeldUntil(db, issue.companyId, { issueId: issue.id, sourceRunId: facts.latestRun.id }) : null;
+      if (heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: heldUntil };
+      claimed = await claimContinuation(issue, at);
+    } finally {
+      if (claimed?.kind !== "claimed") pace?.release();
+    }
     if (claimed.kind !== "claimed") return { verdict, outcome: claimed.kind === "capped" ? "deferred_cap" : claimed.kind === "changed" ? "changed" : "deferred_rate_limit",
       retryAt: claimed.kind === "changed" ? null : claimed.retryAt };
-    repairTimes.push(at.getTime());
     if (claimed.reason === "queued_run_stalled") return replaceStalledRun(issue, claimed, claimed.verdict.runId!, refusal, refusals.count, at);
     // A block that interrupted a review goes back to review; the review's own
     // recovery wakes its participant. No agent work starts from here.
@@ -822,13 +832,6 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       if (lastAt === null && Number.isFinite(refusedAt)) lastAt = refusedAt;
     }
     return { count, lastAt };
-  }
-
-  function repairBudgetDeferral(at: Date): Date | null {
-    const minuteAgo = at.getTime() - 60_000;
-    while (repairTimes.length && repairTimes[0] <= minuteAgo) repairTimes.shift();
-    return repairTimes.length >= ASSIGNED_WORK_REPAIRS_PER_MINUTE
-      ? new Date(repairTimes[0] + 60_000 + Math.floor(Math.random() * 5_000)) : null;
   }
 
   function reportStalledRun(issue: IssueRow, runId: string, stall: NonNullable<AssignedWorkFacts["activeRuns"][number]["queuedStall"]> | null, at: Date) {

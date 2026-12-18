@@ -4,6 +4,7 @@ import { KIMI_DISTRIBUTION_CLOSURE_SHA256 } from "../drivers/acpx/kimi-closure-p
 import { ANTIGRAVITY_DISTRIBUTION_PINS } from "../drivers/acpx/generated-profiles.js";
 import { canonicalNativeRuntimeContextDigest } from "../contracts/runtime-context.js";
 import { acpxProfileActivity } from "../drivers/acpx/profile-activity.js";
+import { createCursorTaskSubagentTracker, cursorDelegationId } from "../drivers/acpx/cursor-extensions.js";
 import { redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
 import { appendSemanticToolReceipt, readNativeSemanticReceipt, semanticInputSha256 } from "../drivers/semantic-tool-receipt.js";
 import { startRunnerToolBridge, type RunnerToolCall } from "../drivers/runner-tool-bridge.js";
@@ -239,6 +240,52 @@ describe("qualified ACPX runtime sidecar", () => {
     expect(emitted).toEqual([]);
   });
 
+  it("emits only runtime.rich_event for tracked Cursor task calls in the sidecar without duplicate runtime.event", () => {
+    const source = readFileSync(new URL("./acpx-runtime-sidecar.ts", import.meta.url), "utf8");
+    const start = source.indexOf("function createRuntimeEventStep(");
+    const end = source.indexOf("/** Turns whose native plan approval", start);
+    expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
+    const emitted: Array<{ kind: string; event: Record<string, unknown>; turnId: string }> = [];
+    const buildStep = new Function(
+      "initializedAgent", "openParams", "acpxProfileActivity", "createAcpxToolEventNormalizer",
+      "createCursorTaskSubagentTracker", "claudeHookCanonicalEvent", "validateAcpxRichEvent",
+      "sanitizeRuntimeEvent", "withSidecarToolDetail", "boundRuntimeEventForNormalization",
+      "toolUseAdmission", "emit",
+      `${stripTypeScriptTypes(source.slice(start, end))}; return createRuntimeEventStep;`,
+    );
+    const createStep = buildStep(
+      "cursor", { agent: "cursor" }, acpxProfileActivity, () => (e: unknown) => e,
+      createCursorTaskSubagentTracker, () => null, validateAcpxRichEvent,
+      (e: unknown) => e, (e: unknown) => e, (e: unknown) => e,
+      null,
+      (kind: string, event: Record<string, unknown>, turnId: string) => emitted.push({ kind, event, turnId }),
+    );
+    const step = createStep("turn-1");
+    const toolCallId = "0_tool_57cf4165-6295-4ada-b751-5588de3fb";
+    step.accept({
+      type: "tool_call", tag: "tool_call", toolCallId,
+      title: "Task: Read alpha.txt", status: "pending",
+      rawInput: { _toolName: "task", description: "Read alpha.txt", prompt: "Read alpha.txt" },
+    });
+    step.accept({ type: "tool_call", tag: "tool_call_update", toolCallId, status: "in_progress" });
+    step.accept({
+      type: "tool_call", tag: "tool_call_update", toolCallId, status: "completed",
+      rawOutput: { durationMs: 31898, isBackground: false },
+    });
+    step.accept({
+      type: "tool_call", tag: "tool_call", toolCallId: "read-1",
+      title: "Read alpha.txt", status: "pending",
+      rawInput: { _toolName: "read_file", path: "alpha.txt" },
+    });
+    expect(emitted.map((entry) => [entry.kind, entry.event.eventType ?? entry.event.toolCallId])).toEqual([
+      ["runtime.rich_event", "delegation.started"],
+      ["runtime.rich_event", "delegation.updated"],
+      ["runtime.rich_event", "delegation.completed"],
+      ["runtime.event", "read-1"],
+    ]);
+    expect(emitted[0]!.event.itemId).toBe(cursorDelegationId(toolCallId));
+  });
+
   it.each(["projection", "validation", "emission"])("preserves standard usage when optional Cursor notice %s fails", async failure => {
     const source = readFileSync(new URL("./acpx-runtime-sidecar.ts", import.meta.url), "utf8");
     const start = source.indexOf("    try {\n      const usageAfter = await readSidecarHostStatusWithin(activeHost);");
@@ -409,17 +456,17 @@ describe("qualified ACPX runtime sidecar", () => {
     const create = new Function("params", "activeCopilotEvidence", "waitForTool", "diagnostic", "RUNNER_TOOL_BRIDGE_DIAGNOSTIC_CODE", "CLAUDE_TOOL_USE_META_KEY",
       `return ({ ${source.slice(start, end)} }).semanticTools;`);
     const handler = vi.fn(async () => ({ ok: true }));
-    const bridge = await startRunnerToolBridge(create({ agent: "claude", tools: [{ name: "update_case", inputSchema: {
+    const bridge = await startRunnerToolBridge(create({ agent: "claude", tools: [{ name: "update_task", inputSchema: {
       type: "object", required: ["patch"], properties: { patch: { type: "object" } } } }] }, undefined, handler,
       (code: string, message: string) => diagnostics.push([code, message]), "runner_tool_bridge_diagnostic", CLAUDE_TOOL_USE_META_KEY));
     try {
       const body = await fetch(bridge.url, { method: "POST", headers: { Authorization: `Bearer ${bridge.secret}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "update_case", arguments: { patch: '{"status":"done"}' } } }) }).then(response => response.json() as Promise<{ result: { isError?: boolean } }>);
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "update_task", arguments: { patch: '{"status":"done"}' } } }) }).then(response => response.json() as Promise<{ result: { isError?: boolean } }>);
       expect(body.result.isError).not.toBe(true);
       expect(handler).toHaveBeenCalledOnce();
       expect(diagnostics).toHaveLength(1);
       expect(diagnostics[0]![0]).toBe("runner_tool_bridge_diagnostic");
-      expect(JSON.parse(diagnostics[0]![1])).toMatchObject({ schema: "paperclip.runner.tool-input-coerced/v1", tool: "update_case", paths: ["/patch"] });
+      expect(JSON.parse(diagnostics[0]![1])).toMatchObject({ schema: "paperclip.runner.tool-input-coerced/v1", tool: "update_task", paths: ["/patch"] });
     } finally { await bridge.close(); }
   });
 

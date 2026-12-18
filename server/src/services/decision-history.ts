@@ -9,10 +9,17 @@ import { readAttentionHandledDetails } from "./attention-receipts.js";
 import { createAttentionHistoryTiming, type AttentionHistoryTiming } from "./attention-read-timing.js";
 import { humanCreatedIssueCondition } from "./issue-participation.js";
 
+type HistoryIssueScope = {
+  issueIds: string[];
+  since?: string;
+};
+
 type HistoryOptions = DecisionHistoryQuery & {
   actor: AuthorizationActor;
   userId: string;
   issueIds?: string[];
+  issueScopes?: HistoryIssueScope[];
+  precomputedReadCondition?: SQL<boolean>;
   timing?: AttentionHistoryTiming;
 };
 type Cursor = { at: string; id: string; sort: "newest" | "oldest" };
@@ -106,7 +113,12 @@ export function interactionHistoryAction(row: { kind: string; status: string; re
   if (row.status === "accepted") return { outcome: "approved", detail: null };
   if (row.status === "rejected") return { outcome: "changes_requested", detail: null };
   if (row.status === "answered") {
-    return { outcome: "answered", detail: row.kind === "request_item_verdicts" ? itemVerdictsHistoryLabel(row.result) : null };
+    const detail = row.kind === "request_item_verdicts"
+      ? itemVerdictsHistoryLabel(row.result)
+      : row.kind === "request_decision_view"
+        ? (typeof readRecordValue(row.result, "summary") === "string" ? (readRecordValue(row.result, "summary") as string) : null)
+        : null;
+    return { outcome: "answered", detail };
   }
   return null;
 }
@@ -124,6 +136,7 @@ export function interactionHistoryLabel(row: { kind: string; status: string; res
   const outcome = typeof resultOutcome === "string" ? resultOutcome : row.status;
   const key = outcome === "withdrawn" && row.resolvedByUserId ? "withdrawn_by_user" : outcome;
   return (row.kind === "request_item_verdicts" ? itemVerdictsHistoryLabel(row.result) : null)
+    ?? (row.kind === "request_decision_view" && typeof readRecordValue(row.result, "summary") === "string" ? (readRecordValue(row.result, "summary") as string) : null)
     ?? HISTORY_OUTCOME_LABELS[key] ?? HISTORY_OUTCOME_LABELS[row.status] ?? "Decision recorded";
 }
 
@@ -421,6 +434,14 @@ async function handledForBySource(db: Db, companyId: string, items: Array<Pick<D
 export function decisionHistoryService(db: Db) {
   return { async list(companyId: string, options: HistoryOptions): Promise<DecisionHistoryPage> {
     if (options.issueIds?.length === 0) return { items: [], nextCursor: null };
+    const activeScopes = options.issueScopes
+      ?.filter((scope) => scope.issueIds.length > 0)
+      .map((scope) => {
+        const scopeSince = scope.since ? new Date(scope.since) : null;
+        if (scopeSince && !Number.isFinite(scopeSince.getTime())) throw badRequest("Invalid decision history date");
+        return { issueIds: scope.issueIds, since: scopeSince };
+      });
+    if (options.issueScopes && activeScopes!.length === 0) return { items: [], nextCursor: null };
     const limit = Math.max(1, Math.min(options.limit ?? 40, 100));
     const sort = options.sort ?? "newest";
     const cursor = decodeDecisionHistoryCursor(options.cursor, sort);
@@ -456,48 +477,67 @@ export function decisionHistoryService(db: Db) {
         // instigator traversal is unnecessary when `handledForMe` is set.
         const needsInstigated = mine && !handledForMe;
 
-        const [bootstrap, scopeInputs] = await Promise.all([
+        const emptyReceipts: UserReceiptSources = { overflowed: false, interactionIds: [], decisionIds: [], approvalIds: [] };
+        const emptyInstigated: InstigatedIssueSources = { overflowed: false, issueIds: [] };
+        const loadBootstrap = (readablePromise: Promise<SQL<boolean>>) =>
           timing.time("bootstrap", async () => {
-            const [readable, companyRows, approvalReadable] = await Promise.all([
-              issueReadSqlCondition(db, options.actor),
+            const [loadedReadable, companyRows, loadedApprovalReadable] = await Promise.all([
+              readablePromise,
               db.select({
                 prefix: companies.issuePrefix,
                 budgetOwnerUserId: companies.budgetOwnerUserId,
               }).from(companies).where(eq(companies.id, companyId)),
               approvalImpossible ? Promise.resolve(null) : approvalReadSqlCondition(db, options.actor),
             ]);
-            return { readable, company: companyRows[0] ?? null, approvalReadable };
-          }),
-          needsReceipts || needsInstigated
-            ? timing.time("scope_inputs", async (setScopeAttrs) => {
-                const [receipts, instigated] = await Promise.all([
-                  needsReceipts
-                    ? loadUserReceiptSources(db, companyId, userId, handledForMe ? "handled_for_me" : "handled_by_or_for_me")
-                    : Promise.resolve<UserReceiptSources>({ overflowed: false, interactionIds: [], decisionIds: [], approvalIds: [] }),
-                  needsInstigated
-                    ? loadInstigatedIssueIds(db, companyId, userId)
-                    : Promise.resolve<InstigatedIssueSources>({ overflowed: false, issueIds: [] }),
-                ]);
-                setScopeAttrs({
-                  "attention.history.receipt_source_count":
-                    receipts.interactionIds.length + receipts.decisionIds.length + receipts.approvalIds.length,
-                  "attention.history.instigated_issue_count": instigated.issueIds.length,
-                });
-                return { receipts, instigated };
-              })
-            : Promise.resolve({
-                receipts: { overflowed: false, interactionIds: [], decisionIds: [], approvalIds: [] } as UserReceiptSources,
-                instigated: { overflowed: false, issueIds: [] } as InstigatedIssueSources,
-              }),
-        ]);
+            return { readable: loadedReadable, company: companyRows[0] ?? null, approvalReadable: loadedApprovalReadable };
+          });
 
-        const { readable, company, approvalReadable } = bootstrap;
-        if (!company) {
-          setRootAttrs({ "attention.history.item_count": 0 });
-          return { items: [], nextCursor: null };
+        const canOverlapBootstrap = Boolean(options.precomputedReadCondition) && !needsReceipts && !needsInstigated;
+        let readable: SQL<boolean>;
+        let company: { prefix: string; budgetOwnerUserId: string | null } | null = null;
+        let approvalReadable: SQL | null = null;
+        let receipts: UserReceiptSources = emptyReceipts;
+        let instigated: InstigatedIssueSources = emptyInstigated;
+
+        if (canOverlapBootstrap) {
+          readable = options.precomputedReadCondition!;
+        } else {
+          const [bootstrap, scopeInputs] = await Promise.all([
+            loadBootstrap(
+              options.precomputedReadCondition
+                ? Promise.resolve(options.precomputedReadCondition)
+                : issueReadSqlCondition(db, options.actor),
+            ),
+            needsReceipts || needsInstigated
+              ? timing.time("scope_inputs", async (setScopeAttrs) => {
+                  const [loadedReceipts, loadedInstigated] = await Promise.all([
+                    needsReceipts
+                      ? loadUserReceiptSources(db, companyId, userId, handledForMe ? "handled_for_me" : "handled_by_or_for_me")
+                      : Promise.resolve(emptyReceipts),
+                    needsInstigated
+                      ? loadInstigatedIssueIds(db, companyId, userId)
+                      : Promise.resolve(emptyInstigated),
+                  ]);
+                  setScopeAttrs({
+                    "attention.history.receipt_source_count":
+                      loadedReceipts.interactionIds.length + loadedReceipts.decisionIds.length + loadedReceipts.approvalIds.length,
+                    "attention.history.instigated_issue_count": loadedInstigated.issueIds.length,
+                  });
+                  return { receipts: loadedReceipts, instigated: loadedInstigated };
+                })
+              : Promise.resolve({ receipts: emptyReceipts, instigated: emptyInstigated }),
+          ]);
+          readable = bootstrap.readable;
+          company = bootstrap.company;
+          approvalReadable = bootstrap.approvalReadable;
+          if (!company) {
+            setRootAttrs({ "attention.history.item_count": 0 });
+            return { items: [], nextCursor: null };
+          }
+          receipts = scopeInputs.receipts;
+          instigated = scopeInputs.instigated;
         }
-        const { receipts, instigated } = scopeInputs;
-        const isBudgetOwner = company.budgetOwnerUserId === userId;
+        const isBudgetOwner = company?.budgetOwnerUserId === userId;
 
         // Cursor timestamps use the JSON/Date millisecond precision. Normalize SQL
         // ordering to that same precision in UTC (`date_trunc(text, timestamptz, text)`
@@ -584,6 +624,22 @@ export function decisionHistoryService(db: Db) {
         ) : undefined;
 
         const searchPattern = options.search ? `%${options.search.replace(/[\\%_]/g, "\\$&")}%` : null;
+        const buildScopeCondition = (truncatedTime: SQL) =>
+          activeScopes
+            ? activeScopes.length === 1
+              ? and(
+                  uuidAnySql(issues.id, activeScopes[0]!.issueIds),
+                  activeScopes[0]!.since ? sql`${truncatedTime} >= ${activeScopes[0]!.since.toISOString()}::timestamptz` : undefined,
+                )
+              : or(
+                  ...activeScopes.map((scope) =>
+                    and(
+                      uuidAnySql(issues.id, scope.issueIds),
+                      scope.since ? sql`${truncatedTime} >= ${scope.since.toISOString()}::timestamptz` : undefined,
+                    ),
+                  ),
+                )
+            : undefined;
         const sharedConditions = (
           truncatedTime: SQL,
           key: SQL,
@@ -591,6 +647,7 @@ export function decisionHistoryService(db: Db) {
           batchCursor: Cursor | null,
         ) => [
           options.issueIds ? inArray(issues.id, options.issueIds) : undefined,
+          buildScopeCondition(truncatedTime),
           options.projectId ? eq(issues.projectId, options.projectId) : undefined,
           searchPattern ? or(ilike(title, searchPattern), ilike(issues.identifier, searchPattern), ilike(issues.title, searchPattern)) : undefined,
           // `since` has millisecond precision and matches the indexed UTC-truncated timestamp expression.
@@ -615,85 +672,107 @@ export function decisionHistoryService(db: Db) {
         // decisions run first so their `(limit + 1)` timestamp establishes an
         // exact SQL cutoff that prunes historical approvals before
         // `approvalReadSqlCondition` runs.
-        const [interactionRows, decisionRows] = await Promise.all([
-          skipInteractions
-            ? Promise.resolve([])
-            : timing.time("interactions", () =>
-                db.select({
-                  sourceId: issueThreadInteractions.id,
-                  issueId: issues.id,
-                  issueIdentifier: issues.identifier,
-                  issueTitle: issues.title,
-                  agentId: agents.id,
-                  agentName: agents.name,
-                  projectId: projects.id,
-                  projectName: projects.name,
-                  title: issueThreadInteractions.title,
-                  outcome: issueThreadInteractions.status,
-                  resolvedAt: interactionTime,
-                  resolvedByUserId: issueThreadInteractions.resolvedByUserId,
-                  resolvedByAgentId: issueThreadInteractions.resolvedByAgentId,
-                  kind: issueThreadInteractions.kind,
-                  payload: issueThreadInteractions.payload,
-                  result: issueThreadInteractions.result,
-                })
-                  .from(issueThreadInteractions)
-                  .innerJoin(issues, and(eq(issues.id, issueThreadInteractions.issueId), eq(issues.companyId, companyId)))
-                  .leftJoin(agents, and(eq(agents.id, issueThreadInteractions.createdByAgentId), eq(agents.companyId, companyId)))
-                  .leftJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, companyId)))
-                  .where(and(
-                    eq(issueThreadInteractions.companyId, companyId),
-                    readable,
-                    isNotNull(issueThreadInteractions.resolvedAt),
-                    sql`${issueThreadInteractions.status} <> 'pending'`,
-                    interactionOutcome,
-                    interactionScope,
-                    handledForMe ? interactionReceiptFilter : undefined,
-                    options.agentId ? eq(issueThreadInteractions.createdByAgentId, options.agentId) : undefined,
-                    ...sharedConditions(interactionTime, interactionKey, issueThreadInteractions.title, cursor),
-                  ))
-                  .orderBy(order(interactionTime), order(issueThreadInteractions.id))
-                  .limit(limit + 1),
-              ),
-          skipDecisions
-            ? Promise.resolve([])
-            : timing.time("decisions", () =>
-                db.select({
-                  sourceId: decisions.id,
-                  issueId: issues.id,
-                  issueIdentifier: issues.identifier,
-                  issueTitle: issues.title,
-                  agentId: agents.id,
-                  agentName: agents.name,
-                  projectId: projects.id,
-                  projectName: projects.name,
-                  title: decisions.title,
-                  outcome: decisions.status,
-                  resolvedAt: decisionTime,
-                  resolvedByUserId: decisions.decidedByUserId,
-                  chosenOptionId: decisions.chosenOptionId,
-                  options: decisions.options,
-                  metadata: decisions.metadata,
-                })
-                  .from(decisions)
-                  .innerJoin(issues, and(eq(issues.id, decisions.originIssueId), eq(issues.companyId, companyId)))
-                  .leftJoin(agents, and(eq(agents.id, decisions.originAgentId), eq(agents.companyId, companyId)))
-                  .leftJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, companyId)))
-                  .where(and(
-                    eq(decisions.companyId, companyId),
-                    readable,
-                    notInArray(decisions.status, ["open"]),
-                    sql`not exists (select 1 from ${decisionTargetIssues} where ${decisionTargetIssues.decisionId} = ${decisions.id} and (${decisionTargetIssues.companyId} <> ${companyId} or not exists (select 1 from ${issues} where ${issues.companyId} = ${companyId} and ${issues.id} = ${decisionTargetIssues.issueId} and ${readable})))`,
-                    decisionOutcome,
-                    decisionScope,
-                    handledForMe ? decisionReceiptFilter : undefined,
-                    options.agentId ? eq(decisions.originAgentId, options.agentId) : undefined,
-                    ...sharedConditions(decisionTime, decisionKey, decisions.title, cursor),
-                  ))
-                  .orderBy(order(decisionTime), order(decisionKey))
-                  .limit(limit + 1),
-              ),
-        ]);
+        const interactionsPromise = skipInteractions
+          ? Promise.resolve([])
+          : timing.time("interactions", () =>
+              db.select({
+                sourceId: issueThreadInteractions.id,
+                issueId: issues.id,
+                issueIdentifier: issues.identifier,
+                issueTitle: issues.title,
+                agentId: agents.id,
+                agentName: agents.name,
+                projectId: projects.id,
+                projectName: projects.name,
+                title: issueThreadInteractions.title,
+                outcome: issueThreadInteractions.status,
+                resolvedAt: interactionTime,
+                resolvedByUserId: issueThreadInteractions.resolvedByUserId,
+                resolvedByAgentId: issueThreadInteractions.resolvedByAgentId,
+                kind: issueThreadInteractions.kind,
+                payload: issueThreadInteractions.payload,
+                result: issueThreadInteractions.result,
+              })
+                .from(issueThreadInteractions)
+                .innerJoin(issues, and(eq(issues.id, issueThreadInteractions.issueId), eq(issues.companyId, companyId)))
+                .leftJoin(agents, and(eq(agents.id, issueThreadInteractions.createdByAgentId), eq(agents.companyId, companyId)))
+                .leftJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, companyId)))
+                .where(and(
+                  eq(issueThreadInteractions.companyId, companyId),
+                  readable,
+                  isNotNull(issueThreadInteractions.resolvedAt),
+                  sql`${issueThreadInteractions.status} <> 'pending'`,
+                  interactionOutcome,
+                  interactionScope,
+                  handledForMe ? interactionReceiptFilter : undefined,
+                  options.agentId ? eq(issueThreadInteractions.createdByAgentId, options.agentId) : undefined,
+                  ...sharedConditions(interactionTime, interactionKey, issueThreadInteractions.title, cursor),
+                ))
+                .orderBy(order(interactionTime), order(issueThreadInteractions.id))
+                .limit(limit + 1),
+            );
+        const decisionsPromise = skipDecisions
+          ? Promise.resolve([])
+          : timing.time("decisions", () =>
+              db.select({
+                sourceId: decisions.id,
+                issueId: issues.id,
+                issueIdentifier: issues.identifier,
+                issueTitle: issues.title,
+                agentId: agents.id,
+                agentName: agents.name,
+                projectId: projects.id,
+                projectName: projects.name,
+                title: decisions.title,
+                outcome: decisions.status,
+                resolvedAt: decisionTime,
+                resolvedByUserId: decisions.decidedByUserId,
+                chosenOptionId: decisions.chosenOptionId,
+                options: decisions.options,
+                metadata: decisions.metadata,
+              })
+                .from(decisions)
+                .innerJoin(issues, and(eq(issues.id, decisions.originIssueId), eq(issues.companyId, companyId)))
+                .leftJoin(agents, and(eq(agents.id, decisions.originAgentId), eq(agents.companyId, companyId)))
+                .leftJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, companyId)))
+                .where(and(
+                  eq(decisions.companyId, companyId),
+                  readable,
+                  notInArray(decisions.status, ["open"]),
+                  sql`not exists (select 1 from ${decisionTargetIssues} where ${decisionTargetIssues.decisionId} = ${decisions.id} and (${decisionTargetIssues.companyId} <> ${companyId} or not exists (select 1 from ${issues} where ${issues.companyId} = ${companyId} and ${issues.id} = ${decisionTargetIssues.issueId} and ${readable})))`,
+                  decisionOutcome,
+                  decisionScope,
+                  handledForMe ? decisionReceiptFilter : undefined,
+                  options.agentId ? eq(decisions.originAgentId, options.agentId) : undefined,
+                  ...sharedConditions(decisionTime, decisionKey, decisions.title, cursor),
+                ))
+                .orderBy(order(decisionTime), order(decisionKey))
+                .limit(limit + 1),
+            );
+
+        let interactionRows: Awaited<typeof interactionsPromise>;
+        let decisionRows: Awaited<typeof decisionsPromise>;
+        if (canOverlapBootstrap) {
+          const [bootstrapResult, interactionsResult, decisionsResult] = await Promise.allSettled([
+            loadBootstrap(Promise.resolve(readable)),
+            interactionsPromise,
+            decisionsPromise,
+          ]);
+          if (bootstrapResult.status === "rejected") throw bootstrapResult.reason;
+          if (interactionsResult.status === "rejected") throw interactionsResult.reason;
+          if (decisionsResult.status === "rejected") throw decisionsResult.reason;
+          company = bootstrapResult.value.company;
+          approvalReadable = bootstrapResult.value.approvalReadable;
+          interactionRows = interactionsResult.value;
+          decisionRows = decisionsResult.value;
+        } else {
+          [interactionRows, decisionRows] = await Promise.all([interactionsPromise, decisionsPromise]);
+        }
+        if (!company) {
+          setRootAttrs({ "attention.history.item_count": 0 });
+          return { items: [], nextCursor: null };
+        }
+        const resolvedCompany = company;
 
         const approvalCutoffMs = skipApprovals
           ? null
@@ -753,7 +832,7 @@ export function decisionHistoryService(db: Db) {
             action: interactionHistoryAction({ kind, status: row.outcome, result, resolvedByUserId: row.resolvedByUserId }),
             resultOutcome: interactionHistoryResultOutcome(result),
             reason: interactionHistoryReason(result), target,
-            href: decisionHistoryHref(company.prefix, row.issueIdentifier ?? row.issueId, "issue_thread_interaction", row.sourceId, target) };
+            href: decisionHistoryHref(resolvedCompany.prefix, row.issueIdentifier ?? row.issueId, "issue_thread_interaction", row.sourceId, target) };
         });
         const decisionItems: DecisionHistoryItem[] = decisionRows.map(({ chosenOptionId, options: choices, metadata, ...row }) => {
           const chosenLabel = choices.find((choice) => choice.id === chosenOptionId)?.label ?? null;
@@ -765,7 +844,7 @@ export function decisionHistoryService(db: Db) {
             action: decisionHistoryAction({ status: row.outcome, resolvedByUserId: row.resolvedByUserId, chosenLabel }),
             resultOutcome: row.outcome === "cancelled" && row.resolvedByUserId ? "withdrawn" : null,
             reason: interactionHistoryReason({ reason: metadata.cancelReason }),
-            href: decisionHistoryHref(company.prefix, row.issueIdentifier ?? row.issueId, "decision", row.sourceId, null),
+            href: decisionHistoryHref(resolvedCompany.prefix, row.issueIdentifier ?? row.issueId, "decision", row.sourceId, null),
           };
         });
         const approvalItems: DecisionHistoryItem[] = approvalRows.map(({ type, payload, decisionNote, ...row }) => {
@@ -779,7 +858,7 @@ export function decisionHistoryService(db: Db) {
             // The decision note is the withdraw reason only for a cancel.
             reason: row.outcome === "cancelled" ? interactionHistoryReason({ reason: decisionNote }) : null,
             // An approval's own page lists its linked tasks and the full decision.
-            href: `/${encodeURIComponent(company.prefix)}/approvals/${encodeURIComponent(row.sourceId)}`,
+            href: `/${encodeURIComponent(resolvedCompany.prefix)}/approvals/${encodeURIComponent(row.sourceId)}`,
           };
         });
         const page = pageDecisionHistory([...interactionItems, ...decisionItems, ...approvalItems], limit, sort);

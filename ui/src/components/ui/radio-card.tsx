@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import * as React from "react";
 import { Check } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -47,10 +48,10 @@ export function RadioCard({
       data-state={selected ? "checked" : "unchecked"}
       className={cn(
         "group relative flex w-full flex-col items-start gap-1 rounded-md border px-4 py-3 text-left transition-colors",
-        "motion-safe:transition-(--tp-border-color-background-color) motion-safe:duration-150",
+        `motion-safe:transition-(--tp-border-color-background-color) ${uiStyle("motion-safe:duration-150", "motion-safe:duration-(--motion-duration-fast)")}`,
         selected
-          ? "border-primary bg-primary/5 ring-1 ring-primary"
-          : "border-border hover:border-border hover:bg-accent/40",
+          ? uiStyle("border-primary bg-primary/5 ring-1 ring-primary", "border-input bg-selected ring-1 ring-input")
+          : uiStyle("border-border hover:border-border hover:bg-accent/40", "border-input hover:bg-muted"),
         "disabled:cursor-not-allowed disabled:opacity-60",
         className,
       )}
@@ -70,7 +71,7 @@ export function RadioCard({
           ) : null}
           <span>{title}</span>
         </span>
-        {selected ? <Check className="h-4 w-4 shrink-0 text-primary" /> : null}
+        {selected ? <Check className={uiStyle("h-4 w-4 shrink-0 text-primary", "h-4 w-4 shrink-0 text-interactive")} /> : null}
       </div>
       {description ? (
         <span className="text-xs text-muted-foreground">{description}</span>

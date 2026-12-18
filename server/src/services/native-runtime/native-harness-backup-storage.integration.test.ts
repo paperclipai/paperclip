@@ -548,6 +548,23 @@ describeEmbeddedPostgres("durable native provider backups", () => {
       .toEqual({ retained: "original checkpoint" });
     expect(await f.db.select().from(nativeProviderArtifactReferences).where(eq(nativeProviderArtifactReferences.runId, f.runId))).toHaveLength(1);
   });
+  it.each(["missing", "damaged"] as const)("replaces a local backup with a %s file only after the stored copy is complete", async fault => {
+    const f = await fixture(), request = { ...f, backupRoot: join(f.home, "failover-backups") };
+    await persistNativeHarnessBackup(f);
+    const state = join(f.root, "runner", "runner-state.json"), saved = await readFile(state, "utf8");
+    if (fault === "missing") await fs.rm(state); else await writeFile(state, "damaged");
+    const local = () => readFile(state, "utf8").catch(() => "missing");
+    expect(await restoreDurableNativeHarnessBackup(request)).toBe(true);
+    expect(await local()).toBe(fault);
+    const get = vi.spyOn(f.storage, "getObject").mockRejectedValue(new Error("storage unavailable"));
+    await expect(restoreDurableNativeHarnessBackup({ ...request, replaceLocal: true })).rejects.toThrow("storage unavailable");
+    expect(await local()).toBe(fault);
+    expect(await readFile(join(f.root, "manifest.json"), "utf8")).toContain("native-harness-backup");
+    get.mockRestore();
+    expect(await restoreDurableNativeHarnessBackup({ ...request, replaceLocal: true })).toBe(true);
+    expect(await local()).toBe(saved);
+  });
+
   it("keeps the last published backup when object storage fails", async () => {
     const f = await fixture(); await persistNativeHarnessBackup(f);
     const [before] = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
