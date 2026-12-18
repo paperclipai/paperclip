@@ -2140,7 +2140,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       invocationSource: "assignment", status: "succeeded", startedAt: new Date(),
       finishedAt: new Date(), contextSnapshot: { issueId } });
     await db.insert(issues).values({ id: issueId, companyId, title: "Plan accepted handoff",
-      status: "todo", priority: "medium", assigneeAgentId: agentId, startedAt: new Date() });
+      status: "todo", priority: "medium", assigneeAgentId: agentId });
     await db.insert(issueThreadInteractions).values({
       id: interactionId, companyId, issueId, kind: "request_confirmation", status: "accepted",
       continuationPolicy: "wake_assignee", payload: { version: 1, prompt: "Approve the plan?" },

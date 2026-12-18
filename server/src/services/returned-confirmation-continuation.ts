@@ -9,9 +9,9 @@ import { isUuidLike } from "@paperclipai/shared";
  *
  * Reads only server-owned rows: the interaction must be a confirmation on
  * this task that a run asked (sourceRunId) and the creating agent asked for
- * (createdByAgentId), and the task must be assigned back to that agent after
- * having started. A confirmation that no run asked keeps the stricter rule:
- * a stray card must not start a task that never ran.
+ * (createdByAgentId), and the task must be assigned back to that agent. A
+ * confirmation that no run asked keeps the stricter rule: a stray card must
+ * not start a task that never ran.
  */
 export async function isReturnedConfirmationContinuation(
   db: Db,
@@ -36,7 +36,6 @@ export async function isReturnedConfirmationContinuation(
       isNotNull(issueThreadInteractions.sourceRunId),
       eq(issues.assigneeAgentId, issueThreadInteractions.createdByAgentId),
       eq(issues.status, "todo"),
-      isNotNull(issues.startedAt),
     ))
     .limit(1);
   return rows.length > 0;
