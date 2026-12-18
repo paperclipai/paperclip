@@ -324,9 +324,66 @@ test("listAttemptJobs enforces total_count consistency, steps down on 502/504, a
     attempt: 3,
     requireTotal: true,
     perPages: [5],
+    sleep: async () => {},
     api: async (path) => {
       const page = Number(new URL(`https://api.github.com${path}`).searchParams.get("page"));
       return { total_count: page === 1 ? 8 : 9, jobs: allJobs.slice((page - 1) * 5, page * 5) };
     },
   }), /Job listing is incomplete/);
+});
+
+test("listAttemptJobs retries transient total_count / jobs.length snapshot skew with cache bypass", async () => {
+  const { listAttemptJobs } = await import("./github-actions-reader.mjs");
+  const allJobs = Array.from({ length: 8 }, (_, idx) => ({ id: idx + 1 }));
+  let attemptCount = 0;
+  const sleeps = [];
+  const bypassFlags = [];
+  const jobs = await listAttemptJobs({
+    repository: "paperclipai/paperclip",
+    runId: 42,
+    attempt: 1,
+    requireTotal: true,
+    sleep: async (ms) => { sleeps.push(ms); },
+    api: async (_path, options) => {
+      attemptCount += 1;
+      bypassFlags.push(Boolean(options?.bypassCache));
+      if (attemptCount === 1) {
+        // Reproduces GitHub Actions job materialization skew on page 1:
+        // total_count reflects newly created jobs before jobs[] catches up.
+        return { total_count: 8, jobs: allJobs.slice(0, 6) };
+      }
+      return { total_count: 8, jobs: allJobs };
+    },
+  });
+  assert.equal(jobs.length, 8);
+  assert.equal(attemptCount, 2);
+  assert.equal(sleeps.length, 1);
+  assert.deepEqual(bypassFlags, [false, true]);
+});
+
+test("createActionsReader bypasses If-None-Match when bypassCache is requested", async () => {
+  const seen = [];
+  let version = 1;
+  const api = createActionsReader({
+    token: "app-read-token",
+    fetchImpl: async (_url, init) => {
+      seen.push(init.headers["If-None-Match"] ?? null);
+      if (init.headers["If-None-Match"] === '"v1"') {
+        return new Response(null, { status: 304 });
+      }
+      version += 1;
+      const etag = `"v${version - 1}"`;
+      return new Response(JSON.stringify({ total_count: version, jobs: Array.from({ length: version }, (_, i) => ({ id: i })) }), {
+        status: 200,
+        headers: { etag },
+      });
+    },
+  });
+  const first = await api("/repos/paperclipai/paperclip/actions/runs/1/attempts/1/jobs?per_page=25&page=1");
+  assert.equal(first.total_count, 2);
+  const cached = await api("/repos/paperclipai/paperclip/actions/runs/1/attempts/1/jobs?per_page=25&page=1");
+  assert.equal(cached.total_count, 2);
+  const bypassed = await api("/repos/paperclipai/paperclip/actions/runs/1/attempts/1/jobs?per_page=25&page=1", { bypassCache: true });
+  assert.equal(bypassed.total_count, 3);
+  assert.deepEqual(seen, [null, '"v1"', null]);
 });
