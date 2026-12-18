@@ -1,6 +1,10 @@
+import { createLiveAssignedMcpTools } from "../services/native-runtime/live-assigned-mcp-tools.js";
+import { CALL_TOOL, SEARCH_TOOL } from "../services/native-runtime/assigned-mcp-tools.js";
+import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { runAppCatalog } from "../services/native-runtime/run-app-catalog.js";
 import { randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   connectionGrants, createDb, issueThreadInteractions, toolActionRequests, toolInvocations, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolPolicies, toolProfiles,
 } from "@paperclipai/db";
@@ -191,8 +195,140 @@ const secret = "run-search-test";
     });
   });
 
+  it("renews one scoped credential for concurrent callers without invalidating references", async () => {
+    const f = await fixture();
+    const catalog = runAppCatalog(db, f.gateway, f.auth);
+    const revoke = vi.spyOn(f.gateway, "revokeSession");
+    const first = await catalog.authenticate();
+    const [tool] = await f.gateway.resolveRunTools({ ...first, catalogEntryIds: [f.entries[1]!.id] });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.advanceTimersByTime(61 * 60_000);
+      const [next, other] = await Promise.all([catalog.authenticate(), catalog.authenticate()]);
+      expect(next).toEqual(other);
+      expect(next.sessionToken).not.toBe(first.sessionToken);
+      expect(revoke).toHaveBeenCalledTimes(1);
+      await revoke.mock.results[0]!.value;
+      expect(await f.gateway.readRunToolSchema({ ...next, ref: tool!.ref, schemaOffset: 0 })).toMatchObject({ name: tool!.name });
+      await expect(f.gateway.searchRunTools({ ...first, query: "" })).rejects.toMatchObject({ reasonCode: "session_revoked" });
+    } finally {
+      vi.useRealTimers();
+      catalog.close();
+      revoke.mockRestore();
+    }
+  });
+
+  it("resolves ranked explicit candidates in batches and skips candidates excluded by policy", async () => {
+    const f = await fixture(42);
+    await db.insert(toolConnectionInstalls).values({
+      companyId: f.company.id, connectionId: f.connection.id, targetType: "agent", targetId: f.agent.id,
+    });
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id, name: "Block the first action", priority: 1, policyType: "block",
+      selectors: { catalogEntryId: f.entries[0]!.id },
+    });
+    const catalog = runAppCatalog(f.recorder.db, f.gateway, f.auth);
+    const reserved = [{ name: "reserved" }];
+    const first = await catalog.select({ toolCatalog: { maxOperations: 25 } }, reserved);
+    expect(first.actions.size).toBeGreaterThan(20);
+    expect(first.actions.size).toBeLessThan(25);
+    expect([...first.actions.values()].map(t => t.catalogEntryId))
+      .toEqual(f.entries.slice(1, first.actions.size + 1).map(t => t.id));
+    expect(first.definitions.map(d => d.name)).toEqual([...first.actions.keys()]);
+    expect(JSON.stringify(first.definitions)).not.toContain("operationDigest");
+    const token = await catalog.authenticate();
+    expect(await catalog.authenticate()).toEqual(token);
+    catalog.close();
+    await expect(catalog.authenticate()).rejects.toThrow("run_tool_session_closed");
+  });
+
+  it("advertises both routes, calls directly and retains searchable overflow after fallback", async () => {
+    const f = await fixture(10);
+    await db.insert(toolConnectionInstalls).values({
+      companyId: f.company.id, connectionId: f.connection.id, targetType: "agent", targetId: f.agent.id,
+    });
+    const binding = { companyId: f.company.id, agentId: f.agent.id, runId: f.run.id, issueId: f.issue.id };
+    const apps = createLiveAssignedMcpTools({ db, binding, gateway: f.gateway, budget: { toolCatalog: undefined } });
+    const authority = new PaperclipRunnerToolAuthority(db, { ...binding, assignedMcpTools: apps });
+    const reserved = authority.definitions().map(d => d.name);
+    expect(reserved).toEqual(expect.arrayContaining([SEARCH_TOOL, CALL_TOOL]));
+    await authority.prepareDirectTools();
+    const names = apps.directToolNames!;
+    expect(names).toHaveLength(10);
+    expect(authority.definitions().map(d => d.name)).toEqual(expect.arrayContaining([...reserved, ...names]));
+    await apps.execute({ tool: names[1]!, arguments: { query: "direct" } });
+    expect(f.calls).toMatchObject([{ name: "tool_0001", arguments: { query: "direct" } }]);
+    const original = f.entries[1]!;
+    await db.update(toolCatalogEntries).set({ versionHash: randomUUID() }).where(eq(toolCatalogEntries.id, original.id));
+    await expect(apps.execute({ tool: names[1]!, arguments: {} })).rejects.toMatchObject({ reasonCode: "tool_definition_changed" });
+    const digest = apps.catalogDigest;
+    const refreshed = createLiveAssignedMcpTools({ db, binding, gateway: f.gateway, budget: { toolCatalog: undefined } });
+    await refreshed.prepareDirectTools!([]);
+    expect(refreshed.catalogDigest).not.toBe(digest);
+    expect(refreshed.has(names[1]!)).toBe(false);
+    expect(refreshed.has(names[0]!)).toBe(true);
+    refreshed.close?.();
+    apps.deferDirectTools!();
+    expect(apps.catalogDigest).not.toBe(digest);
+    expect(authority.definitions().map(d => d.name)).toEqual(reserved);
+    expect(apps.has(names[1]!)).toBe(false);
+    const page = await apps.execute({ tool: SEARCH_TOOL, arguments: { query: "", limit: 1 } }) as Page;
+    expect(page.nextCursor).toBeTruthy();
+    const next = await apps.execute({ tool: SEARCH_TOOL, arguments: { query: "", cursor: page.nextCursor } }) as Page;
+    const call = (item: Page["tools"][number]) => ({
+      tool: CALL_TOOL, arguments: { name: item.name, ref: item.ref, arguments: { query: "deferred" } },
+    });
+    const read = call(next.tools[0]!);
+    expect(await apps.isReadOnlyCall!(read)).toBe(true);
+    expect(await apps.isReadOnlyCall!(call(page.tools[0]!))).toBe(false);
+    await apps.execute(read);
+    expect(f.calls).toHaveLength(2);
+    await expect(apps.execute({ tool: CALL_TOOL, arguments: { ...read.arguments, ref: undefined } })).rejects.toThrow();
+    await expect(apps.execute({ tool: SEARCH_TOOL, arguments: { query: "", offset: 1 } })).rejects.toThrow();
+    await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.companyId, f.company.id));
+    await expect(apps.execute(read)).rejects.toMatchObject({ status: 403 });
+    expect(f.calls).toHaveLength(2);
+    authority.close();
+  });
+
+  type Page = Awaited<ReturnType<ReturnType<typeof createToolGatewayService>["searchRunTools"]>>;
+
+  it("finds a first grant and rejects stale references across OpenCode schema chunks", async () => {
+    const f = await fixture();
+    await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.companyId, f.company.id));
+    const apps = createLiveAssignedMcpTools({
+      db, binding: f.auth, gateway: f.gateway, budget: { toolCatalog: { appToolDelivery: "deferred" } },
+    });
+    await apps.prepareDirectTools!(apps.definitions());
+    const lookup = () => apps.execute({ tool: SEARCH_TOOL, arguments: { query: "tool_0001" } }) as Promise<Page>;
+    expect((await lookup()).tools).toEqual([]);
+    await db.insert(toolConnectionInstalls).values({
+      companyId: f.company.id, connectionId: f.connection.id, targetType: "agent", targetId: f.agent.id,
+    });
+    const entry = eq(toolCatalogEntries.id, f.entries[1]!.id);
+    await db.update(toolCatalogEntries).set({ inputSchema: { type: "object", description: "x".repeat(40000) } }).where(entry);
+    const [item] = (await lookup()).tools;
+    expect(item!.inputSchemaRef).toBe(item!.ref);
+    const chunk = (schemaOffset: number) => apps.execute({
+      tool: SEARCH_TOOL, arguments: { query: "", schemaTool: item!.inputSchemaRef, schemaOffset },
+    });
+    expect(await chunk(0)).toMatchObject({ nextSchemaOffset: 16384 });
+    await db.update(toolCatalogEntries).set({ schemaHash: randomUUID() }).where(entry);
+    await expect(chunk(16384)).rejects.toMatchObject({ reasonCode: "tool_definition_changed" });
+    await expect(apps.execute({ tool: CALL_TOOL, arguments: { name: item!.name, ref: item!.ref, arguments: {} } }))
+      .rejects.toMatchObject({ reasonCode: "tool_definition_changed" });
+    expect(f.calls).toEqual([]);
+    apps.close();
+  });
+
   it("uses an ordered metadata window, including on-demand targets without nested search or name dispatch", async () => {
     const f = await fixture(1969);
+    f.recorder.statements.length = 0;
+    const catalog = runAppCatalog(f.recorder.db, f.gateway, f.auth);
+    expect((await catalog.select({ toolCatalog: undefined }, [])).definitions).toEqual([]);
+    expect(f.recorder.statements).toHaveLength(1);
+    expect(f.recorder.statements[0]).not.toMatch(/input_schema|output_schema|tool_gateway_sessions/);
+    catalog.close();
     await db.update(toolConnections).set({ config: { ...f.connection.config, onDemandTools: { enabled: true } } })
       .where(eq(toolConnections.id, f.connection.id));
     await db.$client.unsafe("analyze tool_catalog_entries");

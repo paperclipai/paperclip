@@ -1,3 +1,4 @@
+import { liveAppContext, usesLiveApps } from "./app-tool-contract.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, exists, inArray, isNotNull, ne, not, notInArray, or, sql } from "drizzle-orm";
@@ -43,13 +44,13 @@ export function nativeRuntimeContractForProvider(
 export function nativeToolContractFingerprintForTarget(
   executionTargetKind: NativeToolExecutionTargetKind,
   providerKind?: NativeExecutionInput["provider"]["kind"],
-  options?: { codeModeEnabled?: boolean },
+  options?: { codeModeEnabled?: boolean; liveApps?: boolean },
 ): string {
   const codeModeEnabled = options?.codeModeEnabled === true;
   return `sha256:${createHash("sha256")
     .update(
       JSON.stringify({
-        schema: "paperclip.native-tool-contract.v22",
+        schema: options?.liveApps ? "paperclip.native-tool-contract.v23" : "paperclip.native-tool-contract.v22",
         executionTargetKind,
         advertisementPolicy: {
           // Direct provider threads retain declarations from thread/start.
@@ -195,14 +196,14 @@ export function resolveValidLockedToolContractFingerprint(input: {
   if (typeof input.lockedFingerprint !== "string" || input.lockedFingerprint.length === 0) {
     return undefined;
   }
-  const allowed = new Set<string>([
-    nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
-      codeModeEnabled: false,
-    }),
-    nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
-      codeModeEnabled: true,
-    }),
-  ]);
+  const allowed = new Set<string>();
+  for (const liveApps of [false, true]) {
+    for (const codeModeEnabled of [false, true]) {
+      allowed.add(nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
+        codeModeEnabled, liveApps,
+      }));
+    }
+  }
   if (input.providerKind === "codex") {
     allowed.add(legacyV21CodexToolContractFingerprintForTarget(input.executionTargetKind));
   }
@@ -778,6 +779,10 @@ export function nativeRuntimeContextsMatch(
   current: NativeRuntimeContextSnapshot,
   toolRefreshOnResume?: boolean,
 ): boolean {
+  if (liveAppContext(previous) !== liveAppContext(current)) return false;
+  // A live snapshot pins the contract only. A driver that retains yesterday's
+  // declarations cannot safely resume it without refreshing the tools.
+  if (liveAppContext(current) && !toolRefreshOnResume) return false;
   return previous.aggregateDigest === current.aggregateDigest ||
     (toolRefreshOnResume === true && canonicalNativeRuntimeContextDigest({ ...previous, mcp: current.mcp }) === current.aggregateDigest);
 }
@@ -836,7 +841,7 @@ export function rebindNativeSessionCheckpoint(input: {
     nativeToolContractFingerprintForTarget(
       executionTargetKind,
       input.currentExecution.provider.kind,
-      { codeModeEnabled: input.codeModeEnabled === true },
+      { codeModeEnabled: input.codeModeEnabled === true, liveApps: usesLiveApps(input.currentExecution) },
     );
   if (previousProfile.nativeToolContractFingerprint !== expectedToolContractFingerprint) {
     return null;

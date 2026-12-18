@@ -342,6 +342,19 @@ describe("buildNativeRuntimeContext", () => {
     expect(await readFile(corrupted, "utf8")).toContain("Use the checklist");
   });
 
+  it("pins live delivery and preserves guidance without listing effective tools", async () => {
+    serviceMocks.exportFiles.mockResolvedValue({ entryFile: "AGENTS.md", files: { "AGENTS.md": "Test\n" } });
+    const text = "Required guidance";
+    const context = await buildNativeRuntimeContext({
+      db: {} as Db, appTools: "live", runId: "run-1", runtimeSkillEntries: [],
+      agent: { id: "agent-1", companyId: "company-1", name: "Reviewer", adapterType: "paperclip_runner", adapterConfig: {} },
+      runtimeConfig: { paperclipConnectionInstructions: { text, digest: createHash("sha256").update(text).digest("hex") } },
+    });
+    expect(context.mcp).toMatchObject({ assignmentSetId: "paperclip.live-apps.v1", bindingId: null });
+    expect(context.connectionInstructions?.text).toBe(text);
+    expect(serviceMocks.getEffectiveToolAssignmentsForAgent).not.toHaveBeenCalled();
+  });
+
   it("does not materialize assigned skills or external MCP in preconfigured mode", async () => {
     serviceMocks.exportFiles.mockResolvedValue({ entryFile: "AGENTS.md", files: { "AGENTS.md": "Test\n" } });
     const context = await buildNativeRuntimeContext({ db: {} as Db,

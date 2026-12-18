@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { constants, promises as fs } from "node:fs";
+import { constants, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
 
 export type FileManifestEntry = { path: string; size: number; sha256: string; executable: boolean; mode?: number };
@@ -26,6 +26,15 @@ export function relocateFileManifestVerification(from: string, to: string, files
     verifiedFiles.delete(source);
     if (verified) verifiedFiles.set(path.join(to, file.path), verified);
   }
+}
+/** Record a file whose bytes were verified against `digest` as it was written.
+ * Subsequent manifest verification still walks the tree, checks paths, symlinks,
+ * count, mode, size and full stat signature, and re-hashes on any mismatch. */
+export function recordFileManifestVerification(target: string, stat: BigIntStats, digest: string) {
+  if (!stat.isFile() || stat.isSymbolicLink()) return;
+  const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.mode}`;
+  if (verifiedFiles.size >= MAX_VERIFIED_FILES) verifiedFiles.delete(verifiedFiles.keys().next().value!);
+  verifiedFiles.set(target, { signature, digest });
 }
 export async function verifyFileManifest(directory: string, files: readonly FileManifestEntry[]): Promise<boolean> {
   return await inspectFileManifest(directory, files) === "verified";
@@ -61,7 +70,7 @@ export async function inspectFileManifest(directory: string, files: readonly Fil
             const before = await handle.stat({ bigint: true });
             if (before.ino !== stat.ino || before.ctimeNs !== stat.ctimeNs) return false;
             const hash = createHash("sha256");
-            if (before.size <= 256n * 1024n) hash.update(await handle.readFile());
+            if (before.size <= 1024n * 1024n) hash.update(await handle.readFile());
             else for await (const chunk of handle.createReadStream({ autoClose: false })) hash.update(chunk);
             if (hash.digest("hex") !== file.sha256) return false;
             const after = await handle.stat({ bigint: true });

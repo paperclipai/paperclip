@@ -177,7 +177,7 @@ export async function verifyAndCaptureTreeSnapshot(
             return false;
           }
           const hash = createHash("sha256");
-          if (before.size <= 256n * 1024n) {
+          if (before.size <= 1024n * 1024n) {
             hash.update(await handle.readFile());
           } else {
             for await (const chunk of handle.createReadStream({ autoClose: false })) {

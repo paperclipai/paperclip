@@ -43,8 +43,8 @@ describe("skillPackageRuntime.prepare().populate", () => {
     const manifestFiles: SkillPackageManifest["files"] = [];
     const expectedContents = new Map<string, { body: string; executable: boolean }>();
 
-    // Create 24 files across 3 subdirectories (mix of executable and regular).
-    for (let i = 0; i < 24; i++) {
+    // Create 32 files across 3 subdirectories (mix of executable and regular).
+    for (let i = 0; i < 32; i++) {
       const sub = `group-${i % 3}`;
       const rel = i === 0 ? "SKILL.md" : `${sub}/file-${String(i).padStart(2, "0")}.txt`;
       const executable = i % 4 === 1;
@@ -106,10 +106,10 @@ describe("skillPackageRuntime.prepare().populate", () => {
 
     await prepared.populate(stagingDir);
 
-    // Must run concurrently (> 1) and stay bounded (<= 16).
+    // Must run concurrently (> 1) and stay bounded (<= 24).
     expect(peakInFlight).toBeGreaterThan(1);
-    expect(peakInFlight).toBeLessThanOrEqual(16);
-    expect(copySpy).toHaveBeenCalledTimes(24);
+    expect(peakInFlight).toBeLessThanOrEqual(24);
+    expect(copySpy).toHaveBeenCalledTimes(32);
 
     // Only the 3 unique subdirectories under stagingDir should be mkdir'd, not 24 times.
     const stagingMkdirs = mkdirSpy.mock.calls.filter(([dir]) => String(dir).startsWith(stagingDir));

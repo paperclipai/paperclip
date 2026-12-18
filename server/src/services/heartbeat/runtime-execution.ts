@@ -1,3 +1,4 @@
+import { needsLegacyGateway } from "../native-runtime/app-tool-contract.js";
 import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
 import type { NativeTaskSessionPublicationContext } from "../native-runtime/native-task-session-publication.js";
 import { readClaimedNativeStopRecovery } from "../native-runtime/native-cancellation-request.js";
@@ -656,7 +657,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       const outputSecretSources = identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0);
       const [usageRecorderResult, mcpServersResult, completedGoalControlResult, secretValuesResult, stopCleanupResult] = await Promise.allSettled([
         prepareUsageRecorder(),
-        "homeMode" in nativeExecution && nativeExecution.homeMode === "preconfigured"
+        !needsLegacyGateway(nativeExecution)
           ? Promise.resolve([])
           : measureRunPhase("execution.mcp_handoff", () => buildPaperclipRuntimeMcpServers({
               db,
