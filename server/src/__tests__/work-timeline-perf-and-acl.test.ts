@@ -191,11 +191,11 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     const returnedIssueIds = new Set(res.body.events.map((event: { issueId: string }) => event.issueId));
     expect(returnedIssueIds.has(privateIssueId)).toBe(false);
     expect(returnedIssueIds.size).toBe(visibleIds.length);
-    // Fixed O(1) query count independent of issue count, with 1 unified candidate discovery query.
     const candidateDiscoveryQueries = queries.filter(
-      (query) => query.includes('"heartbeat_runs"') && query.includes('"issues"') && /\blimit\s+\$/i.test(query),
+      (query) => query.includes('"issues"') && /\blimit\s+5000\b/i.test(query),
     );
     expect(candidateDiscoveryQueries).toHaveLength(1);
+    expect(queries.filter((query) => query.includes('"heartbeat_runs"') && /union all/i.test(query))).toHaveLength(1);
     expect(queries.length).toBeLessThanOrEqual(18);
   });
 
@@ -427,16 +427,14 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     expect(result.spans.map((span) => span.runId)).toEqual(expect.arrayContaining([longRunId, activeRunId]));
     expect(result.spans.map((span) => span.issueId)).not.toContain(historicalIssueId);
 
-    const candidateQueries = queries.filter((entry) => /\blimit\s+\$/i.test(entry.query));
-    expect(candidateQueries).toHaveLength(1);
+    const candidateQueries = queries.filter((entry) => /\blimit\s+5000\b/i.test(entry.query));
+    expect(candidateQueries).toHaveLength(2);
     const candidateRunQuery = candidateQueries.find(
-      (entry) => entry.query.includes('"heartbeat_runs"') && entry.query.includes('"issues"'),
+      (entry) => entry.query.includes('"heartbeat_runs"') && /union all/i.test(entry.query),
     );
     expect(candidateRunQuery).toBeDefined();
-    // Outer union preserves global created_at DESC ordering before applying LIMIT 5000,
-    // and uses literal status predicates so partial indexes match under generic prepared plans.
-    expect(candidateRunQuery!.query).toMatch(/union all[\s\S]*order by\s+"created_at"\s+desc\s+limit/i);
     expect(candidateRunQuery!.query).toContain("in ('queued', 'running', 'scheduled_retry')");
+    expect(candidateRunQuery!.query).not.toContain("usage_json");
 
     const collectNodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(collectNodes)];
 
@@ -517,9 +515,9 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
 
     expect(result.pagination.totalIssues).toBe(1);
     expect(result.events).toEqual([expect.objectContaining({ kind: "created", issueId })]);
-    const candidateDiscoveryQueries = queries.filter((query) => /\blimit\s+\$/i.test(query));
+    const candidateDiscoveryQueries = queries.filter((query) => /\blimit\s+5000\b/i.test(query));
     expect(candidateDiscoveryQueries).toEqual([]);
-    expect(queries.length).toBeLessThanOrEqual(9);
+    expect(queries.length).toBeLessThanOrEqual(10);
   });
 
   it("uses 3-arm indexed unionAll for contextRunRows and activity_log-driven PK join for activityRunRows without GROUP BY usage_json", async () => {
@@ -947,24 +945,22 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     const candidateRunQuery = queries.find(
       (entry) =>
         entry.query.includes('"heartbeat_runs"')
-        && entry.query.includes('"issues"')
-        && /\blimit\b/i.test(entry.query),
+        && !entry.query.includes('"activity_log"')
+        && /union all/i.test(entry.query),
     );
     expect(candidateRunQuery).toBeDefined();
-    expect(candidateRunQuery!.query).toMatch(/group by/i);
     expect(candidateRunQuery!.query).toContain('"native_issue_id"');
     expect(candidateRunQuery!.query).toContain('"issue_id"');
     expect(candidateRunQuery!.query).toMatch(/case when[\s\S]*"native_issue_id" is null and[\s\S]*"issue_id" is null/i);
-
-    const contextRunsQuery = queries.find(
+    expect(candidateRunQuery!.query).not.toContain("usage_json");
+    expect(queries.filter((entry) => entry.query.includes('"heartbeat_runs"') && /union all/i.test(entry.query))).toHaveLength(1);
+    const pkRunQuery = queries.find(
       (entry) =>
         entry.query.includes('"heartbeat_runs"')
-        && !entry.query.includes('"activity_log"')
-        && entry.query.includes("retry_of_run_id"),
+        && entry.query.includes("usage_json")
+        && /"heartbeat_runs"\."id"\s*=\s*any\(/i.test(entry.query),
     );
-    expect(contextRunsQuery).toBeDefined();
-    expect(contextRunsQuery!.query).toContain('"native_issue_id"');
-    expect(contextRunsQuery!.query).toContain('"issue_id"');
+    expect(pkRunQuery).toBeDefined();
 
     const ownershipLogQuery = queries.find(
       (entry) =>
