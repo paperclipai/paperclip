@@ -109,13 +109,13 @@ export function PluginSettings() {
   const { data: configData, isSuccess: configLoaded } = configQuery;
   const configView = useQueryView(configQuery);
 
-  const { slots, isLoading: slotsLoading, error: slotsError, retry: retrySlots } = usePluginSlots({
+  const { slots: pluginSlots, isLoading: slotsLoading, error: slotsError, retry: retrySlots } = usePluginSlots({
     slotTypes: ["settingsPage"],
     companyId: selectedCompanyId,
-    enabled: !!selectedCompanyId,
+    pluginRef: pluginId,
+    enabled: !!selectedCompanyId && !!pluginId,
   });
 
-  const pluginSlots = slots.filter((slot) => slot.pluginId === pluginId || slot.pluginKey === pluginId);
   const hasCustomSettingsPage = pluginSlots.length > 0;
   const localFolderDeclarations = plugin?.manifestJson?.localFolders ?? [];
   const hasLocalFolders = localFolderDeclarations.length > 0 && !hideHostPaths;

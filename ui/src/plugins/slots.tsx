@@ -105,6 +105,7 @@ type SlotFilters = {
   chatEmbed?: boolean;
   entityType?: PluginUiSlotEntityType | null;
   companyId?: string | null;
+  pluginRef?: string | null;
   enabled?: boolean;
 };
 
@@ -113,6 +114,8 @@ type UsePluginSlotsResult = {
   slots: ResolvedPluginSlot[];
   /** True while nothing has loaded yet, including while reconnecting after an outage. */
   isLoading: boolean;
+  isDiscoveryLoading: boolean;
+  isSlotLoading: (pluginIdOrKey?: string | null) => boolean;
   /**
    * Readable copy for a non-transient failure (`describeError`), or null. A
    * transient failure never sets this: outlets collapse or render the last
@@ -670,6 +673,13 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
     const allowedTypes = new Set(slotTypesKey.split("|").filter(Boolean) as PluginUiSlotType[]);
     const rows: ResolvedPluginSlot[] = [];
     for (const contribution of data ?? []) {
+      if (
+        filters.pluginRef
+        && contribution.pluginId !== filters.pluginRef
+        && contribution.pluginKey !== filters.pluginRef
+      ) {
+        continue;
+      }
       for (const slot of contribution.slots) {
         if (!allowedTypes.has(slot.type)) continue;
         if (filters.taskSidePanel && !slot.taskSidePanel) continue;
@@ -696,7 +706,7 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
       return a.displayName.localeCompare(b.displayName);
     });
     return rows;
-  }, [data, filters.chatEmbed, filters.entityType, filters.taskSidePanel, slotTypesKey]);
+  }, [data, filters.chatEmbed, filters.entityType, filters.pluginRef, filters.taskSidePanel, slotTypesKey]);
 
   // A replacement surface must not disappear while an unrelated plugin loads.
   const contributions = useMemo(() => {
@@ -710,11 +720,26 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
   // loaded the outlets stay collapsed, and the next mount or focus refetches.
   const transientFailure = viewKind === "error" && isTransientError(error);
   const reportedError = viewKind === "error" && !transientFailure ? error : null;
-  const isLoading = queryEnabled && (isQueryLoading || viewKind === "reconnecting" || transientFailure || !modulesLoaded);
+  const isDiscoveryLoading = queryEnabled && (isQueryLoading || viewKind === "reconnecting" || transientFailure);
+  const isLoading = isDiscoveryLoading || (queryEnabled && !modulesLoaded);
+  const isSlotLoading = useCallback(
+    (pluginIdOrKey?: string | null) => {
+      if (isDiscoveryLoading) return true;
+      if (!pluginIdOrKey || !contributions) return false;
+      const matching = contributions.filter(
+        (contribution) =>
+          contribution.pluginId === pluginIdOrKey || contribution.pluginKey === pluginIdOrKey,
+      );
+      return matching.length > 0 && aggregateLoadState(matching) !== "loaded";
+    },
+    [contributions, isDiscoveryLoading],
+  );
 
   return {
     slots,
     isLoading,
+    isDiscoveryLoading,
+    isSlotLoading,
     errorMessage: reportedError ? describeError(reportedError).body : null,
     error: reportedError,
     retry,

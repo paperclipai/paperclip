@@ -33,6 +33,8 @@ const state = vi.hoisted(() => ({
     order?: number;
   }>,
   pluginSlotsLoading: false,
+  pluginSlotsDiscoveryLoading: false,
+  pluginSlotsLoadingIds: new Set<string>(),
   pluginSlotsError: null as string | null,
   pluginSlotsErrorObj: null as Error | null,
   listJoinRequests: vi.fn(),
@@ -105,13 +107,31 @@ vi.mock("@/hooks/useManagedSandboxOnly", () => ({
 }));
 
 vi.mock("@/plugins/slots", () => ({
-  usePluginSlots: () => ({
-    slots: state.pluginSlots,
-    isLoading: state.pluginSlotsLoading,
-    errorMessage: state.pluginSlotsError,
-    error: state.pluginSlotsErrorObj,
-    retry: vi.fn(),
-  }),
+  usePluginSlots: (filters: { pluginRef?: string | null }) => {
+    const filteredSlots = filters?.pluginRef
+      ? state.pluginSlots.filter(
+          (slot) => slot.pluginId === filters.pluginRef || slot.pluginKey === filters.pluginRef,
+        )
+      : state.pluginSlots;
+    const isDiscoveryLoading = state.pluginSlotsDiscoveryLoading;
+    const isSlotLoading = (pluginIdOrKey?: string | null) => {
+      if (isDiscoveryLoading) return true;
+      if (!pluginIdOrKey) return false;
+      return state.pluginSlotsLoadingIds.has(pluginIdOrKey);
+    };
+    const anyFilteredLoading = filteredSlots.some(
+      (slot) => state.pluginSlotsLoadingIds.has(slot.pluginId) || state.pluginSlotsLoadingIds.has(slot.pluginKey),
+    );
+    return {
+      slots: filteredSlots,
+      isLoading: state.pluginSlotsLoading || isDiscoveryLoading || anyFilteredLoading,
+      isDiscoveryLoading,
+      isSlotLoading,
+      errorMessage: state.pluginSlotsError,
+      error: state.pluginSlotsErrorObj,
+      retry: vi.fn(),
+    };
+  },
   PluginSlotMount: () => <div data-testid="plugin-slot-mount" />,
 }));
 
@@ -375,6 +395,8 @@ describe("Secondary pages content readiness", () => {
     state.hideHostPaths = true;
     state.pluginSlots = [];
     state.pluginSlotsLoading = false;
+    state.pluginSlotsDiscoveryLoading = false;
+    state.pluginSlotsLoadingIds = new Set<string>();
     state.pluginSlotsError = null;
     state.pluginSlotsErrorObj = null;
     state.listJoinRequests.mockReset().mockResolvedValue([]);
@@ -562,16 +584,28 @@ describe("Secondary pages content readiness", () => {
     await flushFrames();
     expect(readPageContentGates().pendingContentCount).toBe(0);
 
-    state.pluginSlotsLoading = true;
+    state.pluginSlots = [
+      { id: "other-settings", pluginId: "other-plugin", pluginKey: "other", displayName: "Other" },
+    ];
+    state.pluginSlotsLoadingIds = new Set(["other-plugin"]);
+    await renderElement(<PluginSettings />);
+    expect(readPageContentGates().pendingContentCount).toBe(0);
+
+    state.pluginSlots = [
+      ...state.pluginSlots,
+      { id: "self-settings", pluginId: "plugin-1", pluginKey: "acme.plugin", displayName: "Acme" },
+    ];
+    state.pluginSlotsLoadingIds = new Set(["other-plugin", "plugin-1"]);
     await renderElement(<PluginSettings />);
     expect(readPageContentGates().pendingContentCount).toBe(1);
 
     state.pluginSlotsErrorObj = new Error("slots failed");
     await renderElement(<PluginSettings />);
     expect(readPageContentGates().pendingContentCount).toBe(0);
-    expect(container.querySelectorAll('[data-query-view="error"]').length).toBeGreaterThanOrEqual(2);
+    expect(container.querySelector('[data-query-view="error"]')).not.toBeNull();
 
-    state.pluginSlotsLoading = false;
+    state.pluginSlots = [];
+    state.pluginSlotsLoadingIds = new Set();
     state.pluginSlotsErrorObj = null;
     await renderElement(<PluginSettings />);
 
@@ -724,8 +758,11 @@ describe("Secondary pages content readiness", () => {
     const projectReq = deferred<ReturnType<typeof makeProject>>();
     state.selectedCompanyId = "company-1";
     state.location = { pathname: "/projects/acme-app/workspaces/ws-1", search: "?tab=plugin:acme:tab1", state: null };
-    state.pluginSlots = [{ id: "tab1", pluginId: "plugin-1", pluginKey: "acme", displayName: "Tab 1" }];
-    state.pluginSlotsLoading = true;
+    state.pluginSlots = [
+      { id: "tab1", pluginId: "plugin-1", pluginKey: "acme", displayName: "Tab 1" },
+      { id: "tab2", pluginId: "other-plugin", pluginKey: "other", displayName: "Other Tab" },
+    ];
+    state.pluginSlotsLoadingIds = new Set(["plugin-1", "other-plugin"]);
     state.getProject.mockReturnValue(projectReq.promise);
     await renderElement(<ProjectWorkspaceDetail />);
     expect(readPageContentGates().pendingContentCount).toBe(1);
@@ -734,7 +771,7 @@ describe("Secondary pages content readiness", () => {
     await flushFrames();
     expect(readPageContentGates().pendingContentCount).toBe(1);
 
-    state.pluginSlotsLoading = false;
+    state.pluginSlotsLoadingIds = new Set(["other-plugin"]);
     await renderElement(<ProjectWorkspaceDetail />);
     expect(readPageContentGates().pendingContentCount).toBe(0);
   });

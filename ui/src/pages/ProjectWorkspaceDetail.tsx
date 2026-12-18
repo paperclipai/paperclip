@@ -283,7 +283,8 @@ export function ProjectWorkspaceDetail() {
   const isDirty = Boolean(form && initialState && JSON.stringify(form) !== JSON.stringify(initialState));
   const {
     slots: pluginDetailSlots,
-    isLoading: pluginDetailSlotsLoading,
+    isDiscoveryLoading: pluginDetailSlotsDiscoveryLoading,
+    isSlotLoading: isPluginDetailSlotLoading,
     errorMessage: pluginDetailSlotsError,
   } = usePluginSlots({
     slotTypes: ["detailTab"],
@@ -313,8 +314,8 @@ export function ProjectWorkspaceDetail() {
     !isProjectWorkspacePluginTab(activeTab)
     || !project
     || !workspace
-    || !pluginDetailSlotsLoading
-    || Boolean(pluginDetailSlotsError);
+    || Boolean(pluginDetailSlotsError)
+    || (!pluginDetailSlotsDiscoveryLoading && (!activePluginTab || !isPluginDetailSlotLoading(activePluginTab.slot.pluginId)));
   usePageContentReady(projectReady && pluginTabReady);
 
   useEffect(() => {
@@ -759,7 +760,7 @@ export function ProjectWorkspaceDetail() {
             }}
             missingBehavior="placeholder"
           />
-        ) : pluginDetailSlotsLoading || pluginDetailSlotsError ? (
+        ) : pluginDetailSlotsDiscoveryLoading || pluginDetailSlotsError ? (
           <div className="rounded-lg border border-dashed border-border bg-background px-4 py-8 text-sm text-muted-foreground">
             {pluginDetailSlotsError ? pluginDetailSlotsError : "Loading workspace plugin..."}
           </div>
