@@ -61,7 +61,7 @@ describe("aiConnectionsQueryOptions", () => {
     queryClient.clear();
   });
 
-  it("builds canonical keys, disables on missing companyId or enabled:false, and forwards AbortSignal", async () => {
+  it("builds canonical keys, disables on missing companyId or enabled:false, and forwards companyId and optional agentId without signal", async () => {
     expect(AI_CONNECTIONS_STALE_TIME_MS).toBe(60_000);
 
     const companyOpts = aiConnectionsQueryOptions("company-1");
@@ -85,18 +85,10 @@ describe("aiConnectionsQueryOptions", () => {
     expect(aiConnectionsQueryOptions("company-1", { enabled: false }).enabled).toBe(false);
 
     await queryClient.fetchQuery(companyOpts);
-    expect(mocks.list).toHaveBeenLastCalledWith(
-      "company-1",
-      undefined,
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
-    );
+    expect(mocks.list).toHaveBeenLastCalledWith("company-1");
 
     await queryClient.fetchQuery(agentOpts);
-    expect(mocks.list).toHaveBeenLastCalledWith(
-      "company-1",
-      "agent-1",
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
-    );
+    expect(mocks.list).toHaveBeenLastCalledWith("company-1", "agent-1");
   });
 
   it("reuses warm 60s cache across callers, suppresses window-focus refetch vs a control query, and invalidates company + agent queries via prefix", async () => {
@@ -137,11 +129,7 @@ describe("aiConnectionsQueryOptions", () => {
       });
       await vi.waitFor(() => expect(seen.first).toEqual(["conn-1"]));
       expect(mocks.list).toHaveBeenCalledTimes(1);
-      expect(mocks.list).toHaveBeenCalledWith(
-        "company-1",
-        undefined,
-        expect.objectContaining({ signal: expect.any(AbortSignal) }),
-      );
+      expect(mocks.list).toHaveBeenCalledWith("company-1");
 
       nowMs += 30_000;
       await act(async () => {
@@ -159,11 +147,7 @@ describe("aiConnectionsQueryOptions", () => {
         expect(mocks.controlFetch).toHaveBeenCalledTimes(1);
       });
       expect(mocks.list).toHaveBeenCalledTimes(2);
-      expect(mocks.list).toHaveBeenLastCalledWith(
-        "company-1",
-        "agent-1",
-        expect.objectContaining({ signal: expect.any(AbortSignal) }),
-      );
+      expect(mocks.list).toHaveBeenLastCalledWith("company-1", "agent-1");
 
       nowMs += 35_000;
       await act(async () => {
