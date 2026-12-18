@@ -293,6 +293,13 @@ describe("MarkdownBody", () => {
     expect(html).toContain("<code>/usr/local/share/report.md</code>");
   });
 
+  it("renders a UNC path link as a copyable path", () => {
+    const html = renderMarkdown("[Report](\\\\server\\share\\report.md)");
+
+    expect(html).not.toContain("<a ");
+    expect(html).toContain("report.md");
+  });
+
   it("keeps a company plugin route link clickable", () => {
     mockUseOptionalCompany.mockReturnValue({ companies: [{ issuePrefix: "USR" }] });
     const html = renderMarkdown("[Plugin](/usr/plugins/example)");

@@ -21,7 +21,7 @@ export function isLocalAbsoluteFilePath(href: string | null | undefined): boolea
   if (!href) return false;
   const trimmed = href.trim().replace(/%5c/gi, "\\");
   if (/^[A-Za-z]:[\\/]/.test(trimmed)) return true;
-  if (trimmed.startsWith("\\\\")) return true;
+  if (trimmed.startsWith("\\") || trimmed.startsWith("file://")) return true;
   return LOCAL_ABSOLUTE_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
 }
 

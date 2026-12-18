@@ -16,6 +16,11 @@ describe("isLocalAbsoluteFilePath", () => {
     expect(isLocalAbsoluteFilePath("%5C%5Cserver%5Cshare%5Creport.md")).toBe(true);
   });
 
+  it("recognizes a single leading backslash UNC path and file URLs", () => {
+    expect(isLocalAbsoluteFilePath("\\server\\share\\report.md")).toBe(true);
+    expect(isLocalAbsoluteFilePath("file:///Users/me/report.md")).toBe(true);
+  });
+
   it("leaves app routes and URLs alone", () => {
     expect(isLocalAbsoluteFilePath("/issues/PAP-123")).toBe(false);
     expect(isLocalAbsoluteFilePath("/")).toBe(false);
