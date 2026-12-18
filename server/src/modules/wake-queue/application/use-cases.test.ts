@@ -385,7 +385,7 @@ describe("releaseIssueExecution", () => {
       issueLock: createFakeIssueLock(
         createFakeHost(),
         transaction,
-        { ...ISSUE, status: "done", assigneeAgentId: null, assigneeUserId: "human-approver", executionState: completedState },
+        { ...ISSUE, status: "done", assigneeAgentId: AGENT.id, assigneeUserId: null, executionState: completedState },
         { ...RUN, agentId: "return-agent", status: "succeeded" },
       ),
       recovery: createFakeRecovery(),

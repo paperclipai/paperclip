@@ -446,6 +446,7 @@ async function promoteDeferredWake(
   if (
     !shouldReopen &&
     !onboardingResultReport &&
+    !workingCandidate.executionStageFollowUp &&
     (currentIssue.status === "done" || currentIssue.status === "cancelled") &&
     workingCandidate.agentId === currentIssue.assigneeAgentId
   ) {

@@ -789,7 +789,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     const issueId = await seedIssue({ companyId, status: "done" });
     const approvedState = { status: "completed", completedStageIds: [], lastDecisionOutcome: "approved" };
     await db.update(issues).set({
-      assigneeAgentId: null, assigneeUserId: "human-approver", executionState: approvedState,
+      assigneeAgentId: questionAgentId, assigneeUserId: null, executionState: approvedState,
     }).where(eq(issues.id, issueId));
     const runId = await seedRun({ companyId, agentId: ownerAgentId, status: "succeeded", contextSnapshot: { issueId } });
     await db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
@@ -815,7 +815,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
 
     expect(result.outcome.kind).toBe("promoted");
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    expect(issue).toMatchObject({ status: "done", assigneeAgentId: null, assigneeUserId: "human-approver",
+    expect(issue).toMatchObject({ status: "done", assigneeAgentId: questionAgentId, assigneeUserId: null,
       executionState: approvedState });
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
     expect(wake).toMatchObject({ status: "queued", runId: expect.any(String) });
