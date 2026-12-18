@@ -405,4 +405,84 @@ describe("attention summary SWR cache", () => {
     expect(subsequent.totalCount).toBe(7);
     expect(calls).toBe(3);
   });
+
+  it("prevents a superseded background refresh rejection from applying error backoff to a newer entry", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const fakeDb = {};
+      const companyId = "company-swr-snooze-reject";
+      let nowMs = 7_000_000;
+      const snoozeAtIso = new Date(nowMs + 10_000).toISOString();
+      const olderBgGate = deferred<AttentionSummary>();
+      let calls = 0;
+
+      const loadCold = vi.fn(async ({ background }: { background: boolean }) => {
+        calls += 1;
+        if (calls === 1) {
+          expect(background).toBe(false);
+          return makeSummary(1, snoozeAtIso);
+        }
+        if (calls === 2) {
+          expect(background).toBe(true);
+          return olderBgGate.promise;
+        }
+        if (calls === 3) {
+          expect(background).toBe(false);
+          return makeSummary(7, null);
+        }
+        expect(background).toBe(true);
+        return makeSummary(8, null);
+      });
+
+      await readAttentionSummaryWithSwr({
+        db: fakeDb,
+        companyId,
+        options: { userId: "user-1" },
+        now: () => nowMs,
+        loadColdSummary: loadCold,
+      });
+
+      nowMs += DEFAULT_ATTENTION_SUMMARY_CACHE_TTL_MS + 1_000;
+      await readAttentionSummaryWithSwr({
+        db: fakeDb,
+        companyId,
+        options: { userId: "user-1" },
+        now: () => nowMs,
+        loadColdSummary: loadCold,
+      });
+      expect(calls).toBe(2);
+
+      nowMs += 5_000;
+      const postSnooze = await readAttentionSummaryWithSwr({
+        db: fakeDb,
+        companyId,
+        options: { userId: "user-1" },
+        now: () => nowMs,
+        loadColdSummary: loadCold,
+      });
+      expect(postSnooze.totalCount).toBe(7);
+      expect(calls).toBe(3);
+
+      olderBgGate.reject(new Error("superseded background failure"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+
+      nowMs += DEFAULT_ATTENTION_SUMMARY_CACHE_TTL_MS + 1;
+      const nextStale = await readAttentionSummaryWithSwr({
+        db: fakeDb,
+        companyId,
+        options: { userId: "user-1" },
+        now: () => nowMs,
+        loadColdSummary: loadCold,
+      });
+      expect(nextStale.totalCount).toBe(7);
+      expect(calls).toBe(4);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });

@@ -619,16 +619,31 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
     );
   });
 
-  it("overlaps company agents and pending/revision approvals before reviews and blocked roots settle", async () => {
+  it("overlaps company agents and pending/revision approvals as soon as blocked roots resolve before reviews settle", async () => {
     const idleChatGate = deferred<readonly string[]>();
-    const blockedGate = deferred<Array<Record<string, unknown>>>();
     const interactionsGate = deferred<Array<Record<string, unknown>>>();
     const recoveryGate = deferred<Array<Record<string, unknown>>>();
     let agentsQueryStarted = false;
     let approvalsQueryStarted = false;
 
     mocks.loadIdleExternalChatIssueIds.mockReturnValue(idleChatGate.promise);
-    mocks.loadBlockedAttentionRootsFast.mockReturnValue(blockedGate.promise);
+    mocks.loadBlockedAttentionRootsFast.mockResolvedValue([
+      {
+        id: "issue-blocked-overlap-1",
+        companyId: "company-1",
+        identifier: "DEMO-11",
+        title: "Blocked task",
+        status: "blocked",
+        priority: "medium",
+        parentId: null,
+        reviewPolicy: null,
+        assigneeAgentId: null,
+        assigneeUserId: null,
+        createdByAgentId: null,
+        createdAt: new Date("2026-12-01T00:00:00Z"),
+        updatedAt: new Date("2026-12-01T00:00:00Z"),
+      },
+    ]);
 
     const readDb = {
       select: (fields?: Record<string, unknown>) => {
@@ -679,7 +694,6 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
     expect(approvalsQueryStarted).toBe(true);
 
     idleChatGate.resolve([]);
-    blockedGate.resolve([]);
     interactionsGate.resolve([]);
     recoveryGate.resolve([]);
     await runPromise;
@@ -751,19 +765,18 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
     expect(maxActiveStatements).toBeLessThanOrEqual(ATTENTION_READ_CONCURRENCY);
   });
 
-  it("waits for eager company agent and approval queries to settle before returning on empty lanes", async () => {
-    const agentsGate = deferred<Array<Record<string, unknown>>>();
-    const approvalsGate = deferred<Array<Record<string, unknown>>>();
-    let settled = false;
+  it("skips company agent and pending/revision approval queries when all lanes are empty", async () => {
+    let agentsQueryStarted = false;
+    let approvalsQueryStarted = false;
 
     const readDb = {
       select: (fields?: Record<string, unknown>) => {
-        let promise: Promise<unknown[]> = Promise.resolve([]);
         if (fields && "reportsTo" in fields) {
-          promise = agentsGate.promise;
+          agentsQueryStarted = true;
         } else if (fields && "approvalId" in fields && "issueId" in fields && "status" in fields) {
-          promise = approvalsGate.promise;
+          approvalsQueryStarted = true;
         }
+        const promise = Promise.resolve([]);
         const builder: Record<string, unknown> = {
           from: () => builder,
           innerJoin: () => builder,
@@ -780,7 +793,7 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       selectDistinct: () => createFakeReadDb().selectDistinct(),
     } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
 
-    const runPromise = loadAttentionSourceLanes({
+    await loadAttentionSourceLanes({
       readDb,
       companyId: "company-1",
       readCondition: sql`true`,
@@ -793,20 +806,9 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       includeAllSources: true,
       includeJoins: true,
       openDecisionLimit: 50,
-    }).then((result) => {
-      settled = true;
-      return result;
     });
 
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(settled).toBe(false);
-
-    agentsGate.resolve([]);
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(settled).toBe(false);
-
-    approvalsGate.resolve([]);
-    await runPromise;
-    expect(settled).toBe(true);
+    expect(agentsQueryStarted).toBe(false);
+    expect(approvalsQueryStarted).toBe(false);
   });
 });
