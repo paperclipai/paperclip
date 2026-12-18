@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { isErroredAgentRecoveryWakeup } from "../domain/values.js";
 import { createAdmitWakeBehindIssueExecution, createReleaseIssueExecution } from "./use-cases.js";
 import type { AdmitWakeBehindIssueExecutionInput } from "./use-cases.js";
 import { WakeQueueApplicationError } from "./types.js";
@@ -99,6 +100,7 @@ function createFakeHost(overrides: Partial<WakeQueueHost> = {}): WakeQueueHost {
 function createFakeTransaction(overrides: Partial<WakeQueueTransaction> = {}): WakeQueueTransaction {
   return {
     findInvokableAgent: vi.fn(async () => AGENT),
+    erroredAgentRecoveryWakeupCurrent: vi.fn(async (input) => isErroredAgentRecoveryWakeup(input)),
     isCompletedOnboardingHandoffWake: vi.fn(async () => false),
     skipAlreadyReportedChatWake: vi.fn(async () => false),
     findNextDeferredWake: vi.fn(async () => null),

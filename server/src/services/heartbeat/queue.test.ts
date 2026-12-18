@@ -1376,7 +1376,8 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
 
   it("promotes a person-requested recovery wake deferred behind an errored agent's failed run", async () => {
     const { company, agent, issue, run } = await fixture("failed");
-    await db.update(heartbeatRuns).set({ errorCode: "configuration_incomplete", finishedAt: new Date() })
+    await db.update(heartbeatRuns).set({ errorCode: "configuration_incomplete", finishedAt: new Date(),
+      resultJson: { configurationIncomplete: { reason: "ai_connection_unavailable" } } })
       .where(eq(heartbeatRuns.id, run.id));
     await db.update(agents).set({ status: "error" }).where(eq(agents.id, agent.id));
     await db.update(issues).set({ status: "in_progress", executionRunId: null, checkoutRunId: null })
@@ -1398,9 +1399,11 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       idempotencyKey: `connection-intent:${interactionId}:accepted`,
       payload: { issueId: issue.id, interactionId, interactionKind: "connection_intent",
         interactionStatus: "accepted", mutation: "interaction",
+        repairsProviderAuthentication: true, repairSourceRunId: run.id,
         _paperclipWakeContext: { issueId: issue.id, taskId: issue.id, interactionId,
           interactionKind: "connection_intent", interactionStatus: "accepted", mutation: "interaction",
-          wakeReason: "issue_commented", source: "connection_intent.resolved", forceFreshSession: true } } }).returning();
+          wakeReason: "issue_commented", source: "connection_intent.resolved", forceFreshSession: true,
+          repairSourceRunId: run.id } } }).returning();
     const deps = callbacks(db);
     deps.getAgent.mockImplementation(async (agentId) => db.select().from(agents)
       .where(eq(agents.id, agentId)).then((rows) => rows[0] ?? null));
@@ -1449,9 +1452,11 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       idempotencyKey: `connection-intent:${interactionId}:accepted`,
       payload: { issueId: issue.id, interactionId, interactionKind: "connection_intent",
         interactionStatus: "accepted", mutation: "interaction",
+        repairsProviderAuthentication: true, repairSourceRunId: run.id,
         _paperclipWakeContext: { issueId: issue.id, taskId: issue.id, interactionId,
           interactionKind: "connection_intent", interactionStatus: "accepted", mutation: "interaction",
-          wakeReason: "issue_commented", source: "connection_intent.resolved", forceFreshSession: true } } }).returning();
+          wakeReason: "issue_commented", source: "connection_intent.resolved", forceFreshSession: true,
+          repairSourceRunId: run.id } } }).returning();
     const [hold] = await db.insert(issueTreeHolds).values({ companyId: company.id, rootIssueId: issue.id,
       mode: "pause", status: "active", createdByActorType: "user", createdByUserId: "responsible-user" }).returning();
     await db.insert(issueTreeHoldMembers).values({ companyId: company.id, holdId: hold.id, issueId: issue.id,
@@ -1483,7 +1488,8 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
 
   it("dispatches a person-requested connection repair wake on an errored agent", async () => {
     const { company, agent, issue, run } = await fixture("failed");
-    await db.update(heartbeatRuns).set({ errorCode: "configuration_incomplete", finishedAt: new Date() })
+    await db.update(heartbeatRuns).set({ errorCode: "configuration_incomplete", finishedAt: new Date(),
+      resultJson: { configurationIncomplete: { reason: "ai_connection_unavailable" } } })
       .where(eq(heartbeatRuns.id, run.id));
     await db.update(agents).set({ status: "error" }).where(eq(agents.id, agent.id));
     await db.update(issues).set({ status: "in_progress", executionRunId: null, checkoutRunId: null,
@@ -1508,12 +1514,14 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     const queued = await queue.enqueueWakeup(agent.id, {
       source: "automation", triggerDetail: "system", reason: "issue_commented",
       payload: { issueId: issue.id, interactionId, interactionKind: "connection_intent",
-        interactionStatus: "accepted", mutation: "interaction" },
+        interactionStatus: "accepted", mutation: "interaction",
+        repairsProviderAuthentication: true, repairSourceRunId: run.id },
       idempotencyKey: `connection-intent:${interactionId}:accepted`,
       requestedByActorType: "user", requestedByActorId: "responsible-user",
       contextSnapshot: { issueId: issue.id, taskId: issue.id, interactionId,
         interactionKind: "connection_intent", interactionStatus: "accepted", mutation: "interaction",
-        wakeReason: "issue_commented", source: "connection_intent.resolved", forceFreshSession: true },
+        wakeReason: "issue_commented", source: "connection_intent.resolved", forceFreshSession: true,
+        repairSourceRunId: run.id },
       issueStateGuard: { statuses: ["in_progress", "in_review"], assigneeAgentId: agent.id },
     });
     expect(queued?.status).toBe("queued");

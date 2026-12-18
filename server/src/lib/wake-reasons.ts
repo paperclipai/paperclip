@@ -45,6 +45,29 @@ function acceptedConnectionRepair(
   );
 }
 
+/** True when this wake's recovery classification rests on a connection-repair stamp. */
+export function isConnectionRepairWakeup(request: {
+  payload?: Record<string, unknown> | null;
+}): boolean {
+  const payload = readObject(request.payload) ?? {};
+  const context = readObject(payload[DEFERRED_WAKE_CONTEXT_KEY]) ?? {};
+  return acceptedConnectionRepair(payload, context);
+}
+
+/**
+ * The run whose AI-authentication failure the accepted connection repaired,
+ * stamped beside the repair conclusion so gates can re-derive it against the
+ * agent's current failure instead of trusting the delivery-time booleans.
+ */
+export function connectionRepairSourceRunId(request: {
+  payload?: Record<string, unknown> | null;
+}): string | null {
+  const payload = readObject(request.payload) ?? {};
+  const context = readObject(payload[DEFERRED_WAKE_CONTEXT_KEY]) ?? {};
+  const value = payload.repairSourceRunId ?? context.repairSourceRunId;
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
 export function isPersonRecoveryWakeup(request: {
   requestedByActorType?: string | null;
   reason?: string | null;

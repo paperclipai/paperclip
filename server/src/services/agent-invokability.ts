@@ -1,8 +1,14 @@
-import { and, asc, eq, inArray, notInArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, notInArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents } from "@paperclipai/db";
+import { agents, heartbeatRuns } from "@paperclipai/db";
 import { getAgentWorkEligibility, isAgentStatusInvokable, type AgentEligibilityAgent, type AgentOrgChainHealth } from "@paperclipai/shared";
 import { readAgentReportingChain } from "../lib/agent-reporting-chain.js";
+import { isAiAuthenticationRepairable } from "./ai-auth-failure.js";
+import {
+  connectionRepairSourceRunId,
+  isConnectionRepairWakeup,
+  isErroredAgentRecoveryWakeup,
+} from "../lib/wake-reasons.js";
 
 type AgentStatus = (typeof agents.$inferSelect)["status"];
 
@@ -145,6 +151,65 @@ export async function evaluateErroredAgentRecoveryInvokabilityFromDb(
 ): Promise<AgentInvokability> {
   if (!agent || agent.status !== "error") return evaluateAgentInvokabilityFromDb(db, agent);
   return evaluateAgentInvokability({ ...agent, status: "idle" }, await readAgentReportingChain(db, agent));
+}
+
+/**
+ * Re-derives a wake's connection-repair claim against the agent's current
+ * failure. wakeConnectionIntentAfterResolution stamps the run the accepted
+ * connection repaired (`repairSourceRunId`); the stamp is delivery-time
+ * evidence, so a gate lifting a *current* agent error requires that the
+ * agent's latest run is still that run, failed, and AI-auth repairable. An
+ * unrelated error entered after the acceptance does not match.
+ */
+export async function connectionRepairEvidenceCurrent(
+  db: Db,
+  input: { companyId: string; agentId: string; sourceRunId: string | null | undefined },
+): Promise<boolean> {
+  if (!input.sourceRunId) return false;
+  // finishedAt IS NOT NULL keeps queued/running rows — including the very run
+  // this wake would start — out of "the current error".
+  const [latest] = await db
+    .select({
+      id: heartbeatRuns.id,
+      status: heartbeatRuns.status,
+      errorCode: heartbeatRuns.errorCode,
+      resultJson: heartbeatRuns.resultJson,
+    })
+    .from(heartbeatRuns)
+    .where(and(
+      eq(heartbeatRuns.companyId, input.companyId),
+      eq(heartbeatRuns.agentId, input.agentId),
+      isNotNull(heartbeatRuns.finishedAt),
+    ))
+    .orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+    .limit(1);
+  return latest?.id === input.sourceRunId
+    && latest.status === "failed"
+    && isAiAuthenticationRepairable(latest);
+}
+
+/**
+ * isErroredAgentRecoveryWakeup with the delivery-time connection-repair stamp
+ * re-derived against the agent's current failure. Other recovery markers
+ * (retry, failed-run, recovery-action ids) carry their own evidence and pass
+ * through unchanged.
+ */
+export async function erroredAgentRecoveryWakeupCurrent(
+  db: Db,
+  request: {
+    requestedByActorType?: string | null;
+    reason?: string | null;
+    payload?: Record<string, unknown> | null;
+  },
+  agent: { id: string; companyId: string },
+): Promise<boolean> {
+  if (!isErroredAgentRecoveryWakeup(request)) return false;
+  if (!isConnectionRepairWakeup(request)) return true;
+  return connectionRepairEvidenceCurrent(db, {
+    companyId: agent.companyId,
+    agentId: agent.id,
+    sourceRunId: connectionRepairSourceRunId(request),
+  });
 }
 
 export type ErroredAgentRecoveryPromotion = {
