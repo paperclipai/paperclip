@@ -413,6 +413,9 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     }) : [];
   };
   type SavedQuery = DehydratedState["queries"][number];
+  // Saved reads are settled data with no promise, so hydrate() does not read
+  // dehydratedAt. Use dataUpdatedAt to keep it stable: dehydrate() stamps the
+  // wall clock, which would make unchanged records look changed on every write.
   const projectQuery = (query: SavedQuery, userId: string): SavedQuery => {
     let data = queryDisplayData(query.queryKey, query.state.data, deniedIssues);
     if (hashKey(query.queryKey) === hashKey(queryKeys.auth.session)) {
@@ -422,7 +425,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       const value = object(data)!;
       data = { ...value, pages: (value.pages as unknown[]).slice(0, 1), pageParams: (value.pageParams as unknown[] | undefined)?.slice(0, 1) };
     }
-    return { queryKey: query.queryKey, queryHash: hashKey(query.queryKey), state: { ...query.state, data, error: null, status: "success", fetchStatus: "idle", fetchFailureReason: null, fetchMeta: null } };
+    return { queryKey: query.queryKey, queryHash: hashKey(query.queryKey), dehydratedAt: query.state.dataUpdatedAt, state: { ...query.state, data, error: null, status: "success", fetchStatus: "idle", fetchFailureReason: null, fetchMeta: null } };
   };
   const allowedIssue = (query: { queryKey: readonly unknown[]; state: { data: unknown } }) => {
     const chatRef = taskChatFirstFrameRef(query.queryKey);
@@ -453,7 +456,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
   };
   const restoreState = (entry: Envelope, companyIds: string[]) => {
     const queries = savedQueries(entry, companyIds).filter(allowedIssue)
-      .map(query => ({ queryKey: query.queryKey, queryHash: hashKey(query.queryKey), state: {
+      .map(query => ({ queryKey: query.queryKey, queryHash: hashKey(query.queryKey), dehydratedAt: entry.savedAt, state: {
         data: queryDisplayData(query.queryKey, query.state.data, deniedIssues), dataUpdatedAt: query.state.dataUpdatedAt, dataUpdateCount: 1,
         error: null, errorUpdateCount: 0, errorUpdatedAt: 0, fetchFailureCount: 0, fetchFailureReason: null,
         fetchMeta: null,
