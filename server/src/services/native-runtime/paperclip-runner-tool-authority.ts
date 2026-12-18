@@ -1720,10 +1720,6 @@ export class PaperclipRunnerToolAuthority {
       await audit("unconfirmed").catch(() => undefined);
       if (!verifyOnly && (error instanceof SemanticToolOutcomeUnknownError
         || (error instanceof Error && "code" in error && (error as { code?: unknown }).code === "semantic_tool_outcome_unknown"))) {
-        // download_artifact is create-only and content-verified, so retrying is safe
-        // and never overwrites a conflicting file. Settle with an ordinary error so
-        // the MCP/PRP bridge returns an immediate error response instead of leaving
-        // the tool call unsettled until the client's 3-minute MCP timeout fires.
         const hasHiddenSegment = input.destination.split("/").some(segment => segment.length > 1 && segment.startsWith(".") && segment !== "..");
         const guidance = hasHiddenSegment
           ? "Artifact installation was not confirmed (artifact_install_unconfirmed). The destination includes a hidden directory or file name starting with '.'; some execution hosts refuse hidden paths. Retry with a visible workspace directory whose parent already exists, or retry the same artifact, destination, size and hash to verify an existing file; conflicting files are never overwritten."
