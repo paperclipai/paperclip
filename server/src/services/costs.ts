@@ -823,6 +823,8 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         ? sql`and ${costEvents.occurredAt} <= ${resolvedRange.to.toISOString()}::timestamptz`
         : sql``;
 
+      const hasLegacyRunsInitPlanGuard = sql`EXISTS (SELECT 1 FROM legacy_run_ids)`;
+
       const rows = await db.execute<{
         projectId: string | null;
         projectName: string | null;
@@ -879,7 +881,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             AND al.entity_type = 'issue'
             AND al.run_id = lr.legacy_run_id
             AND al.entity_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-          WHERE EXISTS (SELECT 1 FROM legacy_run_ids)
+          WHERE ${hasLegacyRunsInitPlanGuard}
         ),
         run_project_links AS (
           SELECT
@@ -890,6 +892,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             ON iss.id = ril.issue_id
             AND iss.company_id = ${companyId}
             AND iss.project_id IS NOT NULL
+          WHERE ${hasLegacyRunsInitPlanGuard}
           GROUP BY ril.run_id
           HAVING count(distinct iss.project_id) = 1
         ),

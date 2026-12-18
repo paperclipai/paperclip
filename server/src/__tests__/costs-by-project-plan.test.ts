@@ -400,7 +400,7 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
       expect(rplDescendants.some((n) => n["Node Type"] === "Limit")).toBe(false);
       expect(rplDescendants.some((n) => n["Node Type"] === "Subquery Scan")).toBe(false);
       expect(
-        nodes.some((n) => n["Node Type"] === "Result" && typeof n["One-Time Filter"] === "string"),
+        rplDescendants.some((n) => n["Node Type"] === "Result" && typeof n["One-Time Filter"] === "string"),
       ).toBe(true);
       expect(
         rplDescendants.some(
@@ -421,6 +421,16 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
 
   it("gates activity_log and issues behind a one-time filter with zero loops on large all-time windows with zero legacy runs", async () => {
     const fixture = await seedByProjectCompanyFixture(db, { label: "ZeroLegacyAllTime" });
+    await db.execute(sql`
+      insert into issues (company_id, project_id, title, issue_number, identifier)
+      select
+        ${fixture.companyId}::uuid,
+        ${fixture.projectA}::uuid,
+        'Zero legacy filler issue ' || g::text,
+        g + 10,
+        'ZLF-' || (g + 10)::text
+      from generate_series(1, 300) g
+    `);
     const modernRunId = randomUUID();
 
     await db.insert(heartbeatRuns).values({
