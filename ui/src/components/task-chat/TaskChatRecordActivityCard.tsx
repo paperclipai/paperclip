@@ -30,13 +30,17 @@ export function TaskChatRecordActivityCard({
     if (!companyId || recordIds.length === 0 || retryingLoad) return;
     setRetryingLoad(true);
     try {
-      await Promise.all(
-        recordIds.map((recordId) =>
-          queryClient.refetchQueries({
-            queryKey: queryKeys.records.detail(companyId, recordId),
-          }),
-        ),
-      );
+      if (item.onRetry) {
+        await item.onRetry();
+      } else {
+        await Promise.all(
+          recordIds.map((recordId) =>
+            queryClient.refetchQueries({
+              queryKey: queryKeys.records.detail(companyId, recordId),
+            }),
+          ),
+        );
+      }
     } finally {
       setRetryingLoad(false);
     }

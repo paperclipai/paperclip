@@ -201,6 +201,7 @@ export abstract class CodexSessionState {
   readonly pendingRuntimeRequestMap = new Map<string, PendingRuntimeRequest>();
   notificationIdentityDiagnostics = 0;
   readonly lineageByThread = new Map<string, HarnessThreadLineageEntry>();
+  readonly descendantThreadIds = new Set<string>();
   currentGoal: HarnessThreadGoal | null = null;
   interruptQueued = false;
   steerSequence = 0;

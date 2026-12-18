@@ -8,7 +8,7 @@ import { forbidden } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { promptInjectionPreventionService } from "../services/prompt-injection-prevention.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { listOpenRouterModels } from "../services/openrouter-models.js";
+import { listOpenRouterModels, warmOpenRouterModelsCache } from "../services/openrouter-models.js";
 
 export function promptInjectionPreventionRoutes(db: Db) {
   const router = Router();
@@ -24,6 +24,9 @@ export function promptInjectionPreventionRoutes(db: Db) {
     ]);
     if (choicesResult.status === "rejected") throw choicesResult.reason;
     if (settingsResult.status === "rejected") throw settingsResult.reason;
+    if (choicesResult.value.length > 0) {
+      warmOpenRouterModelsCache();
+    }
     res.json({ canManage, settings: settingsResult.value, choices: choicesResult.value });
   });
   router.put("/companies/:companyId/prompt-injection-prevention", validate(updatePromptInjectionPreventionSchema), async (req, res) => {

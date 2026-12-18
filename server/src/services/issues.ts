@@ -7882,6 +7882,7 @@ export function issueService(db: Db) {
         responsibleUserId: issues.responsibleUserId,
         executionWorkspaceId: issues.executionWorkspaceId,
         conversationAgentId: issues.conversationAgentId,
+        conversationUserId: issues.conversationUserId,
       })
       .from(issues)
       .where(eq(issues.id, id))
@@ -7904,6 +7905,7 @@ export function issueService(db: Db) {
         responsibleUserId: issues.responsibleUserId,
         executionWorkspaceId: issues.executionWorkspaceId,
         conversationAgentId: issues.conversationAgentId,
+        conversationUserId: issues.conversationUserId,
       })
       .from(issues)
       .where(eq(issues.identifier, identifier.toUpperCase()))

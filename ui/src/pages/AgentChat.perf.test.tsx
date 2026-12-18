@@ -1286,4 +1286,85 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     expect(callArgs?.[1]).toBe(COMPANY_ID);
     expect(callArgs?.[2]).toEqual(expect.objectContaining({ signal: expect.any(AbortSignal) }));
   });
+
+  it("does not fire a redundant chat-bootstrap when switching back to a warm-but-stale chat", async () => {
+    const agentA: Agent = { ...AGENT, id: "agent-warm-a", name: "Codie", urlKey: "codie" };
+    const agentB: Agent = { ...AGENT, id: "agent-warm-b", name: "Dot", urlKey: "dot" };
+    const chatA = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa11",
+      identifier: "ACME-301",
+      companyId: COMPANY_ID,
+      conversationAgentId: agentA.id,
+      conversationUserId: USER_ID,
+      updatedAt: "2026-10-30T12:03:00.000Z",
+    } as unknown as Issue;
+    const chatB = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa12",
+      identifier: "ACME-302",
+      companyId: COMPANY_ID,
+      conversationAgentId: agentB.id,
+      conversationUserId: USER_ID,
+      updatedAt: "2026-10-30T12:02:00.000Z",
+    } as unknown as Issue;
+
+    mocks.listAgents.mockResolvedValue([agentA, agentB]);
+    mocks.listChats.mockResolvedValue([chatA, chatB]);
+    mocks.getChat.mockImplementation(async (_companyId: string, ref: string) =>
+      ref === agentA.id || ref === agentA.urlKey ? chatA : ref === agentB.id || ref === agentB.urlKey ? chatB : null,
+    );
+    mocks.chatBootstrap.mockResolvedValue({ items: [] });
+
+    client.setQueryData(queryKeys.auth.session, {
+      session: { id: "s1", userId: USER_ID },
+      user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
+      sentryDsn: null,
+    });
+    client.setQueryData(queryKeys.agents.list(COMPANY_ID), [agentA, agentB]);
+    client.setQueryData(queryKeys.agentChats.list(COMPANY_ID, USER_ID), [chatA, chatB]);
+
+    // Simulate chatA already loaded earlier in this session (all 5 history keys cached with stale timestamp = 1, >30s old).
+    client.setQueryData([...queryKeys.issues.activity(chatA.id), "recent"], [], { updatedAt: 1 });
+    client.setQueryData([...queryKeys.issues.runs(chatA.id), "recent-window"], { runs: [], hasEarlierRuns: false }, { updatedAt: 1 });
+    client.setQueryData(queryKeys.issues.interactions(chatA.id), [], { updatedAt: 1 });
+    client.setQueryData(queryKeys.issues.attachments(chatA.id), [], { updatedAt: 1 });
+    client.setQueryData(queryKeys.issues.liveRuns(chatA.id), [], { updatedAt: 1 });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/chats/codie"]}>
+            <AgentConversationsSidebar />
+            <Routes>
+              <Route path="/:companyPrefix/chats/:agentRef" element={<AgentChat />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => { await Promise.resolve(); });
+
+    // Warm-but-stale chatA must NOT fire a redundant chat-bootstrap.
+    expect(mocks.chatBootstrap).not.toHaveBeenCalled();
+
+    // Switching to cold chatB fires 1 bootstrap for chatB.
+    const linkB = container.querySelector<HTMLAnchorElement>('a[href*="/chats/dot"]');
+    expect(linkB).not.toBeNull();
+    await act(async () => {
+      linkB!.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+      linkB!.click();
+      await Promise.resolve();
+    });
+    expect(mocks.chatBootstrap).toHaveBeenCalledTimes(1);
+    expect(mocks.chatBootstrap).toHaveBeenLastCalledWith(COMPANY_ID, [chatB.id]);
+
+    // Switching back to warm-but-stale chatA fires 0 additional chat-bootstrap calls.
+    const linkA = container.querySelector<HTMLAnchorElement>('a[href*="/chats/codie"]');
+    expect(linkA).not.toBeNull();
+    await act(async () => {
+      linkA!.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+      linkA!.click();
+      await Promise.resolve();
+    });
+    expect(mocks.chatBootstrap).toHaveBeenCalledTimes(1);
+  });
 });

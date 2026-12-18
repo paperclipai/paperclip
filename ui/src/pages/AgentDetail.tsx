@@ -6,8 +6,18 @@ import { grokBotApi } from "@/api/grokBot";
 import { GrokBotWorkSummary } from "@/components/GrokBotWorkSummary";
 import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
+import { findManagedAiHarnessForAgent } from "@/components/ai-connections/managed-harness";
+import { AppLogo } from "@/pages/apps/AppLogo";
+import { aiConnectionsApi } from "@/api/ai-connections";
 import { ProviderFailureNotice } from "@/components/ProviderFailureNotice";
-import { readProviderFailure, runFailureMessage } from "@paperclipai/shared";
+import {
+  AI_PROVIDER_PLUGIN_HARNESSES,
+  agentHarnessType,
+  aiRuntimeConnectionBindingSchema,
+  readProviderFailure,
+  runFailureMessage,
+  type AiRuntimeConnectionBinding,
+} from "@paperclipai/shared";
 import { AgentConnectionInstructions } from "@/features/connections/ConnectionInstructions";
 import type { AgentInstructionCandidate, AgentInstructionsBundle } from "@paperclipai/shared";
 import { InstructionHistory } from "../components/InstructionHistory";
@@ -222,7 +232,7 @@ export {
   heartbeatProgressLogLineKey,
   RunInvocationCard,
 } from "../components/run-log/RunDetails";
-import { ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 
 const AgentAdvancedTab = lazy(() => import("./AgentAdvancedTab").then(module => ({ default: module.AgentAdvancedTab })));
 
@@ -347,6 +357,39 @@ function agentViewDescription(view: AgentDetailView, name: string): string | nul
     default:
       return null;
   }
+}
+
+const AI_PROVIDER_PLUGIN_HARNESS_SET = new Set<string>(AI_PROVIDER_PLUGIN_HARNESSES);
+const AGENT_DETAIL_HEADER_AI_ACCOUNTS_STALE_TIME_MS = 30_000;
+
+export function agentDetailHeaderAiAccountsQueryOptions(input: {
+  companyId: string | null | undefined;
+  agentId: string | null | undefined;
+  adapterType: string | null | undefined;
+  adapterConfig?: Record<string, unknown> | null;
+  aiBinding: AiRuntimeConnectionBinding | undefined;
+  isRedirectingToDefaultTab: boolean;
+  listAiConnections?: typeof aiConnectionsApi.list;
+}) {
+  const listAiConnections = input.listAiConnections ?? aiConnectionsApi.list;
+  const harnessType = input.adapterType ? agentHarnessType(input.adapterType, input.adapterConfig ?? undefined) : null;
+  const canMatchManagedHarness = Boolean(
+    !input.isRedirectingToDefaultTab
+    && input.companyId
+    && input.agentId
+    && harnessType
+    && AI_PROVIDER_PLUGIN_HARNESS_SET.has(harnessType)
+    && input.aiBinding
+    && (input.aiBinding.mode === "shared" || input.aiBinding.mode === "delegated")
+    && input.aiBinding.method === "api_key",
+  );
+  return {
+    queryKey: ["ai-connections", input.companyId ?? "__none__"] as const,
+    queryFn: () => listAiConnections(input.companyId!),
+    enabled: canMatchManagedHarness,
+    staleTime: AGENT_DETAIL_HEADER_AI_ACCOUNTS_STALE_TIME_MS,
+    refetchOnWindowFocus: false as const,
+  };
 }
 
 export function AgentDetail() {
@@ -531,6 +574,33 @@ export function AgentDetail() {
     queryFn: () => agentsApi.runtimeState(resolvedAgentId!, resolvedCompanyId ?? undefined),
     enabled: Boolean(resolvedAgentId) && needsOverviewData,
   });
+
+  const agentAiBinding = useMemo(
+    () => aiRuntimeConnectionBindingSchema.safeParse(asRecord(agent?.runtimeConfig)?.aiConnection).data,
+    [agent?.runtimeConfig],
+  );
+  const { data: headerAiAccounts } = useQuery(
+    agentDetailHeaderAiAccountsQueryOptions({
+      companyId: resolvedCompanyId,
+      agentId: resolvedAgentId,
+      adapterType: agent?.adapterType,
+      adapterConfig: asRecord(agent?.adapterConfig),
+      aiBinding: agentAiBinding,
+      isRedirectingToDefaultTab,
+    }),
+  );
+  const headerManagedHarness = useMemo(
+    () =>
+      agent
+        ? findManagedAiHarnessForAgent({
+            harnessType: agentHarnessType(agent.adapterType, agent.adapterConfig),
+            aiConnection: agentAiBinding,
+            connections: headerAiAccounts?.connections,
+            pluginProviders: headerAiAccounts?.pluginProviders,
+          })
+        : null,
+    [agent, agentAiBinding, headerAiAccounts?.connections, headerAiAccounts?.pluginProviders],
+  );
 
   const { data: heartbeats } = useQuery(
     agentDetailHeartbeatsQueryOptions({
@@ -977,13 +1047,22 @@ export function AgentDetail() {
           <div className="mt-1 flex min-w-0 items-center gap-2 text-sm leading-5 text-muted-foreground">
             <Link
               to={agentDetailHref(canonicalAgentRef, "runtime")}
-              aria-label={`Open ${getAdapterDisplay(agentDisplayAdapterType(agent)).label} harness settings`}
+              aria-label={`Open ${headerManagedHarness?.label ?? getAdapterDisplay(agentDisplayAdapterType(agent)).label} harness settings`}
               className="flex shrink-0 items-center gap-1 rounded-sm no-underline transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
             >
-              {agent.adapterType === "claude_local" || agent.adapterType === "codex_local"
+              {headerManagedHarness ? (
+                <AppLogo
+                  name={headerManagedHarness.label}
+                  brandKey={headerManagedHarness.slug}
+                  logoUrl={headerManagedHarness.logoUrl}
+                  darkLogoUrl={headerManagedHarness.darkLogoUrl}
+                  size={16}
+                  compact
+                />
+              ) : agent.adapterType === "claude_local" || agent.adapterType === "codex_local"
                 ? <img src={`/brands/${agent.adapterType === "claude_local" ? "claude" : "codex"}-color.svg`} className="-ml-0.5 size-4" alt="" />
                 : null}
-              <span>{getAdapterDisplay(agentDisplayAdapterType(agent)).label}</span>
+              <span>{headerManagedHarness?.label ?? getAdapterDisplay(agentDisplayAdapterType(agent)).label}</span>
             </Link>
             <span aria-hidden="true">•</span>
             <InlineEditor
@@ -1481,7 +1560,7 @@ function LatestRunCard({
               <span className="font-mono text-xs text-muted-foreground">
                 {task.identifier ?? task.id.slice(0, 8)}
               </span>
-              <span className="truncate text-xs">{task.title}</span>
+              <span className={cn("truncate text-xs", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span>
             </>
           ) : (
             <>
@@ -4004,7 +4083,7 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
               >
                 <div className="flex items-center gap-2 min-w-0">
                   <StatusBadge status={issue.status} />
-                  <span className="truncate">{issue.title}</span>
+                  <span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{issue.title}</span>
                 </div>
                 <span className="font-mono text-muted-foreground shrink-0 ml-2">{issue.identifier ?? issue.issueId.slice(0, 8)}</span>
               </Link>

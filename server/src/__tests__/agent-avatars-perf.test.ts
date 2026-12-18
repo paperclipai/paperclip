@@ -2,16 +2,28 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import express from "express";
 import type { Server } from "node:http";
 import sharp from "sharp";
-import { AGENT_PALETTE_IDS, appearanceForPalette, type AgentAvatarSize, type AgentAvatarView } from "@paperclipai/shared";
+import {
+  AGENT_PALETTE_IDS,
+  appearanceForPalette,
+  type AgentAvatarSize,
+  type AgentAvatarView,
+  type CharacterPaletteId,
+} from "@paperclipai/shared";
 import { renderAgentSvg } from "@paperclipai/shared/cliplab/static";
 import {
   AvatarAdmissionError,
   avatarGeometryGroup,
   avatarGeometryKey,
   createAgentAvatarService,
+  DEFAULT_AGENT_AVATAR_PREWARM_SIZES,
   type AgentAvatarRequest,
 } from "../services/agent-avatars.js";
 import { createAgentAvatarPool } from "../services/agent-avatar-pool.js";
+import {
+  clearAgentAvatarSvgTemplateCache,
+  renderAgentAvatarSvg,
+} from "../services/agent-avatar-worker.js";
+import { idleWorkSnapshot, startTaskDrain, stopTaskDrain } from "../services/task-admission.js";
 import { agentAvatarRoutes } from "../routes/agent-avatars.js";
 
 const cleanups: Array<() => Promise<unknown>> = [];
@@ -474,5 +486,248 @@ describe("agent avatar multi-size downscale, dedup, and sleep-safe pool lifecycl
     await closePromise;
     expect(activeFinished).toBe(true);
     expect(closeResolved).toBe(true);
+  });
+
+  it("recolors cached cap-v1 SVG templates identically to direct renderAgentSvg across palettes, sizes, poses, and views", async () => {
+    clearAgentAvatarSvgTemplateCache();
+    const stripMetadata = (svg: string) => svg.replace(/<metadata>[\s\S]*?<\/metadata>/, "");
+    const allPalettes: CharacterPaletteId[] = [...AGENT_PALETTE_IDS, "muted-dream"];
+
+    // Verify all 18 palettes across both flat-fill (16, 24) and toon-shaded (32, 48, 64) tiers and both views
+    for (const view of ["front", "portrait"] as const) {
+      for (const size of [16, 24, 32, 48, 64] as const) {
+        for (const palette of allPalettes) {
+          const req = makeRequest({
+            appearance: appearanceForPalette(palette === "muted-dream" ? AGENT_PALETTE_IDS[0] : palette),
+            muted: palette === "muted-dream",
+            size,
+            scale: 2,
+            pose: "rest",
+            view,
+          });
+          const templated = renderAgentAvatarSvg(req);
+          const direct = stripMetadata(
+            renderAgentSvg(req.appearance, req.size, req.scale, req.pose, req.muted, req.view),
+          );
+          expect(templated).toBe(direct);
+        }
+      }
+    }
+
+    // Verify non-rest poses as well and prove zero pixel diff after sharp PNG rasterization
+    for (const pose of ["working", "thinking"] as const) {
+      for (const palette of ["pink-lemonade", "lime-lagoon", "muted-dream"] as const) {
+        const req = makeRequest({
+          appearance: appearanceForPalette(palette === "muted-dream" ? AGENT_PALETTE_IDS[0] : palette),
+          muted: palette === "muted-dream",
+          size: 32,
+          scale: 2,
+          pose,
+          view: "front",
+        });
+        const templated = renderAgentAvatarSvg(req);
+        const direct = stripMetadata(
+          renderAgentSvg(req.appearance, req.size, req.scale, req.pose, req.muted, req.view),
+        );
+        expect(templated).toBe(direct);
+
+        const templatedRaw = await sharp(Buffer.from(templated)).ensureAlpha().raw().toBuffer();
+        const directRaw = await sharp(Buffer.from(direct)).ensureAlpha().raw().toBuffer();
+        expect(templatedRaw.equals(directRaw)).toBe(true);
+      }
+    }
+  }, 20_000);
+
+  it("prewarms canonical rest.png palettes once, serves 1x/same-geometry via downscale, coalesces foreground joins, and respects budget & storage guards", async () => {
+    expect(DEFAULT_AGENT_AVATAR_PREWARM_SIZES).toEqual([24, 32, 16, 20, 48]);
+
+    let firstRelease!: () => void;
+    let firstBlocked = true;
+    const render = vi.fn(async (req: AgentAvatarRequest) => {
+      if (firstBlocked) {
+        firstBlocked = false;
+        await new Promise<void>((resolve) => {
+          firstRelease = resolve;
+        });
+      }
+      return makeSyntheticPng(req.size * req.scale);
+    });
+
+    const service = createAgentAvatarService(null, render, {
+      prewarmSizes: [24, 48],
+    });
+    cleanups.push(() => service.close());
+
+    // Start prewarm and verify trackIdleWork sees active work while in-flight
+    const prewarmPromise = service.prewarmCommonRest();
+    let warmedCount: number;
+    let duplicateCount: number;
+    let joinedResult: Awaited<ReturnType<typeof service.get>>;
+    try {
+      await vi.waitFor(() => expect(render).toHaveBeenCalledTimes(1));
+      expect(idleWorkSnapshot().active).toBeGreaterThanOrEqual(1);
+
+      // Concurrent foreground get() for the first palette coalesces onto the in-flight prewarm render
+      const firstPaletteReq = makeRequest({
+        appearance: appearanceForPalette(AGENT_PALETTE_IDS[0]),
+        size: 24,
+        scale: 2,
+        pose: "rest",
+        view: "front",
+        background: "transparent",
+      });
+      const joinedForeground = service.get(firstPaletteReq, "browser-client");
+      // Second prewarmCommonRest() call while in-flight coalesces onto the same promise
+      const duplicatePrewarm = service.prewarmCommonRest();
+
+      firstRelease();
+      [warmedCount, duplicateCount, joinedResult] = await Promise.all([
+        prewarmPromise,
+        duplicatePrewarm,
+        joinedForeground,
+      ]);
+    } finally {
+      firstRelease?.();
+    }
+    const expectedCount = (AGENT_PALETTE_IDS.length + 1) * 2;
+    expect(warmedCount).toBe(expectedCount);
+    expect(duplicateCount).toBe(expectedCount);
+    expect(render).toHaveBeenCalledTimes(expectedCount);
+    expect(await sharp(joinedResult.bytes).metadata()).toMatchObject({ width: 48, height: 48, format: "png" });
+
+    // Subsequent 2x requests hit L1 memory, and 1x / 40@2x requests downscale with 0 extra renders
+    for (const [size, scale, expectedPx] of [
+      [24, 2, 48],
+      [24, 1, 24],
+      [48, 2, 96],
+      [48, 1, 48],
+      [40, 2, 80],
+      [40, 1, 40],
+    ] as const) {
+      const res = await service.get(
+        makeRequest({ appearance: appearanceForPalette("pink-lemonade"), size, scale, pose: "rest" }),
+      );
+      expect(await sharp(res.bytes).metadata()).toMatchObject({ width: expectedPx, height: expectedPx, format: "png" });
+    }
+    expect(render).toHaveBeenCalledTimes(expectedCount);
+
+    // Calling prewarmCommonRest() again after completion is an idempotent no-op
+    expect(await service.prewarmCommonRest()).toBe(0);
+    expect(render).toHaveBeenCalledTimes(expectedCount);
+
+    // Strictly enforces the 25% maxCacheBytes byte allowance: an oversized PNG is not cached,
+    // and prewarm stops as soon as the next PNG would exceed the remaining 25% byte budget.
+    const samplePng = await makeSyntheticPng(48);
+    const oversizedRender = vi.fn(async () => samplePng);
+    const oversizedBudgetService = createAgentAvatarService(null, oversizedRender, {
+      maxCacheBytes: samplePng.length * 4 - 4, // 25% allowance is 1 byte smaller than a single PNG
+      prewarmSizes: [24],
+    });
+    cleanups.push(() => oversizedBudgetService.close());
+    expect(await oversizedBudgetService.prewarmCommonRest()).toBe(0);
+    expect(oversizedRender).toHaveBeenCalledTimes(1);
+    // Because the first PNG did not fit within the 25% allowance, it was not cached and get() renders fresh
+    await oversizedBudgetService.get(
+      makeRequest({ appearance: appearanceForPalette(AGENT_PALETTE_IDS[0]), size: 24, scale: 2, pose: "rest" }),
+    );
+    expect(oversizedRender).toHaveBeenCalledTimes(2);
+
+    const exactTwoRender = vi.fn(async () => samplePng);
+    const exactTwoService = createAgentAvatarService(null, exactTwoRender, {
+      maxCacheBytes: samplePng.length * 2 * 4, // 25% allowance fits exactly 2 PNGs
+      prewarmSizes: [24],
+    });
+    cleanups.push(() => exactTwoService.close());
+    expect(await exactTwoService.prewarmCommonRest()).toBe(2);
+    expect(exactTwoRender).toHaveBeenCalledTimes(2);
+    // First 2 palettes are warm in memory (0 extra renders); 3rd palette was not cached
+    await exactTwoService.get(
+      makeRequest({ appearance: appearanceForPalette(AGENT_PALETTE_IDS[0]), size: 24, scale: 2, pose: "rest" }),
+    );
+    await exactTwoService.get(
+      makeRequest({ appearance: appearanceForPalette(AGENT_PALETTE_IDS[1]), size: 24, scale: 2, pose: "rest" }),
+    );
+    expect(exactTwoRender).toHaveBeenCalledTimes(2);
+    await exactTwoService.get(
+      makeRequest({ appearance: appearanceForPalette(AGENT_PALETTE_IDS[2]), size: 24, scale: 2, pose: "rest" }),
+    );
+    expect(exactTwoRender).toHaveBeenCalledTimes(3);
+
+    // Never runs background prewarm when a storage provider is attached (0 remote storage calls)
+    const fakeStorage = {
+      getObject: vi.fn(async () => {
+        throw new Error("must not call storage during prewarm");
+      }),
+      putObject: vi.fn(async () => {
+        throw new Error("must not call storage during prewarm");
+      }),
+    };
+    const storageRender = vi.fn(async () => makeSyntheticPng(48));
+    const storageService = createAgentAvatarService(fakeStorage as never, storageRender, { prewarmSizes: [24] });
+    cleanups.push(() => storageService.close());
+    expect(await storageService.prewarmCommonRest()).toBe(0);
+    expect(storageRender).not.toHaveBeenCalled();
+    expect(fakeStorage.getObject).not.toHaveBeenCalled();
+    expect(fakeStorage.putObject).not.toHaveBeenCalled();
+  });
+
+  it("skips and aborts prewarming under idle task drain and shuts down cleanly on close()", async () => {
+    cleanups.push(async () => {
+      stopTaskDrain();
+    });
+
+    const render = vi.fn(async (req: AgentAvatarRequest) => makeSyntheticPng(req.size * req.scale));
+    const drainedService = createAgentAvatarService(null, render, { prewarmSizes: [24] });
+    cleanups.push(() => drainedService.close());
+
+    startTaskDrain({ purpose: "idle" });
+    expect(await drainedService.prewarmCommonRest()).toBe(0);
+    expect(render).not.toHaveBeenCalled();
+    stopTaskDrain();
+
+    // Starting idle drain mid-prewarm stops remaining palettes immediately
+    let releaseFirst!: () => void;
+    let calls = 0;
+    const midDrainRender = vi.fn(async (req: AgentAvatarRequest) => {
+      calls++;
+      if (calls === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      return makeSyntheticPng(req.size * req.scale);
+    });
+    const midDrainService = createAgentAvatarService(null, midDrainRender, { prewarmSizes: [24] });
+    cleanups.push(() => midDrainService.close());
+
+    const midPrewarm = midDrainService.prewarmCommonRest();
+    await vi.waitFor(() => expect(midDrainRender).toHaveBeenCalledTimes(1));
+    startTaskDrain({ purpose: "idle" });
+    releaseFirst();
+    expect(await midPrewarm).toBe(1);
+    expect(midDrainRender).toHaveBeenCalledTimes(1);
+    stopTaskDrain();
+
+    // Closing a service while prewarm is active cancels remaining renders cleanly
+    let releaseCloseRender!: () => void;
+    const closeRender = vi.fn(async (req: AgentAvatarRequest) => {
+      await new Promise<void>((resolve) => {
+        releaseCloseRender = resolve;
+      });
+      return makeSyntheticPng(req.size * req.scale);
+    });
+    const closingService = createAgentAvatarService(null, closeRender, { prewarmSizes: [24] });
+    const closingPrewarm = closingService.prewarmCommonRest();
+    await vi.waitFor(() => expect(closeRender).toHaveBeenCalledTimes(1));
+
+    const closePromise = closingService.close();
+    releaseCloseRender();
+    await closePromise;
+    expect(await closingPrewarm).toBe(1);
+    expect(closeRender).toHaveBeenCalledTimes(1);
+
+    // Explicit startup prewarm option on agentAvatarRoutes tears down cleanly on close()
+    const routes = agentAvatarRoutes(undefined, { prewarmOnStartup: true });
+    await routes.close();
   });
 });

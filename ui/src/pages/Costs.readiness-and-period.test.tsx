@@ -1,0 +1,428 @@
+// @vitest-environment jsdom
+
+import { act, type ReactNode } from "react";
+import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { BudgetOverview, SubscriptionCostReport } from "@paperclipai/shared";
+import { readPageContentGates, resetPageContentGatesForTest } from "@/lib/browser-tracing/page-content-gates";
+import * as CostsModule from "./Costs";
+import { AuditHub } from "./audit/AuditHub";
+
+const mockNavigate = vi.hoisted(() => vi.fn());
+const mockState = vi.hoisted(() => ({
+  searchParams: new URLSearchParams(),
+}));
+
+const mockSubscriptionsReport = vi.hoisted(() => vi.fn());
+const mockSubscriptionsRefresh = vi.hoisted(() => vi.fn());
+const mockBudgetsOverview = vi.hoisted(() => vi.fn());
+const mockCostsSummary = vi.hoisted(() => vi.fn());
+const mockCostsByAgent = vi.hoisted(() => vi.fn());
+const mockCostsByProject = vi.hoisted(() => vi.fn());
+const mockCostsByAgentModel = vi.hoisted(() => vi.fn());
+const mockCostsByUser = vi.hoisted(() => vi.fn());
+const mockFinanceSummary = vi.hoisted(() => vi.fn());
+const mockDecisionHistory = vi.hoisted(() => vi.fn());
+const mockFastResponseHistory = vi.hoisted(() => vi.fn());
+
+vi.mock("@/context/SidebarContext", () => ({
+  useSidebar: () => ({ isMobile: false }),
+}));
+
+vi.mock("@/context/CompanyContext", () => ({
+  useCompany: () => ({
+    selectedCompanyId: "company-1",
+    selectedCompany: { id: "company-1", name: "Example Org", issuePrefix: "TST", status: "active", pauseReason: null },
+  }),
+}));
+
+vi.mock("@/context/BreadcrumbContext", () => ({
+  useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }),
+}));
+
+vi.mock("@/hooks/useCloudInstance", () => ({
+  useCloudInstance: () => ({ managed: false }),
+}));
+
+vi.mock("@/hooks/useHiddenSettings", () => ({
+  useHiddenSettings: () => ({ hidden: new Set() }),
+}));
+
+vi.mock("@/hooks/useFastResponsesEnabled", () => ({
+  useFastResponsesEnabled: () => ({ enabled: true }),
+}));
+
+vi.mock("@/lib/router", () => ({
+  Link: ({ to, children, className }: { to: string; children: ReactNode; className?: string }) => (
+    <a href={to} className={className}>{children}</a>
+  ),
+  useNavigate: () => mockNavigate,
+  useSearchParams: () => [
+    mockState.searchParams,
+    (updater: URLSearchParams | ((prev: URLSearchParams) => URLSearchParams)) => {
+      mockState.searchParams = typeof updater === "function" ? updater(mockState.searchParams) : new URLSearchParams(updater);
+    },
+  ],
+}));
+
+vi.mock("../api/subscriptions", () => ({
+  subscriptionsApi: {
+    report: (...args: unknown[]) => mockSubscriptionsReport(...args),
+    refresh: (...args: unknown[]) => mockSubscriptionsRefresh(...args),
+    update: vi.fn(),
+    link: vi.fn(),
+  },
+}));
+
+vi.mock("../api/budgets", () => ({
+  budgetsApi: {
+    overview: (...args: unknown[]) => mockBudgetsOverview(...args),
+    upsertPolicy: vi.fn(),
+    resolveIncident: vi.fn(),
+  },
+}));
+
+vi.mock("../api/costs", () => ({
+  costsApi: {
+    summary: (...args: unknown[]) => mockCostsSummary(...args),
+    byAgent: (...args: unknown[]) => mockCostsByAgent(...args),
+    byProject: (...args: unknown[]) => mockCostsByProject(...args),
+    byAgentModel: (...args: unknown[]) => mockCostsByAgentModel(...args),
+    byUser: (...args: unknown[]) => mockCostsByUser(...args),
+    financeSummary: (...args: unknown[]) => mockFinanceSummary(...args),
+    financeByBiller: vi.fn().mockResolvedValue([]),
+    financeByKind: vi.fn().mockResolvedValue([]),
+    financeEvents: vi.fn().mockResolvedValue([]),
+    byProvider: vi.fn().mockResolvedValue([]),
+    byBiller: vi.fn().mockResolvedValue([]),
+    windowSpend: vi.fn().mockResolvedValue([]),
+    quotaWindows: vi.fn().mockResolvedValue([]),
+    dataQuality: vi.fn(),
+    retryAccounting: vi.fn(),
+  },
+}));
+
+vi.mock("@/api/decision-models", () => ({
+  decisionModelsApi: {
+    history: (...args: unknown[]) => mockDecisionHistory(...args),
+  },
+}));
+
+vi.mock("@/api/fast-responses", () => ({
+  fastResponsesApi: {
+    history: (...args: unknown[]) => mockFastResponseHistory(...args),
+  },
+}));
+
+const emptyUsage = {
+  inputTokens: 0,
+  cachedInputTokens: 0,
+  outputTokens: 0,
+  costCents: "0.0000000",
+  eventCount: 0,
+  estimatedEventCount: 0,
+  unpricedEventCount: 0,
+};
+
+function makeSubscriptionReport(lastCheckedAt: string | null): SubscriptionCostReport {
+  return {
+    canRefresh: true,
+    asOf: new Date().toISOString(),
+    accounts: [
+      {
+        id: "sub-1",
+        provider: "openai",
+        name: "OpenAI subscription",
+        ownerUserId: "user-1",
+        ownerName: "Alice",
+        shared: false,
+        identityVerified: true,
+        detectedPlan: "plus",
+        observedAt: lastCheckedAt,
+        lastCheckedAt,
+        refreshStatus: "ok",
+        canEdit: true,
+        price: {
+          revision: 1,
+          plan: "Plus",
+          amountCents: "2000.0000000",
+          monthlyCents: "2000.0000000",
+          currency: "USD",
+          cadence: "month",
+          status: "active",
+          source: "catalog",
+          sourceUrl: null,
+          effectiveAt: new Date().toISOString(),
+        },
+        usage: emptyUsage,
+        agents: [],
+      },
+    ],
+    monthlyTotals: [{ currency: "USD", amountCents: "2000.0000000", estimatedCount: 1 }],
+    activeCount: 1,
+    unknownPriceCount: 0,
+    unidentifiedAccountCount: 0,
+    api: emptyUsage,
+    subscription: emptyUsage,
+    unknown: emptyUsage,
+    unattributedSubscription: emptyUsage,
+  };
+}
+
+const emptyOverview: BudgetOverview = {
+  companyId: "company-1",
+  policies: [],
+  activeIncidents: [],
+  pausedAgentCount: 0,
+  pausedProjectCount: 0,
+  pendingApprovalCount: 0,
+};
+
+const defaultSummary = {
+  companyId: "company-1",
+  eventCount: 0,
+  unpricedEventCount: 0,
+  unknownBillingEventCount: 0,
+  estimatedEventCount: 0,
+  pendingRunCount: 0,
+  pricingComplete: true,
+  spendCents: 0,
+  spendCentsExact: "0.0000000",
+  budgetCents: 0,
+  utilizationPercent: 0,
+};
+
+describe("Costs readiness, period switches, and skipped subscription refresh", () => {
+  let container: HTMLDivElement;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockState.searchParams = new URLSearchParams();
+    CostsModule.resetSubscriptionRefreshCooldownForTests();
+    container = document.createElement("div");
+    document.body.appendChild(container);
+
+    mockSubscriptionsReport.mockResolvedValue(makeSubscriptionReport(new Date().toISOString()));
+    mockSubscriptionsRefresh.mockResolvedValue({ status: "accepted" });
+    mockBudgetsOverview.mockResolvedValue(emptyOverview);
+    mockCostsSummary.mockResolvedValue(defaultSummary);
+    mockCostsByAgent.mockResolvedValue([]);
+    mockCostsByProject.mockResolvedValue([]);
+    mockCostsByAgentModel.mockResolvedValue([]);
+    mockCostsByUser.mockResolvedValue({ activeUserCount: 1, rows: [] });
+    mockFinanceSummary.mockResolvedValue({
+      debitCents: 0,
+      creditCents: 0,
+      netCents: 0,
+      estimatedDebitCents: 0,
+      eventCount: 0,
+    });
+    mockDecisionHistory.mockResolvedValue([]);
+    mockFastResponseHistory.mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    resetPageContentGatesForTest();
+    container.remove();
+  });
+
+  it("marks page content ready once primary cost summary and overview settle even while secondary queries remain pending", async () => {
+    const never = new Promise<never>(() => {});
+    mockSubscriptionsReport.mockReturnValue(never);
+    mockCostsByUser.mockReturnValue(never);
+    mockFinanceSummary.mockReturnValue(never);
+    mockBudgetsOverview.mockReturnValue(never);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AuditHub section="costs" />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(mockCostsSummary).toHaveBeenCalledTimes(1);
+      expect(mockCostsByAgent).toHaveBeenCalledTimes(1);
+      expect(mockCostsByProject).toHaveBeenCalledTimes(1);
+      expect(readPageContentGates()).toMatchObject({
+        contentCount: 1,
+        pendingContentCount: 0,
+      });
+    });
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("disables the Costs content gate on decisions and fast-responses tabs while child history queries are pending", async () => {
+    const never = new Promise<never>(() => {});
+    mockDecisionHistory.mockReturnValue(never);
+    mockFastResponseHistory.mockReturnValue(never);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const root = createRoot(container);
+
+    mockState.searchParams = new URLSearchParams("tab=decisions");
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <CostsModule.Costs />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(mockDecisionHistory).toHaveBeenCalledTimes(1);
+      expect(container.textContent).toContain("Loading decision requests…");
+    });
+    expect(readPageContentGates()).toMatchObject({
+      contentCount: 0,
+      pendingContentCount: 0,
+    });
+
+    mockState.searchParams = new URLSearchParams("tab=fast-responses");
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <CostsModule.Costs />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(mockFastResponseHistory).toHaveBeenCalledTimes(1);
+      expect(container.textContent).toContain("Loading fast responses…");
+    });
+    expect(readPageContentGates()).toMatchObject({
+      contentCount: 0,
+      pendingContentCount: 0,
+    });
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("keeps previous period data visible with an updating status indicator and no skeleton flash across 7d, 30d, and All Time switches", async () => {
+    const builderRow = {
+      agentId: "agent-1",
+      agentName: "Builder",
+      agentAppearance: null,
+      agentStatus: "active",
+      costCents: 250,
+      costCentsExact: "250.0000000",
+      inputTokens: 1000,
+      cachedInputTokens: 200,
+      outputTokens: 300,
+      apiRunCount: 2,
+      subscriptionRunCount: 0,
+      subscriptionCachedInputTokens: 0,
+      subscriptionInputTokens: 0,
+      subscriptionOutputTokens: 0,
+      eventCount: 2,
+      estimatedEventCount: 0,
+      unpricedEventCount: 0,
+    };
+    mockCostsByAgent.mockResolvedValueOnce([builderRow]);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AuditHub section="costs" />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[aria-label="Builder costs"]')).not.toBeNull();
+    });
+    expect(container.textContent).not.toContain("Updating figures for the selected period");
+
+    let resolveSummary!: (value: typeof defaultSummary) => void;
+    let resolveByAgent!: (value: typeof builderRow[]) => void;
+    let resolveByProject!: (value: unknown[]) => void;
+    mockCostsSummary.mockImplementation(() => new Promise((resolve) => { resolveSummary = resolve; }));
+    mockCostsByAgent.mockImplementation(() => new Promise((resolve) => { resolveByAgent = resolve; }));
+    mockCostsByProject.mockImplementation(() => new Promise((resolve) => { resolveByProject = resolve; }));
+
+    for (const label of ["7 Days", "30 Days", "All Time"]) {
+      const button = Array.from(container.querySelectorAll("button")).find(
+        (btn) => btn.textContent?.trim() === label,
+      );
+      expect(button).toBeDefined();
+      await act(async () => {
+        button!.click();
+      });
+      expect(container.querySelector('[aria-label="Builder costs"]')).not.toBeNull();
+      expect(container.querySelectorAll(".animate-pulse")).toHaveLength(0);
+      expect(container.textContent).toContain("Updating figures for the selected period — showing previous period while loading…");
+      expect(container.querySelector('[aria-busy="true"]')).not.toBeNull();
+    }
+
+    await act(async () => {
+      resolveSummary(defaultSummary);
+      resolveByAgent([{ ...builderRow, costCents: 500, costCentsExact: "500.0000000" }]);
+      resolveByProject([]);
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).not.toContain("Updating figures for the selected period");
+      expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+    });
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("skips delayed subscription report refetch when POST /costs/subscriptions/refresh returns skipped", async () => {
+    vi.useFakeTimers();
+    mockSubscriptionsReport.mockResolvedValue(makeSubscriptionReport(null));
+    mockSubscriptionsRefresh.mockResolvedValue({ status: "skipped" });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <CostsModule.Costs />
+        </QueryClientProvider>,
+      );
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(25);
+    });
+    expect(mockSubscriptionsRefresh).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_600);
+      await Promise.resolve();
+    });
+
+    expect(mockSubscriptionsReport).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+});

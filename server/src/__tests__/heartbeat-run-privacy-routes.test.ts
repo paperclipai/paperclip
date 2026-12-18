@@ -1067,7 +1067,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     const response = await request(app).get(`/api/heartbeat-runs/${fixture.privateRunId}/events`);
     expect(response.status).toBe(200);
     expect(response.body[0].message).toBe("private@example.test");
-    expect(queries.some(query => query.startsWith('select "id", "company_id", "scope_kind", "issue_id" from "heartbeat_runs"'))).toBe(true);
+    expect(queries.some(query => query.startsWith('select "id", "company_id", "scope_kind", "issue_id", "status" from "heartbeat_runs"'))).toBe(true);
     expect(queries.filter(query => query.startsWith("select ")).join("\n")).not.toMatch(/"runner_profile_json"|"stdout_excerpt"/);
     queries.length = 0;
     const [operation] = await db.select().from(workspaceOperations).where(eq(workspaceOperations.id, fixture.operationId));

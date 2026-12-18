@@ -1,10 +1,10 @@
 import { and, eq, is, ne, sql } from "drizzle-orm";
-import { PgTransaction, union } from "drizzle-orm/pg-core";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import { heartbeatRunEvents, heartbeatRuns, plugins, type Db } from "@paperclipai/db";
 import type { IssuePluginChatEmbed, PaperclipPluginManifestV1 } from "@paperclipai/shared";
 
 export const RUNTIME_ACTIVITY_EVENT = "runtime.activity.recorded";
-export const DEFAULT_DECLARED_AGENT_SLOT_ACTIVATIONS_CACHE_TTL_MS = 10_000;
+export const DEFAULT_DECLARED_AGENT_SLOT_ACTIVATIONS_CACHE_TTL_MS = 60_000;
 export interface TaskPanelActivation { pluginKey: string; slotId: string }
 export interface ReadDeclaredAgentSlotOptions { cacheTtlMs?: number }
 
@@ -19,6 +19,7 @@ interface DeclaredActivity {
 interface DeclaredAgentSlotActivations {
   byActivation: Map<string, TaskPanelActivation[]>;
   declaredPayloads: DeclaredActivity[];
+  signature: string;
 }
 
 interface DeclaredActivationsCacheEntry {
@@ -28,15 +29,28 @@ interface DeclaredActivationsCacheEntry {
   pending?: Promise<DeclaredAgentSlotActivations>;
 }
 
+interface SettledRunChatEmbedsCacheEntry {
+  generation: number;
+  expiresAt: number;
+  embeds: IssuePluginChatEmbed[];
+}
+
+const MAX_SETTLED_CHAT_EMBED_RUNS = 4096;
+
 let declaredActivationsCacheGeneration = 0;
 const declaredActivationsCache = new WeakMap<
   Db,
   Map<DeclaredSlotKind, DeclaredActivationsCacheEntry>
 >();
+const settledRunChatEmbedsCache = new WeakMap<
+  Db,
+  Map<string, SettledRunChatEmbedsCacheEntry>
+>();
 
 export function clearDeclaredAgentSlotActivationsCache(db?: Db): void {
   if (db) {
     declaredActivationsCache.delete(db);
+    settledRunChatEmbedsCache.delete(db);
     return;
   }
   declaredActivationsCacheGeneration += 1;
@@ -92,7 +106,11 @@ async function queryDeclaredAgentSlotActivations(
       }
     }
   }
-  return { byActivation, declaredPayloads };
+  const signature = [...byActivation.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, entries]) => `${key}=${entries.map((e) => `${e.pluginKey}:${e.slotId}`).sort().join(",")}`)
+    .join(";");
+  return { byActivation, declaredPayloads, signature };
 }
 
 async function loadDeclaredAgentSlotActivations(
@@ -150,6 +168,22 @@ async function loadDeclaredAgentSlotActivations(
     }
     throw error;
   }
+}
+
+/**
+ * Warms the declared-slot activation cache in the background (e.g. overlapped
+ * with task authorization) without surfacing an unhandled rejection if the
+ * caller fails closed before reading activations.
+ */
+export function preloadDeclaredAgentSlotActivations(
+  db: Db,
+  kind: DeclaredSlotKind,
+  cacheTtlMs = DEFAULT_DECLARED_AGENT_SLOT_ACTIVATIONS_CACHE_TTL_MS,
+): Promise<void> {
+  return loadDeclaredAgentSlotActivations(db, kind, cacheTtlMs).then(
+    () => undefined,
+    () => undefined,
+  );
 }
 
 export function runtimeActivity(payload: Record<string, unknown> | null): { namespace: string; activityKey: string } | null {
@@ -212,86 +246,209 @@ export async function readTaskPanelActivations(
  * task (or agent chat conversation issue), ordered chronologically so the UI
  * can attach embeds to both live and settled turns.
  */
+function readSettledRunChatEmbedsCache(
+  db: Db,
+  runCacheKey: string,
+  now: number,
+): IssuePluginChatEmbed[] | null {
+  const byRun = settledRunChatEmbedsCache.get(db);
+  if (!byRun) return null;
+  const entry = byRun.get(runCacheKey);
+  if (!entry) return null;
+  if (entry.generation !== declaredActivationsCacheGeneration || now >= entry.expiresAt) {
+    byRun.delete(runCacheKey);
+    return null;
+  }
+  byRun.delete(runCacheKey);
+  byRun.set(runCacheKey, entry);
+  return entry.embeds;
+}
+
+function writeSettledRunChatEmbedsCache(
+  db: Db,
+  runCacheKey: string,
+  entry: SettledRunChatEmbedsCacheEntry,
+): void {
+  let byRun = settledRunChatEmbedsCache.get(db);
+  if (!byRun) {
+    byRun = new Map();
+    settledRunChatEmbedsCache.set(db, byRun);
+  }
+  byRun.delete(runCacheKey);
+  byRun.set(runCacheKey, entry);
+  while (byRun.size > MAX_SETTLED_CHAT_EMBED_RUNS) {
+    const oldestKey = byRun.keys().next().value;
+    if (oldestKey === undefined) break;
+    byRun.delete(oldestKey);
+  }
+}
+
+export function buildIssuePluginChatEmbedsRunsQuery(companyId: string, issueId: string) {
+  const isSettledExpr = sql`(${heartbeatRuns.finishedAt} IS NOT NULL AND ${heartbeatRuns.status} IN ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))`;
+  return sql`SELECT ${heartbeatRuns.id} AS "id", ${heartbeatRuns.agentId} AS "agentId", ${isSettledExpr} AS "isSettled"
+    FROM ${heartbeatRuns}
+    WHERE ${heartbeatRuns.companyId} = ${companyId} AND ${heartbeatRuns.nativeIssueId} = ${issueId}
+    UNION
+    SELECT ${heartbeatRuns.id} AS "id", ${heartbeatRuns.agentId} AS "agentId", ${isSettledExpr} AS "isSettled"
+    FROM ${heartbeatRuns}
+    WHERE ${heartbeatRuns.companyId} = ${companyId} AND ${heartbeatRuns.issueId} = ${issueId}
+    UNION
+    SELECT ${heartbeatRuns.id} AS "id", ${heartbeatRuns.agentId} AS "agentId", ${isSettledExpr} AS "isSettled"
+    FROM ${heartbeatRuns}
+    WHERE ${heartbeatRuns.companyId} = ${companyId} AND (${heartbeatRuns.contextSnapshot} ->> 'issueId') = ${issueId}`;
+}
+
+export function buildIssuePluginChatEmbedsEventsQuery(
+  companyId: string,
+  runs: ReadonlyArray<{ id: string; agentId: string }>,
+  declaredPayloads: ReadonlyArray<{ namespace: string; activityKey: string }>,
+) {
+  const activityExpr = sql<Record<string, unknown>>`${heartbeatRunEvents.payload}->'prpEvent'->'payload'`;
+  const runIdsArrayLiteral = `{${runs.map((run) => run.id).join(",")}}`;
+  const agentIdsArrayLiteral = `{${runs.map((run) => run.agentId).join(",")}}`;
+  return sql`WITH "target_runs" AS (
+      SELECT "id", "agent_id"
+      FROM unnest(${runIdsArrayLiteral}::uuid[], ${agentIdsArrayLiteral}::uuid[]) AS "t"("id", "agent_id")
+    )
+    SELECT
+      "target_runs"."id" AS "runId",
+      "target_runs"."agent_id" AS "agentId",
+      "embed_rows"."payload" AS "payload",
+      "embed_rows"."lastSeq" AS "lastSeq",
+      "embed_rows"."recordedAt" AS "recordedAt"
+    FROM "target_runs"
+    CROSS JOIN LATERAL (
+      SELECT
+        ${activityExpr} AS "payload",
+        max(${heartbeatRunEvents.seq})::double precision AS "lastSeq",
+        max(${heartbeatRunEvents.createdAt}) AS "recordedAt"
+      FROM ${heartbeatRunEvents}
+      WHERE ${heartbeatRunEvents.companyId} = ${companyId}
+        AND ${heartbeatRunEvents.runId} = "target_runs"."id"
+        AND ${heartbeatRunEvents.eventType} = ${RUNTIME_ACTIVITY_EVENT}
+        AND ${heartbeatRunEvents.payload}->'prpEvent'->>'sourceKind' = 'runner'
+        AND ${heartbeatRunEvents.payload}->'prpEvent'->>'eventType' = ${RUNTIME_ACTIVITY_EVENT}
+        AND ${matchesDeclaredActivitiesSql(activityExpr, declaredPayloads)}
+      GROUP BY ${activityExpr}
+    ) AS "embed_rows"
+    ORDER BY "embed_rows"."recordedAt" DESC, "embed_rows"."lastSeq" DESC
+    LIMIT 256`;
+}
+
 export async function readIssuePluginChatEmbeds(
   db: Db,
   companyId: string,
   issueId: string,
   options?: ReadDeclaredAgentSlotOptions,
 ): Promise<IssuePluginChatEmbed[]> {
-  const { byActivation, declaredPayloads } = await loadDeclaredAgentSlotActivations(
+  const cacheTtlMs = options?.cacheTtlMs ?? 0;
+  const { byActivation, declaredPayloads, signature } = await loadDeclaredAgentSlotActivations(
     db,
     "chatEmbed",
-    options?.cacheTtlMs ?? 0,
+    cacheTtlMs,
   );
   if (byActivation.size === 0) return [];
 
-  const matchingRuns = db.$with("matching_runs").as(
-    union(
-      db
-        .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
-        .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId))),
-      db
-        .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
-        .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId))),
-      db
-        .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
-        .from(heartbeatRuns)
-        .where(and(
-          eq(heartbeatRuns.companyId, companyId),
-          sql`(${heartbeatRuns.contextSnapshot} ->> 'issueId') = ${issueId}`,
-        )),
-    ),
-  );
+  const matchingRuns = await db.execute<{
+    id: string;
+    agentId: string;
+    isSettled: boolean;
+  }>(buildIssuePluginChatEmbedsRunsQuery(companyId, issueId));
+  if (matchingRuns.length === 0) return [];
 
-  const activityExpr = sql<Record<string, unknown>>`${heartbeatRunEvents.payload}->'prpEvent'->'payload'`;
-  const rows = await db
-    .with(matchingRuns)
-    .select({
-      runId: heartbeatRunEvents.runId,
-      agentId: matchingRuns.agentId,
-      payload: activityExpr,
-      lastSeq: sql<number>`max(${heartbeatRunEvents.seq})::double precision`,
-      recordedAt: sql<Date | string>`max(${heartbeatRunEvents.createdAt})`,
-    })
-    .from(heartbeatRunEvents)
-    .innerJoin(matchingRuns, eq(heartbeatRunEvents.runId, matchingRuns.id))
-    .where(and(
-      eq(heartbeatRunEvents.companyId, companyId),
-      eq(heartbeatRunEvents.eventType, RUNTIME_ACTIVITY_EVENT),
-      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'sourceKind' = 'runner'`,
-      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'eventType' = ${RUNTIME_ACTIVITY_EVENT}`,
-      matchesDeclaredActivitiesSql(activityExpr, declaredPayloads),
-    ))
-    .groupBy(heartbeatRunEvents.runId, matchingRuns.agentId, activityExpr)
-    .orderBy(sql`max(${heartbeatRunEvents.createdAt}) desc`, sql`max(${heartbeatRunEvents.seq}) desc`)
-    .limit(256);
-
+  const useCache = cacheTtlMs > 0 && !is(db, PgTransaction);
+  const now = Date.now();
   const deduped = new Map<string, IssuePluginChatEmbed>();
-  for (const row of [...rows].reverse()) {
-    const activity = runtimeActivity(row.payload);
-    if (!activity) continue;
-    const matches = byActivation.get(activationLookupKey(activity.namespace, activity.activityKey));
-    if (!matches) continue;
-    const lastSeq = Number(row.lastSeq) || 0;
-    const recordedAt = row.recordedAt instanceof Date
-      ? row.recordedAt.toISOString()
-      : new Date(String(row.recordedAt)).toISOString();
-    for (const match of matches) {
-      const key = `${row.runId}:${match.pluginKey}:${match.slotId}`;
-      const existing = deduped.get(key);
-      if (!existing || lastSeq >= existing.lastSeq) {
-        deduped.set(key, {
+  const uncachedRuns: Array<{ id: string; agentId: string; isSettled: boolean }> = [];
+
+  for (const run of matchingRuns) {
+    if (useCache && run.isSettled) {
+      const cached = readSettledRunChatEmbedsCache(db, `${companyId}\u0000${run.id}\u0000${signature}`, now);
+      if (cached !== null) {
+        for (const embed of cached) {
+          const key = `${embed.runId}:${embed.pluginKey}:${embed.slotId}`;
+          const existing = deduped.get(key);
+          if (!existing || embed.lastSeq >= existing.lastSeq) {
+            deduped.set(key, embed);
+          }
+        }
+        continue;
+      }
+    }
+    uncachedRuns.push(run);
+  }
+
+  if (uncachedRuns.length > 0) {
+    const freshSettledByRun = new Map<string, Map<string, IssuePluginChatEmbed>>();
+    for (const run of uncachedRuns) {
+      if (useCache && run.isSettled) {
+        freshSettledByRun.set(run.id, new Map());
+      }
+    }
+
+    const rows = await db.execute<{
+      runId: string;
+      agentId: string;
+      payload: Record<string, unknown> | null;
+      lastSeq: number;
+      recordedAt: Date | string;
+    }>(buildIssuePluginChatEmbedsEventsQuery(companyId, uncachedRuns, declaredPayloads));
+
+    for (const row of [...rows].reverse()) {
+      const activity = runtimeActivity(row.payload);
+      if (!activity) continue;
+      const matches = byActivation.get(activationLookupKey(activity.namespace, activity.activityKey));
+      if (!matches) continue;
+      const lastSeq = Number(row.lastSeq) || 0;
+      const recordedAt = row.recordedAt instanceof Date
+        ? row.recordedAt.toISOString()
+        : new Date(String(row.recordedAt)).toISOString();
+      const runSettledMap = freshSettledByRun.get(row.runId);
+      for (const match of matches) {
+        const key = `${row.runId}:${match.pluginKey}:${match.slotId}`;
+        const nextEmbed: IssuePluginChatEmbed = {
           runId: row.runId,
           agentId: row.agentId,
           pluginKey: match.pluginKey,
           slotId: match.slotId,
           lastSeq,
           recordedAt,
+        };
+        const existing = deduped.get(key);
+        if (!existing || lastSeq >= existing.lastSeq) {
+          deduped.set(key, nextEmbed);
+        }
+        if (runSettledMap) {
+          const existingSettled = runSettledMap.get(key);
+          if (!existingSettled || lastSeq >= existingSettled.lastSeq) {
+            runSettledMap.set(key, nextEmbed);
+          }
+        }
+      }
+    }
+
+    if (useCache && rows.length < 256 && freshSettledByRun.size > 0) {
+      const expiresAt = Date.now() + cacheTtlMs;
+      for (const [runId, runEmbeds] of freshSettledByRun) {
+        writeSettledRunChatEmbedsCache(db, `${companyId}\u0000${runId}\u0000${signature}`, {
+          generation: declaredActivationsCacheGeneration,
+          expiresAt,
+          embeds: [...runEmbeds.values()],
         });
       }
     }
   }
-  return [...deduped.values()].slice(0, 256);
+
+  const ordered = [...deduped.values()].sort((a, b) => {
+    const timeDiff = Date.parse(a.recordedAt) - Date.parse(b.recordedAt);
+    if (timeDiff !== 0) return timeDiff;
+    const seqDiff = a.lastSeq - b.lastSeq;
+    if (seqDiff !== 0) return seqDiff;
+    const runDiff = a.runId.localeCompare(b.runId);
+    if (runDiff !== 0) return runDiff;
+    const pluginDiff = a.pluginKey.localeCompare(b.pluginKey);
+    if (pluginDiff !== 0) return pluginDiff;
+    return a.slotId.localeCompare(b.slotId);
+  });
+  return ordered.length > 256 ? ordered.slice(-256) : ordered;
 }

@@ -463,4 +463,59 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
     ).rejects.toThrow("Conversation not found");
     expect(issueReadSqlConditionMock).toHaveBeenCalledTimes(1);
   });
+
+  it("forwards precomputedReadCondition from listPendingQuestions to attentionService.taskQuestions without re-evaluating ACL SQL", async () => {
+    const handoffTaskId = "55555555-5555-4555-8555-555555555555";
+    const precomputed = sql<boolean>`"issues"."company_id" = ${COMPANY_ID}`;
+    const expectedItems = [{ id: "q-handoff" }] as unknown as AttentionItem[];
+    taskQuestionsMock.mockResolvedValueOnce(expectedItems);
+
+    const { db } = makeMockDb([
+      [{ issueId: handoffTaskId }], // pending issue_thread_interactions
+      [{ id: handoffTaskId, isHandoff: true }], // taskScopes
+    ]);
+    const service = conversationDecisionReceiptsService(db);
+
+    const items = await service.listPendingQuestions(COMPANY_ID, CONVERSATION_ID, {
+      actor,
+      userId: USER_ID,
+      conversation: makeConversationRow(),
+      precomputedReadCondition: precomputed,
+    });
+
+    expect(items).toEqual(expectedItems);
+    expect(issueReadSqlConditionMock).not.toHaveBeenCalled();
+    expect(taskQuestionsMock).toHaveBeenCalledWith(
+      COMPANY_ID,
+      [handoffTaskId],
+      expect.objectContaining({
+        actor,
+        userId: USER_ID,
+        precomputedReadCondition: precomputed,
+      }),
+    );
+  });
+
+  it("loads narrow conversation access context via getConversationAccessContext without querying labels or description", async () => {
+    const row = {
+      ...makeConversationRow(),
+      identifier: "CHAT-1",
+      projectId: null,
+      parentId: null,
+      assigneeAgentId: AGENT_ID,
+      assigneeUserId: null,
+      status: "in_progress",
+      originKind: null,
+      originId: null,
+      responsibleUserId: null,
+      executionWorkspaceId: null,
+    };
+    const { db, queriedTables } = makeMockDb([[row]]);
+    const service = conversationDecisionReceiptsService(db);
+
+    expect(await service.getConversationAccessContext("not-an-id")).toBeNull();
+    const loaded = await service.getConversationAccessContext(CONVERSATION_ID);
+    expect(loaded).toEqual(row);
+    expect(queriedTables).toEqual(["issues"]);
+  });
 });

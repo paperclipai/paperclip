@@ -53,6 +53,7 @@ import { TaskChatScrollNavigation, taskChatScrollEntry } from "@/components/task
 import { CloudTrialBlockedBanner } from "@/components/CloudTrialBlockedBanner";
 import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
 import { requestCloudTrialConnectModal } from "@/lib/cloud-trial-gate";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { detailTitleClassName } from "@/lib/detailTypography";
 import {
   lazy,
@@ -104,6 +105,7 @@ import {
   invalidateCommentInputFacts,
   issueCommentInputFactsQueryKey,
   issueInputCommentIds,
+  knownRecentIssueRuns,
   recentIssueActivityQueryKey,
   recentIssueRunWindowQueryKey,
   type RecentIssueRunWindow,
@@ -114,8 +116,8 @@ import {
   sameIds,
   startIssueChatBootstrap,
 } from "../lib/issue-chat-bootstrap";
-import { hasFreshIssueChatFirstFrame } from "../lib/issueChatBootstrapCache";
-import { isRestoredSavedRead, recordTaskOpen } from "../lib/persisted-query-cache";
+import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
+import { recordTaskOpen } from "../lib/persisted-query-cache";
 import {
   heartbeatsApi,
   type ActiveRunForIssue,
@@ -180,7 +182,7 @@ import {
   shouldTrackIssueActiveRun,
 } from "../lib/issueActiveRun";
 import { prefetchIssueThread } from "../lib/issue-thread-queries";
-import { getIssueCoreQueryOptions, getIssueDetailQueryOptions } from "../lib/issueDetailCache";
+import { getIssueCoreQueryOptions, getIssueDetailQueryOptions, isColdIssueChat } from "../lib/issueDetailCache";
 import {
   beginIssueDetailNavigation,
   recordIssueDetailReadiness,
@@ -1105,7 +1107,7 @@ export function IssueDetailLoadingState({
 
         {headerSeed ? (
           <>
-            <h2 className="text-xl font-bold">
+            <h2 className={cn("text-xl font-bold", ANALYTICS_WORK_CONTENT_CLASS)}>
               {headerSeed.title}
             </h2>
             <div className="space-y-2">
@@ -1730,22 +1732,42 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     ...comments.flatMap(comment => [comment.createdByRunId, comment.derivedCreatedByRunId]),
     ...(inputFacts.data ?? []).flatMap(event => [event.runId, event.details?.targetRunId]),
   ].filter((id): id is string => typeof id === "string" && isUuidLike(id)))].sort(), [comments, inputFacts.data]);
-  const loadedRecentRunIds = useMemo(
-    () => new Set((Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? []).map((run) => run.runId)),
+  const knownRecentRuns = useMemo(
+    () =>
+      Array.isArray(linkedRunHistory)
+        ? linkedRunHistory
+        : knownRecentIssueRuns(linkedRunHistory),
     [linkedRunHistory],
+  );
+  const loadedRecentRunIds = useMemo(
+    () => new Set(knownRecentRuns.map((run) => run.runId)),
+    [knownRecentRuns],
   );
   const missingObservedRunIds = useMemo(
     () => observedRunIds.filter((id) => !loadedRecentRunIds.has(id)),
     [observedRunIds, loadedRecentRunIds],
   );
+  // Wait until both the recent run window and comment input facts have settled
+  // so commentRuns never races ahead to fetch runs already in chat-bootstrap /
+  // recent-window or splits into multiple `/runs?runIds=...` batches.
   const commentRuns = useIssueIdBatches(
-    [...queryKeys.issues.runs(issueQueryRef), "comment-window"], missingObservedRunIds,
-    ids => activityApi.runsByIdsForIssue(issueQueryRef, ids), !!issueId && !!conversationMode && !historyExpanded,
+    [...queryKeys.issues.runs(issueQueryRef), "comment-window"],
+    missingObservedRunIds,
+    ids => activityApi.runsByIdsForIssue(issueQueryRef, ids),
+    !!issueId && !!conversationMode && !historyExpanded && linkedRunHistory !== undefined && !inputFacts.isPending,
+    { staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS },
   );
-  const linkedRuns = useMemo(() => [...new Map([
-    ...(Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? []),
-    ...(conversationMode && !historyExpanded ? commentRuns.data ?? [] : []),
-  ].map(run => [run.runId, run])).values()], [linkedRunHistory, conversationMode, historyExpanded, commentRuns.data]);
+  const linkedRuns = useMemo(() => {
+    const baseRuns = Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? [];
+    if (!conversationMode || historyExpanded) return baseRuns;
+    const observedSet = new Set(observedRunIds);
+    const matchedKnownRecent = knownRecentRuns.filter((run) => observedSet.has(run.runId));
+    return [...new Map([
+      ...baseRuns,
+      ...matchedKnownRecent,
+      ...(commentRuns.data ?? []),
+    ].map(run => [run.runId, run])).values()];
+  }, [linkedRunHistory, conversationMode, historyExpanded, observedRunIds, knownRecentRuns, commentRuns.data]);
   const earlierRun = Array.isArray(linkedRunHistory) ? undefined : linkedRunHistory?.earlierRun;
   const hasEarlierRuns = !Array.isArray(linkedRunHistory) && linkedRunHistory?.hasEarlierRuns === true && !(
     earlierRun?.status === "succeeded" && hasVisibleRunAnswer(comments, earlierRun.runId, earlierRun.resultJson)
@@ -3516,14 +3538,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       conversation?.issue?.id,
       conversation?.issue?.identifier,
     ];
-    if (
-      cachedCoreIssue === undefined ||
-      isRestoredSavedRead(queryClient, coreIssueKey) ||
-      !hasFreshIssueChatFirstFrame(
-        queryClient,
-        [issueId, ...bootstrapAliases].filter((ref): ref is string => Boolean(ref)),
-      )
-    ) {
+    if (isColdIssueChat(queryClient, [issueId, ...bootstrapAliases])) {
       startIssueChatBootstrap(queryClient, bootstrapCompanyId, issueId, bootstrapAliases);
     }
   }
@@ -7959,6 +7974,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           <InlineEditor
             key={issue.id}
             value={issue.title}
+            replayContent="work"
             onSave={(title) => updateIssue.mutateAsync({ title })}
             onEditingChange={handleLoadingTitleEditingChange}
             draftKey={`issue:${issue.id}:title`}
@@ -8119,7 +8135,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   location.search,
                 )
               }
-              className="hover:text-foreground transition-colors truncate max-w-(--sz-200px)"
+              className={cn("hover:text-foreground transition-colors truncate max-w-(--sz-200px)", ANALYTICS_WORK_CONTENT_CLASS)}
               title={ancestor.title}
             >
               {ancestor.title}
@@ -8127,7 +8143,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           </span>
         ))}
         <ChevronRight className="h-3 w-3 shrink-0" />
-        <span className="text-foreground/60 truncate max-w-(--sz-200px)">
+        <span className={cn("text-foreground/60 truncate max-w-(--sz-200px)", ANALYTICS_WORK_CONTENT_CLASS)}>
           {issue.title}
         </span>
       </nav>
@@ -8177,6 +8193,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           >
             <InlineEditor
               value={issue.title}
+              replayContent="work"
               onSave={(title) => updateIssue.mutateAsync({ title })}
               draftKey={`issue:${issue.id}:title`}
               readCurrentValue={() => readCurrentIssueText(issue, "title")}
@@ -8621,6 +8638,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       {!streamlinedTaskDetailEnabled ? (
         <InlineEditor
           value={issue.title}
+          replayContent="work"
           onSave={(title) => updateIssue.mutateAsync({ title })}
           draftKey={`issue:${issue.id}:title`}
           readCurrentValue={() => readCurrentIssueText(issue, "title")}

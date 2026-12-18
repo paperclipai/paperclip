@@ -126,6 +126,50 @@ function resolveNaturalKeySpec(params: {
   };
 }
 
+export function assembleRecordDatabaseDetail(params: {
+  databaseRow: RecordDatabaseRow;
+  activeColRows: readonly RecordColumnRow[];
+  enrichedActive: import("@paperclipai/shared").RecordColumn[];
+  enrichedArchived?: import("@paperclipai/shared").RecordColumn[];
+  viewRows: readonly (typeof recordViews.$inferSelect)[];
+  recordCount: number;
+  permRows: readonly (typeof recordDatabasePermissions.$inferSelect)[];
+  effectivePermissions: Record<import("@paperclipai/shared").RecordPermissionAction, boolean>;
+}): RecordDatabaseDetail {
+  const {
+    databaseRow,
+    activeColRows,
+    enrichedActive,
+    enrichedArchived,
+    viewRows,
+    recordCount,
+    permRows,
+    effectivePermissions,
+  } = params;
+  const views = viewRows.map((row) => mapViewRow(row, activeColRows));
+  const defaultViewId = views.find((v) => v.isDefault)?.id ?? views[0]?.id ?? null;
+  const derivedJsonSchema = deriveRecordDatabaseJsonSchema(databaseRow, activeColRows);
+
+  const base = mapDatabaseRow(databaseRow, {
+    columns: enrichedActive,
+    views,
+    defaultViewId,
+    recordCount,
+    columnCount: enrichedActive.length,
+  });
+
+  return {
+    ...base,
+    columns: enrichedActive,
+    ...(enrichedArchived !== undefined ? { archivedColumns: enrichedArchived } : {}),
+    views,
+    derivedJsonSchema,
+    recordCount,
+    permissions: permRows.map(mapPermissionRow),
+    effectivePermissions,
+  };
+}
+
 export async function buildDatabaseDetailInTx(
   tx: DbOrTx,
   databaseRow: RecordDatabaseRow,
@@ -176,30 +220,16 @@ export async function buildDatabaseDetailInTx(
     ? await enrichColumnRows(tx, companyId, archivedColRows)
     : undefined;
 
-  const views = viewRows.map((row) => mapViewRow(row, activeColRows));
-  const defaultViewId = views.find((v) => v.isDefault)?.id ?? views[0]?.id ?? null;
-  const recordCount = countRows[0]?.cnt ?? 0;
-  const derivedJsonSchema = deriveRecordDatabaseJsonSchema(databaseRow, activeColRows);
-  const effectivePermissions = evaluateEffectivePermissions(actor, databaseRow, permRows);
-
-  const base = mapDatabaseRow(databaseRow, {
-    columns: enrichedActive,
-    views,
-    defaultViewId,
-    recordCount,
-    columnCount: enrichedActive.length,
+  return assembleRecordDatabaseDetail({
+    databaseRow,
+    activeColRows,
+    enrichedActive,
+    enrichedArchived,
+    viewRows,
+    recordCount: countRows[0]?.cnt ?? 0,
+    permRows,
+    effectivePermissions: evaluateEffectivePermissions(actor, databaseRow, permRows),
   });
-
-  return {
-    ...base,
-    columns: enrichedActive,
-    ...(enrichedArchived !== undefined ? { archivedColumns: enrichedArchived } : {}),
-    views,
-    derivedJsonSchema,
-    recordCount,
-    permissions: permRows.map(mapPermissionRow),
-    effectivePermissions,
-  };
 }
 
 export async function getDatabase(

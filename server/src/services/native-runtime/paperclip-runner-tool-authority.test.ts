@@ -485,6 +485,44 @@ describe("PaperclipRunnerToolAuthority", () => {
     }
   });
 
+  it("binds each call with one company read, fresh page links, and the original refusal order", async () => {
+    vi.stubEnv("PAPERCLIP_RUNNER_API_TOOLS_ENABLED", "true");
+    const observed = createDb(temporary!.connectionString);
+    const statements: string[] = [];
+    (observed.$client as unknown as { options: { debug: unknown } }).options.debug =
+      (_connection: number, text: string) => statements.push(text);
+    const call = () => ({ tool: "search_api", callId: randomUUID(), arguments: { query: "list issues" } });
+    try {
+      const authority = new PaperclipRunnerToolAuthority(observed, { companyId, agentId, issueId, runId, apiToolsEnabled: true });
+      const first = JSON.stringify(await authority.execute(call()));
+      expect(first).toContain("/RNT/");
+      const companyReads = statements.filter(text => /from "companies"/.test(text));
+      // The binding read joins the company; only budget admission reads it again.
+      expect(companyReads.filter(text => !/join "companies"/.test(text))).toHaveLength(1);
+      expect(statements.some(text => /select "issue_prefix" from "companies"/.test(text))).toBe(false);
+
+      // A renamed prefix reaches the very next call's links.
+      await db.update(companies).set({ issuePrefix: "RNX" }).where(eq(companies.id, companyId));
+      const renamed = JSON.stringify(await authority.execute(call()));
+      expect(renamed).toContain("/RNX/");
+      expect(renamed).not.toContain("/RNT/");
+
+      // An inactive company is refused before privacy or budget can decide.
+      await db.update(companies).set({ status: "archived" }).where(eq(companies.id, companyId));
+      await expect(authority.execute(call())).rejects.toThrow("Company or budget authority unavailable");
+      await db.update(companies).set({ status: "active" }).where(eq(companies.id, companyId));
+
+      // A revoked binding is still refused first.
+      await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+      await db.update(companies).set({ status: "archived" }).where(eq(companies.id, companyId));
+      await expect(authority.execute(call())).rejects.toThrow("paperclip_runner_tool_binding_not_authorized");
+    } finally {
+      await db.update(agents).set({ status: "active" }).where(eq(agents.id, agentId));
+      await db.update(companies).set({ status: "active", issuePrefix: "RNT" }).where(eq(companies.id, companyId));
+      await observed.$client.end();
+    }
+  });
+
   it("checks the current full wake before mail actions while ordinary tools omit its payload", async () => {
     const connectorAssignments = connectorRuntime.connectorToolDefinitionsForSkills(new Set(["paperclipai/paperclip/agentmail"]));
     const name = connectorAssignments.flatMap(assignment => assignment.tools).find(tool => tool.name.startsWith("agentmail_"))!.name;

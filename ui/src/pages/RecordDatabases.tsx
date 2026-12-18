@@ -43,8 +43,9 @@ import {
   buildMarkdownMentionOptions,
 } from "@/lib/company-members";
 import { queryKeys } from "@/lib/queryKeys";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { Link, Navigate, useNavigate, useParams } from "@/lib/router";
-import { formatNumber, relativeTime } from "@/lib/utils";
+import { cn, formatNumber, relativeTime } from "@/lib/utils";
 import {
   DatabaseShareDialog,
   OpenDatabaseConfirmDialog,
@@ -238,7 +239,7 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
   }
 
   return (
-    <div className="space-y-5 pb-16 md:pb-8">
+    <div className={cn("space-y-5 pb-16 md:pb-8", ANALYTICS_WORK_CONTENT_CLASS)}>
       <div className="space-y-1">
         <h1 className="text-xl font-semibold text-foreground">
           {normalizedFolder ? normalizedFolder.split("/").pop() : "Databases"}
@@ -376,7 +377,7 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
                                 <MoreHorizontal className="size-4" />
                               </Button>
                             </DropdownMenuTrigger>
-                            <DropdownMenuContent align="end">
+                            <DropdownMenuContent align="end" className={ANALYTICS_WORK_CONTENT_CLASS}>
                               <DropdownMenuItem
                                 onClick={() => {
                                   setMutationError(null);
@@ -610,12 +611,13 @@ export function RecordDetail() {
   const database = databaseQuery.data ?? null;
 
   return (
-    <div className="pb-20 md:pb-10">
+    <div className={cn("pb-20 md:pb-10", ANALYTICS_WORK_CONTENT_CLASS)}>
       <RecordDetailContent
         mode="page"
         companyId={selectedCompanyId!}
         record={record}
         database={database}
+        databaseLoading={Boolean(dbRef) && databaseQuery.isPending}
         columns={database?.columns ?? []}
         userLabels={userLabels}
         agentLabels={agentLabels}
@@ -734,7 +736,7 @@ export function RecordPathRoute() {
   }
 
   return (
-    <div className="space-y-4 py-8">
+    <div className={cn("space-y-4 py-8", ANALYTICS_WORK_CONTENT_CLASS)}>
       <EmptyState
         icon={Database}
         title="Database or folder not found"

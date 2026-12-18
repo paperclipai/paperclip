@@ -35,6 +35,7 @@ const mockInstanceSettingsService = vi.hoisted(() => ({
 const mockRunSecretRedactionRegistry = vi.hoisted(() => ({
   redactForRuns: vi.fn(async (_companyId: string, values: unknown[]) => values),
   redactForRun: vi.fn(async (_companyId: string, _runId: string, value: unknown) => value),
+  redactorForRun: vi.fn(async () => <T>(value: T) => value),
 }));
 
 const mockAccessService = vi.hoisted(() => ({
@@ -221,6 +222,7 @@ describe("heartbeat run detail cold-open perf and error precedence", () => {
     mockFilterReadableWorkspaceOperations.mockImplementation(async (_db, _access, _actor, ops) => ops);
     mockWithoutGoogleOperationsForSupportSession.mockImplementation(async (_db, _actor, _companyId, ops) => ops);
     mockRunSecretRedactionRegistry.redactForRun.mockImplementation(async (_companyId, _runId, value) => value);
+    mockRunSecretRedactionRegistry.redactorForRun.mockResolvedValue(<T>(value: T) => value);
   });
 
   it("GET /heartbeat-runs/:runId passes verifiedCompanyScopeReadId, overlaps auth checks, and hydrates all 5 reads concurrently", async () => {
@@ -259,7 +261,7 @@ describe("heartbeat run detail cold-open perf and error precedence", () => {
       retryExhaustedReason: "max_retries",
       outputSilence: { silentMs: 12 },
     }));
-    expect(mockRunSecretRedactionRegistry.redactForRun).toHaveBeenCalledTimes(1);
+    expect(mockRunSecretRedactionRegistry.redactorForRun).toHaveBeenCalledTimes(1);
   });
 
   it("GET /heartbeat-runs/:runId preserves 404 precedence when issue read is denied even if support-session check rejects first", async () => {

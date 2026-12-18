@@ -139,19 +139,113 @@ function buildMatchedRunsUnionSql(input: {
   issueIdUuidExpr: SQL;
   issueIdTextExpr: SQL;
   isConversationExpr: SQL;
+  limitPerIssue?: number;
   limitClause: SQL;
   selectedFilter: SQL;
   activitySelectedFilter: SQL;
+  hasSelectedRunIds: boolean;
 }) {
   const {
     companyId,
     issueIdUuidExpr,
     issueIdTextExpr,
     isConversationExpr,
+    limitPerIssue,
     limitClause,
     selectedFilter,
     activitySelectedFilter,
+    hasSelectedRunIds,
   } = input;
+  if (limitPerIssue !== undefined && !hasSelectedRunIds) {
+    const limitLiteral = sqlPositiveIntLiteral(limitPerIssue);
+    const activityScanLimitLiteral = sqlPositiveIntLiteral(Math.max(limitPerIssue * 32, 100));
+    return sql`
+      with direct_runs as (
+        select hr2.id as run_id, hr2.created_at
+        from ${heartbeatRuns} hr2
+        inner join ${agents} ag2
+          on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
+        where hr2.company_id = ${companyId}::uuid
+          and hr2.issue_id = ${issueIdUuidExpr}
+          and (
+            not (${isConversationExpr})
+            or coalesce(hr2.native_issue_id::text, hr2.issue_id::text) = ${issueIdTextExpr}
+          )
+        order by hr2.created_at desc, hr2.id desc
+        limit ${limitLiteral}
+      ),
+      direct_bounds as (
+        select count(*)::int as direct_count, min(created_at) as min_created_at
+        from direct_runs
+      ),
+      recent_activity_rows as (
+        select al.run_id
+        from ${activityLog} al
+        cross join direct_bounds db
+        where db.direct_count < ${limitLiteral}
+          and al.company_id = ${companyId}::uuid
+          and al.entity_type = 'issue'
+          and al.entity_id = ${issueIdTextExpr}
+          and al.run_id is not null
+        order by al.created_at desc
+        limit ${activityScanLimitLiteral}
+      ),
+      activity_candidate_runs as (
+        select distinct al.run_id
+        from ${activityLog} al
+        cross join direct_bounds db
+        where db.direct_count >= ${limitLiteral}
+          and al.company_id = ${companyId}::uuid
+          and al.entity_type = 'issue'
+          and al.entity_id = ${issueIdTextExpr}
+          and al.run_id is not null
+          and al.created_at >= db.min_created_at
+        union
+        select distinct rar.run_id
+        from recent_activity_rows rar
+        where (select count(*) from recent_activity_rows) < ${activityScanLimitLiteral}
+        union
+        select distinct al.run_id
+        from ${activityLog} al
+        where (select direct_count from direct_bounds) < ${limitLiteral}
+          and (select count(*) from recent_activity_rows) >= ${activityScanLimitLiteral}
+          and al.company_id = ${companyId}::uuid
+          and al.entity_type = 'issue'
+          and al.entity_id = ${issueIdTextExpr}
+          and al.run_id is not null
+      )
+      select combined_runs.run_id
+      from (
+        (
+          select dr.run_id, dr.created_at
+          from direct_runs dr
+        )
+        union
+        (
+          select hr2.id as run_id, hr2.created_at
+          from activity_candidate_runs al_runs
+          inner join ${heartbeatRuns} hr2
+            on hr2.id = al_runs.run_id and hr2.company_id = ${companyId}::uuid
+          inner join ${agents} ag2
+            on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
+          where hr2.issue_id is distinct from ${issueIdUuidExpr}
+            and (
+              not (${isConversationExpr})
+              or coalesce(
+                hr2.native_issue_id::text,
+                hr2.issue_id::text,
+                hr2.context_snapshot ->> 'issueId',
+                hr2.context_snapshot ->> 'taskId'
+              ) = ${issueIdTextExpr}
+            )
+          order by hr2.created_at desc, hr2.id desc
+          limit ${limitLiteral}
+        )
+      ) combined_runs
+      order by combined_runs.created_at desc, combined_runs.run_id desc
+      limit ${limitLiteral}
+    `;
+  }
   return sql`
     select combined_runs.run_id
     from (
@@ -208,17 +302,18 @@ export function buildMatchedRunsForIssuesSubquery(input: {
   selectedRunIds?: readonly string[];
 }) {
   const { companyId, validIssueIds, conversationIssueIds, selectedRunIds } = input;
+  const hasSelectedRunIds = Boolean(selectedRunIds && selectedRunIds.length > 0);
   const limitClause =
     input.limitPerIssue !== undefined
       ? sql` limit ${sqlPositiveIntLiteral(input.limitPerIssue)}`
       : sql``;
   const selectedFilter =
-    selectedRunIds && selectedRunIds.length > 0
-      ? sql` and hr2.id = any(${sql.param([...selectedRunIds])}::uuid[])`
+    hasSelectedRunIds
+      ? sql` and hr2.id = any(${sql.param([...selectedRunIds!])}::uuid[])`
       : sql``;
   const activitySelectedFilter =
-    selectedRunIds && selectedRunIds.length > 0
-      ? sql` and al.run_id = any(${sql.param([...selectedRunIds])}::uuid[])`
+    hasSelectedRunIds
+      ? sql` and al.run_id = any(${sql.param([...selectedRunIds!])}::uuid[])`
       : sql``;
 
   if (validIssueIds.length === 1) {
@@ -241,9 +336,11 @@ export function buildMatchedRunsForIssuesSubquery(input: {
         issueIdUuidExpr: sql`${singleIssueId}::uuid`,
         issueIdTextExpr: sql`${singleIssueId}::text`,
         isConversationExpr,
+        limitPerIssue: input.limitPerIssue,
         limitClause,
         selectedFilter,
         activitySelectedFilter,
+        hasSelectedRunIds,
       })}) single_runs
     ) as matched_runs`;
   }
@@ -276,9 +373,11 @@ export function buildMatchedRunsForIssuesSubquery(input: {
       issueIdUuidExpr: sql`ti.issue_id`,
       issueIdTextExpr: sql`ti.issue_id::text`,
       isConversationExpr: sql`ti.is_conversation`,
+      limitPerIssue: input.limitPerIssue,
       limitClause,
       selectedFilter,
       activitySelectedFilter,
+      hasSelectedRunIds,
     })}) top_runs
   ) as matched_runs`;
 }
