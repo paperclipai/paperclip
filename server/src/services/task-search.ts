@@ -1,7 +1,13 @@
 import { issueDisplayStatusResolutionCtes } from "./issue-display-status.js";
 import { sql, type SQL } from "drizzle-orm";
+import type { Db } from "@paperclipai/db";
 import { COMPANY_SEARCH_MAX_QUERY_LENGTH, COMPANY_SEARCH_MAX_TOKENS } from "@paperclipai/shared";
 import { visibleIssueCondition } from "./issue-visibility.js";
+
+const COMMENT_PROBE_LIMIT = 256;
+const DOCUMENT_PROBE_LIMIT = 128;
+const BROAD_SAMPLE_LIMIT = 32;
+const BROAD_SAMPLE_MIN_HITS = 8;
 
 // Only grammatical filler is ignored, only in multi-term queries, and never
 // inside quotes. Keep negation and domain words (API, UI, PR, etc.) meaningful.
@@ -147,6 +153,14 @@ export function taskSearchScore(search: TaskSearch): SQL<number> {
   )::double precision`;
 }
 
+export type TaskSearchContextProbe = {
+  precomputedCommentIssueIds?: readonly string[];
+  broadCommentShortCircuit?: boolean;
+  knownCommentIssueIds?: readonly string[];
+  precomputedDocumentIssueIds?: readonly string[];
+  broadDocumentShortCircuit?: boolean;
+};
+
 export type TaskSearchCtesOptions = {
   includeDisplayStatus?: boolean;
   includeFieldMatchFlags?: boolean;
@@ -158,7 +172,109 @@ export type TaskSearchCtesOptions = {
    * that do not inspect `comment_match`/`document_match` on fuzzy fallback rows.
    */
   literalCandidateIds?: readonly string[];
+  contextProbe?: TaskSearchContextProbe;
 };
+
+export async function probeBroadTaskSearchContext(
+  db: Pick<Db, "execute">,
+  companyId: string,
+  search: TaskSearch,
+  includeContext: boolean,
+): Promise<TaskSearchContextProbe | undefined> {
+  if (!includeContext || search.tokens.length !== 1) return undefined;
+  const commentTerm = taskSearchTermMatch(sql`c.body`, search, 0);
+  const docTitleTerm = taskSearchTermMatch(sql`body.title`, search, 0);
+  const docBodyTerm = taskSearchTermMatch(sql`body.latest_body`, search, 0);
+
+  const [commentProbeRows, docProbeRows] = await Promise.all([
+    db.execute(sql`
+      SELECT c.issue_id AS "issueId"
+      FROM issue_comments c
+      WHERE c.company_id = ${companyId}
+        AND c.deleted_at IS NULL
+        AND ${commentTerm}
+      LIMIT ${sql.raw(String(COMMENT_PROBE_LIMIT))}
+    `) as unknown as Promise<Array<{ issueId: string }>>,
+    db.execute(sql`
+      SELECT d.issue_id AS "issueId"
+      FROM issue_documents d
+      JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
+      WHERE d.company_id = ${companyId}
+        AND (${docTitleTerm} OR ${docBodyTerm})
+      LIMIT ${sql.raw(String(DOCUMENT_PROBE_LIMIT))}
+    `) as unknown as Promise<Array<{ issueId: string }>>,
+  ]);
+
+  const probe: TaskSearchContextProbe = {};
+  const sampleTasks: Array<Promise<void>> = [];
+
+  if (commentProbeRows.length < COMMENT_PROBE_LIMIT) {
+    probe.precomputedCommentIssueIds = [...new Set(commentProbeRows.map((row) => row.issueId))];
+  } else {
+    const knownCommentIssueIds = [...new Set(commentProbeRows.map((row) => row.issueId))];
+    sampleTasks.push(
+      (db.execute(sql`
+        SELECT count(*) FILTER (WHERE ${taskSearchTermMatch(sql`s.body`, search, 0)})::int AS matched
+        FROM (
+          SELECT c.body
+          FROM issue_comments c
+          WHERE c.company_id = ${companyId}
+            AND c.deleted_at IS NULL
+          LIMIT ${sql.raw(String(BROAD_SAMPLE_LIMIT))}
+        ) s
+      `) as unknown as Promise<Array<{ matched: number | string }>>).then((rows) => {
+        if (Number(rows[0]?.matched ?? 0) >= BROAD_SAMPLE_MIN_HITS) {
+          probe.broadCommentShortCircuit = true;
+          probe.knownCommentIssueIds = knownCommentIssueIds;
+        }
+      }),
+    );
+  }
+
+  if (docProbeRows.length < DOCUMENT_PROBE_LIMIT) {
+    probe.precomputedDocumentIssueIds = [...new Set(docProbeRows.map((row) => row.issueId))];
+  } else {
+    sampleTasks.push(
+      (db.execute(sql`
+        SELECT count(*) FILTER (WHERE ${taskSearchTermMatch(sql`s.title`, search, 0)} OR ${taskSearchTermMatch(sql`s.latest_body`, search, 0)})::int AS matched
+        FROM (
+          SELECT body.title, body.latest_body
+          FROM documents body
+          WHERE body.company_id = ${companyId}
+          LIMIT ${sql.raw(String(BROAD_SAMPLE_LIMIT))}
+        ) s
+      `) as unknown as Promise<Array<{ matched: number | string }>>).then((rows) => {
+        if (Number(rows[0]?.matched ?? 0) >= BROAD_SAMPLE_MIN_HITS) {
+          probe.broadDocumentShortCircuit = true;
+        }
+      }),
+    );
+  }
+
+  if (sampleTasks.length > 0) await Promise.all(sampleTasks);
+  return probe;
+}
+
+export async function runWithTaskSearchContextProbe<T>(
+  db: Db,
+  companyId: string,
+  search: TaskSearch,
+  includeContext: boolean,
+  runQuery: (execDb: Pick<Db, "execute">, contextProbe: TaskSearchContextProbe | undefined) => Promise<T>,
+): Promise<T> {
+  if (!includeContext || search.tokens.length !== 1) return runQuery(db, undefined);
+  if (typeof db.transaction !== "function") {
+    const contextProbe = await probeBroadTaskSearchContext(db, companyId, search, includeContext);
+    return runQuery(db, contextProbe);
+  }
+  return db.transaction(
+    async (tx) => {
+      const contextProbe = await probeBroadTaskSearchContext(tx, companyId, search, includeContext);
+      return runQuery(tx, contextProbe);
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
+}
 
 export function taskSearchIssueBitmask(search: TaskSearch): SQL<number> {
   const n = search.tokens.length;
@@ -176,11 +292,17 @@ export function taskSearchContextMaskQueries(
   options?: {
     includeContext?: boolean;
     literalCandidateIds?: readonly string[];
+    contextProbe?: TaskSearchContextProbe;
+    readCondition?: SQL<boolean>;
+    scopeFilter?: SQL;
   },
 ): { comments: SQL; documents: SQL } {
   const n = search.tokens.length;
   const includeContext = options?.includeContext !== false;
   const literalCandidateIds = options?.literalCandidateIds;
+  const contextProbe = options?.contextProbe;
+  const readCondition = options?.readCondition;
+  const scopeFilter = options?.scopeFilter;
   const commentIssueGuard = literalCandidateIds !== undefined
     ? literalCandidateIds.length === 0
       ? sql`AND false`
@@ -191,39 +313,134 @@ export function taskSearchContextMaskQueries(
       ? sql`AND false`
       : sql`AND d.issue_id = ANY(${sql.param([...literalCandidateIds])}::uuid[])`
     : sql``;
+  const issueTableCandidateGuard = literalCandidateIds !== undefined
+    ? literalCandidateIds.length === 0
+      ? sql`AND false`
+      : sql`AND issues.id = ANY(${sql.param([...literalCandidateIds])}::uuid[])`
+    : sql``;
 
   // Per-token UNION ALL lets PostgreSQL run GIN Bitmap Index Scans in parallel
   // (evaluating only 1 token per branch rather than re-evaluating all N ILIKEs
   // inside bit_or over the union of matches), while emitting compact integer
   // bitmasks so downstream intersection and flag projection stay subplan-free.
-  const commentHits = !includeContext || n === 0 || literalCandidateIds?.length === 0
-    ? sql`SELECT NULL::uuid AS issue_id, 0::int AS mask WHERE false`
-    : sql.join(
-        search.patterns.map((_, index) => sql`
-          SELECT c.issue_id, ${1 << index}::int AS mask
-          FROM issue_comments c
-          WHERE c.company_id = ${companyId} AND c.deleted_at IS NULL
-            ${commentIssueGuard}
-            AND ${taskSearchTermMatch(sql`c.body`, search, index)}
-          GROUP BY c.issue_id
-        `),
-        sql` UNION ALL `,
-      );
+  let commentHits: SQL;
+  if (!includeContext || n === 0 || literalCandidateIds?.length === 0) {
+    commentHits = sql`SELECT NULL::uuid AS issue_id, 0::int AS mask WHERE false`;
+  } else if (n === 1 && contextProbe?.precomputedCommentIssueIds !== undefined) {
+    const precomputed = literalCandidateIds
+      ? contextProbe.precomputedCommentIssueIds.filter((id) => literalCandidateIds.includes(id))
+      : contextProbe.precomputedCommentIssueIds;
+    commentHits = precomputed.length === 0
+      ? sql`SELECT NULL::uuid AS issue_id, 0::int AS mask WHERE false`
+      : sql`SELECT unnest(${sql.param([...precomputed])}::uuid[]) AS issue_id, 1::int AS mask`;
+  } else if (n === 1 && contextProbe?.broadCommentShortCircuit) {
+    const known = (contextProbe.knownCommentIssueIds ?? []).filter(
+      (id) => !literalCandidateIds || literalCandidateIds.includes(id),
+    );
+    const knownExclusion = known.length > 0
+      ? sql`AND NOT (issues.id = ANY(${sql.param(known)}::uuid[]))`
+      : sql``;
+    const lateralComments = sql`
+      SELECT issues.id AS issue_id, 1::int AS mask
+      FROM issues
+      CROSS JOIN LATERAL (
+        SELECT 1
+        FROM issue_comments c
+        WHERE c.company_id = ${companyId}
+          AND c.issue_id = issues.id
+          AND c.deleted_at IS NULL
+          AND ${taskSearchTermMatch(sql`c.body`, search, 0)}
+        LIMIT 1
+      ) hit
+      WHERE issues.company_id = ${companyId}
+        AND ${visibleIssueCondition()}
+        ${readCondition ? sql`AND ${readCondition}` : sql``}
+        ${scopeFilter ? sql`AND ${scopeFilter}` : sql``}
+        ${issueTableCandidateGuard}
+        ${knownExclusion}
+    `;
+    commentHits = known.length > 0
+      ? sql`
+        SELECT unnest(${sql.param(known)}::uuid[]) AS issue_id, 1::int AS mask
+        UNION ALL
+        ${lateralComments}
+      `
+      : lateralComments;
+  } else {
+    commentHits = sql.join(
+      search.patterns.map((_, index) => sql`
+        SELECT c.issue_id, ${1 << index}::int AS mask
+        FROM issue_comments c
+        WHERE c.company_id = ${companyId} AND c.deleted_at IS NULL
+          ${commentIssueGuard}
+          AND ${taskSearchTermMatch(sql`c.body`, search, index)}
+        GROUP BY c.issue_id
+      `),
+      sql` UNION ALL `,
+    );
+  }
 
-  const documentHits = !includeContext || n === 0 || literalCandidateIds?.length === 0
-    ? sql`SELECT NULL::uuid AS issue_id, 0::int AS mask WHERE false`
-    : sql.join(
-        search.patterns.map((_, index) => sql`
-          SELECT d.issue_id, ${1 << index}::int AS mask
-          FROM issue_documents d
-          JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
-          WHERE d.company_id = ${companyId}
-            ${documentIssueGuard}
-            AND (${taskSearchTermMatch(sql`body.title`, search, index)} OR ${taskSearchTermMatch(sql`body.latest_body`, search, index)})
-          GROUP BY d.issue_id
-        `),
-        sql` UNION ALL `,
-      );
+  let documentHits: SQL;
+  if (!includeContext || n === 0 || literalCandidateIds?.length === 0) {
+    documentHits = sql`SELECT NULL::uuid AS issue_id, 0::int AS mask WHERE false`;
+  } else if (n === 1 && contextProbe?.precomputedDocumentIssueIds !== undefined) {
+    const precomputed = literalCandidateIds
+      ? contextProbe.precomputedDocumentIssueIds.filter((id) => literalCandidateIds.includes(id))
+      : contextProbe.precomputedDocumentIssueIds;
+    documentHits = precomputed.length === 0
+      ? sql`SELECT NULL::uuid AS issue_id, 0::int AS mask WHERE false`
+      : sql`SELECT unnest(${sql.param([...precomputed])}::uuid[]) AS issue_id, 1::int AS mask`;
+  } else if (n === 1 && contextProbe?.broadDocumentShortCircuit) {
+    documentHits = sql`
+      WITH doc_title_hits AS MATERIALIZED (
+        SELECT d.issue_id
+        FROM issue_documents d
+        JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
+        WHERE d.company_id = ${companyId}
+          ${documentIssueGuard}
+          AND ${taskSearchTermMatch(sql`body.title`, search, 0)}
+        GROUP BY d.issue_id
+      ),
+      remaining_doc_issues AS MATERIALIZED (
+        SELECT DISTINCT d.issue_id
+        FROM issue_documents d
+        JOIN issues ON issues.id = d.issue_id AND issues.company_id = d.company_id
+        LEFT JOIN doc_title_hits t ON t.issue_id = d.issue_id
+        WHERE d.company_id = ${companyId}
+          AND ${visibleIssueCondition()}
+          ${readCondition ? sql`AND ${readCondition}` : sql``}
+          ${scopeFilter ? sql`AND ${scopeFilter}` : sql``}
+          ${documentIssueGuard}
+          AND t.issue_id IS NULL
+      )
+      SELECT issue_id, 1::int AS mask FROM doc_title_hits
+      UNION ALL
+      SELECT r.issue_id, 1::int AS mask
+      FROM remaining_doc_issues r
+      CROSS JOIN LATERAL (
+        SELECT 1
+        FROM issue_documents d2
+        JOIN documents body ON body.id = d2.document_id AND body.company_id = d2.company_id
+        WHERE d2.company_id = ${companyId}
+          AND d2.issue_id = r.issue_id
+          AND ${taskSearchTermMatch(sql`body.latest_body`, search, 0)}
+        LIMIT 1
+      ) hit
+    `;
+  } else {
+    documentHits = sql.join(
+      search.patterns.map((_, index) => sql`
+        SELECT d.issue_id, ${1 << index}::int AS mask
+        FROM issue_documents d
+        JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
+        WHERE d.company_id = ${companyId}
+          ${documentIssueGuard}
+          AND (${taskSearchTermMatch(sql`body.title`, search, index)} OR ${taskSearchTermMatch(sql`body.latest_body`, search, index)})
+        GROUP BY d.issue_id
+      `),
+      sql` UNION ALL `,
+    );
+  }
 
   const comments = n <= 1
     ? commentHits
@@ -324,6 +541,9 @@ export function taskSearchCtes(
   const { comments, documents } = taskSearchContextMaskQueries(companyId, search, {
     includeContext,
     literalCandidateIds,
+    contextProbe: options?.contextProbe,
+    readCondition,
+    scopeFilter,
   });
 
   const titleTerms = taskSearchTitleTerms(search);
@@ -467,6 +687,8 @@ export function taskSearchCtes(
       SELECT issues.id, ${issueBitmask} AS mask
       FROM issues
       WHERE issues.company_id = ${companyId} AND ${visibleIssueCondition()}
+        ${readCondition ? sql`AND ${readCondition}` : sql``}
+        ${scopeFilter ? sql`AND ${scopeFilter}` : sql``}
         ${issueCandidateGuard}
         AND (
           ${taskSearchAny(sql`issues.title`, search)}
