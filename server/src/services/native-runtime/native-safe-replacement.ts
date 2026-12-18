@@ -579,11 +579,26 @@ export async function reconcileSafeNativeReplacements(
       const unprovenAction = unconfirmedActions[0];
       const isContextWindowExhausted =
         coordinator.failureDetail?.originalFailureCode === "context_window_exhausted";
+      const contextWindowExhaustedToolEvent = isContextWindowExhausted && Boolean(run.sessionIdBefore) && invocations.length === 0 && uncertainProviderActions.length === 0
+        ? await db
+            .select({ id: heartbeatRunEvents.id })
+            .from(heartbeatRunEvents)
+            .where(and(
+              eq(heartbeatRunEvents.companyId, run.companyId),
+              eq(heartbeatRunEvents.runId, run.id),
+              sql`(${heartbeatRunEvents.eventType} like 'tool.%'
+                or ${heartbeatRunEvents.eventType} like 'semantic_tool.%'
+                or (${heartbeatRunEvents.eventType} in ('item.started', 'item.completed')
+                  and coalesce(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}', ${heartbeatRunEvents.payload} ->> 'kind', '') not in ('', 'agentMessage', 'reasoning', 'usage')))`,
+            ))
+            .limit(1)
+            .then(rows => rows.length > 0)
+        : false;
       const contextWindowExhausted = isContextWindowExhausted
         ? {
             resumedPriorSession: Boolean(run.sessionIdBefore),
             providerToolWorkStarted:
-              invocations.length > 0 || uncertainProviderActions.length > 0,
+              invocations.length > 0 || uncertainProviderActions.length > 0 || contextWindowExhaustedToolEvent,
           }
         : undefined;
       const decision: NativeReplacementDecision = stopProofUnavailable ? unprovenAction ? { allowed: false,
