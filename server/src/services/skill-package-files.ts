@@ -150,9 +150,13 @@ export async function extractSkillPackageArchive(filename: string | Buffer, dire
   const notifyWaiters = () => {
     while (waiters.length) waiters.shift()!();
   };
-  const waitForWriteCapacity = async (entryBytes: number) => {
+  const releaseWriteCapacity = (entryBytes: number) => {
+    inFlightBytes -= entryBytes;
+    notifyWaiters();
+  };
+  const reserveWriteCapacity = async (entryBytes: number) => {
     while (pendingWrites.size >= EXTRACT_WRITE_CONCURRENCY
-      || (pendingWrites.size > 0 && inFlightBytes + entryBytes > EXTRACT_BUFFERED_INFLIGHT_MAX_BYTES)) {
+      || (inFlightBytes > 0 && inFlightBytes + entryBytes > EXTRACT_BUFFERED_INFLIGHT_MAX_BYTES)) {
       if (hasWriteError) throw firstWriteError;
       signal?.throwIfAborted();
       await new Promise<void>((resolve, reject) => {
@@ -171,6 +175,7 @@ export async function extractSkillPackageArchive(filename: string | Buffer, dire
     }
     if (hasWriteError) throw firstWriteError;
     signal?.throwIfAborted();
+    inFlightBytes += entryBytes;
   };
   try {
     for await (const entry of archive) {
@@ -183,44 +188,49 @@ export async function extractSkillPackageArchive(filename: string | Buffer, dire
       const target = path.join(directory, file.path);
       const mode = file.executable ? 0o555 : 0o444;
       if (file.size <= EXTRACT_BUFFERED_ENTRY_MAX_BYTES) {
-        const chunks: Buffer[] = [];
-        let bytes = 0;
-        for await (const chunk of entry) {
+        await reserveWriteCapacity(file.size);
+        let handedOff = false;
+        try {
+          const buffer = Buffer.alloc(file.size);
+          let bytes = 0;
+          for await (const chunk of entry) {
+            signal?.throwIfAborted();
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            if (bytes + buf.length > file.size) throw new Error("Skill package stream exceeds its byte bound");
+            buf.copy(buffer, bytes);
+            bytes += buf.length;
+          }
+          if (bytes !== file.size || packageSha256(buffer) !== file.sha256) throw new Error("Skill package file checksum mismatch");
+          if (hasWriteError) throw firstWriteError;
           signal?.throwIfAborted();
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          bytes += buf.length;
-          if (bytes > file.size) throw new Error("Skill package stream exceeds its byte bound");
-          chunks.push(buf);
+          const writeTask = (async () => {
+            await ensureDir(path.dirname(target));
+            signal?.throwIfAborted();
+            const output = await fs.open(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, mode);
+            let stat: BigIntStats;
+            try {
+              // Direct publication has no later copy step to restore umask-filtered bits.
+              if (mode & umask) await output.chmod(mode);
+              if (buffer.length > 0) await output.writeFile(buffer, { signal });
+              stat = await output.stat({ bigint: true });
+            } finally {
+              await output.close();
+            }
+            recordFileManifestVerification(target, stat, file.sha256);
+          })().catch(error => {
+            if (!hasWriteError) {
+              hasWriteError = true;
+              firstWriteError = error;
+            }
+          }).finally(() => {
+            pendingWrites.delete(writeTask);
+            releaseWriteCapacity(file.size);
+          });
+          pendingWrites.add(writeTask);
+          handedOff = true;
+        } finally {
+          if (!handedOff) releaseWriteCapacity(file.size);
         }
-        const buffer = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, bytes);
-        if (buffer.length !== file.size || packageSha256(buffer) !== file.sha256) throw new Error("Skill package file checksum mismatch");
-        await waitForWriteCapacity(buffer.length);
-        inFlightBytes += buffer.length;
-        const writeTask = (async () => {
-          await ensureDir(path.dirname(target));
-          signal?.throwIfAborted();
-          const output = await fs.open(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, mode);
-          let stat: BigIntStats;
-          try {
-            // Direct publication has no later copy step to restore umask-filtered bits.
-            if (mode & umask) await output.chmod(mode);
-            if (buffer.length > 0) await output.writeFile(buffer, { signal });
-            stat = await output.stat({ bigint: true });
-          } finally {
-            await output.close();
-          }
-          recordFileManifestVerification(target, stat, file.sha256);
-        })().catch(error => {
-          if (!hasWriteError) {
-            hasWriteError = true;
-            firstWriteError = error;
-          }
-        }).finally(() => {
-          pendingWrites.delete(writeTask);
-          inFlightBytes -= buffer.length;
-          notifyWaiters();
-        });
-        pendingWrites.add(writeTask);
       } else {
         await ensureDir(path.dirname(target));
         const digest = boundedHashStream(file.size);
