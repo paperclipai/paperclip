@@ -462,12 +462,13 @@ describe("projectService.list includeArchived bounded wave overlap", () => {
     expect(budgetsStarted).toBe(false);
   });
 
-  it("propagates query failures without leaking unhandled rejections from sibling concurrent reads", async () => {
+  it("fails fast on query failure while a sibling read stays pending and leaks no unhandled rejections", async () => {
     const projectsDeferred = deferred<Array<Record<string, unknown>>>();
     const workspacesDeferred = deferred<Array<Record<string, unknown>>>();
-    const taskCountsDeferred = deferred<Array<{ projectId: string | null; count: number }>>();
+    const neverSettlingTaskCounts = new Promise<Array<{ projectId: string | null; count: number }>>(() => {});
     const providersDeferred = deferred<unknown[]>();
 
+    let goalsStarted = false;
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => {
       unhandled.push(reason);
@@ -481,7 +482,17 @@ describe("projectService.list includeArchived bounded wave overlap", () => {
         from: (table: unknown) => {
           if (table === projects) return { where: () => projectsDeferred.promise };
           if (table === projectWorkspaces) return { where: () => ({ orderBy: () => workspacesDeferred.promise }) };
-          if (table === issues) return { where: () => ({ groupBy: () => taskCountsDeferred.promise }) };
+          if (table === issues) return { where: () => ({ groupBy: () => neverSettlingTaskCounts }) };
+          if (table === projectGoals) {
+            return {
+              innerJoin: () => ({
+                where: () => {
+                  goalsStarted = true;
+                  return Promise.resolve([]);
+                },
+              }),
+            };
+          }
           return {
             innerJoin: () => ({ where: () => Promise.resolve([]) }),
             where: () => Promise.resolve([]),
@@ -493,12 +504,13 @@ describe("projectService.list includeArchived bounded wave overlap", () => {
     try {
       const pending = projectService(fakeDb).list(companyId, { includeArchived: true });
       projectsDeferred.reject(new Error("projects failed"));
-      workspacesDeferred.reject(new Error("workspaces failed"));
-      taskCountsDeferred.resolve([]);
-      providersDeferred.resolve([]);
 
       await expect(pending).rejects.toThrow("projects failed");
+
+      workspacesDeferred.reject(new Error("workspaces failed"));
+      providersDeferred.resolve([]);
       await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(goalsStarted).toBe(false);
       expect(unhandled).toEqual([]);
     } finally {
       process.off("unhandledRejection", onUnhandled);
