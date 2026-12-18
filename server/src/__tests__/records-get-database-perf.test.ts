@@ -176,7 +176,7 @@ function makePermissionRow(
 }
 
 describe("getDatabase query reduction and concurrency", () => {
-  it("loads permissions once in parallel with columns, views, and record count", async () => {
+  it("loads permissions once before overlapping columns, views, and record count", async () => {
     const companyId = randomUUID();
     const dbRow = makeDatabaseRow({ companyId });
     const colRow = makeColumnRow({ companyId, databaseId: dbRow.id, key: "owner_name", name: "Owner" });
@@ -190,19 +190,19 @@ describe("getDatabase query reduction and concurrency", () => {
       membershipRole: "member",
     };
 
-    const wave2Barrier = createBarrier(4);
+    const detailBarrier = createBarrier(3);
     const fake = createFakeDb(async (table) => {
       if (table === recordDatabases) return [dbRow];
-      if (table === recordColumns) return wave2Barrier.enter([colRow]);
-      if (table === recordViews) return wave2Barrier.enter([viewRow]);
-      if (table === records) return wave2Barrier.enter([{ cnt: 7 }]);
-      if (table === recordDatabasePermissions) return wave2Barrier.enter([permRow]);
+      if (table === recordDatabasePermissions) return [permRow];
+      if (table === recordColumns) return detailBarrier.enter([colRow]);
+      if (table === recordViews) return detailBarrier.enter([viewRow]);
+      if (table === records) return detailBarrier.enter([{ cnt: 7 }]);
       return [];
     });
 
     const detail = await getDatabase(fake.db, companyId, dbRow.path, {}, actor);
 
-    expect(wave2Barrier.maxConcurrent).toBe(4);
+    expect(detailBarrier.maxConcurrent).toBe(3);
     expect(fake.countFor(recordDatabasePermissions)).toBe(1);
     expect(fake.countFor(recordDatabases)).toBe(1);
     expect(detail.id).toBe(dbRow.id);
@@ -299,7 +299,7 @@ describe("getDatabase query reduction and concurrency", () => {
     expect(fakeNoArchived.countFor(recordDatabases)).toBe(2);
   });
 
-  it("fails closed with 404 for missing database and 403 before enrichment for unauthorized actors", async () => {
+  it("fails closed with 404 for missing database and 403 before columns, views, count, or enrichment for unauthorized actors", async () => {
     const companyId = randomUUID();
     const missingFake = createFakeDb(async () => []);
 
@@ -348,5 +348,8 @@ describe("getDatabase query reduction and concurrency", () => {
     });
     expect(deniedFake.countFor(recordDatabasePermissions)).toBe(1);
     expect(deniedFake.countFor(recordDatabases)).toBe(1);
+    expect(deniedFake.countFor(recordColumns)).toBe(0);
+    expect(deniedFake.countFor(recordViews)).toBe(0);
+    expect(deniedFake.countFor(records)).toBe(0);
   });
 });

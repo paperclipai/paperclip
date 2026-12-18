@@ -175,7 +175,10 @@ export async function buildDatabaseDetailInTx(
   databaseRow: RecordDatabaseRow,
   opts?: {
     includeArchivedColumns?: boolean;
-    requireReadPermission?: boolean;
+    preloadedPermissions?: {
+      permRows: readonly (typeof recordDatabasePermissions.$inferSelect)[];
+      effectivePermissions: Record<import("@paperclipai/shared").RecordPermissionAction, boolean>;
+    };
   },
   actor?: RecordServiceActor,
 ): Promise<RecordDatabaseDetail> {
@@ -212,12 +215,10 @@ export async function buildDatabaseDetailInTx(
           isNull(records.archivedAt),
         ),
       ),
-    loadDatabasePermissionRows(tx, companyId, databaseRow.id),
+    opts?.preloadedPermissions
+      ? Promise.resolve(opts.preloadedPermissions.permRows)
+      : loadDatabasePermissionRows(tx, companyId, databaseRow.id),
   ]);
-
-  const effectivePermissions = opts?.requireReadPermission
-    ? await assertDatabasePermission(tx, databaseRow, actor, "read", permRows)
-    : evaluateEffectivePermissions(actor, databaseRow, permRows);
 
   const activeColRows = allColumnRows.filter((c) => c.archivedAt === null);
   const archivedColRows = allColumnRows.filter((c) => c.archivedAt !== null);
@@ -239,7 +240,9 @@ export async function buildDatabaseDetailInTx(
     viewRows,
     recordCount: countRows[0]?.cnt ?? 0,
     permRows,
-    effectivePermissions,
+    effectivePermissions:
+      opts?.preloadedPermissions?.effectivePermissions ??
+      evaluateEffectivePermissions(actor, databaseRow, permRows),
   });
 }
 
@@ -251,12 +254,20 @@ export async function getDatabase(
   actor?: RecordServiceActor,
 ): Promise<RecordDatabaseDetail> {
   const databaseRow = await resolveDatabaseOrThrow(db, companyId, dbRef);
+  const permRows = await loadDatabasePermissionRows(db, companyId, databaseRow.id);
+  const effectivePermissions = await assertDatabasePermission(
+    db,
+    databaseRow,
+    actor,
+    "read",
+    permRows,
+  );
   return buildDatabaseDetailInTx(
     db,
     databaseRow,
     {
       includeArchivedColumns: query?.includeArchivedColumns ?? false,
-      requireReadPermission: true,
+      preloadedPermissions: { permRows, effectivePermissions },
     },
     actor,
   );
