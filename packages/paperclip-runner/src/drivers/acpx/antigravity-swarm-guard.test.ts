@@ -169,6 +169,22 @@ describe("Antigravity CLI swarm guard (replaces the registry admission receipt)"
     expect(classifyAntigravityRefusalText("Example:\n```\n⚠ Individual quota reached. Resets in 19m41s.\n```\n"))
       .toBeNull();
     expect(classifyAntigravityRefusalText("I fixed the bug where Error 429 was unhandled in the client.")).toBeNull();
+    expect(classifyAntigravityRefusalText("\n⚠ Verification Required\n"))
+      .toMatchObject({ kind: "authentication", status: "VALIDATION_REQUIRED" });
+    expect(classifyAntigravityRefusalText("Step 1 done.\n⚠ Verification Required\n"))
+      .toMatchObject({ kind: "authentication", status: "VALIDATION_REQUIRED" });
+    expect(classifyAntigravityRefusalText("⚠ Verification Required: Please verify your Google account to continue."))
+      .toMatchObject({ kind: "authentication", status: "VALIDATION_REQUIRED" });
+    expect(classifyAntigravityRefusalText("⚠ Account verification required."))
+      .toMatchObject({ kind: "authentication", status: "VALIDATION_REQUIRED" });
+    expect(classifyAntigravityRefusalText("⚠ VALIDATION_REQUIRED (code 403): Verify your account to continue."))
+      .toMatchObject({ kind: "authentication", status: "VALIDATION_REQUIRED" });
+    expect(classifyAntigravityRefusalText("Verification required before merging.")).toBeNull();
+    expect(classifyAntigravityRefusalText("⚠ Manual verification required before deploy.")).toBeNull();
+    expect(classifyAntigravityRefusalText("User saw:\n⚠ Verification Required\n\nI updated the parser.\n"))
+      .toBeNull();
+    expect(classifyAntigravityRefusalText("Example:\n```\n⚠ Verification Required\n```\n"))
+      .toBeNull();
   });
 
   it("carries its plain message to the user as a typed provider failure, without a code", () => {

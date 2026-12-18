@@ -336,8 +336,9 @@ function trailingAntigravityWarning(text: string): string | null {
 
 /**
  * The CLI reports some provider refusals as assistant text and then ends the
- * turn normally (seen live with 402 credits, 429 quota, and individual quota
- * reached warnings). These are failures.
+ * turn normally (seen live with 402 credits, 429 quota, individual quota
+ * reached, low AI credits, and verification required warnings). These are
+ * failures.
  */
 export function classifyAntigravityRefusalText(text: string): AntigravityRefusal | null {
   const warning = trailingAntigravityWarning(text);
@@ -382,6 +383,13 @@ export function classifyAntigravityRefusalText(text: string): AntigravityRefusal
   }
   if (/⚠.*Authentication required/i.test(warning)) {
     return { kind: "authentication", message: "The Antigravity CLI on this computer is not signed in to Google." };
+  }
+  if (/^⚠\uFE0F?\s*(?:(?:account\s+)?verification\s+required\b|VALIDATION_REQUIRED\b)/i.test(warning)) {
+    return {
+      kind: "authentication",
+      status: "VALIDATION_REQUIRED",
+      message: "Google Antigravity requires account verification before continuing. Complete Google account verification and try again.",
+    };
   }
   return null;
 }
