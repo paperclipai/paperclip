@@ -381,6 +381,11 @@ export function ProjectDetail() {
   const resolvedProjectId = project?.id ?? (isUuidLike(routeProjectRef) ? routeProjectRef : null);
   const projectIssuesQuery = useQuery({
     ...projectIssuesQueryOptions(resolvedCompanyId, resolvedProjectId, showAgentCreatedTasks),
+    queryFn: async ({ signal }) => {
+      const issues = await issuesApi.listAll(resolvedCompanyId!, { projectId: resolvedProjectId!, includeRoutineExecutions: true, includeAgentCreatedTasks: showAgentCreatedTasks }, { signal });
+      if (showAgentCreatedTasks) queryClient.setQueryData(projectIssuesQueryOptions(resolvedCompanyId, resolvedProjectId, true, "index").queryKey, issues, { updatedAt: Date.now() });
+      return issues;
+    },
     enabled: Boolean(activeTab === "list" && resolvedCompanyId && resolvedProjectId),
   });
   const projectIssuesView = useQueryView(projectIssuesQuery);
@@ -423,19 +428,16 @@ export function ProjectDetail() {
   const fullWorkspaceIssuesState = resolvedCompanyId && resolvedProjectId
     ? queryClient.getQueryState<Issue[]>(projectIssuesQueryOptions(resolvedCompanyId, resolvedProjectId, true).queryKey)
     : undefined;
-  const warmFullWorkspaceIssues = fullWorkspaceIssuesState?.data !== undefined && !fullWorkspaceIssuesState.isInvalidated && Date.now() - fullWorkspaceIssuesState.dataUpdatedAt < PROJECT_ISSUES_STALE_TIME_MS
-    ? fullWorkspaceIssuesState.data
-    : undefined;
   const workspaceTabIssuesQuery = useQuery({
     ...projectIssuesQueryOptions(resolvedCompanyId, resolvedProjectId, true, "index"),
-    enabled: Boolean(resolvedCompanyId && resolvedProjectId && isolatedWorkspacesEnabled && shouldFetchUnfilteredWorkspaceIssues && warmFullWorkspaceIssues === undefined),
+    initialData: () => (fullWorkspaceIssuesState?.data !== undefined && !fullWorkspaceIssuesState.isInvalidated ? fullWorkspaceIssuesState.data : undefined),
+    initialDataUpdatedAt: () => (fullWorkspaceIssuesState?.data !== undefined && !fullWorkspaceIssuesState.isInvalidated ? fullWorkspaceIssuesState.dataUpdatedAt : undefined),
+    enabled: Boolean(resolvedCompanyId && resolvedProjectId && isolatedWorkspacesEnabled && shouldFetchUnfilteredWorkspaceIssues),
   });
-  const usingWarmFullWorkspaceIssues = warmFullWorkspaceIssues !== undefined;
-  const { data: workspaceTabIssues = EMPTY_PROJECT_ISSUES } = workspaceTabIssuesQuery;
-  const isWorkspaceTabIssuesLoading = !usingWarmFullWorkspaceIssues && workspaceTabIssuesQuery.isLoading;
+  const { data: workspaceTabIssues = EMPTY_PROJECT_ISSUES, isLoading: isWorkspaceTabIssuesLoading } = workspaceTabIssuesQuery;
   const workspaceTabIssuesView = useQueryView(workspaceTabIssuesQuery);
   const candidateWorkspaceIssues = shouldFetchUnfilteredWorkspaceIssues
-    ? (warmFullWorkspaceIssues ?? workspaceTabIssues)
+    ? workspaceTabIssues
     : (projectIssuesQuery.data ?? EMPTY_PROJECT_ISSUES);
   const workspaceSummaries = useMemo(() => {
     if (!project || !isolatedWorkspacesEnabled) return [];
@@ -447,8 +449,7 @@ export function ProjectDetail() {
   }, [project, isolatedWorkspacesEnabled, candidateWorkspaceIssues, workspaceTabExecutionWorkspaces]);
   const showWorkspacesTab = isolatedWorkspacesEnabled && (intrinsicWorkspaceTab || workspaceSummaries.length > 0);
   const workspaceTabReconnecting =
-    (!usingWarmFullWorkspaceIssues && workspaceTabIssuesView.kind === "reconnecting") ||
-    workspaceTabExecutionWorkspacesView.kind === "reconnecting";
+    workspaceTabIssuesView.kind === "reconnecting" || workspaceTabExecutionWorkspacesView.kind === "reconnecting";
   const fallbackIssuesLoading = shouldFetchUnfilteredWorkspaceIssues
     ? isWorkspaceTabIssuesLoading
     : activeTab === "list" && hasNonPrimaryProjectWorkspaces
@@ -463,7 +464,7 @@ export function ProjectDetail() {
         intrinsicWorkspaceTab ||
         (!isWorkspaceTabExecutionWorkspacesLoading && !fallbackIssuesLoading && !workspaceTabReconnecting));
   // Only a real failure shows an error; loaded summaries stay through an outage.
-  const workspaceTabFailure = !usingWarmFullWorkspaceIssues && workspaceTabIssuesView.kind === "error"
+  const workspaceTabFailure = workspaceTabIssuesView.kind === "error"
     ? workspaceTabIssuesView
     : workspaceTabExecutionWorkspacesView.kind === "error"
       ? workspaceTabExecutionWorkspacesView

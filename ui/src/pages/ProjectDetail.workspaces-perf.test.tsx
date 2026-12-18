@@ -447,4 +447,77 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
     expect(container.textContent).not.toMatch(/could not|failed|load workspaces/i);
     expect(api.listAllIssues).toHaveBeenCalledTimes(2);
   });
+
+  it("refetches projection index on Workspaces when project issues are invalidated after warming from Tasks", async () => {
+    const secondaryWorkspace = makeWorkspace({
+      id: "workspace-secondary",
+      name: "secondary-checkout",
+      isPrimary: false,
+    });
+    const project = makeProject();
+    project.workspaces = [project.workspaces[0]!, secondaryWorkspace];
+    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
+    api.getProject.mockResolvedValue(project);
+    api.listAllIssues
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        {
+          id: "issue-live-1",
+          companyId: COMPANY_ID,
+          projectId: PROJECT_ID,
+          projectWorkspaceId: secondaryWorkspace.id,
+          executionWorkspaceId: null,
+          identifier: "ACME-1",
+          title: "Live updated task",
+          status: "in_progress",
+          priority: "medium",
+          updatedAt: new Date("2026-04-03T00:00:00.000Z"),
+        },
+      ]);
+
+    route.pathname = "/ACME/projects/platform-core/issues";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+    });
+
+    route.pathname = "/ACME/projects/platform-core/workspaces";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain("execution:exec-ws-1");
+    });
+    expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: queryKeys.issues.listByProject(COMPANY_ID, PROJECT_ID) });
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain(
+        `project:${secondaryWorkspace.id}`,
+      );
+    });
+    expect(api.listAllIssues).toHaveBeenCalledTimes(2);
+    expect(api.listAllIssues).toHaveBeenLastCalledWith(
+      COMPANY_ID,
+      {
+        projectId: PROJECT_ID,
+        includeRoutineExecutions: true,
+        includeAgentCreatedTasks: true,
+        projection: "index",
+      },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+  });
 });
