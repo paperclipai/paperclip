@@ -567,7 +567,7 @@ export async function loadScopedActivityFacts(
       actorType: activityLog.actorType,
       actorId: activityLog.actorId,
       action: activityLog.action,
-      details: activityLog.details,
+      details: sql<unknown>`case when ${ownershipActivityActionCondition()} then ${activityLog.details} else null::jsonb end`.as("details"),
       createdAt: activityLog.createdAt,
     })
     .from(activityLog)
@@ -728,7 +728,7 @@ export async function collectNonRunCandidateIssueIds(
     db
       .select({
         issueId: sql<string | null>`${issueThreadInteractions.issueId}::text`.as("issue_id"),
-        createdAt: issueThreadInteractions.createdAt,
+        createdAt: sql<Date>`max(${issueThreadInteractions.createdAt})`.as("created_at"),
       })
       .from(issueThreadInteractions)
       .where(
@@ -738,12 +738,13 @@ export async function collectNonRunCandidateIssueIds(
           lte(issueThreadInteractions.createdAt, to),
         ),
       )
-      .orderBy(desc(issueThreadInteractions.createdAt))
+      .groupBy(issueThreadInteractions.issueId)
+      .orderBy(desc(sql`max(${issueThreadInteractions.createdAt})`))
       .limit(maxSourceRowsLimit),
     db
       .select({
         issueId: sql<string | null>`${issueThreadInteractions.issueId}::text`.as("issue_id"),
-        createdAt: issueThreadInteractions.createdAt,
+        createdAt: sql<Date>`max(${issueThreadInteractions.createdAt})`.as("created_at"),
       })
       .from(issueThreadInteractions)
       .where(
@@ -753,7 +754,8 @@ export async function collectNonRunCandidateIssueIds(
           lte(issueThreadInteractions.resolvedAt, to),
         ),
       )
-      .orderBy(desc(issueThreadInteractions.createdAt))
+      .groupBy(issueThreadInteractions.issueId)
+      .orderBy(desc(sql`max(${issueThreadInteractions.createdAt})`))
       .limit(maxSourceRowsLimit),
   ).as("interaction_candidates");
 
@@ -761,7 +763,7 @@ export async function collectNonRunCandidateIssueIds(
     db
       .select({
         issueId: sql<string | null>`${issueApprovals.issueId}::text`.as("issue_id"),
-        createdAt: approvals.createdAt,
+        createdAt: sql<Date>`max(${approvals.createdAt})`.as("created_at"),
       })
       .from(issueApprovals)
       .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
@@ -773,12 +775,13 @@ export async function collectNonRunCandidateIssueIds(
           lte(approvals.createdAt, to),
         ),
       )
-      .orderBy(desc(approvals.createdAt))
+      .groupBy(issueApprovals.issueId)
+      .orderBy(desc(sql`max(${approvals.createdAt})`))
       .limit(maxSourceRowsLimit),
     db
       .select({
         issueId: sql<string | null>`${issueApprovals.issueId}::text`.as("issue_id"),
-        createdAt: approvals.createdAt,
+        createdAt: sql<Date>`max(${approvals.createdAt})`.as("created_at"),
       })
       .from(issueApprovals)
       .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
@@ -790,7 +793,8 @@ export async function collectNonRunCandidateIssueIds(
           lte(approvals.decidedAt, to),
         ),
       )
-      .orderBy(desc(approvals.createdAt))
+      .groupBy(issueApprovals.issueId)
+      .orderBy(desc(sql`max(${approvals.createdAt})`))
       .limit(maxSourceRowsLimit),
   ).as("approval_candidates");
 
