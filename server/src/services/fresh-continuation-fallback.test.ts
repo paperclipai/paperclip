@@ -2278,8 +2278,12 @@ suite("fresh-continuation fallback", () => {
     });
     expect(envelope.messages.map(m => m.id)).toEqual(expect.arrayContaining([comment1.id, comment2.id]));
 
-    // Also verify continueHeldExecutions picks up the already-stranded state if Run C was cancelled without settling.
+    // Also verify continueHeldExecutions picks up the already-stranded state if Run C was cancelled without settling,
+    // including when the native finalizer recorded the workspace_busy replacement as successorRunId.
     const stranded = await seedCase("already_refused");
+    await db.update(nativeRunFinalizations).set({
+      failureDetail: { successorRunId: stranded.runBId },
+    }).where(eq(nativeRunFinalizations.runId, stranded.f.runId));
     const heldPass = await continueHeldExecutions(db, new Date());
     expect(heldPass.continued).toBe(1);
     await deliver();

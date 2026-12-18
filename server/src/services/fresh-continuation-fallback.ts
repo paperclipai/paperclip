@@ -32,7 +32,7 @@ import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
-import { preDispatchResourceWaitSql } from "./pre-dispatch-execution-evidence.js";
+import { isPreDispatchResourceWait, preDispatchResourceWaitSql } from "./pre-dispatch-execution-evidence.js";
 import { BACKLOG_CONTINUATION_MAX_AGE_MS, cancelledAtDispatch, failureOwnsBlock, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
   liveDispositionHoldSql, recentInterruptionSourceSql, sourceRunKey } from "./fresh-continuation-eligibility.js";
 
@@ -513,12 +513,18 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // cancelled before it started never continued the task.
   const recordedSuccessorId = object(coordinator?.failureDetail).successorRunId;
   const [recordedSuccessor] = typeof recordedSuccessorId === "string" && isUuidLike(recordedSuccessorId)
-    ? await tx.select({ status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt, errorCode: heartbeatRuns.errorCode })
-      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, recordedSuccessorId))).limit(1)
+    ? await tx.select({
+      status: heartbeatRuns.status,
+      startedAt: heartbeatRuns.startedAt,
+      errorCode: heartbeatRuns.errorCode,
+      runtimeMode: heartbeatRuns.runtimeMode,
+      resultJson: heartbeatRuns.resultJson,
+    }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, recordedSuccessorId))).limit(1)
     : [];
   const recordedSuccessorFollows = typeof recordedSuccessorId === "string" && !(recordedSuccessor
-    && recordedSuccessor.status === "cancelled" && !recordedSuccessor.startedAt
-    && recordedSuccessor.errorCode === "execution_reconciliation_required");
+    && ((recordedSuccessor.status === "cancelled" && !recordedSuccessor.startedAt
+      && recordedSuccessor.errorCode === "execution_reconciliation_required")
+      || isPreDispatchResourceWait(recordedSuccessor)));
   if (newer || recordedSuccessorFollows
     || holds.some(hold => hold.evidence.executionReconciliation && ["pending", "delivered", "delegated"]
       .includes(String(hold.evidence.continuationDelivery)))) return { kind: "successor_exists" };
