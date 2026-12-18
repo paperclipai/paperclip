@@ -10,7 +10,7 @@ import {
   isCloudSupportSession,
   withoutGoogleOperationsForSupportSession,
 } from "../services/cloud-support-session.js";
-import { isHeartbeatRunTerminalStatus } from "../services/heartbeat/run-lifecycle.js";
+import { isHeartbeatRunTerminalStatus } from "../services/heartbeat/terminal-status.js";
 import type { accessService, heartbeatService, workspaceOperationService } from "../services/index.js";
 
 export type RunRedactionClient = {
