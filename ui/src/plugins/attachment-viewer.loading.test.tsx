@@ -73,3 +73,17 @@ it("does not load viewer modules for an artifact without a task panel", async ()
   expect(container.textContent).toBe("none");
   expect(fetchMock).not.toHaveBeenCalled();
 });
+
+it("falls back to host previews without a query client", async () => {
+  function DetachedConsumer() {
+    const opensInPanel = useOpensInTaskPanel(true);
+    const { slot, pending } = useAttachmentViewerSlot({ contentType: docx, originalFilename: "plan.docx", byteSize: 2048 });
+    const word = opensInPanel({ contentType: docx, originalFilename: "plan.docx", byteSize: 2048 }) ? "panel" : "link";
+    const text = opensInPanel({ contentType: "text/plain", originalFilename: "notes.txt", byteSize: 12 }) ? "panel" : "link";
+    return <span>{`${word} ${text} ${slot ? "viewer" : "none"} ${pending ? "pending" : "settled"}`}</span>;
+  }
+  await act(async () => root.render(<DetachedConsumer />));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+  expect(container.textContent).toBe("link panel none settled");
+  expect(fetchMock).not.toHaveBeenCalled();
+});

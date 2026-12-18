@@ -22,6 +22,7 @@ import {
   Component,
   createElement,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useState,
@@ -30,7 +31,7 @@ import {
   type ComponentType,
 } from "react";
 import * as ReactModule from "react";
-import { useQuery } from "@tanstack/react-query";
+import { QueryClient, QueryClientContext, useQuery } from "@tanstack/react-query";
 import type {
   PluginLauncherDeclaration,
   PluginUiSlotDeclaration,
@@ -641,6 +642,12 @@ function usePluginModuleLoader(contributions: PluginUiContribution[] | undefined
   }, [contributions]);
 }
 
+let detachedQueryClient: QueryClient | null = null;
+function getDetachedQueryClient(): QueryClient {
+  detachedQueryClient ??= new QueryClient();
+  return detachedQueryClient;
+}
+
 /**
  * Resolves and sorts slots across all ready plugin contributions.
  *
@@ -653,12 +660,13 @@ function usePluginModuleLoader(contributions: PluginUiContribution[] | undefined
  * newly-discovered contributions. Components render once loading completes.
  */
 export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
-  const queryEnabled = filters.enabled ?? true;
+  const contextClient = useContext(QueryClientContext);
+  const queryEnabled = (filters.enabled ?? true) && contextClient != null;
   const query = useQuery({
     queryKey: queryKeys.plugins.uiContributions,
     queryFn: () => pluginsApi.listUiContributions(),
     enabled: queryEnabled,
-  });
+  }, contextClient ?? getDetachedQueryClient());
   const { data, isLoading: isQueryLoading, error, refetch } = query;
   // One failed fetch backs every outlet on the page, so an outage must not
   // fan out into red boxes: only a real (non-transient) failure is reported.
