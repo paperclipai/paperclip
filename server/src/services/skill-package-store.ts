@@ -508,6 +508,17 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       || manifest.totalBytes !== row.storage.totalBytes)) throw new Error("Skill package receipt does not match its manifest");
     return manifest;
   }
+  async function publishManifest(row: Descriptor, paths: ReturnType<typeof skillPackagePaths>, key: string, bytes: Buffer, signal: AbortSignal) {
+    signal.throwIfAborted();
+    if (bytes.length > MAX_SKILL_MANIFEST_BYTES) throw new Error("Skill manifest exceeds its byte bound");
+    const manifest = verifiedManifest(row, bytes);
+    await ensureSkillCacheDirectory(paths.parent, true);
+    const temp = `${paths.manifest}.${randomUUID()}`;
+    try { await fs.writeFile(temp, bytes, { flag: "wx", mode: 0o600, signal }); signal.throwIfAborted(); await fs.rename(temp, paths.manifest); }
+    finally { await fs.rm(temp, { force: true }); }
+    rememberManifest(key, manifest, bytes.length);
+    return manifest;
+  }
   async function manifestFor(row: Descriptor, cancellation?: AbortSignal): Promise<SkillPackageManifest> {
     cancellation?.throwIfAborted();
     const paths = skillPackagePaths(row.companyId, row.id);
@@ -533,23 +544,25 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         } catch (error) {
           if (!["ENOENT", "ELOOP", "EISDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
         }
-      }
-      if (row.storage) {
-        if (!bytes || packageSha256(bytes) !== row.storage.manifestSha256) {
-          try {
-            if (row.storage.provider !== storage().provider) throw new Error("Skill package storage provider changed");
-            bytes = await withPackageIo(io => readBoundedObject(storage(), row.companyId, row.storage!.manifestKey,
-              row.storage!.manifestBytes, row.storage!.manifestSha256, io), signal, storageIo, PACKAGE_IO_DEADLINE_MS);
-          } catch (error) {
-            signal.throwIfAborted();
-            const saved = await withPackageIo(() => withDedicatedDbConnection(cacheOwner, async database => {
-              const [legacy] = await database.select({ files: snapshots.fileInventory }).from(snapshots).where(scope(row.companyId, row.id));
-              return legacy?.files.length ? skillPackageManifestBytes(skillPackageManifest(legacy.files)) : null;
-            }), signal);
-            if (saved && packageSha256(saved) === row.storage!.manifestSha256) bytes = saved;
-            else if (row.restorable) bytes = skillPackageManifestBytes((await restoreRecipe(row)).manifest);
-            else throw error;
-          }
+        signal.throwIfAborted();
+        if (bytes && bytes.length <= MAX_SKILL_MANIFEST_BYTES && packageSha256(bytes) === row.storage.manifestSha256) {
+          const manifest = verifiedManifest(row, bytes);
+          rememberManifest(key, manifest, bytes.length);
+          return manifest;
+        }
+        try {
+          if (row.storage.provider !== storage().provider) throw new Error("Skill package storage provider changed");
+          bytes = await withPackageIo(io => readBoundedObject(storage(), row.companyId, row.storage!.manifestKey,
+            row.storage!.manifestBytes, row.storage!.manifestSha256, io), signal, storageIo, PACKAGE_IO_DEADLINE_MS);
+        } catch (error) {
+          signal.throwIfAborted();
+          const saved = await withPackageIo(() => withDedicatedDbConnection(cacheOwner, async database => {
+            const [legacy] = await database.select({ files: snapshots.fileInventory }).from(snapshots).where(scope(row.companyId, row.id));
+            return legacy?.files.length ? skillPackageManifestBytes(skillPackageManifest(legacy.files)) : null;
+          }), signal);
+          if (saved && packageSha256(saved) === row.storage!.manifestSha256) bytes = saved;
+          else if (row.restorable) bytes = skillPackageManifestBytes((await restoreRecipe(row)).manifest);
+          else throw error;
         }
       } else if (row.restorable) {
         bytes = skillPackageManifestBytes((await restoreRecipe(row)).manifest);
@@ -560,15 +573,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         }), signal);
         if (!bytes) return manifestFor(row, signal);
       }
-      signal.throwIfAborted();
-      if (bytes.length > MAX_SKILL_MANIFEST_BYTES) throw new Error("Skill manifest exceeds its byte bound");
-      const manifest = verifiedManifest(row, bytes);
-      await ensureSkillCacheDirectory(paths.parent, true);
-      const temp = `${paths.manifest}.${randomUUID()}`;
-      try { await fs.writeFile(temp, bytes, { flag: "wx", mode: 0o600, signal }); signal.throwIfAborted(); await fs.rename(temp, paths.manifest); }
-      finally { await fs.rm(temp, { force: true }); }
-      rememberManifest(key, manifest, bytes.length);
-      return manifest;
+      return publishManifest(row, paths, key, bytes, signal);
     };
     return sharedFlight(db, `manifest:${key}`, cancellation, load);
   }
@@ -639,8 +644,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         read(receipt.archiveKey, receipt.archiveBytes, receipt.archiveSha256),
       ]);
       if (index.status === "rejected" || body.status === "rejected") return null;
-      const manifest = verifiedManifest(row, index.value);
-      rememberManifest(key, manifest, index.value.length);
+      const manifest = await publishManifest(row, paths, key, index.value, signal);
       return { manifest, archive: body.value };
     });
   }

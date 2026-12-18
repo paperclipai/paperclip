@@ -225,22 +225,37 @@ async function verifyMaterializedAsset(
 
 type SkillProjection = Awaited<ReturnType<ReturnType<typeof skillPackageRuntime>["prepare"]>>;
 
-async function materializeAssetInternal(files: AssetFile[] | SkillProjection): Promise<MaterializedAssetResult> {
-  const { manifestFiles, expectedManifest, totalBytes, assetDigest, manifestText, manifestDigest } = await measureRunPhase("runtime_context.asset_manifest", () => {
+function matchLegacyUmask<T extends { mode: number }>(files: T[], digest: string) {
+  const groupAndOtherBits = 0o055;
+  for (let mask = groupAndOtherBits; mask; mask = (mask - 1) & groupAndOtherBits) {
+    const candidate = files.map(file => ({ ...file, mode: file.mode & ~mask }));
+    if (sha256(JSON.stringify(candidate)) === digest) return candidate;
+  }
+  throw new Error("Recovered skill projection does not match its admitted digest");
+}
+
+async function materializeAssetInternal(files: AssetFile[] | SkillProjection, admitted?: NativeRuntimeAssetReference): Promise<MaterializedAssetResult> {
+  const { manifestFiles, expectedManifest, totalBytes, assetDigest, manifestText, manifestDigest, legacyModes } = await measureRunPhase("runtime_context.asset_manifest", () => {
     // A package already has verified sizes, executable bits and file digests.
     // Preserve the exact v1 field order for existing run and Runner receipts.
-    const manifestFiles = (Array.isArray(files)
+    let manifestFiles = (Array.isArray(files)
       ? files.map(file => ({ path: safeRelativePath(file.path, "runtime context path"), sha256: sha256(file.content), mode: file.mode & 0o555, size: file.content.byteLength }))
       : files.files.map(file => ({ path: safeRelativePath(file.path, "runtime context path"), sha256: file.sha256, mode: file.executable ? 0o555 : 0o444, size: file.size }))
     ).sort((a, b) => a.path.localeCompare(b.path));
     if (new Set(manifestFiles.map(file => file.path)).size !== manifestFiles.length) throw new Error("Duplicate runtime context path");
-    const expectedManifest: FileManifestEntry[] = manifestFiles.map((file) => ({ ...file, executable: Boolean(file.mode & 0o111) }));
     const totalBytes = manifestFiles.reduce((sum, file) => sum + file.size, 0);
     if (!manifestFiles.length || manifestFiles.length > MAX_ASSET_FILES || totalBytes > MAX_ASSET_BYTES) throw new Error("runtime context bundle is empty or exceeds its bound");
-    const assetDigest = sha256(JSON.stringify(manifestFiles));
+    const currentDigest = sha256(JSON.stringify(manifestFiles));
+    const legacyModes = admitted !== undefined && admitted.digest !== currentDigest;
+    if (legacyModes) manifestFiles = matchLegacyUmask(manifestFiles, admitted.digest);
+    const assetDigest = admitted?.digest ?? currentDigest;
+    const expectedManifest: FileManifestEntry[] = manifestFiles.map((file) => ({ ...file, executable: Boolean(file.mode & 0o111) }));
     const manifestText = `${JSON.stringify({ schema: "paperclip.runtime-asset-manifest.v1", digest: assetDigest, fileCount: manifestFiles.length, totalBytes, files: manifestFiles })}\n`;
     const manifestDigest = sha256(manifestText);
-    return { manifestFiles, expectedManifest, totalBytes, assetDigest, manifestText, manifestDigest };
+    if (admitted && (manifestDigest !== admitted.manifestDigest || manifestFiles.length !== admitted.fileCount || totalBytes !== admitted.totalBytes)) {
+      throw new Error("Recovered skill projection does not match its admitted digest");
+    }
+    return { manifestFiles, expectedManifest, totalBytes, assetDigest, manifestText, manifestDigest, legacyModes };
   });
   const result = await withRuntimeAssetUse(assetDigest, async function publishOrReuse(locked): Promise<MaterializedAssetResult> {
     const cached = await verifyCachedPublishedAsset(assetDigest, manifestDigest);
@@ -304,6 +319,9 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection): P
           ));
         } else {
           await files.populate(stagingRoot);
+          if (legacyModes) {
+            for (const file of manifestFiles) await fs.chmod(path.join(stagingRoot, file.path), file.mode);
+          }
         }
         let publishedRoot = false;
         await fs.rename(stagingRoot, rootPath).then(() => {
@@ -365,9 +383,9 @@ export async function materializeAsset(files: AssetFile[]): Promise<NativeRuntim
   return (await materializeAssetInternal(files)).bundle;
 }
 
-async function materializeSkillVersion(db: Db, version: StoredSkillVersion, markdown?: string) {
+async function materializeSkillVersion(db: Db, version: StoredSkillVersion, markdown?: string, admitted?: NativeRuntimeAssetReference) {
   const projection = await skillPackageRuntime(db).prepare(version, markdown);
-  return (await materializeAssetInternal(projection)).bundle;
+  return (await materializeAssetInternal(projection, admitted)).bundle;
 }
 
 export async function publishSkillVersion(db: Db, version: StoredSkillVersion, markdown?: string): Promise<{ source: string }> {
@@ -509,11 +527,7 @@ export async function rehydratePinnedSkillAssets(
         throw new Error("Skill recovery differs from the admitted version selection");
       }
       const version = versions.get(skill.versionId)!;
-      const bundle = await materializeSkillVersion(db, version, markdown.get(version.companySkillId));
-      if (bundle.digest !== skill.bundle.digest || bundle.manifestDigest !== skill.bundle.manifestDigest
-        || bundle.fileCount !== skill.bundle.fileCount || bundle.totalBytes !== skill.bundle.totalBytes) {
-        throw new Error("Recovered skill projection does not match its admitted digest");
-      }
+      const bundle = await materializeSkillVersion(db, version, markdown.get(version.companySkillId), skill.bundle);
       return { ...skill, bundle };
     }));
     return { ...context, skills };
