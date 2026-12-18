@@ -18,7 +18,8 @@ import { Activity, ArrowDown, History, MessageSquarePlus, X } from "lucide-react
 import { ActivityFeed } from "../components/ActivityFeed";
 import { ChatComposer, type ChatComposerHandle } from "../components/ChatComposer";
 import { AgentBubbleActionRow, agentBubbleDateLabel } from "../components/AgentBubbleActionRow";
-import { QueryErrorState, isQueryViewSettled, useQueryView, type QueryViewState } from "../components/QueryView";
+import { QueryErrorState, useQueryView } from "../components/QueryView";
+import { resolveActiveBoardIssueId, resolveBoardChatPrimaryState, type StreamedBoardIssue } from "./board-chat-readiness";
 import { cn, formatDateTime } from "../lib/utils";
 import type { FeedbackVoteValue } from "@paperclipai/shared";
 import { Sheet, SheetContent, SheetTrigger } from "@/components/ui/sheet";
@@ -74,27 +75,6 @@ function TypingBubble() {
       </div>
     </div>
   );
-}
-
-function resolveBoardChatPrimaryState(
-  selectedCompanyId: string | null,
-  companiesLoading: boolean,
-  boardIssueId: string | null,
-  agentsView: QueryViewState<unknown>,
-  issuesView: QueryViewState<unknown>,
-  commentsView: QueryViewState<unknown>,
-  waitingForWelcome: boolean,
-) {
-  if (!selectedCompanyId) return { ready: !companiesLoading, primaryError: null };
-  const primaryError = issuesView.kind === "error"
-    ? { view: issuesView, action: "load Conference Room" }
-    : boardIssueId && commentsView.kind === "error"
-      ? { view: commentsView, action: "load Conference Room messages" }
-      : agentsView.kind === "error"
-        ? { view: agentsView, action: "load agents" }
-        : null;
-  const settled = isQueryViewSettled(agentsView.kind) && isQueryViewSettled(issuesView.kind) && (!boardIssueId || isQueryViewSettled(commentsView.kind));
-  return { ready: settled && (Boolean(primaryError) || !waitingForWelcome), primaryError };
 }
 
 export function BoardChat() {
@@ -177,7 +157,8 @@ export function BoardChat() {
   const [streamingText, setStreamingText] = useState("");
   const [statusText, setStatusText] = useState("");
   const [errorText, setErrorText] = useState("");
-  const [streamedBoardIssue, setStreamedBoardIssue] = useState<{ companyId: string; issueId: string } | null>(null);
+  const [streamedBoardIssue, setStreamedBoardIssue] = useState<StreamedBoardIssue | null>(null);
+  const issuesDataUpdatedAtRef = useRef(0);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [optimisticMessage, setOptimisticMessage] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -292,12 +273,13 @@ export function BoardChat() {
   });
   const issues = issuesQuery.data;
   const issuesView = useQueryView(issuesQuery);
+  issuesDataUpdatedAtRef.current = issuesQuery.dataUpdatedAt;
 
   const matchingBoardIssueId = useMemo(
     () => issues?.find((i) => (i.title === "Conference Room Operations" || i.title === "Board Operations") && i.status !== "done" && i.status !== "cancelled")?.id ?? null,
     [issues],
   );
-  const boardIssueId = (streamedBoardIssue?.companyId === selectedCompanyId ? streamedBoardIssue.issueId : null) ?? matchingBoardIssueId;
+  const boardIssueId = resolveActiveBoardIssueId(selectedCompanyId, matchingBoardIssueId, streamedBoardIssue, issuesQuery.dataUpdatedAt);
   const commentsQuery = useQuery({
     queryKey: queryKeys.issues.comments(boardIssueId ?? ""),
     queryFn: () => issuesApi.listComments(boardIssueId!),
@@ -585,7 +567,7 @@ export function BoardChat() {
               } else if (event.type === "status" && event.text) {
                 setStatusText(event.text);
               } else if (event.type === "start" && event.issueId) {
-                setStreamedBoardIssue({ companyId: selectedCompanyId, issueId: event.issueId });
+                setStreamedBoardIssue({ companyId: selectedCompanyId, issueId: event.issueId, issuesDataUpdatedAt: issuesDataUpdatedAtRef.current });
               } else if (event.type === "error") {
                 setErrorText(
                   event.message ||
