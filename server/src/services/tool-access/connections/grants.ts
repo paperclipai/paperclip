@@ -39,67 +39,56 @@ export function createConnectionGrants(db: Db, { getConnectionRow, assertSecretR
     listConnectionGrants: async (
       idOrUid: string,
       companyId?: string,
-      existingConnection?: Pick<typeof toolConnections.$inferSelect, "id" | "companyId"> & { uid?: string },
-      options?: { schedule?: <T>(task: () => Promise<T>) => Promise<T> },
+      existingConnection?: typeof toolConnections.$inferSelect,
     ) => {
-      const run = options?.schedule ?? (<T>(task: () => Promise<T>) => task());
       const connection =
         existingConnection
         && (existingConnection.id === idOrUid || existingConnection.uid === idOrUid)
         && (companyId === undefined || existingConnection.companyId === companyId)
           ? existingConnection
-          : await run(() => getConnectionRow(idOrUid, companyId));
-      const grants = await run(() =>
-        db
-          .select()
-          .from(connectionGrants)
-          .where(
-            and(
-              eq(connectionGrants.companyId, connection.companyId),
-              eq(connectionGrants.connectionId, connection.id),
-            ),
-          )
-          .orderBy(
-            desc(connectionGrants.isDefault),
-            desc(connectionGrants.updatedAt),
-          )
-          .then((rows) => rows),
-      );
+          : await getConnectionRow(idOrUid, companyId);
+      const grants = await db
+        .select()
+        .from(connectionGrants)
+        .where(
+          and(
+            eq(connectionGrants.companyId, connection.companyId),
+            eq(connectionGrants.connectionId, connection.id),
+          ),
+        )
+        .orderBy(
+          desc(connectionGrants.isDefault),
+          desc(connectionGrants.updatedAt),
+        );
       const grantIds = grants.map((grant) => grant.id);
       const [members, delegations] =
         grantIds.length === 0
           ? [[], []]
           : await Promise.all([
-              run(() =>
-                db
-                  .select()
-                  .from(connectionGrantMembers)
-                  .where(
-                    and(
-                      eq(connectionGrantMembers.companyId, connection.companyId),
-                      inArray(connectionGrantMembers.grantId, grantIds),
+              db
+                .select()
+                .from(connectionGrantMembers)
+                .where(
+                  and(
+                    eq(connectionGrantMembers.companyId, connection.companyId),
+                    inArray(connectionGrantMembers.grantId, grantIds),
+                  ),
+                ),
+              db
+                .select()
+                .from(connectionGrantDelegations)
+                .where(
+                  and(
+                    eq(
+                      connectionGrantDelegations.companyId,
+                      connection.companyId,
                     ),
-                  )
-                  .then((rows) => rows),
-              ),
-              run(() =>
-                db
-                  .select()
-                  .from(connectionGrantDelegations)
-                  .where(
-                    and(
-                      eq(
-                        connectionGrantDelegations.companyId,
-                        connection.companyId,
-                      ),
-                      inArray(connectionGrantDelegations.grantId, grantIds),
-                    ),
-                  )
-                  .then((rows) => rows),
-              ),
+                    inArray(connectionGrantDelegations.grantId, grantIds),
+                  ),
+                ),
             ]);
       return {
-        connection: { id: connection.id, uid: connection.uid ?? "" },
+        connection: { id: connection.id, uid: connection.uid },
         grants: grants.map((grant) => ({
           ...toConnectionGrant(grant),
           members: members.filter((member) => member.grantId === grant.id),

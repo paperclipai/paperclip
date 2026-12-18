@@ -78,7 +78,14 @@ import {
   updateToolProfileWithEntriesSchema,
 } from "@paperclipai/shared";
 import { filterConnectionManagementRows, filterConnectionManagementPolicies, connectionManagementGuard, requiredConnectionUserAction, connectionRequestActor, connectionRequestContext, connectionRequestUserId } from "./connection-management-authz.js";
-import { describeConnectionCapabilitiesRead, loadConnectionGrantsPayload, resolveAuthorizedConnectionRef, type ConcurrencyScheduler } from "./tool-access-read-helpers.js";
+import {
+  describeConnectionCapabilitiesRead,
+  listAuthorizedConnectionInstalls,
+  loadAuthorizedConnectionCatalog,
+  loadConnectionGrantsPayload,
+  resolveAuthorizedConnectionRef,
+  type ConcurrencyScheduler,
+} from "./tool-access-read-helpers.js";
 import { assertAgentConnectionInstallAccess, connectionManagementService } from "../services/connection-management.js";
 import { validate } from "../middleware/validate.js";
 import { getActorInfo, assertBoard, assertBoardOrAgent, assertCompanyAccess, assertInstanceAdmin, getAccessibleResource, hasCompanyAccess } from "./authz.js";
@@ -2424,13 +2431,11 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const ref = resolveAuthorizedConnectionRef(req);
     res.json(await loadConnectionGrantsPayload({
+      db,
       req,
-      connectionId: ref.connectionId,
-      companyId: ref.companyId,
-      createdByUserId: ref.selfServiceUserId,
+      ref,
       membership: toolMembershipRole(req, ref.companyId),
       getConnectionRow: (id, cid) => svc.getConnectionRow(id, cid),
-      listConnectionGrants: (id, cid, existing, readOptions) => svc.listConnectionGrants(id, cid, existing, readOptions),
       listConnectionAudienceMembers: (cid) => svc.listConnectionAudienceMembers(cid),
       isToolConnectionManagerQuiet,
       describeConnectionCapabilities,
@@ -2618,7 +2623,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
   router.get("/tool-connections/:connectionId/installs", managementGuard("connections:profiles", "GET /tool-connections/:connectionId/installs", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
     const ref = resolveAuthorizedConnectionRef(req);
-    const installs = await svc.listConnectionInstalls(ref.connectionId, ref.companyId, { id: ref.connectionId, companyId: ref.companyId });
+    const installs = await listAuthorizedConnectionInstalls(db, ref);
     res.json({ connectionId: ref.connectionId, installs });
   });
 
@@ -3135,9 +3140,14 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const ref = resolveAuthorizedConnectionRef(req);
     res.json({
-      catalog: await svc.listCatalog(ref.connectionId, ref.companyId, getActorInfo(req), undefined, {
-        staleWhileRevalidate: true,
-        prefetchCatalog: true,
+      catalog: await loadAuthorizedConnectionCatalog({
+        db,
+        ref,
+        getConnectionRow: (id, cid) => svc.getConnectionRow(id, cid),
+        listCatalog: (connection, prefetchedRows) => svc.listCatalog(connection.id, connection.companyId, getActorInfo(req), connection, {
+          staleWhileRevalidate: true,
+          prefetchedRows,
+        }),
       }),
     });
   });
