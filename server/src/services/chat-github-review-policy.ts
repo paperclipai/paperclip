@@ -88,6 +88,35 @@ export function githubReviewLineIsInPatch(
   return false;
 }
 
+type GitHubReviewFinding = GitHubReviewAssessment["findings"][number];
+
+const findingSeverity = { info: 0, warning: 1, error: 2 };
+
+export function githubReviewFindingIsEnabled(
+  finding: GitHubReviewFinding,
+  policy: GitHubReviewPolicy,
+): boolean {
+  return policy.publishInline &&
+    findingSeverity[finding.severity] >= findingSeverity[policy.minimumCommentSeverity];
+}
+
+export function githubReviewSummaryWithFindings(
+  summary: string,
+  findings: GitHubReviewFinding[],
+): string {
+  if (!findings.length) return summary;
+  const notes = findings.map(finding =>
+    `**${finding.severity} · ${finding.category} · ${finding.path}**\n\n${finding.body}`,
+  );
+  const combined = `${summary}\n\n### Findings without an inline location\n\n${notes.join("\n\n")}`;
+  if (combined.length > 24000)
+    throw conflict(
+      "The review summary with findings outside the diff exceeds 24,000 characters. Shorten the submitted summary, the bodies of findings outside the diff, or both.",
+      { reasonCode: "github_review_summary_too_long" },
+    );
+  return combined;
+}
+
 export function githubReviewSchedulingDecision(input: {
   configuration: GitHubChatConfiguration;
   context: GitHubAutomaticPolicyContext;
