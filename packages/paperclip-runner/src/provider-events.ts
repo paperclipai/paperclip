@@ -500,7 +500,13 @@ export function createAcpxToolBoundaryMessageNormalizer<T extends AcpRuntimeEven
   let hasOutput = false;
   let boundary = false;
   return (event) => {
-    if (event.type === "tool_call" && hasOutput) boundary = true;
+    if (
+      event.type === "tool_call" &&
+      hasOutput &&
+      (event as AcpxSubagentAnnotations).paperclipSuppressToolExecution !== true
+    ) {
+      boundary = true;
+    }
     if (event.type !== "text_delta" || event.stream === "thought" || event.tag === "agent_thought_chunk") return event;
     if (boundary) { segment += 1; boundary = false; }
     hasOutput = true;
@@ -1842,36 +1848,6 @@ function openCodeTaskDelegationEvent(
   };
 }
 
-function decodeUtf8ByteArray(value: unknown): string | null {
-  if (!Array.isArray(value)) return null;
-  if (value.length === 0) return "";
-  const bytes = new Uint8Array(value.length);
-  for (let index = 0; index < value.length; index += 1) {
-    const entry = value[index];
-    if (typeof entry !== "number" || !Number.isInteger(entry) || entry < 0 || entry > 255) {
-      return null;
-    }
-    bytes[index] = entry;
-  }
-  return Buffer.from(bytes).toString("utf8");
-}
-
-/**
- * Formats an ACP tool `rawOutput` into a human-readable string.
- * Decodes Grok Build's `Bash` UTF-8 byte-array `output` payload into text
- * instead of serializing `[32, 32, 53, ...]`.
- */
-export function formatAcpxRawOutput(value: unknown): string {
-  if (value === undefined || value === null) return "";
-  if (typeof value === "string") return value;
-  const outputRecord = record(value);
-  if (outputRecord.type === "Bash") {
-    const decoded = decodeUtf8ByteArray(outputRecord.output);
-    if (decoded !== null) return decoded;
-  }
-  return JSON.stringify(value);
-}
-
 /** Maps ACPX's bounded public runtime events; raw ACP JSON-RPC never enters PRP. */
 export function canonicalProviderEventsFromAcpxRuntimeEvent(
   event: AcpRuntimeEventShape,
@@ -1984,7 +1960,12 @@ export function canonicalProviderEventsFromAcpxRuntimeEvent(
       return settledEvents;
     }
     const parentToolCallId = (event as AcpxSubagentAnnotations).paperclipParentToolCallId;
-    const output = formatAcpxRawOutput(event.rawOutput);
+    const output =
+      typeof event.rawOutput === "string"
+        ? event.rawOutput
+        : event.rawOutput === undefined
+          ? ""
+          : JSON.stringify(event.rawOutput);
     const detail = boundedToolDetail(event.paperclipToolDetail) ?? {};
     const title = isGenericAcpToolName(event.title)
       ? ""

@@ -34,7 +34,7 @@ import type {
 
 import { acpxProfileClientCapabilities, bindAcpxExtensionTurn, validateAcpxRichEvent, createAcpxProfileExtensionAdapter, type AcpxExtensionInput } from "../drivers/acpx/profile-extensions.js";
 import type { PaperclipQuestionSet } from "../contracts/question-set.js";
-import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, claudePlanProposalEvent, type AcpRuntimeEventShape, createAcpxToolBoundaryMessageNormalizer, createAcpxToolEventNormalizer, createGrokMessageNormalizer, formatAcpxRawOutput } from "../provider-events.js";
+import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, claudePlanProposalEvent, type AcpRuntimeEventShape, createAcpxToolBoundaryMessageNormalizer, createAcpxToolEventNormalizer, createGrokMessageNormalizer } from "../provider-events.js";
 import { acpxOpaqueToolItemId, createClaudeSubagentLineageTracker } from "../claude-subagent-lineage.js";
 import { createAntigravitySubagentLineageTracker } from "../drivers/acpx/antigravity-subagent-lineage.js";
 import { createGrokSubagentLineageTracker } from "../grok-subagent-lineage.js";
@@ -866,13 +866,11 @@ function createRuntimeEventStep(
       }
       return;
     }
-    const sanitized = sanitizeRuntimeEvent(
-      normalizeMessage(normalizeToolEvent(withSidecarToolDetail(event, boundRuntimeEventForNormalization(event)))),
-    );
-    const lineage = trackSubagents && event.type === "tool_call" && typeof sanitized.toolCallId === "string"
+    const normalizedTool = normalizeToolEvent(withSidecarToolDetail(event, boundRuntimeEventForNormalization(event)));
+    const lineage = trackSubagents && event.type === "tool_call" && normalizedTool.type === "tool_call" && typeof normalizedTool.toolCallId === "string"
       ? trackSubagents({
           type: "tool_call",
-          toolCallId: sanitized.toolCallId,
+          toolCallId: normalizedTool.toolCallId,
           tag: event.tag,
           title: event.title,
           status: event.status,
@@ -884,6 +882,13 @@ function createRuntimeEventStep(
           _meta: boundedAcpMeta((event as { _meta?: unknown })._meta),
         })
       : null;
+    const sanitized = sanitizeRuntimeEvent(
+      normalizeMessage(
+        lineage?.paperclipSuppressToolExecution
+          ? ({ ...normalizedTool, paperclipSuppressToolExecution: true } as unknown as AcpRuntimeEvent)
+          : normalizedTool,
+      ),
+    );
     if (lineage?.paperclipParentToolCallId) sanitized.parentToolCallId = lineage.paperclipParentToolCallId;
     if (!lineage?.paperclipSuppressToolExecution) {
       emit("runtime.event", sanitized, currentTurnId);
@@ -1769,7 +1774,7 @@ function safeOutput(value: unknown): Record<string, unknown> {
   }
   let raw: string;
   try {
-    raw = formatAcpxRawOutput(value);
+    raw = typeof value === "string" ? value : JSON.stringify(value);
   } catch {
     return {
       output: null,

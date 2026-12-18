@@ -25,6 +25,7 @@ import {
   type AcpxSubagentIdentity,
   type AcpxSubagentState,
 } from "./claude-subagent-lineage.js";
+import { decodeGrokBashRawOutput } from "./drivers/acpx/grok-subagent-protocol.js";
 import type { AcpRuntimeEventShape } from "./provider-events.js";
 
 const MAX_TRACKED = 256;
@@ -337,6 +338,8 @@ export function createGrokSubagentLineageTracker<
         spawnStatusState === "failed" || spawnStatusState === "interrupted"
           ? spawnStatusState
           : null;
+      const foregroundCompleted =
+        !isAsync && !launchedAsync && spawnStatusState === "completed" ? "completed" : null;
       const finishedState =
         grokSubagentEvent === "finished"
           ? (subagentTerminalState(grokSubagent.status) ?? "completed")
@@ -379,7 +382,7 @@ export function createGrokSubagentLineageTracker<
         async: isAsync,
         state: alreadySettled
           ? known!.state
-          : finishedState ?? failedOrCancelledSpawn ?? (isAsync ? "running" : null),
+          : finishedState ?? failedOrCancelledSpawn ?? foregroundCompleted ?? (isAsync ? "running" : null),
         result: known?.result ?? finishedResult ?? foregroundResult,
       };
       remember(subagents, toolCallId, next);
@@ -422,7 +425,13 @@ export function createGrokSubagentLineageTracker<
       }
 
       const trackedIds = waitTaskIds.get(toolCallId) ?? [];
-      let suppressWaitTool = suppressedWaitCalls.has(toolCallId);
+      const waitStatusState = subagentTerminalState(event.status);
+      const failedOrCancelledWait =
+        waitStatusState === "failed" || waitStatusState === "interrupted";
+      if (failedOrCancelledWait) {
+        suppressedWaitCalls.delete(toolCallId);
+      }
+      let suppressWaitTool = !failedOrCancelledWait && suppressedWaitCalls.has(toolCallId);
       const settled: AcpxSettledSubagent[] = [];
 
       if (event.status === "completed" && event.rawOutput !== undefined) {
@@ -466,11 +475,15 @@ export function createGrokSubagentLineageTracker<
       }
     }
 
+    const decodedBashOutput = decodeGrokBashRawOutput(event.rawOutput);
+    const normalizedEvent =
+      decodedBashOutput !== null ? ({ ...event, rawOutput: decodedBashOutput } as T) : event;
+
     // Child session tool calls annotated by createGrokSubagentProtocolGuard.
     const rawParent = boundedId(grokSubagent.parentToolCallId);
     const parent = rawParent ? projectToolCallId(rawParent) : parents.get(toolCallId);
-    if (!parent || parent === toolCallId) return event;
+    if (!parent || parent === toolCallId) return normalizedEvent;
     remember(parents, toolCallId, parent);
-    return { ...event, paperclipParentToolCallId: parent };
+    return { ...normalizedEvent, paperclipParentToolCallId: parent };
   };
 }

@@ -756,4 +756,103 @@ describe("Grok subagent lineage", () => {
     });
     expect(lateWait).toEqual([]);
   });
+
+  it("keeps failed or cancelled subagent wait calls visible, ignores late progress after foreground completion, and decodes Grok Bash byte-array output", () => {
+    const map = pipeline();
+
+    // Foreground spawn completes, then a late synthetic progress arrives -> ignored, card stays completed.
+    map({
+      type: "tool_call",
+      tag: "tool_call",
+      toolCallId: "call-fg-done",
+      title: "spawn_subagent",
+      status: "pending",
+      rawInput: { subagent_type: "explore", description: "Check file", background: false },
+      _meta: { "x.ai/tool": { name: "spawn_subagent" } },
+    });
+    const fgDone = map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-fg-done",
+      status: "completed",
+      rawOutput: { type: "SubagentCompleted", output: "FG_ANSWER", subagent_id: "sub-fg-done" },
+    });
+    expect(fgDone[0]).toMatchObject({
+      eventType: "delegation.completed",
+      payload: { status: "completed", children: [{ status: "completed", result: "FG_ANSWER" }] },
+    });
+    const lateFgProgress = map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-fg-done",
+      _meta: {
+        paperclipGrokSubagent: {
+          parentToolCallId: "call-fg-done",
+          childSessionId: "sub-fg-done",
+          event: "progress",
+          progress: { toolCallCount: 2, toolsUsed: ["read_file"] },
+        },
+      },
+    });
+    expect(lateFgProgress).toEqual([]);
+
+    // Background spawn + wait that fails -> failed wait row stays visible instead of vanishing.
+    map({
+      type: "tool_call",
+      tag: "tool_call",
+      toolCallId: "call-bg-wait-fail",
+      title: "spawn_subagent",
+      status: "pending",
+      rawInput: { subagent_type: "explore", description: "Bg task", background: true },
+      _meta: { "x.ai/tool": { name: "spawn_subagent" }, subagentBackground: true },
+    });
+    map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-bg-wait-fail",
+      status: "completed",
+      rawOutput: { type: "Text", text: "Subagent started in background.\nsubagent_id: sub-wait-fail" },
+    });
+    expect(
+      map({
+        type: "tool_call",
+        tag: "tool_call",
+        toolCallId: "call-wait-err",
+        title: "get_command_or_subagent_output",
+        status: "pending",
+        rawInput: { task_ids: ["sub-wait-fail"] },
+        _meta: { "x.ai/tool": { name: "get_command_or_subagent_output" } },
+      }),
+    ).toEqual([]);
+    const failedWait = map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-wait-err",
+      status: "failed",
+      rawOutput: { type: "Text", text: "wait timed out with error" },
+    });
+    expect(failedWait).toHaveLength(1);
+    expect(failedWait[0]).toMatchObject({
+      eventType: "tool.execution.completed",
+      itemId: "call-wait-err",
+      payload: { status: "failed" },
+    });
+
+    // Child Bash tool call decodes Grok UTF-8 byte array output in lineage tracker too.
+    const childBash = map({
+      type: "tool_call",
+      tag: "tool_call_update",
+      toolCallId: "call-child-bash",
+      title: "run_terminal_command",
+      kind: "execute",
+      status: "completed",
+      rawOutput: { type: "Bash", output: Array.from(Buffer.from("   5 files\n", "utf8")) },
+      _meta: { paperclipGrokSubagent: { parentToolCallId: "call-bg-wait-fail", childSessionId: "sub-wait-fail" } },
+    });
+    expect(childBash).toHaveLength(1);
+    expect(childBash[0]).toMatchObject({
+      eventType: "tool.execution.completed",
+      payload: { parentItemId: "call-bg-wait-fail", output: "   5 files\n" },
+    });
+  });
 });

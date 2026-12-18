@@ -1776,31 +1776,6 @@ describe("edit file changes", () => {
     expect(validatePrpEvent(envelope(mapped[1]!)).ok).toBe(true);
   });
 
-  it("decodes Grok Bash UTF-8 byte-array rawOutput into human-readable text", () => {
-    const bytes = Array.from(Buffer.from("   5 files\n", "utf8"));
-    const [event] = canonicalProviderEventsFromAcpxRuntimeEvent(
-      {
-        type: "tool_call",
-        tag: "tool_call_update",
-        toolCallId: "call-bash-1",
-        title: "run_terminal_command",
-        kind: "execute",
-        status: "completed",
-        rawOutput: { type: "Bash", output: bytes },
-      },
-      "fallback",
-      "turn-1",
-    );
-    expect(event).toMatchObject({
-      eventType: "tool.execution.completed",
-      itemId: "call-bash-1",
-      payload: {
-        output: "   5 files\n",
-      },
-    });
-    expect(validatePrpEvent(envelope(event!)).ok).toBe(true);
-  });
-
   it("suppresses tool.execution events when paperclipSuppressToolExecution is set while preserving settled delegations", () => {
     const events = canonicalProviderEventsFromAcpxRuntimeEvent(
       {

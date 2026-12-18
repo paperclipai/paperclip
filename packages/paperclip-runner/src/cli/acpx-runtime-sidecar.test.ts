@@ -94,7 +94,7 @@ import { resolveQualifiedAcpxProfile } from "../drivers/acpx/qualified-profiles.
 import { ACPX_SIDECAR_PROTOCOL_VERSION, ACPX_SIDECAR_MAX_FRAME_BYTES, stringifyAcpxSidecarFrame, parseAcpxSidecarRequest, record, text } from "../drivers/acpx/sidecar-protocol.js";
 import { createGrokSubagentLineageTracker } from "../grok-subagent-lineage.js";
 import { acpxOpaqueToolItemId } from "../claude-subagent-lineage.js";
-import { boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, createGrokMessageNormalizer, formatAcpxRawOutput } from "../provider-events.js";
+import { boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, createGrokMessageNormalizer } from "../provider-events.js";
 import { createPiMessageProjection } from "../drivers/acpx/pi-message-projection.js";
 import { createCopilotToolEvidence } from "../drivers/acpx/copilot-tool-evidence.js";
 import { createCursorToolEvidence } from "../drivers/acpx/cursor-tool-evidence.js";
@@ -322,7 +322,8 @@ describe("qualified ACPX runtime sidecar", () => {
       rawInput: { subagent_type: "explore", description: "Read alpha", background: true },
       _meta: { "x.ai/tool": { name: "spawn_subagent" }, subagentBackground: true },
     });
-    // Synthetic subagent_spawned update populates model without emitting a stray runtime.event.
+    // Synthetic subagent_spawned update between parent text chunks does not split the parent messageId.
+    step.accept({ type: "text_delta", text: "Checking " });
     step.accept({
       type: "tool_call", tag: "tool_call_update", toolCallId: "call-spawn-1",
       _meta: {
@@ -334,6 +335,7 @@ describe("qualified ACPX runtime sidecar", () => {
         },
       },
     });
+    step.accept({ type: "text_delta", text: "alpha..." });
     // Identical background launch update is deduplicated.
     step.accept({
       type: "tool_call", tag: "tool_call_update", toolCallId: "call-spawn-1",
@@ -366,34 +368,23 @@ describe("qualified ACPX runtime sidecar", () => {
       _meta: { "x.ai/tool": { name: "get_command_or_subagent_output" } },
     });
 
-    expect(emitted.map((entry) => [entry.kind, entry.event.eventType ?? entry.event.toolCallId])).toEqual([
+    expect(emitted.map((entry) => [entry.kind, entry.event.eventType ?? entry.event.toolCallId ?? entry.event.type])).toEqual([
       ["runtime.event", "call-spawn-1"],
       ["runtime.rich_event", "delegation.started"],
+      ["runtime.event", "text_delta"],
       ["runtime.rich_event", "delegation.updated"],
+      ["runtime.event", "text_delta"],
       ["runtime.rich_event", "delegation.completed"],
       ["runtime.event", "call-wait-cmd"],
     ]);
-    expect(emitted[2]!.event.payload).toMatchObject({
+    expect(emitted[2]!.event.messageId).toBe(emitted[4]!.event.messageId);
+    expect(emitted[3]!.event.payload).toMatchObject({
       children: [{ model: "grok-4.7" }],
     });
-    expect(emitted[3]!.event.payload).toMatchObject({
+    expect(emitted[5]!.event.payload).toMatchObject({
       status: "completed",
       children: [{ model: "grok-4.7", result: "ALPHA_42" }],
     });
-  });
-
-  it("decodes Grok Bash UTF-8 byte-array rawOutput in sidecar safeOutput", () => {
-    const source = readFileSync(new URL("./acpx-runtime-sidecar.ts", import.meta.url), "utf8");
-    const start = source.indexOf("function safeOutput(");
-    const end = source.indexOf("\n// Generated from the sidecar schema", start);
-    expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
-    const safeOutputFn = new Function(
-      "createHash", "redactSecrets", "formatAcpxRawOutput",
-      `${stripTypeScriptTypes(source.slice(start, end))}; return safeOutput;`,
-    )(createHash, (s: string) => s, formatAcpxRawOutput);
-    const decoded = safeOutputFn({ type: "Bash", output: Array.from(Buffer.from("   5 files\n", "utf8")) });
-    expect(decoded.output).toBe("   5 files\n");
-    expect(decoded.outputBytes).toBe(11);
   });
 
   it.each(["projection", "validation", "emission"])("preserves standard usage when optional Cursor notice %s fails", async failure => {

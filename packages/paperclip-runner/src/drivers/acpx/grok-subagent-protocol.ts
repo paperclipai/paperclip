@@ -32,13 +32,32 @@ function nonNegativeInteger(value: unknown): number | null {
 
 function boundedStringList(value: unknown, limit: number): string[] {
   if (!Array.isArray(value)) return [];
-  const out: string[] = [];
+  const all: string[] = [];
   for (const entry of value) {
-    if (out.length >= limit) break;
     const item = nonEmptyString(entry);
-    if (item) out.push(item.slice(0, 160));
+    if (item) all.push(item.slice(0, 160));
   }
-  return out;
+  return all.length > limit ? all.slice(-limit) : all;
+}
+
+/**
+ * Decodes Grok Build's `run_terminal_command` `rawOutput: { type: "Bash", output: number[] }`
+ * UTF-8 byte array into a human-readable string. Returns null for any other payload shape.
+ */
+export function decodeGrokBashRawOutput(value: unknown): string | null {
+  const outputRecord = record(value);
+  if (outputRecord.type !== "Bash" || !Array.isArray(outputRecord.output)) return null;
+  const rawBytes = outputRecord.output;
+  if (rawBytes.length === 0) return "";
+  const bytes = new Uint8Array(rawBytes.length);
+  for (let index = 0; index < rawBytes.length; index += 1) {
+    const entry = rawBytes[index];
+    if (typeof entry !== "number" || !Number.isInteger(entry) || entry < 0 || entry > 255) {
+      return null;
+    }
+    bytes[index] = entry;
+  }
+  return Buffer.from(bytes).toString("utf8");
 }
 
 interface PendingSpawn {
@@ -293,6 +312,15 @@ export function createGrokSubagentProtocolGuard(): (
     }
 
     if (message.method !== "session/update" || !sessionUpdate) return;
+
+    // Decode Grok Bash UTF-8 byte-array rawOutput at the Grok protocol boundary
+    // so downstream shared event mappers and sidecar output framing stay provider-neutral.
+    if (sessionUpdate === "tool_call" || sessionUpdate === "tool_call_update") {
+      const decodedBashOutput = decodeGrokBashRawOutput(update.rawOutput);
+      if (decodedBashOutput !== null) {
+        update.rawOutput = decodedBashOutput;
+      }
+    }
 
     // Parent session `spawn_subagent` tool calls
     if (parentSessionId === null || sessionId === null || sessionId === parentSessionId) {

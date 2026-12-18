@@ -432,4 +432,82 @@ describe("Grok subagent protocol guard", () => {
     guard("inbound", unknownProgress);
     expect(unknownProgress.method).toBe("_x.ai/session_notification");
   });
+
+  it("retains the latest 32 tools_used entries and decodes Grok Bash UTF-8 byte arrays", () => {
+    const guard = createGrokSubagentProtocolGuard();
+    guard("outbound", {
+      jsonrpc: "2.0",
+      id: 5,
+      method: "session/prompt",
+      params: { sessionId: "sess-parent", prompt: [] },
+    });
+    guard("inbound", {
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sess-parent",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "call-many-tools",
+          title: "spawn_subagent",
+          rawInput: { description: "Long run", subagent_type: "explore", background: true },
+          _meta: { "x.ai/tool": { name: "spawn_subagent" } },
+        },
+      },
+    });
+    guard("inbound", {
+      jsonrpc: "2.0",
+      method: "_x.ai/session_notification",
+      params: {
+        sessionId: "sess-parent",
+        update: {
+          sessionUpdate: "subagent_spawned",
+          child_session_id: "sess-many",
+          subagent_type: "explore",
+          description: "Long run",
+          model: "grok-4.7",
+        },
+      },
+    });
+
+    const toolsUsed = Array.from({ length: 40 }, (_, i) => `tool_${i + 1}`);
+    const progress: Record<string, unknown> = {
+      jsonrpc: "2.0",
+      method: "_x.ai/session_notification",
+      params: {
+        sessionId: "sess-parent",
+        update: {
+          sessionUpdate: "subagent_progress",
+          child_session_id: "sess-many",
+          tool_call_count: 40,
+          tools_used: toolsUsed,
+        },
+      },
+    };
+    guard("inbound", progress);
+    const meta = (
+      (progress.params as { update: { _meta: { paperclipGrokSubagent: { progress: { toolsUsed: string[] } } } } })
+        .update._meta.paperclipGrokSubagent
+    );
+    expect(meta.progress.toolsUsed).toHaveLength(32);
+    expect(meta.progress.toolsUsed[0]).toBe("tool_9");
+    expect(meta.progress.toolsUsed.at(-1)).toBe("tool_40");
+
+    // Child Bash tool_call_update decodes UTF-8 byte array rawOutput in-place.
+    const childBash: Record<string, unknown> = {
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sess-many",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call-child-bash",
+          status: "completed",
+          rawOutput: { type: "Bash", output: Array.from(Buffer.from("   5 files\n", "utf8")) },
+        },
+      },
+    };
+    guard("inbound", childBash);
+    expect((childBash.params as { update: Record<string, unknown> }).update.rawOutput).toBe("   5 files\n");
+  });
 });
