@@ -811,6 +811,13 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       touchedAt: existingUpload.claimedAt ?? null,
     });
     if (localProof.verdict === "gone") return true;
+    // Cross-space proofs already consulted controllerInstance via proveOwnerGone.
+    if (
+      localProof.reason === "controller_lease_held"
+      || localProof.reason === "controller_lease_grace"
+    ) {
+      return false;
+    }
     const touchedAtMs = existingUpload.claimedAt ? Date.parse(existingUpload.claimedAt) : Number.NaN;
     const touchedAt = Number.isFinite(touchedAtMs) ? new Date(touchedAtMs) : null;
     const leaseState = await proveControllerInstance(db, owner.bootId, touchedAt);

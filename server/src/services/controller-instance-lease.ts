@@ -268,7 +268,10 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
 
 function nextLeaseDeadline(current: LeaseState): number | null {
   if (current.stopped) return null;
-  if (current.failingSince !== null) return Date.now() + effectiveRetryMs();
+  if (current.failingSince !== null) {
+    const remainingMs = Math.max(0, effectiveControllerLeaseSelfFenceMs() - (current.now() - current.failingSince));
+    return Date.now() + Math.min(effectiveRetryMs(), remainingMs);
+  }
   return current.active ? Date.now() + effectiveControllerLeaseRenewMs() : null;
 }
 
@@ -282,8 +285,14 @@ export async function tickControllerInstanceLease(): Promise<void> {
   // Held until a renewal sees the stamped record committed (or rolled back past the cap).
   const stampedRecently = Date.now() - current.lastStampWallAt < effectiveStampCommitGraceMs()
     || (current.unobservedStampSince !== null && Date.now() - current.unobservedStampSince < effectiveUnobservedStampCapMs());
+  const attemptTimeoutMs = current.failingSince !== null
+    ? Math.min(
+        effectiveRenewTimeoutMs(),
+        Math.max(250, effectiveControllerLeaseSelfFenceMs() - (attemptStartedAt - current.failingSince)),
+      )
+    : effectiveRenewTimeoutMs();
   let result: RenewResult | "failed";
-  try { result = await withTimeout(current.renew(stampedRecently), effectiveRenewTimeoutMs()); } catch (error) {
+  try { result = await withTimeout(current.renew(stampedRecently), attemptTimeoutMs); } catch (error) {
     logger.warn({ err: error }, "controller instance lease renewal failed");
     result = "failed";
   }
