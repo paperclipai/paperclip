@@ -644,7 +644,7 @@ function ClassicWhatNeedsMe() {
       </div>
 
       <AttentionReceiptList receipts={receipts} userLabelMap={userLabelMap}
-        onDismiss={receiptActions.dismiss} dismissingId={receiptActions.dismissingId} onOpen={navigate} />
+        onDismiss={receiptActions.dismiss} dismissingId={receiptActions.dismissingId} />
 
       {/* Queue quicklinks + date-range chips (§4.1–§4.2). The rail self-hides
           when the company has no queues; the chips filter the desk server-side. */}

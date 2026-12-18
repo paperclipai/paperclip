@@ -1,8 +1,45 @@
-import type { ReactNode } from "react";
+import { forwardRef, type ComponentPropsWithoutRef, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { ArrowUpRight } from "lucide-react";
 import { attentionCardKind, attentionCardType, type AttentionCardType, type AttentionItem } from "@paperclipai/shared";
+import { Link, useInRouterContext } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+
+export function isPlainPrimaryClick(event: ReactMouseEvent): boolean {
+  return !event.defaultPrevented && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0;
+}
+
+function isInternalAppHref(href: string): boolean {
+  return (href.startsWith("/") && !href.startsWith("//") && !href.startsWith("/api/")) || href.startsWith("#");
+}
+
+export interface NeedsYouAnchorProps extends Omit<ComponentPropsWithoutRef<"a">, "href"> {
+  href: string;
+  /** Optional handler invoked only on unmodified primary left-click; modified/right clicks follow the native anchor. */
+  onPlainClick?: (event: ReactMouseEvent<HTMLAnchorElement>) => void;
+}
+
+/**
+ * Router-aware real anchor link for Decisions surfaces. Uses React Router `Link`
+ * for internal paths when inside a router (and falls back to `<a href>` outside
+ * router context or for external / API URLs) so right-click and Cmd/Ctrl-click
+ * always open in a new tab.
+ */
+export const NeedsYouAnchor = forwardRef<HTMLAnchorElement, NeedsYouAnchorProps>(
+  function NeedsYouAnchor({ href, onPlainClick, onClick, ...props }, ref) {
+    const inRouter = useInRouterContext();
+    const handleClick = (event: ReactMouseEvent<HTMLAnchorElement>) => {
+      onClick?.(event);
+      if (onPlainClick && isPlainPrimaryClick(event)) {
+        onPlainClick(event);
+      }
+    };
+    if (isInternalAppHref(href) && inRouter) {
+      return <Link ref={ref} to={href} disableIssueQuicklook onClick={handleClick} {...props} />;
+    }
+    return <a ref={ref} href={href} onClick={handleClick} {...props} />;
+  },
+);
 
 /**
  * The parts every Needs You card is built from (PAP-775, Paper "A · Compact
@@ -66,7 +103,7 @@ export function NeedsYouPanel({ children, className }: { children: ReactNode; cl
  * One line in the panel: an icon, a title and a meta line, with ↗ when it opens
  * something (a document in the side panel, a run, a person).
  */
-export function NeedsYouPanelRow({ icon, title, meta, onOpen, href, label }: {
+export function NeedsYouPanelRow({ icon, title, meta, onOpen, href, label, ...rest }: {
   icon?: ReactNode;
   title: ReactNode;
   meta?: ReactNode;
@@ -74,6 +111,7 @@ export function NeedsYouPanelRow({ icon, title, meta, onOpen, href, label }: {
   href?: string;
   /** Accessible name for the open control; defaults to the title text. */
   label?: string;
+  "data-artifact-row"?: string;
 }) {
   const body = <>
     {icon ? <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground [&_svg]:size-4">{icon}</span> : null}
@@ -84,9 +122,21 @@ export function NeedsYouPanelRow({ icon, title, meta, onOpen, href, label }: {
     {onOpen || href ? <ArrowUpRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" /> : null}
   </>;
   const className = "flex w-full min-w-0 items-center gap-2.5 text-left";
-  if (href) return <a href={href} aria-label={label} className={cn(className, "hover:[&_span]:text-foreground")}>{body}</a>;
-  if (onOpen) return <button type="button" aria-label={label} onClick={onOpen} className={cn(className, "rounded-sm hover:[&_span]:text-foreground")}>{body}</button>;
-  return <div className={className}>{body}</div>;
+  if (href) {
+    return (
+      <NeedsYouAnchor
+        href={href}
+        aria-label={label}
+        onPlainClick={onOpen ? (event) => { event.preventDefault(); onOpen(); } : undefined}
+        className={cn(className, "rounded-sm hover:[&_span]:text-foreground")}
+        {...rest}
+      >
+        {body}
+      </NeedsYouAnchor>
+    );
+  }
+  if (onOpen) return <button type="button" aria-label={label} onClick={onOpen} className={cn(className, "rounded-sm hover:[&_span]:text-foreground")} {...rest}>{body}</button>;
+  return <div className={className} {...rest}>{body}</div>;
 }
 
 /** The small grey line at the bottom of a panel. */

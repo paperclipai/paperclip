@@ -17,6 +17,7 @@ import { useQueryView } from "@/components/QueryView";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { isImageFilename } from "@/components/task-chat/task-chat-attachments";
+import { NeedsYouAnchor } from "./NeedsYouCardKit";
 
 /** The document a card asks you to review, when it has one (a plan approval today). */
 export function attentionReviewDocumentKey(item: AttentionItem): string | null {
@@ -92,7 +93,7 @@ export interface CoordinatorReviewPanelProps {
   agentMap: Map<string, Agent>;
   currentUserId: string | null | undefined;
   userLabelMap?: ReadonlyMap<string, string>;
-  onOpenTask: (href: string) => void;
+  onOpenTask?: (href: string) => void;
   onResolved: () => void;
 }
 
@@ -169,9 +170,9 @@ function CoordinatorReviewPanelContent({ companyId, item, artifact, agentMap, cu
     </div>
     {exactHref ? artifact.kind === "attachment" ? <a href={exactHref} target="_blank" rel="noreferrer" className="flex max-w-full items-center gap-2 text-left text-sm text-muted-foreground hover:text-foreground">
       <span className="shrink-0">Open file</span><ArrowUpRight className="size-4 shrink-0" />
-    </a> : <button type="button" onClick={() => onOpenTask(exactHref)} className="flex max-w-full items-center gap-2 text-left text-sm text-muted-foreground hover:text-foreground">
+    </a> : <NeedsYouAnchor href={exactHref} onPlainClick={onOpenTask ? (event) => { event.preventDefault(); onOpenTask(exactHref); } : undefined} className="flex max-w-full items-center gap-2 text-left text-sm text-muted-foreground hover:text-foreground">
       <span className="shrink-0">{`Open in ${artifact.kind === "approval" && !task ? "approvals" : artifact.kind === "document" && !ownDocument ? artifact.issueId : task?.identifier ?? "task"}`}</span><ArrowUpRight className="size-4 shrink-0" />
-    </button> : null}
+    </NeedsYouAnchor> : null}
     {/* The card's own actions, pinned to the bottom of the artifact. */}
     {/* Only the buttons the card itself offers (UX1). */}
     {sharedInteractionActions || (item.sourceKind === "approval" && isInlineResolvable(item)) ? <div className="coordinator-review-actions sticky bottom-0 -mx-4 border-t border-border bg-card px-4 py-3">
