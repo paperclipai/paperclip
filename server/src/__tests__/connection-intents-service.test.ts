@@ -1814,21 +1814,38 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     expect(executedSql.some((q) => q.includes('"connection_grant_delegations"'))).toBe(false);
   });
 
-  it("bounds connections_search with a deadline and rejects with 504 connections_search_timeout", async () => {
-    const service = connectionIntentService(db);
-    let releaseQuery!: () => void;
-    const stall = new Promise<never[]>((resolve) => { releaseQuery = () => resolve([]); });
-    const selectSpy = vi.spyOn(db, "select").mockImplementationOnce((() => ({
-      from: () => ({ where: () => stall }),
-    })) as unknown as typeof db.select);
+  it("cancels a blocked connections_search query at the database deadline and releases the pool connection", async () => {
+    const f = await accessFixture();
+    const blockerDb = createDb(connectionString, { maxConnections: 1 });
+    const boundedDb = createDb(connectionString, { maxConnections: 1 });
+    let markLockAcquired!: () => void;
+    const lockAcquired = new Promise<void>((resolve) => { markLockAcquired = resolve; });
+    let releaseLock!: () => void;
+    const holdLock = new Promise<void>((resolve) => { releaseLock = resolve; });
+    const blockerTx = blockerDb.transaction(async (tx) => {
+      await tx.execute(sql`lock table tool_connections in access exclusive mode`);
+      markLockAcquired();
+      await holdLock;
+    });
     try {
-      await expect(service.search(claims, "github", { timeoutMs: 25 })).rejects.toMatchObject({
+      await lockAcquired;
+      await expect(
+        connectionIntentService(boundedDb).search(f.claims, "github", { timeoutMs: 150 }),
+      ).rejects.toMatchObject({
         status: 504,
         details: { code: "connections_search_timeout" },
       });
+      // While the lock is still held on tool_connections, the 1-connection pool
+      // must already be free to serve unrelated queries.
+      const [unrelated] = await boundedDb.execute<{ ok: number }>(sql`select 1 as ok`);
+      expect(unrelated?.ok).toBe(1);
     } finally {
-      selectSpy.mockRestore();
-      releaseQuery();
+      releaseLock();
+      await blockerTx.catch(() => undefined);
+      await Promise.all([
+        boundedDb.$client.end({ timeout: 2 }),
+        blockerDb.$client.end({ timeout: 2 }),
+      ]);
     }
   });
 
