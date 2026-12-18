@@ -32,6 +32,15 @@ vi.mock("../services/company-portability.js", () => ({
 
 vi.mock("../services/company-skills.js", () => ({
   companySkillService: () => mockCompanySkillService,
+  PAPERCLIP_CORE_SKILL_KEYS: [
+    "paperclipai/paperclip/paperclip",
+    "paperclipai/paperclip/paperclip-board",
+    "paperclipai/paperclip/paperclip-converting-plans-to-tasks",
+    "paperclipai/paperclip/paperclip-create-agent",
+    "paperclipai/paperclip/paperclip-proactive-automation",
+    "paperclipai/paperclip/para-memory-files",
+  ],
+  ONBOARDING_FIRST_TASK_SKILL_KEY: "paperclipai/paperclip/first-task",
 }));
 
 vi.mock("../services/activity-log.js", () => ({

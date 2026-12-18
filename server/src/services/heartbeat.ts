@@ -76,6 +76,7 @@ import { nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-stat
 import { prepareAndSelectHeartbeatRuntime } from "./heartbeat/runtime-selection.js";
 import { createHeartbeatRunCompletion } from "./heartbeat/run-completion.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
+import { providerAdmissionService } from "./provider-admission.js";
 export {
   MAX_TURN_CONTINUATION_WAKE_REASON,
   parseSandboxProviderPluginNotReadyFailureMessage,
@@ -813,10 +814,15 @@ function isCheckoutConflictError(error: unknown): boolean {
 export { extractWakeCommentIds };
 
 function runTaskKey(run: typeof heartbeatRuns.$inferSelect) {
-  return deriveTaskKey(
+  const taskKey = deriveTaskKey(
     run.contextSnapshot as Record<string, unknown> | null,
     null,
   );
+  if (!taskKey) return null;
+  const stageId = readNonEmptyString(
+    parseObject(parseObject(run.contextSnapshot).executionStage).stageId,
+  );
+  return stageId ? `${taskKey}:stage:${stageId}` : `${taskKey}:issue`;
 }
 
 function isSameTaskScope(left: string | null, right: string | null) {
@@ -1058,6 +1064,7 @@ export function heartbeatService(
     if (failed?.status === "rejected") throw failed.reason;
   });
   const budgets = budgetService(db, budgetHooks);
+  const providerAdmission = providerAdmissionService(db);
   const recovery = recoveryService(db, {
     enqueueWakeup,
     liveRunExecutions,
@@ -1717,9 +1724,9 @@ export function heartbeatService(
 
   const {
     triggerIssueMonitor,
-    tickTimers,
-    tickAgentTimers,
-    nextAgentTimerAt,
+    tickTimers: tickScheduledTimers,
+    tickAgentTimers: tickScheduledAgentTimers,
+    nextAgentTimerAt: nextScheduledAgentTimerAt,
     tickIssueMonitors,
     nextIssueMonitorAt,
     recoverActiveSessionGoals,
@@ -1738,6 +1745,44 @@ export function heartbeatService(
     nextTimerHeartbeatAt,
     claimDueTimerHeartbeat,
   });
+
+  async function tickAgentTimers(
+    now = new Date(),
+    canContinue: () => boolean = () => true,
+  ) {
+    const result = await tickScheduledAgentTimers(now, canContinue);
+    if (!canContinue()) return result;
+    const dueAgents = await providerAdmission.listDueAgentIds(now, {
+      includeUnscheduled: false,
+    });
+    let enqueued = result.enqueued;
+    let skipped = result.skipped;
+    for (const { agentId } of dueAgents) {
+      if (!canContinue()) break;
+      const dispatched = await startNextQueuedRunForAgent(agentId);
+      if (dispatched.length > 0) enqueued += dispatched.length;
+      else skipped += 1;
+    }
+    return { checked: result.checked + dueAgents.length, enqueued, skipped };
+  }
+
+  async function nextAgentTimerAt(now = new Date()) {
+    const [scheduledAt, providerAt] = await Promise.all([
+      nextScheduledAgentTimerAt(now),
+      providerAdmission.nextQueuedAdmissionAt(),
+    ]);
+    if (scheduledAt === null) return providerAt;
+    if (providerAt === null) return scheduledAt;
+    return Math.min(scheduledAt, providerAt);
+  }
+
+  async function tickTimers(now = new Date()) {
+    const result = await tickScheduledTimers(now);
+    for (const { agentId } of await providerAdmission.listDueAgentIds(now)) {
+      await startNextQueuedRunForAgent(agentId);
+    }
+    return result;
+  }
 
   const {
     resolveReusedGitWorkspaceAnchor,
@@ -5056,6 +5101,14 @@ export function heartbeatService(
       cancelInvocationsForAgentsInternal(agentIds, reason),
 
     cancelBudgetScopeWork,
+
+    dispatchQueuedRunsForAgents: async (agentIds: string[]) => {
+      const results = [];
+      for (const agentId of new Set(agentIds)) {
+        results.push(...(await startNextQueuedRunForAgent(agentId)));
+      }
+      return results;
+    },
 
     getRunIssueSummary,
 

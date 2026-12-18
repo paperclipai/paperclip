@@ -30,6 +30,11 @@ export { agentRuntimeState } from "./agent_runtime_state.js";
 export { automaticRunBrakes } from "./automatic_run_brakes.js";
 export { agentTaskSessions, agentSessionGoalActions } from "./agent_task_sessions.js";
 export { agentWakeupRequests } from "./agent_wakeup_requests.js";
+export {
+  providerAdmissionLanes,
+  providerAdmissionBindings,
+  providerAdmissionReservations,
+} from "./provider_admission.js";
 export { projects } from "./projects.js";
 export { projectMemberships } from "./project_memberships.js";
 export { projectAccessMembers } from "./project_access_members.js";

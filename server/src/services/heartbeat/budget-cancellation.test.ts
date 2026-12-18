@@ -23,7 +23,12 @@ import {
 } from "./budget-cancellation.js";
 import { callbacks, runControlPostgresSupport, setupRunControlDatabase } from "./__tests__/run-control-fixtures.js";
 
-vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
+vi.mock("../live-events.js", () => ({
+  publishLiveEvent: vi.fn(),
+  subscribeAllCompanyLiveEvents: vi.fn(() => () => undefined),
+  subscribeCompanyResyncSignals: vi.fn(() => () => undefined),
+  subscribeGlobalLiveEvents: vi.fn(() => () => undefined),
+}));
 vi.mock("../local-service-supervisor.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../local-service-supervisor.js")>(),
   terminateLocalService: vi.fn(async () => undefined),
