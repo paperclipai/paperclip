@@ -27,7 +27,6 @@ function unquote(raw: string): string {
   if (quote === '"' || quote === "'") {
     for (let i = 1; i < trimmed.length; i++) {
       if (trimmed[i] === "\\") {
-        // Skip the escaped character without changing the pasted value.
         i++;
       } else if (trimmed[i] === quote && /^\s+#/.test(trimmed.slice(i + 1))) {
         return trimmed.slice(1, i);
