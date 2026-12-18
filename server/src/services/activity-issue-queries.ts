@@ -134,6 +134,25 @@ export function buildRankedActivityForIssuesSubquery(
   ) as ranked`;
 }
 
+function directIssueConversationPredicateSql(isConversationExpr: SQL, issueIdTextExpr: SQL) {
+  return sql`(
+    not (${isConversationExpr})
+    or coalesce(hr2.native_issue_id::text, hr2.issue_id::text) = ${issueIdTextExpr}
+  )`;
+}
+
+function activityIssueConversationPredicateSql(isConversationExpr: SQL, issueIdTextExpr: SQL) {
+  return sql`(
+    not (${isConversationExpr})
+    or coalesce(
+      hr2.native_issue_id::text,
+      hr2.issue_id::text,
+      hr2.context_snapshot ->> 'issueId',
+      hr2.context_snapshot ->> 'taskId'
+    ) = ${issueIdTextExpr}
+  )`;
+}
+
 function buildMatchedRunsUnionSql(input: {
   companyId: string;
   issueIdUuidExpr: SQL;
@@ -154,6 +173,8 @@ function buildMatchedRunsUnionSql(input: {
     selectedFilter,
     hasSelectedRunIds,
   } = input;
+  const directConversationPredicate = directIssueConversationPredicateSql(isConversationExpr, issueIdTextExpr);
+  const activityConversationPredicate = activityIssueConversationPredicateSql(isConversationExpr, issueIdTextExpr);
   if (hasSelectedRunIds) {
     return sql`
       select hr2.id as run_id
@@ -164,22 +185,11 @@ function buildMatchedRunsUnionSql(input: {
         and (
           (
             hr2.issue_id = ${issueIdUuidExpr}
-            and (
-              not (${isConversationExpr})
-              or coalesce(hr2.native_issue_id::text, hr2.issue_id::text) = ${issueIdTextExpr}
-            )
+            and ${directConversationPredicate}
           )
           or (
             hr2.issue_id is distinct from ${issueIdUuidExpr}
-            and (
-              not (${isConversationExpr})
-              or coalesce(
-                hr2.native_issue_id::text,
-                hr2.issue_id::text,
-                hr2.context_snapshot ->> 'issueId',
-                hr2.context_snapshot ->> 'taskId'
-              ) = ${issueIdTextExpr}
-            )
+            and ${activityConversationPredicate}
             and exists (
               select 1
               from ${activityLog} al
@@ -204,10 +214,7 @@ function buildMatchedRunsUnionSql(input: {
           on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
         where hr2.company_id = ${companyId}::uuid
           and hr2.issue_id = ${issueIdUuidExpr}
-          and (
-            not (${isConversationExpr})
-            or coalesce(hr2.native_issue_id::text, hr2.issue_id::text) = ${issueIdTextExpr}
-          )
+          and ${directConversationPredicate}
         order by hr2.created_at desc, hr2.id desc
         limit ${limitLiteral}
       ),
@@ -266,15 +273,7 @@ function buildMatchedRunsUnionSql(input: {
           inner join ${agents} ag2
             on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
           where hr2.issue_id is distinct from ${issueIdUuidExpr}
-            and (
-              not (${isConversationExpr})
-              or coalesce(
-                hr2.native_issue_id::text,
-                hr2.issue_id::text,
-                hr2.context_snapshot ->> 'issueId',
-                hr2.context_snapshot ->> 'taskId'
-              ) = ${issueIdTextExpr}
-            )
+            and ${activityConversationPredicate}
           order by hr2.created_at desc, hr2.id desc
           limit ${limitLiteral}
         )
@@ -293,10 +292,7 @@ function buildMatchedRunsUnionSql(input: {
           on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
         where hr2.company_id = ${companyId}::uuid
           and hr2.issue_id = ${issueIdUuidExpr}
-          and (
-            not (${isConversationExpr})
-            or coalesce(hr2.native_issue_id::text, hr2.issue_id::text) = ${issueIdTextExpr}
-          )
+          and ${directConversationPredicate}
         order by hr2.created_at desc, hr2.id desc${limitClause}
       )
       union
@@ -315,15 +311,7 @@ function buildMatchedRunsUnionSql(input: {
         inner join ${agents} ag2
           on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
         where hr2.issue_id is distinct from ${issueIdUuidExpr}
-          and (
-            not (${isConversationExpr})
-            or coalesce(
-              hr2.native_issue_id::text,
-              hr2.issue_id::text,
-              hr2.context_snapshot ->> 'issueId',
-              hr2.context_snapshot ->> 'taskId'
-            ) = ${issueIdTextExpr}
-          )
+          and ${activityConversationPredicate}
         order by hr2.created_at desc, hr2.id desc${limitClause}
       )
     ) combined_runs
