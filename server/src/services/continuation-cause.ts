@@ -49,6 +49,9 @@ export const PERMANENT_FAILURE_CODES = [
   "low_trust_isolation_unavailable", "low_trust_requires_isolated_workspace", "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied",
   "binding_not_allowed",
+  "task_workspace_binding_unavailable",
+  "plugin_workspace_owner_mismatch",
+  "runner_remote_artifact_platform_mismatch",
   WORKSPACE_PROVIDER_FAILED_CODE,
   ...TRUST_PRESET_DENY_REASONS,
 ] as const;

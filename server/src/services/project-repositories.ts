@@ -169,11 +169,15 @@ async function fetchPublicProjectRepository(fullName: string, key: string): Prom
       return false;
     }
     setPublicRepoDiscoveryCacheEntry(key, "unavailable");
-    throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE);
+    throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE, { code: "github_repo_not_accessible" });
   }
   await response.body?.cancel().catch(() => {});
   if (response.status === 404) {
     setPublicRepoDiscoveryCacheEntry(key, "unavailable");
+    throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE, { code: "github_repo_not_accessible" });
+  }
+  if (response.status === 401 || response.status === 403) {
+    throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE, { code: "github_auth_required" });
   }
   throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE);
 }
@@ -191,7 +195,7 @@ async function discoverPublicProjectRepository(
         publicRepoDiscoveryCache.delete(key);
         publicRepoDiscoveryCache.set(key, cached);
         if (cached.kind === "public") return false;
-        throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE);
+        throw unprocessable(REPOSITORY_VISIBILITY_UNAVAILABLE, { code: "github_repo_not_accessible" });
       }
       publicRepoDiscoveryCache.delete(key);
     }

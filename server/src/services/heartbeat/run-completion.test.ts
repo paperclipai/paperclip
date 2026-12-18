@@ -7,7 +7,7 @@ import { registerLocalRuntimeApiServer } from "../../runtime-api.js";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { executePaperclipNativeSession, closeIdleWarmNativeSessionsForRestart, nativeSessionFailureSourceCode } from "../native-runtime/native-session-executor.js";
+import { executePaperclipNativeSession, closeIdleWarmNativeSessionsForRestart, nativeSessionFailureDisposition, nativeSessionFailureSourceCode } from "../native-runtime/native-session-executor.js";
 import { createHeartbeatRunOutput } from "./run-output.js";
 import { createHeartbeatRunControl } from "./run-control.js";
 import { callbacks as controlCallbacks } from "./__tests__/run-control-fixtures.js";
@@ -37,7 +37,10 @@ import { environmentTaskErrorCodeData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES,
 import { RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
 import { STORAGE_CREDENTIALS_REJECTED_HELD_MESSAGE, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE, STORAGE_UNAVAILABLE_HELD_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_RETRY } from "../../storage/storage-unavailable.js";
 import { withS3FailureDiagnostics } from "../../storage/s3-failure.js";
-import { WORKSPACE_RUNTIME_UPDATING_RETRY, workspaceProviderCallFailure } from "../workspace-provider-failure.js";
+import { WORKSPACE_RUNTIME_UPDATING_RETRY, WorkspaceProviderFailureError, workspaceProviderCallFailure } from "../workspace-provider-failure.js";
+import { GitConnectionFailureError } from "../git-connection-failure.js";
+import { SecretProviderClientError } from "../../secrets/types.js";
+import { agentRunFailureCause } from "../agent-task-run-telemetry.js";
 import { logger } from "../../middleware/logger.js";
 import { forbidden, unprocessable } from "../../errors.js";
 import { continuesAutomatically } from "../continuation-cause.js";
@@ -46,7 +49,7 @@ import { ACCOUNTING_CONTENTION_MESSAGE, AccountingContentionError } from "../acc
 import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "./run-lifecycle.js";
 import { createHeartbeatRunPreparation, ConfigurationIncompleteFailure, classifyManagedProjectAuthFailure } from "./run-preparation.js";
 import { createHeartbeatRunState, getAdapterSessionCodec } from "./run-state.js";
-import { buildEffectiveRunSessionConfigMetadata } from "./workspaces.js";
+import { buildEffectiveRunSessionConfigMetadata, WorkspaceValidationFailure } from "./workspaces.js";
 import { createHeartbeatRunCompletion, type CompleteHeartbeatRunInput, type FailHeartbeatRunInput, type HeartbeatRunCompletionDependencies } from "./run-completion.js";
 import { createHeartbeatAgentStatus } from "./agent-status.js";
 import { createHeartbeatRetries } from "./retries.js";
@@ -2465,6 +2468,147 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     });
     expect(continuesAutomatically(failed!)).toBe(false);
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  it("classifies non-retryable WorkspaceProviderFailureError during setup as permanent workspace_provider_failed instead of retryable setup_failed", async () => {
+    const f = await fixture();
+    const err = new WorkspaceProviderFailureError({
+      kind: "provider",
+      reason: "storage_grant_unavailable",
+      retryable: false,
+      message: "Project storage access is unavailable or out of date; reconcile the project's storage before retrying",
+    });
+    await f.completion.failRunSetup(f.setup(err));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "workspace_provider_failed",
+      error: "Project storage access is unavailable or out of date; reconcile the project's storage before retrying",
+      resultJson: {
+        workspaceProviderFailure: {
+          kind: "provider",
+          reason: "storage_grant_unavailable",
+          retryable: false,
+        },
+      },
+    });
+    expect(continuesAutomatically(failed!)).toBe(false);
+    expect(agentRunFailureCause({ errorCode: failed!.errorCode, providerFailureCategory: null })).toBe("missing_access");
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      reason: "plugin_workspace_owner_mismatch",
+      message: "The retained workspace belongs to a different agent, environment, or storage provider.",
+      expectedCode: "plugin_workspace_owner_mismatch",
+    },
+    {
+      reason: "plugin_workspace_strategy_unsupported",
+      message: "The selected plugin environment does not support Core Git worktree preparation.",
+      expectedCode: "configuration_incomplete",
+    },
+  ] as const)("classifies deterministic plugin workspace $reason as non-retryable $expectedCode instead of workspace_validation_failed", async ({ reason, message, expectedCode }) => {
+    const f = await fixture();
+    await f.completion.failRunSetup(f.setup(new WorkspaceValidationFailure(message, { reason })));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({ status: "failed", errorCode: expectedCode });
+    expect(continuesAutomatically(failed!)).toBe(false);
+    expect(agentRunFailureCause({ errorCode: failed!.errorCode, providerFailureCategory: null })).toBe("missing_access");
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      label: "direct GitConnectionFailureError",
+      makeError: () => new GitConnectionFailureError(
+        "Failed to prepare managed checkout: Authentication failed. No GitHub credential is configured.",
+        { schemaVersion: 1, provider: "git", operation: "clone", reason: "authentication_failed" },
+      ),
+      expectedCode: "github_auth_required",
+    },
+    {
+      label: "WorkspaceValidationFailure wrapping git authentication_failed",
+      makeError: () => new WorkspaceValidationFailure(
+        "Configured project workspace is unavailable: Failed to prepare managed checkout: No GitHub credential is configured",
+        {
+          connectionFailure: { schemaVersion: 1, provider: "git", operation: "clone", reason: "authentication_failed" },
+          workspaceValidation: { reason: "git_worktree_base_materialization_failed" },
+        },
+      ),
+      expectedCode: "github_auth_required",
+    },
+    {
+      label: "repository visibility unavailable 422",
+      makeError: () => unprocessable(
+        "Repository visibility is unavailable; retry discovery or refresh the GitHub repository selection before provisioning.",
+        { code: "github_repo_not_accessible" },
+      ),
+      expectedCode: "github_repo_not_accessible",
+    },
+  ] as const)("classifies $label as non-retryable $expectedCode", async ({ makeError, expectedCode }) => {
+    const f = await fixture();
+    await f.completion.failRunSetup(f.setup(makeError()));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({ status: "failed", errorCode: expectedCode });
+    expect(continuesAutomatically(failed!)).toBe(false);
+    expect(agentRunFailureCause({ errorCode: failed!.errorCode, providerFailureCategory: null })).toBe("missing_access");
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["direct", (err: Error) => err],
+    ["wrapped", (err: Error) => new Error("Secret resolution failed", { cause: err })],
+  ] as const)("classifies %s AWS Secrets Manager access_denied as non-retryable permission_denied instead of setup_failed", async (_label, wrap) => {
+    const f = await fixture();
+    const accessDenied = new SecretProviderClientError({
+      code: "access_denied",
+      provider: "aws_secrets_manager",
+      operation: "getSecretValue",
+      message: "AWS Secrets Manager denied the request. Check IAM permissions for this provider vault.",
+    });
+    await f.completion.failRunSetup(f.setup(wrap(accessDenied)));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({ status: "failed", errorCode: "permission_denied" });
+    expect(continuesAutomatically(failed!)).toBe(false);
+    expect(agentRunFailureCause({ errorCode: failed!.errorCode, providerFailureCategory: null })).toBe("missing_access");
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  it("classifies stale task workspace binding denials as non-retryable task_workspace_binding_unavailable", async () => {
+    const f = await fixture();
+    await f.completion.failRunSetup(f.setup(forbidden(
+      "Task workspace binding is unavailable",
+      { code: "task_workspace_binding_unavailable" },
+    )));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({ status: "failed", errorCode: "task_workspace_binding_unavailable" });
+    expect(continuesAutomatically(failed!)).toBe(false);
+    expect(agentRunFailureCause({ errorCode: failed!.errorCode, providerFailureCategory: null })).toBe("task_changed");
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  it("classifies runner_remote_artifact_platform_mismatch as a permanent terminal failure instead of retryable native_session_interrupted", () => {
+    const err = new Error(
+      "runner_remote_artifact_platform_mismatch: configure PAPERCLIP_RUNNER_REMOTE_BINARY_PATH for the remote OS and architecture",
+    );
+    const sourceCode = nativeSessionFailureSourceCode(err);
+    expect(sourceCode).toBe("runner_remote_artifact_platform_mismatch");
+    expect(nativeSessionFailureDisposition(1, new Date(), sourceCode)).toEqual({
+      phase: "terminal_failure",
+      failureCode: "runner_remote_artifact_platform_mismatch",
+      nextAttemptAt: null,
+    });
+    expect(continuesAutomatically({
+      status: "failed",
+      errorCode: sourceCode,
+      error: err.message,
+      retryOfRunId: null,
+      scheduledRetryReason: null,
+      contextSnapshot: { wakeReason: "issue_assigned" },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    })).toBe(false);
+    expect(agentRunFailureCause({ errorCode: sourceCode, providerFailureCategory: null })).toBe("missing_access");
   });
 
   it("routes pre-turn native plugin storage_pending failures through bounded workspace_storage_pending retry", async () => {

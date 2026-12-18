@@ -150,4 +150,41 @@ describe("discoverPublicProjectRepository cache and coalescing", () => {
     await expect(projectRepositoryIsPrivate(db, "company-1", workspace)).rejects.toThrow("visibility is unavailable");
     expect(mocks.ghFetch).toHaveBeenCalledTimes(2);
   });
+
+  it("tags definitive 404/403 visibility rejections with non-retryable GitHub access codes while leaving 5xx transient", async () => {
+    const db = createEmptyCatalogDb();
+
+    // Fresh 404 and cached 404 both carry github_repo_not_accessible.
+    mocks.ghFetch.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    const check404 = await loadProjectRepositoryVisibility(db, "company-1");
+    await expect(check404({ repoUrl: "https://github.com/acme/private-or-missing", metadata: null })).rejects.toMatchObject({
+      status: 422,
+      details: { code: "github_repo_not_accessible" },
+    });
+    const check404Cached = await loadProjectRepositoryVisibility(db, "company-1");
+    await expect(check404Cached({ repoUrl: "https://github.com/acme/private-or-missing", metadata: null })).rejects.toMatchObject({
+      status: 422,
+      details: { code: "github_repo_not_accessible" },
+    });
+
+    // 401/403 carries github_auth_required.
+    mocks.ghFetch.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    const check403 = await loadProjectRepositoryVisibility(db, "company-1");
+    await expect(check403({ repoUrl: "https://github.com/acme/auth-required", metadata: null })).rejects.toMatchObject({
+      status: 422,
+      details: { code: "github_auth_required" },
+    });
+
+    // Transient 503 stays uncoded so setup can retry.
+    mocks.ghFetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const check503 = await loadProjectRepositoryVisibility(db, "company-1");
+    let caught503: unknown;
+    try {
+      await check503({ repoUrl: "https://github.com/acme/transient-503", metadata: null });
+    } catch (error) {
+      caught503 = error;
+    }
+    expect(caught503).toMatchObject({ status: 422 });
+    expect((caught503 as { details?: unknown }).details).toBeUndefined();
+  });
 });
