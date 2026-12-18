@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
@@ -881,32 +882,35 @@ describeEmbeddedPostgres("work timeline loadContext OR-split, single-pass activi
       contextSnapshot: {},
     });
     const largeDetails = { blob: randomBytes(16384).toString("hex") };
-    await db.insert(activityLog).values([
-      {
-        companyId,
-        actorType: "agent",
-        actorId: agentId,
-        action: "issue.read_marked",
-        entityType: "issue",
-        entityId: busyIssueId,
-        agentId,
-        runId,
-        details: largeDetails,
-        createdAt: new Date("2026-03-04T10:02:00Z"),
-      },
-      {
-        companyId,
-        actorType: "agent",
-        actorId: agentId,
-        action: "issue.read_marked",
-        entityType: "issue",
-        entityId: busyIssueId,
-        agentId,
-        runId,
-        details: largeDetails,
-        createdAt: new Date("2026-03-04T10:03:00Z"),
-      },
-    ]);
+    await db.transaction(async (tx) => {
+      await tx.insert(activityLog).values([
+        {
+          companyId,
+          actorType: "agent",
+          actorId: agentId,
+          action: "issue.read_marked",
+          entityType: "issue",
+          entityId: busyIssueId,
+          agentId,
+          runId,
+          details: largeDetails,
+          createdAt: new Date("2026-03-04T10:02:00Z"),
+        },
+        {
+          companyId,
+          actorType: "agent",
+          actorId: agentId,
+          action: "issue.read_marked",
+          entityType: "issue",
+          entityId: busyIssueId,
+          agentId,
+          runId,
+          details: largeDetails,
+          createdAt: new Date("2026-03-04T10:03:00Z"),
+        },
+      ]);
+      await tx.execute(sql`select pg_stat_force_next_flush()`);
+    });
 
     const toastSizeRows = await db.$client.unsafe(
       `select pg_relation_size(reltoastrelid)::bigint as toast_bytes from pg_class where oid = 'activity_log'::regclass`,
@@ -914,7 +918,7 @@ describeEmbeddedPostgres("work timeline loadContext OR-split, single-pass activi
     expect(Number(toastSizeRows[0]?.toast_bytes ?? 0)).toBeGreaterThan(0);
 
     const readActivityToastBlocks = async () => {
-      await db.$client.unsafe("select pg_stat_clear_snapshot()");
+      await db.execute(sql`select pg_stat_clear_snapshot()`);
       const statRows = await db.$client.unsafe(
         `select coalesce(toast_blks_read, 0)::bigint + coalesce(toast_blks_hit, 0)::bigint as toast_blks from pg_statio_user_tables where relname = 'activity_log'`,
       );
@@ -923,33 +927,47 @@ describeEmbeddedPostgres("work timeline loadContext OR-split, single-pass activi
 
     const beforeToastBlks = await readActivityToastBlocks();
     const activityQueries: Array<{ query: string; parameters: unknown[] }> = [];
-    db.$client.options.debug = (_connection, query, parameters) => activityQueries.push({ query, parameters });
-    let facts;
-    try {
-      facts = await loadScopedActivityFacts(
-        db,
-        companyId,
-        [busyIssueId],
-        new Date("2026-03-04T00:00:00Z"),
-        new Date("2026-03-05T00:00:00Z"),
-      );
-    } finally {
-      db.$client.options.debug = previousDebug;
-    }
-    const afterToastBlks = await readActivityToastBlocks();
+    let facts!: Awaited<ReturnType<typeof loadScopedActivityFacts>>;
+    await db.transaction(async (tx) => {
+      db.$client.options.debug = (_connection, query, parameters) => activityQueries.push({ query, parameters });
+      try {
+        facts = await loadScopedActivityFacts(
+          tx as unknown as typeof db,
+          companyId,
+          [busyIssueId],
+          new Date("2026-03-04T00:00:00Z"),
+          new Date("2026-03-05T00:00:00Z"),
+        );
+      } finally {
+        db.$client.options.debug = previousDebug;
+      }
+      await tx.execute(sql`select pg_stat_force_next_flush()`);
+    });
+    const afterGuardedToastBlks = await readActivityToastBlocks();
 
-    expect(afterToastBlks - beforeToastBlks).toBe(0);
+    expect(afterGuardedToastBlks - beforeToastBlks).toBe(0);
     expect(facts.inWindowPairs).toEqual([{ runId, issueId: busyIssueId }]);
     expect(facts.ownershipLogs).toEqual([]);
-    expect(activityQueries).toHaveLength(1);
+    const scopedActivityFactQueries = activityQueries.filter((entry) => entry.query.includes('"scoped_activity"'));
+    expect(scopedActivityFactQueries).toHaveLength(1);
     const explainFacts = await db.$client.unsafe(
-      `explain (analyze, format json) ${activityQueries[0]!.query}`,
-      activityQueries[0]!.parameters as any[],
+      `explain (analyze, format json) ${scopedActivityFactQueries[0]!.query}`,
+      scopedActivityFactQueries[0]!.parameters as any[],
     );
     const factNodes = collectNodes(explainFacts[0]!["QUERY PLAN"][0].Plan);
     expect(factNodes.filter((node) => node["Relation Name"] === "activity_log")).toHaveLength(1);
     expect(
       factNodes.filter((node) => node["Node Type"] === "CTE Scan" && node["CTE Name"] === "scoped_activity"),
     ).toHaveLength(2);
+
+    const beforeUnguardedToastBlks = await readActivityToastBlocks();
+    await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select count(*) from activity_log where company_id = ${companyId}::uuid and run_id is not null and details ->> 'blob' is not null`,
+      );
+      await tx.execute(sql`select pg_stat_force_next_flush()`);
+    });
+    const afterUnguardedToastBlks = await readActivityToastBlocks();
+    expect(afterUnguardedToastBlks - beforeUnguardedToastBlks).toBeGreaterThan(0);
   });
 });
