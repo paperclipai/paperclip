@@ -2,6 +2,8 @@ import { JsonRpcCallError, environmentResumeErrorData } from "@paperclipai/plugi
 import { collectRunFailureDiagnostics } from "../services/run-failure-diagnostics.js";
 import { findEnvironmentProviderUnavailableError, readTransientLeaseAcquisitionFailure } from "../services/environment-provider-unavailable-error.js";
 import { PluginWorkerUnavailableError } from "../services/plugin-worker-unavailable-error.js";
+import { findPluginRunnerTaskCleanupPendingError } from "../services/plugin-runner-task-cleanup-pending-error.js";
+import { findPendingPluginTaskLeaseCleanup } from "../services/execution-blocker.js";
 import { createSandboxOrphanCleanupSpool } from "../services/sandbox-orphan-cleanup-spool.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
@@ -1564,6 +1566,79 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     expect(next.lease.metadata?.portableTaskPredecessor).toBeUndefined();
     expect(next.lease.metadata?.portableTaskOwnershipReady).toBeUndefined();
     expect(next.lease.metadata?.portableTaskCheckpointUnavailable).toBeUndefined();
+  });
+
+  it("refuses to allocate a replacement plugin Runner task while a prior run's lease is pending_cleanup, and admits once cleanup succeeds", async () => {
+    const pluginId = randomUUID();
+    const pluginKey = "paperclip.test-pending-cleanup-blocks-retry";
+    const seeded = await seedEnvironment({ driver: "plugin", config: { pluginKey, driverKey: "tasks", runnerLifecycleMode: "warm" } });
+    await insertSandboxProviderPlugin(pluginId, { pluginKey, environmentDrivers: [{
+      driverKey: "tasks", kind: "sandbox_provider", supportsTasks: true, warmTaskVersion: 1, sessionHandoffVersion: 1,
+    }] });
+    const issueId = randomUUID(), sessionId = randomUUID(), secondRunId = randomUUID(), thirdRunId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId: seeded.companyId, title: "Pending cleanup gate", status: "in_progress" });
+    await db.insert(heartbeatRuns).values([
+      { id: secondRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "running" },
+      { id: thirdRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "running" },
+    ]);
+    let acquireCount = 0;
+    const call = vi.fn(async (_plugin: string, method: string) => {
+      if (method === "environmentAcquireLease") {
+        acquireCount += 1;
+        return { providerLeaseId: `sandbox-${acquireCount}`, metadata: { ownershipGeneration: `gen-${acquireCount}` } };
+      }
+      if (method === "environmentReleaseLease") {
+        throw new Error("transient provider timeout");
+      }
+      throw new Error(`Unexpected plugin method: ${method}`);
+    });
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: {
+      isRunning: () => true, call, getWorker: () => ({ supportedMethods: ["environmentResumeLease"] }),
+    } as unknown as PluginWorkerManager });
+    const orchestrator = environmentRunOrchestrator(db, { environmentRuntime: runtime });
+    const acquisitionInput = { companyId: seeded.companyId, environment: seeded.environment, issueId, agentId: seeded.agentId,
+      persistedExecutionWorkspace: null, adapterType: "paperclip_runner", selectedEnvironmentId: seeded.environment.id,
+      localEnvironmentId: randomUUID(), admittedLifecycleMode: "warm" as const, executionWorkspaceSettings: null };
+
+    // R1 acquires and retains a plugin task lease.
+    const first = await orchestrator.acquireForRun({ ...acquisitionInput, heartbeatRunId: seeded.runId });
+    await db.update(environmentLeases).set({ status: "retained", metadata: {
+      ...first.lease.metadata,
+      runnerTaskIdentity: { sessionId },
+    } }).where(eq(environmentLeases.id, first.lease.id));
+
+    // R2 starts a fresh session, forcing release of R1's lease, which fails transiently and moves R1's lease to pending_cleanup.
+    const r2Err = await orchestrator.acquireForRun({
+      ...acquisitionInput,
+      heartbeatRunId: secondRunId,
+      runnerTaskResumeSessionId: null,
+    }).catch((err: unknown) => err);
+    expect(findPluginRunnerTaskCleanupPendingError(r2Err)).not.toBeNull();
+    expect(acquireCount).toBe(1);
+    expect(await findPendingPluginTaskLeaseCleanup(db, seeded.companyId, issueId, seeded.agentId)).toEqual({
+      leaseId: first.lease.id,
+      heartbeatRunId: seeded.runId,
+    });
+
+    // R3 (scheduled retry) must not allocate a second plugin task while R1's lease is still pending_cleanup.
+    const r3Err = await orchestrator.acquireForRun({
+      ...acquisitionInput,
+      heartbeatRunId: thirdRunId,
+      runnerTaskResumeSessionId: null,
+    }).catch((err: unknown) => err);
+    expect(findPluginRunnerTaskCleanupPendingError(r3Err)).not.toBeNull();
+    expect(acquireCount).toBe(1);
+
+    // Once R1's pending_cleanup lease settles, the claim gate clears and R3 allocates cleanly.
+    await db.update(environmentLeases).set({ status: "expired", cleanupStatus: "success" }).where(eq(environmentLeases.id, first.lease.id));
+    expect(await findPendingPluginTaskLeaseCleanup(db, seeded.companyId, issueId, seeded.agentId)).toBeNull();
+    const third = await orchestrator.acquireForRun({
+      ...acquisitionInput,
+      heartbeatRunId: thirdRunId,
+      runnerTaskResumeSessionId: null,
+    });
+    expect(third.lease.providerLeaseId).toBe("sandbox-2");
+    expect(acquireCount).toBe(2);
   });
 
   it.each(["same task", "different task", "different agent", "no task"])(

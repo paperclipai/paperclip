@@ -192,6 +192,36 @@ export async function hasPendingRunCleanup(db: Db, companyId: string, runId: str
   return (await pendingRunCleanupRunIds(db, companyId, [runId])).has(runId);
 }
 
+/**
+ * Return an unresolved `pending_cleanup` plugin task lease for the same
+ * company, issue, and agent. Used to hold `plugin_runner_task_cleanup_pending`
+ * retries until the prior lease clears even when `retryOfRunId` never owned
+ * that lease.
+ */
+export async function findPendingPluginTaskLeaseCleanup(
+  db: Db,
+  companyId: string,
+  issueId: string,
+  agentId: string,
+): Promise<{ leaseId: string; heartbeatRunId: string | null } | null> {
+  const [row] = await db
+    .select({
+      leaseId: environmentLeases.id,
+      heartbeatRunId: environmentLeases.heartbeatRunId,
+    })
+    .from(environmentLeases)
+    .where(and(
+      eq(environmentLeases.companyId, companyId),
+      eq(environmentLeases.issueId, issueId),
+      eq(environmentLeases.status, "pending_cleanup"),
+      sql`${environmentLeases.metadata}->>'driver' = 'plugin'`,
+      sql`${environmentLeases.metadata}->>'agentId' = ${agentId}`,
+      sql`${environmentLeases.metadata}->'portableTaskSuccessor' is null`,
+    ))
+    .limit(1);
+  return row ?? null;
+}
+
 const restoreHoldCausesSql = sql.join(
   NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES.map((cause) => sql.raw(`'${cause.replaceAll("'", "''")}'`)),
   sql`, `,

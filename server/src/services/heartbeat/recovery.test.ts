@@ -2051,4 +2051,87 @@ describePostgres("heartbeat recovery module ownership", () => {
       await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
     }
   });
+
+  it("defers unavailable fresh plugin pending_cleanup leases behind a retry deadline so ready higher-attempt leases take page slots", async () => {
+    const run = await seedRun();
+    const envId = randomUUID();
+    await db.insert(environments).values({
+      id: envId,
+      name: `Sweep defer env ${envId}`,
+      driver: "plugin",
+      status: "active",
+      config: { pluginKey: "fixture.plugin", driverKey: "tasks", driverConfig: {} },
+    });
+    const staleAt = new Date(Date.now() - 2 * 60 * 60_000);
+    const unavailableIds: string[] = [];
+    for (let i = 0; i < 22; i++) {
+      const id = randomUUID();
+      unavailableIds.push(id);
+      await db.insert(environmentLeases).values({
+        id,
+        companyId: run.companyId,
+        environmentId: envId,
+        heartbeatRunId: run.id,
+        status: "pending_cleanup",
+        leasePolicy: "reuse_by_environment",
+        provider: "plugin:fixture.unavailable:tasks",
+        providerLeaseId: `unavailable-${i}`,
+        failureReason: "plugin_runner_task_cleanup_unconfirmed",
+        cleanupStatus: "failed",
+        updatedAt: new Date(staleAt.getTime() + i * 1000),
+        metadata: {
+          driver: "plugin",
+          pluginLeaseCleanupMethod: "release",
+          pendingCleanupRetryAttempts: 0,
+        },
+      });
+    }
+    const readyRetriedId = randomUUID();
+    await db.insert(environmentLeases).values({
+      id: readyRetriedId,
+      companyId: run.companyId,
+      environmentId: envId,
+      heartbeatRunId: run.id,
+      status: "pending_cleanup",
+      leasePolicy: "reuse_by_environment",
+      provider: "plugin:fixture.healthy:tasks",
+      providerLeaseId: "healthy-retried",
+      failureReason: "plugin_runner_task_cleanup_unconfirmed",
+      cleanupStatus: "failed",
+      updatedAt: staleAt,
+      metadata: {
+        driver: "plugin",
+        pluginLeaseCleanupMethod: "release",
+        pendingCleanupRetryAttempts: 1,
+        pendingCleanupRetryAfterMs: staleAt.getTime(),
+      },
+    });
+    const retriedIds: string[] = [];
+    const deps = callbacks(db);
+    deps.environmentRuntime = {
+      ...deps.environmentRuntime,
+      isPendingCleanupWorkerReady: vi.fn(async ({ lease }) => lease.id === readyRetriedId),
+      retryPendingSandboxTeardown: vi.fn(async ({ lease }) => {
+        retriedIds.push(lease.id);
+        return { providerLeaseId: lease.providerLeaseId, state: "stopped" };
+      }),
+    };
+    try {
+      const before = Date.now();
+      await createHeartbeatRecovery(db, deps).sweepPendingCleanupLeases({ backoffMs: 5 * 60_000 });
+      await createHeartbeatRecovery(db, deps).sweepPendingCleanupLeases({ backoffMs: 5 * 60_000 });
+      expect(retriedIds).toEqual([readyRetriedId]);
+      const [readyRow] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, readyRetriedId));
+      expect(readyRow?.status).toBe("expired");
+      expect(readyRow?.cleanupStatus).toBe("success");
+      const [deferredRow] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, unavailableIds[0]!));
+      expect(deferredRow?.status).toBe("pending_cleanup");
+      expect(deferredRow?.metadata?.pendingCleanupRetryAttempts).toBe(0);
+      expect(Number(deferredRow?.metadata?.pendingCleanupRetryAfterMs)).toBeGreaterThan(before);
+    } finally {
+      await db.delete(environmentLeases).where(eq(environmentLeases.environmentId, envId));
+      await db.delete(environments).where(eq(environments.id, envId));
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    }
+  });
 });
