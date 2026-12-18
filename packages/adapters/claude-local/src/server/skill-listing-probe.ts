@@ -142,7 +142,14 @@ export async function probeClaudeSkillListing(input: {
   const shellOptions = {
     cwd: input.cwd,
     env: { ...input.env, ...PROBE_ENV },
-    localProcessSandbox: input.localProcessSandbox ?? null,
+    // The sandbox exposes the files of the program it starts, here `sh`;
+    // Claude is started by the script, so it is named as a companion.
+    localProcessSandbox: input.localProcessSandbox
+      ? {
+          ...input.localProcessSandbox,
+          companionCommands: [...(input.localProcessSandbox.companionCommands ?? []), input.command],
+        }
+      : null,
   };
   let completed = false;
   try {

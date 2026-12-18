@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -133,6 +133,40 @@ describe("skill listing probe", () => {
       },
     });
     expect(await readdir(root)).toContain("sandboxed");
+  });
+
+  it("lets the sandboxed probe see Claude when it is installed outside the workspace", async () => {
+    const { root, configDir } = await fakeClaudeRoot(["exit 0"]);
+    const workspace = path.join(root, "workspace");
+    const installDir = path.join(root, "install", "bin");
+    await mkdir(workspace, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    const claude = path.join(installDir, "claude");
+    await writeFile(claude, "#!/bin/sh\nexit 0\n");
+    await chmod(claude, 0o755);
+    const argsFile = path.join(root, "bwrap-args");
+    const fakeSandbox = path.join(root, "bwrap");
+    await writeFile(fakeSandbox, `#!/bin/sh\nprintf '%s\\n' "$@" > '${argsFile}'\nexit 0\n`);
+    await chmod(fakeSandbox, 0o755);
+    await probeClaudeSkillListing({
+      runId: "probe-sandbox-install",
+      target: null,
+      command: "claude",
+      args: [],
+      cwd: workspace,
+      executionCwd: workspace,
+      env: { PATH: `${installDir}:${process.env.PATH ?? ""}`, HOME: root, CLAUDE_CONFIG_DIR: configDir },
+      localProcessSandbox: {
+        workspaceDir: workspace,
+        filesystemScope: "workspace",
+        managedPaths: [{ path: configDir, access: "rw" }],
+        homeDir: root,
+        command: fakeSandbox,
+      },
+    });
+    const sandboxArgs = (await readFile(argsFile, "utf8")).split("\n");
+    const bind = sandboxArgs.findIndex((arg, index) => arg === "--ro-bind" && sandboxArgs[index + 1] === installDir);
+    expect(bind).toBeGreaterThan(-1);
   });
 
   it("starts Claude with no MCP servers", () => {
