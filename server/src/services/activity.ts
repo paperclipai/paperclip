@@ -491,7 +491,7 @@ export function activityService(db: Db) {
       .innerJoin(environments, eq(environmentLeases.environmentId, environments.id))
       .where(and(eq(environmentLeases.companyId, companyId), inUuidArray(environmentLeases.heartbeatRunId, runIds)))
       .orderBy(desc(environmentLeases.lastUsedAt), desc(environmentLeases.createdAt), desc(environmentLeases.id))
-      .execute();
+      .then((rows) => rows);
   }
 
   type PrecomputedLeaseRows = ReturnType<typeof queryEnvironmentLeasesForRuns>;

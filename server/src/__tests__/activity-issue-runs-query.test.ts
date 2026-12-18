@@ -102,9 +102,9 @@ function makeOverlapMockDb(primaryDeferred: ReturnType<typeof deferred<unknown[]
             innerJoin: () => builder,
             where: () => builder,
             orderBy: () => builder,
-            execute: () => {
+            then: (onFulfilled?: (value: unknown[]) => unknown, onRejected?: (reason: unknown) => unknown) => {
               leaseStarted = true;
-              return leaseDeferred.promise;
+              return leaseDeferred.promise.then(onFulfilled, onRejected);
             },
           };
           return builder;
