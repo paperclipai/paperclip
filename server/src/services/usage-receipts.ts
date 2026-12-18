@@ -700,8 +700,14 @@ export async function createRunUsageRecorder(db: Db, input: { companyId: string;
       }
       if (new Set(parts.map(part => part.billingType ?? "unknown")).size > 1) receipt.billingType = "unknown";
       const decimal = `${total / 1_000_000_000n}.${String(total % 1_000_000_000n).padStart(9, "0")}`;
-      receipt.costUsdExact = decimal;
-      receipt.costUsd = Number(decimal);
+      // Cumulative Codex attempts are priced only after subtracting the session
+      // baseline. A synthetic zero here would suppress pricing at completion.
+      const deferPrice = parts.every(part =>
+        part.usageBasis === "session_cumulative" && part.provider === "openai" && part.biller === "openai"
+        && ["api", "metered_api"].includes(part.billingType ?? "")
+        && part.costUsd == null && part.costUsdExact == null && part.cacheAdjustedCostUsd == null);
+      receipt.costUsdExact = deferPrice ? null : decimal;
+      receipt.costUsd = deferPrice ? null : Number(decimal);
       receipt.cacheAdjustedCostUsd = null;
       // A rejected resume can report a complete, explicit zero before the
       // successful retry. It contributes neither spend nor tokens and must

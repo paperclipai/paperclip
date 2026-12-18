@@ -613,17 +613,29 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(ledger[0].costCents).toBe(12);
   });
 
-  it("accounts a resumed Codex thread by its session delta after cumulative checkpoints", async () => {
+  it.each([false, true])("prices the Codex session delta after cumulative checkpoints (rejected resume: %s)", async rejected => {
     const f = await fixture();
-    await db.insert(heartbeatRuns).values({ companyId: f.run.companyId, agentId: f.agent.id, status: "succeeded", sessionIdAfter: "codex-thread",
-      createdAt: new Date(Date.now() - 60_000), usageJson: { rawInputTokens: 4_000_000, rawInputIncludesCached: false, rawCachedInputTokens: 9_000_000, rawOutputTokens: 400_000 } });
-    const parsed = parseCodexJsonl(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 15_000_000, cached_input_tokens: 10_000_000, output_tokens: 500_000 } }));
+    if (!rejected) {
+      await db.insert(heartbeatRuns).values({
+        companyId: f.run.companyId, agentId: f.agent.id, status: "succeeded", sessionIdAfter: "codex-thread",
+        createdAt: new Date(Date.now() - 60_000),
+        usageJson: { rawInputTokens: 4_000_000, rawInputIncludesCached: false, rawCachedInputTokens: 9_000_000, rawOutputTokens: 400_000 },
+      });
+    }
+    const usage = rejected
+      ? { input_tokens: 2_000_000, cached_input_tokens: 1_000_000, output_tokens: 100_000 }
+      : { input_tokens: 15_000_000, cached_input_tokens: 10_000_000, output_tokens: 500_000 };
+    const parsed = parseCodexJsonl(JSON.stringify({ type: "turn.completed", usage }));
     const result: AdapterExecutionResult = { ...f.input.adapterResult, provider: "openai", biller: "openai", billingType: "api", model: "gpt-6-sol", costUsd: null,
-      sessionId: "codex-thread", sessionParams: { sessionId: "codex-thread" }, usage: parsed.usage, usageBasis: parsed.usageBasis };
+      usageSessionId: "codex-thread", sessionId: "codex-thread", sessionParams: { sessionId: "codex-thread" }, usage: parsed.usage, usageBasis: parsed.usageBasis };
     const spool = await mkdtemp(join(tmpdir(), "paperclip-codex-session-receipts-"));
     try {
       const recorder = await usageReceipts.createRunUsageRecorder(db, { companyId: f.run.companyId, runId: f.run.id, adapterType: "codex_local" }, spool);
-      await recorder.capture({ ...result, complete: true });
+      if (rejected) {
+        await recorder.capture({ ...result, complete: true, attemptId: randomUUID(), usageSessionId: "rejected-thread",
+          usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 } });
+      }
+      await recorder.capture({ ...result, attemptId: randomUUID(), complete: true });
       const captured = await recorder.complete(result);
       await f.completion.completeRun({ ...f.input, adapterResult: { ...result, ...captured, usageComplete: captured.complete } });
     } finally { await rm(spool, { recursive: true, force: true }); }
@@ -631,7 +643,12 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       { inputTokens: 1_000_000, cachedInputTokens: 1_000_000, outputTokens: 100_000, costStatus: "estimated", costCents: 320 },
     ]);
     expect(await read(f.run.id)).toMatchObject({ costAccountingPending: false, costAccountedAt: expect.any(Date),
-      usageJson: { usageSource: "session_delta", rawInputTokens: 5_000_000, rawCachedInputTokens: 10_000_000, rawOutputTokens: 500_000 } });
+      usageJson: {
+        ...(rejected ? {} : { usageSource: "session_delta" }),
+        rawInputTokens: usage.input_tokens - usage.cached_input_tokens,
+        rawCachedInputTokens: usage.cached_input_tokens, rawOutputTokens: usage.output_tokens,
+      },
+    });
   });
 
   it("charges a timed-out fresh Codex thread against its own baseline, not the resumed session's", async () => {
