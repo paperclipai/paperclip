@@ -38,6 +38,7 @@ import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, cano
 import { acpxOpaqueToolItemId, createClaudeSubagentLineageTracker } from "../claude-subagent-lineage.js";
 import { createAntigravitySubagentLineageTracker } from "../drivers/acpx/antigravity-subagent-lineage.js";
 import { createGrokSubagentLineageTracker } from "../grok-subagent-lineage.js";
+import { createCursorTaskSubagentTracker } from "../drivers/acpx/cursor-extensions.js";
 import { claudeHookCanonicalEvent } from "../governance-events.js";
 import { createPiMessageProjection, type PiProjectedMessageEvent } from "../drivers/acpx/pi-message-projection.js";
 import { createKimiMessageProjection, type KimiProjectedMessageEvent } from "../drivers/acpx/kimi-message-boundary.js";
@@ -796,6 +797,9 @@ function createRuntimeEventStep(
     : initializedAgent === "grok"
       ? (grokSubagents ??= createGrokSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool")))
       : antigravitySubagents;
+  const trackCursorTaskSubagents = initializedAgent === "cursor"
+    ? createCursorTaskSubagentTracker()
+    : null;
   const emitDelegationRichEvents = (
     lineageEvent: AcpRuntimeEventShape & { paperclipSubagent?: { delegationId?: string } },
     fallbackToolCallId: string,
@@ -827,6 +831,16 @@ function createRuntimeEventStep(
     const hook = claudeHookCanonicalEvent(event);
     if (hook) {
       try { validateAcpxRichEvent(hook); emit("runtime.rich_event", { ...hook }, currentTurnId); } catch { /* display only */ }
+      return;
+    }
+    const cursorDelegation = trackCursorTaskSubagents?.(event) ?? null;
+    if (cursorDelegation) {
+      try {
+        validateAcpxRichEvent(cursorDelegation);
+        emit("runtime.rich_event", { ...cursorDelegation }, currentTurnId);
+      } catch {
+        // Display-only delegation projection must never fail the provider turn.
+      }
       return;
     }
     const sanitized = sanitizeRuntimeEvent(
