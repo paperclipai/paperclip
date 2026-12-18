@@ -1,6 +1,11 @@
 import type { CanonicalProviderEvent } from "../../provider-events.js";
 import { antigravitySwarmChannelLabel } from "./antigravity-swarm-route.js";
-import { antigravityToolDetail, isAntigravityInternalRead } from "./antigravity-tool-identity.js";
+import {
+  antigravityPlanEventFromUpdateSteps,
+  antigravityToolDetail,
+  isAntigravityInternalToolCall,
+  isAntigravityUpdateStepsCall,
+} from "./antigravity-tool-identity.js";
 import type { AcpxActivityAdapter } from "./profile-activity.js";
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -51,14 +56,20 @@ export function antigravitySwarmReceiptNotice(before: unknown, after: unknown, r
  */
 export function createAntigravityToolEventProjection(): <T extends { type: string }>(event: T) => T | null {
   const hidden = new Set<string>();
+  const planCalls = new Set<string>();
   return <T extends { type: string }>(event: T): T | null => {
     if (event.type !== "tool_call") return event;
     const value = event as unknown as Record<string, unknown>;
     const id = typeof value.toolCallId === "string" ? value.toolCallId : null;
     if (id && hidden.has(id)) return null;
-    if (isAntigravityInternalRead(value)) {
+    if (isAntigravityInternalToolCall(value)) {
       if (id && hidden.size < 1_024) hidden.add(id);
       return null;
+    }
+    if (isAntigravityUpdateStepsCall(value) || (id && planCalls.has(id))) {
+      if (id && planCalls.size < 1_024) planCalls.add(id);
+      const planEvent = antigravityPlanEventFromUpdateSteps(value);
+      return planEvent ? (planEvent as unknown as T) : null;
     }
     if (text(record(value.paperclipToolDetail).toolName)) return event;
     const detail = antigravityToolDetail(value);

@@ -1,6 +1,14 @@
+import { realpathSync } from "node:fs";
 import type { AcpRuntimeEvent } from "acpx/runtime";
-import type { AntigravitySwarmDelegationMeta } from "./antigravity-subagent-lineage.js";
-import { ANTIGRAVITY_SWARM_UPDATE_TOOL, antigravityToolDetail, isAntigravityInternalRead } from "./antigravity-tool-identity.js";
+import { acpRuntimeEventFromValidatedSessionUpdate } from "./acp-session-update-event.js";
+import type { AntigravitySwarmDelegationMember, AntigravitySwarmDelegationMeta } from "./antigravity-subagent-lineage.js";
+import {
+  ANTIGRAVITY_SWARM_UPDATE_TOOL,
+  antigravityPlanEventFromUpdateSteps,
+  antigravityToolDetail,
+  isAntigravityInternalToolCall,
+  isAntigravityUpdateStepsCall,
+} from "./antigravity-tool-identity.js";
 
 /**
  * The Antigravity CLI coordinator reports its swarm through its own tools
@@ -62,13 +70,56 @@ export function createAntigravityTerminalHintFilter(): { push(text: string): str
   };
 }
 
+const MAX_SWARM_ADD_EXPANSION = 64;
+
+function workspaceVariants(workspace: string): string[] {
+  const normalized = workspace.replace(/\/+$/, "");
+  if (!normalized) return [];
+  const variants: string[] = [];
+  try {
+    const resolved = realpathSync(normalized).replace(/\/+$/, "");
+    if (resolved && resolved !== normalized) variants.push(resolved);
+  } catch {
+    // Workspace may not exist on disk in tests or after cleanup.
+  }
+  variants.push(normalized);
+  // Longer path first so macOS `/private/tmp/...` is replaced before `/tmp/...`.
+  return variants.sort((a, b) => b.length - a.length);
+}
+
+function replaceWorkspace(text: string, workspace: string, replacement: string): string {
+  let value = text;
+  for (const variant of workspaceVariants(workspace)) {
+    value = value.split(variant).join(replacement);
+  }
+  return value;
+}
+
 function plain(text: string, workspace: string, limit = 120): string {
-  let value = text.split(workspace).join("the task folder")
+  let value = replaceWorkspace(text, workspace, "the task folder")
     .replace(/@[a-z0-9_-]+\s*/gi, "").replace(/\[(?:done|blocked|update)\]\s*/gi, "").replace(/\s+/g, " ").trim();
   // First sentence only: briefs carry board protocol after it.
   const sentence = /^(.+?[.!?])(\s|$)/.exec(value)?.[1];
   if (sentence) value = sentence.replace(/[.!?]$/, "");
   return value.length > limit ? `${value.slice(0, limit - 1)}…` : value;
+}
+
+function swarmAddTasks(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .slice(0, MAX_SWARM_ADD_EXPANSION)
+    .map(item => (typeof item === "string" ? item.trim() : ""))
+    .filter(Boolean);
+}
+
+function swarmAddCount(args: Json): { count: number; tasks: string[] } {
+  const tasks = swarmAddTasks(args.tasks);
+  if (tasks.length > 0) return { count: tasks.length, tasks };
+  const rawN = args.n;
+  if (typeof rawN === "number" && Number.isInteger(rawN) && rawN > 1) {
+    return { count: Math.min(rawN, MAX_SWARM_ADD_EXPANSION), tasks: [] };
+  }
+  return { count: 1, tasks: [] };
 }
 
 function swarmTitle(name: string, args: Json, workspace: string): string | null {
@@ -78,11 +129,19 @@ function swarmTitle(name: string, args: Json, workspace: string): string | null 
   if (name !== "swarm") return null;
   const helper = typeof args.name === "string" ? args.name.replace(/[^a-zA-Z0-9 _.-]/g, "").slice(0, 40) : "";
   switch (args.action) {
-    case "add":
+    case "add": {
+      const { count, tasks } = swarmAddCount(args);
+      if (count > 1 || tasks.length > 0) {
+        const label = helper ? `${count} helpers (${helper}-1..${helper}-${count})` : `${count} helpers`;
+        return typeof args.brief === "string" && args.brief.trim()
+          ? `Started ${label}: ${plain(args.brief, workspace)}`
+          : `Started ${label}`;
+      }
       if (/^monitor$/i.test(helper)) return "Started a helper that watches for stalls";
       return typeof args.brief === "string" && args.brief.trim()
         ? `Started helper ${helper || "(unnamed)"}: ${plain(args.brief, workspace)}`
         : `Started helper ${helper || "(unnamed)"}`;
+    }
     case "title": return typeof args.title === "string" ? `Goal: ${plain(args.title, workspace)}` : "Named the swarm";
     case "remove": case "kill": case "stop": return helper ? `Stopped helper ${helper}` : "Stopped a helper";
     case "status": return "Checked on the helpers";
@@ -93,15 +152,31 @@ function swarmTitle(name: string, args: Json, workspace: string): string | null 
 function swarmDelegationMeta(args: Json, workspace: string): AntigravitySwarmDelegationMeta | null {
   const helper = typeof args.name === "string" ? args.name.replace(/[^a-zA-Z0-9 _.-]/g, "").trim().slice(0, 160) : "";
   if (args.action === "add") {
+    const baseName = helper || "helper";
     const brief = typeof args.brief === "string" ? args.brief.trim() : "";
-    const summary = /^monitor$/i.test(helper)
+    const summary = /^monitor$/i.test(baseName)
       ? "Watches for stalls"
       : brief
         ? plain(brief, workspace, 240)
         : helper ? `Helper ${helper}` : "Swarm helper";
-    const prompt = brief ? brief.split(workspace).join("the task folder").slice(0, 4_000) : null;
+    const prompt = brief ? replaceWorkspace(brief, workspace, "the task folder").slice(0, 4_000) : null;
     const model = typeof args.model === "string" && args.model.trim() ? args.model.trim().slice(0, 240) : null;
-    return { action: "add", name: helper || "helper", summary, prompt, model };
+    const { count, tasks } = swarmAddCount(args);
+    let members: AntigravitySwarmDelegationMember[] | undefined;
+    if (tasks.length > 0 || count > 1) {
+      members = Array.from({ length: count }, (_, index) => {
+        const memberName = `${baseName}-${index + 1}`.slice(0, 160);
+        const taskSlice = tasks[index];
+        const memberSummary = taskSlice
+          ? plain(brief ? `${taskSlice}: ${brief}` : taskSlice, workspace, 240)
+          : summary;
+        const memberPrompt = taskSlice
+          ? replaceWorkspace(brief ? `${taskSlice}\n\n${brief}` : taskSlice, workspace, "the task folder").slice(0, 4_000)
+          : prompt;
+        return { name: memberName, summary: memberSummary, prompt: memberPrompt };
+      });
+    }
+    return { action: "add", name: baseName, summary, prompt, model, ...(members ? { members } : {}) };
   }
   if (args.action === "kill" || args.action === "remove" || args.action === "stop") {
     return helper ? { action: "stop", name: helper } : null;
@@ -112,14 +187,21 @@ function swarmDelegationMeta(args: Json, workspace: string): AntigravitySwarmDel
 /** A location inside the task folder as a task-relative path, the way the run record names files. */
 function taskRelative(location: unknown, workspace: string): unknown {
   const value = record(location);
-  const prefix = `${workspace.replace(/\/+$/, "")}/`;
-  return typeof value.path === "string" && value.path.startsWith(prefix) ? { ...value, path: value.path.slice(prefix.length) } : location;
+  if (typeof value.path !== "string") return location;
+  for (const variant of workspaceVariants(workspace)) {
+    const prefix = `${variant}/`;
+    if (value.path.startsWith(prefix)) return { ...value, path: value.path.slice(prefix.length) };
+  }
+  return location;
 }
 
 /** One ACP `session/update` as a runtime event, or null when it carries nothing to show. */
 export function antigravitySwarmEvent(update: unknown, workspace: string): AcpRuntimeEvent | null {
   const value = record(update);
   const kind = value.sessionUpdate;
+  if (kind === "usage_update") {
+    return acpRuntimeEventFromValidatedSessionUpdate({ method: "session/update", params: { update: value } });
+  }
   if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
     const content = record(value.content);
     if (content.type !== "text" || typeof content.text !== "string") return null;
@@ -139,8 +221,11 @@ export function antigravitySwarmEvent(update: unknown, workspace: string): AcpRu
     const swarmDelegation = name === "swarm" ? swarmDelegationMeta(args, workspace) : null;
     return swarmDelegation ? ({ ...line, paperclipAntigravitySwarm: swarmDelegation } as unknown as AcpRuntimeEvent) : line;
   }
-  if (isAntigravityInternalRead(value)) return null;
-  const title = typeof value.title === "string" ? value.title.split(workspace).join(".") : name || "Tool call";
+  if (isAntigravityInternalToolCall(value)) return null;
+  if (isAntigravityUpdateStepsCall(value)) {
+    return antigravityPlanEventFromUpdateSteps(value) as AcpRuntimeEvent | null;
+  }
+  const title = typeof value.title === "string" ? replaceWorkspace(value.title, workspace, ".") : name || "Tool call";
   const detail = antigravityToolDetail({ ...value, title });
   return {
     // A named call's title is display text (`Run mcp_paperclip_…`); its progress is its subject.
