@@ -645,8 +645,6 @@ class OpenCodeHarnessSession implements HarnessSession {
   readonly #recordedWorkspaceToolParts = new Set<string>();
   /** Known descendant sessions spawned by this session (`childSessionId -> parentSessionId`). */
   readonly #childSessionParents = new Map<string, string>();
-  /** Owning turn id for each known descendant session. */
-  readonly #childSessionTurnIds = new Map<string, string>();
   /** Parent delegation `itemId` (`task` tool part id) and owning turn correlated to each child session. */
   readonly #childSessionParentItemIds = new Map<
     string,
@@ -810,6 +808,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     // against `#activeTurnId` directly, so a frame for the just-finished turn
     // stays blocked even after this new run attaches (see `#emit`).
     this.#terminalTurns.clear();
+    this.#childSessionParentItemIds.clear();
     this.#pendingChildToolParts.clear();
     this.#uncorrelatedActiveTaskPartIds.clear();
     this.#lastDelegationUpdatedFingerprints.clear();
@@ -1980,11 +1979,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       const createdSessionId = text(info.id);
       const parentSessionId = text(info.parentID, text(info.parentId));
       if (createdSessionId && parentSessionId) {
-        this.#registerChildSession(
-          createdSessionId,
-          parentSessionId,
-          this.#activeTurnId,
-        );
+        this.#registerChildSession(createdSessionId, parentSessionId);
       }
       return;
     }
@@ -2131,14 +2126,9 @@ class OpenCodeHarnessSession implements HarnessSession {
         if (type === "message.part.delta") return;
         const part = record(properties.part);
         const childMessageId = text(part.messageID, text(part.messageId));
-        const recordedSessionTurnId = this.#childSessionTurnIds.get(sessionId);
-        const sessionTurnId =
-          recordedSessionTurnId && !this.#terminalTurns.has(recordedSessionTurnId)
-            ? recordedSessionTurnId
-            : turnId;
         const childTurnId =
           (childMessageId ? this.#childMessageTurnIds.get(childMessageId) : undefined) ??
-          sessionTurnId;
+          turnId;
         if (!childTurnId) return;
         if (childMessageId && !this.#childMessageTurnIds.has(childMessageId)) {
           this.#recordChildMessageOwnership(childMessageId, sessionId, childTurnId);
@@ -2193,14 +2183,9 @@ class OpenCodeHarnessSession implements HarnessSession {
       );
       const role = text(info.role);
       if (isChildSession) {
-        const recordedSessionTurnId = this.#childSessionTurnIds.get(sessionId);
-        const sessionTurnId =
-          recordedSessionTurnId && !this.#terminalTurns.has(recordedSessionTurnId)
-            ? recordedSessionTurnId
-            : turnId;
         const childTurnId =
           (messageId ? this.#childMessageTurnIds.get(messageId) : undefined) ??
-          sessionTurnId;
+          turnId;
         if (messageId) {
           this.#recordChildMessageOwnership(messageId, sessionId, childTurnId);
         }
@@ -2352,7 +2337,6 @@ class OpenCodeHarnessSession implements HarnessSession {
   #registerChildSession(
     childSessionId: string,
     parentSessionId: string,
-    turnId: string | null,
   ): void {
     if (
       !childSessionId ||
@@ -2375,16 +2359,12 @@ class OpenCodeHarnessSession implements HarnessSession {
       const oldest = this.#childSessionParents.keys().next().value;
       if (oldest) {
         this.#childSessionParents.delete(oldest);
-        this.#childSessionTurnIds.delete(oldest);
         this.#childSessionParentItemIds.delete(oldest);
         this.#pendingChildToolParts.delete(oldest);
       }
     }
     if (!this.#childSessionParents.has(childSessionId)) {
       this.#childSessionParents.set(childSessionId, parentSessionId);
-    }
-    if (turnId && !this.#childSessionTurnIds.has(childSessionId)) {
-      this.#childSessionTurnIds.set(childSessionId, turnId);
     }
   }
 
@@ -2427,16 +2407,11 @@ class OpenCodeHarnessSession implements HarnessSession {
     turnId: string,
   ): void {
     if (!this.#childSessionParents.has(childSessionId)) {
-      this.#registerChildSession(
-        childSessionId,
-        this.#providerSessionId,
-        turnId,
-      );
+      this.#registerChildSession(childSessionId, this.#providerSessionId);
     }
-    // Always rebind session ownership to the claiming turn so a resumed child
-    // session emits its new tools and usage on the active turn, while
-    // `#childMessageTurnIds` keeps already-seen messages tied to their original turn.
-    this.#childSessionTurnIds.set(childSessionId, turnId);
+    // Always rebind session correlation to the claiming turn so a resumed child
+    // session emits its new tools on the active turn, while `#childMessageTurnIds`
+    // keeps already-seen messages tied to their original turn.
     this.#childSessionParentItemIds.set(childSessionId, {
       parentItemId,
       turnId,
@@ -2515,7 +2490,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     ) {
       const nestedChildSessionId = this.#extractChildSessionIdFromTaskPart(part);
       if (nestedChildSessionId) {
-        this.#registerChildSession(nestedChildSessionId, childSessionId, turnId);
+        this.#registerChildSession(nestedChildSessionId, childSessionId);
       }
       return;
     }

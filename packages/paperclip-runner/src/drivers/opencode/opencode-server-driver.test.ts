@@ -5152,27 +5152,12 @@ describe("OpenCodeServerDriver", () => {
       const turn1Events = await turn1EventsPromise;
       expect(turn1Events.at(-1)?.eventType).toBe("turn.completed");
 
-      // Turn 2: parent resumes the SAME child session under a new task part.
+      // Turn 2 (after attachRun): parent resumes the SAME child session under a new task part,
+      // and child usage + tool arrive BEFORE prt_task_t2 carries metadata.sessionId.
+      session.attachRun({ runId: "child-resume-run-2" });
       const turn2EventsPromise = collectTurnEvents(session.events());
       const turn2 = await session.startTurn({ message: { role: "user", text: "second turn" } });
       send({ type: "message.updated", properties: { info: { id: "msg_parent_t2", role: "assistant", sessionID: parentSessionId } } });
-      send({
-        type: "message.part.updated",
-        properties: {
-          part: {
-            id: "prt_task_t2",
-            messageID: "msg_parent_t2",
-            sessionID: parentSessionId,
-            type: "tool",
-            tool: "task",
-            state: {
-              status: "running",
-              input: { description: "Resumed delegation", subagent_type: "explore" },
-              metadata: { sessionId: childSessionId },
-            },
-          },
-        },
-      });
       // A late straggling frame from Turn 1's child message must stay tied to Turn 1 and be dropped.
       send({
         type: "message.part.updated",
@@ -5187,7 +5172,7 @@ describe("OpenCodeServerDriver", () => {
           },
         },
       });
-      // New child message on Turn 2 must emit tools and usage under Turn 2 and prt_task_t2.
+      // New child message and tool on Turn 2 arrive BEFORE parent task metadata.sessionId.
       send({
         type: "message.updated",
         properties: {
@@ -5212,6 +5197,23 @@ describe("OpenCodeServerDriver", () => {
             type: "tool",
             tool: "grep",
             state: { status: "completed", output: "matched" },
+          },
+        },
+      });
+      send({
+        type: "message.part.updated",
+        properties: {
+          part: {
+            id: "prt_task_t2",
+            messageID: "msg_parent_t2",
+            sessionID: parentSessionId,
+            type: "tool",
+            tool: "task",
+            state: {
+              status: "running",
+              input: { description: "Resumed delegation", subagent_type: "explore" },
+              metadata: { sessionId: childSessionId },
+            },
           },
         },
       });
