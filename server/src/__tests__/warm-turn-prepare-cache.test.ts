@@ -10,6 +10,7 @@ import {
   agentInstructionRevisions,
   agents,
   companyMemberships,
+  companySecretProviderConfigs,
   companySecrets,
   companySkills,
   environments,
@@ -23,7 +24,12 @@ import * as aiConnectionRuntime from "../services/ai-connection-runtime.js";
 import * as connectorRuntime from "../services/connector-runtime.js";
 import * as gitCredentials from "../services/git-credentials.js";
 import * as assignedMcpTools from "../services/native-runtime/assigned-mcp-tools.js";
-import { WarmTurnPrepareCache, readWarmTurnPrepareRevisionFingerprintDetailed } from "../services/heartbeat/warm-turn-prepare-cache.js";
+import {
+  WarmTurnPrepareCache,
+  cloneRuntimeConfigWithPreparedSkills,
+  readWarmTurnPrepareRevisionFingerprintDetailed,
+} from "../services/heartbeat/warm-turn-prepare-cache.js";
+import { preparedSkillBundle, preparedSkillSource } from "../services/native-runtime/skill-asset-cache.js";
 import * as agentObservability from "../services/agent-observability.js";
 import { secretService } from "../services/secrets.js";
 import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
@@ -827,5 +833,91 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     } finally {
       aiSpy.mockRestore();
     }
+  });
+
+  it("invalidates WarmTurnPrepareCache when a company secret provider vault config is disabled", async () => {
+    const f = await seedFixture();
+    const cache = new WarmTurnPrepareCache();
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
+    const githubSpy = vi.spyOn(gitCredentials, "resolveManagedGitHubIdentitySelection");
+    const routineId = randomUUID();
+    const providerConfigId = randomUUID();
+
+    await db.insert(companySecretProviderConfigs).values({
+      id: providerConfigId,
+      companyId: f.companyId,
+      provider: "aws_secrets_manager",
+      displayName: "Primary Vault",
+      status: "ready",
+      isDefault: true,
+      config: { region: "us-east-1" },
+    });
+
+    const routineEnvContext = {
+      routineId,
+      env: { ROUTINE_MODE: { type: "plain" as const, value: "v1" } },
+      responsibleUserId: f.userId,
+    };
+
+    const turn1 = await runPrepare(f, cache, { routineEnvContext });
+    expect(turn1.prepared.prepared).toBe(true);
+    connectorSpy.mockClear();
+    githubSpy.mockClear();
+
+    const turn2 = await runPrepare(f, cache, { routineEnvContext });
+    expect(turn2.prepared.prepared).toBe(true);
+    expect(connectorSpy).not.toHaveBeenCalled();
+    expect(githubSpy).not.toHaveBeenCalled();
+
+    const beforeFp = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+      companyId: f.companyId,
+      agentId: f.agentId,
+      issueId: f.issueId,
+    });
+
+    await db
+      .update(companySecretProviderConfigs)
+      .set({ status: "disabled", disabledAt: new Date(), updatedAt: new Date() })
+      .where(eq(companySecretProviderConfigs.id, providerConfigId));
+
+    const afterFp = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+      companyId: f.companyId,
+      agentId: f.agentId,
+      issueId: f.issueId,
+    });
+    expect(beforeFp.ok && afterFp.ok).toBe(true);
+    if (beforeFp.ok && afterFp.ok) {
+      expect(afterFp.fingerprint.secretsRev).not.toBe(beforeFp.fingerprint.secretsRev);
+    }
+
+    const turn3 = await runPrepare(f, cache, { routineEnvContext });
+    expect(turn3.prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    expect(githubSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves preparedSkill symbol metadata when cloning cached runtimeConfig", () => {
+    const bundle = {
+      kind: "skill" as const,
+      key: "demo/skill",
+      rootPath: "/tmp/prepared-skill-demo",
+      digest: "sha256:abc",
+      manifestDigest: "sha256:def",
+    } as never;
+    const runtimeConfig: Record<string, unknown> = {
+      paperclipRuntimeSkills: [
+        {
+          key: "demo/skill",
+          runtimeName: "demo-skill",
+          ...preparedSkillSource(bundle),
+        },
+      ],
+    };
+
+    const cloned = cloneRuntimeConfigWithPreparedSkills(runtimeConfig);
+    expect(cloned).toEqual(runtimeConfig);
+    const clonedSkills = cloned.paperclipRuntimeSkills as Array<{ source: string }>;
+    expect(preparedSkillBundle(clonedSkills[0])).toEqual(bundle);
+    expect(preparedSkillBundle(clonedSkills[0])).not.toBe(bundle);
   });
 });

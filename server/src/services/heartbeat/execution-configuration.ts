@@ -56,6 +56,7 @@ import {
 import { buildExecutionWorkspaceConfigSnapshot, stripWorkspaceRuntimeFromExecutionRunConfig } from "./workspaces.js";
 import type { HeartbeatWorkspacePreparationInput } from "./workspace-preparation.js";
 import {
+  cloneRuntimeConfigWithPreparedSkills,
   computeWarmTurnPrepareInputDigest,
   defaultWarmTurnPrepareCache,
   diffFingerprints,
@@ -941,7 +942,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       const fp = afterFp;
       let cachedRuntimeConfig = runtimeConfig;
       if (managedAiRuntime) {
-        const sanitizedRuntimeConfig = structuredClone(runtimeConfig);
+        const sanitizedRuntimeConfig = cloneRuntimeConfigWithPreparedSkills(runtimeConfig);
         for (const key of Object.keys(managedAiRuntime.config)) {
           if (key === "paperclipSkillSync") continue;
           if (Object.prototype.hasOwnProperty.call(preAiResolvedConfig, key)) {

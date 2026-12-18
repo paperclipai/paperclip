@@ -1,4 +1,8 @@
-import { preparedSkillAvailable } from "../native-runtime/skill-asset-cache.js";
+import {
+  preparedSkillAvailable,
+  preparedSkillBundle,
+  preparedSkillSource,
+} from "../native-runtime/skill-asset-cache.js";
 import { createHash } from "node:crypto";
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -347,7 +351,7 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
           WHEN ${priorCompanySecretsWm}::text IS NOT NULL AND (SELECT wm FROM company_secrets_wm) = ${priorCompanySecretsWm}::text
             THEN ${priorCompanySecretsDigest}::text
           ELSE (SELECT ${heavy.companySecretsDigestExpr} FROM company_secrets WHERE ${heavy.companySecretsWhere})
-        END || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM user_secret_definitions WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM company_secret_bindings WHERE company_id = ${params.companyId}::uuid AND ${bindingAppliesToAgent}) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM user_secret_declarations WHERE company_id = ${params.companyId}::uuid) AS secrets_rev,
+        END || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM user_secret_definitions WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM company_secret_bindings WHERE company_id = ${params.companyId}::uuid AND ${bindingAppliesToAgent}) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM user_secret_declarations WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(id::text || ':' || provider || ':' || status || ':' || is_default::text || ':' || coalesce(disabled_at::text, '') || ':' || coalesce(config::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM company_secret_provider_configs WHERE company_id = ${params.companyId}::uuid) AS secrets_rev,
         (SELECT wm FROM tool_connections_wm) AS tool_connections_wm,
         CASE
           WHEN ${priorToolConnectionsWm}::text IS NOT NULL AND (SELECT wm FROM tool_connections_wm) = ${priorToolConnectionsWm}::text
@@ -449,6 +453,25 @@ export async function readWarmTurnPrepareRevisionFingerprint(
   return result.ok ? { fingerprint: result.fingerprint, wakeCommentSkillMentions: result.wakeCommentSkillMentions } : null;
 }
 
+export function cloneRuntimeConfigWithPreparedSkills(
+  runtimeConfig: Record<string, unknown>,
+): Record<string, unknown> {
+  const cloned = structuredClone(runtimeConfig);
+  const sourceSkills = runtimeConfig.paperclipRuntimeSkills;
+  const clonedSkills = cloned.paperclipRuntimeSkills;
+  if (Array.isArray(sourceSkills) && Array.isArray(clonedSkills) && sourceSkills.length === clonedSkills.length) {
+    cloned.paperclipRuntimeSkills = clonedSkills.map((entry, index) => {
+      const sourceEntry = sourceSkills[index];
+      if (!entry || typeof entry !== "object" || !sourceEntry || typeof sourceEntry !== "object") {
+        return entry;
+      }
+      const bundle = preparedSkillBundle(sourceEntry as { source: string });
+      return bundle ? { ...entry, ...preparedSkillSource(structuredClone(bundle)) } : entry;
+    });
+  }
+  return cloned;
+}
+
 export function cloneWarmTurnExecutionConfigurationSnapshot(
   snapshot: WarmTurnExecutionConfigurationSnapshot,
 ): WarmTurnExecutionConfigurationSnapshot {
@@ -463,7 +486,7 @@ export function cloneWarmTurnExecutionConfigurationSnapshot(
     secretKeys: [...snapshot.secretKeys],
     secretManifest: structuredClone(snapshot.secretManifest),
     runtimeSkillEntries: snapshot.runtimeSkillEntries.map(entry => ({ ...entry })),
-    runtimeConfig: structuredClone(snapshot.runtimeConfig),
+    runtimeConfig: cloneRuntimeConfigWithPreparedSkills(snapshot.runtimeConfig),
     agentIdentity: snapshot.agentIdentity ? { ...snapshot.agentIdentity } : undefined,
     observabilityCache: snapshot.observabilityCache.mode === "disabled"
       ? {
