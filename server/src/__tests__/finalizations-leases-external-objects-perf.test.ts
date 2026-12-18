@@ -607,4 +607,81 @@ describe("finalizations, leases, and external_objects scan storm regressions", (
     expect(objQuery!.query).not.toContain('"data"');
     expect(objQuery!.query).not.toContain('"refresh_token"');
   });
+
+  it("externalObjectService.registerRefreshWork preserves retry floor across persistRefresh reload notifications", async () => {
+    const slowObjId = randomUUID();
+    await db.insert(externalObjects).values({
+      id: slowObjId,
+      companyId,
+      providerKey: "slow_test",
+      objectType: "ticket",
+      externalId: "slow/1",
+      displayKey: "SLOW-1",
+      displayTitle: "Slow TTL",
+      statusCategory: "open",
+      statusTone: "info",
+      liveness: "unknown",
+      isTerminal: false,
+      data: {},
+      nextRefreshAt: new Date(Date.now() - 10_000),
+    });
+    await db.insert(externalObjectMentions).values({
+      companyId,
+      sourceIssueId: issueId,
+      sourceKind: "description",
+      matchedTextRedacted: "https://slow.example/1",
+      sanitizedDisplayUrl: "https://slow.example/1",
+      canonicalIdentityHash: "s".repeat(64),
+      canonicalIdentity: { providerKey: "slow_test", objectType: "ticket", externalId: "slow/1" },
+      objectId: slowObjId,
+      providerKey: "slow_test",
+      detectorKey: "slow_test",
+      objectType: "ticket",
+    });
+
+    let resolveCount = 0;
+    const svc = externalObjectService(db, {
+      github: false,
+      resolvers: [
+        {
+          providerKey: "slow_test",
+          objectType: "ticket",
+          resolve: async () => {
+            resolveCount += 1;
+            // Take longer than the 1s TTL so nextRefreshAt (computed from start `now`) is already <= Date.now()
+            await new Promise((r) => setTimeout(r, 1_100));
+            return {
+              ok: true,
+              snapshot: {
+                statusCategory: "open",
+                statusTone: "info",
+                isTerminal: false,
+                ttlSeconds: 1,
+              },
+            };
+          },
+        },
+      ],
+    });
+
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: db,
+      canRun: () => true,
+      onError: (err) => errors.push(err),
+    });
+    try {
+      const worker = svc.registerRefreshWork(coordinator, () => true);
+      await worker.ready;
+      // Let the persistRefresh() settled notification trigger a reload pass.
+      await new Promise((r) => setTimeout(r, 250));
+      expect(errors).toEqual([]);
+      expect(resolveCount).toBe(1);
+      const nextWake = coordinator.nextWakeAt();
+      expect(nextWake).not.toBeNull();
+      expect(nextWake! - Date.now()).toBeGreaterThan(2_000);
+    } finally {
+      await coordinator.stop();
+    }
+  });
 });

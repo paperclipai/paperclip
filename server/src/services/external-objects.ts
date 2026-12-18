@@ -1188,10 +1188,11 @@ export function externalObjectService(
     canRun: () => boolean,
   ) {
     const cursors = new Map<string, string>();
+    const retryFloors = new Map<string, number>();
     const scopeKey = (scope?: RefreshScope) => JSON.stringify(scope ?? null);
     async function load(scope?: RefreshScope) {
       refreshWorkEnabled = await isEnabled();
-      if (!refreshWorkEnabled) { cursors.clear(); return []; }
+      if (!refreshWorkEnabled) { cursors.clear(); retryFloors.clear(); return []; }
       const key = scopeKey(scope);
       const cursor = cursors.get(key);
       const rows = await db.select({ id: externalObjects.id, companyId: externalObjects.companyId,
@@ -1214,9 +1215,20 @@ export function externalObjectService(
       return { rows: entries, complete: rows.length < 250 };
     }
     function deadline(object: Pick<ExternalObjectRecord, "id" | "companyId" | "nextRefreshAt" | "refreshStartedAt" | "providerKey" | "objectType" | "externalId">): RefreshDeadline {
-      return { id: object.id, companyId: object.companyId, providerKey: object.providerKey, objectType: object.objectType, externalId: object.externalId,
-        dueAt: Math.max(object.nextRefreshAt!.getTime(), object.refreshStartedAt
-          ? object.refreshStartedAt.getTime() + DEFAULT_REFRESH_LEASE_SECONDS * 1000 : 0) };
+      const rawDueAt = Math.max(object.nextRefreshAt!.getTime(), object.refreshStartedAt
+        ? object.refreshStartedAt.getTime() + DEFAULT_REFRESH_LEASE_SECONDS * 1000 : 0);
+      const floor = retryFloors.get(object.id);
+      if (floor !== undefined && (floor <= Date.now() || rawDueAt >= floor)) {
+        retryFloors.delete(object.id);
+      }
+      return {
+        id: object.id,
+        companyId: object.companyId,
+        providerKey: object.providerKey,
+        objectType: object.objectType,
+        externalId: object.externalId,
+        dueAt: Math.max(rawDueAt, retryFloors.get(object.id) ?? 0),
+      };
     }
     return registerScopedDeadlineWork<RefreshDeadline, RefreshScope>(coordinator, {
       queue: DELIVERY_QUEUES.externalObjectRefresh,
@@ -1236,7 +1248,8 @@ export function externalObjectService(
         if (signal?.aborted || !canRun()) return entry;
         const current = await load({ companyId: entry.companyId, objectId: entry.id });
         const scheduled = Array.isArray(current) ? current[0] : current.rows[0];
-        if (!scheduled || scheduled.dueAt > Date.now()) return scheduled ?? null;
+        if (!scheduled) { retryFloors.delete(entry.id); return null; }
+        if (scheduled.dueAt > Date.now()) return scheduled;
         const outcome = await refreshObject(entry.id, {
           companyId: entry.companyId,
           scheduled: true,
@@ -1249,12 +1262,21 @@ export function externalObjectService(
             && refreshed.statusKey === "not_found"
             && refreshed.data?.probeVerified !== true))
           && refreshed.nextRefreshAt !== null;
-        if (!stillRefreshable) return null;
+        if (!stillRefreshable) { retryFloors.delete(entry.id); return null; }
         const nextEntry = deadline(refreshed);
         // Guard against a tight spin loop when a refresh could not advance
-        // nextRefreshAt (e.g. superseded/unclaimed race) while minimumPassIntervalMs is 0.
+        // nextRefreshAt past now (e.g. slow resolver outlasting its TTL or an
+        // unclaimed race) while minimumPassIntervalMs is 0. Persist the floor
+        // in retryFloors so the self-notification from persistRefresh() cannot
+        // overwrite the pause during the reload pass.
         const nowMs = Date.now();
-        return nextEntry.dueAt > nowMs ? nextEntry : { ...nextEntry, dueAt: nowMs + 5_000 };
+        if (nextEntry.dueAt > nowMs) {
+          retryFloors.delete(entry.id);
+          return nextEntry;
+        }
+        const floor = nowMs + 5_000;
+        retryFloors.set(entry.id, floor);
+        return { ...nextEntry, dueAt: floor };
       },
     }, canRun);
   }
