@@ -14,6 +14,8 @@ const state = vi.hoisted(() => ({
   listCompactIssues: vi.fn(),
   listAgents: vi.fn(),
   listLiveRuns: vi.fn(),
+  listRoutines: vi.fn(),
+  pluginSlotsLoading: false,
   usePageContentReady: vi.fn(),
 }));
 
@@ -65,7 +67,7 @@ vi.mock("../api/heartbeats", () => ({
 
 vi.mock("../api/routines", () => ({
   routinesApi: {
-    list: vi.fn().mockResolvedValue([]),
+    list: state.listRoutines,
   },
 }));
 
@@ -112,7 +114,7 @@ vi.mock("../hooks/usePageContentReady", () => ({
 vi.mock("@/plugins/slots", () => ({
   PluginSlotMount: () => null,
   PluginSlotOutlet: () => null,
-  usePluginSlots: () => ({ slots: [], isLoading: false, errorMessage: null }),
+  usePluginSlots: () => ({ slots: [], isLoading: state.pluginSlotsLoading, errorMessage: null }),
 }));
 
 vi.mock("../components/SummarySlotCard", () => ({
@@ -186,8 +188,11 @@ describe("ExecutionWorkspaceDetail linkedIssues cache and readiness", () => {
     state.listCompactIssues.mockReset();
     state.listAgents.mockReset();
     state.listLiveRuns.mockReset();
+    state.listRoutines.mockReset();
+    state.pluginSlotsLoading = false;
     state.usePageContentReady.mockReset();
     state.listWorkspaceOperations.mockResolvedValue([]);
+    state.listRoutines.mockResolvedValue([]);
     state.getProject.mockResolvedValue({
       id: "proj-1",
       companyId: "company-1",
@@ -264,5 +269,94 @@ describe("ExecutionWorkspaceDetail linkedIssues cache and readiness", () => {
     });
 
     expect(state.listIssues).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds usePageContentReady until runtime_logs operations settle", async () => {
+    state.getWorkspace.mockResolvedValue(workspaceFixture);
+    state.listIssues.mockResolvedValue([]);
+    const opsRequest = deferred<Array<Record<string, unknown>>>();
+    state.listWorkspaceOperations.mockReturnValue(opsRequest.promise);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/execution-workspaces/ws-1/runtime-logs"]}>
+            <Routes>
+              <Route path="/execution-workspaces/:workspaceId/:tab" element={<ExecutionWorkspaceDetail />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Loading workspace operations");
+    });
+    expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
+
+    await act(async () => {
+      opsRequest.resolve([]);
+      await opsRequest.promise;
+    });
+
+    await vi.waitFor(() => {
+      expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
+    });
+  });
+
+  it("holds usePageContentReady on routines tab until workspace routines settle", async () => {
+    state.getWorkspace.mockResolvedValue(workspaceFixture);
+    state.listIssues.mockResolvedValue([]);
+    const routinesRequest = deferred<Array<Record<string, unknown>>>();
+    state.listRoutines.mockReturnValue(routinesRequest.promise);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/execution-workspaces/ws-1/routines"]}>
+            <Routes>
+              <Route path="/execution-workspaces/:workspaceId/:tab" element={<ExecutionWorkspaceDetail />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(state.listRoutines).toHaveBeenCalledTimes(1);
+    });
+    expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
+
+    await act(async () => {
+      routinesRequest.resolve([]);
+      await routinesRequest.promise;
+    });
+
+    await vi.waitFor(() => {
+      expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
+    });
+  });
+
+  it("holds usePageContentReady on plugin tab while plugin slots are loading", async () => {
+    state.getWorkspace.mockResolvedValue(workspaceFixture);
+    state.listIssues.mockResolvedValue([]);
+    state.pluginSlotsLoading = true;
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/execution-workspaces/ws-1?tab=plugin:demo:panel"]}>
+            <Routes>
+              <Route path="/execution-workspaces/:workspaceId" element={<ExecutionWorkspaceDetail />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Loading workspace plugin");
+    });
+    expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
   });
 });

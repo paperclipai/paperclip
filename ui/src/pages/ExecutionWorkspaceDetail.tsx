@@ -28,13 +28,7 @@ import { SummarySlotCard } from "../components/SummarySlotCard";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { PluginSlotMount, PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
 import { RoutineRunVariablesDialog, type RoutineRunDialogSubmitData } from "../components/RoutineRunVariablesDialog";
-import {
-  buildWorkspaceRuntimeControlSections,
-  buildWorkspaceServiceControlEntries,
-  resolveWorkspaceServiceControlRequests,
-  WorkspaceRuntimeControls,
-  type WorkspaceRuntimeControlRequest,
-} from "../components/WorkspaceRuntimeControls";
+import { buildWorkspaceRuntimeControlSections, buildWorkspaceServiceControlEntries, resolveWorkspaceServiceControlRequests, WorkspaceRuntimeControls, type WorkspaceRuntimeControlRequest } from "../components/WorkspaceRuntimeControls";
 import { WorkspaceServiceControlBar } from "../components/WorkspaceServiceControlBar";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
@@ -651,6 +645,7 @@ function ExecutionWorkspaceRoutinesList({
   // during a transient refetch failure,and a no-data failure shows readable
   // copy with Retry.
   const routinesView = useQueryView(routinesQuery);
+  usePageContentReady(isQueryViewSettled(routinesView.kind));
 
   const { data: agents } = useQuery({
     queryKey: queryKeys.agents.list(workspace.companyId),
@@ -986,10 +981,11 @@ export function ExecutionWorkspaceDetail() {
     },
   });
 
+  const activePluginTab = workspacePluginTabItems.find((item) => item.value === activeTab) ?? null;
   const workspaceReady = isQueryViewSettled(workspaceView.kind) && (workspaceView.kind === "error" || Boolean(workspace && form && initialState));
-  const linkedIssuesReady = isQueryViewSettled(linkedIssuesView.kind);
+  const activeTabReady = activeTab === "issues" ? isQueryViewSettled(linkedIssuesView.kind) : activeTab === "runtime_logs" ? isQueryViewSettled(opsView.kind) : activeTab === "configuration" ? workspaceVisibilityLoaded : isExecutionWorkspacePluginTab(activeTab) ? !workspacePluginDetailSlotsLoading : true;
   const redirectingWorkspaceTab = Boolean(workspaceId && (activeTab === null || (activeTab === "configuration" && workspaceVisibilityLoaded && !workspaceIsolationControlsVisible)));
-  usePageContentReady(workspaceView.kind === "error" ? true : activeTab === "issues" ? workspaceReady && linkedIssuesReady : workspaceReady && (activeTab !== "configuration" || workspaceVisibilityLoaded), null, { enabled: Boolean(workspaceId) && !redirectingWorkspaceTab });
+  usePageContentReady(workspaceView.kind === "error" ? true : workspaceReady && activeTabReady, null, { enabled: Boolean(workspaceId) && !redirectingWorkspaceTab && !(workspaceReady && Boolean(activePluginTab)) });
 
   if (workspaceQuery.isLoading || workspaceView.kind === "reconnecting") {
     return <p className="text-sm text-muted-foreground">Loading workspace…</p>;
@@ -1027,7 +1023,6 @@ export function ExecutionWorkspaceDetail() {
     entityId: workspace.id,
     entityType: "execution_workspace" as const,
   };
-  const activePluginTab = workspacePluginTabItems.find((item) => item.value === activeTab) ?? null;
 
   if (activeTab === "configuration" && !workspaceVisibilityLoaded) return null;
   if (workspaceId && activeTab === "configuration" && !workspaceIsolationControlsVisible) {
