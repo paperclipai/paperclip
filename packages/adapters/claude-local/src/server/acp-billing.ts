@@ -15,6 +15,15 @@ export function resolveManagedApiKeyBilling(
   };
 }
 
+export function hasAnthropicApiAuth(readEnvValue: (key: string) => string): boolean {
+  if (readEnvValue("ANTHROPIC_API_KEY")) return true;
+  if (readEnvValue("ANTHROPIC_AUTH_TOKEN")) return true;
+  return Boolean(
+    readEnvValue("ANTHROPIC_FEDERATION_RULE_ID") &&
+    readEnvValue("ANTHROPIC_ORGANIZATION_ID"),
+  );
+}
+
 export function resolveEnvBillingIdentity(
   readEnvValue: (key: string) => string,
 ): { provider: string; biller: string; billingType: AdapterBillingType } {
@@ -22,7 +31,7 @@ export function resolveEnvBillingIdentity(
   const bedrock = bedrockFlag === "1" || bedrockFlag === "true" || Boolean(readEnvValue("ANTHROPIC_BEDROCK_BASE_URL"));
   const billingType: AdapterBillingType = bedrock
     ? "metered_api"
-    : readEnvValue("ANTHROPIC_API_KEY")
+    : hasAnthropicApiAuth(readEnvValue)
     ? "api"
     : "subscription";
   return {
