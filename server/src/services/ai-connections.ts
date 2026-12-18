@@ -266,11 +266,16 @@ export function aiConnectionService(db: Db) {
     }
     // Authorization above runs on every call; only the provider check is shared.
     return aiConnectionUsageCache.observe(await usageCacheKey(companyId, row.grant), async (signal) => {
-      const value = await credential(row);
+      const { value, secret } = await versionedCredential(row);
       // The credential wait may outlast the check's deadline; never probe after it.
       signal.throwIfAborted();
       const { usage, retryAfterMs } = await probeAiConnectionUsageDetailed(metadata, value, { signal });
-      return { usage: { ...identity, ...usage }, retryAfterMs };
+      // The credential may have rotated after the key was read; store the result
+      // (and any backoff) under the version that was actually checked.
+      const key = secret ? aiConnectionUsageCacheKey({
+        companyId, grantId: row.grant.id, secretId: secret.id, secretVersion: secret.version, grantUpdatedAt: row.grant.updatedAt,
+      }) : undefined;
+      return { usage: { ...identity, ...usage }, retryAfterMs, key };
     });
   }
   async function accountIdentity(companyId: string, userId: string, connectionId: string, grantId?: string,
@@ -613,13 +618,17 @@ export function aiConnectionService(db: Db) {
     return { ...row, provider };
   }
   async function credential(row: Pick<Awaited<ReturnType<typeof select>>, "connection" | "grant">, retry = 0, audit?: { responsibleUserId: string | null; actorType: "user" | "agent" | "system"; actorId: string; issueId?: string | null; heartbeatRunId?: string | null }): Promise<string> {
+    return (await versionedCredential(row, retry, audit)).value;
+  }
+  /** The credential plus the secret version it was read at, when it came from a secret. */
+  async function versionedCredential(row: Pick<Awaited<ReturnType<typeof select>>, "connection" | "grant">, retry = 0, audit?: { responsibleUserId: string | null; actorType: "user" | "agent" | "system"; actorId: string; issueId?: string | null; heartbeatRunId?: string | null }): Promise<{ value: string; secret: { id: string; version: number } | null }> {
     const metadata = aiConnectionMetadataSchema.parse(row.connection.config.ai);
     if (metadata.routing?.kind === "plugin") {
       throw unprocessable("Plugin-managed AI connections obtain runtime credentials through their plugin.", {
         code: "incompatible_connection",
       });
     }
-    if (metadata.routing?.auth === "none") return "";
+    if (metadata.routing?.auth === "none") return { value: "", secret: null };
     const ref = row.grant.credentialSecretRefs.find(
       (r) => r.configPath === "ai.credential",
     );
@@ -682,9 +691,9 @@ export function aiConnectionService(db: Db) {
     if (!latest || latest.status !== "active") throw unprocessable("Reconnect this AI account");
     if (latest.latestVersion !== secret.latestVersion) {
       if (retry >= 2) throw unprocessable("AI credentials are changing. Retry this execution.", { code: "ai_connection_busy" });
-      return credential(row, retry + 1, audit);
+      return versionedCredential(row, retry + 1, audit);
     }
-    return value;
+    return { value, secret: { id: secret.id, version: secret.latestVersion } };
   }
   async function save(
     companyId: string,
