@@ -483,15 +483,14 @@ export function activityService(db: Db) {
       .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)));
   type ProjectedRunRow = Awaited<ReturnType<typeof sampleProjectedRunSelect>>[number];
 
-  function queryEnvironmentLeasesForRuns(companyId: string, runIds: string[]) {
-    return db.select({
+  async function queryEnvironmentLeasesForRuns(companyId: string, runIds: string[]) {
+    return await db.select({
       lease: environmentLeases,
       environment: { id: environments.id, name: environments.name, driver: environments.driver },
     }).from(environmentLeases)
       .innerJoin(environments, eq(environmentLeases.environmentId, environments.id))
       .where(and(eq(environmentLeases.companyId, companyId), inUuidArray(environmentLeases.heartbeatRunId, runIds)))
-      .orderBy(desc(environmentLeases.lastUsedAt), desc(environmentLeases.createdAt), desc(environmentLeases.id))
-      .then((rows) => rows);
+      .orderBy(desc(environmentLeases.lastUsedAt), desc(environmentLeases.createdAt), desc(environmentLeases.id));
   }
 
   type PrecomputedLeaseRows = ReturnType<typeof queryEnvironmentLeasesForRuns>;
@@ -863,26 +862,17 @@ export function activityService(db: Db) {
         ? queryEnvironmentLeasesForRuns(companyId, uniqueSelectedRunIds)
         : undefined;
       if (precomputedLeaseRows) void precomputedLeaseRows.catch(() => {});
-      let runs: ProjectedRunRow[];
-      try {
-        runs = await db
-          .select({
-            runId: heartbeatRuns.id,
-            ...runProjectionRestColumns(viewerUserId),
-          })
-          .from(heartbeatRuns)
-          .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
-          .innerJoin(matchedRunsSubquery, sql`${heartbeatRuns.id} = matched_runs.run_id`)
-          .where(eq(heartbeatRuns.companyId, companyId))
-          .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
-      } catch (err) {
-        await Promise.allSettled([localExecutionProjections, precomputedLeaseRows].filter(Boolean));
-        throw err;
-      }
-      if (runs.length === 0) {
-        await Promise.allSettled([localExecutionProjections, precomputedLeaseRows].filter(Boolean));
-        return [];
-      }
+      const runs = await db
+        .select({
+          runId: heartbeatRuns.id,
+          ...runProjectionRestColumns(viewerUserId),
+        })
+        .from(heartbeatRuns)
+        .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
+        .innerJoin(matchedRunsSubquery, sql`${heartbeatRuns.id} = matched_runs.run_id`)
+        .where(eq(heartbeatRuns.companyId, companyId))
+        .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
+      if (runs.length === 0) return [];
       const enriched = await enrichRunsForIssues(
         companyId,
         new Map([[issueId, runs]]),

@@ -149,12 +149,48 @@ describe("runsForIssue selectedRunIds eager overlap and rejection safety", () =>
     );
 
     expect(isPrimaryStarted()).toBe(true);
+    await Promise.resolve();
     expect(isLeaseStarted()).toBe(true);
+
+    primary.resolve([]);
+    expect(await pending).toEqual([]);
 
     lease.resolve([]);
     projection.resolve(new Map<string, never>());
-    primary.resolve([]);
-    expect(await pending).toEqual([]);
+  });
+
+  it("rethrows primary heartbeat_runs errors immediately without waiting on pending projection or lease reads", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const primary = deferred<unknown[]>();
+      const lease = deferred<unknown[]>();
+      const projection = deferred<Map<string, never>>();
+      vi.spyOn(executionProjectionModule, "executionProjectionsForRuns").mockReturnValue(projection.promise);
+      const { db } = makeOverlapMockDb(primary, lease);
+
+      const pending = activityService(db).runsForIssue(
+        COMPANY_ID,
+        ISSUE_ID_A,
+        null,
+        undefined,
+        [RUN_ID_1],
+        { skipLivenessBackfill: true },
+      );
+
+      primary.reject(new Error("primary boom"));
+      await expect(pending).rejects.toThrow("primary boom");
+
+      projection.reject(new Error("late projection boom"));
+      lease.reject(new Error("late lease boom"));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 
   it("handles projection and lease rejections while primary read is still pending without unhandledRejection", async () => {
