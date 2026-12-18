@@ -902,6 +902,99 @@ describe("issue execution policy routes", () => {
     expect(mockIssueService.update).not.toHaveBeenCalled();
   });
 
+  it("returns the task to its executor without cancelling the agent reviewer's run that requests changes", async () => {
+    const reviewerRun = {
+      id: "55555555-5555-4555-8555-555555555555",
+      companyId: "company-1",
+      agentId: "33333333-3333-4333-8333-333333333333",
+      runtimeMode: "legacy",
+      status: "running",
+      contextSnapshot: { issueId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" },
+    };
+    const executorAgentId = "44444444-4444-4444-8444-444444444444";
+    const stageId = "11111111-1111-4111-8111-111111111111";
+    const issue = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      companyId: "company-1",
+      status: "in_review",
+      assigneeAgentId: reviewerRun.agentId,
+      assigneeUserId: null,
+      createdByUserId: "local-board",
+      identifier: "PAP-1005",
+      title: "Execution participant",
+      executionRunId: reviewerRun.id,
+      executionPolicy: normalizeIssueExecutionPolicy({
+        stages: [{
+          id: stageId,
+          type: "review",
+          participants: [{ type: "agent", agentId: reviewerRun.agentId }],
+        }],
+      }),
+      executionState: {
+        status: "pending",
+        currentStageId: stageId,
+        currentStageAttemptId: "77777777-7777-4777-8777-777777777777",
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: reviewerRun.agentId, userId: null },
+        returnAssignee: { type: "agent", agentId: executorAgentId, userId: null },
+        reviewRequest: null,
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    };
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...issue,
+      ...patch,
+      updatedAt: new Date(),
+    }));
+    mockIssueService.addComment.mockResolvedValue({
+      id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      companyId: "company-1",
+      issueId: issue.id,
+      authorAgentId: reviewerRun.agentId,
+      authorUserId: null,
+      body: "Fix the failing case first",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    mockHeartbeatService.getRun.mockResolvedValue(reviewerRun as never);
+    mockHeartbeatService.cancelRun.mockRejectedValue(new Error("Execution is still stopping; termination has not been verified."));
+
+    const res = await request(await createApp({
+      type: "agent",
+      agentId: reviewerRun.agentId,
+      companyId: "company-1",
+      runId: reviewerRun.id,
+      source: "agent_jwt",
+    }))
+      .patch(`/api/issues/${issue.id}`)
+      .send({ status: "in_progress", comment: "Fix the failing case first" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+    expect(mockIssueService.update).toHaveBeenCalledWith(
+      issue.id,
+      expect.objectContaining({
+        status: "in_progress",
+        assigneeAgentId: executorAgentId,
+        actorRunId: reviewerRun.id,
+        actorRunStopId: null,
+        executionState: expect.objectContaining({ lastDecisionOutcome: "changes_requested" }),
+      }),
+      expect.anything(),
+    );
+    expect(mockRecordAgentSelfHandoff).toHaveBeenCalledWith(expect.anything(), {
+      companyId: "company-1",
+      runId: reviewerRun.id,
+      agentId: reviewerRun.agentId,
+      issueId: issue.id,
+      assigneeAgentId: executorAgentId,
+    });
+  });
+
   it("allows an agent-authored in_review transition with a scheduled monitor", async () => {
     const issue = {
       id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
