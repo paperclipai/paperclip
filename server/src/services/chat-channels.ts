@@ -62,7 +62,8 @@ import { sameTeamsThreadIdentity, durableExternalThreadIdentity, canonicalProvid
 import { createChatInboundAuthority } from "./chat-channels/inbound/authorization.js";
 import { createTeamsRoutes } from "./chat-channels/microsoft-teams/routes.js";
 import type { LiveInboundMessage } from "./chat-channels/runtime-types.js";
-import { DELIVERY_PROCESSING_STALE_MS, normalizedDeliveryThreadId, normalizedLifecycleEffect, deliveryReady, pendingInboundWakeupCondition, lifecycleRuntimeFence, normalizedLifecycleWithRuntimeFence } from "./chat-channels/inbound/delivery-ledger.js";
+import { DELIVERY_PROCESSING_STALE_MS, normalizedDeliveryThreadId, normalizedLifecycleEffect, deliveryReady, pendingInboundWakeupCondition, openGlobalDeliveryIds, lifecycleRuntimeFence, normalizedLifecycleWithRuntimeFence } from "./chat-channels/inbound/delivery-ledger.js";
+import { chatConversationColumnsWithoutGuidance } from "./chat-channels/conversation-columns.js";
 import { createChatMessageLifecycle } from "./chat-channels/inbound/lifecycle.js";
 import { createChatConversationDeliveryQueue } from "./chat-channels/inbound/conversation-queue.js";
 
@@ -1824,7 +1825,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         }
         const rebound = await db
           .select({
-            conversation: chatConversations,
+            conversation: chatConversationColumnsWithoutGuidance,
             issueId: chatConversations.issueId,
             resourceId: chatConversations.resourceId,
             assigneeAgentId: issues.assigneeAgentId,
@@ -2449,7 +2450,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             })
             .onConflictDoNothing();
           conversation = await taskTx
-            .select()
+            .select(chatConversationColumnsWithoutGuidance)
             .from(chatConversations)
             .where(
               and(
@@ -3434,19 +3435,25 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     });
     let ordinaryFailed = false;
     let ordinaryError: unknown = null;
-    let rows: DeliveryRow[] = [];
+    let rows: Array<Pick<DeliveryRow, "id" | "endpointId" | "normalizedEvent">> = [];
     try {
       const now = new Date();
       const staleBefore = new Date(
         now.getTime() - DELIVERY_PROCESSING_STALE_MS,
       );
       rows = await db
-        .select()
+        .select({
+          id: chatDeliveries.id,
+          endpointId: chatDeliveries.endpointId,
+          normalizedEvent: sql<DeliveryRow["normalizedEvent"]>`jsonb_build_object(
+            'conversation', ${chatDeliveries.normalizedEvent}->'conversation',
+            'lifecycle', ${chatDeliveries.normalizedEvent}->'lifecycle')`,
+        })
         .from(chatDeliveries)
         .where(
           and(
+            onlyDeliveryId ? eq(chatDeliveries.id, onlyDeliveryId) : inArray(chatDeliveries.id, openGlobalDeliveryIds()),
             sql`not exists (select 1 from chat_endpoints e where e.id = ${chatDeliveries.endpointId} and e.provider = 'agentmail')`,
-            onlyDeliveryId ? eq(chatDeliveries.id, onlyDeliveryId) : undefined,
             notInArray(chatDeliveries.eventKind, [
               "reaction_added",
               "reaction_removed",

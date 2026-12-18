@@ -577,6 +577,18 @@ export const chatPublications = pgTable(
       name: "chat_publications_company_comment_fk",
     }),
     index("chat_publications_work_idx").on(table.state, table.nextAttemptAt),
+    index("chat_publications_company_conversation_created_idx")
+      .on(table.companyId, table.conversationId, table.createdAt)
+      .concurrently(),
+    index("chat_publications_company_conversation_open_idx")
+      .on(table.companyId, table.conversationId, table.createdAt)
+      .where(
+        sql`${table.state} IN ('pending', 'streaming', 'retry', 'delivery_unknown', 'failed', 'awaiting_consent')`,
+      )
+      .concurrently(),
+    index("chat_publications_company_issue_created_idx")
+      .on(table.companyId, table.issueId, table.createdAt)
+      .concurrently(),
     index("chat_publications_comment_destination_idx").on(table.companyId, table.commentId, table.endpointId, table.conversationId)
       .where(sql`${table.commentId} is not null`),
     uniqueIndex("chat_publications_idempotency_uq").on(
@@ -660,6 +672,13 @@ export const chatMessageLinks = pgTable(
     index("chat_message_links_delivery_idx")
       .on(table.deliveryId)
       .where(sql`${table.deliveryId} is not null`)
+      .concurrently(),
+    index("chat_message_links_company_conversation_direction_idx")
+      .on(table.companyId, table.conversationId, table.direction, table.commentId)
+      .concurrently(),
+    index("chat_message_links_company_publication_idx")
+      .on(table.companyId, table.publicationId)
+      .where(sql`${table.publicationId} is not null`)
       .concurrently(),
     foreignKey({
       columns: [table.companyId, table.conversationId],

@@ -1,0 +1,5 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "chat_message_links_company_conversation_direction_idx" ON "chat_message_links" USING btree ("company_id","conversation_id","direction","comment_id");--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "chat_message_links_company_publication_idx" ON "chat_message_links" USING btree ("company_id","publication_id") WHERE "chat_message_links"."publication_id" is not null;--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "chat_publications_company_conversation_created_idx" ON "chat_publications" USING btree ("company_id","conversation_id","created_at");--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "chat_publications_company_conversation_open_idx" ON "chat_publications" USING btree ("company_id","conversation_id","created_at") WHERE "chat_publications"."state" IN ('pending', 'streaming', 'retry', 'delivery_unknown', 'failed', 'awaiting_consent');--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "chat_publications_company_issue_created_idx" ON "chat_publications" USING btree ("company_id","issue_id","created_at");
