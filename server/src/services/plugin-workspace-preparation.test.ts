@@ -124,7 +124,6 @@ describe("invokeWorkspaceProvider poll pacing", () => {
 
     expect(result).toMatchObject({ kind: "prepared" });
     expect(callStarts).toHaveLength(3);
-    // Each slow 1200ms RPC should only wait the small floor (~100ms), not another full 1000ms.
     expect(callStarts[1]! - callStarts[0]!).toBeLessThan(1_500);
     expect(callStarts[2]! - callStarts[1]!).toBeLessThan(1_500);
   });
@@ -181,7 +180,6 @@ describe("invokeWorkspaceProvider poll pacing", () => {
 
     expect(result).toMatchObject({ kind: "prepared" });
     expect(callStarts).toHaveLength(3);
-    // After the 1200ms transport error, backoff must still wait ~1000ms before retrying (>= 2200ms gap).
     expect(callStarts[2]! - callStarts[1]!).toBeGreaterThanOrEqual(2_200);
   });
 
@@ -216,7 +214,6 @@ describe("invokeWorkspaceProvider poll pacing", () => {
 
     expect(result).toMatchObject({ kind: "prepared" });
     expect(callStarts).toHaveLength(3);
-    // The first poll must wait a full 1000ms after the fast second submit, not 100ms.
     expect(callStarts[2]! - callStarts[1]!).toBeGreaterThanOrEqual(1_000);
   });
 });

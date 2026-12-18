@@ -639,7 +639,6 @@ it("materializes multi-file assets concurrently with bounded concurrency, read-o
   expect((await stat(path.join(bundle.rootPath, "SKILL.md"))).mode & 0o777).toBe(0o444);
   expect((await stat(path.join(bundle.rootPath, "sub-1/nested/file-01.txt"))).mode & 0o777).toBe(0o555);
 
-  // Verify staging directory is cleaned up when a write fails.
   const stagingParent = path.join(path.dirname(path.dirname(bundle.rootPath)), ".staging");
   const failSpy = vi.spyOn(fs, "writeFile").mockRejectedValueOnce(new Error("simulated disk failure"));
   await expect(
