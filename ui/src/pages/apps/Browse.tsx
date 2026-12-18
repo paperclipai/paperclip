@@ -1252,7 +1252,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       (Boolean(pluginKey) && !openRow) ||
       (!pluginKey && nothingMatches)
     ));
-  usePageContentReady(!selectedCompanyId || !loading || loadFailed, null, { enabled: Boolean(selectedCompanyId) });
+  usePageContentReady(!selectedCompanyId || (!galleryLoading && (!loading || galleryView.kind === "error")), null, { enabled: Boolean(selectedCompanyId) });
 
   if (!selectedCompanyId) {
     return <div className="p-6 text-sm text-muted-foreground">Select an organization to manage connectors.</div>;

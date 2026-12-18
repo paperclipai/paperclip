@@ -97,7 +97,7 @@ export function PromptInjectionPreventionSettingsSection({ companyId }: { compan
     refetchOnWindowFocus: false,
   });
   const queryView = useQueryView(query);
-  usePageContentReady(isQueryViewSettled(queryView.kind), null, { enabled: Boolean(companyId) });
+  usePageContentReady(isQueryViewSettled(queryView.kind) || (!query.isPending && Boolean(query.error)), null, { enabled: Boolean(companyId) });
   const [adding, setAdding] = useState(false);
   const [newlyConnectedId, setNewlyConnectedId] = useState<string | null>(null);
   const [selectedConnection, setSelectedConnection] = useState<{ companyId: string; value: string | null } | null>(null);

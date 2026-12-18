@@ -16,6 +16,7 @@ import { DecisionQueuePage } from "./DecisionQueuePage";
 const state = vi.hoisted(() => ({
   companyId: "company-1" as string | null,
   queueKey: undefined as string | undefined,
+  connectivity: "online" as "online" | "reconnecting" | "offline",
   api: {
     gallery: vi.fn(),
     applications: vi.fn(),
@@ -80,6 +81,18 @@ vi.mock("@/plugins/slots", () => ({
   usePluginSlots: (...args: unknown[]) => state.pluginSlots(...args),
   PluginSlotMount: () => null,
 }));
+vi.mock("@/lib/connectivity", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/connectivity")>();
+  return {
+    ...actual,
+    useConnectivity: () => ({
+      status: state.connectivity,
+      troubleSince: null,
+      recoveredAt: null,
+      pendingWrites: 0,
+    }),
+  };
+});
 vi.mock("@/hooks/useCloudInstance", () => ({ useCloudInstance: () => null }));
 vi.mock("@/hooks/useChatConnectorsEnabled", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/hooks/useChatConnectorsEnabled")>();
@@ -193,6 +206,7 @@ describe("settings and apps page content readiness", () => {
   beforeEach(() => {
     state.companyId = "company-1";
     state.queueKey = undefined;
+    state.connectivity = "online";
     state.gates.clear();
     for (const mock of [...Object.values(state.api), state.pluginSlots, state.ready]) mock.mockReset();
     state.pluginSlots.mockReturnValue({ slots: [], isLoading: false, errorMessage: null });
@@ -273,6 +287,24 @@ describe("settings and apps page content readiness", () => {
       });
     });
 
+    it("keeps waiting while gallery is loading even if a secondary account query fails", async () => {
+      const gallery = deferred();
+      state.api.gallery.mockReturnValue(gallery.promise);
+      state.api.connections.mockRejectedValue(new ApiError("Connections failed", 500, null));
+      await render(<Browse />, "/APP/apps");
+      await vi.waitFor(() => {
+        expect(container.querySelector('[aria-label="Loading connectors"]')).not.toBeNull();
+        expect(container.textContent).toContain("load every connector");
+        expect(gate()).toEqual({ ready: false, options: { enabled: true } });
+      });
+
+      await act(async () => gallery.resolve({ apps: [slack()] }));
+      await vi.waitFor(() => {
+        expect(container.querySelector('[aria-label="Loading connectors"]')).toBeNull();
+        expect(gate()).toEqual({ ready: true, options: { enabled: true } });
+      });
+    });
+
     it("disables the gate without a company", async () => {
       state.companyId = null;
       await render(<Browse />, "/APP/apps");
@@ -342,6 +374,17 @@ describe("settings and apps page content readiness", () => {
       await render(<CompanyConnections />);
       await vi.waitFor(() => {
         expect(container.textContent).toContain("load decision settings");
+        expect(container.textContent).toContain("Could not load prompt injection settings.");
+        expect(allGatesReady()).toBe(true);
+      });
+    });
+
+    it("settles prompt injection error during degraded connectivity when the error UI renders", async () => {
+      state.connectivity = "reconnecting";
+      state.api.decisionModel.mockResolvedValue({ canManage: false, settings: null, choices: [] });
+      state.api.promptInjection.mockRejectedValue(new ApiError("Temporarily unavailable", 503, null));
+      await render(<CompanyConnections />);
+      await vi.waitFor(() => {
         expect(container.textContent).toContain("Could not load prompt injection settings.");
         expect(allGatesReady()).toBe(true);
       });
