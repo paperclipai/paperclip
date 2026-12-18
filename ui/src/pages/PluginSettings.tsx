@@ -13,24 +13,14 @@ import { queryKeys } from "@/lib/queryKeys";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { ChoosePathButton } from "@/components/PathInstructionsModal";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { PageTabBar } from "@/components/PageTabBar";
-import {
-  JsonSchemaForm,
-  validateJsonSchemaForm,
-  getDefaultValues,
-  type JsonSchemaNode,
-} from "@/components/JsonSchemaForm";
+import { JsonSchemaForm, validateJsonSchemaForm, getDefaultValues, type JsonSchemaNode } from "@/components/JsonSchemaForm";
 import { describeError } from "@/api/errors";
-import { QueryErrorState, QueryPlaceholder, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, QueryPlaceholder, useQueryView } from "@/components/QueryView";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 
 /**
  * PluginSettings page component.
@@ -64,7 +54,7 @@ import { QueryErrorState, QueryPlaceholder, useQueryView } from "@/components/Qu
  * @see doc/plugins/PLUGIN_SPEC.md §19.8 — Plugin Settings UI.
  */
 export function PluginSettings() {
-  const { selectedCompany, selectedCompanyId } = useCompany();
+  const { selectedCompany, selectedCompanyId, loading: companiesLoading } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { companyPrefix, pluginId } = useParams<{ companyPrefix?: string; pluginId: string }>();
   const { hideHostPaths } = useManagedSandboxOnly();
@@ -78,19 +68,23 @@ export function PluginSettings() {
   const plugin = pluginQuery.data;
   const pluginView = useQueryView(pluginQuery);
 
-  const { data: healthData, isLoading: healthLoading } = useQuery({
+  const healthQuery = useQuery({
     queryKey: queryKeys.plugins.health(pluginId!),
     queryFn: () => pluginsApi.health(pluginId!),
     enabled: !!pluginId && plugin?.status === "ready",
     refetchInterval: 30000,
   });
+  const healthData = healthQuery.data;
+  const healthView = useQueryView(healthQuery);
 
-  const { data: dashboardData } = useQuery({
+  const dashboardQuery = useQuery({
     queryKey: queryKeys.plugins.dashboard(pluginId!),
     queryFn: () => pluginsApi.dashboard(pluginId!),
     enabled: !!pluginId,
     refetchInterval: 30000,
   });
+  const dashboardData = dashboardQuery.data;
+  const dashboardView = useQueryView(dashboardQuery);
 
   const { data: recentLogs } = useQuery({
     queryKey: queryKeys.plugins.logs(pluginId!),
@@ -107,11 +101,13 @@ export function PluginSettings() {
     ? queryKeys.plugins.config(pluginId, selectedCompanyId)
     : ["plugins", pluginId ?? "__missing_plugin__", "companies", "__missing_company__", "config"] as const;
 
-  const { data: configData, isLoading: configLoading, isSuccess: configLoaded } = useQuery({
+  const configQuery = useQuery({
     queryKey: configQueryKey,
     queryFn: () => pluginsApi.getConfig(pluginId!, selectedCompanyId!),
     enabled: !!pluginId && !!hasConfigSchema && !!selectedCompanyId,
   });
+  const { data: configData, isSuccess: configLoaded } = configQuery;
+  const configView = useQueryView(configQuery);
 
   const { slots } = usePluginSlots({
     slotTypes: ["settingsPage"],
@@ -125,6 +121,17 @@ export function PluginSettings() {
 
   // If the plugin has a custom settingsPage slot, prefer that over auto-generated form
   const hasCustomSettingsPage = pluginSlots.length > 0;
+  const localFolderDeclarations = plugin?.manifestJson?.localFolders ?? [];
+  const hasLocalFolders = localFolderDeclarations.length > 0 && !hideHostPaths;
+  const pluginSettled = !pluginId || isQueryViewSettled(pluginView.kind);
+  const tabReady =
+    !plugin || pluginView.kind === "error"
+      ? true
+      : activeTab === "status"
+        ? isQueryViewSettled(dashboardView.kind) && (plugin.status !== "ready" || isQueryViewSettled(healthView.kind))
+        : (Boolean(selectedCompanyId) || !companiesLoading || (!hasLocalFolders && (hasCustomSettingsPage || !hasConfigSchema))) &&
+          (hasCustomSettingsPage || !hasConfigSchema || !selectedCompanyId || isQueryViewSettled(configView.kind));
+  usePageContentReady(pluginSettled && tabReady);
 
   useEffect(() => {
     setBreadcrumbs([
@@ -148,14 +155,7 @@ export function PluginSettings() {
   // shows readable copy with Retry.
   if (pluginView.kind === "error") {
     return (
-      <QueryErrorState
-        size="page"
-        className="p-4"
-        error={pluginQuery.error}
-        action="load this plugin"
-        onRetry={pluginView.retry}
-        retrying={pluginView.isFetching}
-      />
+      <QueryErrorState size="page" className="p-4" error={pluginView.error} action="load this plugin" onRetry={pluginView.retry} retrying={pluginView.isFetching} />
     );
   }
 
@@ -173,13 +173,6 @@ export function PluginSettings() {
   const pluginDescription = plugin.manifestJson.description || "No description provided.";
   const pluginCapabilities = plugin.manifestJson.capabilities ?? [];
   const environmentDrivers = plugin.manifestJson.environmentDrivers ?? [];
-  const localFolderDeclarations = plugin.manifestJson.localFolders ?? [];
-  // A plugin local folder is an absolute path on the execution host. Under the
-  // managed-sandbox-only policy the platform-managed environment owns the
-  // filesystem, so the whole section disappears and the Settings tab falls back
-  // to whatever else the plugin declares. The section also stays hidden until
-  // the policy is known.
-  const hasLocalFolders = localFolderDeclarations.length > 0 && !hideHostPaths;
   const environmentDriverNames = environmentDrivers
     .map((driver) => driver.displayName?.trim() || driver.driverKey)
     .filter((name, index, values) => values.indexOf(name) === index);
@@ -275,14 +268,16 @@ export function PluginSettings() {
                     />
                   ))}
                 </div>
-              ) : hasConfigSchema ? (
+              ) : hasConfigSchema ? configView.kind === "error" ? (
+                <QueryErrorState size="panel" error={configView.error} action="load plugin configuration" onRetry={configView.retry} retrying={configView.isFetching} />
+              ) : (
                 <PluginConfigForm
                   pluginId={pluginId!}
                   companyId={selectedCompanyId}
                   schema={configSchema!}
                   initialValues={configData?.configJson}
                   needsInitialSave={configLoaded && configData === null}
-                  isLoading={configLoading}
+                  isLoading={Boolean(selectedCompanyId) && !isQueryViewSettled(configView.kind)}
                   pluginStatus={plugin.status}
                   supportsConfigTest={(plugin as unknown as { supportsConfigTest?: boolean }).supportsConfigTest === true}
                 />
@@ -322,7 +317,9 @@ export function PluginSettings() {
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-6">
-                  {dashboardData ? (
+                  {dashboardView.kind === "error" ? (
+                    <QueryErrorState size="panel" error={dashboardView.error} action="load runtime diagnostics" onRetry={dashboardView.retry} retrying={dashboardView.isFetching} />
+                  ) : dashboardData ? (
                     <>
                       <div>
                         <h3 className="text-sm font-medium mb-3 flex items-center gap-1.5">
@@ -498,8 +495,10 @@ export function PluginSettings() {
                   </CardTitle>
                 </CardHeader>
                 <CardContent>
-                  {healthLoading ? (
+                  {plugin.status === "ready" && !isQueryViewSettled(healthView.kind) ? (
                     <p className="text-sm text-muted-foreground">Checking health...</p>
+                  ) : healthView.kind === "error" ? (
+                    <QueryErrorState size="panel" error={healthView.error} action="check plugin health" onRetry={healthView.retry} retrying={healthView.isFetching} />
                   ) : healthData ? (
                     <div className="space-y-4 text-sm">
                       <div className="flex items-center justify-between">
@@ -623,6 +622,7 @@ function PluginLocalFoldersSettings({ pluginId, companyId, declarations }: Plugi
     enabled: !!companyId,
   });
   const foldersView = useQueryView(foldersQuery);
+  usePageContentReady(isQueryViewSettled(foldersView.kind), null, { enabled: Boolean(companyId) });
 
   // Loaded folder statuses stay on the rows through an outage.
   const statusByKey = new Map((foldersQuery.data?.folders ?? []).map((folder) => [folder.folderKey, folder]));
@@ -642,13 +642,7 @@ function PluginLocalFoldersSettings({ pluginId, companyId, declarations }: Plugi
         <h3 className="text-sm font-medium">Local folders</h3>
       </div>
       {foldersView.kind === "error" ? (
-        <QueryErrorState
-          size="panel"
-          error={foldersQuery.error}
-          action="load local folder settings"
-          onRetry={foldersView.retry}
-          retrying={foldersView.isFetching}
-        />
+        <QueryErrorState size="panel" error={foldersView.error} action="load local folder settings" onRetry={foldersView.retry} retrying={foldersView.isFetching} />
       ) : null}
       {foldersView.kind === "loading" || foldersView.kind === "reconnecting" ? (
         <QueryPlaceholder size="panel" label="Loading local folders" className="py-3" />
