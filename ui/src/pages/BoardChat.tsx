@@ -158,7 +158,8 @@ export function BoardChat() {
   const [statusText, setStatusText] = useState("");
   const [errorText, setErrorText] = useState("");
   const [streamedBoardIssue, setStreamedBoardIssue] = useState<StreamedBoardIssue | null>(null);
-  const issuesDataUpdatedAtRef = useRef(0);
+  const issuesFetchStartSeqRef = useRef(0);
+  const [completedIssuesFetchSeq, setCompletedIssuesFetchSeq] = useState(0);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [optimisticMessage, setOptimisticMessage] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -268,18 +269,22 @@ export function BoardChat() {
   // Find or detect the board operations issue
   const issuesQuery = useQuery({
     queryKey: queryKeys.issues.listIndex(selectedCompanyId!),
-    queryFn: ({ signal }) => issuesApi.listCompact(selectedCompanyId!, { projection: "index" }, { signal }),
+    queryFn: async ({ signal }) => {
+      const seq = ++issuesFetchStartSeqRef.current;
+      const result = await issuesApi.listCompact(selectedCompanyId!, { projection: "index" }, { signal });
+      setCompletedIssuesFetchSeq((prev) => Math.max(prev, seq));
+      return result;
+    },
     enabled: !!selectedCompanyId,
   });
   const issues = issuesQuery.data;
   const issuesView = useQueryView(issuesQuery);
-  issuesDataUpdatedAtRef.current = issuesQuery.dataUpdatedAt;
 
   const matchingBoardIssueId = useMemo(
     () => issues?.find((i) => (i.title === "Conference Room Operations" || i.title === "Board Operations") && i.status !== "done" && i.status !== "cancelled")?.id ?? null,
     [issues],
   );
-  const boardIssueId = resolveActiveBoardIssueId(selectedCompanyId, matchingBoardIssueId, streamedBoardIssue, issuesQuery.dataUpdatedAt);
+  const boardIssueId = resolveActiveBoardIssueId(selectedCompanyId, matchingBoardIssueId, streamedBoardIssue, completedIssuesFetchSeq);
   const commentsQuery = useQuery({
     queryKey: queryKeys.issues.comments(boardIssueId ?? ""),
     queryFn: () => issuesApi.listComments(boardIssueId!),
@@ -567,7 +572,7 @@ export function BoardChat() {
               } else if (event.type === "status" && event.text) {
                 setStatusText(event.text);
               } else if (event.type === "start" && event.issueId) {
-                setStreamedBoardIssue({ companyId: selectedCompanyId, issueId: event.issueId, issuesDataUpdatedAt: issuesDataUpdatedAtRef.current });
+                setStreamedBoardIssue({ companyId: selectedCompanyId, issueId: event.issueId, createdAtFetchStartSeq: issuesFetchStartSeqRef.current });
               } else if (event.type === "error") {
                 setErrorText(
                   event.message ||

@@ -3,20 +3,20 @@ import { isQueryViewSettled, type QueryViewState } from "../components/QueryView
 export interface StreamedBoardIssue {
   companyId: string;
   issueId: string;
-  issuesDataUpdatedAt: number;
+  createdAtFetchStartSeq: number;
 }
 
 export function resolveActiveBoardIssueId(
   selectedCompanyId: string | null,
   matchingBoardIssueId: string | null,
   streamedBoardIssue: StreamedBoardIssue | null,
-  issuesDataUpdatedAt: number,
+  completedFetchStartSeq: number,
 ): string | null {
   if (matchingBoardIssueId) return matchingBoardIssueId;
   if (
     streamedBoardIssue &&
     streamedBoardIssue.companyId === selectedCompanyId &&
-    issuesDataUpdatedAt <= streamedBoardIssue.issuesDataUpdatedAt
+    completedFetchStartSeq <= streamedBoardIssue.createdAtFetchStartSeq
   ) {
     return streamedBoardIssue.issueId;
   }

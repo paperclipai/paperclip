@@ -481,11 +481,12 @@ describe("Search, Approvals, ApprovalDetail, Companies, BoardChat, Responsibilit
     await renderPage(<TooltipProvider><BoardChat /></TooltipProvider>);
     expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
 
-    const streamed = { companyId: "company-1", issueId: "board-streamed", issuesDataUpdatedAt: 1000 };
-    expect(resolveActiveBoardIssueId("company-1", null, streamed, 1000)).toBe("board-streamed");
-    expect(resolveActiveBoardIssueId("company-1", null, streamed, 2000)).toBeNull();
-    expect(resolveActiveBoardIssueId("company-2", null, streamed, 1000)).toBeNull();
-    expect(resolveActiveBoardIssueId("company-1", "board-live", streamed, 1000)).toBe("board-live");
+    const streamed = { companyId: "company-1", issueId: "board-streamed", createdAtFetchStartSeq: 2 };
+    expect(resolveActiveBoardIssueId("company-1", null, streamed, 1)).toBe("board-streamed");
+    expect(resolveActiveBoardIssueId("company-1", null, streamed, 2)).toBe("board-streamed");
+    expect(resolveActiveBoardIssueId("company-1", null, streamed, 3)).toBeNull();
+    expect(resolveActiveBoardIssueId("company-2", null, streamed, 2)).toBeNull();
+    expect(resolveActiveBoardIssueId("company-1", "board-live", streamed, 2)).toBe("board-live");
   });
 
   it("gates Responsibilities without parent/child collisions and renders error UI on viewer or overview failure", async () => {
