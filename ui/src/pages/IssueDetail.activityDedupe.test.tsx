@@ -336,6 +336,9 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
       if (pathname.endsWith("/comments")) {
         return json([]);
       }
+      if (pathname.includes("/documents/")) {
+        return json({ error: "Not found" }, 404);
+      }
       if (pathname.endsWith("/runs") || pathname.endsWith("/live-runs") || pathname.endsWith("/approvals") || pathname.endsWith("/attachments") || pathname.endsWith("/documents") || pathname.endsWith("/interactions") || pathname.endsWith("/work-products")) {
         return json([]);
       }
@@ -397,6 +400,31 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
     expect(ISSUE_ACTIVITY_STALE_TIME_MS).toBe(30_000);
   });
 
+  it("preserves original network fetch timestamp across alias hops past the 30s stale window", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-08-01T12:00:00.000Z"));
+      client.setQueryData(queryKeys.issues.detail(ISSUE_KEY), BASE_ISSUE);
+      client.setQueryData(queryKeys.issues.detail(ISSUE_UUID), BASE_ISSUE);
+
+      const fullActivityRequests = () =>
+        requests.filter((r) => /^GET \/api\/issues\/[^/]+\/activity$/.test(r));
+
+      await client.fetchQuery(getIssueActivityQueryOptions(client, ISSUE_UUID));
+      expect(fullActivityRequests()).toHaveLength(1);
+
+      vi.advanceTimersByTime(20_000);
+      await client.fetchQuery(getIssueActivityQueryOptions(client, ISSUE_KEY));
+      expect(fullActivityRequests()).toHaveLength(1);
+
+      vi.advanceTimersByTime(20_000);
+      await client.fetchQuery(getIssueActivityQueryOptions(client, ISSUE_UUID));
+      expect(fullActivityRequests()).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("fires full activity at most once across panels and caches sub-issue lists until WS invalidation", async () => {
     const renderDetail = () => (
       <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
@@ -411,15 +439,18 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
     });
     await flushUi(12);
 
-    const activityTabButton = Array.from(container.querySelectorAll("button")).find(
+    const activityTabButton = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="tab"]')).find(
       (btn) => btn.textContent?.trim() === "Activity",
     );
-    if (activityTabButton) {
-      await act(async () => {
-        activityTabButton.click();
-      });
-      await flushUi(8);
-    }
+    expect(activityTabButton).toBeTruthy();
+    await act(async () => {
+      activityTabButton!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+      activityTabButton!.click();
+    });
+    await flushUi(8);
+    expect(activityTabButton!.getAttribute("data-state")).toBe("active");
+    expect(container.textContent).toContain("Run ledger");
+    expect(container.textContent).toContain("made You responsible for the task");
 
     const fullActivityRequests = () =>
       requests.filter((r) => /^GET \/api\/issues\/[^/]+\/activity$/.test(r));

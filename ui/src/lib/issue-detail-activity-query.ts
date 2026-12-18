@@ -5,7 +5,6 @@ import {
   awaitWithSignal,
   captureQuerySessionOwner,
   createAbortError,
-  findFreshAliasQueryData,
   isAbortError,
   isQueryOwnerCurrent,
   queryOwnerScopeKey,
@@ -15,12 +14,14 @@ import {
   fetchRecentIssueActivity,
   recentIssueActivityQueryKey,
 } from "@/lib/issue-chat-history-queries";
+import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 
 export const ISSUE_ACTIVITY_STALE_TIME_MS = 30_000;
 export const ISSUE_DETAIL_SUBISSUE_STALE_TIME_MS = 30_000;
 
 const inFlightIssueActivity = new WeakMap<QueryClient, Map<string, Promise<ActivityEvent[]>>>();
+const networkFetchedAt = new WeakMap<ActivityEvent[], number>();
 
 function getInFlightIssueActivityMap(queryClient: QueryClient) {
   let map = inFlightIssueActivity.get(queryClient);
@@ -29,6 +30,38 @@ function getInFlightIssueActivityMap(queryClient: QueryClient) {
     inFlightIssueActivity.set(queryClient, map);
   }
   return map;
+}
+
+function findFreshAliasIssueActivity(
+  queryClient: QueryClient,
+  issueRef: string,
+  now: number,
+): { data: ActivityEvent[]; updatedAt: number } | undefined {
+  const targetKey = refKey(issueRef);
+  for (const alias of collectKnownBootstrapAliases(queryClient, issueRef, [])) {
+    if (refKey(alias) === targetKey) continue;
+    const aliasKey = queryKeys.issues.activity(alias);
+    const state = queryClient.getQueryState<ActivityEvent[]>(aliasKey);
+    if (
+      state === undefined ||
+      state.data === undefined ||
+      state.isInvalidated ||
+      isRestoredSavedRead(queryClient, aliasKey)
+    ) {
+      continue;
+    }
+    const originAt = networkFetchedAt.get(state.data) ?? state.dataUpdatedAt;
+    if (now - originAt < ISSUE_ACTIVITY_STALE_TIME_MS) {
+      return { data: state.data, updatedAt: originAt };
+    }
+  }
+  return undefined;
+}
+
+function getFreshAliasInitialActivity(queryClient: QueryClient, issueRef: string) {
+  const ownState = queryClient.getQueryState<ActivityEvent[]>(queryKeys.issues.activity(issueRef));
+  if (ownState?.data !== undefined || ownState?.isInvalidated) return undefined;
+  return findFreshAliasIssueActivity(queryClient, issueRef, Date.now());
 }
 
 export async function fetchIssueActivity(
@@ -40,14 +73,8 @@ export async function fetchIssueActivity(
   const key = queryKeys.issues.activity(issueRef);
   const state = queryClient.getQueryState<ActivityEvent[]>(key);
   if (!state?.isInvalidated) {
-    const freshAlias = findFreshAliasQueryData<ActivityEvent[]>(
-      queryClient,
-      issueRef,
-      queryKeys.issues.activity,
-      ISSUE_ACTIVITY_STALE_TIME_MS,
-      Date.now(),
-    );
-    if (freshAlias) return freshAlias;
+    const freshAlias = findFreshAliasIssueActivity(queryClient, issueRef, Date.now());
+    if (freshAlias) return freshAlias.data;
   }
 
   const scope = queryOwnerScopeKey(queryClient);
@@ -75,10 +102,13 @@ export async function fetchIssueActivity(
 
   if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
   const requestOptions = options?.signal ? { signal: options.signal } : undefined;
-  const rawRequest = (async () =>
-    requestOptions
+  const rawRequest = (async () => {
+    const fetched = requestOptions
       ? await activityApi.forIssue(issueRef, requestOptions)
-      : await activityApi.forIssue(issueRef))().finally(() => {
+      : await activityApi.forIssue(issueRef);
+    networkFetchedAt.set(fetched, Date.now());
+    return fetched;
+  })().finally(() => {
     for (const aliasKey of aliasKeys) {
       if (inFlightMap.get(aliasKey) === rawRequest) inFlightMap.delete(aliasKey);
     }
@@ -95,11 +125,15 @@ export function getIssueActivityQueryOptions(
   queryClient: QueryClient,
   issueRef: string,
 ) {
+  const freshAlias = getFreshAliasInitialActivity(queryClient, issueRef);
   return {
     queryKey: queryKeys.issues.activity(issueRef),
     queryFn: ({ signal }: { signal?: AbortSignal }) =>
       fetchIssueActivity(queryClient, issueRef, { signal }),
     staleTime: ISSUE_ACTIVITY_STALE_TIME_MS,
+    ...(freshAlias
+      ? { initialData: freshAlias.data, initialDataUpdatedAt: freshAlias.updatedAt }
+      : {}),
   };
 }
 
@@ -108,6 +142,7 @@ export function getIssueThreadActivityQueryOptions(
   issueRef: string,
   historyExpanded: boolean,
 ) {
+  const freshAlias = historyExpanded ? getFreshAliasInitialActivity(queryClient, issueRef) : undefined;
   return {
     queryKey: (historyExpanded
       ? queryKeys.issues.activity(issueRef)
@@ -117,6 +152,9 @@ export function getIssueThreadActivityQueryOptions(
         ? fetchIssueActivity(queryClient, issueRef, { signal })
         : fetchRecentIssueActivity(queryClient, issueRef, { signal }),
     staleTime: historyExpanded ? ISSUE_ACTIVITY_STALE_TIME_MS : undefined,
+    ...(freshAlias
+      ? { initialData: freshAlias.data, initialDataUpdatedAt: freshAlias.updatedAt }
+      : {}),
     placeholderData: historyExpanded
       ? queryClient.getQueryData<ActivityEvent[]>(recentIssueActivityQueryKey(issueRef))
       : undefined,
