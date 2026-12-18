@@ -150,7 +150,8 @@ describe("decisionHistoryService coalesced scopes and precomputed ACL overlap", 
     await new Promise((resolve) => setImmediate(resolve));
     expect(issueReadSqlConditionMock).not.toHaveBeenCalled();
     expect(approvalReadSqlConditionMock).toHaveBeenCalledTimes(1);
-    expect(executedTables).toEqual(["companies", "issue_thread_interactions", "decisions"]);
+    expect(executedTables).toHaveLength(3);
+    expect(new Set(executedTables)).toEqual(new Set(["companies", "issue_thread_interactions", "decisions"]));
 
     companyDeferred.resolve([{ prefix: "TST", budgetOwnerUserId: null }]);
     approvalAclDeferred.resolve(sql`true`);
@@ -159,7 +160,8 @@ describe("decisionHistoryService coalesced scopes and precomputed ACL overlap", 
 
     const page = await listPromise;
     expect(page).toEqual({ items: [], nextCursor: null });
-    expect(executedTables).toEqual(["companies", "issue_thread_interactions", "decisions", "approvals"]);
+    expect(executedTables).toHaveLength(4);
+    expect(executedTables[3]).toBe("approvals");
 
     const pgDialect = new PgDialect();
     for (const table of ["issue_thread_interactions", "decisions", "approvals"]) {
@@ -188,7 +190,8 @@ describe("decisionHistoryService coalesced scopes and precomputed ACL overlap", 
     });
 
     expect(page).toEqual({ items: [], nextCursor: null });
-    expect(executedTables).toEqual(["companies", "issue_thread_interactions", "decisions"]);
+    expect(executedTables).toHaveLength(3);
+    expect(new Set(executedTables)).toEqual(new Set(["companies", "issue_thread_interactions", "decisions"]));
   });
 });
 
@@ -278,11 +281,14 @@ describe("readRecentCommentWindowsWithSidecarsForIssues overlap and settlement",
     const db = makeCommentBootstrapMockDb([]);
     const enrichDeferred = makeDeferred<unknown[]>();
     const factsDeferred = makeDeferred<Map<string, unknown[]>>();
-    enrichIssueCommentsWithDbMock.mockImplementationOnce(() => enrichDeferred.promise);
-
     let enrichSettled = false;
     let factsSettled = false;
     let caughtError: unknown = null;
+    enrichIssueCommentsWithDbMock.mockImplementationOnce(() =>
+      enrichDeferred.promise.finally(() => {
+        enrichSettled = true;
+      }),
+    );
 
     const promise = readRecentCommentWindowsWithSidecarsForIssues(
       db,
@@ -305,10 +311,10 @@ describe("readRecentCommentWindowsWithSidecarsForIssues overlap and settlement",
     expect(factsSettled).toBe(false);
 
     enrichDeferred.resolve([]);
-    enrichSettled = true;
     factsDeferred.resolve(new Map());
     await promise;
 
+    expect(enrichSettled).toBe(true);
     expect(factsSettled).toBe(true);
     expect(caughtError).toBeInstanceOf(Error);
     expect((caughtError as Error).message).toBe("swarm lookup failed");

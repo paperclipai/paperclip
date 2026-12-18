@@ -63,7 +63,7 @@ type IssueCommentSlices = {
   ordFirst: RawIssueCommentRow[];
 };
 
-export type RawIssueChatBootstrapCommentWindows = {
+type RawIssueChatBootstrapCommentWindows = {
   uniqueIssues: IssueChatBootstrapCommentInput[];
   slicesByIssue: Map<string, IssueCommentSlices>;
   rawCommentsByIssue: Map<string, RawIssueCommentRow[]>;
@@ -79,7 +79,7 @@ export type ChatBootstrapCommentSidecarInputs = {
   minCreatedAtByIssue: Map<string, Date>;
 };
 
-export async function readRawRecentCommentWindowsForIssues(
+async function readRawRecentCommentWindowsForIssues(
   db: Db,
   companyId: string,
   issues: readonly IssueChatBootstrapCommentInput[],
@@ -231,7 +231,7 @@ export async function readRawRecentCommentWindowsForIssues(
   };
 }
 
-export async function enrichRawRecentCommentWindows(
+async function enrichRawRecentCommentWindows(
   db: Db,
   rawWindows: RawIssueChatBootstrapCommentWindows,
 ): Promise<Map<string, IssueChatBootstrapCommentWindow>> {
@@ -259,7 +259,7 @@ export async function enrichRawRecentCommentWindows(
   return result;
 }
 
-export function collectChatBootstrapCommentSidecarInputs(
+function collectChatBootstrapCommentSidecarInputs(
   issues: readonly { id: string }[],
   rawCommentsByIssue: ReadonlyMap<string, readonly RawIssueCommentRow[]>,
   inputFactsFloorSlackMs = 60_000,
@@ -348,15 +348,6 @@ export async function readRecentCommentWindowsWithSidecarsForIssues<TSwarm, TRed
     redactor: redactorResult.value,
     inputFacts: factsResult.value,
   };
-}
-
-export async function readRecentCommentWindowsForIssues(
-  db: Db,
-  companyId: string,
-  issues: readonly IssueChatBootstrapCommentInput[],
-): Promise<Map<string, IssueChatBootstrapCommentWindow>> {
-  const rawWindows = await readRawRecentCommentWindowsForIssues(db, companyId, issues);
-  return enrichRawRecentCommentWindows(db, rawWindows);
 }
 
 export function createChatBootstrapConcurrencyLimiter(concurrency: number) {

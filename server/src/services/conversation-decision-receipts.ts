@@ -334,12 +334,16 @@ export function conversationDecisionReceiptsService(db: Db) {
         }),
         boundaryPromise ?? loadBoundaryComment(companyId, conversationId, conversation.conversationBoundaryCommentId),
       ]);
+      // /new resets the standing chat's receipt timeline, but does not reset an
+      // ordinary task. Missing reset provenance fails closed for direct history.
       const directSince = boundary?.createdAt
         ?? (conversation.conversationSessionGeneration === 0 ? conversation.createdAt : null);
       const effectiveDirectIds = directSince ? directIds : [];
       if (handoffIds.length === 0 && effectiveDirectIds.length === 0) {
         return { items: [], nextCursor: null };
       }
+      // Only IDs cross this boundary; the history owner applies task privacy and
+      // decision audience checks before selecting a title, answer or artifact.
       const issueScopes = [
         ...(handoffIds.length > 0 ? [{ issueIds: handoffIds }] : []),
         ...(effectiveDirectIds.length > 0 ? [{ issueIds: effectiveDirectIds, since: directSince!.toISOString() }] : []),
