@@ -292,6 +292,11 @@ describe.skipIf(!support.supported)("attentionService.taskQuestions fast-path", 
     expect(sqlText).not.toMatch(/\bfrom\s+"heartbeat_runs"\b/i);
     expect(sqlText).not.toMatch(/\bfrom\s+"decisions"\b/i);
     expect(sqlText).not.toMatch(/\bfrom\s+"issue_relations"\b/i);
+
+    const audienceContextQueries = queries.filter((q) => /audience_parent_1/i.test(q.query));
+    expect(audienceContextQueries).toHaveLength(1);
+    expect(JSON.stringify(audienceContextQueries[0]!.params)).not.toContain(deniedIssueId);
+    expect(JSON.stringify(audienceContextQueries[0]!.params)).toContain(allowedIssueId);
   });
 
   it("enforces dismissals, explicit addresseeUserId, invokable addresseeAgentId, and snooze/archive filtering", async () => {
