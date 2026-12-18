@@ -8,6 +8,7 @@ import * as workspacePreferencesModule from "../workspace-preferences.js";
 import * as executionContinuationModule from "../execution-continuation.js";
 import * as continuationSummaryModule from "../issue-continuation-summary.js";
 import * as taskPlanContextModule from "../task-plan-context.js";
+import * as loopGuardModule from "./loop-guard.js";
 import { prepareHeartbeatTaskContext } from "./task-context.js";
 import { ConfigurationIncompleteFailure } from "./run-preparation.js";
 
