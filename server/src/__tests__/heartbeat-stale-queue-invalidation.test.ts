@@ -2135,12 +2135,17 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     const { companyId, agentId } = await seedCompanyAndAgent();
     const issueId = randomUUID();
     const interactionId = randomUUID();
+    const sourceRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, issueId,
+      invocationSource: "assignment", status: "succeeded", startedAt: new Date(),
+      finishedAt: new Date(), contextSnapshot: { issueId } });
     await db.insert(issues).values({ id: issueId, companyId, title: "Plan accepted handoff",
-      status: "todo", priority: "medium", assigneeAgentId: agentId });
+      status: "todo", priority: "medium", assigneeAgentId: agentId, startedAt: new Date() });
     await db.insert(issueThreadInteractions).values({
       id: interactionId, companyId, issueId, kind: "request_confirmation", status: "accepted",
       continuationPolicy: "wake_assignee", payload: { version: 1, prompt: "Approve the plan?" },
-      result: { version: 1, outcome: "accepted" }, createdByAgentId: agentId, resolvedAt: new Date(),
+      result: { version: 1, outcome: "accepted" }, createdByAgentId: agentId, sourceRunId,
+      resolvedAt: new Date(),
     });
     let dispatchedIssue: { status: string; executionRunId: string | null } | null = null;
     afterContinuationDispatchCheck = async ({ runId, issueId: checkedIssueId }) => {

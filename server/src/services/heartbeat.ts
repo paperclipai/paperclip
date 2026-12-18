@@ -11,6 +11,7 @@ import { isYieldingRunStarts, refreshRunStartYieldIfStale, RUN_START_YIELD_RECHE
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.js";
+import { isReturnedConfirmationContinuation } from "./returned-confirmation-continuation.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
 import { isVerifiedDependencyInteractionResponse } from "./queued-interaction-response.js";
 import { registerDeferredReceiptWork } from "./heartbeat/deferred-receipt-work.js";
@@ -2514,9 +2515,12 @@ export function heartbeatService(
           const issueStatus = issueContext.status;
           checkedOutIssue = await timePreparation("issue_checkout", async () => {
             // A confirmation accepted or rejected on a reviewed task returns
-            // the task to its creator as todo; it starts here too.
+            // the task to its creator as todo; it starts here too. The rows
+            // confirm a run asked for it and the task had already started.
             const returnsConfirmationToTodo = issueStatus === "todo" &&
-              isReturnedConfirmationContinuationWakeContext(context);
+              isReturnedConfirmationContinuationWakeContext(context) &&
+              await isReturnedConfirmationContinuation(db, { companyId: agent.companyId, issueId,
+                interactionId: context.interactionId });
             const startsUnstartedTask = returnsConfirmationToTodo || (issueStatus === "todo" &&
               await isUnstartedTaskQuestionAnswer(db, { companyId: agent.companyId, issueId, interactionId: context.interactionId }));
             const blockedState = issueStatus === "blocked"
