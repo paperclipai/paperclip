@@ -251,7 +251,16 @@ test.describe("Chat launch after onboarding wizard", () => {
     await expect(page.getByText(welcomeFixtureText, { exact: true })).toBeVisible();
     await expectWelcomeCardAboveComposer(page);
     const card = page.getByTestId("task-chat-composer-takeover");
-    await card.getByRole("radio", { name: "Tell me what Paperclip can do" }).click();
+    const capabilities = card.getByRole("radio", { name: "Tell me what Paperclip can do" });
+    await card.getByRole("radio", { name: "Interview me about my goals" }).focus();
+    await page.keyboard.press("Tab");
+    await expect(capabilities).toBeFocused();
+    await expect(capabilities).toHaveCSS("outline-style", "solid");
+    await expect(capabilities).toHaveCSS("outline-width", "2px");
+    await expect(capabilities).toHaveCSS("outline-offset", "-2px");
+    await expect(capabilities).not.toBeChecked();
+    await page.keyboard.press("Space");
+    await expect(capabilities).toBeChecked();
     const runs = () => page.request.get(`/api/companies/${company.id}/heartbeat-runs`).then(r => r.json());
     expect(await runs()).toHaveLength(0);
     await card.getByRole("button", { name: "Continue" }).click();
@@ -481,7 +490,7 @@ test.describe("Chat launch after onboarding wizard", () => {
     expect(frames.filter(phase => phase === "welcome").length).toBeGreaterThan(1);
     expect(frames.filter(phase => phase === "choices").length).toBeGreaterThan(1);
     await expect(page.getByText(welcomeFixtureText, { exact: true })).toHaveCount(1);
-    const labels = ["Interview me about my goals", "Tell me what Paperclip can do", "Help me accomplish a task", "Other"];
+    const labels = ["Interview me about my goals Recommended", "Tell me what Paperclip can do", "Help me accomplish a task", "Other"];
     await expect(choices.getByText(/goals interview.*signup name and email/i)).toBeVisible();
     const options = choices.getByRole("radio");
     await expect(options).toHaveCount(labels.length);

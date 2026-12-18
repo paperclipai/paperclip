@@ -129,6 +129,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   operator_cancelled: "task_changed",
   operator_interrupted: "task_changed",
   interrupted: "task_changed",
+  server_shutdown_interrupted: "task_changed",
   issue_cancelled: "task_changed",
   issue_paused: "task_changed",
   agent_paused: "task_changed",
