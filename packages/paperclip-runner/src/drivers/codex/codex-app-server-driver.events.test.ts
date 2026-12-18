@@ -1276,4 +1276,88 @@ describe("Codex app-server Codex driver", () => {
     await session.close({ reason: "fixture complete" });
   });
 
+  it("forwards child activity under the adopted live turn when recovering a resumed session with saved lineage", async () => {
+    const childA = "01a28640-cd7f-7762-82b1-0092c1a26169";
+    const first = new FakeCodexTransport();
+    const second = new FakeCodexTransport();
+    const driver = makeDriver([first, second]);
+    const original = await driver.openSession({
+      runId: "run-codex-subagent-recovery",
+      normalizedSessionId: "normalized-codex-subagent-recovery",
+      workingDirectory: WORKSPACE,
+    });
+    const turn = await original.startTurn({
+      message: { role: "user", text: "Delegate helper work." },
+    });
+    first.push("turn/started", {
+      threadId: "thread-1",
+      turn: { id: turn.turnId, status: "inProgress" },
+    });
+    const baseSnapshot = await original.snapshot();
+    const snapshot = {
+      ...baseSnapshot,
+      lineage: [
+        ...(baseSnapshot.lineage ?? []),
+        {
+          threadId: childA,
+          parentThreadId: "thread-1",
+          role: "read_alpha",
+          nickname: null,
+          status: "active",
+        },
+      ],
+    };
+    await original.close({ reason: "controller disconnected" });
+
+    const recovery = await driver.recoverSession(snapshot);
+    expect(recovery.recovered).toBe(true);
+    const resumed = recovery.session!;
+
+    second.push("item/started", {
+      threadId: childA,
+      turnId: "child-turn-live",
+      item: { id: "cmd-recovered-1", type: "commandExecution", command: "cat alpha.txt", status: "inProgress" },
+    });
+    second.push("item/completed", {
+      threadId: childA,
+      turnId: "child-turn-live",
+      item: {
+        id: "msg-recovered-1",
+        type: "agentMessage",
+        phase: "final_answer",
+        text: "recovered child result",
+      },
+    });
+    second.push("paperclip/runResult", {
+      threadId: "thread-1",
+      turnId: turn.turnId,
+      result,
+    });
+    second.push("turn/completed", {
+      threadId: "thread-1",
+      turn: { id: turn.turnId, status: "completed", items: [] },
+    });
+
+    const events = await collectUntilTerminal(resumed.events());
+    expect(
+      events.some(
+        (event) =>
+          event.eventType === "tool.execution.started" &&
+          event.payload.executionId === "cmd-recovered-1" &&
+          event.payload.parentItemId === childA &&
+          event.turnId === turn.turnId,
+      ),
+    ).toBe(true);
+    expect(
+      events.some(
+        (event) =>
+          event.eventType === "delegation.completed" &&
+          event.payload.delegationId === childA &&
+          (event.payload.children as Array<Record<string, unknown>>)?.[0]?.result === "recovered child result" &&
+          event.turnId === turn.turnId,
+      ),
+    ).toBe(true);
+    await resumed.close({ reason: "fixture complete" });
+  });
+
 });

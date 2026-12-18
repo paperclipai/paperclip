@@ -280,9 +280,6 @@ export abstract class CodexSessionState {
     this.currentGoal = input.goal === undefined ? null : structuredClone(input.goal);
     for (const entry of input.lineage ?? [input.opened.lineage]) {
       this.lineageByThread.set(entry.threadId, structuredClone(entry));
-      if (input.resumed && entry.threadId !== input.opened.threadId) {
-        this.restoredUnownedDescendants.add(entry.threadId);
-      }
     }
     if (!this.lineageByThread.has(input.opened.lineage.threadId)) {
       this.lineageByThread.set(
@@ -323,6 +320,16 @@ export abstract class CodexSessionState {
     }
     if (this.activeTurnId && this.terminalTurns.has(this.activeTurnId)) {
       this.activeTurnId = null;
+    }
+    if (input.resumed) {
+      for (const threadId of this.lineageByThread.keys()) {
+        if (threadId === input.opened.threadId) continue;
+        if (this.activeTurnId !== null) {
+          this.descendantOwnerTurnByThread.set(threadId, this.activeTurnId);
+        } else {
+          this.restoredUnownedDescendants.add(threadId);
+        }
+      }
     }
     this.awaitingProviderTurn = input.awaitingProviderTurn === true && this.activeTurnId === null
       && this.result === null && this.terminalTurns.size > 0;
