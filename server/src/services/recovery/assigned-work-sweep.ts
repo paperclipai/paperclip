@@ -44,7 +44,7 @@ import { ASSIGNED_WORK_CONTINUED_ACTION, PAUSED_FOR_AUTOMATIC_WORK, taskAutomati
 import { automaticRunCreationHeldUntil, readAutomaticWorkStatus, reserveAutomaticRunCreation } from "./automatic-run-brake.js";
 import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-admission.js";
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
-import { canContinueRefusedChatTask, continueSweepTaskFromSavedWork } from "./sweep-saved-work-continuation.js";
+import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS, strandedHoldContinuesAutomatically,
   type StrandedHoldRun } from "./stranded-hold-continuation.js";
@@ -104,8 +104,8 @@ function chatFailedBeforeProviderWork(latest: RunRow | null, issue: Pick<IssueRo
 }
 
 /** TS twin of `latestRunRefusedAtDispatch` for the loaded facts. */
-function chatRefusedAtDispatch(latest: RunRow | null, at: Date): boolean {
-  if (!latest || latest.status !== "cancelled" || latest.startedAt != null
+function chatRefusedAtDispatch(latest: RunRow | null, issue: Pick<IssueRow, "assigneeAgentId">, at: Date): boolean {
+  if (!latest || latest.status !== "cancelled" || latest.startedAt != null || latest.agentId !== issue.assigneeAgentId
     || latest.errorCode !== "execution_reconciliation_required" || !latest.finishedAt) return false;
   return at.getTime() - new Date(latest.finishedAt).getTime() < STRANDED_CONTINUATION_MAX_AGE_MS;
 }
@@ -477,11 +477,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       !issue.conversationAgentId
       && issue.originKind === "chat_channel"
       && (issue.status === "in_progress" || issue.status === "blocked")
-      && chatRefusedAtDispatch(latestByIssue.get(issue.id) ?? null, at));
-    const continuableRefusedChatIds = new Set<string>(
-      (await Promise.all(refusedChatCandidates.map(async issue =>
-        await canContinueRefusedChatTask(database, companyId, issue.id) ? issue.id : null)))
-        .filter((id): id is string => id !== null),
+      && chatRefusedAtDispatch(latestByIssue.get(issue.id) ?? null, issue, at));
+    const continuableRefusedChatIds = await listContinuableRefusedChatIssueIds(
+      database,
+      companyId,
+      refusedChatCandidates.map(issue => ({ issueId: issue.id, assigneeAgentId: issue.assigneeAgentId })),
     );
 
     for (const issue of issueRows) {
@@ -582,7 +582,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   }
 
   function latestRunRefusedAtDispatch(at: Date) {
-    return sql`coalesce((select lr.status = 'cancelled' and lr.started_at is null and lr.error_code = 'execution_reconciliation_required'
+    return sql`coalesce((select lr.status = 'cancelled' and lr.started_at is null and lr.agent_id = ${issues.assigneeAgentId}
+        and lr.error_code = 'execution_reconciliation_required'
         and lr.finished_at > ${new Date(at.getTime() - STRANDED_CONTINUATION_MAX_AGE_MS).toISOString()}::timestamptz
       from heartbeat_runs lr where lr.company_id = ${issues.companyId} and (lr.context_snapshot->>'issueId') = ${issues.id}::text
       order by lr.created_at desc, lr.id desc limit 1), false)`;
@@ -795,6 +796,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       return { verdict: claimed.verdict, outcome: fresh.kind === "backoff" ? "deferred_cap" : "waiting_on_recovery", retryAt: fresh.retryAt };
     }
     if (fresh?.kind === "person_owned" && issue.originKind === "chat_channel" && fresh.reason !== "operator_decision_recorded") {
+      pace?.release();
       if (claimed.restoredTo) await revertRestoredBlock(issue, claimed);
       await settleContinuationActivity(claimed, claimed.reason, "not_started", { waitingFor: fresh.reason, ...refusal });
       const nextRefusalRetryAt = at.getTime() + Math.min(UNCHANGED_REFUSAL_MAX_WAIT_MS, CONTINUATION_BASE_BACKOFF_MS * 2 ** refusals.count);

@@ -5,30 +5,33 @@ import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-s
 import { readRunCancellation } from "./run-cancellation.js";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 
-export type HeartbeatRunSqlAlias = "newer" | "held" | "heartbeat_runs" | "lr";
+export type HeartbeatRunSqlAlias = "newer" | "held" | "heartbeat_runs" | "lr" | "r";
+
+export const PRE_DISPATCH_RESOURCE_WAIT_SPECS = [
+  { kind: "workspace_wait", errorCodes: ["workspace_busy"] },
+  { kind: "agent_directory_wait", errorCodes: ["agent_directory_busy"] },
+  { kind: "ai_connection_wait", errorCodes: ["ai_connection_busy", "ai_connection_pool_exhausted", "provider_limit_wait"] },
+] as const;
 
 export function isPreDispatchResourceWait(run: Pick<typeof heartbeatRuns.$inferSelect,
   "runtimeMode" | "status" | "errorCode" | "resultJson">): boolean {
   const evidence = run.resultJson?.executionRecovery as Record<string, unknown> | undefined;
   return run.runtimeMode === "legacy" && run.status === "cancelled" && evidence?.providerWorkStarted === false &&
-    (run.errorCode === "workspace_busy" && evidence.kind === "workspace_wait" ||
-      run.errorCode === "agent_directory_busy" && evidence.kind === "agent_directory_wait" ||
-      ["ai_connection_busy", "ai_connection_pool_exhausted", "provider_limit_wait"].includes(run.errorCode ?? "") &&
-      evidence.kind === "ai_connection_wait");
+    PRE_DISPATCH_RESOURCE_WAIT_SPECS.some(spec =>
+      evidence.kind === spec.kind && (spec.errorCodes as readonly string[]).includes(run.errorCode ?? ""));
 }
 
 /** SQL twin of `isPreDispatchResourceWait` for run-superseding and continuation lookups. */
 export function preDispatchResourceWaitSql(alias: HeartbeatRunSqlAlias): SQL {
+  const specSql = PRE_DISPATCH_RESOURCE_WAIT_SPECS.map(spec => {
+    const codes = spec.errorCodes.map(code => `'${code}'`).join(", ");
+    return `(${alias}.error_code in (${codes}) and ${alias}.result_json#>>'{executionRecovery,kind}' = '${spec.kind}')`;
+  }).join(" or ");
   return sql.raw(`coalesce(
     ${alias}.runtime_mode = 'legacy'
     and ${alias}.status = 'cancelled'
     and ${alias}.result_json#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb
-    and (
-      (${alias}.error_code = 'workspace_busy' and ${alias}.result_json#>>'{executionRecovery,kind}' = 'workspace_wait')
-      or (${alias}.error_code = 'agent_directory_busy' and ${alias}.result_json#>>'{executionRecovery,kind}' = 'agent_directory_wait')
-      or (${alias}.error_code in ('ai_connection_busy', 'ai_connection_pool_exhausted', 'provider_limit_wait')
-        and ${alias}.result_json#>>'{executionRecovery,kind}' = 'ai_connection_wait')
-    ),
+    and (${specSql}),
     false
   )`);
 }

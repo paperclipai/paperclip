@@ -42,8 +42,7 @@ import {
 import { REMOTE_CONTROLLER_LEASE_MS } from "./native-runner-recovery-contract.js";
 import { PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT, providerAttemptChargesBudget, providerAttemptWindowStart, readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { readProcessStartedAt } from "../hot-restart.js";
-import { cancelledAtDispatch } from "../fresh-continuation-eligibility.js";
-import { preDispatchResourceWaitSql } from "../pre-dispatch-execution-evidence.js";
+import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
 import { currentProcessProbe, proveOwnerGone, type ProcessProbe } from "../owner-proof.js";
 import { persistActivity } from "../activity-log.js";
 import { OPERATOR_ATTESTED_CONTROLLER_HOST, requestNativeControllerStopConfirmation } from "./native-controller-host-recovery.js";
@@ -1525,7 +1524,7 @@ export async function claimNativeRestartRecoveries(input: {
             )),
             or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id),
               sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
-            sql`not (${cancelledAtDispatch("heartbeat_runs")} or ${preDispatchResourceWaitSql("heartbeat_runs")})`,
+            sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
           )).limit(1);
         if (newer) {
           if (lockLostBootstrapRetry) {

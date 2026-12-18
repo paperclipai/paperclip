@@ -280,7 +280,7 @@ describePostgres("assigned-work sweep refused continuations and block reverts", 
     });
   }, 60_000);
 
-  it.each(["user_stop", "person_owned_failure"] as const)(
+  it.each(["user_stop", "person_owned_failure", "reassigned_agent"] as const)(
     "keeps a chat_channel task waiting on conversation when execution_reconciliation_required is behind %s",
     async mode => {
       const f = await seedCompany();
@@ -290,8 +290,12 @@ describePostgres("assigned-work sweep refused continuations and block reverts", 
       const runA = await f.run(issueId, {
         runtimeMode: "native",
         status: mode === "user_stop" ? "cancelled" : "failed",
-        errorCode: mode === "user_stop" ? "cancelled" : "provider_auth_failed",
-        error: mode === "user_stop" ? "Stopped" : "Auth failed",
+        errorCode: mode === "user_stop" ? "cancelled"
+          : mode === "person_owned_failure" ? "provider_auth_failed"
+            : "native_restart_recovery_blocked",
+        error: mode === "user_stop" ? "Stopped"
+          : mode === "person_owned_failure" ? "Auth failed"
+            : "native_retry_source_superseded",
         createdAt: runATime,
         startedAt: new Date(runATime.getTime() + 1_000),
         finishedAt: new Date(runATime.getTime() + 60_000),
@@ -304,7 +308,7 @@ describePostgres("assigned-work sweep refused continuations and block reverts", 
         sourceIssueId: issueId,
         kind: "active_run_watchdog",
         status: "active",
-        ownerType: "board",
+        ownerType: mode === "reassigned_agent" ? "system" : "board",
         cause: "native_continuation_requires_reconciliation",
         fingerprint: `native:${runA.id}`,
         nextAction: "Send a message to continue.",
@@ -322,9 +326,25 @@ describePostgres("assigned-work sweep refused continuations and block reverts", 
         finishedAt: new Date(runBTime.getTime() + 1_000),
         resultJson: { stopReason: "execution_reconciliation_required", timeoutSource: "stale_queued_run_gate" },
       });
+      if (mode === "reassigned_agent") {
+        const [newAgent] = await db.insert(agents).values({
+          companyId: f.companyId,
+          name: "New Engineer",
+          role: "engineer",
+          status: "idle",
+          adapterType: "process",
+          adapterConfig: {},
+          runtimeConfig: {},
+          permissions: {},
+        }).returning();
+        await db.update(issues).set({ assigneeAgentId: newAgent!.id }).where(eq(issues.id, issueId));
+      }
 
       const enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }) as never);
       const sweep = assignedWorkSweep(db, { enqueueWakeup, now: () => now });
+      if (mode === "reassigned_agent") {
+        expect((await sweep.listSuspects({ companyId: f.companyId }, null, 100)).map(row => row.id)).not.toContain(issueId);
+      }
       expect(await sweep.checkIssue({ companyId: f.companyId, issueId })).toMatchObject({
         outcome: "ok",
         verdict: { clause: "waiting", reason: "conversation" },

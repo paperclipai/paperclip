@@ -3,23 +3,28 @@ import { activityLog, heartbeatRuns, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { continueFreshInTransaction, sourceRunPersonOwnedReason, type FreshContinuationResult } from "../fresh-continuation-fallback.js";
 import { canContinueRecoveryRunAutomatically, continuationCauseIsSystemOwned } from "../continuation-cause.js";
-import { cancelledAtDispatch } from "../fresh-continuation-eligibility.js";
-import { preDispatchResourceWaitSql } from "../pre-dispatch-execution-evidence.js";
+import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
 import { continuationActivityMessage, type AssignedWorkFacts, type ViolationReason } from "./assigned-work-invariant.js";
 
 type SweepTask = { companyId: string; issueId: string; latestRun: AssignedWorkFacts["latestRun"] };
 type SweepClaim = { activityId: string; reason: ViolationReason };
+type RefusedSourceRow = {
+  id: string;
+  companyId: string;
+  nativeIssueId: string | null;
+  agentId: string;
+  status: string;
+  errorCode: string | null;
+  error: string | null;
+  runnerProfileJson: Record<string, unknown> | null;
+  resultJson: Record<string, unknown> | null;
+};
+
+const rowsOf = <T>(value: unknown): T[] => Array.isArray(value) ? value as T[] : ((value as { rows?: T[] })?.rows ?? []);
 
 function findSweepRefusedSourceRun(db: Db, companyId: string, issueId: string) {
   return db.select({
     id: heartbeatRuns.id,
-    companyId: heartbeatRuns.companyId,
-    nativeIssueId: heartbeatRuns.nativeIssueId,
-    status: heartbeatRuns.status,
-    errorCode: heartbeatRuns.errorCode,
-    error: heartbeatRuns.error,
-    runnerProfileJson: heartbeatRuns.runnerProfileJson,
-    resultJson: heartbeatRuns.resultJson,
   }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId),
     or(
@@ -29,18 +34,48 @@ function findSweepRefusedSourceRun(db: Db, companyId: string, issueId: string) {
     ),
     inArray(heartbeatRuns.status, ["failed", "timed_out", "interrupted", "cancelled"]),
     sql`${heartbeatRuns.finishedAt} is not null`,
-    sql`not (${cancelledAtDispatch("heartbeat_runs")} or ${preDispatchResourceWaitSql("heartbeat_runs")})`,
+    sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
   )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
 }
 
 /**
- * Returns whether a chat_channel task whose latest run was cancelled at dispatch
- * (`execution_reconciliation_required`) sits behind a system-owned failure rather than
- * a person-owned failure or user/agent stop.
+ * Returns the subset of chat_channel tasks whose latest run was refused at dispatch
+ * (`execution_reconciliation_required`) and whose underlying terminal run belongs to the
+ * current assignee and is system-owned (not stopped or person-owned).
  */
-export async function canContinueRefusedChatTask(db: Db, companyId: string, issueId: string): Promise<boolean> {
-  const [refusedFor] = await findSweepRefusedSourceRun(db, companyId, issueId);
-  return Boolean(refusedFor && continuationCauseIsSystemOwned(refusedFor) && !sourceRunPersonOwnedReason(refusedFor));
+export async function listContinuableRefusedChatIssueIds(
+  db: Db,
+  companyId: string,
+  candidates: ReadonlyArray<{ issueId: string; assigneeAgentId: string | null }>,
+): Promise<Set<string>> {
+  const scoped = candidates.filter((c): c is { issueId: string; assigneeAgentId: string } => Boolean(c.assigneeAgentId));
+  if (!scoped.length) return new Set();
+  const assigneeByIssue = new Map(scoped.map(c => [c.issueId, c.assigneeAgentId]));
+  const idParam = sql`${sql.param(scoped.map(c => c.issueId))}::uuid[]`;
+  const rows = await db.execute<RefusedSourceRow & { requestedIssueId: string }>(sql`
+    select requested.id::text as "requestedIssueId", source.*
+    from unnest(${idParam}) as requested(id)
+    cross join lateral (
+      select r.id, r.company_id as "companyId", r.native_issue_id as "nativeIssueId",
+        r.agent_id as "agentId", r.status, r.error_code as "errorCode", r.error,
+        r.runner_profile_json as "runnerProfileJson", r.result_json as "resultJson"
+      from heartbeat_runs r
+      where r.company_id = ${companyId}
+        and (r.native_issue_id = requested.id or r.issue_id = requested.id or (r.context_snapshot->>'issueId') = requested.id::text)
+        and r.status in ('failed', 'timed_out', 'interrupted', 'cancelled')
+        and r.finished_at is not null
+        and not ${endedBeforeStartingWorkSql("r")}
+      order by r.created_at desc, r.id desc
+      limit 1
+    ) source`);
+  const result = new Set<string>();
+  for (const row of rowsOf<RefusedSourceRow & { requestedIssueId: string }>(rows)) {
+    if (row.agentId !== assigneeByIssue.get(row.requestedIssueId)) continue;
+    if (continuationCauseIsSystemOwned(row) && !sourceRunPersonOwnedReason(row)) {
+      result.add(row.requestedIssueId);
+    }
+  }
+  return result;
 }
 
 function continueAndSettleClaim(db: Db, task: SweepTask, runId: string, at: Date, claim?: SweepClaim) {
