@@ -26,6 +26,22 @@ describe("provider admission route contract", () => {
   });
 
   /** covers: AC-7 (spec: SOL-23440 design-note §1/§5) */
+  it("AC-7: rejects duplicate explicit agent bindings", () => {
+    const agentId = "11111111-1111-4111-8111-111111111111";
+    const result = putProviderAdmissionLaneSchema.safeParse({
+      enabled: true,
+      selector: null,
+      reserveBasisPoints: 1_000,
+      reservationBasisPoints: 100,
+      snapshotMaxAgeSeconds: 300,
+      agentIds: [agentId, agentId],
+      window: null,
+    });
+
+    expect(result.success).toBe(false);
+  });
+
+  /** covers: AC-7 (spec: SOL-23440 design-note §1/§5) */
   it("AC-7: never returns legacy selector values", () => {
     const now = new Date("2026-12-18T12:00:00.000Z");
     const lane = {

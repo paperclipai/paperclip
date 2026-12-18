@@ -44,7 +44,11 @@ export const putProviderAdmissionLaneSchema = z
       })
       .nullable(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (input) => new Set(input.agentIds).size === input.agentIds.length,
+    { message: "Provider-admission agent IDs must be unique", path: ["agentIds"] },
+  );
 
 export const providerAdmissionLaneResponseSchema = z
   .object({
@@ -226,7 +230,13 @@ export function providerAdmissionRoutes(db: Db) {
         if (input.agentIds.length) {
           await tx
             .insert(providerAdmissionBindings)
-            .values(input.agentIds.map((agentId) => ({ agentId, laneId: lane.id, updatedAt: now })))
+            .values(
+              [...new Set(input.agentIds)].map((agentId) => ({
+                agentId,
+                laneId: lane.id,
+                updatedAt: now,
+              })),
+            )
             .onConflictDoUpdate({
               target: providerAdmissionBindings.agentId,
               set: { laneId: lane.id, updatedAt: now },
