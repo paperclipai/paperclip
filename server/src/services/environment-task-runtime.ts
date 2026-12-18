@@ -37,114 +37,31 @@ import { assertPluginTaskOwnershipDispatch, PluginTaskOwnershipPendingError, rea
 import { withoutReusableLeaseHandoff } from "./environment-lease-handoff.js";
 import { openPluginStartupWindow } from "./run-startup-stage.js";
 
-export type PluginTaskDescription = Extract<PluginEnvironmentTaskResult, { kind: "description" }>;
-
-const PLUGIN_RPC_ERROR_CODE_NAMES: Readonly<Record<number, PluginTaskRpcErrorCodeName>> = {
-  [PLUGIN_RPC_ERROR_CODES.WORKER_UNAVAILABLE]: "worker_unavailable",
-  [PLUGIN_RPC_ERROR_CODES.CAPABILITY_DENIED]: "capability_denied",
-  [PLUGIN_RPC_ERROR_CODES.WORKER_ERROR]: "worker_error",
-  [PLUGIN_RPC_ERROR_CODES.TIMEOUT]: "timeout",
-  [PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED]: "method_not_implemented",
-  [PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED]: "invocation_scope_denied",
-  [PLUGIN_RPC_ERROR_CODES.CROSS_TENANT_CONFIG]: "cross_tenant_config",
-  [PLUGIN_RPC_ERROR_CODES.UNKNOWN]: "unknown",
-};
-
-export type PluginTaskRpcErrorCodeName =
-  | "worker_unavailable"
-  | "capability_denied"
-  | "worker_error"
-  | "timeout"
-  | "method_not_implemented"
-  | "invocation_scope_denied"
-  | "cross_tenant_config"
-  | "unknown";
-
 import {
+  classifyPluginTaskRpcError,
+  isNonRetryablePluginTaskError,
+  PLUGIN_TASK_ERROR_CAUSES,
   PLUGIN_TASK_OPERATION_FAILED_CODE,
   PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
-} from "./plugin-task-error-codes.js";
+  pluginTaskOperationFailureMessage,
+  readPluginRpcErrorCodeName,
+  readPluginTaskError,
+  type PluginTaskErrorCause,
+  type PluginTaskOperationErrorMetadata,
+  type PluginTaskRpcErrorCodeName,
+} from "./plugin-task-error.js";
 export {
+  isNonRetryablePluginTaskError,
+  PLUGIN_TASK_ERROR_CAUSES,
   PLUGIN_TASK_OPERATION_FAILED_CODE,
   PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
-} from "./plugin-task-error-codes.js";
+  readPluginTaskError,
+  type PluginTaskErrorCause,
+  type PluginTaskOperationErrorMetadata,
+  type PluginTaskRpcErrorCodeName,
+} from "./plugin-task-error.js";
 
-export const PLUGIN_TASK_ERROR_CAUSES = [
-  "rpc_timeout",
-  "worker_unavailable",
-  "capability_denied",
-  "method_not_implemented",
-  "invocation_scope_denied",
-  "cross_tenant_config",
-  "worker_timeout",
-  "upstream_transport_error",
-  "upstream_rate_limited",
-  "upstream_auth_error",
-  "resource_not_found",
-  "invalid_request",
-  "worker_exception",
-] as const;
-
-export type PluginTaskErrorCause = (typeof PLUGIN_TASK_ERROR_CAUSES)[number];
-
-const PLUGIN_TASK_ERROR_CAUSE_SET: ReadonlySet<string> = new Set(PLUGIN_TASK_ERROR_CAUSES);
-
-const NON_RETRYABLE_PLUGIN_RPC_ERROR_CODES: ReadonlySet<PluginTaskRpcErrorCodeName> = new Set([
-  "capability_denied",
-  "method_not_implemented",
-  "invocation_scope_denied",
-  "cross_tenant_config",
-]);
-
-const NON_RETRYABLE_PLUGIN_TASK_ERROR_CAUSES: ReadonlySet<PluginTaskErrorCause> = new Set([
-  "capability_denied",
-  "method_not_implemented",
-  "invocation_scope_denied",
-  "cross_tenant_config",
-  "upstream_auth_error",
-  "resource_not_found",
-  "invalid_request",
-]);
-
-const NON_RETRYABLE_WORKSPACE_FAILURE_REASONS: ReadonlySet<PluginWorkspaceOperationFailureReason> = new Set([
-  "unsupported_operation",
-  "configuration_unavailable",
-  "credential_unavailable",
-  "storage_grant_unavailable",
-  "binding_mismatch",
-  "runtime_connection_invalid",
-]);
-
-const DEFAULT_PLUGIN_TASK_UNAVAILABLE_MESSAGE =
-  "Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying";
-
-const PLUGIN_RPC_ERROR_CODE_NAME_SET: ReadonlySet<string> = new Set(Object.values(PLUGIN_RPC_ERROR_CODE_NAMES));
-
-const PLUGIN_TASK_OPERATION_KINDS: ReadonlySet<string> = new Set(
-  environmentTaskOperationSchema.options.map(option => option.shape.kind.value),
-);
-
-export interface PluginTaskOperationErrorMetadata {
-  operation: PluginEnvironmentTaskOperation["kind"];
-  errorCode?: PluginEnvironmentTaskErrorCode;
-  rpcErrorCode?: PluginTaskRpcErrorCodeName;
-  workspaceFailureReason?: PluginWorkspaceOperationFailureReason;
-  cause?: PluginTaskErrorCause;
-  retryable?: boolean;
-}
-
-export function isNonRetryablePluginTaskError(
-  meta: PluginTaskOperationErrorMetadata | null | undefined,
-): boolean {
-  if (!meta) return false;
-  if (meta.retryable === false) return true;
-  if (meta.cause && NON_RETRYABLE_PLUGIN_TASK_ERROR_CAUSES.has(meta.cause)) return true;
-  if (meta.rpcErrorCode && NON_RETRYABLE_PLUGIN_RPC_ERROR_CODES.has(meta.rpcErrorCode)) return true;
-  if (meta.workspaceFailureReason && NON_RETRYABLE_WORKSPACE_FAILURE_REASONS.has(meta.workspaceFailureReason)) {
-    return true;
-  }
-  return false;
-}
+export type PluginTaskDescription = Extract<PluginEnvironmentTaskResult, { kind: "description" }>;
 
 export interface PluginTaskCheckpointStatusMetadata {
   executionStopped: boolean;
@@ -194,101 +111,6 @@ export function isConfirmedStoppedUnavailablePluginCheckpoint(error: unknown): b
   if (!(error instanceof Error)) return false;
   const status = unconfirmedPluginCheckpointStatuses.get(error);
   return status?.executionStopped === true && status.sessionStateAvailable === false;
-}
-
-function readPluginRpcError(error: unknown): JsonRpcCallError | null {
-  for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
-    if (current instanceof JsonRpcCallError) return current;
-    current = typeof current === "object" ? (current as { cause?: unknown }).cause : undefined;
-  }
-  return null;
-}
-
-function readPluginRpcErrorCodeName(error: unknown): PluginTaskRpcErrorCodeName | null {
-  const rpcError = readPluginRpcError(error);
-  if (rpcError && Object.prototype.hasOwnProperty.call(PLUGIN_RPC_ERROR_CODE_NAMES, rpcError.code)) {
-    return PLUGIN_RPC_ERROR_CODE_NAMES[rpcError.code]!;
-  }
-  return null;
-}
-
-/**
- * Classifies a plugin worker RPC failure into a closed-enum cause and retryability flag
- * by matching only bounded structural patterns; raw worker text is never copied or exposed.
- */
-function classifyPluginTaskRpcError(
-  error: unknown,
-  rpcErrorCode: PluginTaskRpcErrorCodeName | null,
-  code: PluginEnvironmentTaskErrorCode | null,
-  workspaceFailureReason: PluginWorkspaceOperationFailureReason | null,
-): { cause?: PluginTaskErrorCause; retryable?: boolean } {
-  if (code) return { retryable: true };
-  if (workspaceFailureReason) {
-    return { retryable: !NON_RETRYABLE_WORKSPACE_FAILURE_REASONS.has(workspaceFailureReason) };
-  }
-  if (!rpcErrorCode) return {};
-  if (rpcErrorCode === "timeout") return { cause: "rpc_timeout", retryable: true };
-  if (rpcErrorCode === "worker_unavailable") return { cause: "worker_unavailable", retryable: true };
-  if (NON_RETRYABLE_PLUGIN_RPC_ERROR_CODES.has(rpcErrorCode)) {
-    return { cause: rpcErrorCode as PluginTaskErrorCause, retryable: false };
-  }
-  const rpcError = readPluginRpcError(error);
-  const rawMessage = typeof rpcError?.message === "string" ? rpcError.message : "";
-  if (/\b(?:etimedout|timed?\s*out|timeout|deadline\s+exceeded|aborterror|aborted)\b/i.test(rawMessage)) {
-    return { cause: "worker_timeout", retryable: true };
-  }
-  if (/\b(?:429|too\s+many\s+requests|rate[\s_-]*limit(?:ed|ing)?)\b/i.test(rawMessage)) {
-    return { cause: "upstream_rate_limited", retryable: true };
-  }
-  if (/\b(?:401|403|unauthorized|forbidden|permission\s+denied|access\s+denied|invalid\s+(?:api\s+)?(?:key|token|credential))\b/i.test(rawMessage)) {
-    return { cause: "upstream_auth_error", retryable: false };
-  }
-  if (/\b(?:404|410|not\s+found|no\s+such|does\s+not\s+exist)\b/i.test(rawMessage)) {
-    return { cause: "resource_not_found", retryable: false };
-  }
-  if (/\b(?:400|422|bad\s+request|invalid\s+(?:request|argument|parameter|input|payload)|validation\s+(?:error|failed)|unsupported\s+(?:operation|method|version))\b/i.test(rawMessage)) {
-    return { cause: "invalid_request", retryable: false };
-  }
-  if (/\b(?:econnrefused|econnreset|enotfound|eai_again|ehostunreach|enetunreach|epipe|socket\s+hang\s+up|fetch\s+failed|network\s+error|500|502|503|504|bad\s+gateway|service\s+unavailable|gateway\s+timeout)\b/i.test(rawMessage)) {
-    return { cause: "upstream_transport_error", retryable: true };
-  }
-  return { cause: "worker_exception", retryable: true };
-}
-
-/** Reads only closed-enum plugin task error metadata; never forwards raw worker text. */
-export function readPluginTaskError(error: unknown): PluginTaskOperationErrorMetadata | null {
-  for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
-    const raw = typeof current === "object" ? (current as { pluginTaskError?: unknown }).pluginTaskError : undefined;
-    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-      const record = raw as Record<string, unknown>;
-      const operation = typeof record.operation === "string" && PLUGIN_TASK_OPERATION_KINDS.has(record.operation)
-        ? record.operation as PluginEnvironmentTaskOperation["kind"] : null;
-      if (operation) {
-        const errorCode = typeof record.errorCode === "string"
-          && (ENVIRONMENT_TASK_ERROR_CODES as readonly string[]).includes(record.errorCode)
-          ? record.errorCode as PluginEnvironmentTaskErrorCode : undefined;
-        const rpcErrorCode = typeof record.rpcErrorCode === "string"
-          && PLUGIN_RPC_ERROR_CODE_NAME_SET.has(record.rpcErrorCode)
-          ? record.rpcErrorCode as PluginTaskRpcErrorCodeName : undefined;
-        const workspaceFailureReason = typeof record.workspaceFailureReason === "string"
-          && (WORKSPACE_OPERATION_FAILURE_REASONS as readonly string[]).includes(record.workspaceFailureReason)
-          ? record.workspaceFailureReason as PluginWorkspaceOperationFailureReason : undefined;
-        const cause = typeof record.cause === "string" && PLUGIN_TASK_ERROR_CAUSE_SET.has(record.cause)
-          ? record.cause as PluginTaskErrorCause : undefined;
-        const retryable = typeof record.retryable === "boolean" ? record.retryable : undefined;
-        return {
-          operation,
-          ...(errorCode ? { errorCode } : {}),
-          ...(rpcErrorCode ? { rpcErrorCode } : {}),
-          ...(workspaceFailureReason ? { workspaceFailureReason } : {}),
-          ...(cause ? { cause } : {}),
-          ...(retryable !== undefined ? { retryable } : {}),
-        };
-      }
-    }
-    current = typeof current === "object" ? (current as { cause?: unknown }).cause : undefined;
-  }
-  return null;
 }
 
 export function isSettledReadyRunnerState(state: Record<string, unknown>): boolean {
@@ -999,11 +821,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       ...(classification.cause ? { cause: classification.cause } : {}),
       ...(classification.retryable !== undefined ? { retryable: classification.retryable } : {}),
     };
-    const message = !code && workspaceFailureReason
-      ? (workspaceProviderFailureMessage(workspaceFailureReason) ?? DEFAULT_PLUGIN_TASK_UNAVAILABLE_MESSAGE)
-      : !code && isNonRetryablePluginTaskError(pluginTaskError)
-        ? `Plugin-provided Runner execution operation "${pluginTaskError.operation}" failed (${pluginTaskError.cause ?? pluginTaskError.rpcErrorCode ?? "non_retryable"}); automatic retry is disabled`
-        : DEFAULT_PLUGIN_TASK_UNAVAILABLE_MESSAGE;
+    const message = pluginTaskOperationFailureMessage(pluginTaskError, code, workspaceFailureReason);
     throw Object.assign(new Error(message),
       {
         ...(code

@@ -14,7 +14,7 @@ import { persistActivity } from "./activity-log.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { foldWaitingRetriesIntoContinuation } from "./fresh-continuation-retry-fold.js";
 import { logger } from "../middleware/logger.js";
-import { and, asc, desc, eq, exists, inArray, isNull, not, or, sql } from "drizzle-orm";
+import { and, asc, eq, exists, inArray, isNull, not, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests,
   agents,
@@ -54,142 +54,16 @@ import { parseHeartbeatPolicy } from "./heartbeat/timer-policy.js";
 import { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_BACKLOG_SHARE_PER_PASS, RECOVERY_CONTINUATION_MAX_HOLD_MS,
   recoveryContinuationHeldSince } from "./recovery-continuation-pacing.js";
 import { emitSystemTaskBlockedAfterCommit } from "./product-telemetry.js";
-import {
-  isNonRetryablePluginTaskError,
-  PLUGIN_TASK_OPERATION_FAILED_CODE,
-  PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
-  readPluginTaskError,
-  type PluginTaskOperationErrorMetadata,
-} from "./environment-task-runtime.js";
+import { evaluatePluginRpcRecoveryBackoff } from "./recovery/plugin-rpc-recovery-backoff.js";
+export {
+  PLUGIN_RPC_RECOVERY_BACKOFF_BASE_MS,
+  PLUGIN_RPC_RECOVERY_BACKOFF_MAX_MS,
+  PLUGIN_RPC_RECOVERY_MAX_ATTEMPTS,
+} from "./recovery/plugin-rpc-recovery-backoff.js";
 
 export { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_DELIVERY_BOUND_MS,
   RECOVERY_CONTINUATION_MAX_HOLD_MS } from "./recovery-continuation-pacing.js";
 const RECOVERY_CONTINUATION_PAGES_PER_PASS = 8;
-
-export const PLUGIN_RPC_RECOVERY_BACKOFF_BASE_MS = 60_000;
-export const PLUGIN_RPC_RECOVERY_BACKOFF_MAX_MS = 15 * 60_000;
-export const PLUGIN_RPC_RECOVERY_MAX_ATTEMPTS = 5;
-
-type PluginRpcRecoveryDecision =
-  | { kind: "allow" }
-  | { kind: "backoff"; retryAt: Date; consecutiveFailures: number; delayMs: number }
-  | {
-      kind: "stop";
-      reason: "non_retryable_plugin_rpc" | "plugin_rpc_retry_exhausted";
-      consecutiveFailures: number;
-      maxAttempts: number;
-      pluginTaskError: PluginTaskOperationErrorMetadata | null;
-    };
-
-function readRunPluginTaskError(run: {
-  resultJson?: Record<string, unknown> | null;
-}): PluginTaskOperationErrorMetadata | null {
-  return readPluginTaskError({ pluginTaskError: run.resultJson?.pluginTaskError });
-}
-
-function isPluginRpcFailedRun(run: {
-  status: string;
-  errorCode: string | null;
-  resultJson?: Record<string, unknown> | null;
-}): boolean {
-  if (!["failed", "timed_out", "interrupted"].includes(run.status)) return false;
-  return (
-    Boolean(readRunPluginTaskError(run)) ||
-    run.errorCode === PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE ||
-    run.errorCode === PLUGIN_TASK_OPERATION_FAILED_CODE
-  );
-}
-
-function isExplicitUserRetryRun(contextSnapshot: Record<string, unknown> | null | undefined): boolean {
-  if (!contextSnapshot || typeof contextSnapshot !== "object") return false;
-  return contextSnapshot.explicitUserContinuation === true || contextSnapshot.wakeReason === "task_retry";
-}
-
-async function evaluatePluginRpcRecoveryBackoff(
-  db: Db,
-  input: { companyId: string; issueId: string; sourceRunId: string; now: Date },
-): Promise<PluginRpcRecoveryDecision> {
-  const [sourceRun] = await db
-    .select({
-      id: heartbeatRuns.id,
-      status: heartbeatRuns.status,
-      errorCode: heartbeatRuns.errorCode,
-      resultJson: heartbeatRuns.resultJson,
-      finishedAt: heartbeatRuns.finishedAt,
-      updatedAt: heartbeatRuns.updatedAt,
-      createdAt: heartbeatRuns.createdAt,
-    })
-    .from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.sourceRunId)))
-    .limit(1);
-  if (!sourceRun || !isPluginRpcFailedRun(sourceRun)) return { kind: "allow" };
-
-  const sourcePluginTaskError = readRunPluginTaskError(sourceRun);
-  if (
-    sourceRun.errorCode === PLUGIN_TASK_OPERATION_FAILED_CODE ||
-    isNonRetryablePluginTaskError(sourcePluginTaskError)
-  ) {
-    return {
-      kind: "stop",
-      reason: "non_retryable_plugin_rpc",
-      consecutiveFailures: 1,
-      maxAttempts: PLUGIN_RPC_RECOVERY_MAX_ATTEMPTS,
-      pluginTaskError: sourcePluginTaskError,
-    };
-  }
-
-  const recentRuns = await db
-    .select({
-      id: heartbeatRuns.id,
-      status: heartbeatRuns.status,
-      errorCode: heartbeatRuns.errorCode,
-      resultJson: heartbeatRuns.resultJson,
-      contextSnapshot: heartbeatRuns.contextSnapshot,
-    })
-    .from(heartbeatRuns)
-    .where(
-      and(
-        eq(heartbeatRuns.companyId, input.companyId),
-        or(
-          eq(heartbeatRuns.nativeIssueId, input.issueId),
-          eq(heartbeatRuns.issueId, input.issueId),
-          sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}::text`,
-        ),
-        inArray(heartbeatRuns.status, ["succeeded", "failed", "timed_out", "interrupted", "cancelled"]),
-      ),
-    )
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
-    .limit(PLUGIN_RPC_RECOVERY_MAX_ATTEMPTS + 2);
-
-  let consecutiveFailures = 0;
-  for (const run of recentRuns) {
-    if (run.status === "succeeded" || !isPluginRpcFailedRun(run)) break;
-    consecutiveFailures += 1;
-    if (isExplicitUserRetryRun(run.contextSnapshot)) break;
-  }
-  consecutiveFailures = Math.max(1, consecutiveFailures);
-
-  if (consecutiveFailures >= PLUGIN_RPC_RECOVERY_MAX_ATTEMPTS) {
-    return {
-      kind: "stop",
-      reason: "plugin_rpc_retry_exhausted",
-      consecutiveFailures,
-      maxAttempts: PLUGIN_RPC_RECOVERY_MAX_ATTEMPTS,
-      pluginTaskError: sourcePluginTaskError,
-    };
-  }
-
-  const anchor = sourceRun.finishedAt ?? sourceRun.updatedAt ?? sourceRun.createdAt;
-  const delayMs = Math.min(
-    PLUGIN_RPC_RECOVERY_BACKOFF_MAX_MS,
-    PLUGIN_RPC_RECOVERY_BACKOFF_BASE_MS * 2 ** (consecutiveFailures - 1),
-  );
-  const retryAt = new Date(anchor.getTime() + delayMs);
-  if (input.now.getTime() < retryAt.getTime()) {
-    return { kind: "backoff", retryAt, consecutiveFailures, delayMs };
-  }
-  return { kind: "allow" };
-}
 
 /** An operator records observed outcomes; this is not permission to blindly retry. */
 /**
@@ -728,15 +602,26 @@ export async function deliverReconciledExecutions(
             ? "Automatic retry stopped because the plugin Runner operation failed with a non-retryable error. Inspect the plugin environment before retrying."
             : `Automatic retry stopped after ${pluginRpcBackoff.consecutiveFailures} consecutive plugin Runner RPC failures. Inspect the plugin environment before retrying.`;
           await db.transaction(async (tx) => {
+            const [currentTask] = await tx
+              .select()
+              .from(issues)
+              .where(and(eq(issues.companyId, action.companyId), eq(issues.id, task.id)))
+              .for("update");
+            const ownsTask =
+              currentTask != null &&
+              currentTask.assigneeAgentId === action.returnOwnerAgentId &&
+              !["done", "cancelled"].includes(currentTask.status) &&
+              (!currentTask.executionRunId || currentTask.executionRunId === decision.runId) &&
+              (!currentTask.checkoutRunId || currentTask.checkoutRunId === decision.runId);
             const [updated] = await tx
               .update(issueRecoveryActions)
               .set({
-                outcome: "blocked",
+                outcome: ownsTask ? "blocked" : "cancelled",
                 updatedAt: now,
                 nextAction: stopNote,
                 resolutionNote: stopNote,
                 evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
-                  continuationDelivery: "exhausted",
+                  continuationDelivery: ownsTask ? "exhausted" : "invalidated",
                   pluginRpcRecoveryStopped: {
                     reason: pluginRpcBackoff.reason,
                     consecutiveFailures: pluginRpcBackoff.consecutiveFailures,
@@ -756,7 +641,7 @@ export async function deliverReconciledExecutions(
               primaryId: action.id,
               delivery: "invalidated",
             });
-            if (task.status !== "blocked" && !["done", "cancelled"].includes(task.status)) {
+            if (ownsTask && currentTask.status !== "blocked") {
               const [projected] = await tx
                 .update(issues)
                 .set({
@@ -765,9 +650,9 @@ export async function deliverReconciledExecutions(
                   checkoutRunId: null,
                   updatedAt: now,
                 })
-                .where(and(eq(issues.companyId, action.companyId), eq(issues.id, task.id)))
+                .where(and(eq(issues.companyId, action.companyId), eq(issues.id, currentTask.id)))
                 .returning();
-              if (projected) await emitSystemTaskBlockedAfterCommit(tx, projected, task.status);
+              if (projected) await emitSystemTaskBlockedAfterCommit(tx, projected, currentTask.status);
             }
             await persistActivity(tx as unknown as Db, {
               companyId: action.companyId,
@@ -779,7 +664,7 @@ export async function deliverReconciledExecutions(
               runId: decision.runId,
               details: {
                 recoveryActionId: action.id,
-                outcome: "blocked",
+                outcome: ownsTask ? "blocked" : "cancelled",
                 reason: pluginRpcBackoff.reason,
                 consecutiveFailures: pluginRpcBackoff.consecutiveFailures,
               },

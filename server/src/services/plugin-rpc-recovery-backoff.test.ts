@@ -360,4 +360,53 @@ suite("plugin RPC recovery exponential backoff and bounded cap", () => {
       .where(eq(issueRecoveryActions.id, seeded.actionId));
     expect(updatedAction?.evidence.continuationDelivery).toBe("delivered");
   });
+
+  it("does not overwrite a newer execution owner or completed status when stopping exhausted plugin RPC retries", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const base = new Date("2026-12-18T12:00:00.000Z");
+    const seeded = await seedConsecutivePluginRpcFailures({ count: 5, lastFinishedAt: base });
+    const newerRunId = randomUUID();
+    // Insert a running run owned by another execution (with createdAt earlier than recordedAt
+    // so deliverReconciledExecutions reaches the plugin-RPC stop transaction and tests its lock+ownership check).
+    await db.insert(heartbeatRuns).values({
+      id: newerRunId,
+      companyId,
+      agentId,
+      issueId: seeded.issueId,
+      nativeIssueId: seeded.issueId,
+      runtimeMode: "native",
+      status: "running",
+      startedAt: new Date(base.getTime() - 5_000),
+      createdAt: new Date(base.getTime() - 5_000),
+      updatedAt: new Date(base.getTime() - 5_000),
+      contextSnapshot: { issueId: seeded.issueId },
+    });
+    await db
+      .update(issues)
+      .set({
+        status: "in_progress",
+        executionRunId: newerRunId,
+        checkoutRunId: newerRunId,
+      })
+      .where(eq(issues.id, seeded.issueId));
+
+    vi.setSystemTime(new Date(base.getTime() + 30 * 60_000));
+    const wake = makeWakeSpy();
+    await deliverReconciledExecutions(db, wake);
+    expect(wake).not.toHaveBeenCalled();
+
+    const [updatedIssue] = await db
+      .select()
+      .from(issues)
+      .where(eq(issues.id, seeded.issueId));
+    expect(updatedIssue?.status).toBe("in_progress");
+    expect(updatedIssue?.executionRunId).toBe(newerRunId);
+    expect(updatedIssue?.checkoutRunId).toBe(newerRunId);
+
+    const [updatedAction] = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.id, seeded.actionId));
+    expect(updatedAction?.evidence.continuationDelivery).toBe("invalidated");
+  });
 });

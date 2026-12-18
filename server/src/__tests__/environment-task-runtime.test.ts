@@ -921,6 +921,39 @@ describe("plugin-provided Runner execution", () => {
     });
     expect(capabilityErr.message).toContain("capability_denied");
     expect(JSON.stringify({ ...capabilityErr, message: capabilityErr.message })).not.toContain("secret-tenant");
+
+    // Bare numbers in ports or paths (e.g. :403, /404/) must not disable retries
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32002,
+      message: "connect ECONNREFUSED 127.0.0.1:403",
+    }));
+    const port403Err = await executeEnvironmentTask(database().db, workers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "describe" },
+    }).catch(caught => caught);
+    expect(port403Err.pluginTaskError).toEqual({
+      operation: "describe",
+      rpcErrorCode: "worker_error",
+      cause: "upstream_transport_error",
+      retryable: true,
+    });
+
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32002,
+      message: "worker failed on task 404 in batch 400",
+    }));
+    const bareNumberErr = await executeEnvironmentTask(database().db, workers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "describe" },
+    }).catch(caught => caught);
+    expect(bareNumberErr.pluginTaskError).toEqual({
+      operation: "describe",
+      rpcErrorCode: "worker_error",
+      cause: "worker_exception",
+      retryable: true,
+    });
   });
   it("accepts PRP identity characters and length limits", () => {
     for (const field of ["runnerId", "leaseId", "runId", "sessionId", "turnId", "itemId"]) {
