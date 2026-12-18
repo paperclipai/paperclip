@@ -461,6 +461,15 @@ async function isRetiredOwnAllocation(db: Db, workspace: Workspace, lease: Envir
   return Boolean(snapshot && !["pending", "uploaded"].includes(snapshot.status));
 }
 
+function isLocalDiskFullError(error: unknown): boolean {
+  for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth++) {
+    const code = (cause as { code?: unknown }).code;
+    if (code === "ENOSPC") return true;
+    if (cause instanceof Error && /\bENOSPC\b/.test(cause.message)) return true;
+  }
+  return false;
+}
+
 export async function prepareRemoteWorkspace(input: {
   db: Db; workspace: Workspace & Pick<typeof executionWorkspaces.$inferSelect, "providerRef">;
   runId: string; issueId?: string | null; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
@@ -520,12 +529,12 @@ export async function prepareRemoteWorkspace(input: {
         retiredCheckPromise.catch(() => undefined);
         const snapshot = await measureRunPhase("workspace.remote.snapshot_lookup", () => getWorkspaceSnapshot(input.db, { companyId: input.workspace.companyId, workspaceId: input.workspace.id, snapshotId: initial.snapshotId! }));
         if (!snapshot) throw new Error("remote_workspace_snapshot_missing");
+        step = "snapshot_download";
         const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-restore-"));
         try {
           const archivePath = path.join(scratch, "workspace.pcws");
-          step = "snapshot_download";
           const downloadPromise = measureRunPhase("workspace.remote.snapshot_download", () => loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: snapshot, targetPath: archivePath,
-            timing: restoreTiming }));
+            temporaryParent: scratch, timing: restoreTiming }));
           const [retiredResult, downloadResult] = await Promise.allSettled([retiredCheckPromise, downloadPromise]);
           if (retiredResult.status === "rejected") {
             step = "snapshot_lookup";
@@ -541,13 +550,22 @@ export async function prepareRemoteWorkspace(input: {
             restorationIdentity: preparationIdentity, restorationEpoch: initial.epoch, allowEmptyRoot: migration !== null,
             allocationFiles: migration ? workspaceAllocationFiles(input.lease, remoteRoot) : [],
             replaceRetiredRoot }));
-        } finally { await rm(scratch, { recursive: true, force: true }); }
+        } finally { await rm(scratch, { recursive: true, force: true }).catch(() => undefined); }
       } catch (error) {
         // Cancellation keeps its own handling, as do lookup refusals.
         if ((error instanceof Error && error.name === "AbortError") || (error instanceof HttpError && step === "snapshot_lookup")) throw error;
         // Storage reports a missing saved object as 404. Retrying cannot restore it.
         const objectMissing = error instanceof HttpError && step === "snapshot_download" && error.status === 404;
         if (objectMissing) throw new RemoteWorkspaceRestoreError(step, false, new Error("remote_workspace_snapshot_object_missing"));
+        // Server /tmp exhaustion during snapshot download is not a storage provider outage
+        // and retrying into the same full /tmp will fail again.
+        if (step === "snapshot_download" && isLocalDiskFullError(error)) {
+          throw new RemoteWorkspaceRestoreError(
+            step,
+            false,
+            Object.assign(new Error("remote_workspace_host_disk_full"), { cause: error, code: "ENOSPC" }),
+          );
+        }
         // A missing saved version cannot be fixed by retrying. Otherwise a retry
         // is offered only while this run still owns the same unchanged, clean
         // saved version; a failed restore never publishes over existing files.
