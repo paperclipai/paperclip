@@ -3,7 +3,12 @@ import path from "node:path";
 import * as p from "@clack/prompts";
 import type { Command } from "commander";
 import { readConfig, resolveConfigPath } from "../config/store.js";
-import { resolvePaperclipInstanceId, resolvePaperclipInstanceRoot } from "../config/home.js";
+import {
+  HEALTH_PROBE_TOKEN_HEADER,
+  resolveInstanceHealthToken,
+  resolvePaperclipInstanceId,
+  resolvePaperclipInstanceRoot,
+} from "../config/home.js";
 import { detectServiceManager, type ServiceManager, type ServiceStatus } from "../services/service-manager.js";
 import { ensureServiceShim } from "../onboard-service.js";
 import { buildLocalHealthUrl } from "../utils/health-url.js";
@@ -32,8 +37,16 @@ function healthUrl(instanceId: string): string {
 
 async function probeHealth(instanceId: string): Promise<HealthResult> {
   try {
+    const token = resolveInstanceHealthToken(instanceId);
+    const headers: Record<string, string> = {};
+    if (token) {
+      headers[HEALTH_PROBE_TOKEN_HEADER] = token;
+    }
     const url = healthUrl(instanceId);
-    const response = await fetch(url, { signal: AbortSignal.timeout(2_000) });
+    const response = await fetch(url, {
+      signal: AbortSignal.timeout(2_000),
+      headers,
+    });
     const body = await response.json().catch((error: unknown) => {
       if (error instanceof SyntaxError) return null;
       throw error;
