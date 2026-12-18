@@ -7,7 +7,7 @@ import { IssueCreatedFromNote } from "@/components/task-detail/IssueCreatedFromN
 import { RelationNavigationList, resolveTaskDetailSubtaskState } from "@/components/task-detail/TaskDetailRelationsPanel";
 import { TaskGroup } from "@/components/task-detail/TaskDetailTasksPanel";
 import { Button } from "@/components/ui/button";
-import { LazyHoverTooltip } from "@/components/ui/tooltip";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { TASK_PANEL_ALL_TASKS_LIMIT, useTaskPanelAllTasks } from "@/hooks/useTaskPanelAllTasks";
 import { useTaskPanelPeople } from "@/hooks/useTaskPanelPeople";
 import { issueStatusOrder } from "@/lib/issue-filters";
@@ -121,8 +121,9 @@ function AllTasksHeader({ open, count, onToggle }: { open: boolean; count: strin
 function StatusChip({ status, count, active, onToggle }: { status: string; count: number; active: boolean; onToggle: () => void }) {
   const label = taskStatusLabel(status);
   return (
-    <LazyHoverTooltip content={label} side="bottom" sideOffset={6}>
-      <button
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
         type="button"
         aria-pressed={active}
         aria-label={`${label}, ${count} ${count === 1 ? "task" : "tasks"}`}
@@ -135,10 +136,12 @@ function StatusChip({ status, count, active, onToggle }: { status: string; count
             : "border-border text-muted-foreground hover:bg-accent/50 hover:text-foreground",
         )}
       >
-        <StatusIcon status={status} size="sm" />
-        {count}
-      </button>
-    </LazyHoverTooltip>
+          <StatusIcon status={status} size="sm" />
+          {count}
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="bottom" sideOffset={6}>{label}</TooltipContent>
+    </Tooltip>
   );
 }
 

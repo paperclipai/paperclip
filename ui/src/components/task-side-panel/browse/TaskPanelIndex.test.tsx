@@ -141,3 +141,32 @@ it("carries the Tasks tab to the task whose title is clicked", async () => {
   expect(isTasksTabCarriedTo({ id: "acm-3", identifier: "ACM-3" })).toBe(true);
   expect(peek.open).not.toHaveBeenCalled();
 });
+
+function pointer(target: Element, type: string) {
+  const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0 });
+  Object.defineProperty(event, "pointerType", { value: "mouse" });
+  act(() => { target.dispatchEvent(event); });
+}
+
+it("keeps a row's side panel button in place through hover and press, so the click lands", async () => {
+  await render();
+  const find = () => button((element) => element.getAttribute("aria-label") === "Open ACM-3 in the side panel");
+  pointer(find(), "pointerover");
+  const hovered = find();
+  pointer(hovered, "pointerdown");
+  expect(hovered.isConnected).toBe(true);
+  await act(async () => hovered.click());
+  expect(peek.open).toHaveBeenCalledWith({ taskRef: "ACM-3", title: "Build the page" });
+});
+
+it("keeps a status chip in place through hover and press, so the filter toggles", async () => {
+  await render();
+  await act(async () => button((element) => element.textContent?.startsWith("All tasks") === true).click());
+  const find = () => button((element) => element.getAttribute("aria-label") === "Done, 2 tasks");
+  pointer(find(), "pointerover");
+  const hovered = find();
+  pointer(hovered, "pointerdown");
+  expect(hovered.isConnected).toBe(true);
+  await act(async () => hovered.click());
+  expect(find().getAttribute("aria-pressed")).toBe("true");
+});

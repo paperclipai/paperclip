@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { PanelRight } from "lucide-react";
 import { StatusIcon } from "@/components/StatusIcon";
-import { LazyHoverTooltip } from "@/components/ui/tooltip";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { TASK_PANEL_PEEK_SHORTCUT, useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import {
@@ -55,17 +55,12 @@ function PeekButton({ task }: { task: TaskPanelBrowseTask }) {
   if (!peek || peek.currentTaskRefs.includes(taskRef)) return null;
   const shown = peek.isOpen(taskRef);
   return (
-    <LazyHoverTooltip
-      side="top"
-      sideOffset={4}
-      content={(
-        <span className="flex items-center gap-2">
-          {shown ? "Showing in side panel" : "Open in side panel"}
-          {shown ? null : <kbd className="font-sans opacity-70">{TASK_PANEL_PEEK_SHORTCUT}</kbd>}
-        </span>
-      )}
-    >
-      <button
+    // A plain tooltip on purpose: the lazy one swaps its trigger for a new
+    // element when the pointer presses it, and a press on a swapped element
+    // never becomes a click.
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
         type="button"
         data-task-peek=""
         aria-label={`${shown ? "Show" : "Open"} ${task.identifier ?? task.title} in the side panel`}
@@ -76,9 +71,14 @@ function PeekButton({ task }: { task: TaskPanelBrowseTask }) {
         )}
         onClick={() => peek.open({ taskRef, title: task.title })}
       >
-        <PanelRight className="size-4" aria-hidden />
-      </button>
-    </LazyHoverTooltip>
+          <PanelRight className="size-4" aria-hidden />
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="top" align="end" sideOffset={4} className="flex items-center gap-2">
+        {shown ? "Showing in side panel" : "Open in side panel"}
+        {shown ? null : <kbd className="font-sans opacity-70">{TASK_PANEL_PEEK_SHORTCUT}</kbd>}
+      </TooltipContent>
+    </Tooltip>
   );
 }
 

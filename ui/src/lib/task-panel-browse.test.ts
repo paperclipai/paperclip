@@ -48,7 +48,7 @@ describe("task panel browse", () => {
       { status: "todo" }, { status: "in_progress" }, { status: "done" }, { status: "in_progress" }, { status: "blocked" },
     ])).toBe("2 in progress, 1 blocked, 1 to do");
     expect(summarizeOpenSubtasks([{ status: "done" }, { status: "done" }])).toBe("All complete");
-    expect(summarizeOpenSubtasks([{ status: "awaiting_input" }])).toBe("1 awaiting input");
+    expect(summarizeOpenSubtasks([{ status: "awaiting_input" as "todo" }])).toBe("1 awaiting input");
   });
 
   it("names how recently a task changed", () => {
