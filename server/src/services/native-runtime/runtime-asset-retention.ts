@@ -93,6 +93,11 @@ export async function removeRuntimeAssetTree(directory: string) {
 
 export function runtimeAssetRetention(db: Db) {
   let next: number | null = null;
+  // After an inconclusive pin read, hold the read for one access-lease
+  // interval so every asset use does not repeat the capped query while the
+  // pinning runs stay above it. The hold only delays deletion; a wake inside
+  // it still scans the filesystem, and the first use after it reconsiders.
+  let pinReadHeldUntil = 0;
   async function tick(signal: AbortSignal) {
     next = null;
     const directory = path.join(root(), "manifests");
@@ -129,8 +134,10 @@ export function runtimeAssetRetention(db: Db) {
       }
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     if (!candidates.length) return; // No SQL merely to discover idle history.
+    if (pinReadHeldUntil > Date.now()) return;
     const pins = await protectedAssets(db);
-    if (!pins) return; // Reconsider on the next asset use or startup, without polling.
+    if (!pins) { pinReadHeldUntil = Date.now() + TOUCH_MS; return; } // Reconsider on the first asset use after the hold, without polling.
+    pinReadHeldUntil = 0;
     const eligible = candidates.filter(entry => !pins.has(entry.digest));
     for (const { digest } of eligible.slice(0, 32)) {
       signal.throwIfAborted();
