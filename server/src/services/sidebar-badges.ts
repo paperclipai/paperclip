@@ -58,59 +58,6 @@ export function sidebarBadgeService(db: Db) {
       const joinRequestsInputPromise = extra?.promises?.joinRequests ?? Promise.resolve(extra?.joinRequests ?? []);
       const unreadTouchedIssuesPromise = extra?.promises?.unreadTouchedIssues ?? Promise.resolve(extra?.unreadTouchedIssues ?? 0);
 
-      // Literal LIMIT 200 lets PostgreSQL's generic_plan (when DATABASE_PREPARED_STATEMENTS=true)
-      // prove the 200-row cap and choose an early-stopping backward index scan on
-      // heartbeat_runs (company_id, created_at DESC) instead of estimating 10% of the table.
-      const recentRuns = db
-        .select({
-          id: heartbeatRuns.id,
-          agentId: heartbeatRuns.agentId,
-          scopeKind: heartbeatRuns.scopeKind,
-          issueId: heartbeatRuns.issueId,
-          status: heartbeatRuns.status,
-          responsibleUserId: heartbeatRuns.responsibleUserId,
-          createdAt: heartbeatRuns.createdAt,
-        })
-        .from(heartbeatRuns)
-        .innerJoin(agents, eq(heartbeatRuns.agentId, agents.id))
-        .where(
-          and(
-            eq(heartbeatRuns.companyId, companyId),
-            eq(agents.companyId, companyId),
-            not(eq(agents.status, "terminated")),
-          ),
-        )
-        .orderBy(desc(heartbeatRuns.createdAt))
-        .limit(sql.raw("200") as unknown as number)
-        .as("recent_runs");
-
-      const observedRuns = db.select({
-        id: recentRuns.id,
-        agentId: recentRuns.agentId,
-        scopeKind: recentRuns.scopeKind,
-        issueId: recentRuns.issueId,
-        status: recentRuns.status,
-        responsibleUserId: recentRuns.responsibleUserId,
-        createdAt: recentRuns.createdAt,
-        observedOrder: sql<number>`row_number() over ()`.as("observed_order"),
-      }).from(recentRuns).as("observed_runs");
-      const rankedRuns = db.select({
-        id: observedRuns.id,
-        scopeKind: observedRuns.scopeKind,
-        issueId: observedRuns.issueId,
-        status: observedRuns.status,
-        responsibleUserId: observedRuns.responsibleUserId,
-        createdAt: observedRuns.createdAt,
-        agentRunRank: sql<number>`row_number() over (partition by ${observedRuns.agentId} order by ${observedRuns.createdAt} desc, ${observedRuns.observedOrder})`.as("agent_run_rank"),
-      }).from(observedRuns).as("ranked_runs");
-      const mineCondition = extra?.currentUserId === undefined
-        ? undefined
-        : !extra.currentUserId
-          ? sql<boolean>`false`
-          : extra.currentUserId === "local-board"
-            ? or(eq(rankedRuns.responsibleUserId, "local-board"), isNull(rankedRuns.responsibleUserId), eq(rankedRuns.responsibleUserId, ""))
-            : eq(rankedRuns.responsibleUserId, extra.currentUserId);
-
       const approvalRowsPromise = approvalReadConditionPromise.then((approvalReadCondition) =>
         db
           .select({ id: approvals.id, updatedAt: approvals.updatedAt })
@@ -124,21 +71,80 @@ export function sidebarBadgeService(db: Db) {
           ),
       );
 
-      const candidatesPromise = db
-        .select({
-          id: rankedRuns.id,
-          scopeKind: rankedRuns.scopeKind,
-          issueId: rankedRuns.issueId,
-          createdAt: rankedRuns.createdAt,
-        })
-        .from(rankedRuns)
-        .where(
-          and(
-            eq(rankedRuns.agentRunRank, 1),
-            inArray(rankedRuns.status, ["failed", "timed_out"]),
-            mineCondition,
-          ),
-        );
+      const candidatesPromise = extra?.currentUserId !== undefined && !extra.currentUserId
+        ? Promise.resolve<
+            Array<{
+              id: string;
+              scopeKind: "company" | "issue";
+              issueId: string | null;
+              createdAt: Date;
+            }>
+          >([])
+        : (() => {
+            // Literal LIMIT 200 lets PostgreSQL's generic_plan (when DATABASE_PREPARED_STATEMENTS=true)
+            // prove the 200-row cap and choose an early-stopping backward index scan on
+            // heartbeat_runs (company_id, created_at DESC) instead of estimating 10% of the table.
+            const recentRuns = db
+              .select({
+                id: heartbeatRuns.id,
+                agentId: heartbeatRuns.agentId,
+                scopeKind: heartbeatRuns.scopeKind,
+                issueId: heartbeatRuns.issueId,
+                status: heartbeatRuns.status,
+                responsibleUserId: heartbeatRuns.responsibleUserId,
+                createdAt: heartbeatRuns.createdAt,
+              })
+              .from(heartbeatRuns)
+              .innerJoin(agents, eq(heartbeatRuns.agentId, agents.id))
+              .where(
+                and(
+                  eq(heartbeatRuns.companyId, companyId),
+                  eq(agents.companyId, companyId),
+                  not(eq(agents.status, "terminated")),
+                ),
+              )
+              .orderBy(desc(heartbeatRuns.createdAt))
+              .limit(sql.raw("200") as unknown as number)
+              .as("recent_runs");
+
+            const latestRuns = db
+              .selectDistinctOn([recentRuns.agentId], {
+                id: recentRuns.id,
+                scopeKind: recentRuns.scopeKind,
+                issueId: recentRuns.issueId,
+                status: recentRuns.status,
+                responsibleUserId: recentRuns.responsibleUserId,
+                createdAt: recentRuns.createdAt,
+              })
+              .from(recentRuns)
+              .orderBy(recentRuns.agentId, desc(recentRuns.createdAt), sql`row_number() over ()`)
+              .as("latest_runs");
+
+            const mineCondition = extra?.currentUserId === undefined
+              ? undefined
+              : extra.currentUserId === "local-board"
+                ? or(
+                    eq(latestRuns.responsibleUserId, "local-board"),
+                    isNull(latestRuns.responsibleUserId),
+                    eq(latestRuns.responsibleUserId, ""),
+                  )
+                : eq(latestRuns.responsibleUserId, extra.currentUserId);
+
+            return db
+              .select({
+                id: latestRuns.id,
+                scopeKind: latestRuns.scopeKind,
+                issueId: latestRuns.issueId,
+                createdAt: latestRuns.createdAt,
+              })
+              .from(latestRuns)
+              .where(
+                and(
+                  inArray(latestRuns.status, ["failed", "timed_out"]),
+                  mineCondition,
+                ),
+              );
+          })();
 
       const [approvalRows, candidates, dismissals, joinRequestRows, unreadTouchedIssues] = await Promise.all([
         approvalRowsPromise,
