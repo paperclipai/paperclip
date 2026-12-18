@@ -185,7 +185,7 @@ describe("git workspace sync", () => {
     const failure = error as Error & { name?: string; code?: unknown };
     expect(failure.name).toBe("AbortError");
     expect(failure.code).toBe("ABORT_ERR");
-    expect(failure.message.startsWith("Command timed out")).toBe(false);
+    expect(failure.message).toBe("The operation was aborted");
   });
 
   it("leaves an output-limit rejection message unchanged", async () => {
@@ -198,8 +198,20 @@ describe("git workspace sync", () => {
     expect(error).toBeInstanceOf(Error);
     const failure = error as Error & { name?: string; code?: unknown };
     expect(failure.code).toBe("ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
-    expect(failure.message.startsWith("Command timed out")).toBe(false);
-    expect(failure.message).toContain("maxBuffer length exceeded");
+    expect(failure.message).toBe("stdout maxBuffer length exceeded");
+  });
+
+  it("keeps the command-failed prefix for an ordinary git failure", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-git-failed-message-"));
+    cleanupDirs.push(rootDir);
+    const repo = await createRepo(rootDir);
+
+    const error = await runLocalGit(repo, ["rev-parse", "--verify", "refs/heads/missing-branch"])
+      .catch((error: unknown) => error);
+    expect(error).toBeInstanceOf(Error);
+    const failure = error as Error & { code?: unknown };
+    expect(failure.code).toBe(128);
+    expect(failure.message.startsWith("Command failed: ")).toBe(true);
   });
 
   it("snapshots a generated directory with more than 1 MiB of filenames", async () => {

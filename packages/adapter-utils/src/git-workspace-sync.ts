@@ -128,7 +128,8 @@ export async function runLocalGit(
       },
       (error, stdout, stderr) => {
         if (error) {
-          if (error.killed && options.signal?.aborted !== true && error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+          const killedByTimeout = error.killed && error.signal != null && error.code == null && options.signal?.aborted !== true;
+          if (killedByTimeout) {
             error.message = error.message.replace(
               /^Command failed: /,
               `Command timed out after ${timeout} ms (signal ${error.signal}): `,
