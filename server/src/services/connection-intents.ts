@@ -604,16 +604,24 @@ export function connectionIntentService(db: Db) {
   async function search(claims: ConnectionRunClaims, query: string, options: { retryProviderChoice?: boolean } = {}): Promise<ConnectionsSearchResult> {
     const pendingManagement: PendingManagement = new Map();
     const result = await searchResults(claims, query, options, pendingManagement);
-    // Attach management only to returned results, a few at a time.
+    // Attach management only to returned results, a few at a time. The
+    // resolvers are keyed by the result objects searchResults returns; a
+    // failure stops the other workers before they take another result.
     const pending = result.results.flatMap(item => {
       const resolve = pendingManagement.get(item);
       return resolve ? [{ item, resolve }] : [];
     });
     let next = 0;
+    let failed = false;
     await Promise.all(Array.from({ length: Math.min(SEARCH_MANAGEMENT_CONCURRENCY, pending.length) }, async () => {
-      while (next < pending.length) {
+      while (!failed && next < pending.length) {
         const entry = pending[next++]!;
-        entry.item.methods = await entry.resolve();
+        try {
+          entry.item.methods = await entry.resolve();
+        } catch (error) {
+          failed = true;
+          throw error;
+        }
       }
     }));
     return result;

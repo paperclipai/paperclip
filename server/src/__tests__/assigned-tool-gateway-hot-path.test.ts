@@ -7,6 +7,7 @@ import {
   HEALTHY_CONNECTION_REFRESH_INTERVAL_MS,
   isUnchangedRecentHealthyState,
 } from "../services/tool-gateway.js";
+import { toolAccessPolicyService, type DecidedToolAccessContext } from "../services/tool-access-policy.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createListingFixture, recordingDb } from "./helpers/tool-gateway-listing-fixture.js";
 
@@ -241,5 +242,28 @@ describeEmbeddedPostgres("assigned tool gateway hot path", () => {
     expect(count(policyAgentRead)).toBe(0);
     expect(count(policyIssueRead)).toBe(1);
     expect(recorder.statements.length).toBeLessThanOrEqual(31);
+  });
+
+  it("reuses a decided context only for the exact input it was decided for", async () => {
+    const { fixture } = await readFixture(3, 1);
+    const recorder = recordingDb(db);
+    const policy = toolAccessPolicyService(recorder.db);
+    const input = {
+      companyId: fixture.company.id,
+      actor: { actorType: "agent" as const, actorId: fixture.agent.id, agentId: fixture.agent.id },
+      runContext: { heartbeatRunId: fixture.run.id, issueId: fixture.issue.id, projectId: fixture.project.id },
+      request: { toolName: "tool_0000", catalogEntryId: fixture.entries[0]!.id, connectionId: fixture.connection.id, arguments: { query: "x" } },
+      consumeRateLimit: true,
+    };
+    let decided: DecidedToolAccessContext | undefined;
+    const decision = await policy.decide(input, { captureContext: (context) => { decided = context; } });
+    expect(decided?.input).toBe(input);
+    const agentReads = () => recorder.statements.filter((statement) => /^select "id" from "agents" where/.test(statement)).length;
+    const before = agentReads();
+    await policy.writeAudit(input, decision, undefined, decided);
+    expect(agentReads()).toBe(before);
+    // A copy of the input is a different request: its context is read again.
+    await policy.writeAudit({ ...input }, decision, undefined, decided);
+    expect(agentReads()).toBe(before + 1);
   });
 });

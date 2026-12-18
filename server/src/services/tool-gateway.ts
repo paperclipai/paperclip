@@ -208,7 +208,8 @@ import type {
   AgentToolDescriptor,
   PluginToolDispatcher,
 } from "./plugin-tool-dispatcher.js";
-import { logActivity, publishActivity, resolveResponsibleUserIdForActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
+import { createGatewaySessionAttribution, type VerifiedGatewaySessionRows } from "./tool-gateway-session-attribution.js";
 import { secretService } from "./secrets.js";
 import { connectionGrantCredentialRef, resolveConnectionGrantSecret } from "./connection-credentials.js";
 import { railwayCommandBudgetMs, createRailwayClient, isRailwayConnection, isRailwayEndpoint, isRailwayToolBlocked, normalizeRailwayToolName, RAILWAY_API_URL, RAILWAY_TOOL_PREFIX, RailwayError } from "./railway.js";
@@ -280,6 +281,7 @@ import {
   runContextSnapshotString,
   seedToolAccessDecisionCache,
   toolAccessPolicyService,
+  type DecidedToolAccessContext,
   type ToolAccessDecisionCache,
 } from "./tool-access-policy.js";
 import { toolDiscoveryScheduler, ToolDiscoveryBusyError } from "./tool-discovery-scheduler.js";
@@ -1943,13 +1945,27 @@ export function createToolGatewayService(
     "deny_missing_tool",
   ]);
 
+  /**
+   * Collects the context a decision loaded for exactly `input`, so the call's
+   * invocation record and audit reuse it instead of reading it again.
+   */
+  function decidedContextFor(input: ToolAccessDecisionInput) {
+    let decided: DecidedToolAccessContext | undefined;
+    return {
+      captureContext: (context: DecidedToolAccessContext) => {
+        if (context.input === input) decided = context;
+      },
+      get context() { return decided; },
+    };
+  }
+
   async function recordToolInvocation(
     input: ToolAccessDecisionInput,
     decision: ToolAccessDecision,
-    recordOptions?: { claimIdempotencyKey?: boolean },
+    recordOptions?: { claimIdempotencyKey?: boolean; decidedContext?: DecidedToolAccessContext },
   ) {
     if (!decision.allowed && INVALID_CONTEXT_DENIAL_CODES.has(decision.reasonCode)) {
-      await policyService.writeAudit(input, decision);
+      await policyService.writeAudit(input, decision, undefined, recordOptions?.decidedContext);
       throw new ToolGatewayHttpError(
         policyErrorStatus(decision),
         decision.explanation,
@@ -2780,39 +2796,9 @@ export function createToolGatewayService(
     });
   }
 
-  // Context rows a named-gateway authentication read and verified, keyed by
-  // the session object it produced, for seeding that operation's listing.
-  const verifiedSessionRows = new WeakMap<ToolGatewaySession, Parameters<typeof seedToolAccessDecisionCache>[1]>();
-  // The run's responsible user as that authentication read it.
-  const verifiedRunResponsibleUsers = new WeakMap<ToolGatewaySession, { runId: string; responsibleUserId: string; readAt: number }>();
-
-  // One gateway operation writes several activity rows with the same actor,
-  // run and issue. Resolve their responsible person once per session object;
-  // every authentication creates a new session; the age bound covers a caller
-  // that keeps one session object across operations.
-  const SESSION_ACTIVITY_RESPONSIBLE_USER_TTL_MS = 10_000;
-  const sessionActivityResponsibleUsers = new WeakMap<ToolGatewaySession, Map<string, { at: number; value: Promise<string | null> }>>();
-  function sessionActivityResponsibleUser(session: ToolGatewaySession, activity: Omit<LogActivityInput, "details">) {
-    const key = [activity.companyId, activity.actorType, activity.actorId, activity.runId ?? "", activity.issueId ?? "",
-      activity.agentId ?? "", activity.entityType, activity.entityId].join("\0");
-    let resolved = sessionActivityResponsibleUsers.get(session);
-    if (!resolved) {
-      resolved = new Map();
-      sessionActivityResponsibleUsers.set(session, resolved);
-    }
-    const cached = resolved.get(key);
-    if (cached && Date.now() - cached.at < SESSION_ACTIVITY_RESPONSIBLE_USER_TTL_MS) return cached.value;
-    // Activity attribution reads the run's responsible user first; this
-    // operation's authentication already read that row.
-    const verifiedRun = verifiedRunResponsibleUsers.get(session);
-    const entry = { at: Date.now(), value: activity.actorType !== "user" && verifiedRun && activity.runId === verifiedRun.runId
-      && Date.now() - verifiedRun.readAt < SESSION_ACTIVITY_RESPONSIBLE_USER_TTL_MS
-      ? Promise.resolve(verifiedRun.responsibleUserId)
-      : resolveResponsibleUserIdForActivity(db, activity) };
-    resolved.set(key, entry);
-    entry.value.catch(() => { if (resolved!.get(key) === entry) resolved!.delete(key); });
-    return entry.value;
-  }
+  // What each authenticated session already read: listing seeds and the
+  // responsible person for its activity rows.
+  const sessionAttribution = createGatewaySessionAttribution<ToolGatewaySession>(db);
 
   async function writeAudit(input: {
     session?: ToolGatewaySession | null;
@@ -2958,7 +2944,7 @@ export function createToolGatewayService(
     } satisfies Omit<LogActivityInput, "details">;
     await logActivity(db, {
       ...activity,
-      ...(input.session ? { responsibleUserIdOverride: await sessionActivityResponsibleUser(input.session, activity) } : {}),
+      ...(input.session ? { responsibleUserIdOverride: await sessionAttribution.responsibleUserId(input.session, activity) } : {}),
       details: {
         gatewaySessionId: input.session?.id ?? null,
         gatewayId: input.session?.gatewayId ?? null,
@@ -4344,7 +4330,7 @@ export function createToolGatewayService(
       (session.agentId || (tool.providerType !== "paperclip_self" && tool.providerType !== "paperclip_plugin")),
     );
     return withScopedDecisionCache(matchingToolDiscoveryScope(db, session), async (decisionCache) => {
-      const verified = verifiedSessionRows.get(session);
+      const verified = sessionAttribution.verifiedRows(session);
       if (verified || session.agentId) {
         seedToolAccessDecisionCache(decisionCache, {
           ...verified,
@@ -10729,7 +10715,7 @@ export function createToolGatewayService(
     }
     let agentId = row.gateway.agentId ?? (nativeAssignment ? nativeOwner as string : null);
     let runId: string | null = null;
-    let verifiedRows: Parameters<typeof seedToolAccessDecisionCache>[1] | undefined;
+    let verifiedRows: VerifiedGatewaySessionRows | undefined;
     let verifiedRunResponsibleUserId: string | null = null;
     let responsibleUserId: string | null = null;
     let issueId = row.gateway.issueId;
@@ -10887,10 +10873,7 @@ export function createToolGatewayService(
     if (lastUsedResult.status === "rejected") throw lastUsedResult.reason;
     if (limitResult.status === "rejected") throw limitResult.reason;
     const authenticated = await captureSessionIdentity(session);
-    if (verifiedRows) verifiedSessionRows.set(authenticated, verifiedRows);
-    if (verifiedRows?.run && verifiedRunResponsibleUserId?.trim()) {
-      verifiedRunResponsibleUsers.set(authenticated, { runId: verifiedRows.run.id, responsibleUserId: verifiedRunResponsibleUserId.trim(), readAt: Date.now() });
-    }
+    if (verifiedRows) sessionAttribution.recordAuthentication(authenticated, verifiedRows, verifiedRunResponsibleUserId);
     return authenticated;
   }
 
@@ -14801,7 +14784,8 @@ export function createToolGatewayService(
           idempotencyKey: input.idempotencyKey,
           consumeRateLimit: true,
         });
-        let accessDecision = await policyService.decide(decisionInput);
+        const decided = decidedContextFor(decisionInput);
+        let accessDecision = await policyService.decide(decisionInput, { captureContext: decided.captureContext });
         if (session.createdByUserId) {
           accessDecision = { ...accessDecision, policyExplanation: { ...accessDecision.policyExplanation, sessionOpenedByUserId: session.createdByUserId } };
         }
@@ -14823,11 +14807,12 @@ export function createToolGatewayService(
         const recorded = await recordToolInvocation(
           decisionInput,
           accessDecision,
-          accessDecision.reasonCode === "github_repo_outside_app_installations"
-            ? { claimIdempotencyKey: false }
-            : undefined,
+          {
+            ...(accessDecision.reasonCode === "github_repo_outside_app_installations" ? { claimIdempotencyKey: false } : {}),
+            decidedContext: decided.context,
+          },
         );
-        await policyService.writeAudit(decisionInput, accessDecision);
+        await policyService.writeAudit(decisionInput, accessDecision, undefined, decided.context);
         invocationId = recorded.invocation.id;
         const retryingSlackRateLimit = recorded.replayed && accessDecision.allowed && tool.providerType === "paperclip_slack_chat" && session.agentId && session.runId && session.issueId
           ? await claimSlackRateLimitRetry(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId }, invocationId)
@@ -15413,12 +15398,14 @@ export function createToolGatewayService(
         parameters: requestedParameters,
         consumeRateLimit: true,
       });
-      const accessDecision = await policyService.decide(decisionInput);
+      const decided = decidedContextFor(decisionInput);
+      const accessDecision = await policyService.decide(decisionInput, { captureContext: decided.captureContext });
       const recorded = await recordToolInvocation(
         decisionInput,
         accessDecision,
+        { decidedContext: decided.context },
       );
-      await policyService.writeAudit(decisionInput, accessDecision);
+      await policyService.writeAudit(decisionInput, accessDecision, undefined, decided.context);
       invocationId = recorded.invocation.id;
 
       if (recorded.replayed) {
