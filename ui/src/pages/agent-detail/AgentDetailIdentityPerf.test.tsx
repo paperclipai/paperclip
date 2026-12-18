@@ -13,6 +13,7 @@ import {
   resetPageContentGatesForTest,
 } from "@/lib/browser-tracing/page-content-gates";
 import { AgentDetail } from "@/pages/AgentDetail";
+import { AgentHistoryDialog } from "@/pages/agent-detail/AgentHistoryDialog";
 
 const mockAgentsApi = vi.hoisted(() => ({
   get: vi.fn(),
@@ -24,6 +25,7 @@ const mockAgentsApi = vi.hoisted(() => ({
   instructionsFile: vi.fn(),
   instructionCandidates: vi.fn(),
   renameInstructionsFile: vi.fn(),
+  listConfigRevisions: vi.fn(),
   rawInstructionsFile: vi.fn(() => "/api/agents/raw"),
   downloadInstructionsFile: vi.fn(() => "/api/agents/download"),
 }));
@@ -705,5 +707,79 @@ describe("AgentDetail Identity readiness, parallel entry fetch, and agents dedup
       expect.objectContaining({ path: "AGENTS.md", renameTo: "RENAMED.md" }),
       COMPANY_ID,
     );
+  });
+
+  it("shows Loading in AgentHistoryDialog while user directory and agents queries are pending instead of Former member", async () => {
+    const fry = makeAgent();
+    const bender = makeAgent({ id: "00000000-0000-4000-8000-0000000000a2", name: "Bender", urlKey: "bender" });
+    setupCommonMocks(fry);
+
+    let resolveAgents!: (value: Agent[]) => void;
+    let resolveDirectory!: (value: { users: Array<{ principalId: string; user: { name: string; email: string } }> }) => void;
+    mockAgentsApi.list.mockImplementation(
+      () => new Promise<Agent[]>((resolve) => { resolveAgents = resolve; }),
+    );
+    mockAccessApi.listUserDirectory.mockImplementation(
+      () => new Promise((resolve) => { resolveDirectory = resolve; }),
+    );
+    mockAgentsApi.listConfigRevisions.mockResolvedValue([
+      {
+        id: "rev-1",
+        companyId: COMPANY_ID,
+        agentId: fry.id,
+        createdByUserId: "user-alice",
+        createdByAgentId: null,
+        source: "ui",
+        rolledBackFromRevisionId: null,
+        changedKeys: ["title"],
+        createdAt: "2026-01-02T00:00:00.000Z",
+      },
+      {
+        id: "rev-2",
+        companyId: COMPANY_ID,
+        agentId: fry.id,
+        createdByUserId: null,
+        createdByAgentId: bender.id,
+        source: "api",
+        rolledBackFromRevisionId: null,
+        changedKeys: ["name"],
+        createdAt: "2026-01-03T00:00:00.000Z",
+      },
+    ]);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <AgentHistoryDialog agent={fry as never} companyId={COMPANY_ID} open onOpenChange={vi.fn()} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(document.body.textContent).toContain("Loading…");
+    expect(document.body.textContent).not.toContain("Former member");
+    expect(document.body.textContent).not.toContain("An agent");
+
+    await act(async () => {
+      resolveDirectory({
+        users: [{ principalId: "user-alice", user: { name: "Alice", email: "alice@example.com" } }],
+      });
+      resolveAgents([fry, bender]);
+    });
+    await flushReact();
+
+    expect(document.body.textContent).toContain("Alice");
+    expect(document.body.textContent).toContain("Bender");
+    expect(document.body.textContent).not.toContain("Loading…");
   });
 });

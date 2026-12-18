@@ -46,13 +46,13 @@ export function revisionSummary(revision: Pick<AgentConfigRevision, "changedKeys
 }
 
 function useRevisionAuthor(agent: AgentDetailRecord, companyId: string | undefined, enabled: boolean) {
-  const { data: agents } = useQuery(
+  const agentsQuery = useQuery(
     agentDetailCompanyAgentsQueryOptions({
       companyId: companyId ?? agent.companyId,
       enabled,
     }),
   );
-  const { data: directory } = useQuery({
+  const directoryQuery = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(agent.companyId),
     queryFn: () => accessApi.listUserDirectory(agent.companyId),
     enabled,
@@ -61,11 +61,16 @@ function useRevisionAuthor(agent: AgentDetailRecord, companyId: string | undefin
   });
   return (revision: AgentConfigRevision) => {
     if (revision.createdByAgentId) {
-      return agents?.find((candidate) => candidate.id === revision.createdByAgentId)?.name ?? "An agent";
+      const matchedAgent = agentsQuery.data?.find((candidate) => candidate.id === revision.createdByAgentId);
+      if (matchedAgent) return matchedAgent.name;
+      return agentsQuery.isPending ? "Loading…" : "An agent";
     }
     if (revision.createdByUserId) {
-      const entry = directory?.users.find((candidate) => candidate.principalId === revision.createdByUserId);
-      return entry?.user?.name?.trim() || entry?.user?.email || (revision.createdByUserId === "local-board" ? "Local user" : "Former member");
+      const entry = directoryQuery.data?.users.find((candidate) => candidate.principalId === revision.createdByUserId);
+      const label = entry?.user?.name?.trim() || entry?.user?.email;
+      if (label) return label;
+      if (revision.createdByUserId === "local-board") return "Local user";
+      return directoryQuery.isPending ? "Loading…" : "Former member";
     }
     return "Unknown";
   };
