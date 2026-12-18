@@ -65,12 +65,13 @@ test("checklist handoff completes when a batch of plain-text keystrokes would ti
   await open(page, key, "valid", "streamlined");
   await page.locator('[contenteditable="true"]').evaluate(editor => {
     editor.addEventListener("keydown", event => {
-      if ((event as KeyboardEvent).key.length !== 1 || editor.querySelectorAll("a[data-mention-kind]").length !== 2) return;
+      if ((event as KeyboardEvent).key.length !== 1) return;
       const busyUntil = performance.now() + 350;
       while (performance.now() < busyUntil) continue;
     });
   });
 
+  page.setDefaultTimeout(5_000);
   const text = message();
   await sendHireHandoffMessage(page, text, references, Date.now() + 15_000, async () => {
     expect(await saved(page, key)).toEqual([]);
