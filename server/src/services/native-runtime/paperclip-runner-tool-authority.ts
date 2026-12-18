@@ -140,7 +140,7 @@ import { readPersistedConfirmationDecision } from "../confirmation-decision.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type NativeReviewAssignmentContext } from "./native-review-participant.js";
 import { childReviewOutcomes } from "./child-review-outcomes.js";
 import { logActivity, persistActivity, publishActivity } from "../activity-log.js";
-import { captureRunIdentity } from "../run-identity.js";
+import { captureRunIdentityWithRetry } from "../run-identity.js";
 import { prepareNativeRunnerFileHandoff, readVerifiedWorkspaceFile, type RemoteWorkspaceFileReader } from "./native-runner-file-handoff.js";
 import { MAX_ATTACHMENT_BYTES, MAX_RECORD_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import { recordUploadSpoolLimiter } from "../record-upload-spool-limiter.js";
@@ -939,7 +939,7 @@ export class PaperclipRunnerToolAuthority {
     }
     if (RUNTIME_CONNECTION_TOOL_DEFINITIONS.some((tool) => tool.name === call.tool)) {
       await this.#boundContext({ tool: call.tool });
-      const { run } = await captureRunIdentity(this.db, this.binding, { readScope: "identity" });
+      const { run } = await captureRunIdentityWithRetry(this.db, this.binding, { readScope: "identity" });
       if (!run.responsibleUserId) throw forbidden("This task needs a responsible user before requesting a connection");
       const claims = {
         sub: this.binding.agentId, company_id: this.binding.companyId,
@@ -1481,9 +1481,9 @@ export class PaperclipRunnerToolAuthority {
       case "report_progress": return this.#reportProgress(input);
       case "send_chat_message": return this.#sendChatMessage(input, this.#privacyActor(context.run));
       case "request_human_input": return this.#requestHumanInput(input,
-        (await captureRunIdentity(this.db, this.binding, { readScope: "identity" })).context?.id ?? null);
+        (await captureRunIdentityWithRetry(this.db, this.binding, { readScope: "identity" })).context?.id ?? null);
       case "create_task": return this.#createTask(input,
-        (await captureRunIdentity(this.db, this.binding, { readScope: "identity" })).context?.id ?? null);
+        (await captureRunIdentityWithRetry(this.db, this.binding, { readScope: "identity" })).context?.id ?? null);
       case "reassign_task": return this.#reassignTask(input);
       case "set_task_title": return this.#setTaskTitle(input);
       case "set_task_monitor": return this.#setTaskMonitor(input);
