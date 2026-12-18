@@ -514,7 +514,13 @@ export function createAcpxToolBoundaryMessageNormalizer<T extends AcpRuntimeEven
   let hasOutput = false;
   let boundary = false;
   return (event) => {
-    if (event.type === "tool_call" && hasOutput) boundary = true;
+    if (
+      event.type === "tool_call" &&
+      hasOutput &&
+      (event as AcpxSubagentAnnotations).paperclipSuppressToolExecution !== true
+    ) {
+      boundary = true;
+    }
     if (event.type !== "text_delta" || event.stream === "thought" || event.tag === "agent_thought_chunk") return event;
     if (boundary) { segment += 1; boundary = false; }
     hasOutput = true;
@@ -2227,6 +2233,9 @@ export function canonicalProviderEventsFromAcpxRuntimeEvent(
           ),
         )
       : [];
+    if ((event as AcpxSubagentAnnotations).paperclipSuppressToolExecution === true) {
+      return settledEvents;
+    }
     const parentToolCallId = (event as AcpxSubagentAnnotations).paperclipParentToolCallId;
     const output =
       typeof event.rawOutput === "string"

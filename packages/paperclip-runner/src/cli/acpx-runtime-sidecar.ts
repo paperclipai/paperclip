@@ -866,13 +866,11 @@ function createRuntimeEventStep(
       }
       return;
     }
-    const sanitized = sanitizeRuntimeEvent(
-      normalizeMessage(normalizeToolEvent(withSidecarToolDetail(event, boundRuntimeEventForNormalization(event)))),
-    );
-    const lineage = trackSubagents && event.type === "tool_call" && typeof sanitized.toolCallId === "string"
+    const normalizedTool = normalizeToolEvent(withSidecarToolDetail(event, boundRuntimeEventForNormalization(event)));
+    const lineage = trackSubagents && event.type === "tool_call" && normalizedTool.type === "tool_call" && typeof normalizedTool.toolCallId === "string"
       ? trackSubagents({
           type: "tool_call",
-          toolCallId: sanitized.toolCallId,
+          toolCallId: normalizedTool.toolCallId,
           tag: event.tag,
           title: event.title,
           status: event.status,
@@ -884,8 +882,17 @@ function createRuntimeEventStep(
           _meta: boundedAcpMeta((event as { _meta?: unknown })._meta),
         })
       : null;
+    const sanitized = sanitizeRuntimeEvent(
+      normalizeMessage(
+        lineage?.paperclipSuppressToolExecution
+          ? ({ ...normalizedTool, paperclipSuppressToolExecution: true } as unknown as AcpRuntimeEvent)
+          : normalizedTool,
+      ),
+    );
     if (lineage?.paperclipParentToolCallId) sanitized.parentToolCallId = lineage.paperclipParentToolCallId;
-    emit("runtime.event", sanitized, currentTurnId);
+    if (!lineage?.paperclipSuppressToolExecution) {
+      emit("runtime.event", sanitized, currentTurnId);
+    }
     if (lineage?.paperclipSubagent || lineage?.paperclipSubagents?.length) {
       emitDelegationRichEvents(lineage, String(sanitized.toolCallId));
     }
