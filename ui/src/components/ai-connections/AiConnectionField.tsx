@@ -13,6 +13,7 @@ import {
 } from "@paperclipai/shared";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
+import { queryKeys } from "@/lib/queryKeys";
 import { describeError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
 import { AiConnectionSelect } from "./AiConnectionSelect";
@@ -162,7 +163,7 @@ export function AiConnectionField({
       return result;
     },
     onSuccess: async (result) => {
-      await client.invalidateQueries({ queryKey: ["ai-connections", companyId] });
+      await client.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
       changeBinding({ provider: provider!, method: result.method, mode: "responsible_user" });
       closeConnection();
     },
@@ -291,7 +292,7 @@ export function AiConnectionField({
             onCancel={() => preferAdvanced ? closeConnection() : showSetup(false)}
             onComplete={binding => {
               if (generation !== viewGeneration.current) return;
-              void client.invalidateQueries({ queryKey: ["ai-connections", companyId] });
+              void client.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
               closeConnection();
               changeBinding(binding);
             }}

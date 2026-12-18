@@ -8,7 +8,6 @@ import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgent
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
 import { findManagedAiHarnessForAgent } from "@/components/ai-connections/managed-harness";
 import { AppLogo } from "@/pages/apps/AppLogo";
-import type { aiConnectionsApi } from "@/api/ai-connections";
 import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { ProviderFailureNotice } from "@/components/ProviderFailureNotice";
 import {
@@ -380,7 +379,6 @@ export function agentDetailHeaderAiAccountsQueryOptions(input: {
   adapterConfig?: Record<string, unknown> | null;
   aiBinding: AiRuntimeConnectionBinding | undefined;
   isRedirectingToDefaultTab: boolean;
-  listAiConnections?: typeof aiConnectionsApi.list;
 }) {
   const harnessType = input.adapterType ? agentHarnessType(input.adapterType, input.adapterConfig ?? undefined) : null;
   const canMatchManagedHarness = Boolean(
@@ -393,9 +391,8 @@ export function agentDetailHeaderAiAccountsQueryOptions(input: {
     && (input.aiBinding.mode === "shared" || input.aiBinding.mode === "delegated")
     && input.aiBinding.method === "api_key",
   );
-  return aiConnectionsQueryOptions(input.companyId ?? "__none__", {
+  return aiConnectionsQueryOptions(input.companyId, {
     enabled: canMatchManagedHarness,
-    listConnections: input.listAiConnections,
   });
 }
 

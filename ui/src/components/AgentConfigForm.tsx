@@ -1811,7 +1811,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       pendingConnectionModelSyncRef.current = null;
       return;
     }
-    const accounts = aiAccounts.data ?? (selectedCompanyId ? queryClient.getQueryData<AiConnectionList>(["ai-connections", selectedCompanyId]) : undefined);
+    const accounts = aiAccounts.data ?? (selectedCompanyId ? queryClient.getQueryData<AiConnectionList>(queryKeys.aiConnections.all(selectedCompanyId)) : undefined);
     const resolution = resolveModelForAiConnectionChange({
       binding,
       harness: selectedHarness,
@@ -2352,7 +2352,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                     const activeBinding = leavingManagedHarness
                       ? undefined
                       : aiRuntimeConnectionBindingSchema.safeParse(currentAiConnection).data;
-                    const cachedAccounts = aiAccounts.data ?? (selectedCompanyId ? queryClient.getQueryData<AiConnectionList>(["ai-connections", selectedCompanyId]) : undefined);
+                    const cachedAccounts = aiAccounts.data ?? (selectedCompanyId ? queryClient.getQueryData<AiConnectionList>(queryKeys.aiConnections.all(selectedCompanyId)) : undefined);
                     const modelResolution = activeBinding
                       ? resolveModelForAiConnectionChange({
                           binding: activeBinding,
@@ -2412,7 +2412,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
             model={String(eff("adapterConfig", "model", config.model) ?? "")} environmentId={currentDefaultEnvironmentId || undefined} legacy
             onChange={binding => {
               mark("runtime", "runtimeConfig", { ...(runtimeOverlay ?? runtimeConfig), aiConnection: binding });
-              const accounts = aiAccounts.data ?? queryClient.getQueryData<AiConnectionList>(["ai-connections", selectedCompanyId]);
+              const accounts = aiAccounts.data ?? queryClient.getQueryData<AiConnectionList>(queryKeys.aiConnections.all(selectedCompanyId));
               const resolution = resolveModelForAiConnectionChange({
                 binding,
                 harness: selectedHarness,

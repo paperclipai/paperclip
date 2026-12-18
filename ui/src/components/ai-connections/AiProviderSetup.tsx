@@ -12,6 +12,7 @@ import {
 } from "@paperclipai/shared";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
+import { queryKeys } from "@/lib/queryKeys";
 import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
@@ -190,7 +191,7 @@ export function AiProviderSetup({
     grantId: string;
     method?: "api_key" | "subscription";
   }) => {
-    void client.invalidateQueries({ queryKey: ["ai-connections", companyId] });
+    void client.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
     void client.invalidateQueries({ queryKey: ["tools"] });
     onComplete({
       provider: nativeProvider,

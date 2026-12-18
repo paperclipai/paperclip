@@ -6,13 +6,14 @@
  */
 import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useState } from "react";
-import { useQuery, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import type { PluginRecord } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
 import { AlertTriangle, FlaskConical, Plus, Power, Puzzle, Settings, Trash } from "lucide-react";
 import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { pluginsApi } from "@/api/plugins";
+import { invalidatePluginLifecycleQueries } from "@/lib/ai-connections-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
@@ -89,13 +90,6 @@ function ExperimentalBadge() {
  * @see PluginSettings — linked from the Settings icon on each plugin row.
  * @see doc/plugins/PLUGIN_SPEC.md §3 — Plugin Lifecycle for status semantics.
  */
-export function invalidatePluginLifecycleQueries(queryClient: QueryClient) {
-  queryClient.invalidateQueries({ queryKey: queryKeys.plugins.all });
-  queryClient.invalidateQueries({ queryKey: queryKeys.plugins.examples });
-  queryClient.invalidateQueries({ queryKey: queryKeys.plugins.uiContributions });
-  queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.prefix });
-}
-
 export function PluginManager() {
   const { selectedCompany } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();

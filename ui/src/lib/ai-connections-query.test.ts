@@ -21,9 +21,9 @@ vi.mock("@/api/ai-connections", () => ({
 import {
   AI_CONNECTIONS_STALE_TIME_MS,
   aiConnectionsQueryOptions,
+  invalidatePluginLifecycleQueries,
 } from "./ai-connections-query";
 import { queryKeys } from "./queryKeys";
-import { invalidatePluginLifecycleQueries } from "@/pages/PluginManager";
 
 describe("aiConnectionsQueryOptions", () => {
   let container: HTMLDivElement;
@@ -99,21 +99,6 @@ describe("aiConnectionsQueryOptions", () => {
     expect(mocks.list).toHaveBeenLastCalledWith(
       "company-1",
       "agent-1",
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
-    );
-
-    const customList = vi.fn().mockResolvedValue({
-      currentUserId: "user-1",
-      canManageConnections: true,
-      connections: [],
-    });
-    await queryClient.fetchQuery(
-      aiConnectionsQueryOptions("company-2", { listConnections: customList }),
-    );
-    expect(customList).toHaveBeenCalledTimes(1);
-    expect(customList).toHaveBeenCalledWith(
-      "company-2",
-      undefined,
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
   });
