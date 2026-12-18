@@ -61,6 +61,7 @@ import type {
 import { hidesCompanySection, secretRuntimeBindingPath } from "@paperclipai/shared";
 import { useCompany } from "../context/CompanyContext";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useToastActions } from "../context/ToastContext";
 import {
@@ -82,6 +83,11 @@ import {
   deliveryModeLabel,
 } from "../lib/secret-delivery";
 import { queryKeys } from "../lib/queryKeys";
+import {
+  companySecretsQueryOptions,
+  SECRETS_READ_QUERY_OPTIONS,
+  userSecretDefinitionsWithCoverageQueryOptions,
+} from "../lib/secrets-queries";
 import { EmptyState } from "../components/EmptyState";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
@@ -726,11 +732,6 @@ export function getAwsManagedPathPreview(input: {
   return `${prefix}/${deploymentId}/${input.companyId}/${secretKey}`;
 }
 
-const SECRETS_READ_QUERY_OPTIONS = {
-  staleTime: 30_000,
-  refetchOnWindowFocus: false,
-} as const;
-
 export function Secrets() {
   const queryClient = useQueryClient();
   const { selectedCompanyId } = useCompany();
@@ -821,23 +822,11 @@ export function Secrets() {
     setBreadcrumbs([{ label: "Secrets" }]);
   }, [setBreadcrumbs]);
 
-  const secretsQuery = useQuery({
-    queryKey: selectedCompanyId
-      ? queryKeys.secrets.list(selectedCompanyId)
-      : ["secrets", "__disabled__"],
-    queryFn: () => secretsApi.list(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
-    ...SECRETS_READ_QUERY_OPTIONS,
-  });
+  const secretsQuery = useQuery(companySecretsQueryOptions(selectedCompanyId));
 
-  const userDefinitionsQuery = useQuery({
-    queryKey: selectedCompanyId
-      ? queryKeys.secrets.userDefinitions(selectedCompanyId)
-      : ["user-secret-definitions", "__disabled__"],
-    queryFn: () => secretsApi.listUserSecretDefinitions(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
-    ...SECRETS_READ_QUERY_OPTIONS,
-  });
+  const userDefinitionsQuery = useQuery(
+    userSecretDefinitionsWithCoverageQueryOptions(selectedCompanyId, queryClient),
+  );
 
   const myUserSecretsQuery = useQuery({
     queryKey: selectedCompanyId
@@ -904,6 +893,7 @@ export function Secrets() {
     userDefinitionsQuery.isPending ||
     secretsView.kind === "reconnecting" ||
     userDefinitionsView.kind === "reconnecting";
+  usePageContentReady(!selectedCompanyId || !secretsListLoading);
 
   const secrets = secretsQuery.data ?? EMPTY_SECRETS;
   const userDefinitions = userDefinitionsQuery.data ?? EMPTY_USER_SECRET_DEFINITIONS;
@@ -4506,7 +4496,7 @@ function CoverageInline({
   const coverageQuery = useQuery({
     queryKey: queryKeys.secrets.userDefinitionCoverage(companyId, definitionId),
     queryFn: () => secretsApi.userSecretDefinitionCoverage(companyId, definitionId),
-    staleTime: 30_000,
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
   const coverageView = useQueryView(coverageQuery);
   const summary = coverageQuery.data;
@@ -4571,7 +4561,7 @@ function UserSecretCoverageTab({
   const coverageQuery = useQuery({
     queryKey: queryKeys.secrets.userDefinitionCoverage(companyId, definitionId),
     queryFn: () => secretsApi.userSecretDefinitionCoverage(companyId, definitionId),
-    staleTime: 30_000,
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
   const coverageView = useQueryView(coverageQuery);
   if (coverageQuery.isPending || coverageView.kind === "reconnecting") {
