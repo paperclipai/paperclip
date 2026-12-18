@@ -397,4 +397,26 @@ describe("issue-chat-history-queries", () => {
     expect(activityApi.recentForIssue).toHaveBeenCalledTimes(1);
     expect(queryClient.getQueryState(recentIssueActivityQueryKey(aliasIdentifier))?.dataUpdatedAt).toBe(pastUpdatedAt);
   });
+
+  it("preserves isInvalidated when an inactive invalidation lands before alias updatedAt sync", async () => {
+    const events = [{ id: "evt-11" }] as never;
+    const pastUpdatedAt = Date.now() - 5_000;
+    const issueId = "issue-activity-invalidated-1";
+    const identifier = "TSK-704";
+    queryClient.setQueryData(recentIssueActivityQueryKey(issueId), events, { updatedAt: pastUpdatedAt });
+
+    await queryClient.fetchQuery({
+      queryKey: recentIssueActivityQueryKey(identifier),
+      queryFn: () => fetchRecentIssueActivity(queryClient, identifier, { extraAliases: [issueId] }),
+    });
+    await queryClient.invalidateQueries({
+      queryKey: recentIssueActivityQueryKey(identifier),
+      refetchType: "inactive",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const state = queryClient.getQueryState(recentIssueActivityQueryKey(identifier));
+    expect(state?.isInvalidated).toBe(true);
+    expect(state?.dataUpdatedAt).not.toBe(pastUpdatedAt);
+  });
 });

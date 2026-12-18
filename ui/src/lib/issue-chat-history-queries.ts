@@ -155,7 +155,13 @@ export async function fetchRecentIssueActivity(
     if (freshAlias) {
       setTimeout(() => {
         const current = queryClient.getQueryState<ActivityEvent[]>(key);
-        if (isQueryOwnerCurrent(queryClient, owner) && current?.status === "success" && current.fetchStatus === "idle") {
+        if (
+          isQueryOwnerCurrent(queryClient, owner) &&
+          current?.status === "success" &&
+          current.fetchStatus === "idle" &&
+          !current.isInvalidated &&
+          current.data === freshAlias.data
+        ) {
           queryClient.setQueryData(key, freshAlias.data, { updatedAt: freshAlias.updatedAt });
         }
       }, 0);
