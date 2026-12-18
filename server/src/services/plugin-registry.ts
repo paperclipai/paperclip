@@ -735,27 +735,6 @@ export function pluginRegistryService(db: Db) {
       input: { schedule: string; status?: PluginJobStatus },
     ) => {
       return writePluginJobChange(db, async db => {
-        const existing = await db
-          .select()
-          .from(pluginJobs)
-          .where(and(eq(pluginJobs.pluginId, pluginId), eq(pluginJobs.jobKey, jobKey)))
-          .for("update")
-          .then((rows) => rows[0] ?? null);
-
-        if (existing) {
-          return db
-            .update(pluginJobs)
-            .set({
-              schedule: input.schedule,
-              nextRunAt: existing.schedule === input.schedule ? existing.nextRunAt : null,
-              status: input.status ?? existing.status,
-              updatedAt: new Date(),
-            })
-            .where(eq(pluginJobs.id, existing.id))
-            .returning()
-            .then((rows) => rows[0]);
-        }
-
         return db
           .insert(pluginJobs)
           .values({
@@ -763,6 +742,15 @@ export function pluginRegistryService(db: Db) {
             jobKey,
             schedule: input.schedule,
             status: input.status ?? "active",
+          })
+          .onConflictDoUpdate({
+            target: [pluginJobs.pluginId, pluginJobs.jobKey],
+            set: {
+              schedule: input.schedule,
+              nextRunAt: sql`case when ${pluginJobs.schedule} = ${input.schedule} then ${pluginJobs.nextRunAt} else null end`,
+              status: input.status ? input.status : sql`${pluginJobs.status}`,
+              updatedAt: new Date(),
+            },
           })
           .returning()
           .then((rows) => rows[0]);
