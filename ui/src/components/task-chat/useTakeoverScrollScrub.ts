@@ -429,7 +429,6 @@ export function useTakeoverScrollScrub({
     takeoverEl.addEventListener("touchend", onTouchEnd, { passive: true });
     takeoverEl.addEventListener("touchcancel", onTouchEnd, { passive: true });
 
-    // Apply initial state if the thread is already scrolled away from the bottom
     syncFromScroll(0);
 
     return () => {
