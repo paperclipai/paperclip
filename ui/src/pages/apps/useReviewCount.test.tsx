@@ -6,7 +6,11 @@ import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolActionRequestsResponse } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
-import { pendingToolActionRequestsQueryOptions, useReviewCount, useReviewQueue } from "./useReviewCount";
+import {
+  pendingToolActionRequestsQueryOptions,
+  useReviewCount,
+  useReviewQueue,
+} from "./useReviewCount";
 import { ReviewQueueCard } from "./ReviewQueueCard";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -91,21 +95,37 @@ function makePendingResponse(): ToolActionRequestsResponse {
   };
 }
 
-async function flush() {
-  for (let i = 0; i < 4; i += 1) {
+async function flushMicrotasks() {
+  for (let i = 0; i < 6; i += 1) {
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await Promise.resolve();
     });
   }
 }
 
-function ReviewConsumers({ showCard }: { showCard: boolean }) {
+function CountConsumer() {
   const count = useReviewCount();
+  return <span data-count={count} />;
+}
+
+function QueueConsumer() {
   const queue = useReviewQueue();
+  return <span data-queue-count={queue.count} data-queue-apps={queue.apps.join(",")} />;
+}
+
+function ReviewConsumers({
+  showCount,
+  showQueue,
+  showCard,
+}: {
+  showCount: boolean;
+  showQueue: boolean;
+  showCard: boolean;
+}) {
   return (
     <div>
-      <span data-count={count} />
-      <span data-queue-count={queue.count} data-queue-apps={queue.apps.join(",")} />
+      {showCount ? <CountConsumer /> : null}
+      {showQueue ? <QueueConsumer /> : null}
       {showCard ? <ReviewQueueCard /> : null}
     </div>
   );
@@ -115,9 +135,15 @@ describe("pendingToolActionRequestsQueryOptions and review queue polling dedupe"
   let container: HTMLDivElement;
   let root: Root | null = null;
   let queryClient: QueryClient;
+  let visibilityState: DocumentVisibilityState = "visible";
 
   beforeEach(() => {
     vi.clearAllMocks();
+    visibilityState = "visible";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibilityState,
+    });
     api.listActionRequests.mockResolvedValue(makePendingResponse());
     api.listAgents.mockResolvedValue([]);
     queryClient = new QueryClient({
@@ -138,14 +164,16 @@ describe("pendingToolActionRequestsQueryOptions and review queue polling dedupe"
     }
     queryClient.clear();
     container.remove();
+    vi.useRealTimers();
+    visibilityState = "visible";
   });
 
-  it("exposes shared query options with exact queryKeys prefix, 20s stale/poll window, and background/focus suppression", () => {
+  it("exposes shared query options with exact queryKeys prefix, 20s staleTime, and observer refetch disabled", () => {
     const options = pendingToolActionRequestsQueryOptions(COMPANY_ID);
     expect(options.queryKey).toEqual(queryKeys.tools.actionRequests(COMPANY_ID, "pending"));
     expect(options.enabled).toBe(true);
     expect(options.staleTime).toBe(20_000);
-    expect(options.refetchInterval).toBe(20_000);
+    expect(options.refetchInterval).toBe(false);
     expect(options.refetchIntervalInBackground).toBe(false);
     expect(options.refetchOnWindowFocus).toBe(false);
 
@@ -154,58 +182,97 @@ describe("pendingToolActionRequestsQueryOptions and review queue polling dedupe"
     expect(disabledOptions.enabled).toBe(false);
   });
 
-  it("deduplicates pending action-request fetches across useReviewCount, useReviewQueue, and ReviewQueueCard and suppresses focus refetches", async () => {
+  it("runs a single shared 20s poller across staggered consumers, skips hidden tabs, suppresses stale focus refetches, and stops on unmount", async () => {
+    vi.useFakeTimers();
     root = createRoot(container);
+
     await act(async () => {
       root?.render(
         <QueryClientProvider client={queryClient}>
-          <ReviewConsumers showCard={false} />
+          <ReviewConsumers showCount={true} showQueue={false} showCard={false} />
         </QueryClientProvider>,
       );
     });
-    await flush();
-
+    await flushMicrotasks();
     expect(api.listActionRequests).toHaveBeenCalledTimes(1);
     expect(api.listActionRequests).toHaveBeenCalledWith(COMPANY_ID, "pending");
 
     await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
       root?.render(
         <QueryClientProvider client={queryClient}>
-          <ReviewConsumers showCard={true} />
+          <ReviewConsumers showCount={true} showQueue={true} showCard={false} />
         </QueryClientProvider>,
       );
     });
-    await flush();
+    await flushMicrotasks();
+    expect(api.listActionRequests).toHaveBeenCalledTimes(1);
 
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(7_000);
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <ReviewConsumers showCount={true} showQueue={true} showCard={true} />
+        </QueryClientProvider>,
+      );
+    });
+    await flushMicrotasks();
     expect(api.listActionRequests).toHaveBeenCalledTimes(1);
     expect(container.querySelector("[data-count]")?.getAttribute("data-count")).toBe("1");
     expect(container.querySelector("[data-queue-count]")?.getAttribute("data-queue-count")).toBe("1");
 
-    const query = queryClient.getQueryCache().find({
-      queryKey: queryKeys.tools.actionRequests(COMPANY_ID, "pending"),
-      exact: true,
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(8_000);
     });
-    expect(query?.observers).toHaveLength(3);
-    for (const observer of query?.observers ?? []) {
-      expect(observer.options.staleTime).toBe(20_000);
-      expect(observer.options.refetchInterval).toBe(20_000);
-      expect(observer.options.refetchIntervalInBackground).toBe(false);
-      expect(observer.options.refetchOnWindowFocus).toBe(false);
-    }
+    await flushMicrotasks();
+    expect(api.listActionRequests).toHaveBeenCalledTimes(2);
 
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    await flushMicrotasks();
+    expect(api.listActionRequests).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    await flushMicrotasks();
+    expect(api.listActionRequests).toHaveBeenCalledTimes(4);
+
+    visibilityState = "hidden";
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(40_000);
+    });
+    await flushMicrotasks();
+    expect(api.listActionRequests).toHaveBeenCalledTimes(4);
+
+    visibilityState = "visible";
     await act(async () => {
       focusManager.setFocused(false);
       focusManager.setFocused(true);
     });
-    await flush();
-    expect(api.listActionRequests).toHaveBeenCalledTimes(1);
+    await flushMicrotasks();
+    expect(api.listActionRequests).toHaveBeenCalledTimes(4);
 
     await act(async () => {
       await queryClient.invalidateQueries({
         queryKey: queryKeys.tools.actionRequests(COMPANY_ID, "pending"),
       });
     });
-    await flush();
-    expect(api.listActionRequests).toHaveBeenCalledTimes(2);
+    await flushMicrotasks();
+    expect(api.listActionRequests).toHaveBeenCalledTimes(5);
+
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <ReviewConsumers showCount={false} showQueue={false} showCard={false} />
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    await flushMicrotasks();
+    expect(api.listActionRequests).toHaveBeenCalledTimes(5);
   });
 });

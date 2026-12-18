@@ -23,7 +23,7 @@ import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "@/components/coordinator/NeedsYouCardKit";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { AppLogo } from "./AppLogo";
-import { pendingToolActionRequestsQueryOptions } from "./useReviewCount";
+import { usePendingToolActionRequestsQuery } from "./useReviewCount";
 
 /**
  * "Ask first" review queue (M1b float / M9 card, PAP-10859).
@@ -54,7 +54,7 @@ export function ReviewQueueCard({
 }) {
   const { selectedCompanyId } = useCompany();
 
-  const query = useQuery(pendingToolActionRequestsQueryOptions(selectedCompanyId));
+  const query = usePendingToolActionRequestsQuery(selectedCompanyId);
   const view = useQueryView(query);
 
   const items = useMemo(() => {
