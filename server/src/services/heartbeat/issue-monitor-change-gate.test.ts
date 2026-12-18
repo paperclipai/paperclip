@@ -169,11 +169,25 @@ describe("prefetchMonitorTargetReads", () => {
         return fp;
       }),
     };
-    const rows = Array.from({ length: 6 }, (_, index) => ({ id: `issue-${index}`, targets: [target] }));
+    const rows = Array.from({ length: 6 }, (_, index) => ({ id: `issue-${index}`, targets: [{ ...target, pr: index + 1 }] }));
     const reads = prefetchMonitorTargetReads(provider, rows, { concurrency: 2 });
     const results = await Promise.all([...reads.values()].map((entry) => entry.read));
     expect(results.every((result) => result.ok)).toBe(true);
     expect(peak).toBe(2);
+  });
+
+  it("reads each forge target once per tick, across and within monitors", async () => {
+    const other = { ...target, pr: target.pr + 1 };
+    const provider = { fingerprint: vi.fn(async () => fp) };
+    const reads = prefetchMonitorTargetReads(provider, [
+      { id: "a", targets: [target, target, other] },
+      { id: "b", targets: [target, other] },
+      { id: "c", targets: [target] },
+    ], { concurrency: 2 });
+    const results = await Promise.all([...reads.values()].map((entry) => entry.read));
+    expect(results.every((result) => result.ok)).toBe(true);
+    expect(provider.fingerprint).toHaveBeenCalledTimes(2);
+    expect(results[0]).toEqual({ ok: true, snapshot: { [monitorTargetKey(target)]: fp, [monitorTargetKey(other)]: fp } });
   });
 
   it("does not read monitors without targets", () => {

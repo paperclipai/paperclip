@@ -105,7 +105,8 @@ export async function fingerprintMonitorTargets(
   signal?: AbortSignal,
 ): Promise<MonitorTargetRead> {
   try {
-    const reads = Promise.all(targets.map((target) => provider.fingerprint(target, { signal })));
+    const unique = [...new Map(targets.map((target) => [monitorTargetKey(target), target])).values()];
+    const reads = Promise.all(unique.map((target) => provider.fingerprint(target, { signal })));
     reads.catch(() => undefined);
     const fingerprints = signal
       ? await Promise.race([
@@ -117,7 +118,7 @@ export async function fingerprintMonitorTargets(
       ])
       : await reads;
     const snapshot: MonitorFingerprintSnapshot = {};
-    targets.forEach((target, index) => {
+    unique.forEach((target, index) => {
       snapshot[monitorTargetKey(target)] = fingerprints[index]!;
     });
     return { ok: true, snapshot };
@@ -147,6 +148,19 @@ export function prefetchMonitorTargetReads(
   stageTimer.unref?.();
   const pending = rows.filter((row) => row.targets.length > 0);
   const reads = new Map<string, PrefetchedMonitorTargetRead>();
+  const targetReads = new Map<string, Promise<MonitorTargetFingerprint>>();
+  const sharedProvider: MonitorFingerprintProvider = {
+    fingerprint(target, readOptions) {
+      const key = monitorTargetKey(target);
+      let read = targetReads.get(key);
+      if (!read) {
+        read = provider.fingerprint(target, readOptions);
+        read.catch(() => undefined);
+        targetReads.set(key, read);
+      }
+      return read;
+    },
+  };
   const starts: Array<() => void> = [];
   let active = 0;
 
@@ -170,7 +184,7 @@ export function prefetchMonitorTargetReads(
           settle({ ok: false, error: "forge read did not start within the monitor read stage" });
           return;
         }
-        void fingerprintMonitorTargets(provider, row.targets, stage.signal).then(settle);
+        void fingerprintMonitorTargets(sharedProvider, row.targets, stage.signal).then(settle);
       });
     });
     reads.set(row.id, { targetKeys: monitorTargetKeys(row.targets), read });
