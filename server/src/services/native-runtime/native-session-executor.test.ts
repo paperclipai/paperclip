@@ -24507,7 +24507,7 @@ describe("runnerd provider runtime wiring", () => {
       call: ReturnType<typeof semanticRecoveryCall>,
     ) => Promise<{ readonly result: unknown; readonly isError?: boolean } | null>;
 
-    it("ignores prior-run semantic tool recovery during remoteWarmRecovery without revoking the new run epoch", async () => {
+    it("settles a finished prior run's orphaned semantic input as interrupted during remoteWarmRecovery without revoking the new run epoch", async () => {
       state.createBackend.mockClear();
       state.createTransport.mockClear();
       const fixture = createWarmExitedFixture({
@@ -24526,8 +24526,11 @@ describe("runnerd provider runtime wiring", () => {
       ).recoverSemanticToolInput;
       expect(recoverSemanticToolInput).toEqual(expect.any(Function));
 
-      // Prior run's unsettled earlier_controller semantic tool input during
-      // remoteWarmRecovery must return null rather than throwing epoch revoked.
+      // A finished prior run's unanswered earlier_controller input (for example
+      // a callback the provider abandoned after its own timeout) settles once as
+      // interrupted with an unknown outcome. Left pending, it fails every later
+      // close drain ("runner did not durably suspend before checkpoint") and
+      // attach. It is never executed under the new run's authority.
       await expect(
         recoverSemanticToolInput!(
           semanticRecoveryCall({
@@ -24539,7 +24542,32 @@ describe("runnerd provider runtime wiring", () => {
             admission: "earlier_controller",
           }),
         ),
-      ).resolves.toBeNull();
+      ).resolves.toMatchObject({
+        isError: true,
+        result: { error: { code: "tool_call_interrupted_by_restart", outcome: "unknown", retryable: false } },
+      });
+
+      // A prior-run callback this process is still executing keeps its owner.
+      let finishRunningPrior!: () => void;
+      const runningPrior = dispatchToolCallback(fixture.identity.runId, "prior-running",
+        () => new Promise<void>(resolve => { finishRunningPrior = resolve; }));
+      try {
+        await expect(
+          recoverSemanticToolInput!(
+            semanticRecoveryCall({
+              callId: "prior-running",
+              runId: fixture.identity.runId,
+              normalizedSessionId: fixture.identity.normalizedSessionId,
+              turnId: fixture.identity.turnId,
+              itemId: fixture.identity.itemId,
+              admission: "earlier_controller",
+            }),
+          ),
+        ).resolves.toBeNull();
+      } finally {
+        finishRunningPrior();
+        await runningPrior;
+      }
 
       // Prior run's identity claimed as this_controller indicates inconsistent
       // authority and must still fail closed.
@@ -24627,7 +24655,7 @@ describe("runnerd provider runtime wiring", () => {
       ["without release/resume", undefined],
       ["with releaseResumeVersion=1", 1],
     ] as const)(
-      "ignores prior-run semantic tool recovery on plugin-runner remoteWarmRecovery (%s) while enforcing epoch revocation",
+      "settles a finished prior run's orphaned semantic input on plugin-runner remoteWarmRecovery (%s) while enforcing epoch revocation",
       async (_label, releaseResumeVersion) => {
         state.createBackend.mockClear();
         state.createTransport.mockClear();
@@ -24725,7 +24753,10 @@ describe("runnerd provider runtime wiring", () => {
               admission: "earlier_controller",
             }),
           ),
-        ).resolves.toBeNull();
+        ).resolves.toMatchObject({
+          isError: true,
+          result: { error: { code: "tool_call_interrupted_by_restart", outcome: "unknown" } },
+        });
 
         await expect(
           transportOptions.recoverSemanticToolInput!(
