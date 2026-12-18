@@ -260,6 +260,9 @@ describe("GET /health", () => {
       commit: testServerInfo.git.fullSha,
       error: "database_unreachable",
       serverInfo: testServerInfo,
+      processRole: "all",
+      bootId: currentControllerBootId(),
+      pid: process.pid,
     });
   });
 

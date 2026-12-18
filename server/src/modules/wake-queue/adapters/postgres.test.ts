@@ -2056,7 +2056,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
       expect(rows).toHaveLength(0);
     });
 
-    it("emits commit-bound queuedRunDispatch work signal with agentId from insertQueuedRun, finalizePromotedWake, and recovery run helpers", async () => {
+    it("emits commit-bound queuedRunDispatch work signals from insertQueuedRun, finalizePromotedWake, and recovery run helpers", async () => {
       const companyId = await seedCompany();
       const agentId = await seedAgent({ companyId });
       const freshIssueId = await seedIssue({ companyId, assigneeAgentId: agentId });
@@ -2090,7 +2090,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
           });
           expect(hints).toEqual([]);
         });
-        expect(hints).toEqual([{ companyId, agentId }]);
+        expect(hints).toEqual([{ companyId }]);
 
         hints.length = 0;
         let called = false;
@@ -2116,7 +2116,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
           return { outcome: { kind: "released" as const }, postCommitEffects: [] };
         });
         expect(called).toBe(true);
-        expect(hints).toContainEqual({ companyId, agentId });
+        expect(hints).toEqual([{ companyId }]);
 
         hints.length = 0;
         called = false;
@@ -2137,7 +2137,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
           return { outcome: { kind: "released" as const }, postCommitEffects: [] };
         });
         expect(called).toBe(true);
-        expect(hints).toContainEqual({ companyId, agentId });
+        expect(hints).toEqual([{ companyId }]);
 
         hints.length = 0;
         called = false;
@@ -2155,7 +2155,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
           return { outcome: { kind: "released" as const }, postCommitEffects: [] };
         });
         expect(called).toBe(true);
-        expect(hints).toContainEqual({ companyId, agentId });
+        expect(hints).toEqual([{ companyId }]);
       } finally {
         unsubscribe();
       }

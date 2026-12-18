@@ -271,7 +271,6 @@ describe("setupLiveEventsWebSocketServer", () => {
     expect(socket.endedChunks[0]).toContain("403 Forbidden");
   });
 
-<<<<<<< HEAD
   it("rejects expired agent API keys and inactive/setup-held agents on WebSocket upgrade", async () => {
     const makeAgentUpgradeDb = (
       keyRow: Record<string, unknown> | null,

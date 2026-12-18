@@ -54,7 +54,7 @@ import {
 
 function resolveHealthProcessRole(env: CloudInstanceEnv): PaperclipProcessRole {
   try {
-    return resolvePaperclipProcessRole(env as NodeJS.ProcessEnv);
+    return resolvePaperclipProcessRole(env);
   } catch {
     return "all";
   }
@@ -449,6 +449,7 @@ export function healthRoutes(
         ...(exposeFullDetails ? { serverInfo } : {}),
         ...(workspace ? { workspace } : {}),
         ...(cloud ? { cloud } : {}),
+        ...processIdentity,
       });
       return;
     }

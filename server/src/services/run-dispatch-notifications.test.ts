@@ -31,14 +31,13 @@ describe("run dispatch notifications", () => {
     }
   });
 
-  it("includes agentId in the queued-run-dispatch hint when scoped to a target agent", async () => {
-    const withAgent = JSON.stringify({ companyId: "company-1", agentId: "agent-1" });
+  it("coalesces agent-scoped queued-run-dispatch hints by company to avoid duplicate company scans", async () => {
     await notifyQueuedRunDispatch({}, { companyId: "company-1", agentId: "agent-1" });
-    expect(signals).toEqual([["queued-run-dispatch", withAgent]]);
+    expect(signals).toEqual([["queued-run-dispatch", company]]);
 
     signals.length = 0;
     await notifyRunDispatch({}, { companyId: "company-1", agentId: "agent-1", issueId: "issue-1" });
-    expect(signals).toContainEqual(["queued-run-dispatch", withAgent]);
+    expect(signals).toContainEqual(["queued-run-dispatch", company]);
     expect(signals).toContainEqual(["native-process-sessions", company]);
     expect(signals).toContainEqual(["execution-replacement", company]);
   });
