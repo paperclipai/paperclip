@@ -214,7 +214,7 @@ describe("getDatabase query reduction and concurrency", () => {
     expect(detail.effectivePermissions?.delete).toBe(false);
   });
 
-  it("overlaps active and archived column enrichment and short-circuits empty archived columns", async () => {
+  it("batches active and archived column enrichment into a single lookup and partitions results cleanly", async () => {
     const companyId = randomUUID();
     const dbRow = makeDatabaseRow({ companyId });
     const targetDbA = randomUUID();
@@ -244,16 +244,15 @@ describe("getDatabase query reduction and concurrency", () => {
       membershipRole: "owner",
     };
 
-    const enrichBarrier = createBarrier(2);
     let recordDatabasesCall = 0;
     const fake = createFakeDb(async (table) => {
       if (table === recordDatabases) {
         recordDatabasesCall += 1;
         if (recordDatabasesCall === 1) return [dbRow];
-        if (recordDatabasesCall === 2) {
-          return enrichBarrier.enter([{ id: targetDbA, path: "crm/target-a", name: "Target A" }]);
-        }
-        return enrichBarrier.enter([{ id: targetDbB, path: "crm/target-b", name: "Target B" }]);
+        return [
+          { id: targetDbA, path: "crm/target-a", name: "Target A" },
+          { id: targetDbB, path: "crm/target-b", name: "Target B" },
+        ];
       }
       if (table === recordColumns) return [activeRelCol, archivedRelCol];
       if (table === recordViews) return [];
@@ -270,8 +269,10 @@ describe("getDatabase query reduction and concurrency", () => {
       actor,
     );
 
-    expect(enrichBarrier.maxConcurrent).toBe(2);
+    expect(fake.countFor(recordDatabases)).toBe(2);
+    expect(detail.columns).toHaveLength(1);
     expect(detail.columns[0]?.relationTargetDatabasePath).toBe("crm/target-a");
+    expect(detail.archivedColumns).toHaveLength(1);
     expect(detail.archivedColumns?.[0]?.relationTargetDatabasePath).toBe("crm/target-b");
 
     let emptyArchivedDbCalls = 0;

@@ -1223,10 +1223,10 @@ async function loadInstanceAdminUserIds(db: Db, userIds: string[]): Promise<Set<
   return new Set(rows.map((row) => row.userId));
 }
 
-async function loadCompanyMemberRecords(
+async function loadCompanyMemberRecordsWithAdmins(
   db: Db,
   companyId: string,
-  options: { includeArchived?: boolean; onInstanceAdminUserIds?: (ids: Set<string>) => void } = {},
+  options: { includeArchived?: boolean; includeInstanceAdmins?: boolean } = {},
 ) {
   const members = await db
     .select()
@@ -1255,11 +1255,8 @@ async function loadCompanyMemberRecords(
             ),
           )
       : Promise.resolve([]),
-    options.onInstanceAdminUserIds ? loadInstanceAdminUserIds(db, userIds) : Promise.resolve(undefined),
+    options.includeInstanceAdmins ? loadInstanceAdminUserIds(db, userIds) : Promise.resolve(undefined),
   ]);
-  if (options.onInstanceAdminUserIds && instanceAdminUserIds) {
-    options.onInstanceAdminUserIds(instanceAdminUserIds);
-  }
 
   const grantsByPrincipalId = new Map<string, typeof grants>();
   for (const grant of grants) {
@@ -1268,15 +1265,22 @@ async function loadCompanyMemberRecords(
     grantsByPrincipalId.set(grant.principalId, existing);
   }
 
-  return members.map((member) => ({
-    ...member,
-    principalType: "user" as const,
-    membershipRole: member.membershipRole
-      ? normalizeHumanRole(member.membershipRole, "operator")
-      : null,
-    user: userMap.get(member.principalId) ?? null,
-    grants: grantsByPrincipalId.get(member.principalId) ?? [],
-  }));
+  return {
+    members: members.map((member) => ({
+      ...member,
+      principalType: "user" as const,
+      membershipRole: member.membershipRole
+        ? normalizeHumanRole(member.membershipRole, "operator")
+        : null,
+      user: userMap.get(member.principalId) ?? null,
+      grants: grantsByPrincipalId.get(member.principalId) ?? [],
+    })),
+    instanceAdminUserIds,
+  };
+}
+
+async function loadCompanyMemberRecords(db: Db, companyId: string, options: { includeArchived?: boolean } = {}) {
+  return (await loadCompanyMemberRecordsWithAdmins(db, companyId, options)).members;
 }
 
 type CompanyMemberRecord = Awaited<ReturnType<typeof loadCompanyMemberRecords>>[number];
@@ -4629,21 +4633,13 @@ export function accessRoutes(
   router.get("/companies/:companyId/members", async (req, res) => {
     const companyId = req.params.companyId as string;
     await assertCompanyPermission(req, companyId, "users:manage_permissions");
-    let instanceAdminUserIds: Set<string> | undefined;
-    const [members, currentAccess] = await Promise.all([
-      loadCompanyMemberRecords(db, companyId, {
-        onInstanceAdminUserIds: (ids) => { instanceAdminUserIds = ids; },
-      }),
+    const [{ members, instanceAdminUserIds }, currentAccess] = await Promise.all([
+      loadCompanyMemberRecordsWithAdmins(db, companyId, { includeInstanceAdmins: true }),
       loadCompanyAccessSummary(req, access, companyId, { knownCanManageMembers: true }),
     ]);
-    const actorRole = req.actor.type === "board" && req.actor.isInstanceAdmin
-      ? "owner"
-      : currentAccess.currentUserRole;
+    const actorRole = req.actor.type === "board" && req.actor.isInstanceAdmin ? "owner" : currentAccess.currentUserRole;
     res.json({
-      members: await addCompanyMemberRemovalAccess(req, db, access, companyId, members, {
-        actorRole,
-        instanceAdminUserIds,
-      }),
+      members: await addCompanyMemberRemovalAccess(req, db, access, companyId, members, { actorRole, instanceAdminUserIds }),
       access: currentAccess,
     });
   });

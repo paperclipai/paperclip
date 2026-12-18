@@ -221,16 +221,14 @@ export async function buildDatabaseDetailInTx(
   ]);
 
   const activeColRows = allColumnRows.filter((c) => c.archivedAt === null);
-  const archivedColRows = allColumnRows.filter((c) => c.archivedAt !== null);
-
-  const [enrichedActive, enrichedArchived] = await Promise.all([
-    enrichColumnRows(tx, companyId, activeColRows),
-    opts?.includeArchivedColumns
-      ? archivedColRows.length > 0
-        ? enrichColumnRows(tx, companyId, archivedColRows)
-        : Promise.resolve([])
-      : Promise.resolve(undefined),
-  ]);
+  const rowsToEnrich = opts?.includeArchivedColumns ? allColumnRows : activeColRows;
+  const enrichedRows = await enrichColumnRows(tx, companyId, rowsToEnrich);
+  const enrichedActive = opts?.includeArchivedColumns
+    ? enrichedRows.filter((c) => c.archivedAt === null)
+    : enrichedRows;
+  const enrichedArchived = opts?.includeArchivedColumns
+    ? enrichedRows.filter((c) => c.archivedAt !== null)
+    : undefined;
 
   return assembleRecordDatabaseDetail({
     databaseRow,
