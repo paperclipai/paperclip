@@ -15,7 +15,7 @@ const objects = vi.hoisted(() => ({
   bytes: new Map<string, Buffer>(),
   downloads: [] as Array<{ objectKey: string; agentRowLocked: boolean | null }>,
   probe: null as null | (() => Promise<boolean>),
-  gate: null as null | { opened: Promise<void>; reached: () => void },
+  gate: null as null | { opened: Promise<void>; reached: () => void; holdAll?: boolean },
   delayMs: 0,
 }));
 vi.mock("../storage/index.js", () => ({ getStorageService: () => ({
@@ -30,9 +30,15 @@ vi.mock("../storage/index.js", () => ({ getStorageService: () => ({
   async getObject(_companyId: string, objectKey: string) {
     const body = objects.bytes.get(objectKey);
     if (!body) throw new Error("fixture object missing");
-    objects.downloads.push({ objectKey, agentRowLocked: objects.probe ? await objects.probe() : null });
+    // Pause gated downloads before probing the row lock so concurrent joiners
+    // finish their brief Attempt 0 check and join singleflight before probes run.
     const gate = objects.gate;
-    if (gate) { objects.gate = null; gate.reached(); await gate.opened; }
+    if (gate) {
+      if (!gate.holdAll) objects.gate = null;
+      gate.reached();
+      await gate.opened;
+    }
+    objects.downloads.push({ objectKey, agentRowLocked: objects.probe ? await objects.probe() : null });
     if (objects.delayMs) await new Promise(resolve => setTimeout(resolve, objects.delayMs));
     return { stream: Readable.from([body]) };
   },
@@ -369,15 +375,19 @@ describe("agent file restore locking", () => {
     let reached!: () => void;
     const opened = new Promise<void>((resolve) => { open = resolve; });
     const reachedPromise = new Promise<void>((resolve) => { reached = resolve; });
-    objects.gate = { opened, reached };
+    objects.gate = { opened, reached, holdAll: true };
     objects.probe = agentRowLocked;
 
     const first = agentInstructionRevisionService(db).readCommittedForRuntime(target());
     await reachedPromise;
     const second = agentInstructionRevisionService(db).history({ ...target(), entryFile }, board());
-    // Give the second caller time to reach the singleflight join before releasing the gate.
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    open();
+    try {
+      // Give the second caller time to reach the singleflight join before releasing the gate.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    } finally {
+      objects.gate = null;
+      open();
+    }
 
     const [runtimeCurrent, historyResult] = await Promise.all([first, second]);
     expect(runtimeCurrent?.content).toBe("# Policy\n");
