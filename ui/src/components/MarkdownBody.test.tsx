@@ -285,6 +285,14 @@ describe("MarkdownBody", () => {
     expect(html).not.toContain("<code>");
   });
 
+  it("keeps a local file path under a company prefix as a copyable path", () => {
+    mockUseOptionalCompany.mockReturnValue({ companies: [{ issuePrefix: "USR" }] });
+    const html = renderMarkdown("[Report](/usr/local/share/report.md)");
+
+    expect(html).not.toContain("<a ");
+    expect(html).toContain("<code>/usr/local/share/report.md</code>");
+  });
+
   it("uses the current company agent appearance for an old saved mention", () => {
     mockUseOptionalCompany.mockReturnValue({ companies: [{ issuePrefix: "PAP" }], selectedCompanyId: "company-1" });
     const client = new QueryClient();

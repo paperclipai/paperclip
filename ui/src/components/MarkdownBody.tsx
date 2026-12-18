@@ -51,6 +51,7 @@ import {
 } from "../lib/external-objects";
 import { normalizeExternalObjectHref } from "../lib/external-object-href";
 import { decodeLocalFilePath, isLocalAbsoluteFilePath } from "../lib/local-file-path";
+import { isBoardPathWithoutPrefix } from "../lib/company-routes";
 import { safeNavigableUrl } from "../lib/safe-url";
 import { copyTextToClipboard } from "../lib/clipboard";
 import type {
@@ -888,8 +889,12 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({
   } = useContext(MarkdownRenderContext);
   const href = companyPathFromProtocolRelativeHref(rawHref, knownPrefixes);
   const issueRef = linkIssueReferences ? parseIssueReferenceFromHref(href, knownPrefixSet) : null;
-  const firstSegment = (href ?? "").replace(/^\/+/, "").split(/[/?#]/, 1)[0]?.toUpperCase() ?? "";
-  const companyRoute = Boolean(firstSegment && knownPrefixSet?.has(firstSegment));
+  const companyPath = (href ?? "").replace(/^\/+/, "");
+  const firstSegment = companyPath.split(/[/?#]/, 1)[0]?.toUpperCase() ?? "";
+  const companyPathRest = companyPath.slice(firstSegment.length).split(/[?#]/, 1)[0] ?? "";
+  const companyRoute = Boolean(
+    firstSegment && knownPrefixSet?.has(firstSegment) && isBoardPathWithoutPrefix(companyPathRest),
+  );
   if (isLocalAbsoluteFilePath(href) && !companyRoute && !isCompanyIssueRoute(href)) {
     return (
       <span title="Local file path. It cannot be opened from the browser; attach the file to the task to share it with reviewers.">
