@@ -11,6 +11,8 @@ import {
 } from "./issue-participation-candidates.js";
 import { parseSqlTimestamp, toArray } from "./issue-comment-stats.js";
 
+export const MAX_ADAPTIVE_RECENT_SLICES = 3;
+
 export type RankedUpdatedRow = {
   id: string;
   parentId: string | null;
@@ -112,10 +114,12 @@ export async function queryAdaptiveRecentExtraRows(
     fetchLimit: number;
     priorityFilter?: { priorityOrder: SQL; targetPriorityRank: number };
     scanCap?: number;
+    maxSlices?: number;
   },
 ): Promise<RankedUpdatedRow[]> {
   if (params.fetchLimit <= 0) return [];
   const scanCap = Math.max(1, params.scanCap ?? PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP);
+  const maxSlices = Math.max(1, params.maxSlices ?? MAX_ADAPTIVE_RECENT_SLICES);
   const scanProbeLimit = scanCap + 1;
   const validRecentUuid = lowercaseUuidTextCondition(
     sql`recent_log_issues.entity_id`,
@@ -134,9 +138,11 @@ export async function queryAdaptiveRecentExtraRows(
   let logsCursor: StreamCursor | null = null;
   let commentsFloorUs: bigint | null = null;
   let logsFloorUs: bigint | null = null;
+  let slicesRun = 0;
   const bestByIssueId = new Map<string, RankedUpdatedRow>();
 
-  while (!commentsDone || !logsDone) {
+  while ((!commentsDone || !logsDone) && slicesRun < maxSlices) {
+    slicesRun += 1;
     const commentCursorFilter: SQL = commentsCursor
       ? sql`AND ${issueComments.createdAt} <= ${commentsCursor.createdAtIso}::timestamptz
             AND (${issueComments.createdAt} < ${commentsCursor.createdAtIso}::timestamptz
@@ -367,8 +373,101 @@ export async function queryAdaptiveRecentExtraRows(
     if (activeFloorUs !== null && bestByIssueId.size >= params.fetchLimit) {
       const sorted = Array.from(bestByIssueId.values()).sort(compareDescUpdated);
       if (sorted[params.fetchLimit - 1]!.canonicalAtUs > activeFloorUs) {
+        commentsDone = true;
+        logsDone = true;
         break;
       }
+    }
+  }
+
+  if (!commentsDone || !logsDone) {
+    const remainingCommentsCte: SQL =
+      !commentsDone && commentsCursor
+        ? sql`
+            SELECT
+              ${issueComments.issueId} AS id,
+              MAX(${issueComments.createdAt}) AS latest_comment_at
+            FROM ${issueComments}
+            WHERE ${issueComments.companyId} = ${params.companyId}
+              AND ${issueComments.issueId} = ANY(ARRAY(SELECT id FROM candidate_issues))
+              AND ${issueComments.createdAt} >= ${params.tCutoffIso}::timestamptz
+              AND ${issueComments.createdAt} <= ${commentsCursor.createdAtIso}::timestamptz
+              AND (${issueComments.createdAt} < ${commentsCursor.createdAtIso}::timestamptz
+                OR ${issueComments.id} < ${commentsCursor.id}::uuid)
+            GROUP BY ${issueComments.issueId}
+          `
+        : sql`
+            SELECT NULL::uuid AS id, NULL::timestamptz AS latest_comment_at WHERE FALSE
+          `;
+    const remainingLogsCte: SQL =
+      !logsDone && logsCursor
+        ? sql`
+            SELECT
+              ${activityLog.entityId} AS entity_id,
+              MAX(${activityLog.createdAt}) AS latest_log_at
+            FROM ${activityLog}
+            WHERE ${params.canonicalLogFilter}
+              AND ${activityLog.entityId} = ANY(ARRAY(SELECT id::text FROM candidate_issues))
+              AND ${activityLog.createdAt} >= ${params.tCutoffIso}::timestamptz
+              AND ${activityLog.createdAt} <= ${logsCursor.createdAtIso}::timestamptz
+              AND (${activityLog.createdAt} < ${logsCursor.createdAtIso}::timestamptz
+                OR ${activityLog.id} < ${logsCursor.id}::uuid)
+            GROUP BY ${activityLog.entityId}
+          `
+        : sql`
+            SELECT NULL::text AS entity_id, NULL::timestamptz AS latest_log_at WHERE FALSE
+          `;
+
+    const fallbackRows: RawRankedActivityRow[] = toArray<RawRankedActivityRow>(
+      await db.execute(sql`
+        WITH
+          agent_ids AS MATERIALIZED (
+            ${params.agentIdsSubquery}
+          ),
+          candidate_issues AS MATERIALIZED (
+            SELECT
+              ${issues.id} AS id,
+              ${issues.parentId} AS parent_id,
+              ${issues.updatedAt} AS updated_at
+            FROM ${issues}
+            WHERE ${issues.id} = ANY(ARRAY(SELECT id FROM agent_ids WHERE id IS NOT NULL))
+              AND NOT (${issues.id} = ANY(${sql.param(params.seedIds)}::uuid[]))
+              AND ${and(...params.baseConditions)}
+              ${priorityPredicate}
+          ),
+          remaining_comments AS MATERIALIZED (
+            ${remainingCommentsCte}
+          ),
+          remaining_logs AS MATERIALIZED (
+            ${remainingLogsCte}
+          )
+        SELECT
+          c.id::text AS id,
+          c.parent_id::text AS parent_id,
+          ${priorityRankSelect}
+          (EXTRACT(EPOCH FROM c.updated_at) * 1000000)::bigint AS updated_at_us,
+          (EXTRACT(EPOCH FROM GREATEST(
+            c.updated_at,
+            COALESCE(rc.latest_comment_at, to_timestamp(0)),
+            COALESCE(rl.latest_log_at, to_timestamp(0))
+          )) * 1000000)::bigint AS canonical_at_us,
+          rc.latest_comment_at,
+          rl.latest_log_at
+        FROM candidate_issues c
+        LEFT JOIN remaining_comments rc ON rc.id = c.id
+        LEFT JOIN remaining_logs rl ON rl.entity_id = c.id::text
+        WHERE rc.latest_comment_at IS NOT NULL OR rl.latest_log_at IS NOT NULL
+        ORDER BY GREATEST(
+          c.updated_at,
+          COALESCE(rc.latest_comment_at, to_timestamp(0)),
+          COALESCE(rl.latest_log_at, to_timestamp(0))
+        ) DESC, c.updated_at DESC, c.id DESC
+        FETCH FIRST ${params.fetchLimit} ROWS WITH TIES
+      `),
+    );
+    for (const row of fallbackRows) {
+      const ranked = toRankedRow(row);
+      bestByIssueId.set(ranked.id, mergeRankedRow(bestByIssueId.get(ranked.id), ranked));
     }
   }
 
