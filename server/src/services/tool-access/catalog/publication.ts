@@ -319,33 +319,33 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
     const catalogByName = new Map(catalogRows.map(row => [row.toolName, row]));
     const updatedEntries = descriptors.map(descriptor => toCatalogEntry(catalogByName.get(descriptor.name)!));
 
-    const preserveQuarantine = connectorPolicy.quarantineNewEntries;
-    const normalizedConfig = preserveQuarantine
-      ? { ...connection.config, quarantineNewEntries: true }
+    const desiredQuarantine = connectorPolicy.quarantineNewEntries
+      ? true
       : refreshOptions.enableAllByDefault
-      ? { ...connection.config, quarantineNewEntries: false }
-      : connection.config;
-    const normalizedTransportConfig = preserveQuarantine
-      ? { ...connection.transportConfig, quarantineNewEntries: true }
-      : refreshOptions.enableAllByDefault
-      ? { ...connection.transportConfig, quarantineNewEntries: false }
-      : connection.transportConfig;
+      ? false
+      : undefined;
     const [updatedConnection] = await writeToolConnectionHealthChange(db, connection, async tx => {
       if (await isGoogleWorkspaceConnection(tx, connection)) await notifyDeliveryWork(tx, DELIVERY_QUEUES.googleTechnicalInformation);
       const [current] = await tx
-        .select({ healthStatus: toolConnections.healthStatus })
+        .select({
+          healthStatus: toolConnections.healthStatus,
+          config: toolConnections.config,
+          transportConfig: toolConnections.transportConfig,
+        })
         .from(toolConnections)
         .where(eq(toolConnections.id, connection.id))
         .for("update")
         .limit(1);
       const healthStatusChanged = !current || current.healthStatus !== "ok";
-      const configChanged = normalizedConfig !== connection.config;
-      const transportConfigChanged = normalizedTransportConfig !== connection.transportConfig;
+      const currentConfig = current?.config ?? connection.config;
+      const currentTransportConfig = current?.transportConfig ?? connection.transportConfig;
+      const configChanged = desiredQuarantine !== undefined && currentConfig.quarantineNewEntries !== desiredQuarantine;
+      const transportConfigChanged = desiredQuarantine !== undefined && currentTransportConfig.quarantineNewEntries !== desiredQuarantine;
       return tx
       .update(toolConnections)
       .set({
-        ...(configChanged ? { config: normalizedConfig } : {}),
-        ...(transportConfigChanged ? { transportConfig: normalizedTransportConfig } : {}),
+        ...(configChanged ? { config: { ...currentConfig, quarantineNewEntries: desiredQuarantine } } : {}),
+        ...(transportConfigChanged ? { transportConfig: { ...currentTransportConfig, quarantineNewEntries: desiredQuarantine } } : {}),
         ...(healthStatusChanged ? { healthStatus: "ok" } : {}),
         healthMessage: unavailableServices.length > 0
           ? `Actions refreshed. Google services unavailable: ${unavailableServices.join(", ")}. Other services remain available; retry refreshing actions.`

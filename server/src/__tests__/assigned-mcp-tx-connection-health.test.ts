@@ -31,6 +31,7 @@ import {
 } from "../services/native-runtime/assigned-mcp-tools.js";
 import type { PaperclipCloudConnector } from "../services/paperclip-cloud-connector.js";
 import { createGitHubGrantContinuity } from "../services/tool-access/github-grant-continuity.js";
+import { createToolCatalogPublication } from "../services/tool-access/catalog/publication.js";
 import { saveMcpNegotiation } from "../services/tool-access/mcp-protocol-config.js";
 import type { ToolGatewayDescriptor, ToolGatewayService } from "../services/tool-gateway.js";
 
@@ -818,5 +819,103 @@ describeEmbeddedPostgres("assigned-MCP cache invalidation on transactional tool_
     });
     expect(listToolsForNamedGateway).toHaveBeenCalledTimes(3);
     t4.close();
+  });
+
+  it("preserves assignedCatalogByDigest across unchanged refreshCatalog when quarantineNewEntries is already true", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const applicationId = randomUUID();
+    const connectionId = randomUUID();
+    const issueId = randomUUID();
+    const gatewayPublicId = `gw-pub-${randomUUID().slice(0, 8)}`;
+    const digest = `sha256:pub-${randomUUID().slice(0, 8)}`;
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Catalog Pub Co",
+      issuePrefix: `CP${randomUUID().slice(0, 4).toUpperCase()}`,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Catalog Agent",
+      role: "engineer",
+      adapterType: "paperclip_runner",
+      adapterConfig: {},
+      runtimeConfig: {},
+    });
+    await db.insert(toolApplications).values({
+      id: applicationId,
+      companyId,
+      name: "Railway App",
+      type: "chat",
+    });
+    const [connectionRow] = await db
+      .insert(toolConnections)
+      .values({
+        id: connectionId,
+        companyId,
+        applicationId,
+        name: "Railway",
+        uid: randomUUID(),
+        transport: "mcp_remote",
+        status: "active",
+        enabled: true,
+        healthStatus: "ok",
+        healthMessage: "Tool catalog refreshed.",
+        config: { url: "https://mcp.railway.com", quarantineNewEntries: true },
+        transportConfig: { url: "https://mcp.railway.com", quarantineNewEntries: true },
+      })
+      .returning();
+
+    const listToolsForNamedGateway = vi.fn(async () => [descriptor("railway:list_services")]);
+    const validateNamedGatewayToken = vi.fn(async () => true);
+    const gateway = {
+      listToolsForNamedGateway,
+      validateNamedGatewayToken,
+      executeTool: vi.fn(async () => ({ status: "completed", result: {} })),
+    } as unknown as ToolGatewayService;
+
+    registerAssignedMcpGateway(db, gateway);
+
+    const t1 = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId,
+      bearerToken: "tok-pub-1",
+      companyId,
+      agentId,
+      issueId,
+      expectedAssignmentDigest: digest,
+    });
+    expect(t1.cacheMeta).toMatchObject({ cacheHit: false });
+    expect(listToolsForNamedGateway).toHaveBeenCalledTimes(1);
+    t1.close();
+
+    const refreshCatalog = createToolCatalogPublication(db, {
+      now: () => new Date(),
+      audit: async () => undefined,
+      getConnectionRow: async () => connectionRow!,
+      discoverTools: async () => [],
+      assertConnectorConnectionSetupEnabled: async () => undefined,
+      updateConnectionHealth: async () => connectionRow!,
+      vaultGrantForConnection: async () => null,
+      ensureRuntimeSlot: async () => null as never,
+      enableCatalogEntriesByDefault: async () => undefined,
+    });
+
+    await refreshCatalog(connectionId, undefined, { enableAllByDefault: false, skipDefaultProfileSync: true });
+
+    const t2 = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId,
+      bearerToken: "tok-pub-2",
+      companyId,
+      agentId,
+      issueId,
+      expectedAssignmentDigest: digest,
+    });
+    expect(t2.cacheMeta).toEqual({ cacheHit: true });
+    expect(listToolsForNamedGateway).toHaveBeenCalledTimes(1);
+    t2.close();
   });
 });
