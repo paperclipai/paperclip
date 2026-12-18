@@ -7,6 +7,7 @@ import {
   toolProfileBindings, toolProfileEntries, toolProfiles, type Db,
 } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
+import { redactSensitiveText } from "../../redaction.js";
 import { TOOL_INPUT_SCHEMA_MAX_BYTES } from "../../vendor/paperclip-runner/index.js";
 import {
   admitAssignedToolSchemaSync,
@@ -331,8 +332,11 @@ function runnerToolCode(code: string | undefined): string {
 export const PAPERCLIP_REFUSAL_MAX_CHARACTERS = 2000;
 const STABLE_GATEWAY_REASON_CODE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,95}$/;
 
-export function toolReportedError(details: { toolCode?: string; retryable?: boolean; paperclipRefusal?: string }): ToolGatewayHttpError {
-  const reason = details.paperclipRefusal?.slice(0, PAPERCLIP_REFUSAL_MAX_CHARACTERS) || "The connected tool reported an error.";
+export function toolReportedError(details: { toolCode?: string; retryable?: boolean; paperclipRefusal?: string; pluginError?: string }): ToolGatewayHttpError {
+  const pluginError = details.pluginError && redactSensitiveText(details.pluginError).trim();
+  const prefix = details.toolCode && `${details.toolCode}:`;
+  const detail = prefix && pluginError?.startsWith(prefix) ? pluginError.slice(prefix.length).trim() : pluginError;
+  const reason = (details.paperclipRefusal || detail)?.slice(0, PAPERCLIP_REFUSAL_MAX_CHARACTERS) || "The connected tool reported an error.";
   return new ToolGatewayHttpError(details.retryable ? 429 : 422, `${runnerToolCode(details.toolCode)}: ${reason}`,
     "tool_error", details.retryable ? { retryable: true } : undefined);
 }
@@ -519,7 +523,7 @@ async function loadAssignedCatalog(input: {
       }
       entries.push({
         name, raw, bytes, digest, serialized,
-        tool: { name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk, connectionId: descriptor.connectionId ?? null },
+        tool: { name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk, providerType: descriptor.providerType, connectionId: descriptor.connectionId ?? null },
       });
       if (performance.now() - sliceStart >= ASSIGNED_SCHEMA_YIELD_INTERVAL_MS) {
         await new Promise<void>(resolve => setImmediate(resolve));
@@ -531,7 +535,7 @@ async function loadAssignedCatalog(input: {
   // The connection id is part of the identity so a shared catalog never
   // carries another listing's connection hints.
   const identity = JSON.stringify([input.companyId ?? null, listing.map(entry =>
-    [entry.name, entry.tool.name, entry.tool.displayName, entry.tool.description, entry.tool.risk, entry.digest, entry.tool.connectionId ?? null])]);
+    [entry.name, entry.tool.name, entry.tool.displayName, entry.tool.description, entry.tool.risk, entry.tool.providerType, entry.digest, entry.tool.connectionId ?? null])]);
   const resolved = await measureRunPhase("assigned_mcp.resolve_catalog", () =>
     acquireOrBuildAssignedCatalog(
       {
@@ -823,8 +827,16 @@ export async function createAssignedMcpTools(input: {
         }
         // The gateway normally throws provider errors. Keep a malformed or older
         // provider response from being reported as successful through PRP.
-        if (result.result && typeof result.result === "object" && "isError" in result.result && result.result.isError === true) {
-          throw toolReportedError(toolResultErrorDetails(result.result as Record<string, unknown>));
+        const toolResult = result.result;
+        if (toolResult && typeof toolResult === "object" && (
+          ("isError" in toolResult && toolResult.isError === true) ||
+          ("error" in toolResult && typeof toolResult.error === "string")
+        )) {
+          const details = toolResultErrorDetails(toolResult as Record<string, unknown>);
+          if (descriptor.providerType === "paperclip_plugin" && "error" in toolResult && typeof toolResult.error === "string") {
+            throw toolReportedError({ ...details, pluginError: toolResult.error });
+          }
+          throw toolReportedError(details);
         }
         if (input.delivery === "on_demand" && result.result && typeof result.result === "object" && !Array.isArray(result.result)) {
           const response = result.result as Record<string, unknown>;
