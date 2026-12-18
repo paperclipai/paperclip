@@ -3977,9 +3977,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const { data: mentionIssues = EMPTY_COMPACT_ISSUES } = useQuery({
     ...mentionPoolIndexQuery(resolvedCompanyId),
     enabled: !!resolvedCompanyId && mentionPoolReady,
-    placeholderData: keepPreviousDataForSameQueryTail<CompactIssue[]>(
-      resolvedCompanyId ?? "pending",
-    ),
   });
 
   const { data: session, isFetched: sessionResolved, dataUpdatedAt: sessionUpdatedAt } = useQuery({

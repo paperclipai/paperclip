@@ -168,7 +168,7 @@ describe("NewIssueDialog mention pool query", () => {
     queryClient.clear();
   });
 
-  it("uses listCompact index projection with AbortSignal and suppresses refetch when closed and reopened", async () => {
+  it("uses shared un-aborted listCompact index projection and suppresses refetch when closed and reopened", async () => {
     state.listCompactIssues.mockResolvedValue([
       { id: "issue-1", identifier: "OPS-1", title: "Compact mention pool" },
     ]);
@@ -193,7 +193,6 @@ describe("NewIssueDialog mention pool query", () => {
     expect(state.listCompactIssues).toHaveBeenCalledWith(
       "company-1",
       { projection: "index", limit: 100, sortField: "updated", sortDir: "desc" },
-      { signal: expect.any(AbortSignal) },
     );
 
     state.newIssueOpen = false;
