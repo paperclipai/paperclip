@@ -482,6 +482,37 @@ Activity logs for preview/import store aggregate counts, provider id, and vault
 id only. They must not store remote secret names, ARNs, descriptions, tags,
 plaintext values, provider credentials, or raw AWS error blobs.
 
+## User-Specific Secret Definitions
+
+```
+GET /api/companies/{companyId}/user-secret-definitions
+GET /api/companies/{companyId}/user-secret-definitions?includeCoverage=true
+```
+
+Lists non-deleted user-specific secret definitions for a company. Requires company admin access (active `owner` or `admin` membership, instance admin, or local implicit board access); non-admin members and agents receive `403`.
+
+When `includeCoverage=true` is passed by an authorized company admin, each returned definition includes a `coverage` summary matching `GET /api/companies/{companyId}/user-secret-definitions/{definitionId}/coverage`:
+
+```json
+[
+  {
+    "id": "def-uuid",
+    "companyId": "company-uuid",
+    "key": "github_api_token",
+    "name": "GitHub API Token",
+    "status": "active",
+    "coverage": {
+      "definitionId": "def-uuid",
+      "configuredCount": 3,
+      "inactiveCount": 1,
+      "missingCount": 2
+    }
+  }
+]
+```
+
+Omitting `includeCoverage` (or passing any value other than `true`) returns the plain definition objects without `coverage`.
+
 ## Rotate Secret
 
 ```
