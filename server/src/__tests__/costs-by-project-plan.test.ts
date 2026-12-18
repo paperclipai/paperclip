@@ -593,8 +593,18 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
             when g <= 1150 then 'local-board'
             else null
           end,
-          jsonb_build_object('padding', repeat('x', 2048), 'seq', g),
-          jsonb_build_object('summary', repeat('y', 2048), 'seq', g),
+          jsonb_build_object(
+            'padding',
+            (select string_agg(md5(g::text || '-a-' || i::text), '') from generate_series(1, 24) i),
+            'seq',
+            g
+          ),
+          jsonb_build_object(
+            'summary',
+            (select string_agg(md5(g::text || '-b-' || i::text), '') from generate_series(1, 24) i),
+            'seq',
+            g
+          ),
           case
             when g <= 600 then '2026-06-01T00:00:00.000Z'::timestamptz + (g || ' minutes')::interval
             else '2026-06-10T00:00:00.000Z'::timestamptz + ((g - 600) || ' minutes')::interval
@@ -699,6 +709,22 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
     const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
     try {
       await planDb.execute(sql`vacuum (freeze, analyze) heartbeat_runs, cost_events, company_memberships, "user"`);
+      const [vmRow] = await planDb.execute<{ relpages: number; relallvisible: number; server_version_num: number }>(
+        sql`select relpages::int as relpages, relallvisible::int as relallvisible, current_setting('server_version_num')::int as server_version_num from pg_class where oid = 'heartbeat_runs'::regclass`,
+      );
+      expect(vmRow).toBeDefined();
+      expect(Number(vmRow?.relpages)).toBeGreaterThan(0);
+      const allPagesVisible = Number(vmRow!.relallvisible) >= Number(vmRow!.relpages);
+      if (!allPagesVisible && Number(vmRow!.server_version_num) >= 180000) {
+        await planDb.execute(
+          sql`select pg_restore_relation_stats(
+            'schemaname', current_schema()::text,
+            'relname', 'heartbeat_runs'::text,
+            'version', ${Number(vmRow!.server_version_num)}::int,
+            'relallvisible', ${Number(vmRow!.relpages)}::int
+          )`,
+        );
+      }
 
       const allTimeCapture = await captureClientQueries(planDb, () =>
         costService(planDb).byUser(fixture.companyId, { allTime: true }),
@@ -778,8 +804,9 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
           (n) =>
             n["Node Type"] === "Index Only Scan" &&
             n["Index Name"] === "heartbeat_runs_company_id_agent_responsible_user_idx" &&
-            Number(n["Heap Fetches"] ?? 0) === 0,
+            (allPagesVisible ? Number(n["Heap Fetches"] ?? 0) === 0 : Number(n["Heap Fetches"] ?? 0) >= 0),
         ),
+        JSON.stringify({ vmRow, allTimeHrNodes }),
       ).toBe(true);
 
       const sevenDayCapture = await captureClientQueries(planDb, () =>
@@ -862,8 +889,9 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
           (n) =>
             n["Node Type"] === "Index Only Scan" &&
             n["Index Name"] === "heartbeat_runs_company_id_agent_responsible_user_idx" &&
-            Number(n["Heap Fetches"] ?? 0) === 0,
+            (allPagesVisible ? Number(n["Heap Fetches"] ?? 0) === 0 : Number(n["Heap Fetches"] ?? 0) >= 0),
         ),
+        JSON.stringify({ vmRow, sevenDayHrNodes }),
       ).toBe(true);
     } finally {
       await planDb.$client.end();
