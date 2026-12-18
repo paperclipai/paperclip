@@ -15,6 +15,8 @@ const mocks = vi.hoisted(() => ({
   listOpenIncidents: vi.fn(),
   listReviewAttention: vi.fn(),
   listBlockerAttentionBatch: vi.fn(),
+  listActiveChatEndpoints: vi.fn(),
+  listExternalReviewWaits: vi.fn(),
 }));
 
 vi.mock("../services/issue-review-attention-queries.js", async () => {
@@ -76,30 +78,44 @@ vi.mock("../services/issues.js", async () => {
   };
 });
 
+vi.mock("../services/native-runtime/external-review-wait.js", async () => {
+  const actual = await vi.importActual<typeof import("../services/native-runtime/external-review-wait.js")>(
+    "../services/native-runtime/external-review-wait.js",
+  );
+  return {
+    ...actual,
+    listActiveChatEndpoints: mocks.listActiveChatEndpoints,
+    listExternalReviewWaits: mocks.listExternalReviewWaits,
+  };
+});
+
 import { loadAttentionSourceLanes } from "../services/attention-source-lanes.js";
+
+function makeQueryBuilder(promise: Promise<unknown[]>) {
+  const builder: Record<string, unknown> = {
+    from: () => builder,
+    innerJoin: () => builder,
+    leftJoin: () => builder,
+    where: () => builder,
+    orderBy: () => builder,
+    limit: () => builder,
+    then: promise.then.bind(promise),
+    catch: promise.catch.bind(promise),
+    finally: promise.finally.bind(promise),
+  };
+  return builder;
+}
+
+function createSelectReadDb(resolveSelect: (fields?: Record<string, unknown>) => Promise<unknown[]>) {
+  return {
+    select: (fields?: Record<string, unknown>) => makeQueryBuilder(resolveSelect(fields)),
+    selectDistinct: () => makeQueryBuilder(Promise.resolve([])),
+  } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+}
 
 function createFakeReadDb(rowsByCall: unknown[][] = []) {
   let index = 0;
-  const makeBuilder = () => {
-    const rows = rowsByCall[index++] ?? [];
-    const promise = Promise.resolve(rows);
-    const builder: Record<string, unknown> = {
-      from: () => builder,
-      innerJoin: () => builder,
-      leftJoin: () => builder,
-      where: () => builder,
-      orderBy: () => builder,
-      limit: () => builder,
-      then: promise.then.bind(promise),
-      catch: promise.catch.bind(promise),
-      finally: promise.finally.bind(promise),
-    };
-    return builder;
-  };
-  return {
-    select: () => makeBuilder(),
-    selectDistinct: () => makeBuilder(),
-  } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+  return createSelectReadDb(() => Promise.resolve(rowsByCall[index++] ?? []));
 }
 
 function deferred<T>() {
@@ -131,6 +147,8 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       nodeCount: 0,
       edgeCount: 0,
     });
+    mocks.listActiveChatEndpoints.mockResolvedValue([]);
+    mocks.listExternalReviewWaits.mockResolvedValue([]);
     mocks.loadSharedAttentionLivenessFacts.mockResolvedValue({
       activeRuns: [],
       activeWakes: [],
@@ -242,25 +260,9 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       createdAt: new Date("2026-12-01T00:00:00Z"),
       updatedAt: new Date("2026-12-01T00:00:00Z"),
     };
-    const readDb = {
-      select: (fields?: Record<string, unknown>) => {
-        const rows = fields && "reviewPolicy" in fields ? [nonSuspectReview] : [];
-        const promise = Promise.resolve(rows);
-        const builder: Record<string, unknown> = {
-          from: () => builder,
-          innerJoin: () => builder,
-          leftJoin: () => builder,
-          where: () => builder,
-          orderBy: () => builder,
-          limit: () => builder,
-          then: promise.then.bind(promise),
-          catch: promise.catch.bind(promise),
-          finally: promise.finally.bind(promise),
-        };
-        return builder;
-      },
-      selectDistinct: () => createFakeReadDb().selectDistinct(),
-    } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+    const readDb = createSelectReadDb((fields) =>
+      Promise.resolve(fields && "reviewPolicy" in fields ? [nonSuspectReview] : []),
+    );
 
     const result = await loadAttentionSourceLanes({
       readDb,
@@ -418,28 +420,13 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       isDashboardIssue: false,
     };
 
-    const readDb = {
-      select: (fields?: Record<string, unknown>) => {
-        const promise = fields && "isDashboardIssue" in fields
-          ? Promise.resolve([agentAddressedConfirmation])
-          : fields && "reportsTo" in fields
-            ? agentsGate.promise
-            : Promise.resolve([]);
-        const builder: Record<string, unknown> = {
-          from: () => builder,
-          innerJoin: () => builder,
-          leftJoin: () => builder,
-          where: () => builder,
-          orderBy: () => builder,
-          limit: () => builder,
-          then: promise.then.bind(promise),
-          catch: promise.catch.bind(promise),
-          finally: promise.finally.bind(promise),
-        };
-        return builder;
-      },
-      selectDistinct: () => createFakeReadDb().selectDistinct(),
-    } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+    const readDb = createSelectReadDb((fields) =>
+      fields && "isDashboardIssue" in fields
+        ? Promise.resolve([agentAddressedConfirmation])
+        : fields && "reportsTo" in fields
+          ? agentsGate.promise
+          : Promise.resolve([]),
+    );
 
     const runPromise = loadAttentionSourceLanes({
       readDb,
@@ -525,29 +512,15 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       activeChatEndpoints: [],
     });
 
-    const readDb = {
-      select: (fields?: Record<string, unknown>) => {
-        const rows = fields && "reviewPolicy" in fields
+    const readDb = createSelectReadDb((fields) =>
+      Promise.resolve(
+        fields && "reviewPolicy" in fields
           ? [suspectReview]
           : fields && "reportsTo" in fields
             ? [{ id: "agent-1", companyId: "company-1", name: "Worker", role: "engineer", reportsTo: null, status: "idle" }]
-            : [];
-        const promise = Promise.resolve(rows);
-        const builder: Record<string, unknown> = {
-          from: () => builder,
-          innerJoin: () => builder,
-          leftJoin: () => builder,
-          where: () => builder,
-          orderBy: () => builder,
-          limit: () => builder,
-          then: promise.then.bind(promise),
-          catch: promise.catch.bind(promise),
-          finally: promise.finally.bind(promise),
-        };
-        return builder;
-      },
-      selectDistinct: () => createFakeReadDb().selectDistinct(),
-    } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+            : [],
+      ),
+    );
 
     await loadAttentionSourceLanes({
       readDb,
@@ -645,33 +618,13 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       },
     ]);
 
-    const readDb = {
-      select: (fields?: Record<string, unknown>) => {
-        let promise: Promise<unknown[]> = Promise.resolve([]);
-        if (fields && "isDashboardIssue" in fields) {
-          promise = interactionsGate.promise;
-        } else if (fields && "sourceIssueId" in fields) {
-          promise = recoveryGate.promise;
-        } else if (fields && "reportsTo" in fields) {
-          agentsQueryStarted = true;
-        } else if (fields && "approvalId" in fields && "issueId" in fields && "status" in fields) {
-          approvalsQueryStarted = true;
-        }
-        const builder: Record<string, unknown> = {
-          from: () => builder,
-          innerJoin: () => builder,
-          leftJoin: () => builder,
-          where: () => builder,
-          orderBy: () => builder,
-          limit: () => builder,
-          then: promise.then.bind(promise),
-          catch: promise.catch.bind(promise),
-          finally: promise.finally.bind(promise),
-        };
-        return builder;
-      },
-      selectDistinct: () => createFakeReadDb().selectDistinct(),
-    } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+    const readDb = createSelectReadDb((fields) => {
+      if (fields && "isDashboardIssue" in fields) return interactionsGate.promise;
+      if (fields && "sourceIssueId" in fields) return recoveryGate.promise;
+      if (fields && "reportsTo" in fields) agentsQueryStarted = true;
+      else if (fields && "approvalId" in fields && "issueId" in fields && "status" in fields) approvalsQueryStarted = true;
+      return Promise.resolve([]);
+    });
 
     const runPromise = loadAttentionSourceLanes({
       readDb,
@@ -769,29 +722,11 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
     let agentsQueryStarted = false;
     let approvalsQueryStarted = false;
 
-    const readDb = {
-      select: (fields?: Record<string, unknown>) => {
-        if (fields && "reportsTo" in fields) {
-          agentsQueryStarted = true;
-        } else if (fields && "approvalId" in fields && "issueId" in fields && "status" in fields) {
-          approvalsQueryStarted = true;
-        }
-        const promise = Promise.resolve([]);
-        const builder: Record<string, unknown> = {
-          from: () => builder,
-          innerJoin: () => builder,
-          leftJoin: () => builder,
-          where: () => builder,
-          orderBy: () => builder,
-          limit: () => builder,
-          then: promise.then.bind(promise),
-          catch: promise.catch.bind(promise),
-          finally: promise.finally.bind(promise),
-        };
-        return builder;
-      },
-      selectDistinct: () => createFakeReadDb().selectDistinct(),
-    } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+    const readDb = createSelectReadDb((fields) => {
+      if (fields && "reportsTo" in fields) agentsQueryStarted = true;
+      else if (fields && "approvalId" in fields && "issueId" in fields && "status" in fields) approvalsQueryStarted = true;
+      return Promise.resolve([]);
+    });
 
     await loadAttentionSourceLanes({
       readDb,
@@ -846,32 +781,15 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
     let approvalsStartedInWave1 = false;
     let approvalCalls = 0;
 
-    const readDb = {
-      select: (fields?: Record<string, unknown>) => {
-        let rows: unknown[] = [];
-        if (fields && "reviewPolicy" in fields) {
-          rows = [reviewRow];
-        } else if (fields && "approvalId" in fields && "issueId" in fields && "status" in fields) {
-          approvalCalls += 1;
-          approvalsStartedInWave1 = true;
-          rows = [blockedApprovalRow];
-        }
-        const promise = Promise.resolve(rows);
-        const builder: Record<string, unknown> = {
-          from: () => builder,
-          innerJoin: () => builder,
-          leftJoin: () => builder,
-          where: () => builder,
-          orderBy: () => builder,
-          limit: () => builder,
-          then: promise.then.bind(promise),
-          catch: promise.catch.bind(promise),
-          finally: promise.finally.bind(promise),
-        };
-        return builder;
-      },
-      selectDistinct: () => createFakeReadDb().selectDistinct(),
-    } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+    const readDb = createSelectReadDb((fields) => {
+      if (fields && "reviewPolicy" in fields) return Promise.resolve([reviewRow]);
+      if (fields && "approvalId" in fields && "issueId" in fields && "status" in fields) {
+        approvalCalls += 1;
+        approvalsStartedInWave1 = true;
+        return Promise.resolve([blockedApprovalRow]);
+      }
+      return Promise.resolve([]);
+    });
 
     const runPromise = loadAttentionSourceLanes({
       readDb,
@@ -934,26 +852,11 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       const approvalsGate = deferred<unknown[]>();
       mocks.loadBlockedAttentionRootsFast.mockRejectedValue(new Error("blocked lane boom"));
 
-      const readDb = {
-        select: (fields?: Record<string, unknown>) => {
-          const promise = fields && "approvalId" in fields && "issueId" in fields && "status" in fields
-            ? approvalsGate.promise
-            : Promise.resolve([]);
-          const builder: Record<string, unknown> = {
-            from: () => builder,
-            innerJoin: () => builder,
-            leftJoin: () => builder,
-            where: () => builder,
-            orderBy: () => builder,
-            limit: () => builder,
-            then: promise.then.bind(promise),
-            catch: promise.catch.bind(promise),
-            finally: promise.finally.bind(promise),
-          };
-          return builder;
-        },
-        selectDistinct: () => createFakeReadDb().selectDistinct(),
-      } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+      const readDb = createSelectReadDb((fields) =>
+        fields && "approvalId" in fields && "issueId" in fields && "status" in fields
+          ? approvalsGate.promise
+          : Promise.resolve([]),
+      );
 
       await expect(
         loadAttentionSourceLanes({
@@ -973,6 +876,120 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       ).rejects.toThrow("blocked lane boom");
 
       approvalsGate.reject(new Error("approvals wave-1 boom"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("overlaps listExternalReviewWaits with loadSharedAttentionLivenessFacts inside lane_review_liveness timing and scans chat_endpoints once", async () => {
+    const companyId = "00000000-0000-4000-8000-000000000001";
+    const agentId = "00000000-0000-4000-8000-000000000201";
+    const review = {
+      id: "00000000-0000-4000-8000-000000000101", companyId, identifier: "DEMO-101", title: "Review awaiting external response",
+      status: "in_review", priority: "medium", reviewPolicy: null, assigneeAgentId: agentId, assigneeUserId: null,
+      createdByAgentId: null, lastStatusDecisionId: "00000000-0000-4000-8000-000000000301", executionState: null,
+      executionPolicy: null, monitorNextCheckAt: null, monitorAttemptCount: 0,
+      createdAt: new Date("2026-12-01T00:00:00Z"), updatedAt: new Date("2026-12-01T00:00:00Z"),
+    };
+    const endpoint = { id: "00000000-0000-4000-8000-000000000501", assignedAgentId: agentId };
+    const waitRow = { id: review.lastStatusDecisionId, companyId, issueId: review.id, status: "waiting", createdAt: review.createdAt };
+    const sharedFacts = {
+      activeRuns: [], activeWakes: [], livenessEscalationIssues: [], strandedRecoveryIssues: [],
+      undeliveredToolDeliveries: [], runLinkedToolWakes: [], deliveredToolContinuationCandidates: [], activeChatEndpoints: undefined,
+    };
+    const sharedGate = deferred<typeof sharedFacts>();
+    const waitsGate = deferred<Array<typeof waitRow>>();
+    const idleChatGate = deferred<readonly string[]>();
+    let fakeNow = 1_000;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => fakeNow);
+    mocks.loadIdleExternalChatIssueIds.mockReturnValue(idleChatGate.promise);
+    mocks.loadBlockedAttentionRootsFast.mockResolvedValue([{
+      id: "00000000-0000-4000-8000-000000000401", companyId, identifier: "DEMO-401", title: "Blocked task",
+      status: "blocked", priority: "medium", parentId: null, reviewPolicy: null, assigneeAgentId: null,
+      assigneeUserId: null, createdByAgentId: null, createdAt: review.createdAt, updatedAt: review.createdAt,
+    }]);
+    mocks.loadSharedAttentionLivenessFacts.mockReturnValue(sharedGate.promise);
+    mocks.listActiveChatEndpoints.mockResolvedValue([endpoint]);
+    mocks.listExternalReviewWaits.mockReturnValue(waitsGate.promise);
+
+    const timing = createAttentionReadTiming();
+    const readDb = createSelectReadDb((fields) =>
+      Promise.resolve(
+        fields && "reviewPolicy" in fields
+          ? [review]
+          : fields && "reportsTo" in fields
+            ? [{ id: agentId, companyId, name: "Worker", role: "engineer", reportsTo: null, status: "idle" }]
+            : [],
+      ),
+    );
+    try {
+      const runPromise = loadAttentionSourceLanes({
+        readDb, companyId, readCondition: sql`true`, dismissals: new Map(), timing,
+        summaryOnly: true, countsOnly: true, includeQueues: false, includeApprovals: true,
+        includeAllSources: true, includeJoins: true, openDecisionLimit: 50,
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(mocks.loadSharedAttentionLivenessFacts).toHaveBeenCalledWith(readDb, companyId, { loadActiveChatEndpoints: false, loadReviewFacts: true });
+      expect(mocks.listActiveChatEndpoints).not.toHaveBeenCalled();
+
+      idleChatGate.resolve([]);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(mocks.listActiveChatEndpoints).toHaveBeenCalledTimes(1);
+      expect(mocks.listExternalReviewWaits).toHaveBeenCalledTimes(1);
+      expect(mocks.listExternalReviewWaits).toHaveBeenCalledWith(
+        readDb, companyId, [review.id], expect.objectContaining({ traceSubPhase: expect.any(Function), activeEndpoints: [endpoint] }),
+      );
+
+      fakeNow += 42.5;
+      waitsGate.resolve([waitRow]);
+      sharedGate.resolve(sharedFacts);
+      await runPromise;
+
+      expect(timing.header()).toContain("attention_lane_review_liveness;dur=42.5");
+      const callOptions = mocks.listReviewAttention.mock.calls[0]?.[3];
+      expect(callOptions?.preloaded?.activeChatEndpoints).toEqual([endpoint]);
+      expect(await callOptions?.readExternalReviewWaits([review.id])).toEqual([waitRow]);
+      expect(await callOptions?.readExternalReviewWaits(["00000000-0000-4000-8000-000000000999"])).toEqual([]);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("skips listExternalReviewWaits when active endpoints are empty and avoids unhandledRejection on dual failure", async () => {
+    const companyId = "00000000-0000-4000-8000-000000000001";
+    const agentId = "00000000-0000-4000-8000-000000000201";
+    const review = {
+      id: "00000000-0000-4000-8000-000000000101", companyId, identifier: "DEMO-101", title: "Review awaiting external response",
+      status: "in_review", priority: "medium", reviewPolicy: null, assigneeAgentId: agentId, assigneeUserId: null,
+      createdByAgentId: null, lastStatusDecisionId: "00000000-0000-4000-8000-000000000301", executionState: null,
+      executionPolicy: null, monitorNextCheckAt: null, monitorAttemptCount: 0,
+      createdAt: new Date("2026-12-01T00:00:00Z"), updatedAt: new Date("2026-12-01T00:00:00Z"),
+    };
+    const readDb = createSelectReadDb((fields) => Promise.resolve(
+      fields && "reviewPolicy" in fields ? [review]
+        : fields && "reportsTo" in fields ? [{ id: agentId, companyId, name: "Worker", role: "engineer", reportsTo: null, status: "idle" }] : [],
+    ));
+    const opts = () => ({
+      readDb, companyId, readCondition: sql<boolean>`true`, dismissals: new Map(), timing: createAttentionReadTiming(),
+      summaryOnly: true, countsOnly: true, includeQueues: false, includeApprovals: true,
+      includeAllSources: true, includeJoins: true, openDecisionLimit: 50,
+    });
+    await loadAttentionSourceLanes(opts());
+    expect(mocks.listActiveChatEndpoints).toHaveBeenCalledTimes(1);
+    expect(mocks.listExternalReviewWaits).not.toHaveBeenCalled();
+    expect(mocks.listReviewAttention.mock.calls[0]?.[3]?.preloaded?.activeChatEndpoints).toEqual([]);
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      mocks.listActiveChatEndpoints.mockResolvedValue([{ id: "00000000-0000-4000-8000-000000000501", assignedAgentId: agentId }]);
+      mocks.loadSharedAttentionLivenessFacts.mockRejectedValue(new Error("shared boom"));
+      mocks.listExternalReviewWaits.mockRejectedValue(new Error("waits boom"));
+      await expect(loadAttentionSourceLanes(opts())).rejects.toThrow(/shared boom|waits boom/);
       await new Promise((resolve) => setTimeout(resolve, 10));
       expect(unhandled).toEqual([]);
     } finally {
