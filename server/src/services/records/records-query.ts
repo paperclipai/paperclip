@@ -783,27 +783,41 @@ function decodePaginationCursor(cursor: string, expectedFingerprint: string): nu
 }
 
 const MAX_QUERY_LIMIT = 200;
+const BUILT_IN_SORT_FIELDS = new Set([
+  "position", "title", "createdat", "created_at", "updatedat", "updated_at", "recordkey", "record_key",
+]);
 
-async function executeQueryForDatabase(
+type SpeculativeRowsFetch = {
+  limit: number;
+  fingerprint: string;
+  offset: number;
+  rowsPromise: Promise<Array<{ record: typeof records.$inferSelect }>>;
+  countPromise?: Promise<Array<{ cnt: number }>>;
+  buildCountQuery: () => Promise<Array<{ cnt: number }>>;
+};
+
+function canSpeculateRowsQuery(input: QueryCompanyRecordsInput): boolean {
+  return (
+    (input.filters?.length ?? 0) === 0 &&
+    (input.sorts ?? []).every((sort) => BUILT_IN_SORT_FIELDS.has(sort.field.trim().toLowerCase()))
+  );
+}
+
+function buildRowsAndCountQueries(
   db: Db,
   companyId: string,
-  database: RecordDatabaseRow,
+  databaseId: string,
   input: QueryCompanyRecordsInput,
-  actor?: RecordServiceActor,
-  preloadedActiveColumns?: RecordColumnRow[],
-): Promise<QueryCompanyRecordsResponse> {
-  const activeColumns =
-    preloadedActiveColumns ?? (await loadActiveColumnsForDatabase(db, companyId, database.id));
-  const limit = Math.min(Math.max(Math.trunc(input.limit ?? 50), 1), MAX_QUERY_LIMIT);
-  const fingerprint = computeQueryCursorFingerprint(database.id, input);
-  const offset = input.cursor ? decodePaginationCursor(input.cursor, fingerprint) : 0;
-
+  extraWhereClauses: readonly SQL[],
+  orderExprs: readonly SQL[],
+  limit: number,
+  offset: number,
+) {
   const whereClauses: SQL[] = [
     eq(records.companyId, companyId),
-    eq(records.databaseId, database.id),
+    eq(records.databaseId, databaseId),
     ...(input.includeArchived ? [] : [isNull(records.archivedAt)]),
   ];
-
   const trimmedSearch = input.search?.trim() ?? "";
   const needsDocumentsJoin = trimmedSearch.length > 0;
   if (needsDocumentsJoin) {
@@ -812,76 +826,121 @@ async function executeQueryForDatabase(
       sql`(${records.title} ILIKE ${pattern}::text ESCAPE '\\' OR coalesce(${documents.latestBody}, '') ILIKE ${pattern}::text ESCAPE '\\')`,
     );
   }
+  if (extraWhereClauses.length > 0) whereClauses.push(...extraWhereClauses);
 
-  const targetDbReadCache = new Map<string, Promise<boolean>>();
-  const filterClauses = input.filters ?? [];
-  if (filterClauses.length > 0) {
-    const filterSqls = await Promise.all(
-      filterClauses.map((filterClause) =>
-        buildFilterConditionInTx(db, companyId, activeColumns, filterClause, actor, targetDbReadCache),
-      ),
-    );
-    whereClauses.push(...filterSqls);
-  }
-
-  const orderExprs = buildOrderByExpressions(activeColumns, input.sorts ?? []);
   const combinedWhere = and(...whereClauses);
-  const boundedLimitPlusOne = sqlPositiveIntLiteral(
-    Math.min(limit + 1, MAX_QUERY_LIMIT + 1),
-  ) as unknown as number;
-
-  const rowsQueryBase = db.select({ record: records }).from(records);
-  const rowsQueryOrdered = (
-    needsDocumentsJoin
-      ? rowsQueryBase.leftJoin(documents, eq(documents.id, records.documentId))
-      : rowsQueryBase
-  )
+  const boundedLimitPlusOne = sqlPositiveIntLiteral(Math.min(limit + 1, MAX_QUERY_LIMIT + 1)) as unknown as number;
+  const rowsBase = db.select({ record: records }).from(records);
+  const rowsOrdered = (needsDocumentsJoin ? rowsBase.leftJoin(documents, eq(documents.id, records.documentId)) : rowsBase)
     .where(combinedWhere)
     .orderBy(...orderExprs)
     .limit(boundedLimitPlusOne);
-  const rowsQuery = offset > 0 ? rowsQueryOrdered.offset(offset) : rowsQueryOrdered;
+  const rowsQuery = offset > 0 ? rowsOrdered.offset(sqlPositiveIntLiteral(offset) as unknown as number) : rowsOrdered;
 
   const buildCountQuery = () => {
-    const countQueryBase = db.select({ cnt: sql<number>`count(*)::int` }).from(records);
-    return (
-      needsDocumentsJoin
-        ? countQueryBase.leftJoin(documents, eq(documents.id, records.documentId))
-        : countQueryBase
-    ).where(combinedWhere);
+    const countBase = db.select({ cnt: sql<number>`count(*)::int` }).from(records);
+    return (needsDocumentsJoin ? countBase.leftJoin(documents, eq(documents.id, records.documentId)) : countBase)
+      .where(combinedWhere)
+      .execute();
   };
+  return { rowsQuery, buildCountQuery };
+}
+
+function startSpeculativeRowsFetch(
+  db: Db,
+  companyId: string,
+  databaseId: string,
+  input: QueryCompanyRecordsInput,
+): SpeculativeRowsFetch | undefined {
+  if (!canSpeculateRowsQuery(input)) return undefined;
+  const limit = Math.min(Math.max(Math.trunc(input.limit ?? 50), 1), MAX_QUERY_LIMIT);
+  const fingerprint = computeQueryCursorFingerprint(databaseId, input);
+  let offset = 0;
+  if (input.cursor) {
+    try {
+      offset = decodePaginationCursor(input.cursor, fingerprint);
+    } catch {
+      return undefined;
+    }
+  }
+  const { rowsQuery, buildCountQuery } = buildRowsAndCountQueries(
+    db, companyId, databaseId, input, [], buildOrderByExpressions([], input.sorts ?? []), limit, offset,
+  );
+  const rowsPromise = rowsQuery.execute();
+  rowsPromise.catch(() => {});
+  const countPromise = offset > 0 ? buildCountQuery() : undefined;
+  countPromise?.catch(() => {});
+  return { limit, fingerprint, offset, rowsPromise, countPromise, buildCountQuery };
+}
+
+async function loadPermissionsAndColumnsForQuery(
+  db: Db,
+  companyId: string,
+  database: RecordDatabaseRow,
+  actor: RecordServiceActor | undefined,
+  speculativeInput?: QueryCompanyRecordsInput,
+): Promise<{ activeColumns: RecordColumnRow[]; speculative?: SpeculativeRowsFetch }> {
+  const permissionPromise = assertDatabasePermission(db, database, actor, "read");
+  const columnsPromise = loadActiveColumnsForDatabase(db, companyId, database.id);
+  columnsPromise.catch(() => {});
+  const speculative = speculativeInput ? startSpeculativeRowsFetch(db, companyId, database.id, speculativeInput) : undefined;
+  await permissionPromise;
+  return { activeColumns: await columnsPromise, speculative };
+}
+
+async function executeQueryForDatabase(
+  db: Db,
+  companyId: string,
+  database: RecordDatabaseRow,
+  input: QueryCompanyRecordsInput,
+  actor?: RecordServiceActor,
+  preloadedActiveColumns?: RecordColumnRow[],
+  speculative?: SpeculativeRowsFetch,
+): Promise<QueryCompanyRecordsResponse> {
+  const activeColumns = preloadedActiveColumns ?? (await loadActiveColumnsForDatabase(db, companyId, database.id));
+  const limit = speculative?.limit ?? Math.min(Math.max(Math.trunc(input.limit ?? 50), 1), MAX_QUERY_LIMIT);
+  const fingerprint = speculative?.fingerprint ?? computeQueryCursorFingerprint(database.id, input);
+  const offset = speculative?.offset ?? (input.cursor ? decodePaginationCursor(input.cursor, fingerprint) : 0);
+
+  let rowsPromise: Promise<Array<{ record: typeof records.$inferSelect }>>;
+  let countPromise: Promise<Array<{ cnt: number }>> | undefined;
+  let buildCountQuery: () => Promise<Array<{ cnt: number }>>;
+
+  if (speculative) {
+    ({ rowsPromise, countPromise, buildCountQuery } = speculative);
+  } else {
+    const targetDbReadCache = new Map<string, Promise<boolean>>();
+    const filterClauses = input.filters ?? [];
+    const extraWhereClauses =
+      filterClauses.length > 0
+        ? await Promise.all(
+            filterClauses.map((clause) => buildFilterConditionInTx(db, companyId, activeColumns, clause, actor, targetDbReadCache)),
+          )
+        : [];
+    const orderExprs = buildOrderByExpressions(activeColumns, input.sorts ?? []);
+    const built = buildRowsAndCountQueries(db, companyId, database.id, input, extraWhereClauses, orderExprs, limit, offset);
+    rowsPromise = built.rowsQuery.execute();
+    buildCountQuery = built.buildCountQuery;
+  }
 
   let fetchedRows: Array<{ record: typeof records.$inferSelect }>;
   let totalCount: number;
   let hydrated: QueryCompanyRecordsResponse["records"];
 
   if (offset > 0) {
-    const [rows, countRows] = await Promise.all([rowsQuery, buildCountQuery()]);
+    const [rows, countRows] = await Promise.all([rowsPromise, countPromise ?? buildCountQuery()]);
     fetchedRows = rows;
     totalCount = countRows[0]?.cnt ?? 0;
-    const pageRecordRows = fetchedRows.slice(0, limit).map((r) => r.record);
     hydrated = await hydrateCompanyRecordsInTx({
-      tx: db,
-      companyId,
-      database,
-      recordRows: pageRecordRows,
-      activeColumns,
-      includeBody: input.includeBody ?? false,
-      actor,
+      tx: db, companyId, database, recordRows: fetchedRows.slice(0, limit).map((r) => r.record), activeColumns, includeBody: input.includeBody ?? false, actor,
     });
   } else {
-    fetchedRows = await rowsQuery;
-    const hasMore = fetchedRows.length > limit;
+    fetchedRows = await rowsPromise;
     const pageRecordRows = fetchedRows.slice(0, limit).map((r) => r.record);
     const hydratePromise = hydrateCompanyRecordsInTx({
-      tx: db,
-      companyId,
-      database,
-      recordRows: pageRecordRows,
-      activeColumns,
-      includeBody: input.includeBody ?? false,
-      actor,
+      tx: db, companyId, database, recordRows: pageRecordRows, activeColumns, includeBody: input.includeBody ?? false, actor,
     });
-    if (hasMore) {
+    if (fetchedRows.length > limit) {
       const [hydratedRows, countRows] = await Promise.all([hydratePromise, buildCountQuery()]);
       hydrated = hydratedRows;
       totalCount = countRows[0]?.cnt ?? 0;
@@ -892,11 +951,7 @@ async function executeQueryForDatabase(
   }
 
   const hasMore = fetchedRows.length > limit;
-  return {
-    records: hydrated,
-    nextCursor: hasMore ? encodePaginationCursor(fingerprint, offset + limit) : null,
-    totalCount,
-  };
+  return { records: hydrated, nextCursor: hasMore ? encodePaginationCursor(fingerprint, offset + limit) : null, totalCount };
 }
 
 export async function queryRecords(
@@ -907,11 +962,8 @@ export async function queryRecords(
   actor?: RecordServiceActor,
 ): Promise<QueryCompanyRecordsResponse> {
   const database = await resolveDatabaseOrThrow(db, companyId, dbRef);
-  const [, activeColumns] = await Promise.all([
-    assertDatabasePermission(db, database, actor, "read"),
-    loadActiveColumnsForDatabase(db, companyId, database.id),
-  ]);
-  return executeQueryForDatabase(db, companyId, database, input, actor, activeColumns);
+  const { activeColumns, speculative } = await loadPermissionsAndColumnsForQuery(db, companyId, database, actor, input);
+  return executeQueryForDatabase(db, companyId, database, input, actor, activeColumns, speculative);
 }
 
 export async function listRecords(
@@ -922,41 +974,25 @@ export async function listRecords(
   actor?: RecordServiceActor,
 ): Promise<QueryCompanyRecordsResponse> {
   const database = await resolveDatabaseOrThrow(db, companyId, dbRef);
-  const [, activeColumns] = await Promise.all([
-    assertDatabasePermission(db, database, actor, "read"),
-    loadActiveColumnsForDatabase(db, companyId, database.id),
-  ]);
-
-  const filters: RecordFilterClause[] = [];
+  const baseInput: QueryCompanyRecordsInput = {
+    search: query.search ?? query.q,
+    filters: [],
+    sorts: [],
+    includeBody: query.includeBody ?? false,
+    includeArchived: query.includeArchived ?? false,
+    limit: query.limit ?? 50,
+    cursor: query.cursor ?? null,
+  };
+  const { activeColumns, speculative } = await loadPermissionsAndColumnsForQuery(
+    db, companyId, database, actor, query.status ? undefined : baseInput,
+  );
   if (query.status) {
     const statusCol =
       activeColumns.find((c) => c.kind === "status" && c.key === "status") ??
       activeColumns.find((c) => c.kind === "status") ??
       activeColumns.find((c) => c.key === "status");
-    if (!statusCol) {
-      throw badRequest(`Database "${database.path}" has no status column to filter by`);
-    }
-    filters.push({
-      field: statusCol.key,
-      operator: "eq",
-      value: query.status,
-    });
+    if (!statusCol) throw badRequest(`Database "${database.path}" has no status column to filter by`);
+    baseInput.filters = [{ field: statusCol.key, operator: "eq", value: query.status }];
   }
-
-  return executeQueryForDatabase(
-    db,
-    companyId,
-    database,
-    {
-      search: query.search ?? query.q,
-      filters,
-      sorts: [],
-      includeBody: query.includeBody ?? false,
-      includeArchived: query.includeArchived ?? false,
-      limit: query.limit ?? 50,
-      cursor: query.cursor ?? null,
-    },
-    actor,
-    activeColumns,
-  );
+  return executeQueryForDatabase(db, companyId, database, baseInput, actor, activeColumns, speculative);
 }
