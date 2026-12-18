@@ -54,6 +54,7 @@ import { publicMcpIngressRoutes, publicMcpManagementRoutes } from "./routes/publ
 import { agentAvatarRoutes } from "./routes/agent-avatars.js";
 import { decisionModelRoutes } from "./routes/decision-models.js";
 import { agentObservabilityRoutes } from "./routes/agent-observability.js";
+import { toolTimingRoutes } from "./routes/tool-timings.js";
 import { aiConnectionRoutes } from "./routes/ai-connections.js";
 import { taskWorkspaceRoutes } from "./routes/task-workspaces.js";
 import { projectToolRoutes } from "./routes/project-tools.js";
@@ -93,6 +94,10 @@ import {
   applyTrustProxy,
   parseTrustProxyEnv,
 } from "./middleware/trust-proxy.js";
+import {
+  apiDefaultSecurityHeadersMiddleware,
+  applyBaselineSecurityHeaders,
+} from "./middleware/security-headers.js";
 import {
   resolveDefaultImportTransferSpoolRoot,
 } from "./services/company-import-transfers.js";
@@ -554,6 +559,9 @@ export async function createApp(
   },
 ) {
   const app = express();
+  applyTrustProxy(app, parseTrustProxyEnv(process.env.TRUST_PROXY));
+  applyBaselineSecurityHeaders(app);
+  app.use("/api", apiDefaultSecurityHeadersMiddleware());
   const serverMetrics = (opts.serverMetricsEnabled ?? serverMetricsEnabledFromEnv(process.env)) ? startServerMetrics(() => dedicatedDbConnectionStats(db)) : null;
   if (serverMetrics) app.use("/api", serverMetricsArrival());
   // First, so the reported server time includes admission and database waits.
@@ -585,10 +593,6 @@ export async function createApp(
     (req as unknown as { rawBody: Buffer }).rawBody = buf;
   };
 
-  // Respect the operator's `TRUST_PROXY` env var (see middleware/trust-proxy.ts).
-  // Default is unset → Express trusts nothing, which is the only safe choice
-  // when the server may be reachable without a known reverse proxy in front.
-  applyTrustProxy(app, parseTrustProxyEnv(process.env.TRUST_PROXY));
   // Browser analytics on Paperclip Cloud only. Mounted before every body
   // parser so PostHog payloads stream through unread; see routes/posthog-proxy.ts.
   const posthogProxy = resolvePostHogProxyMount(process.env);
@@ -833,9 +837,10 @@ export async function createApp(
 
   // Mount API routes
   const api = Router();
+  api.use(apiDefaultSecurityHeadersMiddleware());
   api.use(boardMutationGuard());
   api.use("/health", health);
-  api.use(openApiRoutes());
+  api.use(openApiRoutes({ deploymentMode: opts.deploymentMode }));
   api.use("/cloud", cloudRoutes());
   api.use(cloudInferenceRoutes(db, cloudTrialInferenceController));
   api.use(onboardingTelemetryRoutes());
@@ -1099,6 +1104,7 @@ export async function createApp(
   app.use(mcpGatewayProtocolRoutes(toolGateway));
   api.use(decisionModelRoutes(db));
   api.use(agentObservabilityRoutes(db, { deploymentMode: opts.deploymentMode, deploymentExposure: opts.deploymentExposure }));
+  api.use(toolTimingRoutes(db));
   api.use(fastResponseRoutes(db));
   api.use(linkPreviewRoutes(db));
   api.use(promptInjectionPreventionRoutes(db));
@@ -1259,6 +1265,7 @@ export async function createApp(
     pluginUiStaticRoutes(db, {
       localPluginDir: opts.localPluginDir ?? DEFAULT_LOCAL_PLUGIN_DIR,
       resolvePackageRoot: bundledPackageResolver?.resolve,
+      allowDevFeatures: opts.uiMode === "vite-dev",
     }),
   );
 
@@ -1625,6 +1632,12 @@ export async function createApp(
   // since a plugin connection is healthy only while its worker runs.
   void bundledPluginsStartup.then(() => completeLegacyPluginToolAccess(db))
     .catch((error) => logger.warn({ err: error }, "Could not keep legacy plugin tool access"));
+  void bundledPluginsStartup
+    .then(async () => {
+      const { aiProviderPluginService } = await import("./services/ai-provider-plugin.js");
+      await aiProviderPluginService(db, workerManager).ensureManagedConnectionsForAllCompanies();
+    })
+    .catch((error) => logger.warn({ err: error }, "Could not auto-enable managed AI provider connections"));
   // The shutdown hook runs at most once. It caches the in-flight promise, so a
   // second caller (for example the `exit` handler) awaits the same completion
   // instead of starting a second teardown.

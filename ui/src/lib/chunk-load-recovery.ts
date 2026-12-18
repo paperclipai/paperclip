@@ -90,14 +90,15 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
     : typeof window === "undefined" ? null : window;
   let reloading = false;
   // A reload that never left this document (cancelled, blocked or stalled)
-  // is not retried from the same document.
-  let reloadAbandoned = false;
+  // is not retried from the same document within the guard window.
+  let abandoned: { at: number; outcome: ChunkLoadRecoveryOutcome } | null = null;
   let pendingReloadTimer: ReturnType<typeof setTimeout> | null = null;
   let abandonTimer: ReturnType<typeof setTimeout> | null = null;
   let navigation: ReloadNavigation = "unknown";
   let stopWatchingNavigation: (() => void) | null = null;
   const abandonedListeners = new Set<() => void>();
   const outcomes = new WeakMap<Error, ChunkLoadRecoveryOutcome>();
+  const priorOutcomes = new WeakMap<Error, ChunkLoadRecoveryOutcome>();
   const waitingErrors = new Set<Error>();
 
   function settleWaitingErrors(outcome: ChunkLoadRecoveryOutcome) {
@@ -174,7 +175,7 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
     abandonTimer = null;
     stopWatchingNavigation?.();
     reloading = false;
-    reloadAbandoned = true;
+    abandoned = { at: now(), outcome };
     settleWaitingErrors(outcome);
     const listeners = [...abandonedListeners];
     abandonedListeners.clear();
@@ -185,11 +186,16 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
     if (!isChunkLoadError(error)) return false;
     // isChunkLoadError accepts Error instances only.
     const chunkError = error as Error;
+    priorOutcomes.delete(chunkError);
     if (reloading) return waitForReload(chunkError);
-    if (reloadAbandoned) return giveUp(chunkError, "disabled_after_abandon");
+    const at = now();
+    if (abandoned && at - abandoned.at < RELOAD_GUARD_MS) {
+      priorOutcomes.set(chunkError, abandoned.outcome);
+      return giveUp(chunkError, "disabled_after_abandon");
+    }
+    abandoned = null;
     const storage = readStorage();
     if (!storage) return giveUp(chunkError, "storage_unavailable");
-    const at = now();
     let delayMs: number;
     try {
       const startedAt = Number(storage.getItem(RELOAD_AT_KEY));
@@ -236,6 +242,10 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
     return error instanceof Error ? outcomes.get(error) : undefined;
   }
 
+  function readChunkLoadRecoveryPriorOutcome(error: unknown): ChunkLoadRecoveryOutcome | undefined {
+    return error instanceof Error ? priorOutcomes.get(error) : undefined;
+  }
+
   function onChunkLoadReloadAbandoned(listener: () => void): () => void {
     if (!reloading) {
       listener();
@@ -260,6 +270,7 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
     cancelPendingChunkLoadReload,
     onChunkLoadReloadAbandoned,
     readChunkLoadRecoveryOutcome,
+    readChunkLoadRecoveryPriorOutcome,
     startChunkLoadRecovery,
   };
 }
@@ -270,4 +281,5 @@ export const reloadForChunkLoadError = browserRecovery.reloadForChunkLoadError;
 export const cancelPendingChunkLoadReload = browserRecovery.cancelPendingChunkLoadReload;
 export const onChunkLoadReloadAbandoned = browserRecovery.onChunkLoadReloadAbandoned;
 export const readChunkLoadRecoveryOutcome = browserRecovery.readChunkLoadRecoveryOutcome;
+export const readChunkLoadRecoveryPriorOutcome = browserRecovery.readChunkLoadRecoveryPriorOutcome;
 export const startChunkLoadRecovery = browserRecovery.startChunkLoadRecovery;

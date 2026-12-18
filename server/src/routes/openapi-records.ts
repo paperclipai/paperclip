@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  batchHydrateCompanyRecordsSchema,
   createCompanyRecordSchema,
   createRecordColumnSchema,
   createRecordDatabaseSchema,
@@ -262,6 +263,14 @@ export function registerRecordOpenApiRoutes(
       summary: "Get a record by UUID or recordKey within a record database",
       description: `${RECORD_DB_DISAMBIGUATION} Resolves recordRef by record UUID or recordKey within the specified database and returns full properties, bidirectional relations, linked tasks, and markdown document body. ${DB_REF_GUIDANCE}`,
       statuses: [200],
+    },
+    {
+      method: "post",
+      path: "/api/companies/{companyId}/records/batch-hydrate",
+      summary: "Batch-hydrate company records and their databases",
+      description: `${RECORD_DB_DISAMBIGUATION} Hydrates up to 50 record UUIDs and up to 50 database UUIDs in one company-scoped request, enforcing database read ACLs identically to single-item reads. Returns readable records and active database details alongside redactedRecordIds, missingRecordIds, redactedDatabaseIds, and missingDatabaseIds.`,
+      statuses: [200],
+      body: batchHydrateCompanyRecordsSchema,
     },
     {
       method: "get",

@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
-import { cloudInferenceApi } from "@/api/cloud-inference";
 import { experimentalSettingsQueryOptions } from "@/api/companies-query";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { cloudInferenceStatusQueryOptions } from "@/lib/cloud-inference-status-query";
 import {
   getCloudTrialGateReason,
   getCloudTrialHeldIssueIds,
@@ -11,7 +11,6 @@ import {
   isCloudTrialLlmBlocked,
   type CloudTrialInferenceStatusCompat,
 } from "@/lib/cloud-trial-gate";
-import { queryKeys } from "@/lib/queryKeys";
 
 const CLOUD_TRIAL_STATUS_STALE_TIME_MS = 2 * 60_000;
 
@@ -31,11 +30,10 @@ export function useCloudTrialStatus(companyId: string | null | undefined) {
     (experimental.data?.enableCloudTrialInference === true || Boolean(cloudInstance));
 
   const statusQuery = useQuery({
-    queryKey: queryKeys.cloudInference.status(companyId ?? "__none__"),
-    queryFn: () => cloudInferenceApi.getStatus(companyId!),
+    ...cloudInferenceStatusQueryOptions(companyId ?? "__none__", {
+      staleTime: CLOUD_TRIAL_STATUS_STALE_TIME_MS,
+    }),
     enabled: shouldQuery,
-    staleTime: CLOUD_TRIAL_STATUS_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
   });
 
   const status = statusQuery.data as CloudTrialInferenceStatusCompat | undefined;

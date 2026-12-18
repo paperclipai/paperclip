@@ -105,6 +105,7 @@ import type {
 import { RunDispatchApplicationError } from "../application/types.js";
 import { parkWorkspaceBusyRetryInTx } from "./workspace-busy-wait.js";
 import { parkEnvironmentProviderWaitInTx } from "./environment-provider-wait.js";
+import { saveRefusedPersonMessages } from "./refused-person-messages.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type LoadGateFactsInput = {
@@ -1255,6 +1256,8 @@ export function createPostgresRunDispatchAdapter(
 
       const deferredWakeRequestId = expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
         ? await deferUnstartedUserComment(tx, row, issueId, now) : null;
+      if (!deferredWakeRequestId && expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required")
+        await saveRefusedPersonMessages(tx, row, issueId, now);
       // A retry's system receipt still settles when its user's message was
       // saved on the originating user receipt.
       if (row.wakeupRequestId && deferredWakeRequestId !== row.wakeupRequestId) {

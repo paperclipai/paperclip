@@ -247,7 +247,7 @@ describe("recent task synchronization", () => {
     await act(async () => removeRecentTask("company-1", opened.id, "user-1"));
     await flush();
     expect(ids()).toEqual([]);
-    expect(server.api.remove).toHaveBeenCalledWith("company-1", opened.id);
+    expect(server.api.remove).toHaveBeenCalledWith("company-1", opened.id, { clientMutationId: expect.any(String) });
     expect(server.rows.get("company-1")?.has(opened.id)).toBe(false);
   });
 
@@ -397,7 +397,7 @@ describe("recent task synchronization", () => {
       .toEqual([["older", "Older", 200], ["existing", "Existing", 60]]);
     await flush();
     // The server confirms the order with its own time.
-    expect(server.api.record).toHaveBeenLastCalledWith("company-1", { issueId: "older", touch: true });
+    expect(server.api.record).toHaveBeenLastCalledWith("company-1", { issueId: "older", touch: true }, { clientMutationId: expect.any(String) });
     expect(ids()).toEqual(["older", "existing"]);
   });
 

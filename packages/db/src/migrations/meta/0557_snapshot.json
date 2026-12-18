@@ -1,5 +1,5 @@
 {
-  "id": "a0ab43d2-e0ea-403d-9f69-5ac1f1b8f3ce",
+  "id": "e6bdee3c-d711-415f-9e1c-20291b9273dd",
   "prevId": "8a39886f-5865-486b-882d-ae44d9eb1e45",
   "version": "7",
   "dialect": "postgresql",
@@ -39865,6 +39865,28 @@
           "concurrently": true,
           "method": "btree",
           "with": {}
+        },
+        "heartbeat_run_events_tool_execute_span_idx": {
+          "name": "heartbeat_run_events_tool_execute_span_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_run_events\".\"event_type\" = 'run.performance.span' and (\"heartbeat_run_events\".\"payload\" ->> 'span') = 'tool.execute'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -44915,12 +44937,6 @@
           "primaryKey": false,
           "notNull": true
         },
-        "source_attachment_id": {
-          "name": "source_attachment_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -44960,34 +44976,6 @@
             }
           ],
           "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "issue_documents_company_issue_source_attachment_uq": {
-          "name": "issue_documents_company_issue_source_attachment_uq",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "issue_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "source_attachment_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"issue_documents\".\"source_attachment_id\" is not null",
           "concurrently": false,
           "method": "btree",
           "with": {}

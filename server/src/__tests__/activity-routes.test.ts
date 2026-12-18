@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockActivityService = vi.hoisted(() => ({
   list: vi.fn(),
+  listWithActorNames: vi.fn(),
   forIssue: vi.fn(),
   inputFactsForIssue: vi.fn(),
   runsForIssue: vi.fn(),
@@ -286,13 +287,13 @@ describe("activity routes", () => {
   });
 
   it("limits company activity lists by default", async () => {
-    mockActivityService.list.mockResolvedValue([]);
+    mockActivityService.listWithActorNames.mockResolvedValue([]);
 
     const app = await createApp();
     const res = await requestApp(app, (baseUrl) => request(baseUrl).get("/api/companies/company-1/activity"));
 
     expect(res.status).toBe(200);
-    expect(mockActivityService.list).toHaveBeenCalledWith({
+    expect(mockActivityService.listWithActorNames).toHaveBeenCalledWith({
       companyId: "company-1",
       dashboardUserId: "user-1",
       agentId: undefined,
@@ -305,7 +306,7 @@ describe("activity routes", () => {
   });
 
   it("rejects malformed agentId filters on company activity lists", async () => {
-    mockActivityService.list.mockResolvedValue([]);
+    mockActivityService.listWithActorNames.mockResolvedValue([]);
 
     const app = await createApp();
     const res = await requestApp(app, (baseUrl) =>
@@ -313,11 +314,11 @@ describe("activity routes", () => {
     );
 
     expect(res.status).toBe(400);
-    expect(mockActivityService.list).not.toHaveBeenCalled();
+    expect(mockActivityService.listWithActorNames).not.toHaveBeenCalled();
   });
 
   it("passes valid agentId filters to company activity lists", async () => {
-    mockActivityService.list.mockResolvedValue([]);
+    mockActivityService.listWithActorNames.mockResolvedValue([]);
     const agentId = "dc04285a-1b2c-4d3e-8f90-123456789abc";
 
     const app = await createApp();
@@ -326,11 +327,11 @@ describe("activity routes", () => {
     );
 
     expect(res.status).toBe(200);
-    expect(mockActivityService.list).toHaveBeenCalledWith(expect.objectContaining({ agentId }));
+    expect(mockActivityService.listWithActorNames).toHaveBeenCalledWith(expect.objectContaining({ agentId }));
   });
 
   it("caps requested company activity list limits", async () => {
-    mockActivityService.list.mockResolvedValue([]);
+    mockActivityService.listWithActorNames.mockResolvedValue([]);
 
     const app = await createApp();
     const res = await requestApp(app, (baseUrl) =>
@@ -338,7 +339,7 @@ describe("activity routes", () => {
     );
 
     expect(res.status).toBe(200);
-    expect(mockActivityService.list).toHaveBeenCalledWith({
+    expect(mockActivityService.listWithActorNames).toHaveBeenCalledWith({
       companyId: "company-1",
       dashboardUserId: "user-1",
       agentId: undefined,
@@ -367,7 +368,51 @@ describe("activity routes", () => {
 
     expect(res.status).toBe(403);
     expect(issueReadSqlCondition).not.toHaveBeenCalled();
+    expect(mockActivityService.listWithActorNames).not.toHaveBeenCalled();
+  });
+
+  it("uses listWithActorNames and preserves actorName through record redaction without calling withActorNames", async () => {
+    mockActivityService.listWithActorNames.mockResolvedValue([
+      {
+        id: "activity-1",
+        companyId: "company-1",
+        actorType: "agent",
+        actorId: "11111111-1111-4111-8111-111111111111",
+        actorName: "Morgan",
+        action: "record.updated",
+        entityType: "record",
+        entityId: "22222222-2222-4222-8222-222222222222",
+        agentId: null,
+        runId: null,
+        details: { secretField: "private", sourceIssueId: "33333333-3333-4333-8333-333333333333" },
+        createdAt: "2026-08-04T00:00:00.000Z",
+      },
+    ]);
+
+    const app = await createApp({
+      type: "agent",
+      companyId: "company-1",
+      agentId: "agent-1",
+      keyScope: { kind: "task_bridge" },
+    });
+    const res = await requestApp(app, (baseUrl) =>
+      request(baseUrl).get("/api/companies/company-1/activity?limit=10"),
+    );
+
+    expect(res.status).toBe(200);
+    expect(mockActivityService.listWithActorNames).toHaveBeenCalledWith(expect.objectContaining({
+      companyId: "company-1",
+      limit: 10,
+    }));
     expect(mockActivityService.list).not.toHaveBeenCalled();
+    expect(mockActivityService.withActorNames).not.toHaveBeenCalled();
+    expect(res.body).toEqual([
+      expect.objectContaining({
+        id: "activity-1",
+        actorName: "Morgan",
+        details: { sourceIssueId: "33333333-3333-4333-8333-333333333333", redacted: true },
+      }),
+    ]);
   });
 
   it("resolves alphanumeric issue identifiers before loading runs", async () => {
@@ -462,7 +507,7 @@ describe("activity routes", () => {
     expect(issueReadSqlCondition).toHaveBeenCalledWith({}, expect.objectContaining({
       type: "agent", companyId: "company-1", agentId: "agent-1",
     }));
-    expect(mockActivityService.issuesForRun).toHaveBeenCalledWith("run-1", {});
+    expect(mockActivityService.issuesForRun).toHaveBeenCalledWith("run-1", {}, { companyId: "company-1", issueId: null });
     expect(res.body).toEqual([{ issueId: "public-issue", title: "Visible task" }]);
   });
 

@@ -150,7 +150,7 @@ describe("applyConnectorSkills read-only mode", () => {
     mockMaterializeAsset.mockResolvedValueOnce({ rootPath: "/tmp/materialized-slack" });
     const runtime = await applyConnectorSkills({}, [], [slackAssignment]);
     expect(mockMaterializeAsset).toHaveBeenCalledOnce();
-    expect(runtime.paperclipRuntimeSkills).toEqual([
+    expect(JSON.parse(JSON.stringify(runtime.paperclipRuntimeSkills))).toEqual([
       {
         key: "paperclipai/paperclip/slack",
         runtimeName: "slack",

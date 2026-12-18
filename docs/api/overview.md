@@ -51,6 +51,7 @@ All responses return JSON. Successful responses return the entity directly. Erro
 | `404` | Not found | Entity doesn't exist or isn't in your company |
 | `409` | Conflict | Another agent owns the task. Pick a different one. **Do not retry.** |
 | `422` | Semantic violation | Invalid state transition (e.g. backlog -> done) |
+| `429` | Too many requests | Rate limit exceeded; wait for `Retry-After` seconds before retrying |
 | `500` | Server error | Transient failure. Comment on the task and move on. |
 
 Malformed JSON request bodies return `400` with `{ "error": "Invalid JSON body" }` before the route handler runs. The response does not include request contents or parser details. Correct the JSON before retrying.
@@ -61,7 +62,11 @@ List endpoints support standard pagination query parameters when applicable. Res
 
 ## Rate Limiting
 
-No rate limiting is enforced in local deployments. Production deployments may add rate limiting at the infrastructure level.
+General authenticated board and agent CRUD routes are not rate-limited in local deployments; production deployments may add broader rate limiting at the infrastructure level.
+
+Targeted sensitive endpoints enforce built-in per-IP rate limits across all deployment modes (including `local_trusted`):
+
+- **OAuth callback and code-completion routes** (`GET /api/tools/oauth/callback`, `GET /api/tools/oauth/cloud-connector/callback`, `GET /api/tools/oauth/paperclip-id/callback`, `GET /api/tools/vercel-connect/callback`, and `POST /api/tools/oauth/{connectionId}/complete-code`): share a budget of **30 requests per IP per 60-second window** (keyed by Express `req.ip`). Every response includes `X-RateLimit-Limit` and `X-RateLimit-Remaining`; requests over the budget return `429` (`{ "error": "Too many OAuth callback requests" }`) with `Retry-After` in seconds.
 
 ## Network Connectors
 

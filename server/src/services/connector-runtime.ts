@@ -20,6 +20,7 @@ import {
   AGENTMAIL_TOOLS,
   executeAgentmailTool,
 } from "./connectors/agentmail.js";
+import { preparedSkillSource } from "./native-runtime/skill-asset-cache.js";
 import { materializeAsset } from "./native-runtime/runtime-context.js";
 import { BROWSER_USE_CLOUD_SKILL } from "./connectors/browser-use-cloud/skill.js";
 import { measureRunPhase, type ExecutionPhase } from "./execution-preparation-timing.js";
@@ -234,7 +235,7 @@ export async function applyConnectorSkills(
           skill: {
             key: assignment.skillKey,
             runtimeName: connector.skillName,
-            source: bundle.rootPath,
+            ...preparedSkillSource(bundle),
             sourceStatus: "available" as const,
           },
           desired: { key: assignment.skillKey, versionId: null },

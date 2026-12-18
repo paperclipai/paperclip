@@ -382,6 +382,8 @@ export interface CompanyRecord {
   relationsByColumnId?: Record<string, RecordHydratedRelationItem[]>;
   /** Hydrated file/media asset attachments keyed by active `files` `column.id`. */
   attachmentsByColumnId?: Record<string, RecordHydratedAttachment[]>;
+  /** All hydrated file/media attachments on this record, including page-level (`columnId === null`) attachments. */
+  attachments?: RecordHydratedAttachment[];
   recordKey: string | null;
   naturalKeyHash: string | null;
   documentId: string | null;
@@ -792,4 +794,19 @@ export interface RecordHistoryEntry {
 export interface ListRecordHistoryResponse {
   entries: RecordHistoryEntry[];
   nextCursor: string | null;
+}
+
+export interface BatchHydrateCompanyRecordsDto {
+  recordIds?: string[];
+  databaseIds?: string[];
+  includeArchived?: boolean;
+}
+
+export interface BatchHydrateCompanyRecordsResponse {
+  records: CompanyRecordDetail[];
+  redactedRecordIds: string[];
+  missingRecordIds: string[];
+  databases: RecordDatabaseDetail[];
+  redactedDatabaseIds: string[];
+  missingDatabaseIds: string[];
 }

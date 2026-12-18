@@ -7,21 +7,33 @@ import type { NativeRuntimeAssetReference } from "../../vendor/paperclip-runner/
 import type { FileManifestEntry } from "../file-manifest-cache.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 
+// A server-only receipt accompanies the directory through this preparation.
+// JSON adapter configuration and persisted run snapshots keep their existing shape.
+const prepared = Symbol("preparedSkill");
+export function preparedSkillSource(bundle: NativeRuntimeAssetReference) {
+  return { source: bundle.rootPath, [prepared]: bundle };
+}
+
+export function preparedSkillBundle(entry: { source: string; [prepared]?: NativeRuntimeAssetReference }) {
+  const bundle = entry[prepared];
+  return bundle?.rootPath === entry.source ? bundle : undefined;
+}
+
+export async function preparedSkillAvailable(entry: { source: string }) {
+  const bundle = preparedSkillBundle(entry);
+  if (!bundle) return true;
+  return withRuntimeAssetUse(bundle.digest, async () =>
+    Boolean(await verifyCachedPublishedAsset(bundle.digest, bundle.manifestDigest)));
+}
+
 export type TreeSnapshotEntry = { path: string; signature: string };
 export type TreeSnapshot = {
   directories: TreeSnapshotEntry[];
   files: TreeSnapshotEntry[];
 };
-export type SkillAssetSnapshots = {
-  source: TreeSnapshot;
-  bundle: TreeSnapshot;
-  manifestSignature: string;
-};
-
 type CachedSkill = {
-  manifest: FileManifestEntry[];
+  source: TreeSnapshot;
   bundle: NativeRuntimeAssetReference;
-  snapshots?: SkillAssetSnapshots;
 };
 
 type CachedPublishedBundle = {
@@ -218,7 +230,7 @@ function touchSkillEntry(key: string, cached: CachedSkill) {
 function evictSkillEntry(key: string) {
   const existing = entries.get(key);
   if (!existing) return;
-  fileCount -= existing.manifest.length;
+  fileCount -= existing.source.files.length;
   entries.delete(key);
 }
 
@@ -238,7 +250,13 @@ export async function verifyCachedPublishedAsset(
     verifyFileSignature(manifestPath, cached.manifestSignature),
     verifyTreeSnapshot(cached.bundle.rootPath, cached.bundleSnapshot),
   ]);
-  if (!manifestOk || !treeOk) return null;
+  if (!treeOk) return null;
+  // A lease refresh changes the manifest timestamps without changing its bytes.
+  if (!manifestOk) {
+    const signature = await verifyAndCaptureManifestSignature(manifestPath, manifestDigest);
+    if (!signature) return null;
+    cached.manifestSignature = signature;
+  }
   if (publishedBundles.get(key) === cached) {
     publishedBundles.delete(key);
     publishedBundles.set(key, cached);
@@ -283,97 +301,33 @@ export function forgetPublishedAsset(digest: string, manifestDigest: string) {
   publishedBundles.delete(key);
 }
 
-/** The caller supplies freshly authorized runtime entries on every turn. This
- * cache retains no authority or file bodies, and verifies source and destination
- * identities before reusing the content-addressed native asset reference. */
+/** Mutable directory inputs need a source check. Bundle verification and
+ * eviction are shared with all other published assets. */
 export async function cachedSkillAsset(source: string): Promise<NativeRuntimeAssetReference | null> {
   const key = cacheKey(source);
   const cached = entries.get(key);
   if (!cached) return null;
-
-  const verifySource = async (): Promise<{ valid: boolean; refreshed?: TreeSnapshot }> => {
-    if (cached.snapshots && await verifyTreeSnapshot(source, cached.snapshots.source)) {
-      return { valid: true };
-    }
-    const refreshed = await verifyAndCaptureTreeSnapshot(source, cached.manifest);
-    if (!refreshed) return { valid: false };
-    return { valid: true, refreshed };
-  };
-
-  const manifestPath = path.join(
-    resolvePaperclipInstanceRoot(),
-    "runtime-context-assets",
-    "manifests",
-    `${cached.bundle.digest}.json`,
-  );
-
-  const verifyBundle = async (): Promise<{ valid: boolean; refreshedBundle?: TreeSnapshot; refreshedManifest?: string }> => {
-    const result = await withRuntimeAssetUse(cached.bundle.digest, async () => {
-      if (cached.snapshots) {
-        const [manifestOk, treeOk] = await Promise.all([
-          verifyFileSignature(manifestPath, cached.snapshots.manifestSignature),
-          verifyTreeSnapshot(cached.bundle.rootPath, cached.snapshots.bundle),
-        ]);
-        if (manifestOk && treeOk) return { valid: true, refreshedManifestNeeded: false };
-      }
-      const [manifestSignature, refreshedBundle] = await Promise.all([
-        verifyAndCaptureManifestSignature(manifestPath, cached.bundle.manifestDigest),
-        verifyAndCaptureTreeSnapshot(cached.bundle.rootPath, cached.manifest),
-      ]);
-      if (!manifestSignature || !refreshedBundle) return { valid: false, refreshedManifestNeeded: false };
-      return {
-        valid: true,
-        refreshedBundle,
-        refreshedManifestNeeded: true,
-      };
-    });
-    if (!result.valid) return { valid: false };
-    const refreshedManifest = result.refreshedManifestNeeded
-      ? (await verifyAndCaptureManifestSignature(manifestPath, cached.bundle.manifestDigest)) ?? undefined
-      : undefined;
-    if (result.refreshedManifestNeeded && !refreshedManifest) return { valid: false };
-    return { valid: true, refreshedBundle: result.refreshedBundle, refreshedManifest };
-  };
-
-  const [sourceResult, bundleResult] = await Promise.all([verifySource(), verifyBundle()]);
-  if (!sourceResult.valid || !bundleResult.valid) {
+  const { digest, manifestDigest } = cached.bundle;
+  const [unchanged, published] = await Promise.all([
+    verifyTreeSnapshot(source, cached.source),
+    withRuntimeAssetUse(digest, () => verifyCachedPublishedAsset(digest, manifestDigest)),
+  ]);
+  if (!unchanged || !published) {
     if (entries.get(key) === cached) evictSkillEntry(key);
-    if (!bundleResult.valid) forgetPublishedAsset(cached.bundle.digest, cached.bundle.manifestDigest);
     return null;
   }
-
-  const nextSource = sourceResult.refreshed ?? cached.snapshots?.source;
-  const nextBundle = bundleResult.refreshedBundle ?? cached.snapshots?.bundle;
-  const nextManifest = bundleResult.refreshedManifest ?? cached.snapshots?.manifestSignature;
-  if (nextSource && nextBundle && nextManifest) {
-    cached.snapshots = { source: nextSource, bundle: nextBundle, manifestSignature: nextManifest };
-    rememberPublishedAsset(cached.bundle, nextBundle, nextManifest);
-  }
   touchSkillEntry(key, cached);
-  return cached.bundle;
+  return published.bundle;
 }
 
-export function rememberSkillAsset(
-  source: string,
-  manifest: FileManifestEntry[],
-  bundle: NativeRuntimeAssetReference,
-  snapshots?: SkillAssetSnapshots,
-) {
-  if (manifest.length > MAX_FILES) return;
+export function rememberSkillAsset(source: string, snapshot: TreeSnapshot, bundle: NativeRuntimeAssetReference) {
+  const count = snapshot.files.length;
+  if (count > MAX_FILES) return;
   const key = cacheKey(source);
-  const previous = entries.get(key);
-  if (previous) {
-    fileCount -= previous.manifest.length;
-    entries.delete(key);
+  evictSkillEntry(key);
+  while (entries.size && (fileCount + count > MAX_FILES || entries.size >= MAX_ENTRIES)) {
+    evictSkillEntry(entries.keys().next().value!);
   }
-  while (entries.size && (fileCount + manifest.length > MAX_FILES || entries.size >= MAX_ENTRIES)) {
-    const first = entries.keys().next().value!;
-    fileCount -= entries.get(first)!.manifest.length;
-    entries.delete(first);
-  }
-  entries.set(key, { manifest, bundle, snapshots });
-  fileCount += manifest.length;
-  if (snapshots) {
-    rememberPublishedAsset(bundle, snapshots.bundle, snapshots.manifestSignature);
-  }
+  entries.set(key, { source: snapshot, bundle });
+  fileCount += count;
 }

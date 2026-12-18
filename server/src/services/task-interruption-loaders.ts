@@ -1,3 +1,4 @@
+import { GIT_CACHE_RESTORATION_FAILED_CODE } from "./git-workspace-restoration.js";
 import { and, desc, eq, inArray, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
 import { alias, union } from "drizzle-orm/pg-core";
 import {
@@ -164,7 +165,8 @@ export async function loadLatestInterruptionRuns(
     "providerFailure" jsonb,
     "setupCommandFailure" jsonb,
     "workspaceRestoreFailure" jsonb,
-    "workspaceRestoreRecovery" jsonb
+    "workspaceRestoreRecovery" jsonb,
+    "failureCause" jsonb
   )`;
   const rjCol = (name: string) => sql.raw(`"rj"."${name}"`);
 
@@ -319,7 +321,8 @@ export async function loadLatestInterruptionRuns(
         'providerFailure', coalesce(${rjCol("providerFailure")}, case when ${predNeedsProvider} then "pred_rj"."providerFailure" end),
         'setupCommandFailure', coalesce(${rjCol("setupCommandFailure")}, case when ${predNeedsSetup} then "pred_rj"."setupCommandFailure" end),
         'workspaceRestoreFailure', ${rjCol("workspaceRestoreFailure")},
-        'workspaceRestoreRecovery', ${rjCol("workspaceRestoreRecovery")}
+        'workspaceRestoreRecovery', ${rjCol("workspaceRestoreRecovery")},
+        'savedCommitsNotRestored', coalesce(${rjCol("failureCause")} = to_jsonb(${GIT_CACHE_RESTORATION_FAILED_CODE}::text), false)
       ) else '{}'::jsonb end`.as("result_json"),
     })
     .from(requested)

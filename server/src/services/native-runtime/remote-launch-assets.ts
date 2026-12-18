@@ -19,6 +19,7 @@ type StageAsset = {
 
 type LaunchAssetsInput = {
   scope?: "launch" | "recovery";
+  retainedSession?: boolean;
   root: string;
   transport: "ssh" | "sandbox";
   runner: CommandManagedRuntimeRunner;
@@ -459,6 +460,59 @@ for (const runtimeName of names) {
 fs.chmodSync(skills, 0o700);
 `;
 
+// Ask once for the actual v1 digests in a retained session. Neither the
+// directory name (a short prefix) nor the last launch JSON proves its contents.
+const readRetainedSkills = `const fs = require("node:fs"), path = require("node:path");
+const hash = bytes => require("node:crypto").createHash("sha256").update(bytes).digest("hex");
+const root = process.argv[1];
+function digest([relative, count, bytes]) {
+  try {
+    const dir = path.join(root, relative);
+    if (fs.realpathSync(dir) !== path.join(fs.realpathSync(root), relative)) return null;
+    const files = [];
+    function walk(folder, prefix, depth) {
+      if (depth > 68 || !fs.lstatSync(folder).isDirectory()) throw Error();
+      const names = fs.readdirSync(folder);
+      if (!names.length || names.length > count) throw Error();
+      for (const name of names) {
+        const file = path.join(folder, name), stat = fs.lstatSync(file);
+        if (stat.isDirectory()) { walk(file, prefix + name + "/", depth + 1); continue; }
+        if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o7222) || --count < 0 || (bytes -= stat.size) < 0) throw Error();
+        const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+        try {
+          const opened = fs.fstatSync(fd);
+          if (!opened.isFile() || opened.ino !== stat.ino || opened.dev !== stat.dev || opened.size !== stat.size) throw Error();
+          const data = Buffer.alloc(stat.size);
+          if (fs.readSync(fd, data) !== stat.size) throw Error();
+          files.push({ path: prefix + name, sha256: hash(data), mode: stat.mode & 0o555, size: stat.size });
+        } finally { fs.closeSync(fd); }
+      }
+    }
+    walk(dir, "", 0);
+    if (count || bytes) return null;
+    return hash(JSON.stringify(files.sort((a, b) => a.path.localeCompare(b.path))));
+  } catch { return null; }
+}
+process.stdout.write(JSON.stringify(JSON.parse(process.argv[2]).map(digest)));`;
+
+async function retainedSkillDigests(input: LaunchAssetsInput, context: NonNullable<LaunchAssetsInput["runtimeContext"]>) {
+  if (!input.retainedSession || !context.source.skills.length) return [];
+  const targets = context.target.skills.map(({ bundle }) =>
+    [posix.relative(context.filesystemRoot, bundle.rootPath), bundle.fileCount, bundle.totalBytes] as const);
+  if (targets.some(([relative]) => !/^context\/skills\/\d+-[a-f0-9]{12}$/.test(relative))) return [];
+  const request = JSON.stringify(targets);
+  if (Buffer.byteLength(request) > 96 * 1024) return [];
+  try {
+    const result = await input.runner.execute({ command: "node",
+      args: ["-e", readRetainedSkills, context.filesystemRoot, request], bypassSession: true, timeoutMs: 5000 });
+    if (result.exitCode === 0 && !result.timedOut) {
+      const digests: unknown = JSON.parse(result.stdout);
+      if (Array.isArray(digests) && digests.length === targets.length) return digests;
+    }
+  } catch { /* A provider without a usable probe uses the normal transfer. */ }
+  return [];
+}
+
 export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise<void> {
   const measure = async (name: string, operation: () => Promise<void>) =>
     input.trace ? input.trace.measure(name, operation) : operation();
@@ -546,27 +600,16 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
         targetPath: context.target.instructions.bundle.rootPath,
         mode: 0o555,
       });
-      if (allowConcurrent) {
-        await runWithConcurrency(
-          context.source.skills,
-          RUNTIME_CONTEXT_STAGE_CONCURRENCY,
-          async (skill, index) => {
-            await input.stageDirectory({
-              sourcePath: skill.bundle.rootPath,
-              targetPath: context.target.skills[index]!.bundle.rootPath,
-              mode: 0o555,
-            });
-          },
-        );
-      } else {
-        for (let index = 0; index < context.source.skills.length; index += 1) {
+      const retained = await retainedSkillDigests(input, context);
+      await runWithConcurrency(context.source.skills, allowConcurrent ? RUNTIME_CONTEXT_STAGE_CONCURRENCY : 1,
+        async (skill, index) => {
+          if (retained[index] === skill.bundle.digest) return;
           await input.stageDirectory({
-            sourcePath: context.source.skills[index]!.bundle.rootPath,
+            sourcePath: skill.bundle.rootPath,
             targetPath: context.target.skills[index]!.bundle.rootPath,
             mode: 0o555,
           });
-        }
-      }
+        });
       await input.stageFile({
         sourcePath: resolve(input.root, "runtime-context.json"),
         targetPath: posix.join(context.filesystemRoot, "runtime-context.json"),

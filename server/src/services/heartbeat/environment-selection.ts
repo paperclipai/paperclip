@@ -467,7 +467,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       authorizationActor: { type: "agent", agentId: agent.id, companyId: agent.companyId, source: "agent_jwt", runId: run.id,
         onBehalfOfUserId: responsibleUserId === "local-board" ? null : responsibleUserId },
     });
-    if (!reopened.ok) throw new Error(reopened.message);
+    if (!reopened.ok) throw new Error(reopened.message, { cause: reopened.cause });
     if (reopened.reopened) {
       await executionWorkspacesSvc.clearReopenPendingConsumptionForUnconsumedReopen({
         workspaceId: existingExecutionWorkspace.id, issue: boundIssue, actor, expectedGeneration: reopened.generation,

@@ -203,7 +203,7 @@ export function ProviderAuthStep({
   hideBackButton = false,
   compactFooter = false,
   footerSecondaryAction,
-  disabled = false,
+  disabled: disabledByParent = false,
   externalBusy = false,
   externalProgressLabel = null,
   externalError = null,
@@ -275,6 +275,11 @@ export function ProviderAuthStep({
   const [apiKeyRejected, setApiKeyRejected] = useState(false);
 
   const [loginRequested, setLoginRequested] = useState(false);
+  const [admittedLoginKey, setAdmittedLoginKey] = useState<string | null>(null);
+  const [pendingRemoteConnection, setPendingRemoteConnection] = useState<{
+    connection: ProviderConnection;
+    run: number;
+  } | null>(null);
   const [authorizationUrl, setAuthorizationUrl] = useState<string | null>(null);
   const [loginPhase, setLoginPhase] = useState<ProviderAuthPhase>("loading");
   const phaseBeforeSubmit = useRef<ProviderAuthPhase>("ready");
@@ -348,6 +353,10 @@ export function ProviderAuthStep({
     onActiveMethodSync?.(method);
   }, [method, onActiveMethodSync]);
 
+  const reusingSubscription = method === "subscription" && Boolean(savedSubscription);
+  const disabled =
+    disabledByParent || (allowSavedCredentials && preparingEnvironment && !reusingSubscription);
+
   const authMethod = method === "api" ? "api_key" : "subscription";
   const reconnecting =
     Boolean(managedAccount?.intent.connectionId) &&
@@ -400,7 +409,9 @@ export function ProviderAuthStep({
       !managedAccount &&
       adapterType !== "antigravity_runtime" &&
       Boolean(companyId) &&
-      method === "subscription",
+      method === "subscription" &&
+      !savedKeys.loading &&
+      !savedSubscription,
   });
 
   // Keep an in-flight OAuth panel mounted even if a live ai-connections refresh arrives
@@ -449,6 +460,8 @@ export function ProviderAuthStep({
     setSubmitLoginCode(null);
     setLoginPhase("loading");
     setLoginRequested(false);
+    setAdmittedLoginKey(null);
+    setPendingRemoteConnection(null);
     setStoredApiConnection(null);
     setApiKeyRejected(false);
     setError(null);
@@ -479,6 +492,7 @@ export function ProviderAuthStep({
     companyId,
     subscriptionIntent,
     !needsLogin &&
+      !savedKeys.loading &&
       canUseLocalLogin &&
       method === "subscription" &&
       !savedSubscription &&
@@ -489,6 +503,7 @@ export function ProviderAuthStep({
 
   const localLoginPrimary = useLocalLoginPrimaryAction({
     enabled:
+      !savedKeys.loading &&
       !needsLogin &&
       method === "subscription" &&
       canUseLocalLogin &&
@@ -574,6 +589,8 @@ export function ProviderAuthStep({
       setSubmitLoginCode(null);
       setLoginPhase("loading");
       setLoginRequested(false);
+      setAdmittedLoginKey(null);
+      setPendingRemoteConnection(null);
       setError(null);
     },
     [
@@ -620,6 +637,7 @@ export function ProviderAuthStep({
       canLogin &&
       Boolean(environmentId) &&
       adapterType !== "antigravity_runtime" &&
+      !savedKeys.loading &&
       !savedSubscription &&
       !storedLogin.data &&
       !preparingEnvironment,
@@ -1060,7 +1078,7 @@ export function ProviderAuthStep({
       return {
         label: "Use saved subscription",
         icon: "arrow" as FooterPrimaryIcon,
-        disabled: disabled || savedKeys.loading || Boolean(storedLogin.isPending),
+        disabled: disabled || savedKeys.loading,
         onClick: () => void connect(),
       };
     }
@@ -1087,6 +1105,58 @@ export function ProviderAuthStep({
       onPrimarySubmitRef.current = null;
     };
   }, [onPrimarySubmitRef, primaryAction.disabled, primaryAction.onClick]);
+
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
+  const onConnectedRef = useRef(onConnected);
+  onConnectedRef.current = onConnected;
+
+  const deliverRemoteConnection = useCallback(
+    async (connection: ProviderConnection, run: number) => {
+      try {
+        await onConnectedRef.current(connection);
+      } catch (cause) {
+        if (run !== epoch.current) return;
+        handedOff.current = false;
+        setLoginPhase("ready");
+        setError(
+          cause instanceof Error
+            ? describeError(cause).body
+            : "Could not finish connecting your subscription.",
+        );
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!pendingRemoteConnection || disabled || busy || externalBusy) return;
+    const pending = pendingRemoteConnection;
+    setPendingRemoteConnection(null);
+    if (pending.run !== epoch.current) return;
+    void deliverRemoteConnection(pending.connection, pending.run);
+  }, [pendingRemoteConnection, disabled, busy, externalBusy, deliverRemoteConnection]);
+
+  const loginPanelKey = `${adapterType}:${environmentId ?? ""}:${agentId ?? ""}`;
+  const loginPanelMounted = Boolean(
+    !externalProgressLabel &&
+      method !== "api" &&
+      needsLogin &&
+      !loginComputerError &&
+      !loginHostPending &&
+      !preparingEnvironment &&
+      !awaitingLoginRequest,
+  );
+  useEffect(() => {
+    if (!loginPanelMounted) {
+      setAdmittedLoginKey(null);
+      return;
+    }
+    if (!disabled) {
+      setAdmittedLoginKey((current) => (current === loginPanelKey ? current : loginPanelKey));
+    }
+  }, [loginPanelMounted, disabled, loginPanelKey]);
+  const loginPanelActive = !disabled || admittedLoginKey === loginPanelKey;
 
   const showFooter =
     !hideFooterOnInlineSubscription ||
@@ -1124,7 +1194,9 @@ export function ProviderAuthStep({
               value={savedSubscription?.id ?? ""}
               onChange={(id) => {
                 onDraftChanged?.();
-                signingInForNewSub.current = false;
+                if (id && (needsLogin || canUseLocalLogin) && !savedSubscription) {
+                  cancelRunningSignIn(true);
+                }
                 handedOff.current = false;
                 setSubscriptionId(id);
                 setError(null);
@@ -1132,7 +1204,7 @@ export function ProviderAuthStep({
               loading={false}
               error={false}
               kind="subscription"
-              disabled={busy || externalBusy || disabled}
+              disabled={busy || externalBusy || disabledByParent}
             />
           </div>
         )}
@@ -1209,6 +1281,8 @@ export function ProviderAuthStep({
                 </>
               )}
             </OnboardingLoginCard>
+          ) : savedSubscription && !needsLogin ? null : savedKeys.loading ? (
+            <p role="status" className="text-sm text-muted-foreground">Checking saved subscriptions…</p>
           ) : needsLogin && loginComputerError ? (
             <div className="space-y-2">
               <p role="alert" className="text-sm text-destructive">
@@ -1265,7 +1339,7 @@ export function ProviderAuthStep({
             </OnboardingLoginCard>
           ) : needsLogin ? (
             <AdapterLoginPanel
-              key={`${adapterType}:${environmentId}:${agentId ?? ""}`}
+              key={loginPanelKey}
               companyId={companyId}
               adapterType={adapterType}
               environmentId={environmentId!}
@@ -1274,7 +1348,7 @@ export function ProviderAuthStep({
               chrome="onboarding"
               aiConnection={subscriptionIntent}
               autoStart
-              active={!disabled}
+              active={loginPanelActive}
               onStored={() => {
                 void queryClient.invalidateQueries({
                   queryKey: queryKeys.agents.authSignal(companyId, adapterType, environmentId),
@@ -1357,7 +1431,11 @@ export function ProviderAuthStep({
                       },
                     };
                     lastConnectionRef.current = connection;
-                    await onConnected(connection);
+                    if (disabledRef.current) {
+                      setPendingRemoteConnection({ connection, run });
+                      return;
+                    }
+                    await deliverRemoteConnection(connection, run);
                   } catch (cause) {
                     if (run !== epoch.current) return;
                     handedOff.current = false;
@@ -1371,7 +1449,7 @@ export function ProviderAuthStep({
                 })();
               }}
             />
-          ) : savedSubscription ? null : localReady ? (
+          ) : localReady ? (
             <p role="status" className="text-sm text-muted-foreground">
               {combinedError
                 ? "Retry saving your connected account."

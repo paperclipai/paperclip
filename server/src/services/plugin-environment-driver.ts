@@ -214,6 +214,7 @@ export function sandboxProviderSupportsLoginPty(driver: Pick<PluginEnvironmentDr
 }
 
 export interface ReadyPluginEnvironmentDriver {
+  kind?: "sandbox_provider" | "environment_driver";
   pluginId: string;
   pluginKey: string;
   driverKey: string;
@@ -264,7 +265,13 @@ async function resolveWithTimeout<T>(promise: Promise<T>, timeoutMs: number, tim
   }
 }
 
-export async function resolvePluginEnvironmentDriver(input: {
+/**
+ * Look up the plugin that serves a plugin environment driver without throwing.
+ * A missing, disabled, or stopped plugin is a normal state of an installation,
+ * so callers that report availability (such as the environment probe) receive
+ * the reason instead of an exception.
+ */
+async function lookupPluginEnvironmentDriver(input: {
   db: Db;
   workerManager: PluginWorkerManager;
   config: PluginEnvironmentConfig;
@@ -272,18 +279,40 @@ export async function resolvePluginEnvironmentDriver(input: {
   const pluginRegistry = pluginRegistryService(input.db);
   const plugin = await pluginRegistry.getByKey(input.config.pluginKey);
   if (!plugin || plugin.status !== "ready") {
-    throw new Error(`Plugin environment driver "${pluginDriverProviderKey(input.config)}" is not ready.`);
+    return {
+      ok: false as const,
+      reason: `Plugin environment driver "${pluginDriverProviderKey(input.config)}" is not ready.`,
+      pluginStatus: plugin?.status ?? null,
+    };
   }
   const driver = plugin.manifestJson.environmentDrivers?.find(
     (candidate) => candidate.driverKey === input.config.driverKey,
   );
   if (!driver) {
-    throw new Error(`Plugin "${input.config.pluginKey}" does not declare environment driver "${input.config.driverKey}".`);
+    return {
+      ok: false as const,
+      reason: `Plugin "${input.config.pluginKey}" does not declare environment driver "${input.config.driverKey}".`,
+      pluginStatus: plugin.status,
+    };
   }
   if (!input.workerManager.isRunning(plugin.id)) {
-    throw new Error(`Plugin environment driver "${pluginDriverProviderKey(input.config)}" has no running worker.`);
+    return {
+      ok: false as const,
+      reason: `Plugin environment driver "${pluginDriverProviderKey(input.config)}" has no running worker.`,
+      pluginStatus: plugin.status,
+    };
   }
-  return { plugin, driver };
+  return { ok: true as const, plugin, driver };
+}
+
+export async function resolvePluginEnvironmentDriver(input: {
+  db: Db;
+  workerManager: PluginWorkerManager;
+  config: PluginEnvironmentConfig;
+}) {
+  const resolved = await lookupPluginEnvironmentDriver(input);
+  if (!resolved.ok) throw new Error(resolved.reason);
+  return { plugin: resolved.plugin, driver: resolved.driver };
 }
 
 export async function resolvePluginEnvironmentDriverByKey(input: {
@@ -439,7 +468,7 @@ export async function resolvePluginSandboxProviderDriverById(input: {
 }
 
 export async function listReadyPluginEnvironmentDrivers(input: {
-  kind?: "sandbox_provider" | "environment_driver";
+  kind?: "sandbox_provider" | "environment_driver" | "all";
   db: Db;
   workerManager?: PluginWorkerManager;
   recoverMissingWorker?: ReadyPluginWorkerRecovery;
@@ -491,8 +520,13 @@ export async function listReadyPluginEnvironmentDrivers(input: {
     );
     rows.push(
       ...(plugin.manifestJson.environmentDrivers ?? [])
-        .filter((driver) => driver.kind === (input.kind ?? "sandbox_provider"))
+        .filter((driver) =>
+          input.kind === "all"
+            ? driver.kind === "sandbox_provider" || driver.kind === "environment_driver"
+            : driver.kind === (input.kind ?? "sandbox_provider"),
+        )
         .map((driver) => ({
+          kind: driver.kind as "sandbox_provider" | "environment_driver",
           pluginId: plugin.id,
           pluginKey: plugin.pluginKey,
           driverKey: driver.driverKey,
@@ -616,7 +650,20 @@ export async function probePluginEnvironmentDriver(input: {
   environmentId: string;
   config: PluginEnvironmentConfig;
 }): Promise<EnvironmentProbeResult> {
-  const { plugin } = await resolvePluginEnvironmentDriver(input);
+  const resolved = await lookupPluginEnvironmentDriver(input);
+  if (!resolved.ok) {
+    return {
+      ok: false,
+      driver: "plugin",
+      summary: resolved.reason,
+      details: {
+        pluginKey: input.config.pluginKey,
+        driverKey: input.config.driverKey,
+        pluginStatus: resolved.pluginStatus,
+      },
+    };
+  }
+  const { plugin } = resolved;
   const result = await input.workerManager.call(plugin.id, "environmentProbe", {
     driverKey: input.config.driverKey,
     companyId: input.companyId,

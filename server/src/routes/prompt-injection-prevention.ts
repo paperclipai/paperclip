@@ -8,7 +8,7 @@ import { forbidden } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { promptInjectionPreventionService } from "../services/prompt-injection-prevention.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { listOpenRouterModels } from "../services/openrouter-models.js";
+import { listOpenRouterModels, warmOpenRouterModelsCache } from "../services/openrouter-models.js";
 
 export function promptInjectionPreventionRoutes(db: Db) {
   const router = Router();
@@ -18,6 +18,7 @@ export function promptInjectionPreventionRoutes(db: Db) {
     assertCompanyAccess(req, companyId); assertBoard(req);
     const canManage = await canManageAiConnections(db, req, companyId);
     if (!canManage) { res.json({ canManage, settings: null, choices: [] }); return; }
+    warmOpenRouterModelsCache();
     const [settingsResult, choicesResult] = await Promise.allSettled([
       service.settings(companyId),
       service.choices(companyId, getActorInfo(req).actorId),

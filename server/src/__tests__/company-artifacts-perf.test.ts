@@ -1,4 +1,5 @@
-import { eq } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
@@ -13,12 +14,15 @@ import {
   issueWorkProducts,
   projects,
 } from "@paperclipai/db";
+import { companySearchQuerySchema } from "@paperclipai/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
+import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
 import { companyArtifactsService } from "../services/company-artifacts.js";
+import { companySearchService } from "../services/company-search.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -170,5 +174,538 @@ describeEmbeddedPostgres("companyArtifactsService flat-view document body deferr
     } finally {
       statements.uninstall();
     }
+  });
+
+  it("uses GIN trigram indexes, literal LIMITs, and single-pass counts for artifact search while preserving exact parity and wildcard escaping", async () => {
+    await db.execute(sql.raw("CREATE EXTENSION IF NOT EXISTS pg_trgm"));
+
+    const companyId = randomUUID();
+    const otherCompanyId = randomUUID();
+    const agentId = randomUUID();
+    const otherAgentId = randomUUID();
+
+    await db.insert(companies).values([
+      {
+        id: companyId,
+        name: "SearchPerfCo",
+        issuePrefix: "SPF",
+        requireBoardApprovalForNewAgents: false,
+      },
+      {
+        id: otherCompanyId,
+        name: "OtherTenantCo",
+        issuePrefix: "OTH",
+        requireBoardApprovalForNewAgents: false,
+      },
+    ]);
+    await db.insert(agents).values([
+      { id: agentId, companyId, name: "Indexer", role: "engineer" },
+      { id: otherAgentId, companyId: otherCompanyId, name: "OtherIndexer", role: "engineer" },
+    ]);
+
+    // Seed 3,000 filler issues + incompressible TOASTed documents (>2KB each) so Postgres's
+    // default cost model (random_page_cost=4.0) prefers GIN trigram Bitmap Index Scans
+    // over company_id B-tree scans when asserting index eligibility (enable_seqscan=off).
+    const fillerCount = 3000;
+    const fillerIssues = Array.from({ length: fillerCount }, (_, idx) => ({
+      id: randomUUID(),
+      companyId,
+      identifier: `SPF-${idx + 100}`,
+      title: `Routine maintenance task number ${idx}`,
+      status: "done" as const,
+      priority: "low" as const,
+      updatedAt: new Date(Date.UTC(2026, 0, 1, 0, idx)),
+    }));
+    await db.insert(issues).values(fillerIssues);
+
+    // Deterministic high-entropy alphanumeric payload (>3KB) that resists LZ/pglz
+    // compression so Postgres actually stores documents.latest_body out-of-line in TOAST.
+    const alphabet = "bcdfghjklmnpqrstvwxyz0123456789";
+    let seed = 0x12345678;
+    const nextChunk = (len: number) => {
+      let out = "";
+      for (let i = 0; i < len; i += 1) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        out += alphabet[seed % alphabet.length];
+      }
+      return out;
+    };
+    const incompressibleBlock = Array.from({ length: 110 }, () => nextChunk(20)).join(" ");
+    const fillerDocs = fillerIssues.map((issue, idx) => ({
+      id: randomUUID(),
+      companyId,
+      title: `Routine doc ${idx}`,
+      format: "markdown",
+      latestBody: `Ordinary boilerplate ${idx}: ${incompressibleBlock}`,
+      createdByAgentId: agentId,
+      updatedByAgentId: agentId,
+      createdAt: issue.updatedAt,
+      updatedAt: issue.updatedAt,
+    }));
+    await db.insert(documents).values(fillerDocs);
+    await db.insert(issueDocuments).values(
+      fillerDocs.map((doc, idx) => ({
+        companyId,
+        issueId: fillerIssues[idx]!.id,
+        documentId: doc.id,
+        key: `filler-${idx}`,
+        createdAt: doc.updatedAt,
+        updatedAt: doc.updatedAt,
+      })),
+    );
+
+    // Seed 400 filler work products and attachments so the planner drives their
+    // issue-match UNION arms from issues GIN indexes instead of probing issues by PK.
+    const fillerNonDocCount = 400;
+    await db.insert(issueWorkProducts).values(
+      fillerIssues.slice(0, fillerNonDocCount).map((issue, idx) => ({
+        companyId,
+        issueId: issue.id,
+        type: "artifact",
+        provider: "paperclip",
+        externalId: `filler-wp-${idx}`,
+        title: `Routine artifact ${idx}`,
+        summary: `Ordinary output ${idx}`,
+        status: "ready",
+        updatedAt: issue.updatedAt,
+      })),
+    );
+    const fillerAssets = fillerIssues.slice(0, fillerNonDocCount).map((issue, idx) => ({
+      id: randomUUID(),
+      companyId,
+      provider: "local_disk",
+      objectKey: `filler-asset-${idx}.png`,
+      contentType: "image/png",
+      byteSize: 256,
+      sha256: `sha-filler-${idx}`,
+      originalFilename: `routine-capture-${idx}.png`,
+      createdByAgentId: agentId,
+      createdAt: issue.updatedAt,
+      updatedAt: issue.updatedAt,
+    }));
+    await db.insert(assets).values(fillerAssets);
+    await db.insert(issueAttachments).values(
+      fillerAssets.map((asset, idx) => ({
+        companyId,
+        issueId: fillerIssues[idx]!.id,
+        assetId: asset.id,
+        createdAt: asset.updatedAt,
+        updatedAt: asset.updatedAt,
+      })),
+    );
+
+    // Matching issues & artifacts in target company across all match arms:
+    // 1. Document matched by title
+    // 2. Document matched by latest_body
+    // 3. Document matched by issue title (doc title/body do NOT contain needle)
+    // 4. Document matched by issue identifier
+    // 5. Work product matched by title
+    // 6. Work product backed by an attachment (must dedupe the attachment!)
+    // 7. Standalone attachment matched by original_filename
+    // 8. Wildcard-character documents: literal "%", "_", and "\"
+    const baseIssueId = randomUUID();
+    const issueTitleMatchId = randomUUID();
+    const issueIdentMatchId = randomUUID();
+    const wildcardIssueId = randomUUID();
+    const otherIssueId = randomUUID();
+
+    await db.insert(issues).values([
+      {
+        id: baseIssueId,
+        companyId,
+        identifier: "SPF-1",
+        title: "Neutral host task",
+        status: "in_progress",
+        priority: "medium",
+      },
+      {
+        id: issueTitleMatchId,
+        companyId,
+        identifier: "SPF-2",
+        title: "Investigate quantumflux latency spike",
+        status: "todo",
+        priority: "high",
+      },
+      {
+        id: issueIdentMatchId,
+        companyId,
+        identifier: "QFLUX-99",
+        title: "Unrelated issue heading",
+        status: "todo",
+        priority: "medium",
+      },
+      {
+        id: wildcardIssueId,
+        companyId,
+        identifier: "SPF-3",
+        title: "Wildcard escaping task",
+        status: "todo",
+        priority: "medium",
+      },
+      {
+        id: otherIssueId,
+        companyId: otherCompanyId,
+        identifier: "OTH-1",
+        title: "Cross-tenant quantumflux leak guard",
+        status: "todo",
+        priority: "medium",
+      },
+    ]);
+
+    const docTitleMatchId = randomUUID();
+    const docBodyMatchId = randomUUID();
+    const docByIssueTitleId = randomUUID();
+    const docByIssueIdentId = randomUUID();
+    const docWildcardPctId = randomUUID();
+    const docWildcardUnderId = randomUUID();
+    const docWildcardSlashId = randomUUID();
+    const docNonWildcardControlId = randomUUID();
+    const otherCompanyDocId = randomUUID();
+
+    await db.insert(documents).values([
+      {
+        id: docTitleMatchId,
+        companyId,
+        title: "Quantumflux architecture spec",
+        format: "markdown",
+        latestBody: "General body text.",
+        createdByAgentId: agentId,
+        updatedByAgentId: agentId,
+        updatedAt: new Date("2026-07-01T00:05:00.000Z"),
+      },
+      {
+        id: docBodyMatchId,
+        companyId,
+        title: "Quarterly digest",
+        format: "markdown",
+        latestBody: "Deep dive on quantumflux indexing behavior.",
+        createdByAgentId: agentId,
+        updatedByAgentId: agentId,
+        updatedAt: new Date("2026-07-01T00:04:00.000Z"),
+      },
+      {
+        id: docByIssueTitleId,
+        companyId,
+        title: "Plain notes",
+        format: "markdown",
+        latestBody: "No keyword in document itself.",
+        createdByAgentId: agentId,
+        updatedByAgentId: agentId,
+        updatedAt: new Date("2026-07-01T00:03:00.000Z"),
+      },
+      {
+        id: docByIssueIdentId,
+        companyId,
+        title: "Identifier match notes",
+        format: "markdown",
+        latestBody: "Matched via issue identifier.",
+        createdByAgentId: agentId,
+        updatedByAgentId: agentId,
+        updatedAt: new Date("2026-07-01T00:02:00.000Z"),
+      },
+      {
+        id: docWildcardPctId,
+        companyId,
+        title: "100% coverage report",
+        format: "markdown",
+        latestBody: "Literal percent sign",
+        createdByAgentId: agentId,
+        updatedByAgentId: agentId,
+        updatedAt: new Date("2026-07-01T00:01:00.000Z"),
+      },
+      {
+        id: docWildcardUnderId,
+        companyId,
+        title: "foo_bar_baz spec",
+        format: "markdown",
+        latestBody: "Literal underscore",
+        createdByAgentId: agentId,
+        updatedByAgentId: agentId,
+        updatedAt: new Date("2026-07-01T00:00:50.000Z"),
+      },
+      {
+        id: docWildcardSlashId,
+        companyId,
+        title: "path\\to\\file doc",
+        format: "markdown",
+        latestBody: "Literal backslash",
+        createdByAgentId: agentId,
+        updatedByAgentId: agentId,
+        updatedAt: new Date("2026-07-01T00:00:40.000Z"),
+      },
+      {
+        id: docNonWildcardControlId,
+        companyId,
+        title: "1000 coverage and fooXbarXbaz",
+        format: "markdown",
+        latestBody: "Should NOT match literal % or _",
+        createdByAgentId: agentId,
+        updatedByAgentId: agentId,
+        updatedAt: new Date("2026-07-01T00:00:30.000Z"),
+      },
+      {
+        id: otherCompanyDocId,
+        companyId: otherCompanyId,
+        title: "Quantumflux secret in another company",
+        format: "markdown",
+        latestBody: "quantumflux",
+        createdByAgentId: otherAgentId,
+        updatedByAgentId: otherAgentId,
+        updatedAt: new Date("2026-07-01T00:06:00.000Z"),
+      },
+    ]);
+
+    await db.insert(issueDocuments).values([
+      { companyId, issueId: baseIssueId, documentId: docTitleMatchId, key: "spec-title" },
+      { companyId, issueId: baseIssueId, documentId: docBodyMatchId, key: "spec-body" },
+      { companyId, issueId: issueTitleMatchId, documentId: docByIssueTitleId, key: "spec-issue-title" },
+      { companyId, issueId: issueIdentMatchId, documentId: docByIssueIdentId, key: "spec-issue-ident" },
+      { companyId, issueId: wildcardIssueId, documentId: docWildcardPctId, key: "wc-pct" },
+      { companyId, issueId: wildcardIssueId, documentId: docWildcardUnderId, key: "wc-under" },
+      { companyId, issueId: wildcardIssueId, documentId: docWildcardSlashId, key: "wc-slash" },
+      { companyId, issueId: wildcardIssueId, documentId: docNonWildcardControlId, key: "wc-ctrl" },
+      { companyId: otherCompanyId, issueId: otherIssueId, documentId: otherCompanyDocId, key: "other-doc" },
+    ]);
+
+    const dedupedAssetId = randomUUID();
+    const standaloneAssetId = randomUUID();
+    const issueMatchedAssetId = randomUUID();
+    const dedupedAttachmentId = randomUUID();
+    const standaloneAttachmentId = randomUUID();
+    const issueMatchedAttachmentId = randomUUID();
+    const wpSummaryMatchId = randomUUID();
+    const wpIssueTitleMatchId = randomUUID();
+    await db.insert(assets).values([
+      {
+        id: dedupedAssetId,
+        companyId,
+        provider: "local_disk",
+        objectKey: "quantumflux-deduped.png",
+        contentType: "image/png",
+        byteSize: 512,
+        sha256: "sha-deduped",
+        originalFilename: "quantumflux-deduped.png",
+        createdByAgentId: agentId,
+      },
+      {
+        id: standaloneAssetId,
+        companyId,
+        provider: "local_disk",
+        objectKey: "quantumflux-raw.png",
+        contentType: "image/png",
+        byteSize: 512,
+        sha256: "sha-raw",
+        originalFilename: "quantumflux-raw.png",
+        createdByAgentId: agentId,
+      },
+      {
+        id: issueMatchedAssetId,
+        companyId,
+        provider: "local_disk",
+        objectKey: "plain-capture.png",
+        contentType: "image/png",
+        byteSize: 512,
+        sha256: "sha-plain-capture",
+        originalFilename: "plain-capture.png",
+        createdByAgentId: agentId,
+      },
+    ]);
+    await db.insert(issueAttachments).values([
+      {
+        id: dedupedAttachmentId,
+        companyId,
+        issueId: baseIssueId,
+        assetId: dedupedAssetId,
+        updatedAt: new Date("2026-07-01T00:04:30.000Z"),
+      },
+      {
+        id: standaloneAttachmentId,
+        companyId,
+        issueId: baseIssueId,
+        assetId: standaloneAssetId,
+        updatedAt: new Date("2026-07-01T00:03:30.000Z"),
+      },
+      {
+        id: issueMatchedAttachmentId,
+        companyId,
+        issueId: issueTitleMatchId,
+        assetId: issueMatchedAssetId,
+        updatedAt: new Date("2026-07-01T00:03:20.000Z"),
+      },
+    ]);
+    await db.insert(issueWorkProducts).values([
+      {
+        companyId,
+        issueId: baseIssueId,
+        type: "artifact",
+        provider: "paperclip",
+        externalId: `wp-${randomUUID()}`,
+        title: "Quantumflux work product",
+        summary: "Standalone work product summary",
+        status: "ready",
+        updatedAt: new Date("2026-07-01T00:05:30.000Z"),
+      },
+      {
+        companyId,
+        issueId: baseIssueId,
+        type: "artifact",
+        provider: "paperclip",
+        externalId: `wp-${randomUUID()}`,
+        title: "Quantumflux attachment-backed work product",
+        summary: "Backed by deduped attachment",
+        status: "ready",
+        metadata: { attachmentId: dedupedAttachmentId, contentType: "image/png" },
+        updatedAt: new Date("2026-07-01T00:04:40.000Z"),
+      },
+      {
+        id: wpSummaryMatchId,
+        companyId,
+        issueId: baseIssueId,
+        type: "artifact",
+        provider: "paperclip",
+        externalId: `wp-${randomUUID()}`,
+        title: "Neutral artifact title",
+        summary: "Mentions quantumflux only in the summary field",
+        status: "ready",
+        updatedAt: new Date("2026-07-01T00:03:10.000Z"),
+      },
+      {
+        id: wpIssueTitleMatchId,
+        companyId,
+        issueId: issueTitleMatchId,
+        type: "artifact",
+        provider: "paperclip",
+        externalId: `wp-${randomUUID()}`,
+        title: "Plain build output",
+        summary: "Matched solely via linked issue title",
+        status: "ready",
+        updatedAt: new Date("2026-07-01T00:03:05.000Z"),
+      },
+    ]);
+
+    await db.execute(sql.raw("VACUUM ANALYZE documents, issues, issue_documents, issue_work_products, issue_attachments, assets"));
+
+    const artifactsSvc = companyArtifactsService(db);
+    const searchSvc = companySearchService(db);
+
+    // 1. Capture companyArtifactsService.list with q="quantumflux" and inspect SQL + EXPLAIN plans.
+    const listCapture = await captureClientQueries(db, () =>
+      artifactsSvc.list(companyId, { q: "quantumflux", limit: 3 }),
+    );
+    expect(listCapture.result.artifacts).toHaveLength(3);
+    expect(listCapture.result.nextCursor).not.toBeNull();
+
+    // Cursor pagination must walk all 9 matching artifacts cleanly
+    // (3 docs + 4 work products [title, attachment-backed, summary-only, issue-title] + 2 standalone attachments [filename, issue-title]).
+    const page2 = await artifactsSvc.list(companyId, {
+      q: "quantumflux",
+      limit: 10,
+      cursor: listCapture.result.nextCursor!,
+    });
+    const allIds = [...listCapture.result.artifacts, ...page2.artifacts].map((a) => a.id);
+    expect(allIds).toHaveLength(9);
+    expect(new Set(allIds).size).toBe(9);
+    expect(allIds).toContain(`work_product:${wpSummaryMatchId}`);
+    expect(allIds).toContain(`work_product:${wpIssueTitleMatchId}`);
+    expect(allIds).toContain(`attachment:${issueMatchedAttachmentId}`);
+    expect(allIds).not.toContain(`document:${otherCompanyDocId}`);
+    expect(allIds).not.toContain(`attachment:${dedupedAttachmentId}`);
+
+    // Issue-identifier match arm also works.
+    const identRes = await artifactsSvc.list(companyId, { q: "QFLUX-99", limit: 10 });
+    expect(identRes.artifacts.map((a) => a.id)).toEqual([`document:${docByIssueIdentId}`]);
+
+    // LIKE wildcard escaping: %, _, and \ must match literally, never as SQL wildcards.
+    const pctRes = await artifactsSvc.list(companyId, { q: "100%", limit: 10 });
+    expect(pctRes.artifacts.map((a) => a.id)).toEqual([`document:${docWildcardPctId}`]);
+    const underRes = await artifactsSvc.list(companyId, { q: "foo_bar", limit: 10 });
+    expect(underRes.artifacts.map((a) => a.id)).toEqual([`document:${docWildcardUnderId}`]);
+    const slashRes = await artifactsSvc.list(companyId, { q: "path\\to\\file", limit: 10 });
+    expect(slashRes.artifacts.map((a) => a.id)).toEqual([`document:${docWildcardSlashId}`]);
+
+    // Check literal LIMITs and absence of coalesce/ESCAPE on all three artifact arm queries.
+    const docListQuery = listCapture.queries.find((q) => /from\s+"issue_documents"/i.test(q.query));
+    const wpListQuery = listCapture.queries.find((q) => /from\s+"issue_work_products"/i.test(q.query));
+    const attListQuery = listCapture.queries.find((q) => /from\s+"issue_attachments"/i.test(q.query));
+    expect(docListQuery).toBeDefined();
+    expect(wpListQuery).toBeDefined();
+    expect(attListQuery).toBeDefined();
+    for (const armQuery of [docListQuery!, wpListQuery!, attListQuery!]) {
+      expect(armQuery.query).not.toMatch(/\blimit\s+\$\d+/i);
+      expect(armQuery.query).toMatch(/\blimit\s+4\b/i);
+      expect(armQuery.query).not.toMatch(/coalesce\([^)]+\)\s+ILIKE/i);
+      expect(armQuery.query).not.toMatch(/\bESCAPE\b/i);
+    }
+
+    // Trigger countArtifacts (via zero-result filter recovery) so we can also EXPLAIN it.
+    const zeroResultCapture = await captureClientQueries(db, () =>
+      searchSvc.search(
+        companyId,
+        companySearchQuerySchema.parse({ q: "quantumflux", scope: "artifacts", status: ["cancelled"], limit: 5 }),
+      ),
+    );
+    expect(zeroResultCapture.result.zeroResults?.unfilteredTotal).toBe(9);
+    const countDocQuery = zeroResultCapture.queries.find(
+      (q) => /select\s+count\(\*\)::int/i.test(q.query) && /from\s+"issue_documents"/i.test(q.query),
+    );
+    expect(countDocQuery).toBeDefined();
+
+    // Check EXPLAIN plans under default cost settings (random_page_cost=4.0, with
+    // enable_seqscan = off to assert GIN index eligibility on the 1,200-row fixture)
+    // for both plan_cache_mode = auto and force_generic_plan across all three artifact arms + countArtifacts!
+    const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    try {
+      await planDb.$client.unsafe("SET enable_seqscan = off");
+      const explainAuto = async (captured: { query: string; params: unknown[] }) => {
+        await planDb.$client.unsafe("SET plan_cache_mode = auto");
+        const rows = await planDb.$client.unsafe(
+          `EXPLAIN (COSTS OFF) ${captured.query}`,
+          captured.params as never[],
+        );
+        return rows.map((r: Record<string, unknown>) => String(r["QUERY PLAN"] ?? "")).join("\n");
+      };
+
+      for (const queryToPlan of [docListQuery!, countDocQuery!]) {
+        const autoPlan = await explainAuto(queryToPlan);
+        const genericNodes = await explainGenericPlan(planDb, queryToPlan);
+        const genericIndexes = new Set(genericNodes.map((n) => n.index).filter(Boolean));
+        expect(autoPlan).toContain("documents_title_search_idx");
+        expect(autoPlan).toContain("documents_latest_body_search_idx");
+        expect(autoPlan).toContain("issues_title_search_idx");
+        expect(autoPlan).toContain("issues_identifier_search_idx");
+        expect(genericIndexes.has("documents_title_search_idx")).toBe(true);
+        expect(genericIndexes.has("documents_latest_body_search_idx")).toBe(true);
+        expect(genericIndexes.has("issues_title_search_idx")).toBe(true);
+        expect(genericIndexes.has("issues_identifier_search_idx")).toBe(true);
+      }
+
+      // Work-product and attachment arms also use the issues GIN trigram indexes on their issue-match UNION arms.
+      for (const armQuery of [wpListQuery!, attListQuery!]) {
+        const autoPlan = await explainAuto(armQuery);
+        const genericNodes = await explainGenericPlan(planDb, armQuery);
+        const genericIndexes = new Set(genericNodes.map((n) => n.index).filter(Boolean));
+        expect(autoPlan).toContain("issues_title_search_idx");
+        expect(autoPlan).toContain("issues_identifier_search_idx");
+        expect(genericIndexes.has("issues_title_search_idx")).toBe(true);
+        expect(genericIndexes.has("issues_identifier_search_idx")).toBe(true);
+      }
+    } finally {
+      await planDb.$client.unsafe("RESET enable_seqscan").catch(() => {});
+      await planDb.$client.end({ timeout: 1 });
+    }
+
+    // 2. Global search scope=all saturated (limit=1) must return exact artifact count=9
+    // WITHOUT running a serial second-pass SELECT count(*)::int over artifacts!
+    const searchCapture = await captureClientQueries(db, () =>
+      searchSvc.search(companyId, companySearchQuerySchema.parse({ q: "quantumflux", scope: "all", limit: 1 })),
+    );
+    expect(searchCapture.result.countsByType.artifact).toBe(9);
+
+    const separateArtifactCountQueries = searchCapture.queries.filter(
+      (q) =>
+        /select\s+count\(\*\)::int/i.test(q.query) &&
+        /\bfrom\s+"?(issue_documents|issue_work_products|issue_attachments)"?/i.test(q.query),
+    );
+    expect(separateArtifactCountQueries).toHaveLength(0);
   });
 });

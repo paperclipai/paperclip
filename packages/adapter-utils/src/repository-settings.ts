@@ -24,8 +24,21 @@ const LFS_FILTER: Record<string, readonly string[]> = {
   "filter.lfs.process": ["git-lfs filter-process", "git-lfs filter-process --skip"],
   "filter.lfs.required": ["true"],
 };
+export const MAX_SETTINGS_BYTES = 16 * 1024 * 1024;
+const GIT_TRUE = /^(true|yes|on|\s*[+-]?(0x0*[1-9a-f][\da-f]*|0+[1-7][0-7]*|[1-9]\d*)[kmg]?)$/i;
+const GIT_FALSE = /^(|false|no|off|\s*[+-]?(0x)?0+[kmg]?)$/i;
+
+export const isGitTrue = (value: string) => GIT_TRUE.test(value);
+export const isGitBoolean = (value: string) => GIT_TRUE.test(value) || GIT_FALSE.test(value);
+
 const PATH_PROTECTION = /^core\.protect(hfs|ntfs)$/;
 const REPOSITORY_LOCATION = /^(remote\..+\.(url|pushurl)|submodule\..+\.url)$/;
+
+const NETWORK_ADDRESS = /^(?!-)(?:(?:https?|ssh):\/\/|[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:(?!:))/i;
+
+export function isNetworkAddress(address: string): boolean {
+  return NETWORK_ADDRESS.test(address);
+}
 
 export function isPlainRepositoryLocation(value: string): boolean {
   return !value.startsWith("-") && !/^[A-Za-z0-9][A-Za-z0-9+.-]*::/.test(value);
@@ -33,7 +46,7 @@ export function isPlainRepositoryLocation(value: string): boolean {
 
 export function isPlainRepositorySetting({ key, value }: RepositorySetting): boolean {
   if (REPOSITORY_LOCATION.test(key)) return isPlainRepositoryLocation(value);
-  if (PATH_PROTECTION.test(key)) return /^(true|yes|on|1)$/i.test(value);
+  if (PATH_PROTECTION.test(key)) return isGitTrue(value);
   if (LFS_FILTER[key]) return LFS_FILTER[key].includes(value);
   return PLAIN_SETTINGS.some((pattern) => pattern.test(key));
 }
@@ -59,11 +72,18 @@ async function listSettings(file: string, what: string[], timeoutMs: number, max
   });
 }
 
-export async function readRepositorySettingsFile(file: string, timeoutMs = 10_000, maxBytes = 1024 * 1024): Promise<RepositorySetting[] | null> {
+export async function readRepositorySettingsFile(file: string, timeoutMs = 10_000, maxBytes = MAX_SETTINGS_BYTES): Promise<RepositorySetting[] | null> {
   const stats = await fs.lstat(file).catch(() => null);
   if (!stats?.isFile() || stats.size > maxBytes) return null;
   const { settings, exitCode } = await listSettings(file, ["--list"], timeoutMs, 4 * maxBytes);
   return exitCode === 0 ? settings : null;
+}
+
+export async function isRepositorySettingsFileDamaged(file: string, timeoutMs = 30_000, maxBytes = MAX_SETTINGS_BYTES): Promise<boolean> {
+  const stats = await fs.lstat(file);
+  if (!stats.isFile() || stats.size > maxBytes) return true;
+  const { exitCode } = await listSettings(file, ["--list"], timeoutMs, 4 * maxBytes);
+  return exitCode !== null && exitCode !== 0;
 }
 
 export async function readRepositoryIncludes(file: string, timeoutMs: number): Promise<string[] | null> {
