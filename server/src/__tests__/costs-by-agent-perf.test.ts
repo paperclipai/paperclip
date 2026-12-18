@@ -480,19 +480,24 @@ describeEmbeddedPostgres("costService.byAgent parity and aggregation plan", () =
       to: new Date(Date.now() + 24 * 60 * 60 * 1000),
     };
 
-    const { result, queries } = await captureClientQueries(db, () =>
-      costService(db).byAgent(companyId, range),
-    );
-
-    expect(result).toHaveLength(30);
-    expect(queries).toHaveLength(1);
-
-    await db.$client.unsafe("SET work_mem = '2MB'");
+    const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
     let rawPlan: Record<string, unknown>;
     try {
-      rawPlan = await explainGenericPlanTree(db, queries[0]!);
+      const { result, queries } = await captureClientQueries(planDb, () =>
+        costService(planDb).byAgent(companyId, range),
+      );
+
+      expect(result).toHaveLength(30);
+      expect(queries).toHaveLength(1);
+
+      await planDb.$client.unsafe("SET work_mem = '2MB'");
+      try {
+        rawPlan = await explainGenericPlanTree(planDb, queries[0]!);
+      } finally {
+        await planDb.$client.unsafe("RESET work_mem").catch(() => {});
+      }
     } finally {
-      await db.$client.unsafe("RESET work_mem").catch(() => {});
+      await planDb.$client.end();
     }
     const nodes = flattenRawPlan(rawPlan);
 
