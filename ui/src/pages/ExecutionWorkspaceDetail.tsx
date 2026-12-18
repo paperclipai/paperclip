@@ -27,10 +27,7 @@ import { PageTabBar } from "../components/PageTabBar";
 import { SummarySlotCard } from "../components/SummarySlotCard";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { PluginSlotMount, PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
-import {
-  RoutineRunVariablesDialog,
-  type RoutineRunDialogSubmitData,
-} from "../components/RoutineRunVariablesDialog";
+import { RoutineRunVariablesDialog, type RoutineRunDialogSubmitData } from "../components/RoutineRunVariablesDialog";
 import {
   buildWorkspaceRuntimeControlSections,
   buildWorkspaceServiceControlEntries,
@@ -46,11 +43,8 @@ import { useToastActions } from "../context/ToastContext";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import { queryKeys } from "../lib/queryKeys";
 import { cn, formatDateTime, issueUrl, projectRouteRef, projectWorkspaceUrl } from "../lib/utils";
-import {
-  getWorkspaceSpecificRoutineVariableNames,
-  routineHasWorkspaceSpecificVariables,
-  sortWorkspaceRoutinesByName,
-} from "../lib/workspace-routines";
+import { getWorkspaceSpecificRoutineVariableNames, routineHasWorkspaceSpecificVariables, sortWorkspaceRoutinesByName } from "../lib/workspace-routines";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { safeExternalHttpUrl } from "@/lib/safe-url";
@@ -834,8 +828,9 @@ export function ExecutionWorkspaceDetail() {
     queryKey: workspace
       ? queryKeys.issues.listByExecutionWorkspace(workspace.companyId, workspace.id)
       : ["issues", "__execution-workspace__", "__none__"],
-    queryFn: () => issuesApi.list(workspace!.companyId, { executionWorkspaceId: workspace!.id }),
+    queryFn: ({ signal }) => issuesApi.list(workspace!.companyId, { executionWorkspaceId: workspace!.id }, { signal }),
     enabled: Boolean(workspace?.companyId),
+    staleTime: 30_000,
   });
   const linkedIssuesView = useQueryView(linkedIssuesQuery);
   const linkedIssues = linkedIssuesQuery.data ?? [];
@@ -990,6 +985,11 @@ export function ExecutionWorkspaceDetail() {
       setPendingRuntimeActions((current) => current.filter((pendingRequest) => pendingRequest !== request));
     },
   });
+
+  const workspaceReady = !workspaceQuery.isLoading && !workspaceQuery.isPending && workspaceView.kind !== "loading" && workspaceView.kind !== "reconnecting" && (workspaceView.kind === "error" || Boolean(workspace && form && initialState));
+  const linkedIssuesReady = !linkedIssuesQuery.isLoading && !linkedIssuesQuery.isPending && linkedIssuesView.kind !== "loading" && linkedIssuesView.kind !== "reconnecting";
+  const redirectingWorkspaceTab = Boolean(workspaceId && (activeTab === null || (activeTab === "configuration" && workspaceVisibilityLoaded && !workspaceIsolationControlsVisible)));
+  usePageContentReady(workspaceView.kind === "error" ? true : activeTab === "issues" ? workspaceReady && linkedIssuesReady : workspaceReady && (activeTab !== "configuration" || workspaceVisibilityLoaded), null, { enabled: Boolean(workspaceId) && !redirectingWorkspaceTab });
 
   if (workspaceQuery.isLoading || workspaceView.kind === "reconnecting") {
     return <p className="text-sm text-muted-foreground">Loading workspace…</p>;

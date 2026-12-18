@@ -13,6 +13,7 @@ import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { formatDate } from "../lib/utils";
 import { ListTodo } from "lucide-react";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
 export function MyIssues() {
@@ -26,11 +27,14 @@ export function MyIssues() {
 
   const issuesQuery = useQuery({
     queryKey: queryKeys.issues.list(selectedCompanyId!),
-    queryFn: () => issuesApi.list(selectedCompanyId!),
+    queryFn: ({ signal }) => issuesApi.list(selectedCompanyId!, undefined, { signal }),
     enabled: !!selectedCompanyId,
+    staleTime: 30_000,
   });
   const { data: issues, isLoading } = issuesQuery;
   const issuesView = useQueryView(issuesQuery);
+  const pageReady = !selectedCompanyId || (!isLoading && !issuesQuery.isPending && issuesView.kind !== "loading" && issuesView.kind !== "reconnecting");
+  usePageContentReady(pageReady, null, { enabled: Boolean(selectedCompanyId) });
 
   if (!selectedCompanyId) {
     return (

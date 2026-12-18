@@ -535,12 +535,9 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     enabled: !!effectiveCompanyId && newIssueOpen,
   });
   const { data: mentionIssues } = useQuery({
-    queryKey: queryKeys.issues.mentionPool(effectiveCompanyId!),
-    queryFn: () => issuesApi.list(effectiveCompanyId!, {
-      limit: 100,
-      sortField: "updated",
-      sortDir: "desc",
-    }),
+    queryKey: [...queryKeys.issues.mentionPool(effectiveCompanyId!), "index"],
+    queryFn: ({ signal }) =>
+      issuesApi.listCompact(effectiveCompanyId!, { projection: "index", limit: 100, sortField: "updated", sortDir: "desc" }, { signal }),
     enabled: Boolean(effectiveCompanyId) && newIssueOpen,
     staleTime: 60_000,
   });
