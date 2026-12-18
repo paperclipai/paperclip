@@ -2005,4 +2005,289 @@ suite("fresh-continuation fallback", () => {
     });
     expect(direct).toEqual({ kind: "person_owned", reason: errorCode });
   }, 60_000);
+
+  it("continues a superseded native retry after workspace_busy deferral and dispatch refusal on a chat_channel task", async () => {
+    const seedCase = async (runCMode: "queued" | "already_refused") => {
+      const f = await unfinishedRun({
+      runtime: "native",
+      errorCode: "native_restart_recovery_blocked",
+      error: "native_retry_source_superseded",
+      hold: "active",
+      holdCause: "native_restart_recovery_blocked",
+    });
+    const runA = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!;
+    const workspaceId = randomUUID();
+    const leaseId = randomUUID();
+    const snapshotId = randomUUID();
+    const providerLeaseId = `sandbox-${leaseId}`;
+    await db.insert(executionWorkspaces).values({
+      id: workspaceId,
+      companyId,
+      sourceIssueId: f.issueId,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      name: "Review workspace",
+      status: "active",
+      providerType: "cloud_sandbox",
+      metadata: {
+        remoteWorkspace: {
+          schema: "paperclip.remote-workspace.v1",
+          epoch: 1,
+          snapshotId,
+          source: { kind: "git", repoUrl: "https://github.com/paperclipai/paperclip", ref: null },
+          location: null,
+          writerRunId: null,
+          dirty: false,
+        },
+      },
+    });
+    await db.update(issues).set({
+      status: "in_progress",
+      originKind: "chat_channel",
+      executionWorkspaceId: workspaceId,
+      executionRunId: null,
+      checkoutRunId: null,
+    }).where(eq(issues.id, f.issueId));
+    const [env] = await db.insert(environments).values({
+      name: `Sandbox-${randomUUID()}`,
+      driver: "sandbox",
+      status: "active",
+      config: { provider: "fake" },
+    }).returning();
+    await db.insert(environmentLeases).values({
+      id: leaseId,
+      companyId,
+      environmentId: env!.id,
+      issueId: f.issueId,
+      heartbeatRunId: f.runId,
+      executionWorkspaceId: workspaceId,
+      status: "expired",
+      cleanupStatus: "success",
+      releasedAt: new Date(runA.finishedAt!.getTime() - 10_000),
+      leasePolicy: "ephemeral",
+      provider: "daytona",
+      providerLeaseId,
+      metadata: {
+        remoteExecutionTermination: {
+          schema: "paperclip.remote-termination.v1",
+          companyId,
+          runId: f.runId,
+          leaseId,
+          provider: "daytona",
+          providerLeaseId,
+          state: "destroyed",
+          confirmedAt: new Date(runA.finishedAt!.getTime() - 10_000).toISOString(),
+        },
+      },
+    });
+    const restoreActionId = randomUUID();
+    await db.update(heartbeatRuns).set({
+      resultJson: {
+        workspaceRestoreFailure: "restore_failed",
+        workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [leaseId] },
+      },
+      runnerProfileJson: {
+        mode: "native",
+        remoteWorkspace: {
+          schema: "paperclip.remote-workspace-run.v1",
+          state: "saved",
+          workspaceId,
+          epoch: 1,
+          leaseId,
+          providerLeaseId,
+          remoteCwd: `/workspaces/${workspaceId}`,
+          snapshotId,
+        },
+      },
+    }).where(eq(heartbeatRuns.id, f.runId));
+    await db.insert(issueRecoveryActions).values({
+      id: restoreActionId,
+      companyId,
+      sourceIssueId: f.issueId,
+      kind: "active_run_watchdog",
+      status: "resolved",
+      ownerType: "system",
+      returnOwnerAgentId: agentId,
+      outcome: "blocked",
+      cause: "native_continuation_requires_reconciliation",
+      fingerprint: `native-workspace:${f.runId}`,
+      nextAction: "Saved work recovered. Retry continues from it.",
+      evidence: {
+        runId: f.runId,
+        automaticRecovery: {
+          runId: f.runId,
+          policy: "preserve_without_replay_v1",
+          replay: "blocked",
+          actionOutcome: "unknown",
+          recordedAt: runA.finishedAt!.toISOString(),
+        },
+        systemRecovery: {
+          ...createSystemRecovery(f.runId),
+          state: "complete",
+          phase: "reconcile_effects",
+          attempts: 1,
+          preservationOperationIds: [randomUUID()],
+        },
+        workspaceRecovery: {
+          schema: "paperclip.workspace-recovery.v1",
+          runId: f.runId,
+          stage: "saving_receipts",
+          status: "recovered",
+          attempt: 1,
+          attemptLimit: 6,
+          retryable: true,
+          requestIds: [],
+        },
+        workspaceRestoreFailure: "restore_failed",
+        workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [leaseId] },
+      },
+    });
+
+    const [comment1] = await db.insert(issueComments).values({
+      companyId,
+      issueId: f.issueId,
+      authorType: "user",
+      authorUserId: userId,
+      body: "First review comment",
+    }).returning();
+    const [comment2] = await db.insert(issueComments).values({
+      companyId,
+      issueId: f.issueId,
+      authorType: "user",
+      authorUserId: userId,
+      body: "Second review comment",
+    }).returning();
+
+    const runBId = randomUUID();
+    const wakeBId = randomUUID();
+    const runBCreatedAt = new Date(runA.createdAt.getTime() + 10_000);
+    await db.insert(agentWakeupRequests).values({
+      id: wakeBId,
+      companyId,
+      agentId,
+      source: "assignment",
+      triggerDetail: "system",
+      reason: "External chat message received",
+      status: "cancelled",
+      requestedByActorType: "user",
+      requestedByActorId: userId,
+      runId: runBId,
+      idempotencyKey: `chat-inbound:${randomUUID()}`,
+      payload: { issueId: f.issueId, commentId: comment1!.id },
+      finishedAt: new Date(runBCreatedAt.getTime() + 2_000),
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runBId,
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      issueId: f.issueId,
+      runtimeMode: "legacy",
+      status: "cancelled",
+      errorCode: "workspace_busy",
+      error: "Workspace is busy",
+      wakeupRequestId: wakeBId,
+      createdAt: runBCreatedAt,
+      startedAt: new Date(runBCreatedAt.getTime() + 500),
+      finishedAt: new Date(runBCreatedAt.getTime() + 2_000),
+      responsibleUserId: userId,
+      resultJson: {
+        executionRecovery: { kind: "workspace_wait", providerWorkStarted: false },
+        cancellation: { source: "control_plane", expected: true, initiator: { type: "system" }, reason: "Waiting for workspace", recordedAt: runBCreatedAt.toISOString() },
+      },
+      contextSnapshot: {
+        issueId: f.issueId,
+        wakeReason: "External chat message received",
+        wakeCommentId: comment1!.id,
+        wakeCommentIds: [comment1!.id],
+      },
+    });
+
+    const runCId = randomUUID();
+    const wakeCId = randomUUID();
+    const runCCreatedAt = new Date(runBCreatedAt.getTime() + 5_000);
+    await db.insert(agentWakeupRequests).values({
+      id: wakeCId,
+      companyId,
+      agentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "workspace_busy_retry",
+      status: "claimed",
+      requestedByActorType: "system",
+      runId: runCId,
+      payload: { issueId: f.issueId, retryOfRunId: runBId },
+    });
+      await db.insert(heartbeatRuns).values({
+        id: runCId,
+        companyId,
+        agentId,
+        invocationSource: "automation",
+        issueId: f.issueId,
+        runtimeMode: "legacy",
+        status: runCMode === "already_refused" ? "cancelled" : "queued",
+        errorCode: runCMode === "already_refused" ? "execution_reconciliation_required" : null,
+        error: runCMode === "already_refused" ? "Saved work recovered. Retry continues from it." : null,
+        finishedAt: runCMode === "already_refused" ? new Date(runCCreatedAt.getTime() + 1_000) : null,
+        wakeupRequestId: wakeCId,
+        retryOfRunId: runBId,
+        scheduledRetryReason: "workspace_busy",
+        scheduledRetryAttempt: 1,
+        createdAt: runCCreatedAt,
+        responsibleUserId: userId,
+        contextSnapshot: {
+          issueId: f.issueId,
+          wakeReason: "workspace_busy_retry",
+          retryReason: "workspace_busy",
+          retryOfRunId: runBId,
+          wakeCommentId: comment2!.id,
+          wakeCommentIds: [comment1!.id, comment2!.id],
+        },
+      });
+      return { f, runBId, runCId, comment1: comment1!, comment2: comment2! };
+    };
+
+    const { f, runBId, runCId, comment1, comment2 } = await seedCase("queued");
+
+    const dispatch = createPostgresRunDispatchAdapter(db);
+    const cancelled = await dispatch.cancelStaleQueuedRun({
+      companyId,
+      runId: runCId,
+      expectedStatus: "queued",
+      now: new Date(),
+    });
+    expect(cancelled).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+
+    // Refusing Run C behind Run A's recovered work must settle Run A's hold into a pending fresh continuation,
+    // not bail out with successor_exists because of Run B (workspace_busy).
+    expect(await getExecutionBlocker(db, companyId, f.issueId)).toBeNull();
+    await occupySlot();
+    await deliver();
+    const delivered = (await successors(f.runId)).filter(r => r.id !== runBId && r.id !== runCId);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).toMatchObject({ status: "queued", retryOfRunId: f.runId });
+
+    const envelope = await buildExecutionContinuation({
+      db,
+      companyId,
+      issueId: f.issueId,
+      agentId,
+      context: delivered[0]!.contextSnapshot ?? {},
+      summary: null,
+      exposeLowTrustRaw: false,
+    });
+    expect(envelope.messages.map(m => m.id)).toEqual(expect.arrayContaining([comment1.id, comment2.id]));
+
+    // Also verify continueHeldExecutions picks up the already-stranded state if Run C was cancelled without settling,
+    // including when the native finalizer recorded the workspace_busy replacement as successorRunId.
+    const stranded = await seedCase("already_refused");
+    await db.update(nativeRunFinalizations).set({
+      failureDetail: { successorRunId: stranded.runBId },
+    }).where(eq(nativeRunFinalizations.runId, stranded.f.runId));
+    const heldPass = await continueHeldExecutions(db, new Date());
+    expect(heldPass.continued).toBe(1);
+    await deliver();
+    const heldSuccessors = (await successors(stranded.f.runId)).filter(r => r.id !== stranded.runBId && r.id !== stranded.runCId);
+    expect(heldSuccessors).toHaveLength(1);
+  }, 60_000);
 });

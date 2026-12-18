@@ -295,7 +295,7 @@ export function CommandPalette() {
           }
         }}
       />
-      <CommandList>
+      <CommandList className="h-(--sz-300px) max-h-(--sz-60vh)">
         <CommandEmpty>
           {showSearchAll ? (
             <span>

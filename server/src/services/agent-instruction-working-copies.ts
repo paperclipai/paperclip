@@ -156,7 +156,7 @@ export function agentInstructionWorkingCopyService(db: Db, options: { environmen
   }
   async function prepare(input: { companyId: string; agentId: string; runId: string; target?: AdapterExecutionTarget | null; cwd: string; legacy?: boolean; warm?: boolean; reuseRunId?: string; onWarmHandoff?: (copy: Copy) => void; onNotice?: (message: string) => Promise<void> }) {
     const existing = await get(input.companyId, input.runId);
-    if (isAgentDirectoryCopy(existing) || (!existing && !input.legacy)) return directories.prepare(input);
+    if (isAgentDirectoryCopy(existing) || (!existing && !input.legacy)) return directories.prepare({ ...input, existing });
     let refreshStoppedCopy = false;
     const workspace = await fs.realpath(input.cwd);
     const expectedLocalRoot = path.join(workspace, ".paperclip-runtime", `instruction-edits-${input.runId}`, "instructions");

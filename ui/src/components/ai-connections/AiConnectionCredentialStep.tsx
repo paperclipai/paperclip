@@ -11,6 +11,7 @@ import { Input } from "@/components/ui/input";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { describeError } from "@/api/errors";
 import { environmentsApi } from "@/api/environments";
+import { companyEnvironmentsQuery } from "@/lib/company-environments-query";
 import { healthApi } from "@/api/health";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { instanceSettingsApi } from "@/api/instanceSettings";
@@ -56,7 +57,7 @@ function SubscriptionConnectionStep({ defaultAccountDialog, connectPage, renderP
   const [draftMethod, setDraftMethod] = useState<"subscription" | "api">(initialMethod === "api_key" ? "api" : "subscription");
   const [draftKey, setDraftKey] = useState("");
   const client = useQueryClient();
-  const envs = useQuery({ queryKey: queryKeys.environments.list(companyId), queryFn: () => environmentsApi.list(companyId) });
+  const envs = useQuery(companyEnvironmentsQuery(companyId, { refetchOnWindowFocus: true }));
   const caps = useQuery({ queryKey: queryKeys.environments.capabilities(companyId), queryFn: () => environmentsApi.capabilities(companyId) });
   const settings = useQuery({ queryKey: queryKeys.instance.settings, queryFn: instanceSettingsApi.get });
   const experimental = useQuery({ queryKey: queryKeys.instance.experimentalSettings, queryFn: instanceSettingsApi.getExperimental });
@@ -167,7 +168,7 @@ function ApiKeyConnectionStep({ providerDialog, connectPage, onOtherModels, adva
   const [apiKey, setApiKey] = useState("");
   const client = useQueryClient();
   const copilot = provider === "github";
-  const envs = useQuery({ queryKey: queryKeys.environments.list(companyId), queryFn: () => environmentsApi.list(companyId), enabled: copilot });
+  const envs = useQuery(companyEnvironmentsQuery(companyId, { enabled: copilot, refetchOnWindowFocus: true }));
   const settings = useQuery({ queryKey: queryKeys.instance.settings, queryFn: instanceSettingsApi.get, enabled: copilot });
   const environmentId = suppliedEnvironmentId ?? settings.data?.defaultEnvironmentId ?? resolveLocalDefaultEnvironmentId(envs.data);
   const environmentError = copilot ? envs.error?.message ?? settings.error?.message : undefined;

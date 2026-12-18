@@ -23,7 +23,7 @@ import type { AgentInstructionCandidate, AgentInstructionsBundle } from "@paperc
 import { InstructionHistory } from "../components/InstructionHistory";
 import { SleepingZs } from "../components/onboarding/SleepingZs";
 import { AgentCharacter } from "../components/AgentCharacter";
-import { characterStateForAgent, HEARTBEAT_RUN_LIST_DEFAULT_LIMIT } from "@paperclipai/shared";
+import { characterStateForAgent } from "@paperclipai/shared";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useParams, useNavigate, useLocation, Link, Navigate, useBeforeUnload, type NavigateFunction } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
@@ -178,7 +178,7 @@ import { AgentReportingManager } from "./agent-detail/AgentReportingManager";
 import { AgentChip, AgentMetricTile, AgentPanel, AgentSectionHeading } from "../components/agent-detail/AgentPanels";
 import { AgentHistoryDialog } from "./agent-detail/AgentHistoryDialog";
 import {
-  OVERVIEW_RECENT_TASKS_LIMIT,
+  AGENT_DETAIL_HEARTBEATS_LIMIT, OVERVIEW_RECENT_TASKS_LIMIT,
   agentDetailBoardAccessQueryOptions,
   agentDetailBuiltInAgentsQueryOptions,
   agentDetailCompanyAgentsQueryOptions,
@@ -1673,8 +1673,8 @@ export function AgentOverview({
     count: activitySummary.data?.count ?? 0,
     atLeast: Boolean(activitySummary.data?.capped),
   };
-  const runsThisWeek = countSince(runs, weekAgo, HEARTBEAT_RUN_LIST_DEFAULT_LIMIT);
-  const recentFailures = countSince(runs, twoDaysAgo, HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, (run) => run.status === "failed");
+  const runsThisWeek = countSince(runs, weekAgo, AGENT_DETAIL_HEARTBEATS_LIMIT);
+  const recentFailures = countSince(runs, twoDaysAgo, AGENT_DETAIL_HEARTBEATS_LIMIT, (run) => run.status === "failed");
   const budget = agent.budgetMonthlyCents ?? 0;
   const spent = agent.spentMonthlyCents ?? 0;
   const budgetPercent = budget > 0 ? Math.round((spent / budget) * 100) : null;

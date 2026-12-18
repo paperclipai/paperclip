@@ -6,9 +6,11 @@ import { focusManager, QueryClient, QueryClientProvider, useQuery } from "@tanst
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import type { Agent } from "@paperclipai/shared";
+import { queryKeys } from "@/lib/queryKeys";
 import {
   AGENT_DETAIL_STALE_TIME_MS,
   agentDetailQueryKey,
+  agentLifecycleQueryKey,
   fetchAgentDetailWithAliases,
 } from "@/lib/agent-detail-query";
 import {
@@ -21,7 +23,13 @@ import { useAgentEnvironmentSlots } from "@/plugins/useAgentEnvironmentSlots";
 import type { ResolvedPluginSlot } from "@/plugins/slots";
 
 const COMPANY_ID = "00000000-0000-4000-8000-000000000099";
+const COMPANY_B_ID = "00000000-0000-4000-8000-000000000088";
 const AGENT_ID = "00000000-0000-4000-8000-000000000001";
+const AGENT_B_ID = "00000000-0000-4000-8000-000000000002";
+
+const mockCompanyState = vi.hoisted(() => ({
+  selectedCompanyId: "00000000-0000-4000-8000-000000000099",
+}));
 
 const mockAgentsApi = vi.hoisted(() => ({
   get: vi.fn(),
@@ -83,12 +91,20 @@ vi.mock("@/components/MobileContextualNav", () => ({
 }));
 
 vi.mock("@/context/CompanyContext", () => ({
-  useCompany: () => ({
-    companies: [{ id: COMPANY_ID, issuePrefix: "ACME", name: "Acme" }],
-    selectedCompany: { id: COMPANY_ID, issuePrefix: "ACME", name: "Acme" },
-    selectedCompanyId: COMPANY_ID,
-    setSelectedCompanyId: vi.fn(),
-  }),
+  useCompany: () => {
+    const companies = [
+      { id: COMPANY_ID, issuePrefix: "ACME", name: "Acme" },
+      { id: COMPANY_B_ID, issuePrefix: "BETA", name: "Beta" },
+    ];
+    const selectedCompany =
+      companies.find((company) => company.id === mockCompanyState.selectedCompanyId) ?? companies[0]!;
+    return {
+      companies,
+      selectedCompany,
+      selectedCompanyId: mockCompanyState.selectedCompanyId,
+      setSelectedCompanyId: vi.fn(),
+    };
+  },
 }));
 
 vi.mock("@/context/BreadcrumbContext", () => ({
@@ -134,6 +150,7 @@ describe("Agent detail R33 deduplication and lifecycle polling", () => {
       });
     }
     document.body.innerHTML = "";
+    mockCompanyState.selectedCompanyId = COMPANY_ID;
     vi.clearAllMocks();
   });
 
@@ -666,5 +683,255 @@ describe("Agent detail R33 deduplication and lifecycle polling", () => {
 
     expect(container.querySelector("[data-name]")?.getAttribute("data-name")).toBe("Codie Fresh");
     expect(container.querySelector("[data-version]")?.getAttribute("data-version")).toBe("3");
+  });
+
+  it("coalesces concurrent slug and UUID fetches via cached company roster and seeds both alias keys with true updatedAt", async () => {
+    const agent = makeAgent();
+    let resolveAgent!: (value: Agent) => void;
+    mockAgentsApi.get.mockImplementation(
+      () => new Promise<Agent>((resolve) => { resolveAgent = resolve; }),
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(queryKeys.agents.list(COMPANY_ID), [agent]);
+
+    const slugPromise = fetchAgentDetailWithAliases(queryClient, agent.urlKey, COMPANY_ID);
+    const uuidPromise = fetchAgentDetailWithAliases(queryClient, agent.id, COMPANY_ID);
+    const lifecycleA = fetchAgentDetailWithAliases(queryClient, agent.id, COMPANY_ID, {
+      seedDetailCache: false,
+      urlKey: agent.urlKey,
+    });
+    const lifecycleB = fetchAgentDetailWithAliases(queryClient, agent.id, COMPANY_ID, {
+      seedDetailCache: false,
+      urlKey: agent.urlKey,
+    });
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+    const beforeResolve = Date.now();
+    resolveAgent(agent);
+    const [a, b, c, d] = await Promise.all([slugPromise, uuidPromise, lifecycleA, lifecycleB]);
+    expect(a.id).toBe(AGENT_ID);
+    expect(b.id).toBe(AGENT_ID);
+    expect(c.id).toBe(AGENT_ID);
+    expect(d.id).toBe(AGENT_ID);
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+
+    const uuidState = queryClient.getQueryState(agentDetailQueryKey(agent.id, COMPANY_ID));
+    const lifecycleState = queryClient.getQueryState(agentLifecycleQueryKey(agent.id, COMPANY_ID));
+    expect(uuidState?.dataUpdatedAt).toBeGreaterThanOrEqual(beforeResolve);
+    expect(lifecycleState?.dataUpdatedAt).toBeGreaterThanOrEqual(beforeResolve);
+  });
+
+  it("coalesces concurrent lifecycle-first and detail fetches and isolates sessions", async () => {
+    const agent = makeAgent();
+    let resolveFirst!: (value: Agent) => void;
+    let resolveSecond!: (value: Agent) => void;
+    mockAgentsApi.get
+      .mockImplementationOnce(() => new Promise<Agent>((resolve) => { resolveFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise<Agent>((resolve) => { resolveSecond = resolve; }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: "user-a" } });
+    queryClient.setQueryData(queryKeys.agents.list(COMPANY_ID), [agent]);
+
+    const lcFirst = fetchAgentDetailWithAliases(queryClient, agent.id, COMPANY_ID, {
+      seedDetailCache: false,
+      urlKey: agent.urlKey,
+    });
+    const lcSecond = fetchAgentDetailWithAliases(queryClient, agent.id, COMPANY_ID, {
+      seedDetailCache: false,
+      urlKey: agent.urlKey,
+    });
+    const detailSecond = fetchAgentDetailWithAliases(queryClient, agent.urlKey, COMPANY_ID);
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: "user-b" } });
+    const otherSessionFetch = fetchAgentDetailWithAliases(queryClient, agent.urlKey, COMPANY_ID);
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
+
+    resolveFirst(agent);
+    resolveSecond({ ...agent, name: "Codie Session B" });
+    const [r1, r2, r3, r4] = await Promise.all([lcFirst, lcSecond, detailSecond, otherSessionFetch]);
+    expect(r1.id).toBe(AGENT_ID);
+    expect(r2.id).toBe(AGENT_ID);
+    expect(r3.id).toBe(AGENT_ID);
+    expect(r4.name).toBe("Codie Session B");
+    expect((queryClient.getQueryData(agentDetailQueryKey(agent.id, COMPANY_ID)) as Agent | undefined)?.name).toBe("Codie Session B");
+  });
+
+  it("does not return the wrong agent when a stale roster maps a reassigned slug to a renamed agent", async () => {
+    const renamedAgentA = makeAgent({ id: AGENT_ID, name: "Renamed A", urlKey: "codie-old" });
+    const newOwnerB = makeAgent({ id: AGENT_B_ID, name: "New Owner B", urlKey: "codie" });
+    const staleRosterAgentA = makeAgent({ id: AGENT_ID, name: "Stale A", urlKey: "codie" });
+
+    let resolveA!: (value: Agent) => void;
+    let resolveB!: (value: Agent) => void;
+    mockAgentsApi.get.mockImplementation((ref: string) => {
+      if (ref === AGENT_ID) {
+        return new Promise<Agent>((resolve) => { resolveA = resolve; });
+      }
+      return new Promise<Agent>((resolve) => { resolveB = resolve; });
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(queryKeys.agents.list(COMPANY_ID), [staleRosterAgentA]);
+
+    const fetchA = fetchAgentDetailWithAliases(queryClient, AGENT_ID, COMPANY_ID);
+    const fetchB = fetchAgentDetailWithAliases(queryClient, "codie", COMPANY_ID);
+
+    resolveA(renamedAgentA);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    resolveB(newOwnerB);
+
+    const [resultA, resultB] = await Promise.all([fetchA, fetchB]);
+    expect(resultA.id).toBe(AGENT_ID);
+    expect(resultA.urlKey).toBe("codie-old");
+    expect(resultB.id).toBe(AGENT_B_ID);
+    expect(resultB.name).toBe("New Owner B");
+    expect(mockAgentsApi.get).toHaveBeenCalledWith(AGENT_ID, COMPANY_ID);
+    expect(mockAgentsApi.get).toHaveBeenCalledWith("codie", COMPANY_ID);
+  });
+
+  it("resolves the route company prefix in AgentContextualSidebar when it differs from selectedCompanyId", async () => {
+    mockCompanyState.selectedCompanyId = COMPANY_B_ID;
+    const acmeAgent = makeAgent({ id: AGENT_ID, companyId: COMPANY_ID, name: "Acme Codie" });
+    let resolveAgent!: (value: Agent) => void;
+    mockAgentsApi.get.mockImplementation(
+      () => new Promise<Agent>((resolve) => { resolveAgent = resolve; }),
+    );
+    mockEnvironmentsApi.list.mockResolvedValue([
+      {
+        id: "env-1",
+        driver: "plugin",
+        config: {},
+        pluginDriver: { pluginKey: "example.env", driverKey: "tasks" },
+      },
+    ]);
+    mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: null });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    function MatchedRouteHarness() {
+      return (
+        <div>
+          <AgentContextualSidebar agentRef={AGENT_ID} />
+          <AgentDetailPage />
+        </div>
+      );
+    }
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={[`/ACME/agents/${AGENT_ID}/plugin:example.env:console`]}>
+          <QueryClientProvider client={queryClient}>
+            <Routes>
+              <Route path="/:companyPrefix/agents/:agentId/:tab" element={<MatchedRouteHarness />} />
+            </Routes>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+    expect(mockAgentsApi.get).toHaveBeenCalledWith(AGENT_ID, COMPANY_ID);
+
+    await act(async () => {
+      resolveAgent(acmeAgent);
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+    expect(mockAgentsApi.get).not.toHaveBeenCalledWith(AGENT_ID, COMPANY_B_ID);
+  });
+
+  it("does not poison renamed-slug, UUID, or lifecycle fetches when an in-flight old-slug fetch rejects with 404", async () => {
+    const oldAgent = makeAgent({ id: AGENT_ID, name: "YAML engineer", urlKey: "yaml-engineer" });
+    const renamedAgent = makeAgent({
+      id: AGENT_ID,
+      name: "Renamed YAML engineer",
+      urlKey: "renamed-yaml-engineer",
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    mockAgentsApi.get.mockResolvedValueOnce(oldAgent);
+    await fetchAgentDetailWithAliases(queryClient, "yaml-engineer", COMPANY_ID);
+    queryClient.setQueryData(queryKeys.agents.list(COMPANY_ID), [oldAgent]);
+    queryClient.setQueryData(agentDetailQueryKey("renamed-yaml-engineer", COMPANY_ID), renamedAgent);
+
+    let rejectOldSlug!: (error: Error) => void;
+    mockAgentsApi.get.mockImplementation((ref: string) => {
+      if (ref === "yaml-engineer") {
+        return new Promise<Agent>((_resolve, reject) => { rejectOldSlug = reject; });
+      }
+      if (ref === "renamed-yaml-engineer" || ref === AGENT_ID) {
+        return Promise.resolve(renamedAgent);
+      }
+      return Promise.reject(new Error(`Unexpected ref: ${ref}`));
+    });
+
+    const oldSlugFetch = fetchAgentDetailWithAliases(queryClient, "yaml-engineer", COMPANY_ID);
+    const renamedSlugFetch = fetchAgentDetailWithAliases(queryClient, "renamed-yaml-engineer", COMPANY_ID);
+    const uuidDetailFetch = fetchAgentDetailWithAliases(queryClient, AGENT_ID, COMPANY_ID);
+    const lifecycleFetch = fetchAgentDetailWithAliases(queryClient, AGENT_ID, COMPANY_ID, {
+      seedDetailCache: false,
+      urlKey: "yaml-engineer",
+    });
+
+    rejectOldSlug(Object.assign(new Error("Agent not found"), { status: 404 }));
+
+    await expect(oldSlugFetch).rejects.toThrow("Agent not found");
+    const [renamedResult, uuidResult, lifecycleResult] = await Promise.all([
+      renamedSlugFetch,
+      uuidDetailFetch,
+      lifecycleFetch,
+    ]);
+    expect(renamedResult.urlKey).toBe("renamed-yaml-engineer");
+    expect(uuidResult.urlKey).toBe("renamed-yaml-engineer");
+    expect(lifecycleResult.urlKey).toBe("renamed-yaml-engineer");
+    expect(mockAgentsApi.get).toHaveBeenCalledWith("renamed-yaml-engineer", COMPANY_ID);
+    expect(mockAgentsApi.get).toHaveBeenCalledWith(AGENT_ID, COMPANY_ID);
+  });
+
+  it("propagates genuine 404 errors for same-key fetches without double-fetching", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    mockAgentsApi.get.mockRejectedValueOnce(Object.assign(new Error("Agent not found"), { status: 404 }));
+    await expect(fetchAgentDetailWithAliases(queryClient, "missing-slug", COMPANY_ID)).rejects.toThrow(
+      "Agent not found",
+    );
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+
+    let rejectMissingId!: (error: Error) => void;
+    mockAgentsApi.get.mockImplementationOnce(
+      () => new Promise<Agent>((_resolve, reject) => { rejectMissingId = reject; }),
+    );
+    const detailFetch = fetchAgentDetailWithAliases(queryClient, AGENT_ID, COMPANY_ID);
+    const lifecycleFetch = fetchAgentDetailWithAliases(queryClient, AGENT_ID, COMPANY_ID, {
+      seedDetailCache: false,
+    });
+    rejectMissingId(Object.assign(new Error("Agent not found"), { status: 404 }));
+
+    await expect(detailFetch).rejects.toThrow("Agent not found");
+    await expect(lifecycleFetch).rejects.toThrow("Agent not found");
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
   });
 });

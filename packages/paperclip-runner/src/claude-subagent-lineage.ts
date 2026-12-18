@@ -51,6 +51,8 @@ export interface AcpxSettledSubagent {
 
 export interface AcpxSubagentAnnotations {
   paperclipSubagent?: AcpxSubagentIdentity;
+  /** Multiple subagents spawned by a single tool call (e.g. Antigravity `swarm(add)` with `n > 1` or `tasks`). */
+  paperclipSubagents?: readonly AcpxSubagentIdentity[];
   paperclipParentToolCallId?: string;
   paperclipSettledSubagents?: readonly AcpxSettledSubagent[];
 }
@@ -181,6 +183,7 @@ export function createClaudeSubagentLineageTracker<
         progress:
           shortText(progress.summary, 4_000) ??
           shortText(progress.description, 4_000) ??
+          shortText(progress.lastToolName, 4_000) ??
           known?.progress ??
           null,
         async: isAsync,

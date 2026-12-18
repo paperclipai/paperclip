@@ -817,16 +817,42 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
       await flush();
       expect(mocks.attentionList).toHaveBeenCalledTimes(1);
       expect(mocks.attentionSummary).not.toHaveBeenCalled();
+      expect(mocks.agentsList).toHaveBeenCalledTimes(1);
+      expect(mocks.boardAccess).toHaveBeenCalledTimes(1);
 
-      // Advance 50s (past the old 45s OFF_SURFACE_ATTENTION_SPACING_MS, within 60s staleTime)
-      // and switch to History -> reuses seeded summary with 0x /attention/summary calls.
-      nowMs += 50_000;
+      nowMs += 15_000;
       await act(async () => {
         navigateTo("/decisions?folder=history");
       });
       await flush();
       await flush();
+      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
       expect(mocks.attentionSummary).not.toHaveBeenCalled();
+      expect(mocks.agentsList).toHaveBeenCalledTimes(1);
+      expect(mocks.boardAccess).toHaveBeenCalledTimes(1);
+
+      nowMs += 10_000;
+      await act(async () => {
+        navigateTo("/decisions");
+      });
+      await flush();
+      await flush();
+      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
+      expect(mocks.attentionSummary).not.toHaveBeenCalled();
+      expect(mocks.agentsList).toHaveBeenCalledTimes(1);
+      expect(mocks.boardAccess).toHaveBeenCalledTimes(1);
+
+      // Advance 50s (past the old 45s OFF_SURFACE_ATTENTION_SPACING_MS, within 60s staleTime)
+      // and switch to History -> reuses seeded summary with 0x /attention/summary calls.
+      nowMs += 25_000;
+      await act(async () => {
+        navigateTo("/decisions?folder=history");
+      });
+      await flush();
+      await flush();
+      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
+      expect(mocks.attentionSummary).not.toHaveBeenCalled();
+      expect(mocks.boardAccess).toHaveBeenCalledTimes(1);
 
       // Advance past 60s staleTime and trigger a window focus transition on History ->
       // refetchOnWindowFocus: false keeps /attention/summary at 0x.
@@ -836,7 +862,10 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
         focusManager.setFocused(true);
       });
       await flush();
+      expect(mocks.attentionList).toHaveBeenCalledTimes(1);
       expect(mocks.attentionSummary).not.toHaveBeenCalled();
+      expect(mocks.agentsList).toHaveBeenCalledTimes(1);
+      expect(mocks.boardAccess).toHaveBeenCalledTimes(2);
 
       // Explicit invalidation on History still fetches /attention/summary immediately.
       await act(async () => {
