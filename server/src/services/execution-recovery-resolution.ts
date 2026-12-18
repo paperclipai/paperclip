@@ -642,6 +642,11 @@ export async function deliverReconciledExecutions(
               delivery: "invalidated",
             });
             if (ownsTask && currentTask.status !== "blocked") {
+              await notifyNativeStatusReassessment(tx, { companyId: action.companyId, issueId: currentTask.id });
+              await notifyChatResponseAvailability(tx, { companyId: action.companyId, issueId: currentTask.id });
+              await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+              await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
+              await notifyRoutineExecutionStatus(tx, currentTask.id, action.companyId);
               const [projected] = await tx
                 .update(issues)
                 .set({
@@ -654,6 +659,7 @@ export async function deliverReconciledExecutions(
                 .returning();
               if (projected) await emitSystemTaskBlockedAfterCommit(tx, projected, currentTask.status);
             }
+            await notifyExecutionRunWork(tx, { companyId: action.companyId, runId: decision.runId });
             await persistActivity(tx as unknown as Db, {
               companyId: action.companyId,
               actorType: "system",
