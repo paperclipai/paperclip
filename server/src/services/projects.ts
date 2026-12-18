@@ -5,7 +5,7 @@ import { listProjectWorkspaceProviders, resolveProjectWorkspaceProvider } from "
 import { retireRemovedPluginWorkspaceDependents } from "./plugin-workspaces.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { enqueueProjectSkillSource, detachProjectSkillSource } from "./project-skill-source-bindings.js";
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   projects,
@@ -47,6 +47,7 @@ import { mergeProjectWorkspaceRuntimeConfig, readProjectWorkspaceRuntimeConfig }
 import { resolveManagedProjectWorkspaceDir } from "../home-paths.js";
 import { recordProjectLifecycleEvent, recordResourceCreationEvent } from "./resource-lifecycle-events.js";
 import { hasUnsettledProjectCharges } from "../modules/execution-admission/index.js";
+import { loadArchivedProjectListData } from "./project-list-archived.js";
 
 type ProjectTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -174,23 +175,10 @@ interface ResolveProjectNameOptions {
   excludeProjectId?: string | null;
 }
 
-/** Batch-load goal refs for a set of projects. */
-async function attachGoals(db: Db, rows: ProjectRow[]): Promise<ProjectWithGoals[]> {
-  if (rows.length === 0) return [];
-
-  const projectIds = rows.map((r) => r.id);
-
-  // Fetch join rows + goal titles in one query
-  const links = await db
-    .select({
-      projectId: projectGoals.projectId,
-      goalId: projectGoals.goalId,
-      goalTitle: goals.title,
-    })
-    .from(projectGoals)
-    .innerJoin(goals, eq(projectGoals.goalId, goals.id))
-    .where(inArray(projectGoals.projectId, projectIds));
-
+function buildProjectsWithGoals(
+  rows: ProjectRow[],
+  links: Array<{ projectId: string; goalId: string; goalTitle: string }>,
+): ProjectWithGoals[] {
   const map = new Map<string, ProjectGoalRef[]>();
   for (const link of links) {
     let arr = map.get(link.projectId);
@@ -212,6 +200,21 @@ async function attachGoals(db: Db, rows: ProjectRow[]): Promise<ProjectWithGoals
       executionWorkspacePolicy: parseProjectExecutionWorkspacePolicy(r.executionWorkspacePolicy),
     } as ProjectWithGoals;
   });
+}
+
+async function attachGoals(db: Db, rows: ProjectRow[]): Promise<ProjectWithGoals[]> {
+  if (rows.length === 0) return [];
+  const projectIds = rows.map((r) => r.id);
+  const links = await db
+    .select({
+      projectId: projectGoals.projectId,
+      goalId: projectGoals.goalId,
+      goalTitle: goals.title,
+    })
+    .from(projectGoals)
+    .innerJoin(goals, eq(projectGoals.goalId, goals.id))
+    .where(inArray(projectGoals.projectId, projectIds));
+  return buildProjectsWithGoals(rows, links);
 }
 
 function toRuntimeService(row: WorkspaceRuntimeServiceRow): WorkspaceRuntimeService {
@@ -877,26 +880,10 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       };
 
       if (includeArchived) {
-        [rows, workspaceBundle, taskCountRows, providerCatalog] = await Promise.all([
-          db.select().from(projects).where(eq(projects.companyId, companyId)),
-          loadWorkspaceBundle(),
-          db
-            .select({
-              projectId: issues.projectId,
-              count: sql<number>`count(*)::int`,
-            })
-            .from(issues)
-            .where(and(eq(issues.companyId, companyId), isNotNull(issues.projectId), isNull(issues.conversationAgentId)))
-            .groupBy(issues.projectId),
-          listProjectWorkspaceProviders(db, companyId),
-        ]);
-        if (rows.length === 0) return [];
-        const projectIds = rows.map((row) => row.id);
-        [withGoals, managedRows, budgetRows] = await Promise.all([
-          attachGoals(db, rows),
-          loadManagedRows(projectIds),
-          loadBudgetRows(projectIds),
-        ]);
+        const loaded = await loadArchivedProjectListData(db, companyId, () => loadWorkspaceBundle());
+        if (!loaded) return [];
+        ({ workspaceBundle, taskCountRows, providerCatalog, managedRows, budgetRows } = loaded);
+        withGoals = buildProjectsWithGoals(loaded.rows, loaded.goalLinks);
       } else {
         [rows, providerCatalog] = await Promise.all([
           db.select().from(projects).where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt))),
