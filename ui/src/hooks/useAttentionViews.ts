@@ -221,7 +221,6 @@ export function useAttentionEveryoneAccess(companyId: string | null | undefined)
     queryFn: () => accessApi.getCurrentBoardAccess(),
     enabled: !!companyId && !!userId,
     staleTime: 30_000,
-    refetchOnWindowFocus: false,
   });
   return {
     everyone: boardAccess.data?.userId === userId && attentionEveryoneViewAllowed(companyId, boardAccess.data),

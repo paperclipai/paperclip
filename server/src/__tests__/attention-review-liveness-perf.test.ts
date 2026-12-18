@@ -772,6 +772,28 @@ describeAttentionEmbeddedPostgres("attention review_liveness and failed_runs que
       status: "in_review",
       assigneeAgentId: workerId,
     });
+    const livenessEscalationId = randomUUID();
+    const strandedRecoveryId = randomUUID();
+    await db.insert(issues).values([
+      {
+        id: livenessEscalationId,
+        companyId,
+        identifier: "MAT-2",
+        title: "Active liveness escalation",
+        status: "todo",
+        originKind: "harness_liveness_escalation",
+        originId: `${companyId}:${reviewIssueId}`,
+      },
+      {
+        id: strandedRecoveryId,
+        companyId,
+        identifier: "MAT-3",
+        title: "Active stranded recovery",
+        status: "todo",
+        originKind: "stranded_issue_recovery",
+        originId: reviewIssueId,
+      },
+    ]);
 
     const capturedParams: unknown[][] = [];
     const queries: string[] = [];
@@ -810,6 +832,8 @@ describeAttentionEmbeddedPostgres("attention review_liveness and failed_runs que
 
     expect(shared.undeliveredToolDeliveries).toEqual([]);
     expect(shared.deliveredToolContinuationCandidates).toEqual([]);
+    expect(shared.livenessEscalationIssues.map((row) => row.id)).toEqual([livenessEscalationId]);
+    expect(shared.strandedRecoveryIssues?.map((row) => row.id)).toEqual([strandedRecoveryId]);
     expect(consolidated.undeliveredToolDeliveries).toEqual([]);
 
     const sharedIdx = queries.findIndex((q) => q.includes("_shared_live_runs as materialized"));
@@ -817,10 +841,6 @@ describeAttentionEmbeddedPostgres("attention review_liveness and failed_runs que
     const sharedSql = queries[sharedIdx]!;
     expect(sharedSql).toContain("_shared_undelivered_tool_deliveries as materialized");
     expect(sharedSql).toContain("_shared_delivered_tool_request_ids as materialized");
-    expect(sharedSql).toContain("= 'harness_liveness_escalation'");
-    expect(sharedSql).toContain("= 'stranded_issue_recovery'");
-    expect(sharedSql).not.toContain("IN ('harness_liveness_escalation', 'stranded_issue_recovery')");
-    expect(sharedSql).toContain("agent_wakeup_requests.run_id is not null");
 
     const consolidatedIdx = queries.findIndex(
       (q) => q.includes("_bundle") && q.includes("_undelivered_tool_deliveries as materialized"),
@@ -831,6 +851,7 @@ describeAttentionEmbeddedPostgres("attention review_liveness and failed_runs que
 
     type PlanNode = {
       "Node Type"?: string;
+      "Index Name"?: string;
       "CTE Name"?: string;
       "Relation Name"?: string;
       "Subplan Name"?: string;
@@ -848,11 +869,24 @@ describeAttentionEmbeddedPostgres("attention review_liveness and failed_runs que
       return first!["QUERY PLAN"][0]!.Plan;
     };
 
-    const sharedExplain = await db.$client.unsafe(
-      `EXPLAIN (ANALYZE, FORMAT JSON) ${sharedSql}`,
-      capturedParams[sharedIdx] as never[],
-    );
+    const sharedExplain = await db.$client.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL enable_seqscan = off");
+      return tx.unsafe(
+        `EXPLAIN (ANALYZE, FORMAT JSON) ${sharedSql}`,
+        capturedParams[sharedIdx] as never[],
+      );
+    });
     const sharedNodes = collectPlanNodes(extractRootPlan(sharedExplain));
+    const recoveryIndexNames = new Set(
+      sharedNodes
+        .map((n) => n["Index Name"])
+        .filter((name): name is string => typeof name === "string"),
+    );
+    expect(recoveryIndexNames.has("issues_active_liveness_recovery_incident_uq")).toBe(true);
+    expect(recoveryIndexNames.has("issues_active_stranded_issue_recovery_uq")).toBe(true);
+    expect(
+      sharedNodes.filter((n) => n["Node Type"] === "Seq Scan" && n["Relation Name"] === "issues"),
+    ).toEqual([]);
     const sharedUndeliveredScan = sharedNodes.find(
       (n) => n["Node Type"] === "CTE Scan" && n["CTE Name"] === "_shared_undelivered_tool_deliveries",
     );
