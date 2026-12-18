@@ -1,5 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
-import { issueComments, type Db } from "@paperclipai/db";
+import { authUsers, issueComments, type Db } from "@paperclipai/db";
 import { enrichIssueCommentsWithDb } from "./issue-comment-enrichment.js";
 import { conversationCommentLimit, recentReplyWindow, taskCommentLimit } from "./recent-comment-window.js";
 
@@ -69,6 +69,7 @@ type RawIssueChatBootstrapCommentWindows = {
   slicesByIssue: Map<string, IssueCommentSlices>;
   rawCommentsByIssue: Map<string, RawIssueCommentRow[]>;
   uniqueComments: RawIssueCommentRow[];
+  knownGenuineUserIds?: ReadonlySet<string>;
 };
 
 export type ChatBootstrapCommentSidecarInputs = {
@@ -182,6 +183,7 @@ async function readRawRecentCommentWindowsForIssues(
           sliceKind: sql<string>`matched.slice_kind`,
           ord: sql<number>`matched.ord`,
           comment: issueComments,
+          authorUserExists: authUsers.id,
         })
         .from(issueComments)
         .innerJoin(
@@ -191,10 +193,18 @@ async function readRawRecentCommentWindowsForIssues(
             sql`${issueComments.id} = matched.comment_id`,
           ),
         )
+        .leftJoin(authUsers, eq(authUsers.id, issueComments.authorUserId))
         .orderBy(sql`matched.target_issue_id asc`, sql`matched.slice_kind asc`, sql`matched.ord asc`)
     : [];
 
+  const hasAuthorUserExists =
+    matchedRows.length === 0 || matchedRows.some((row) => "authorUserExists" in row);
+  const knownGenuineUserIds = hasAuthorUserExists ? new Set<string>() : undefined;
+
   for (const row of matchedRows) {
+    if (knownGenuineUserIds && row.authorUserExists && row.comment.authorUserId) {
+      knownGenuineUserIds.add(row.comment.authorUserId);
+    }
     const slices = slicesByIssue.get(row.targetIssueId);
     if (!slices) continue;
     if (row.sliceKind === "conv_recent") slices.convRecent.push(row.comment);
@@ -229,6 +239,7 @@ async function readRawRecentCommentWindowsForIssues(
     slicesByIssue,
     rawCommentsByIssue,
     uniqueComments: [...combinedUniqueById.values()],
+    knownGenuineUserIds,
   };
 }
 
@@ -239,7 +250,13 @@ async function enrichRawRecentCommentWindows(
   const result = new Map<string, IssueChatBootstrapCommentWindow>();
   if (rawWindows.uniqueIssues.length === 0) return result;
 
-  const enrichedList = await enrichIssueCommentsWithDb(db, rawWindows.uniqueComments);
+  const enrichedList = await enrichIssueCommentsWithDb(
+    db,
+    rawWindows.uniqueComments,
+    rawWindows.knownGenuineUserIds
+      ? { knownGenuineUserIds: rawWindows.knownGenuineUserIds }
+      : undefined,
+  );
   const enrichedById = new Map(enrichedList.map((comment) => [comment.id, comment] as const));
 
   for (const issue of rawWindows.uniqueIssues) {
@@ -332,7 +349,10 @@ export async function readRecentCommentWindowsWithSidecarsForIssues<TSwarm, TRed
   inputFacts: TFacts;
 }> {
   const rawWindows = await readRawRecentCommentWindowsForIssues(db, companyId, issues);
-  const inputs = collectChatBootstrapCommentSidecarInputs(issues, rawWindows.rawCommentsByIssue);
+  const inputs = collectChatBootstrapCommentSidecarInputs(
+    rawWindows.uniqueIssues,
+    rawWindows.rawCommentsByIssue,
+  );
   const [enrichResult, swarmResult, redactorResult, factsResult] = await Promise.allSettled([
     Promise.resolve().then(() => enrichRawRecentCommentWindows(db, rawWindows)),
     Promise.resolve().then(() => loaders.loadSwarmMarkers(inputs)),
