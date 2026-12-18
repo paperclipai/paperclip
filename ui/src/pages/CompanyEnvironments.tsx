@@ -1377,10 +1377,9 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
   const environmentsEnabled = experimentalSettings?.enableEnvironments === true;
   const managedSandboxOnly = experimentalSettings?.enableManagedSandboxOnly === true;
 
-  const environmentsQuery = useQuery({
-    ...companyEnvironmentsQuery(selectedCompanyId ?? "none"),
-    enabled: Boolean(selectedCompanyId) && environmentsEnabled,
-  });
+  const environmentsQuery = useQuery(
+    companyEnvironmentsQuery(selectedCompanyId, { enabled: environmentsEnabled }),
+  );
   const { data: environments } = environmentsQuery;
   const environmentsView = useQueryView(environmentsQuery);
   usePageContentReady(!experimentalSettingsQuery.isPending && (!selectedCompanyId || !environmentsEnabled || (!environmentsQuery.isPending && environmentsView.kind !== "reconnecting")));

@@ -76,6 +76,7 @@ import { agentsApi } from "../api/agents";
 import { approvalsApi } from "../api/approvals";
 import { agentChatsApi } from "../api/agentChats";
 import { environmentsApi } from "../api/environments";
+import { companyEnvironmentsQuery } from "../lib/company-environments-query";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import {
   resolveAdapterTestEnvironmentId,
@@ -799,13 +800,12 @@ function OnboardingWizardInner({
   // managed-sandbox-only redirect (see AgentConfigForm.tsx:618-640). A render
   // must not throw, so a resolver error yields no login environment rather
   // than an error boundary.
-  const { data: loginEnvironmentList = [], isSuccess: loginEnvironmentsReady, isFetching: loginEnvironmentsFetching, isError: loginEnvironmentsFailed, refetch: refetchLoginEnvironments } = useQuery({
-    queryKey: createdCompanyId
-      ? queryKeys.environments.list(createdCompanyId)
-      : ["environments", "none"],
-    queryFn: () => environmentsApi.list(createdCompanyId!),
-    enabled: Boolean(createdCompanyId) && effectiveOnboardingOpen && step === 4,
-  });
+  const { data: loginEnvironmentList = [], isSuccess: loginEnvironmentsReady, isFetching: loginEnvironmentsFetching, isError: loginEnvironmentsFailed, refetch: refetchLoginEnvironments } = useQuery(
+    companyEnvironmentsQuery(createdCompanyId, {
+      enabled: effectiveOnboardingOpen && step === 4,
+      refetchOnWindowFocus: true,
+    }),
+  );
   const { data: instanceSettingsForLogin, isSuccess: loginSettingsReady, isFetching: loginSettingsFetching, isError: loginSettingsFailed, refetch: refetchLoginSettings } = useQuery({
     queryKey: queryKeys.instance.settings,
     queryFn: () => instanceSettingsApi.get(),
@@ -1824,10 +1824,7 @@ function OnboardingWizardInner({
         let managedSandboxOnly: boolean;
         try {
           const [list, generalSettings, experimentalSettings] = await Promise.all([
-            queryClient.ensureQueryData({
-              queryKey: queryKeys.environments.list(createdCompanyId),
-              queryFn: () => environmentsApi.list(createdCompanyId),
-            }),
+            queryClient.ensureQueryData(companyEnvironmentsQuery(createdCompanyId)),
             queryClient.ensureQueryData({
               queryKey: queryKeys.instance.settings,
               queryFn: () => instanceSettingsApi.get(),

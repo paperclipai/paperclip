@@ -85,10 +85,9 @@ export function useAgentsPageQueries(
   });
   const orgTree = orgTreeQuery.data;
 
-  const { data: environments } = useQuery({
-    ...companyEnvironmentsQuery(selectedCompanyId!),
-    enabled: !!selectedCompanyId && environmentsEnabled,
-  });
+  const { data: environments } = useQuery(
+    companyEnvironmentsQuery(selectedCompanyId, { enabled: environmentsEnabled }),
+  );
 
   const { data: environmentCapabilities } = useQuery({
     queryKey: queryKeys.environments.capabilities(selectedCompanyId!),

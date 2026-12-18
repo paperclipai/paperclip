@@ -116,10 +116,9 @@ export function useAgentEnvironmentSlots(slots: ResolvedPluginSlot[], agentId: s
   });
   const environmentId = config?.defaultEnvironmentId
     ?? (inherits && queryViewKind(instance) !== "error" ? instance.data?.defaultEnvironmentId : null);
-  const environments = useQuery({
-    ...companyEnvironmentsQuery(companyId ?? "pending"),
-    enabled: Boolean(environmentId),
-  });
+  const environments = useQuery(
+    companyEnvironmentsQuery(companyId, { enabled: Boolean(environmentId) }),
+  );
   const environment = environmentId && queryViewKind(environments) !== "error"
     ? environments.data?.find(environment => environment.id === environmentId) : undefined;
   const filtered = useMemo(() => slots.filter(slot => !slot.agentEnvironmentDriver

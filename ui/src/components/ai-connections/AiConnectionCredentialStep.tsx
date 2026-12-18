@@ -57,7 +57,7 @@ function SubscriptionConnectionStep({ defaultAccountDialog, connectPage, renderP
   const [draftMethod, setDraftMethod] = useState<"subscription" | "api">(initialMethod === "api_key" ? "api" : "subscription");
   const [draftKey, setDraftKey] = useState("");
   const client = useQueryClient();
-  const envs = useQuery(companyEnvironmentsQuery(companyId));
+  const envs = useQuery(companyEnvironmentsQuery(companyId, { refetchOnWindowFocus: true }));
   const caps = useQuery({ queryKey: queryKeys.environments.capabilities(companyId), queryFn: () => environmentsApi.capabilities(companyId) });
   const settings = useQuery({ queryKey: queryKeys.instance.settings, queryFn: instanceSettingsApi.get });
   const experimental = useQuery({ queryKey: queryKeys.instance.experimentalSettings, queryFn: instanceSettingsApi.getExperimental });
@@ -168,7 +168,7 @@ function ApiKeyConnectionStep({ providerDialog, connectPage, onOtherModels, adva
   const [apiKey, setApiKey] = useState("");
   const client = useQueryClient();
   const copilot = provider === "github";
-  const envs = useQuery({ ...companyEnvironmentsQuery(companyId), enabled: copilot });
+  const envs = useQuery(companyEnvironmentsQuery(companyId, { enabled: copilot, refetchOnWindowFocus: true }));
   const settings = useQuery({ queryKey: queryKeys.instance.settings, queryFn: instanceSettingsApi.get, enabled: copilot });
   const environmentId = suppliedEnvironmentId ?? settings.data?.defaultEnvironmentId ?? resolveLocalDefaultEnvironmentId(envs.data);
   const environmentError = copilot ? envs.error?.message ?? settings.error?.message : undefined;

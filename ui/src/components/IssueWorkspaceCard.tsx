@@ -216,10 +216,9 @@ export function IssueWorkspaceCard({
     && Boolean(project?.executionWorkspacePolicy?.enabled);
 
   const workspace = issue.currentExecutionWorkspace as ExecutionWorkspace | null | undefined;
-  const { data: environments } = useQuery({
-    ...companyEnvironmentsQuery(companyId!),
-    enabled: Boolean(companyId) && environmentsEnabled,
-  });
+  const { data: environments } = useQuery(
+    companyEnvironmentsQuery(companyId, { enabled: environmentsEnabled }),
+  );
 
   const {
     data: reusableExecutionWorkspaces,

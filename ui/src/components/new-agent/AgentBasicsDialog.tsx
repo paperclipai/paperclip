@@ -228,10 +228,12 @@ export function AgentBasicsDialog({
   const connectStepActive = open && step === "connect" && Boolean(companyId) && Boolean(connectionAdapter);
 
   // Step 3 (Connect) queries — only active when connecting a core provider.
-  const envs = useQuery({
-    ...companyEnvironmentsQuery(companyId ?? "none"),
-    enabled: connectStepActive,
-  });
+  const envs = useQuery(
+    companyEnvironmentsQuery(companyId, {
+      enabled: connectStepActive,
+      refetchOnWindowFocus: true,
+    }),
+  );
   const caps = useQuery({
     queryKey: queryKeys.environments.capabilities(companyId ?? "none"),
     queryFn: () => environmentsApi.capabilities(companyId!),

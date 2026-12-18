@@ -400,10 +400,11 @@ export function PluginChatEmbedProvider({
       ? (instanceSettings.data?.defaultEnvironmentId ?? null)
       : null;
 
-  const environmentsQuery = useQuery({
-    ...companyEnvironmentsQuery(companyId ?? "pending"),
-    enabled: Boolean(slotsReady && companyId && uniqueAgentIds.length > 0),
-  });
+  const environmentsQuery = useQuery(
+    companyEnvironmentsQuery(companyId, {
+      enabled: Boolean(slotsReady && uniqueAgentIds.length > 0),
+    }),
+  );
   const environmentsData =
     queryViewKind(environmentsQuery) !== "error" ? environmentsQuery.data : undefined;
 

@@ -46,6 +46,7 @@ describe("companyEnvironmentsQuery", () => {
     expect(COMPANY_ENVIRONMENTS_STALE_TIME_MS).toBe(60_000);
     const options = companyEnvironmentsQuery("company-1");
     expect(options.queryKey).toEqual(queryKeys.environments.list("company-1"));
+    expect(options.enabled).toBe(true);
     expect(options.staleTime).toBe(60_000);
     expect(options.refetchOnWindowFocus).toBe(false);
 
@@ -120,6 +121,74 @@ describe("companyEnvironmentsQuery", () => {
         ]);
       });
       expect(mocks.list).toHaveBeenCalledTimes(3);
+    } finally {
+      for (const unsubscribe of unsubscribes) {
+        unsubscribe();
+      }
+      dateNowSpy.mockRestore();
+    }
+  });
+
+  it("disables queries and uses the shared placeholder key when companyId is null or undefined", async () => {
+    const nullOptions = companyEnvironmentsQuery(null, { enabled: true });
+    const undefinedOptions = companyEnvironmentsQuery(undefined, { enabled: true });
+    expect(nullOptions.queryKey).toEqual(queryKeys.environments.list("__none__"));
+    expect(nullOptions.enabled).toBe(false);
+    expect(undefinedOptions.queryKey).toEqual(queryKeys.environments.list("__none__"));
+    expect(undefinedOptions.enabled).toBe(false);
+
+    const nullObserver = new QueryObserver(queryClient, nullOptions);
+    const undefinedObserver = new QueryObserver(queryClient, undefinedOptions);
+    const unsubNull = nullObserver.subscribe(() => {});
+    const unsubUndefined = undefinedObserver.subscribe(() => {});
+    try {
+      await Promise.resolve();
+      expect(mocks.list).not.toHaveBeenCalled();
+    } finally {
+      unsubNull();
+      unsubUndefined();
+    }
+  });
+
+  it("supports refetchOnWindowFocus: true for interactive setup callers while reusing warm cache within 60s", async () => {
+    let nowMs = Date.UTC(2025, 0, 1);
+    const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    const unsubscribes: Array<() => void> = [];
+
+    try {
+      const setupOptions = companyEnvironmentsQuery("company-1", { refetchOnWindowFocus: true });
+      expect(setupOptions.refetchOnWindowFocus).toBe(true);
+
+      const firstObserver = new QueryObserver(queryClient, setupOptions);
+      unsubscribes.push(firstObserver.subscribe(() => {}));
+      await vi.waitFor(() => {
+        expect(firstObserver.getCurrentResult().data).toEqual([
+          { id: "env-1", name: "Local", driver: "local", status: "active" },
+        ]);
+      });
+      expect(mocks.list).toHaveBeenCalledTimes(1);
+
+      nowMs += 45_000;
+      const warmSetupObserver = new QueryObserver(queryClient, setupOptions);
+      unsubscribes.push(warmSetupObserver.subscribe(() => {}));
+      await Promise.resolve();
+      expect(mocks.list).toHaveBeenCalledTimes(1);
+
+      nowMs += 20_000;
+      mocks.list.mockResolvedValue([
+        { id: "env-1", name: "Local", driver: "local", status: "active" },
+        { id: "env-2", name: "New Sandbox", driver: "sandbox", status: "active" },
+      ]);
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+
+      await vi.waitFor(() => {
+        expect(warmSetupObserver.getCurrentResult().data).toEqual([
+          { id: "env-1", name: "Local", driver: "local", status: "active" },
+          { id: "env-2", name: "New Sandbox", driver: "sandbox", status: "active" },
+        ]);
+      });
+      expect(mocks.list).toHaveBeenCalledTimes(2);
     } finally {
       for (const unsubscribe of unsubscribes) {
         unsubscribe();
