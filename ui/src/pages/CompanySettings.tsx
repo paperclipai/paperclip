@@ -1,5 +1,5 @@
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ChangeEvent, type ReactNode, useEffect, useId, useState } from "react";
 import { AgentObservabilitySettingsSection } from "../components/observability/AgentObservabilitySettings";
 import { useNavigate } from "react-router-dom";
@@ -175,9 +175,7 @@ export function CompanySettings() {
     !companiesLoading &&
     (!selectedCompanyId ||
       !selectedCompany ||
-      (!membersQuery.isLoading &&
-        membersView.kind !== "loading" &&
-        membersView.kind !== "reconnecting"));
+      (!membersQuery.isLoading && isQueryViewSettled(membersView.kind)));
   usePageContentReady(pageReady);
   const memberOptions = (membersQuery.data?.members ?? [])
     .filter((member) => member.user?.id)

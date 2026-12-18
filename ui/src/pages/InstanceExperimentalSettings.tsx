@@ -12,7 +12,7 @@ import type {
 } from "@paperclipai/shared";
 import { experimentalSettingKey } from "@paperclipai/shared";
 import { instanceSettingsApi } from "@/api/instanceSettings";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { getWorktreeInstanceId, isWorktreeRuntime } from "../lib/worktree-branding";
@@ -147,9 +147,7 @@ export function InstanceExperimentalSettings() {
   });
   const experimentalView = useQueryView(experimentalQuery);
   const isWaitingForExperimental =
-    experimentalQuery.isLoading ||
-    experimentalView.kind === "loading" ||
-    experimentalView.kind === "reconnecting";
+    experimentalQuery.isLoading || !isQueryViewSettled(experimentalView.kind);
   usePageContentReady(!isWaitingForExperimental);
 
   const toggleMutation = useMutation<

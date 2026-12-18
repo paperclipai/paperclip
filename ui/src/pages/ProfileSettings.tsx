@@ -5,7 +5,7 @@ import type { AuthSession, CurrentUserProfile, UpdateCurrentUserProfile } from "
 import { authApi } from "@/api/auth";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { assetsApi } from "@/api/assets";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
@@ -41,9 +41,7 @@ export function ProfileSettings() {
   });
   const sessionView = useQueryView(sessionQuery);
   const isWaitingForSession =
-    sessionQuery.isLoading ||
-    sessionView.kind === "loading" ||
-    sessionView.kind === "reconnecting";
+    sessionQuery.isLoading || !isQueryViewSettled(sessionView.kind);
   usePageContentReady(!isWaitingForSession);
   const name = nameDraft ?? sessionQuery.data?.user.name ?? "";
   const image = imageDraft ?? sessionQuery.data?.user.image ?? "";

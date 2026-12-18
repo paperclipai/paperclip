@@ -11,7 +11,7 @@ import { LogOut, SlidersHorizontal } from "lucide-react";
 import { describeError } from "@/api/errors";
 import { healthApi } from "@/api/health";
 import { instanceSettingsApi } from "@/api/instanceSettings";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ModeBadge } from "@/components/access/ModeBadge";
 import { Button } from "../components/ui/button";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -50,11 +50,9 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const healthView = useQueryView(healthQuery);
   const isWaitingForSettings =
     generalQuery.isLoading ||
-    generalView.kind === "loading" ||
-    generalView.kind === "reconnecting" ||
+    !isQueryViewSettled(generalView.kind) ||
     healthQuery.isLoading ||
-    healthView.kind === "loading" ||
-    healthView.kind === "reconnecting";
+    !isQueryViewSettled(healthView.kind);
   usePageContentReady(!isWaitingForSettings);
 
   const updateGeneralMutation = useMutation({
