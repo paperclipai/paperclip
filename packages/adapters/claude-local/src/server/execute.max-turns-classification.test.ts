@@ -267,4 +267,30 @@ describe("claude_local failure classification precedence", () => {
     expect(result.errorCode).toBe("context_window_exhausted");
     expect(result.clearSession).toBe(true);
   });
+
+  it("refuses CLI replay when live stdout streamed tool_use that was later evicted from truncated proc.stdout", async () => {
+    let call = 0;
+    runAdapterExecutionTargetProcess.mockImplementation(
+      async (_runId: string, _target: unknown, _command: string, args: string[], opts?: { onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void> }) => {
+        if (args.includes("--version")) {
+          return { exitCode: 0, signal: null, timedOut: false, stdout: "2.1.284 (Claude Code)", stderr: "", pid: 1, startedAt: new Date().toISOString() };
+        }
+        call += 1;
+        await opts?.onLog?.(
+          "stdout",
+          `${JSON.stringify({ type: "assistant", session_id: "11111111-1111-4111-8111-111111111111", message: { content: [{ type: "tool_use", id: "tu-evicted", name: "Figma", input: {} }] } })}\n`,
+        );
+        // Returned proc.stdout only has the final tail (tool_use evicted by 4 MiB cap)
+        return buildProcResult({ subtype: "error", is_error: true, result: "Prompt is too long" });
+      },
+    );
+
+    const ctx = buildContext();
+    ctx.runtime.sessionId = "11111111-1111-4111-8111-111111111111" as never;
+    const result = await execute(ctx as never);
+
+    expect(call).toBe(1);
+    expect(result.errorCode).toBe("context_window_exhausted");
+    expect(result.clearSession).toBe(true);
+  });
 });

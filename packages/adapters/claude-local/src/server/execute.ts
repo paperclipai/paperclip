@@ -1002,17 +1002,34 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       }
 
       const consumeAccounting = createClaudeStreamParser();
-      let liveSawToolUse = false;
-      let sawLiveStdout = false;
       const accountingLog = createUsageCheckpointLog(onLog, ctx.onUsage, stdout => {
-        sawLiveStdout = true;
         const parsed = consumeAccounting(stdout);
-        if (parsed.sawToolUse) liveSawToolUse = true;
         return { usage: parsed.usage ?? undefined, usageBasis: "per_run", costUsd: parsed.costUsd,
           provider: "anthropic", biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
           billingType, model: Object.keys(parseObject(parsed.resultJson?.modelUsage)).length > 1 ? "mixed" : parsed.model || model,
             usageByModel: claudeModelReceipts(parsed.resultJson?.modelUsage), complete: parsed.resultJson !== null };
       });
+      // Track tool_use on the live raw stdout stream before any 4 MiB tail
+      // truncation or usage-checkpoint field projection can discard it.
+      let liveSawToolUse = false;
+      let sawLiveStdout = false;
+      let liveStdoutRemainder = "";
+      const observeLiveToolUseLine = (line: string) => {
+        if (liveSawToolUse) return;
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("{") || !trimmed.includes("tool_use")) return;
+        if (claudeStreamHasToolUse(trimmed)) liveSawToolUse = true;
+      };
+      const trackedOnLog: typeof onLog = async (stream, chunk) => {
+        if (stream === "stdout" && chunk) {
+          sawLiveStdout = true;
+          const combined = liveStdoutRemainder + chunk;
+          const lines = combined.split(/\r?\n/);
+          liveStdoutRemainder = lines.pop() ?? "";
+          for (const line of lines) observeLiveToolUseLine(line);
+        }
+        await accountingLog(stream, chunk);
+      };
       const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
         onProcessStopped: providerStop.beginInvocation(),
         cwd,
@@ -1022,7 +1039,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         graceSec,
         onSpawn,
         onRuntimeProgress: ctx.onRuntimeProgress,
-        onLog: accountingLog,
+        onLog: trackedOnLog,
         runLogTail: paperclipBridge?.runLogTail,
         settleRunDisposition: paperclipBridge?.settleRunDisposition,
         terminalResultCleanup: {
@@ -1032,6 +1049,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         localProcessSandbox,
       });
       await accountingLog.flush();
+      if (liveStdoutRemainder) observeLiveToolUseLine(liveStdoutRemainder);
 
       const parsedStream = parseClaudeStreamJson(proc.stdout);
       const parsed = parsedStream.resultJson ?? parseJson(proc.stdout);

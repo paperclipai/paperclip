@@ -10007,6 +10007,32 @@ describe("ACPX issue #26122 regressions", () => {
     }
   });
 
+  const testCompactionLoopGuard = () => {
+    let compactions = 0;
+    return {
+      observeEvent(event: { type: string; text?: string; stream?: string; messageId?: string | null }) {
+        if (event.type === "tool_call") { compactions = 0; return null; }
+        if (event.type !== "text_delta" || event.stream === "thought") return null;
+        const text = (event.text ?? "").trim();
+        if (!event.messageId && text === "Compacting...") {
+          compactions += 1;
+          return compactions >= 2 ? { code: "context_window_exhausted", message: "Context window full." } : null;
+        }
+        if (!event.messageId && text.startsWith("Compacting failed")) {
+          if (/aborted|529|overloaded/i.test(text)) {
+            compactions = Math.max(0, compactions - 1);
+            return null;
+          }
+          return { code: "context_window_exhausted", message: "Context window full." };
+        }
+        if (text && (event.messageId || text !== "Compacting completed.")) compactions = 0;
+        return null;
+      },
+      isExhaustedFailureMessage: (message: string | null | undefined) =>
+        typeof message === "string" && /prompt is too long/i.test(message),
+    };
+  };
+
   it("breaks a Claude ACP compaction thrashing loop mid-turn and clears the persistent session", async () => {
     const root = await makeTempRoot();
     const cwd = path.join(root, "worktree");
@@ -10014,6 +10040,7 @@ describe("ACPX issue #26122 regressions", () => {
     const cancelSpy = vi.fn(async () => {});
     const closeSpy = vi.fn(async () => {});
     const execute = createAcpxEngineExecutor({
+      createCompactionLoopGuard: testCompactionLoopGuard,
       createRuntime: () => ({
         ...buildRuntime(),
         close: closeSpy,
@@ -10052,6 +10079,7 @@ describe("ACPX issue #26122 regressions", () => {
     await fs.mkdir(cwd, { recursive: true });
     const closeSpy = vi.fn(async () => {});
     const execute = createAcpxEngineExecutor({
+      createCompactionLoopGuard: testCompactionLoopGuard,
       createRuntime: () => ({
         ...buildRuntime(),
         close: closeSpy,
@@ -10099,6 +10127,7 @@ describe("ACPX issue #26122 regressions", () => {
     await fs.mkdir(cwd, { recursive: true });
     const cancelSpy = vi.fn(async () => {});
     const execute = createAcpxEngineExecutor({
+      createCompactionLoopGuard: testCompactionLoopGuard,
       createRuntime: () => ({
         ...buildRuntime(),
         startTurn: () => ({
@@ -10136,6 +10165,7 @@ describe("ACPX issue #26122 regressions", () => {
     await fs.mkdir(cwd, { recursive: true });
     let turnCount = 0;
     const execute = createAcpxEngineExecutor({
+      createCompactionLoopGuard: testCompactionLoopGuard,
       createRuntime: () => ({
         ...buildRuntime(),
         ensureSession: vi.fn(async (input: { sessionKey: string; resumeSessionId?: string }) => ({
@@ -10212,6 +10242,7 @@ describe("ACPX issue #26122 regressions", () => {
     await fs.mkdir(cwd, { recursive: true });
     let turnCount = 0;
     const execute = createAcpxEngineExecutor({
+      createCompactionLoopGuard: testCompactionLoopGuard,
       createRuntime: () => ({
         ...buildRuntime(),
         ensureSession: vi.fn(async (input: { sessionKey: string; resumeSessionId?: string }) => ({

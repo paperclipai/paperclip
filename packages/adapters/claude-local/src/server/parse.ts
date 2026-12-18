@@ -402,13 +402,17 @@ export function isClaudeImageProcessingError(parsed: Record<string, unknown>): b
 const CLAUDE_CONTEXT_WINDOW_EXHAUSTED_RE =
   /(?:\bprompt is too long\b|\binput is too long\b|\bcontext[_\s-]?length[_\s-]?exceeded\b|\bmaximum context length\b|\bcontext window(?: is)? (?:full|exceeded)\b|\bcompacting failed\b[^\n]*(?:too long|context|token|limit)|\bconversation(?: is)? too long\b)/i;
 
+export function isClaudeContextWindowExhaustedText(text: string | null | undefined): boolean {
+  return typeof text === "string" && CLAUDE_CONTEXT_WINDOW_EXHAUSTED_RE.test(text);
+}
+
 export function isClaudeContextWindowExhaustedError(parsed: Record<string, unknown>): boolean {
   const resultText = asString(parsed.result, "").trim();
   const allMessages = [resultText, ...extractClaudeErrorMessages(parsed)]
     .map((msg) => msg.trim())
     .filter(Boolean);
 
-  return allMessages.some((msg) => CLAUDE_CONTEXT_WINDOW_EXHAUSTED_RE.test(msg));
+  return allMessages.some((msg) => isClaudeContextWindowExhaustedText(msg));
 }
 
 export function claudeStreamHasToolUse(stdout: string): boolean {

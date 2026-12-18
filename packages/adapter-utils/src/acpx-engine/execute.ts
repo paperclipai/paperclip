@@ -399,6 +399,16 @@ export type AcpxTerminalFailureClassification = Pick<
   "errorCode" | "errorFamily" | "retryNotBefore"
 >;
 
+export interface AcpxCompactionLoopTrip {
+  code: string;
+  message: string;
+}
+
+export interface AcpxCompactionLoopGuard {
+  observeEvent: (event: AcpRuntimeEvent) => AcpxCompactionLoopTrip | null;
+  isExhaustedFailureMessage?: (message: string | null | undefined) => boolean;
+}
+
 export interface AcpxEngineExecutorOptions {
   createRuntime?: AcpxRuntimeFactory;
   now?: () => number;
@@ -410,6 +420,8 @@ export interface AcpxEngineExecutorOptions {
   classifyOutputSafetyNotice?: (
     event: Pick<Extract<AcpRuntimeEvent, { type: "text_delta" }>, "tag" | "text" | "messageId">,
   ) => { eventType: string; title: string } | null;
+  /** Provider-owned guard for detecting unproductive compaction loops or context-window exhaustion. */
+  createCompactionLoopGuard?: () => AcpxCompactionLoopGuard;
   /**
    * The bound on how long the fail-fast seam waits for a cooperative
    * `turn.cancel()` after a latched terminal sandbox duplex-channel loss,
@@ -3514,14 +3526,6 @@ const GENERIC_TERMINAL_SESSION_FAILURE_TITLE_RE =
 
 const PROVIDER_OUTPUT_ERROR_LINE_RE = /^(?:API Error:\s*\S|Compacting failed\b)/i;
 const ACPX_CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE = "context_window_exhausted" as const;
-const ACPX_TRANSIENT_COMPACTION_ABORT_RE =
-  /\b(?:aborted|cancel(?:led|ed)|interrupted|connection|network|timeout|econnreset|overloaded|rate[- ]?limit|too many requests|429|502|503|504|529|service unavailable|temporarily unavailable|try again)\b/i;
-const ACPX_CONTEXT_WINDOW_EXHAUSTED_RE =
-  /(?:\bprompt is too long\b|\binput is too long\b|\bcontext[_\s-]?length[_\s-]?exceeded\b|\bmaximum context length\b|\bcontext window(?: is)? (?:full|exceeded)\b|\bcompacting failed\b[^\n]*(?:too long|context|token|limit)|\bconversation(?: is)? too long\b)/i;
-
-function isAcpxContextWindowExhaustedMessage(message: string | null | undefined): boolean {
-  return typeof message === "string" && ACPX_CONTEXT_WINDOW_EXHAUSTED_RE.test(message);
-}
 
 function isGenericTerminalSessionFailureTitle(title?: string): boolean {
   const trimmed = title?.trim() ?? "";
@@ -4424,8 +4428,8 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       settledSameKindPermissionRequested: number;
     } | null = null;
     let stalledToolTimer: ReturnType<typeof setInterval> | undefined;
-    let compactionExhausted: { reason: "compaction_loop" | "compaction_failed"; message: string } | null = null;
-    let compactionsWithoutProgress = 0;
+    const compactionGuard = deps.createCompactionLoopGuard?.() ?? null;
+    let compactionExhausted: AcpxCompactionLoopTrip | null = null;
     let attemptedResumeWithNoTools = false;
     let attemptResult: AdapterExecutionResult | null = null;
     let armTurnCancelDeadline: (() => void) | null = null;
@@ -5483,8 +5487,15 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             // ACPX currently flattens client-side filesystem/terminal receipts
             // into status text. They cannot establish complete action outcomes.
             if (event.type === "status" && /^(fs|terminal)\//.test(event.text)) incompleteToolInventory = true;
+            if (compactionGuard && !compactionExhausted) {
+              const trip = compactionGuard.observeEvent(event);
+              if (trip) {
+                compactionExhausted = trip;
+                armTurnCancelDeadline?.();
+                void turn.cancel({ reason: "paperclip context compaction exhausted" }).catch(() => {});
+              }
+            }
             if (event.type === "tool_call") {
-              compactionsWithoutProgress = 0;
               if (!event.toolCallId) incompleteToolInventory = true;
               else {
                 const previous = interruptionTools.get(event.toolCallId);
@@ -5498,39 +5509,6 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               }
             }
             if (event.type === "text_delta" && event.stream !== "thought") {
-              if (prepared.acpxAgent === "claude" && !compactionExhausted) {
-                const messageId = typeof event.messageId === "string" && event.messageId ? event.messageId : null;
-                const trimmed = event.text.trim();
-                if (!messageId && trimmed === "Compacting...") {
-                  compactionsWithoutProgress += 1;
-                  if (compactionsWithoutProgress >= 2) {
-                    compactionExhausted = {
-                      reason: "compaction_loop",
-                      message:
-                        "This session's context window is full and repeated compaction could not free enough space. "
-                        + "The session has been reset so the next run continues fresh with a summary of progress.",
-                    };
-                    armTurnCancelDeadline?.();
-                    void turn.cancel({ reason: "paperclip context compaction exhausted" }).catch(() => {});
-                  }
-                } else if (!messageId && trimmed.startsWith("Compacting failed")) {
-                  const detail = trimmed.slice("Compacting failed".length).replace(/^[:.]\s*/, "");
-                  if (ACPX_TRANSIENT_COMPACTION_ABORT_RE.test(detail)) {
-                    compactionsWithoutProgress = Math.max(0, compactionsWithoutProgress - 1);
-                  } else {
-                    compactionExhausted = {
-                      reason: "compaction_failed",
-                      message:
-                        "This session's context window is full and compaction could not free enough space. "
-                        + "The session has been reset so the next run continues fresh with a summary of progress.",
-                    };
-                    armTurnCancelDeadline?.();
-                    void turn.cancel({ reason: "paperclip context compaction exhausted" }).catch(() => {});
-                  }
-                } else if (trimmed.length > 0 && (messageId !== null || trimmed !== "Compacting completed.")) {
-                  compactionsWithoutProgress = 0;
-                }
-              }
               const notice = deps.classifyOutputSafetyNotice?.(event);
               if (notice) {
                 await emitAcpxLog(ctx, { type: "acpx.safety_notice", eventType: notice.eventType, title: notice.title, summary: event.text });
@@ -5730,14 +5708,16 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
                 ? compactionExhausted!.message
                 : formatTerminalSessionFailure(resultErrorMessage(terminal), failureDiagnostic);
         const contextWindowExhausted = compactionLoopTripped
-          || (!timedOut && !channelLost && !toolStalled && terminal.status === "failed" && isAcpxContextWindowExhaustedMessage(errorMessage));
+          || (!timedOut && !channelLost && !toolStalled && terminal.status === "failed"
+            && Boolean(compactionGuard?.isExhaustedFailureMessage?.(errorMessage)));
+        const contextWindowExhaustedCode = compactionExhausted?.code ?? ACPX_CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE;
         if (contextWindowExhausted) {
           clearSession = true;
           runtimeSettlement = { ...runtimeSettlement, discardPersistentState: true };
           attemptedResumeWithNoTools = resumedSession && interruptionTools.size === 0 && !incompleteToolInventory;
         }
         const terminalStopReason = compactionLoopTripped
-          ? ACPX_CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE
+          ? contextWindowExhaustedCode
           : terminal.status === "failed" ? terminal.error.message : terminal.stopReason;
         // Adapter-specific classification wins; the engine-level transport-stall
         // fallback only labels a failure nothing else claimed.
@@ -5752,7 +5732,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             : toolStalled
               ? "tool_stalled"
               : contextWindowExhausted
-                ? ACPX_CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE
+                ? contextWindowExhaustedCode
                 : terminal.status,
           stopReason: terminalStopReason,
           message: errorMessage,
@@ -5773,7 +5753,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               : toolStalled
                 ? ACPX_TOOL_STALLED_ERROR_CODE
                 : contextWindowExhausted
-                  ? ACPX_CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE
+                  ? contextWindowExhaustedCode
                   : terminal.status === "failed"
                     ? classifiedFailure?.errorCode ?? "acpx_turn_failed"
                     : null,
