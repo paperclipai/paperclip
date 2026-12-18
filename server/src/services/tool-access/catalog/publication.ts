@@ -332,12 +332,21 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       : connection.transportConfig;
     const [updatedConnection] = await writeToolConnectionHealthChange(db, connection, async tx => {
       if (await isGoogleWorkspaceConnection(tx, connection)) await notifyDeliveryWork(tx, DELIVERY_QUEUES.googleTechnicalInformation);
+      const [current] = await tx
+        .select({ healthStatus: toolConnections.healthStatus })
+        .from(toolConnections)
+        .where(eq(toolConnections.id, connection.id))
+        .for("update")
+        .limit(1);
+      const healthStatusChanged = !current || current.healthStatus !== "ok";
+      const configChanged = normalizedConfig !== connection.config;
+      const transportConfigChanged = normalizedTransportConfig !== connection.transportConfig;
       return tx
       .update(toolConnections)
       .set({
-        config: normalizedConfig,
-        transportConfig: normalizedTransportConfig,
-        healthStatus: "ok",
+        ...(configChanged ? { config: normalizedConfig } : {}),
+        ...(transportConfigChanged ? { transportConfig: normalizedTransportConfig } : {}),
+        ...(healthStatusChanged ? { healthStatus: "ok" } : {}),
         healthMessage: unavailableServices.length > 0
           ? `Actions refreshed. Google services unavailable: ${unavailableServices.join(", ")}. Other services remain available; retry refreshing actions.`
           : isAgentMailConnection(connection)

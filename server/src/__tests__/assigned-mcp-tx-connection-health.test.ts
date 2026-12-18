@@ -20,6 +20,9 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../services/assigned-mcp-invalidation-guard.js";
 import { createDiscordGatewayEvents } from "../services/chat-channels/discord/gateway-events.js";
+import { createChatResourceReconciliation } from "../services/chat-channels/resource-reconciliation.js";
+import { DEFAULT_WARM_TURN_PREPARE_CACHE_TTL_MS } from "../services/heartbeat/warm-turn-prepare-cache.js";
+import { ASSIGNED_CATALOG_RETAIN_TTL_MS } from "../services/native-runtime/assigned-mcp-catalog-cache.js";
 import type { EndpointRow, RuntimeContext } from "../services/chat-channels/runtime-types.js";
 import { githubConnectionEventService } from "../services/github-connection-events.js";
 import {
@@ -641,5 +644,179 @@ describeEmbeddedPostgres("assigned-MCP cache invalidation on transactional tool_
     expect(listToolsForNamedGateway).toHaveBeenCalledTimes(6);
 
     fetchSpy.mockRestore();
+  });
+
+  it("uses extended warm cache TTL defaults (60m prepare cache, 30m retained MCP catalog)", () => {
+    expect(DEFAULT_WARM_TURN_PREPARE_CACHE_TTL_MS).toBe(60 * 60_000);
+    expect(ASSIGNED_CATALOG_RETAIN_TTL_MS).toBe(30 * 60_000);
+  });
+
+  it("preserves assignedCatalogByDigest on steady-state lastCatalogRefreshAt and resource-reconciliation health writes, while invalidating on real state transitions", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const applicationId = randomUUID();
+    const connectionId = randomUUID();
+    const endpointId = randomUUID();
+    const issueId = randomUUID();
+    const gatewayPublicId = `gw-reconcile-${randomUUID().slice(0, 8)}`;
+    const digest = `sha256:reconcile-${randomUUID().slice(0, 8)}`;
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Reconcile Health Co",
+      issuePrefix: `RH${randomUUID().slice(0, 4).toUpperCase()}`,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Reconcile Agent",
+      role: "engineer",
+      adapterType: "paperclip_runner",
+      adapterConfig: {},
+      runtimeConfig: {},
+    });
+    await db.insert(toolApplications).values({
+      id: applicationId,
+      companyId,
+      name: "Slack Chat",
+      type: "chat",
+    });
+    await db.insert(toolConnections).values({
+      id: connectionId,
+      companyId,
+      applicationId,
+      name: "Slack Bot",
+      uid: randomUUID(),
+      transport: "mcp_remote",
+      status: "active",
+      enabled: true,
+      healthStatus: "healthy",
+      healthMessage: "Connected",
+    });
+    const [endpointRow] = await db
+      .insert(chatEndpoints)
+      .values({
+        id: endpointId,
+        companyId,
+        connectionId,
+        provider: "slack",
+        publicId: endpointId,
+        assignedAgentId: agentId,
+        status: "active",
+        setup: { step: "complete" },
+      })
+      .returning();
+
+    const listToolsForNamedGateway = vi.fn(async () => [descriptor("slack:list_channels")]);
+    const validateNamedGatewayToken = vi.fn(async () => true);
+    const gateway = {
+      listToolsForNamedGateway,
+      validateNamedGatewayToken,
+      executeTool: vi.fn(async () => ({ status: "completed", result: {} })),
+    } as unknown as ToolGatewayService;
+
+    registerAssignedMcpGateway(db, gateway);
+
+    const t1 = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId,
+      bearerToken: "tok-rec-1",
+      companyId,
+      agentId,
+      issueId,
+      expectedAssignmentDigest: digest,
+    });
+    expect(t1.cacheMeta).toMatchObject({ cacheHit: false });
+    expect(listToolsForNamedGateway).toHaveBeenCalledTimes(1);
+    t1.close();
+
+    const refreshedAt = new Date();
+    await db
+      .update(toolConnections)
+      .set({
+        healthMessage: "Tool catalog refreshed.",
+        healthCheckedAt: refreshedAt,
+        lastHealthAt: refreshedAt,
+        lastCatalogRefreshAt: refreshedAt,
+        lastError: null,
+        updatedAt: refreshedAt,
+      })
+      .where(eq(toolConnections.id, connectionId));
+
+    const reconciliation = createChatResourceReconciliation(db, {
+      endpointRecord: async () => ({ endpoint: endpointRow! }),
+      withCredentialMutationLease: (async (_endpoint: unknown, fn: (guard: { assertOwned: () => Promise<void> }) => Promise<unknown>) =>
+        fn({ assertOwned: async () => undefined })) as never,
+      runtimeGeneration: () => 1,
+      maxErrorText: 500,
+    });
+
+    await reconciliation.applyProviderAvailability({
+      currentEndpoint: endpointRow!,
+      effect: { kind: "endpoint", availability: "available", reason: "Connected" } as never,
+      credentialLease: { assertOwned: async () => undefined } as never,
+      staleResourceEffect: false,
+      claimed: { id: randomUUID() },
+      candidate: { attempts: 1 },
+    });
+
+    const t2 = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId,
+      bearerToken: "tok-rec-2",
+      companyId,
+      agentId,
+      issueId,
+      expectedAssignmentDigest: digest,
+    });
+    expect(t2.cacheMeta).toEqual({ cacheHit: true });
+    expect(listToolsForNamedGateway).toHaveBeenCalledTimes(1);
+    t2.close();
+
+    await db
+      .update(toolConnections)
+      .set({ healthStatus: "degraded", updatedAt: new Date() })
+      .where(eq(toolConnections.id, connectionId));
+
+    const t3 = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId,
+      bearerToken: "tok-rec-3",
+      companyId,
+      agentId,
+      issueId,
+      expectedAssignmentDigest: digest,
+    });
+    expect(t3.cacheMeta).toMatchObject({
+      cacheHit: false,
+      lastInvalidatedBy: "local:update:tool_connections",
+    });
+    expect(listToolsForNamedGateway).toHaveBeenCalledTimes(2);
+    t3.close();
+
+    await reconciliation.applyProviderAvailability({
+      currentEndpoint: endpointRow!,
+      effect: { kind: "endpoint", availability: "available", reason: "Connected" } as never,
+      credentialLease: { assertOwned: async () => undefined } as never,
+      staleResourceEffect: false,
+      claimed: { id: randomUUID() },
+      candidate: { attempts: 1 },
+    });
+
+    const t4 = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId,
+      bearerToken: "tok-rec-4",
+      companyId,
+      agentId,
+      issueId,
+      expectedAssignmentDigest: digest,
+    });
+    expect(t4.cacheMeta).toMatchObject({
+      cacheHit: false,
+      lastInvalidatedBy: "local:tx:update:tool_connections",
+    });
+    expect(listToolsForNamedGateway).toHaveBeenCalledTimes(3);
+    t4.close();
   });
 });

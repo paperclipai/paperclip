@@ -23,7 +23,7 @@ type AgentObservabilityLaunchConfig = ReturnType<typeof agentObservabilityLaunch
 type ExecutionWorkspaceConfigSnapshot = ReturnType<typeof buildExecutionWorkspaceConfigSnapshot>;
 type ExecutionSecretManifest = Awaited<ReturnType<typeof resolveExecutionRunAdapterConfig>>["secretManifest"];
 
-export const DEFAULT_WARM_TURN_PREPARE_CACHE_TTL_MS = 10 * 60_000;
+export const DEFAULT_WARM_TURN_PREPARE_CACHE_TTL_MS = 60 * 60_000;
 export const DEFAULT_WARM_TURN_PREPARE_CACHE_MAX_ENTRIES = 512;
 
 export interface WarmTurnPrepareCacheKey {
