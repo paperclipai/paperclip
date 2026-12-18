@@ -16,6 +16,8 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import * as storageModule from "../storage/index.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { withS3FailureDiagnostics } from "../storage/s3-failure.js";
+import { isStorageUnavailableError } from "../storage/storage-unavailable.js";
 import { companySkillService } from "../services/company-skills.js";
 import {
   createPackageIoQueue,
@@ -1669,6 +1671,120 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     expect((ownerOutcome as PromiseRejectedResult).reason).toMatchObject({ name: "TimeoutError" });
     expect(subscriberOutcome.status).toBe("rejected");
     expect((subscriberOutcome as PromiseRejectedResult).reason).toMatchObject({ name: "TimeoutError" });
+    expect(archiveAttempts).toBe(2);
+  });
+
+  it("preserves storage unavailability diagnostics when a storage timeout aborts package restore", async () => {
+    const f = await fixture();
+    const paths = skillPackagePaths(f.companyId, f.id);
+    await fs.rm(paths.directory, { recursive: true, force: true });
+    const row = await f.store.descriptor(f.companyId, f.id);
+    const archiveKey = row.storage!.archiveKey;
+
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => realTimeout(ms === 180_000 ? 120 : ms));
+
+    const realGetObject = storage.getObject.bind(storage);
+    vi.spyOn(storage, "getObject").mockImplementation(async (companyId, key, opts) => {
+      if (key === archiveKey) {
+        return withS3FailureDiagnostics("get_object", () => new Promise<never>((_resolve, reject) => {
+          opts?.signal?.addEventListener("abort", () => {
+            const aborted = new Error("Request aborted");
+            aborted.name = "AbortError";
+            reject(aborted);
+          }, { once: true });
+        }), opts?.signal);
+      }
+      return realGetObject(companyId, key, opts);
+    });
+
+    const error = await f.store.withPackage(f.companyId, f.id, async root => root).catch((err: unknown) => err);
+    expect(isStorageUnavailableError(error)).toBe(true);
+  });
+
+  it("retries once when a late-joining withPackage caller inherits an already-expiring materialize timeout", async () => {
+    const f = await fixture();
+    const paths = skillPackagePaths(f.companyId, f.id);
+    await fs.rm(paths.directory, { recursive: true, force: true });
+    const row = await f.store.descriptor(f.companyId, f.id);
+    const archiveKey = row.storage!.archiveKey;
+
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => realTimeout(ms === 180_000 ? 250 : ms));
+
+    const realGetObject = storage.getObject.bind(storage);
+    let archiveAttempts = 0;
+    let firstStarted!: () => void;
+    const firstArchiveRequested = new Promise<void>(resolve => { firstStarted = resolve; });
+    vi.spyOn(storage, "getObject").mockImplementation(async (companyId, key, opts) => {
+      if (key === archiveKey) {
+        archiveAttempts++;
+        if (archiveAttempts === 1) {
+          firstStarted();
+          return withS3FailureDiagnostics("get_object", () => new Promise<never>((_resolve, reject) => {
+            opts?.signal?.addEventListener("abort", () => {
+              const aborted = new Error("Request aborted");
+              aborted.name = "AbortError";
+              reject(aborted);
+            }, { once: true });
+          }), opts?.signal);
+        }
+      }
+      return realGetObject(companyId, key, opts);
+    });
+
+    const ownerFill = f.store.withPackage(f.companyId, f.id, async root => root);
+    await firstArchiveRequested;
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const lateJoinerFill = f.store.withPackage(f.companyId, f.id, async root => root);
+
+    const [ownerOutcome, joinerOutcome] = await Promise.allSettled([ownerFill, lateJoinerFill]);
+    expect(ownerOutcome.status).toBe("rejected");
+    expect(isStorageUnavailableError((ownerOutcome as PromiseRejectedResult).reason)).toBe(true);
+    expect(joinerOutcome.status).toBe("fulfilled");
+    expect((joinerOutcome as PromiseFulfilledResult<string>).value).toBe(paths.directory);
+    expect(archiveAttempts).toBe(2);
+  });
+
+  it("bounds late-joining withPackage timeout retries to one fresh attempt when storage keeps timing out", async () => {
+    const f = await fixture();
+    const paths = skillPackagePaths(f.companyId, f.id);
+    await fs.rm(paths.directory, { recursive: true, force: true });
+    const row = await f.store.descriptor(f.companyId, f.id);
+    const archiveKey = row.storage!.archiveKey;
+
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => realTimeout(ms === 180_000 ? 200 : ms));
+
+    const realGetObject = storage.getObject.bind(storage);
+    let archiveAttempts = 0;
+    let firstStarted!: () => void;
+    const firstArchiveRequested = new Promise<void>(resolve => { firstStarted = resolve; });
+    vi.spyOn(storage, "getObject").mockImplementation(async (companyId, key, opts) => {
+      if (key === archiveKey) {
+        archiveAttempts++;
+        if (archiveAttempts === 1) firstStarted();
+        return withS3FailureDiagnostics("get_object", () => new Promise<never>((_resolve, reject) => {
+          opts?.signal?.addEventListener("abort", () => {
+            const aborted = new Error("Request aborted");
+            aborted.name = "AbortError";
+            reject(aborted);
+          }, { once: true });
+        }), opts?.signal);
+      }
+      return realGetObject(companyId, key, opts);
+    });
+
+    const ownerFill = f.store.withPackage(f.companyId, f.id, async root => root);
+    await firstArchiveRequested;
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const lateJoinerFill = f.store.withPackage(f.companyId, f.id, async root => root);
+
+    const [ownerOutcome, joinerOutcome] = await Promise.allSettled([ownerFill, lateJoinerFill]);
+    expect(ownerOutcome.status).toBe("rejected");
+    expect(isStorageUnavailableError((ownerOutcome as PromiseRejectedResult).reason)).toBe(true);
+    expect(joinerOutcome.status).toBe("rejected");
+    expect(isStorageUnavailableError((joinerOutcome as PromiseRejectedResult).reason)).toBe(true);
     expect(archiveAttempts).toBe(2);
   });
 });
