@@ -408,23 +408,11 @@ export async function loadScopedStraddlingActivityPairs(
   }
   const [, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(companyId, from, to);
   const toIso = to.toISOString();
-  const rightStraddlingFinishedArm = and(
-    eq(heartbeatRuns.companyId, companyId),
-    isNotNull(heartbeatRuns.finishedAt),
-    gt(heartbeatRuns.finishedAt, to),
-    sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) <= ${toIso}::timestamptz`,
-  )!;
-  const leftStraddlingFinishedArm = and(
-    eq(heartbeatRuns.companyId, companyId),
-    isNotNull(heartbeatRuns.finishedAt),
-    gte(heartbeatRuns.finishedAt, from),
-    lte(heartbeatRuns.finishedAt, to),
-    lt(heartbeatRuns.createdAt, from),
-  )!;
-
+  const startsByTo = sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) <= ${toIso}::timestamptz`;
   const straddlingRunsSelect = unionAll(
-    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(rightStraddlingFinishedArm),
-    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(leftStraddlingFinishedArm),
+    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), isNotNull(heartbeatRuns.finishedAt), gt(heartbeatRuns.finishedAt, to), startsByTo)),
+    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), isNotNull(heartbeatRuns.finishedAt), gte(heartbeatRuns.finishedAt, from), lte(heartbeatRuns.finishedAt, to), lt(heartbeatRuns.createdAt, from), startsByTo)),
+    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), isNotNull(heartbeatRuns.finishedAt), gte(heartbeatRuns.finishedAt, from), lte(heartbeatRuns.finishedAt, to), gte(heartbeatRuns.createdAt, from), lt(heartbeatRuns.startedAt, from), sql`${heartbeatRuns.agentId} = any(array(select ${agents.id} from ${agents} where ${agents.companyId} = ${companyId}))`)),
     db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(liveRunArm),
     db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(otherUnfinishedRunArm),
   );

@@ -774,7 +774,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     expect((await measurePlan(activityPairsQuery!)).scannedRows).toBeLessThan(400);
     const straddlingPlan = await measurePlan(straddlingActivityQuery!, true);
     expect(sumScanned(straddlingPlan.nodes, ["activity_log"])).toBeLessThan(100);
-    expect(straddlingPlan.scannedRows).toBeLessThan(600);
+    expect(straddlingPlan.scannedRows).toBeLessThan(900);
     expect(straddlingPlan.nodes).toEqual(
       expect.arrayContaining([expect.objectContaining({ "Index Name": "activity_log_run_id_idx" })]),
     );
