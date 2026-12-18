@@ -38,7 +38,7 @@ import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryR
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { parseObject } from "../adapters/utils.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
-import { ISSUE_SUMMARIES_MAX_IDS, extractIssueReferenceMatches, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
+import { ISSUE_SUMMARIES_MAX_IDS, extractIssueReferenceMatches, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueBlockerAttention, type IssueSummary } from "@paperclipai/shared";
 import {
   createChatBootstrapConcurrencyLimiter,
   readIssueChatBootstrapItems,
@@ -3378,6 +3378,7 @@ function requestMatchesEtag(
     .some((value) => value === "*" || value === etag || value === `W/${etag}`);
 }
 
+const ISSUE_LIST_INDEX_BLOCKER_ATTENTION_MAX_ROWS = 200;
 const ISSUE_LIST_SERVER_CACHE_TTL_MS = 2_000;
 const ISSUE_LIST_SERVER_CACHE_STALE_MS = 5_000;
 export const ISSUE_LIST_SERVER_CACHE_MAX_ENTRIES = 256;
@@ -9996,9 +9997,48 @@ export function issueRoutes(
       result = result.map((row) => ({ ...row, goalId: null }));
     }
     if (view === "index") {
-      const body = result.map((issue) =>
-        toCompactIssue(issue, { listProjection: "index" }),
-      );
+      const blockedRows = result
+        .filter((issue) => issue.status === "blocked")
+        .slice(0, ISSUE_LIST_INDEX_BLOCKER_ATTENTION_MAX_ROWS);
+      let blockerAttention = new Map<string, IssueBlockerAttention>();
+      if (blockedRows.length > 0) {
+        try {
+          const visibleIds = new Set(result.map((issue) => issue.id));
+          const readCondition = listFilters.readCondition ?? sql<boolean>`true`;
+          blockerAttention = await time("blocker_attention", () =>
+            listIssueStatusBlockerAttention(db, companyId, blockedRows, async (ids) => {
+              const readable = new Set<string>();
+              const remaining: string[] = [];
+              for (const id of ids) {
+                if (visibleIds.has(id)) readable.add(id);
+                else remaining.push(id);
+              }
+              for (let index = 0; index < remaining.length; index += ISSUE_SUMMARIES_MAX_IDS) {
+                const authzRows = await listIssueReadAuthzRows(
+                  db,
+                  companyId,
+                  remaining.slice(index, index + ISSUE_SUMMARIES_MAX_IDS),
+                  readCondition,
+                );
+                const allowedRows = canReadCompanyScope
+                  ? authzRows
+                  : await filterIssuesForActor(req, authzRows);
+                for (const row of allowedRows) readable.add(row.id);
+              }
+              return readable;
+            }),
+          );
+        } catch {
+          blockerAttention = new Map();
+        }
+      }
+      const body = result.map((issue) => {
+        const attention = issue.status === "blocked" ? blockerAttention.get(issue.id) : undefined;
+        return toCompactIssue(
+          attention ? { ...issue, blockerAttention: attention } : issue,
+          { listProjection: "index" },
+        );
+      });
       const serialized = options.skipEtag ? null : serializeCompactIssueList(body);
       return {
         kind: "compact",
