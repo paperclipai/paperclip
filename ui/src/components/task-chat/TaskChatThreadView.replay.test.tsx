@@ -21,17 +21,17 @@ const items: TaskChatItem[] = [
 function render(replayMask: boolean) {
   document.body.innerHTML = renderToStaticMarkup(
     <QueryClientProvider client={new QueryClient()}>
-    <ThemeProvider>
-    <TaskChatThreadView
-      items={items}
-      scroll={false}
-      replayMask={replayMask}
-      header={<p>Header from Slack</p>}
-      renderBrief={() => <p>Ship the Q3 launch plan</p>}
-      renderInteraction={() => <p>Grant access to the Globex drive</p>}
-      tail={<p>Live tail output</p>}
-    />
-    </ThemeProvider>
+      <ThemeProvider>
+        <TaskChatThreadView
+          items={items}
+          scroll={false}
+          replayMask={replayMask}
+          header={<p>Header from Slack</p>}
+          renderBrief={() => <p>Ship the Q3 launch plan</p>}
+          renderInteraction={() => <p>Grant access to the Globex drive</p>}
+          tail={<p>Live tail output</p>}
+        />
+      </ThemeProvider>
     </QueryClientProvider>,
   );
 }

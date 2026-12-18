@@ -527,9 +527,6 @@ function TaskChatBubbleContent({
         </span>
       ) : null}
       {artifactsV1 && imageRefs.length + attachmentRefs.length > 0 ? (
-        // Artifacts V1 (doc/plans/2026-10-22-artifacts-mvp-v1.md): the files a message produced hang under its
-        // footer, 12px below, as rows inline at equal widths, wrapping past three. Pictures and video open the
-        // gallery, text opens a text tab when the panel offers one, anything else opens in a new tab.
         <div className="w-full pt-2" data-testid="task-chat-bubble-artifacts-v1">
           <ArtifactRowGroup>
             {[...imageRefs, ...attachmentRefs].map((ref) => {

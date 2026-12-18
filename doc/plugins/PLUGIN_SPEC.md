@@ -452,11 +452,11 @@ then by slot display name. Only that viewer mounts.
 When a viewer matches, a plain click on the file opens it in a task side panel
 tab from the issue attachment list, artifact cards and rows, work product cards
 and chat file links, the same way text files open. A modifier click on a file
-link and every surface outside the task view keep the normal link. The host keeps the file
-name and the download control above the viewer. The viewer reads the file with
-the host-provided `attachment.readContent()`. A viewer that fails to render
-shows a host message, and the download control stays available. While the
-viewer module loads, the panel shows the core view.
+link and every surface outside the task view keep the normal link. The host
+keeps the file name and the download control above the viewer. The viewer reads
+the file with the host-provided `attachment.readContent()`. A viewer that fails
+to render shows a host message, and the download control stays available. While
+the viewer module loads, the panel shows the core view.
 
 A task side panel can declare an optional `closePath` with the same path rules as
 `availabilityPath`. The host sends a POST to it when the person closes the panel

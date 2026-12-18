@@ -18,14 +18,6 @@ import type { ArtifactSubject } from "./kinds";
 /** A small control beside a row, as the shipped rows draw theirs. */
 export const ROW_ACTION_CLASS = "shrink-0 rounded-md px-1.5 py-1.5 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring";
 
-/**
- * A file (an attachment or an attachment-backed work product) as a V1 row
- * that opens the way the shipped card does: pictures and video in the task's
- * gallery (or a gallery of their own), text in a text tab when the panel
- * offers one — through an anchor that keeps its address for modifier clicks
- * and copying — and anything else in a new tab. Open raw and download stay
- * beside the name, and an eligible CSV keeps its "Preview data" table.
- */
 export function ArtifactFileRow({
   subject,
   source,
