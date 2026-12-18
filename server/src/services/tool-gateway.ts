@@ -11772,6 +11772,22 @@ export function createToolGatewayService(
       origin.cause === "company_default" ? null : origin.responsibleUserId;
   }
 
+  async function findApprovedTool(session: ToolGatewaySession, invocation: typeof toolInvocations.$inferSelect) {
+    const digest = invocation.policyExplanation?.runOperationDigest;
+    if (digest === undefined) return findToolForSession(session, invocation.toolName);
+    const { companyId, agentId, runId, issueId, catalogEntryId } = invocation;
+    if (!agentId || !runId || !catalogEntryId) {
+      throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
+    }
+    const [candidate] = await resolveRunCandidates(session, { companyId, agentId, runId, issueId }, [catalogEntryId], "invocation");
+    if (!candidate) throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
+    const tool = await findToolForSession(session, invocation.toolName, candidate);
+    if (operationDigest(tool) !== digest) {
+      throw new ToolGatewayHttpError(409, "Action changed. Search again before calling it.", "tool_definition_changed");
+    }
+    return tool;
+  }
+
   async function executeApprovedAgentInvocation(input: {
     actionRequest: typeof toolActionRequests.$inferSelect;
     invocation: typeof toolInvocations.$inferSelect;
@@ -11889,7 +11905,7 @@ export function createToolGatewayService(
       session.approvedSlackInvocationId = invocation.id;
       connectionRevision = await toolApprovalConnectionRevision(db, invocation.companyId,
         invocation.connectionId, signedPayload.approvalSnapshot);
-      const tool = await findToolForSession(session, invocation.toolName);
+      const tool = await findApprovedTool(session, invocation);
       await prepareApprovedConnectionAuthorization(session, tool, signedPayload.approvalSnapshot);
       const liveApprovalSnapshot = await connectedRemoteApprovalSnapshot(
         session,
@@ -14190,7 +14206,7 @@ export function createToolGatewayService(
             signedPayload.identityContextId,
           );
           session.approvedSlackInvocationId = invocation.id;
-          const tool = await findToolForSession(session, invocation.toolName);
+          const tool = await findApprovedTool(session, invocation);
           const liveApprovalSnapshot = await connectedRemoteApprovalSnapshot(session, tool);
           if (!approvalSnapshotsMatch(signedPayload.approvalSnapshot, liveApprovalSnapshot))
             throw new ToolGatewayHttpError(

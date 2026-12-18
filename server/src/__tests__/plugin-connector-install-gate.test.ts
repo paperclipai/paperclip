@@ -354,9 +354,9 @@ const support = await getEmbeddedPostgresTestSupport();
       .rejects.toMatchObject({ reasonCode: "action_tool_mismatch" });
     expect(executeCalls()).toBe(before);
     await db.update(toolCatalogEntries).set({ versionHash: entry!.versionHash }).where(eq(toolCatalogEntries.id, initial!.catalogEntryId!));
-    await db.update(issueThreadInteractions).set({ status: "accepted", resolvedByUserId: "board-user", resolvedAt: new Date() })
-      .where(eq(issueThreadInteractions.id, request!.interactionId!));
-    await f.gateway.executeTool({ ...original, approvedActionRequestId: request!.id });
+    await f.gateway.approveActionRequest({
+      companyId: f.company.id, actionRequestId: request!.id, actor: { userId: "board-user" },
+    });
     await db.update(toolCatalogEntries).set({ versionHash: "changed" }).where(eq(toolCatalogEntries.id, initial!.catalogEntryId!));
     await expect(f.gateway.executeTool({ ...retry, idempotencyKey: original.idempotencyKey }))
       .rejects.toMatchObject({ reasonCode: "tool_definition_changed" });
