@@ -585,6 +585,114 @@ describeEmbeddedPostgres("issue-agent-participation-candidates perf & parity", (
       expect(JSON.parse(JSON.stringify(priorityOffsetPage))).toEqual(
         JSON.parse(JSON.stringify(fullPriorityReference.slice(2, 10))),
       );
+
+      const [noiseIssue] = await ctx.db
+        .insert(issues)
+        .values({
+          companyId,
+          title: "Unrelated high-volume noise issue",
+          status: "done",
+          priority: "low",
+          assigneeAgentId: otherAgent!.id,
+          createdByAgentId: otherAgent!.id,
+          createdAt: new Date("2026-01-01T00:00:00Z"),
+          updatedAt: new Date("2026-01-01T00:00:00Z"),
+        })
+        .returning();
+
+      const [deepBoostedIssue] = await ctx.db
+        .insert(issues)
+        .values({
+          companyId,
+          title: "Old issue boosted past 10k scan slice",
+          status: "in_progress",
+          priority: "medium",
+          assigneeAgentId: largeAgent!.id,
+          createdByAgentId: otherAgent!.id,
+          createdAt: new Date("2025-10-01T00:00:00Z"),
+          updatedAt: new Date("2025-10-01T00:00:00Z"),
+        })
+        .returning();
+
+      await ctx.db.insert(issueComments).values({
+        companyId,
+        issueId: deepBoostedIssue!.id,
+        authorAgentId: otherAgent!.id,
+        body: "Deep slice boosted comment",
+        createdAt: new Date("2026-06-02T00:00:00Z"),
+      });
+
+      await ctx.db.$client.unsafe(
+        `insert into issue_comments(company_id, issue_id, author_agent_id, body, created_at)
+         select $1::uuid, $2::uuid, $3::uuid, 'Overflow noise ' || n,
+                '2026-06-03T00:00:00Z'::timestamptz + n * interval '1 second'
+         from generate_series(1, 10200) n`,
+        [companyId, noiseIssue!.id, otherAgent!.id],
+      );
+      await ctx.db.$client.unsafe("VACUUM ANALYZE issue_comments");
+
+      const overflowFullRef = await svc.list(companyId, {
+        ...baseFilters,
+        participantAgentId: undefined,
+        limit: undefined,
+        offset: 0,
+      });
+      const expectedOverflow = overflowFullRef.filter((row) => row.id !== noiseIssue!.id);
+      expect(expectedOverflow[0]!.id).toBe(deepBoostedIssue!.id);
+
+      const { result: overflowSlice2Page, queries: overflowSlice2Queries } = await captureClientQueries(planDb, () =>
+        svc.list(companyId, {
+          ...baseFilters,
+          limit: 5,
+          offset: 0,
+        }),
+      );
+      expect(JSON.parse(JSON.stringify(overflowSlice2Page))).toEqual(
+        JSON.parse(JSON.stringify(expectedOverflow.slice(0, 5))),
+      );
+      const slice2ScanQueries = overflowSlice2Queries.filter((q) =>
+        q.query.includes("recent_comment_scan AS MATERIALIZED"),
+      );
+      expect(slice2ScanQueries).toHaveLength(2);
+      expect(overflowSlice2Queries.some((q) => q.query.includes("remaining_eligible AS MATERIALIZED"))).toBe(true);
+      expect(
+        overflowSlice2Queries.filter((q) => q.query.includes("LEFT JOIN LATERAL")).length,
+      ).toBe(1);
+
+      const [topOfSlice1Issue] = await ctx.db
+        .insert(issues)
+        .values({
+          companyId,
+          title: "Old issue boosted above overflow floor",
+          status: "in_progress",
+          priority: "medium",
+          assigneeAgentId: largeAgent!.id,
+          createdByAgentId: otherAgent!.id,
+          createdAt: new Date("2025-09-01T00:00:00Z"),
+          updatedAt: new Date("2025-09-01T00:00:00Z"),
+        })
+        .returning();
+      await ctx.db.insert(issueComments).values({
+        companyId,
+        issueId: topOfSlice1Issue!.id,
+        authorAgentId: otherAgent!.id,
+        body: "Newest comment above 10k floor",
+        createdAt: new Date("2026-07-01T00:00:00Z"),
+      });
+
+      const { result: earlyStopTop1, queries: earlyStopQueries } = await captureClientQueries(planDb, () =>
+        svc.list(companyId, {
+          ...baseFilters,
+          limit: 1,
+          offset: 0,
+        }),
+      );
+      expect(earlyStopTop1).toHaveLength(1);
+      expect(earlyStopTop1[0]!.id).toBe(topOfSlice1Issue!.id);
+      const earlyStopScanQueries = earlyStopQueries.filter((q) =>
+        q.query.includes("recent_comment_scan AS MATERIALIZED"),
+      );
+      expect(earlyStopScanQueries).toHaveLength(1);
     } finally {
       await planDb.$client.end();
     }

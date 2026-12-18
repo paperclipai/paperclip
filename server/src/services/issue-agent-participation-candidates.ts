@@ -18,6 +18,14 @@ import {
   type ParticipationSortField,
 } from "./issue-participation-candidates.js";
 import { parseSqlTimestamp, toArray } from "./issue-comment-stats.js";
+import {
+  compareDescUpdated,
+  comparePriorityDescUpdated,
+  queryAdaptiveRecentExtraRows,
+  toRankedRow,
+  type RankedUpdatedRow,
+  type RawRankedActivityRow,
+} from "./issue-agent-participation-recent.js";
 
 export type AgentParticipationCandidateLastActivity = {
   latestCommentAt: Date | null;
@@ -29,31 +37,6 @@ export type AgentParticipationCandidateSelection = {
   parentIdByIssueId: Map<string, string | null>;
   lastActivityByIssueId: Map<string, AgentParticipationCandidateLastActivity> | null;
 };
-
-type RankedUpdatedRow = {
-  id: string;
-  parentId: string | null;
-  priorityRank: number;
-  updatedAtUs: bigint;
-  canonicalAtUs: bigint;
-  latestCommentAt: Date | null;
-  latestLogAt: Date | null;
-};
-
-function toBigInt(value: bigint | number | string): bigint {
-  return typeof value === "bigint" ? value : BigInt(value);
-}
-
-function compareDescUpdated(a: RankedUpdatedRow, b: RankedUpdatedRow): number {
-  if (a.canonicalAtUs !== b.canonicalAtUs) return a.canonicalAtUs > b.canonicalAtUs ? -1 : 1;
-  if (a.updatedAtUs !== b.updatedAtUs) return a.updatedAtUs > b.updatedAtUs ? -1 : 1;
-  return a.id > b.id ? -1 : a.id < b.id ? 1 : 0;
-}
-
-function comparePriorityDescUpdated(a: RankedUpdatedRow, b: RankedUpdatedRow): number {
-  if (a.priorityRank !== b.priorityRank) return a.priorityRank - b.priorityRank;
-  return compareDescUpdated(a, b);
-}
 
 function buildAdaptiveRemainingProbedCtes(
   companyId: string,
@@ -102,241 +85,6 @@ function buildAdaptiveRemainingProbedCtes(
         )
     )
   `;
-}
-
-type RawRankedActivityRow = {
-  id: string;
-  parent_id: string | null;
-  priority_rank?: number | string | null;
-  updated_at_us: string | bigint;
-  canonical_at_us: string | bigint;
-  latest_comment_at: Date | string | null;
-  latest_log_at: Date | string | null;
-};
-
-function toRankedRow(row: RawRankedActivityRow): RankedUpdatedRow {
-  return {
-    id: row.id,
-    parentId: row.parent_id ?? null,
-    priorityRank: Number(row.priority_rank ?? 0),
-    updatedAtUs: toBigInt(row.updated_at_us),
-    canonicalAtUs: toBigInt(row.canonical_at_us),
-    latestCommentAt: parseSqlTimestamp(row.latest_comment_at),
-    latestLogAt: parseSqlTimestamp(row.latest_log_at),
-  };
-}
-
-async function queryAdaptiveRecentExtraRows(
-  db: Db,
-  params: {
-    companyId: string;
-    participantAgentId: string;
-    baseConditions: SQL[];
-    canonicalLogFilter: SQL;
-    usePgInputIsValid: boolean;
-    tCutoffIso: string;
-    seedIds: string[];
-    fetchLimit: number;
-    priorityFilter?: { priorityOrder: SQL; targetPriorityRank: number };
-  },
-): Promise<RankedUpdatedRow[]> {
-  if (params.fetchLimit <= 0) return [];
-  const scanCap = PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP;
-  const scanProbeLimit = scanCap + 1;
-  const validRecentUuid = lowercaseUuidTextCondition(
-    sql`recent_log_issues.entity_id`,
-    params.usePgInputIsValid,
-  );
-  const priorityPredicate = params.priorityFilter
-    ? sql`AND (${params.priorityFilter.priorityOrder}) = ${params.priorityFilter.targetPriorityRank}`
-    : sql``;
-  const priorityRankSelect = params.priorityFilter
-    ? sql`${params.priorityFilter.targetPriorityRank}::int AS priority_rank,`
-    : sql`0::int AS priority_rank,`;
-  const boundedRows = toArray<
-    RawRankedActivityRow & {
-      comments_overflow: boolean;
-      logs_overflow: boolean;
-      min_comment_scan_us: string | bigint | null;
-      min_log_scan_us: string | bigint | null;
-    }
-  >(
-    await db.execute(sql`
-      WITH
-        recent_comment_scan AS MATERIALIZED (
-          SELECT
-            ${issueComments.issueId} AS id,
-            ${issueComments.createdAt} AS created_at
-          FROM ${issueComments}
-          WHERE ${issueComments.companyId} = ${params.companyId}
-            AND ${issueComments.createdAt} >= ${params.tCutoffIso}::timestamptz
-          ORDER BY ${issueComments.createdAt} DESC
-          LIMIT ${scanProbeLimit}
-        ),
-        recent_log_scan AS MATERIALIZED (
-          SELECT
-            ${activityLog.entityId} AS entity_id,
-            ${activityLog.createdAt} AS created_at
-          FROM ${activityLog}
-          WHERE ${params.canonicalLogFilter}
-            AND ${activityLog.createdAt} >= ${params.tCutoffIso}::timestamptz
-          ORDER BY ${activityLog.createdAt} DESC
-          LIMIT ${scanProbeLimit}
-        ),
-        scan_meta AS MATERIALIZED (
-          SELECT
-            (SELECT count(*) FROM recent_comment_scan) > ${scanCap} AS comments_overflow,
-            (SELECT count(*) FROM recent_log_scan) > ${scanCap} AS logs_overflow,
-            (SELECT (EXTRACT(EPOCH FROM min(created_at)) * 1000000)::bigint FROM recent_comment_scan) AS min_comment_scan_us,
-            (SELECT (EXTRACT(EPOCH FROM min(created_at)) * 1000000)::bigint FROM recent_log_scan) AS min_log_scan_us
-        ),
-        recent_comment_issues AS MATERIALIZED (
-          SELECT
-            id,
-            MAX(created_at) AS latest_comment_at
-          FROM recent_comment_scan
-          GROUP BY id
-        ),
-        recent_log_issues AS MATERIALIZED (
-          SELECT
-            entity_id,
-            MAX(created_at) AS latest_log_at
-          FROM recent_log_scan
-          GROUP BY entity_id
-        ),
-        recent_log_uuids AS MATERIALIZED (
-          SELECT
-            CASE
-              WHEN ${validRecentUuid}
-              THEN entity_id::uuid
-            END AS id,
-            latest_log_at
-          FROM recent_log_issues
-          WHERE ${validRecentUuid}
-        ),
-        agent_ids AS MATERIALIZED (
-          ${agentParticipationIssueIdsSubquery(params.companyId, params.participantAgentId, params.usePgInputIsValid)}
-        ),
-        matched_recent AS MATERIALIZED (
-          SELECT
-            COALESCE(rc.id, rl.id) AS id,
-            rc.latest_comment_at,
-            rl.latest_log_at,
-            GREATEST(
-              COALESCE(rc.latest_comment_at, to_timestamp(0)),
-              COALESCE(rl.latest_log_at, to_timestamp(0))
-            ) AS activity_at
-          FROM recent_comment_issues rc
-          FULL OUTER JOIN recent_log_uuids rl ON rl.id = rc.id
-          INNER JOIN agent_ids a ON a.id = COALESCE(rc.id, rl.id)
-          WHERE NOT (COALESCE(rc.id, rl.id) = ANY(${sql.param(params.seedIds)}::uuid[]))
-          ORDER BY activity_at DESC
-        ),
-        matched_rows AS MATERIALIZED (
-          SELECT
-            matched.id::text AS id,
-            matched.parent_id::text AS parent_id,
-            ${priorityRankSelect}
-            (EXTRACT(EPOCH FROM matched.updated_at) * 1000000)::bigint AS updated_at_us,
-            (EXTRACT(EPOCH FROM GREATEST(matched.updated_at, mr.activity_at)) * 1000000)::bigint AS canonical_at_us,
-            mr.latest_comment_at,
-            mr.latest_log_at,
-            mr.activity_at
-          FROM matched_recent mr
-          CROSS JOIN LATERAL (
-            SELECT ${issues.id} AS id, ${issues.parentId} AS parent_id, ${issues.updatedAt} AS updated_at
-            FROM ${issues}
-            WHERE ${issues.id} = mr.id
-              AND ${and(...params.baseConditions)}
-              ${priorityPredicate}
-            LIMIT 1
-          ) matched
-          ORDER BY mr.activity_at DESC
-          FETCH FIRST ${params.fetchLimit} ROWS WITH TIES
-        )
-      SELECT
-        m.comments_overflow,
-        m.logs_overflow,
-        m.min_comment_scan_us,
-        m.min_log_scan_us,
-        r.id,
-        r.parent_id,
-        r.priority_rank,
-        r.updated_at_us,
-        r.canonical_at_us,
-        r.latest_comment_at,
-        r.latest_log_at
-      FROM scan_meta m
-      LEFT JOIN matched_rows r ON TRUE
-      ORDER BY r.activity_at DESC NULLS LAST
-    `),
-  );
-
-  const meta = boundedRows[0];
-  const validRows = boundedRows.filter((row) => row.id !== null).map(toRankedRow);
-  if (!meta || (!meta.comments_overflow && !meta.logs_overflow)) {
-    return validRows;
-  }
-
-  let overflowFloorUs: bigint | null = null;
-  if (meta.comments_overflow && meta.min_comment_scan_us !== null) {
-    overflowFloorUs = toBigInt(meta.min_comment_scan_us);
-  }
-  if (meta.logs_overflow && meta.min_log_scan_us !== null) {
-    const logFloor = toBigInt(meta.min_log_scan_us);
-    overflowFloorUs = overflowFloorUs === null || logFloor > overflowFloorUs ? logFloor : overflowFloorUs;
-  }
-  if (
-    overflowFloorUs !== null &&
-    validRows.length >= params.fetchLimit &&
-    validRows[params.fetchLimit - 1]!.canonicalAtUs > overflowFloorUs
-  ) {
-    return validRows;
-  }
-
-  const fallbackRows = toArray<RawRankedActivityRow>(
-    await db.execute(sql`
-      WITH
-        agent_ids AS MATERIALIZED (
-          ${agentParticipationIssueIdsSubquery(params.companyId, params.participantAgentId, params.usePgInputIsValid)}
-        ),
-        remaining_eligible AS MATERIALIZED (
-          SELECT
-            ${issues.id} AS id,
-            ${issues.parentId} AS parent_id,
-            ${issues.updatedAt} AS updated_at
-          FROM ${issues}
-          WHERE ${issues.id} = ANY(ARRAY(SELECT id FROM agent_ids WHERE id IS NOT NULL))
-            AND NOT (${issues.id} = ANY(${sql.param(params.seedIds)}::uuid[]))
-            AND ${and(...params.baseConditions)}
-            ${priorityPredicate}
-        )
-      SELECT
-        e.id::text AS id,
-        e.parent_id::text AS parent_id,
-        ${priorityRankSelect}
-        (EXTRACT(EPOCH FROM e.updated_at) * 1000000)::bigint AS updated_at_us,
-        (EXTRACT(EPOCH FROM GREATEST(
-          e.updated_at,
-          COALESCE(lc.latest_comment_at, to_timestamp(0)),
-          COALESCE(ll.latest_log_at, to_timestamp(0))
-        )) * 1000000)::bigint AS canonical_at_us,
-        lc.latest_comment_at,
-        ll.latest_log_at
-      FROM remaining_eligible e
-      ${buildLatestActivityLaterals(params.companyId, params.canonicalLogFilter, {
-        minCreatedAtSql: sql`${params.tCutoffIso}::timestamptz`,
-      })}
-      WHERE lc.latest_comment_at IS NOT NULL OR ll.latest_log_at IS NOT NULL
-      ORDER BY GREATEST(
-        e.updated_at,
-        COALESCE(lc.latest_comment_at, to_timestamp(0)),
-        COALESCE(ll.latest_log_at, to_timestamp(0))
-      ) DESC, e.updated_at DESC, e.id DESC
-      FETCH FIRST ${params.fetchLimit} ROWS WITH TIES
-    `),
-  );
-  return fallbackRows.map(toRankedRow);
 }
 
 export function agentParticipationIssueIdsSubquery(
@@ -641,6 +389,7 @@ export async function selectAgentParticipationCandidates(
       const extraRows = await queryAdaptiveRecentExtraRows(db, {
         companyId,
         participantAgentId,
+        agentIdsSubquery: agentParticipationIssueIdsSubquery(companyId, participantAgentId, usePgInputIsValid),
         baseConditions,
         canonicalLogFilter,
         usePgInputIsValid,
@@ -848,6 +597,7 @@ export async function selectAgentParticipationCandidates(
       const extraRows = await queryAdaptiveRecentExtraRows(db, {
         companyId,
         participantAgentId,
+        agentIdsSubquery: agentParticipationIssueIdsSubquery(companyId, participantAgentId, usePgInputIsValid),
         baseConditions,
         canonicalLogFilter,
         usePgInputIsValid,
