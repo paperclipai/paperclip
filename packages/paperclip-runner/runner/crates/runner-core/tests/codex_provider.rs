@@ -6615,12 +6615,15 @@ fn durable_stop_does_not_wait_for_a_repeated_interrupt_acknowledgement() {
         .expect("stop must preserve provider usage");
     assert_eq!(usage.payload["cumulative"]["inputTokens"], 12);
     assert_eq!(usage.payload["cumulative"]["outputTokens"], 3);
+    // The interrupt that this stop caused is not retained as the turn's outcome:
+    // suspension stays transparent so the successor run.attach resumes the same
+    // turn (runnerd-restart-continuation.test.ts). Usage is still preserved.
     assert_eq!(
         events
             .iter()
             .filter(|event| event.event_type == "turn.interrupted")
             .count(),
-        1
+        0
     );
     assert!(events
         .iter()

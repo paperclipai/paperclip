@@ -4477,6 +4477,15 @@ impl CodexCommandExecutor {
             .expect("Codex state remains available after provider termination");
         let state = &mut next_state;
         for (method, params) in receipts {
+            // The interrupt this stop sent is not the turn's outcome. Suspension
+            // stays transparent: the successor run.attach resumes the same turn
+            // (runnerd-restart-continuation.test.ts), so only accounting and a
+            // provider-reported completion or failure are retained here.
+            if normalized_codex_terminal_event_type(&method, &params)
+                == Some("turn.interrupted")
+            {
+                continue;
+            }
             let events = normalize_provider_notification(state, &method, &params)?;
             state.extend_terminal_events(events)?;
         }
