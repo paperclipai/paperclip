@@ -43,16 +43,18 @@ function isExecutable(p) {
 function executableOnPath(name) {
   return originalPath.map(directory => path.join(directory, name)).find(isExecutable);
 }
+const gitProgram = 'git';
+const isGit = program === gitProgram;
 const pathExecutable = executableOnPath(program);
-if (!['git', 'gh'].includes(program) || !pathExecutable) {
+if ((!isGit && program !== 'gh') || !pathExecutable) {
   process.stderr.write('Paperclip: requested GitHub command is not installed.\n');
   process.exit(127);
 }
 const cltGit = '/Library/Developer/CommandLineTools/usr/bin/git';
 const useCltGit = process.platform === 'darwin' && process.env.PAPERCLIP_RUNNER_MACOS_CLT_GIT === '1'
-  && (program === 'git' ? pathExecutable : executableOnPath('git')) === '/usr/bin/git'
+  && (isGit ? pathExecutable : executableOnPath(gitProgram)) === '/usr/bin/git'
   && isExecutable(cltGit);
-const executable = useCltGit && program === 'git' ? cltGit : pathExecutable;
+const executable = useCltGit && isGit ? cltGit : pathExecutable;
 const localGitCommands = new Set(['init', 'status', 'add', 'config', 'rev-parse', 'log', 'diff', 'diff-files', 'write-tree', 'show', 'branch', 'checkout', 'switch', 'restore', 'reset', 'rm', 'mv', 'worktree', 'grep', 'blame', 'describe', 'ls-files', 'ls-tree', 'cat-file', 'rev-list', 'merge-base', 'show-ref', 'for-each-ref', 'symbolic-ref', 'check-ignore', 'version', 'help']);
 const gitValueOptions = ['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix', '--attr-source'];
 const gitFlagOptions = ['-p', '-P', '--paginate', '--no-pager', '--bare', '--no-replace-objects', '--no-lazy-fetch', '--no-optional-locks', '--no-advice', '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs'];
@@ -301,7 +303,7 @@ ${options.brokerFile ? String.raw`
   // Its Git children use the real binary, so steering cannot split a gh operation.
   const childPath = [...originalPath];
   if (useCltGit) {
-    const shimIndex = childPath.findIndex(directory => path.join(directory, 'git') === '/usr/bin/git');
+    const shimIndex = childPath.findIndex(directory => path.join(directory, gitProgram) === '/usr/bin/git');
     childPath.splice(shimIndex, 0, path.dirname(cltGit));
   }
   env.PATH = childPath.join(path.delimiter);
