@@ -167,7 +167,7 @@ function SelectOption({
       aria-disabled={disabled ? "true" : undefined}
       tabIndex={disabled ? -1 : 0}
       className={cn(
-        "tc-question-option flex w-full cursor-pointer items-start gap-2 rounded-md px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-disabled:cursor-not-allowed aria-disabled:opacity-60",
+        "tc-question-option flex w-full cursor-pointer items-start gap-2 rounded-md px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring aria-disabled:cursor-not-allowed aria-disabled:opacity-60",
         selected
           ? uiStyle("bg-foreground/5", "bg-selected")
           : recommended
