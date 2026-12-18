@@ -217,8 +217,15 @@ import { getExecutionBlocker } from "../execution-blocker.js";
 import { readWorkspaceProviderFailure, WORKSPACE_RUNTIME_UNAVAILABLE_CODE, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
-import { rehomeStrandedLegacyWorkspaceTasks } from "./legacy-workspace-rehome.js";
-import { continueTasksAfterWorkspaceWriterReleased } from "./released-writer-escalation.js";
+import {
+  deliverPendingRecoveryWakesForKinds,
+  REHOME_RECOVERY_WAKE,
+  rehomeStrandedLegacyWorkspaceTasks,
+} from "./legacy-workspace-rehome.js";
+import {
+  continueTasksAfterWorkspaceWriterReleased,
+  RELEASED_WRITER_RECOVERY_WAKE,
+} from "./released-writer-escalation.js";
 import {
   collectDispositionRepairSourceState,
   readActiveRecoveryReadinessBatch,
@@ -3804,13 +3811,36 @@ export function recoveryService(
     // A blocked subtask that an older release bound to a relative's held
     // workspace moves to its own workspace and continues (its board escalation
     // is an active recovery action, so this company-scoped sweep reaches it).
-    const rehome = await rehomeStrandedLegacyWorkspaceTasks(db, deps.enqueueWakeup, { companyId: opts?.companyId })
+    const rehome = await rehomeStrandedLegacyWorkspaceTasks(db, deps.enqueueWakeup, {
+      companyId: opts?.companyId,
+      skipPendingWakes: true,
+    })
       .catch(error => { logger.warn({ err: error }, "Legacy shared-workspace rehome deferred to the next sweep"); return null; });
     // A task whose runs failed setup only because an earlier run held its own
     // workspace continues once that hold settles (its board escalation is an
     // active recovery action, so this company-scoped sweep reaches it).
-    const releasedWriter = await continueTasksAfterWorkspaceWriterReleased(db, deps.enqueueWakeup, { companyId: opts?.companyId })
-      .catch(error => { logger.warn({ err: error }, "Released-writer continuation deferred to the next sweep"); return null; });
+    // Both passes share the identical `active/escalated` `setup_failed` candidate
+    // predicate, so skip the second scan when the first found zero candidates.
+    const releasedWriter = rehome && rehome.candidateCount === 0
+      ? { continued: [], nextWakeRetryAt: null }
+      : await continueTasksAfterWorkspaceWriterReleased(db, deps.enqueueWakeup, {
+          companyId: opts?.companyId,
+          skipPendingWakes: true,
+        })
+          .catch(error => { logger.warn({ err: error }, "Released-writer continuation deferred to the next sweep"); return null; });
+    // Deliver any pending recovery wakes across both keys in a single scan of
+    // resolved `issue_recovery_actions` instead of four separate scans.
+    const pendingWakeRetryAt = deps.enqueueWakeup
+      ? await deliverPendingRecoveryWakesForKinds(
+          db,
+          deps.enqueueWakeup,
+          { companyId: opts?.companyId },
+          [REHOME_RECOVERY_WAKE, RELEASED_WRITER_RECOVERY_WAKE],
+        ).catch(error => {
+          logger.warn({ err: error }, "Pending recovery wake delivery deferred to the next sweep");
+          return null;
+        })
+      : null;
     const rows = await db
       .select({
         action: issueRecoveryActions,
@@ -3997,7 +4027,7 @@ export function recoveryService(
     const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup, { companyId: opts?.companyId });
     // A failed delivery is reported so the recovery worker retries this pass.
     // The earliest owed wake of a moved legacy subtask is a deadline of this pass too.
-    const retryAts = [stalls.retryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt].filter((at): at is number => typeof at === "number");
+    const retryAts = [stalls.retryAt, pendingWakeRetryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt].filter((at): at is number => typeof at === "number");
     return { ...result, blockerStallWakes: stalls.woken, blockerStallWakeFailures: stalls.failed,
       blockerStallRetryAt: retryAts.length ? Math.min(...retryAts) : null };
   }
