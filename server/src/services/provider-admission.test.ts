@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, ne } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agentWakeupRequests,
@@ -265,6 +265,65 @@ const support = await getEmbeddedPostgresTestSupport();
       expect((await providerAdmissionService(db).admitRun(third, now)).outcome).toBe(
         "reserved",
       );
+    });
+
+    /** covers: AC-3 (spec: SOL-23440 design-note §2/§5) */
+    it("AC-3: rolls back pacing after a failed claim and idles while run slots are full", async () => {
+      const { companyId, agentId, lane, now } = await seedLane({
+        providerUsedBasisPoints: 8_800,
+      });
+      await db
+        .update(providerAdmissionLanes)
+        .set({ enabled: false })
+        .where(ne(providerAdmissionLanes.id, lane.id));
+      const service = providerAdmissionService(db);
+      const provisional = await createRun(companyId, agentId);
+      expect(await service.admitRun(provisional, now)).toEqual({ outcome: "reserved" });
+      expect(
+        await db
+          .select({ nextAdmissibleAt: providerAdmissionLanes.nextAdmissibleAt })
+          .from(providerAdmissionLanes)
+          .where(eq(providerAdmissionLanes.id, lane.id)),
+      ).toEqual([{ nextAdmissibleAt: expect.any(Date) }]);
+
+      await service.releaseRun(provisional.id, now);
+      expect(
+        await db
+          .select({
+            status: providerAdmissionReservations.status,
+          })
+          .from(providerAdmissionReservations)
+          .where(eq(providerAdmissionReservations.runId, provisional.id)),
+      ).toEqual([{ status: "released" }]);
+      expect(
+        await db
+          .select({ nextAdmissibleAt: providerAdmissionLanes.nextAdmissibleAt })
+          .from(providerAdmissionLanes)
+          .where(eq(providerAdmissionLanes.id, lane.id)),
+      ).toEqual([{ nextAdmissibleAt: null }]);
+
+      const running = await createRun(companyId, agentId);
+      await db
+        .update(heartbeatRuns)
+        .set({ status: "running" })
+        .where(eq(heartbeatRuns.id, running.id));
+      await db
+        .update(agents)
+        .set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } })
+        .where(eq(agents.id, agentId));
+      const queued = await createRun(companyId, agentId);
+      await db
+        .update(providerAdmissionLanes)
+        .set({ nextAdmissibleAt: new Date(now.getTime() - 1_000) })
+        .where(eq(providerAdmissionLanes.id, lane.id));
+      expect(await service.nextQueuedAdmissionAt()).toBeNull();
+
+      await db
+        .update(heartbeatRuns)
+        .set({ status: "succeeded", finishedAt: now })
+        .where(eq(heartbeatRuns.id, running.id));
+      expect(await service.nextQueuedAdmissionAt()).toBeLessThanOrEqual(now.getTime());
+      expect(queued.status).toBe("queued");
     });
 
     /** covers: AC-5 (spec: SOL-23440 design-note §1/§5) */

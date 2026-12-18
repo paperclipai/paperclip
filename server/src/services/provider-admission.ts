@@ -8,6 +8,7 @@ import {
   providerAdmissionLanes,
   providerAdmissionReservations,
 } from "@paperclipai/db";
+import { maxConcurrentRunsSql } from "./heartbeat/timer-policy.js";
 
 const BASIS_POINTS_TOTAL = 10_000;
 
@@ -325,15 +326,42 @@ export function providerAdmissionService(db: Db) {
   }
 
   async function releaseRun(runId: string, now = new Date()) {
-    await db
-      .update(providerAdmissionReservations)
-      .set({ status: "released", releasedAt: now, updatedAt: now })
-      .where(
-        and(
-          eq(providerAdmissionReservations.runId, runId),
-          eq(providerAdmissionReservations.status, "reserved"),
-        ),
-      );
+    await db.transaction(async (transaction) => {
+      const tx = transaction as unknown as Db;
+      const reservation = await tx
+        .select()
+        .from(providerAdmissionReservations)
+        .where(
+          and(
+            eq(providerAdmissionReservations.runId, runId),
+            eq(providerAdmissionReservations.status, "reserved"),
+          ),
+        )
+        .for("update")
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (!reservation) return;
+      const lane = await tx
+        .select({ windowId: providerAdmissionLanes.windowId })
+        .from(providerAdmissionLanes)
+        .where(eq(providerAdmissionLanes.id, reservation.laneId))
+        .for("update")
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      await tx
+        .update(providerAdmissionReservations)
+        .set({ status: "released", releasedAt: now, updatedAt: now })
+        .where(eq(providerAdmissionReservations.id, reservation.id));
+      if (lane?.windowId === reservation.windowId) {
+        // Admission advances pacing before the queue claim. If that claim is
+        // rejected, release both pieces of provisional state so another run
+        // can use the lane. A changed provider window owns its own deadline.
+        await tx
+          .update(providerAdmissionLanes)
+          .set({ nextAdmissibleAt: null, updatedAt: now })
+          .where(eq(providerAdmissionLanes.id, reservation.laneId));
+      }
+    });
   }
 
   async function completeRun(runId: string, now = new Date()) {
@@ -411,6 +439,12 @@ export function providerAdmissionService(db: Db) {
       .selectDistinct({
         adapterType: agents.adapterType,
         bindingLaneId: providerAdmissionBindings.laneId,
+        runningCount: sql<number>`(
+          select count(*)::int from ${heartbeatRuns} running
+          where running.agent_id = ${agents.id}
+            and running.status = 'running'
+        )`,
+        maxConcurrentRuns: maxConcurrentRunsSql(),
       })
       .from(heartbeatRuns)
       .innerJoin(agents, eq(agents.id, heartbeatRuns.agentId))
@@ -422,7 +456,9 @@ export function providerAdmissionService(db: Db) {
     for (const lane of lanes) {
       if (
         queuedAgents.some(
-          (agent) => lane.id === agent.bindingLaneId || matchesSelector(lane, agent),
+          (agent) =>
+            Number(agent.runningCount) < Number(agent.maxConcurrentRuns) &&
+            (lane.id === agent.bindingLaneId || matchesSelector(lane, agent)),
         )
       ) return lane.nextAdmissibleAt!.getTime();
     }
