@@ -277,6 +277,7 @@ const support = await getEmbeddedPostgresTestSupport();
           providerUsedBasisPoints: null,
           observedAt: null,
           resetAt: null,
+          nextAdmissibleAt: new Date(now.getTime() - 1_000),
         })
         .where(eq(providerAdmissionLanes.id, lane.id));
       const [wake] = await db
@@ -302,6 +303,12 @@ const support = await getEmbeddedPostgresTestSupport();
         outcome: "deferred",
         reason: "provider_window_missing",
       });
+      expect(
+        await db
+          .select({ nextAdmissibleAt: providerAdmissionLanes.nextAdmissibleAt })
+          .from(providerAdmissionLanes)
+          .where(eq(providerAdmissionLanes.id, lane.id)),
+      ).toEqual([{ nextAdmissibleAt: null }]);
     });
 
     /** covers: AC-7 (spec: SOL-23440 design-note §1/§5) */

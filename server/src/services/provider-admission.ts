@@ -110,6 +110,18 @@ export function providerAdmissionService(db: Db) {
       );
   }
 
+  async function clearLaneDeadline(
+    tx: Db,
+    lane: typeof providerAdmissionLanes.$inferSelect,
+    now: Date,
+  ) {
+    if (!lane.nextAdmissibleAt) return;
+    await tx
+      .update(providerAdmissionLanes)
+      .set({ nextAdmissibleAt: null, updatedAt: now })
+      .where(eq(providerAdmissionLanes.id, lane.id));
+  }
+
   async function admitRun(run: typeof heartbeatRuns.$inferSelect, now = new Date()): Promise<ProviderAdmissionDecision> {
     return db.transaction(async (transaction) => {
       const tx = transaction as unknown as Db;
@@ -208,6 +220,7 @@ export function providerAdmissionService(db: Db) {
         snapshotMaxAgeSeconds: lane.snapshotMaxAgeSeconds,
       });
       if (windowError) {
+        await clearLaneDeadline(tx, lane, now);
         return { outcome: "deferred" as const, reason: windowError, retryAt: null, laneKey: lane.laneKey };
       }
 
@@ -249,6 +262,7 @@ export function providerAdmissionService(db: Db) {
           inFlightBasisPoints,
       );
       if (usableBeforeReservation < lane.reservationBasisPoints) {
+        await clearLaneDeadline(tx, lane, now);
         return { outcome: "deferred" as const, reason: "provider_reserve_reached", retryAt: null, laneKey: lane.laneKey };
       }
       if (lane.nextAdmissibleAt && lane.nextAdmissibleAt.getTime() > now.getTime()) {
@@ -267,6 +281,7 @@ export function providerAdmissionService(db: Db) {
         reservationBasisPoints: lane.reservationBasisPoints,
       });
       if (paceIntervalMs === null) {
+        await clearLaneDeadline(tx, lane, now);
         return { outcome: "deferred" as const, reason: "provider_pacing_unavailable", retryAt: null, laneKey: lane.laneKey };
       }
       await tx

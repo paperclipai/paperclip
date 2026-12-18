@@ -160,15 +160,23 @@ export function providerAdmissionRoutes(db: Db) {
         throw notFound("One or more provider-admission agents were not found");
       }
 
-      const updated = await db.transaction(async (transaction) => {
+      const updateResult = await db.transaction(async (transaction) => {
         const tx = transaction as unknown as Db;
+        // Materialize the unique lane before taking its row lock. Concurrent
+        // first-time publishers then serialize here instead of both validating
+        // against a missing row before one overwrites the other.
+        await tx
+          .insert(providerAdmissionLanes)
+          .values({ laneKey })
+          .onConflictDoNothing({ target: providerAdmissionLanes.laneKey });
         const existing = await tx
           .select()
           .from(providerAdmissionLanes)
           .where(eq(providerAdmissionLanes.laneKey, laneKey))
           .for("update")
           .limit(1)
-          .then((rows) => rows[0] ?? null);
+          .then((rows) => rows[0]);
+        if (!existing) throw conflict("Provider-admission lane could not be locked");
         if (
           existing?.observedAt &&
           input.window &&
@@ -181,10 +189,15 @@ export function providerAdmissionRoutes(db: Db) {
           input.window.providerUsedBasisPoints < existing.providerUsedBasisPoints
         ) throw conflict("Provider usage cannot move backwards inside one window");
 
+        const previousAgents = await tx
+          .select({ id: agents.id, companyId: agents.companyId })
+          .from(providerAdmissionBindings)
+          .innerJoin(agents, eq(agents.id, providerAdmissionBindings.agentId))
+          .where(eq(providerAdmissionBindings.laneId, existing.id));
+
         const lane = await tx
-          .insert(providerAdmissionLanes)
-          .values({
-            laneKey,
+          .update(providerAdmissionLanes)
+          .set({
             selectorJson: input.selector,
             enabled: input.enabled,
             reserveBasisPoints: input.reserveBasisPoints,
@@ -202,27 +215,10 @@ export function providerAdmissionRoutes(db: Db) {
                 : null,
             updatedAt: now,
           })
-          .onConflictDoUpdate({
-            target: providerAdmissionLanes.laneKey,
-            set: {
-              enabled: input.enabled,
-              selectorJson: input.selector,
-              reserveBasisPoints: input.reserveBasisPoints,
-              reservationBasisPoints: input.reservationBasisPoints,
-              snapshotMaxAgeSeconds: input.snapshotMaxAgeSeconds,
-              windowId: input.window?.id ?? null,
-              providerUsedBasisPoints: input.window?.providerUsedBasisPoints ?? null,
-              observedAt: input.window?.observedAt ?? null,
-              resetAt: input.window?.resetAt ?? null,
-              nextAdmissibleAt:
-                existing?.windowId && existing.windowId === input.window?.id
-                  ? existing.nextAdmissibleAt
-                  : null,
-              updatedAt: now,
-            },
-          })
+          .where(eq(providerAdmissionLanes.id, existing.id))
           .returning()
           .then((rows) => rows[0]);
+        if (!lane) throw conflict("Provider-admission lane update failed");
 
         await tx
           .delete(providerAdmissionBindings)
@@ -236,18 +232,41 @@ export function providerAdmissionRoutes(db: Db) {
               set: { laneId: lane.id, updatedAt: now },
             });
         }
-        return lane;
+        return {
+          lane,
+          previousAgents,
+          previousSelectorAdapterType: existing.selectorJson?.adapterType ?? null,
+        };
       });
 
+      const selectorAdapterTypes = [
+        input.selector?.adapterType,
+        updateResult.previousSelectorAdapterType,
+      ].filter((value): value is string => Boolean(value));
+      const selectorAgents = selectorAdapterTypes.length
+        ? await db
+            .select({ id: agents.id, companyId: agents.companyId })
+            .from(agents)
+            .where(inArray(agents.adapterType, selectorAdapterTypes))
+        : [];
+      const affectedAgents = new Map(
+        [
+          ...updateResult.previousAgents,
+          ...requestedAgents,
+          ...selectorAgents,
+        ].map((agent) => [agent.id, agent]),
+      );
       const actor = getActorInfo(req);
-      for (const companyId of new Set(requestedAgents.map((agent) => agent.companyId))) {
+      for (const companyId of new Set(
+        [...affectedAgents.values()].map((agent) => agent.companyId),
+      )) {
         await logActivity(db, {
           companyId,
           actorType: actor.actorType,
           actorId: actor.actorId,
           action: "provider_admission.lane_updated",
           entityType: "provider_admission_lane",
-          entityId: updated.id,
+          entityId: updateResult.lane.id,
           details: {
             laneKey,
             enabled: input.enabled,
@@ -265,10 +284,10 @@ export function providerAdmissionRoutes(db: Db) {
       }
       const dueAgents = await providerAdmission.listDueAgentIds(now);
       await heartbeat.dispatchQueuedRunsForAgents([
-        ...input.agentIds,
+        ...affectedAgents.keys(),
         ...dueAgents.map((agent) => agent.agentId),
       ]);
-      res.json(providerAdmissionLaneResponse(updated, input.agentIds));
+      res.json(providerAdmissionLaneResponse(updateResult.lane, input.agentIds));
     },
   );
 
