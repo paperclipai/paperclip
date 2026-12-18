@@ -1160,10 +1160,6 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       measureRunTransaction(db, "runtime_selection", async (tx) => {
         ownershipHeld = false;
         const lockedRun = await measureRunPhase("runtime_selection.row_lock", async () => {
-          // Acquire the parent issue key-share lock before locking the run row so
-          // heartbeat_runs's scope-kind trigger and nativeRunFinalizations's FK check
-          // keep the canonical issue -> run lock order (matching withIssueAdmission,
-          // withIssueThenRunLocks, and addComment).
           await tx
             .select({ id: issues.id })
             .from(issues)

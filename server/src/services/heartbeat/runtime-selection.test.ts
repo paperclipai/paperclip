@@ -1522,7 +1522,6 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
       await writer;
       expect(writerBlockedSelection).toBe(true);
       expect(selected.selected).toBe(true);
-      // Canonical issue -> run lock order prevents the ABBA cycle on the first attempt.
       expect(selectionTxCalls).toBe(1);
       expect(await read(f.run.id)).toMatchObject({ runtimeMode: "native", nativeIssueId: f.issue.id });
       expect(await coordinators(f.run.id)).toHaveLength(1);
@@ -1538,8 +1537,6 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     let selectionTxCalls = 0;
     const origTx = db.transaction.bind(db);
     const txSpy = vi.spyOn(db, "transaction").mockImplementation(((...args: Parameters<typeof db.transaction>) => {
-      // ensureNativeCompletionContract runs before runtime_selection and uses one transaction;
-      // count only transactions starting after native execution is ready (after completionContract).
       selectionTxCalls += 1;
       return origTx(...args);
     }) as typeof db.transaction);
@@ -1564,7 +1561,6 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     try {
       const selected = await selectHeartbeatRuntime(db, f.input);
       expect(selected.selected).toBe(true);
-      // 1 transaction for ensureNativeCompletionContract + 2 attempts for runtime_selection
       expect(selectionTxCalls).toBe(3);
       expect(f.input.stopControllerLease).toHaveBeenCalledOnce();
       expect(await read(f.run.id)).toMatchObject({
