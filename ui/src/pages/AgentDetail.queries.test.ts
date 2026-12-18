@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
-import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, type HeartbeatRun } from "@paperclipai/shared";
+import type { HeartbeatRun } from "@paperclipai/shared";
 import { queryKeys } from "../lib/queryKeys";
 import { readSourceResolvedWatchdogFold } from "../lib/source-resolved-watchdog-fold";
 import { agentDetailHeaderAiAccountsQueryOptions, runMetrics } from "./AgentDetail";
 import { formatWindowCount } from "./agent-detail/overview-counts";
 import {
+  AGENT_DETAIL_HEARTBEATS_LIMIT,
   OVERVIEW_ACTIVITY_LIMIT,
   OVERVIEW_RECENT_TASKS_LIMIT,
   agentDetailHeartbeatsQueryOptions,
@@ -107,9 +108,10 @@ describe("AgentDetail overview query bounds", () => {
     expect(listHeartbeats).toHaveBeenCalledWith(
       "company-1",
       "agent-1",
-      HEARTBEAT_RUN_LIST_DEFAULT_LIMIT,
+      AGENT_DETAIL_HEARTBEATS_LIMIT,
       { summary: true },
     );
+    expect(AGENT_DETAIL_HEARTBEATS_LIMIT).toBe(50);
     expect(getRunDetail).toHaveBeenCalledTimes(1);
     expect(getRunDetail).toHaveBeenCalledWith("run-1");
     expect(hydratedRun.logRef).toBe("log-1");

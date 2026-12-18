@@ -1,6 +1,11 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { isUuidLike, type Agent, type AgentDetail } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
+import {
+  captureQuerySessionOwner,
+  isQueryOwnerCurrent,
+  queryOwnerScopeKey,
+} from "./in-flight-query";
 import { queryKeys } from "./queryKeys";
 
 export const AGENT_DETAIL_STALE_TIME_MS = 30_000;
@@ -218,8 +223,26 @@ function registerAgentSlugAlias(
   });
 }
 
-function inFlightKey(agentRef: string, companyId?: string | null) {
-  return `${companyId ?? ""}:${agentRef}`;
+function inFlightKey(agentRef: string, companyId?: string | null, scope = "") {
+  return `${scope}:${companyId ?? ""}:${agentRef}`;
+}
+
+function collectRosterAliasRefs(
+  queryClient: QueryClient,
+  agentRef: string,
+  companyId: string | null | undefined,
+  refs: Set<string>,
+) {
+  if (!companyId) return;
+  const roster = queryClient.getQueryData<Agent[]>(queryKeys.agents.list(companyId));
+  if (!Array.isArray(roster)) return;
+  for (const item of roster) {
+    if (item.companyId !== companyId) continue;
+    if (item.id === agentRef || item.urlKey === agentRef) {
+      if (item.id) refs.add(item.id);
+      if (item.urlKey) refs.add(item.urlKey);
+    }
+  }
 }
 
 export function getInFlightAgentDetailFetch(
@@ -229,11 +252,12 @@ export function getInFlightAgentDetailFetch(
 ): Promise<AgentDetail> | undefined {
   const map = inFlightAgentDetailFetches.get(queryClient);
   if (!map) return undefined;
+  const scope = queryOwnerScopeKey(queryClient);
   const candidates = [
-    inFlightKey(agent.id, agent.companyId),
-    ...(agent.urlKey ? [inFlightKey(agent.urlKey, agent.companyId)] : []),
-    inFlightKey(agent.id, null),
-    ...(agent.urlKey ? [inFlightKey(agent.urlKey, null)] : []),
+    inFlightKey(agent.id, agent.companyId, scope),
+    ...(agent.urlKey ? [inFlightKey(agent.urlKey, agent.companyId, scope)] : []),
+    inFlightKey(agent.id, null, scope),
+    ...(agent.urlKey ? [inFlightKey(agent.urlKey, null, scope)] : []),
   ];
   for (const key of candidates) {
     if (key === options?.excludeKey) continue;
@@ -282,6 +306,7 @@ function findAlternateInFlightAgentDetailFetch(
 ): Promise<AgentDetail> | undefined {
   const map = inFlightAgentDetailFetches.get(queryClient);
   if (!map || map.size === 0) return undefined;
+  const scope = queryOwnerScopeKey(queryClient);
 
   const scopedCached = companyId
     ? queryClient.getQueryData<AgentDetail>(agentDetailQueryKey(agentRef, companyId))
@@ -297,6 +322,7 @@ function findAlternateInFlightAgentDetailFetch(
 
   const refs = new Set<string>([agentRef]);
   if (urlKey) refs.add(urlKey);
+  collectRosterAliasRefs(queryClient, agentRef, companyId, refs);
   const aliasMap = agentSlugAliases.get(queryClient);
   if (aliasMap) {
     const byId = aliasMap.get(agentRef);
@@ -314,18 +340,19 @@ function findAlternateInFlightAgentDetailFetch(
   for (const ref of refs) {
     if (companyId) {
       const candidateKeys = isUuidLike(ref)
-        ? [inFlightKey(ref, companyId), inFlightKey(ref, null)]
-        : [inFlightKey(ref, companyId)];
+        ? [inFlightKey(ref, companyId, scope), inFlightKey(ref, null, scope)]
+        : [inFlightKey(ref, companyId, scope)];
       for (const candidateKey of candidateKeys) {
         if (candidateKey === excludeKey) continue;
         const pending = map.get(candidateKey);
         if (pending) return pending;
       }
     } else {
+      const prefix = `${scope}:`;
       const suffix = `:${ref}`;
       for (const [candidateKey, pending] of map.entries()) {
         if (candidateKey === excludeKey) continue;
-        if (candidateKey.endsWith(suffix)) return pending;
+        if (candidateKey.startsWith(prefix) && candidateKey.endsWith(suffix)) return pending;
       }
     }
   }
@@ -337,30 +364,44 @@ function findSameGenerationLifecycleFetch(
   agentRef: string,
   companyId: string | null | undefined,
   generation: number,
+  urlKey?: string | null,
 ): Promise<AgentDetail> | undefined {
   const lifecycleMap = inFlightLifecycleFetches.get(queryClient);
   if (!lifecycleMap || lifecycleMap.size === 0) return undefined;
-  const directCandidates = companyId
-    ? [inFlightKey(agentRef, companyId), inFlightKey(agentRef, null)]
-    : [inFlightKey(agentRef, null)];
-  for (const candidateKey of directCandidates) {
-    const pending = lifecycleMap.get(candidateKey);
-    if (pending && pending.generation === generation) {
-      return pending.promise;
+  const scope = queryOwnerScopeKey(queryClient);
+  const refs = new Set<string>([agentRef]);
+  if (urlKey) refs.add(urlKey);
+  collectRosterAliasRefs(queryClient, agentRef, companyId, refs);
+  const aliasMap = agentSlugAliases.get(queryClient);
+  if (aliasMap) {
+    const byId = aliasMap.get(agentRef);
+    if (byId && (!companyId || !byId.companyId || byId.companyId === companyId)) {
+      for (const slug of byId.slugs) refs.add(slug);
+    }
+    for (const [knownId, entry] of aliasMap.entries()) {
+      if (!entry.slugs.has(agentRef)) continue;
+      if (companyId && entry.companyId && entry.companyId !== companyId) continue;
+      refs.add(knownId);
+      for (const slug of entry.slugs) refs.add(slug);
     }
   }
-  const aliasMap = agentSlugAliases.get(queryClient);
-  if (!aliasMap) return undefined;
-  for (const [knownId, entry] of aliasMap.entries()) {
-    if (!entry.slugs.has(agentRef)) continue;
-    if (companyId && entry.companyId && entry.companyId !== companyId) continue;
+  for (const ref of refs) {
     const candidates = companyId
-      ? [inFlightKey(knownId, companyId), inFlightKey(knownId, null)]
-      : [inFlightKey(knownId, entry.companyId), inFlightKey(knownId, null)];
+      ? [inFlightKey(ref, companyId, scope), inFlightKey(ref, null, scope)]
+      : [inFlightKey(ref, null, scope)];
     for (const candidateKey of candidates) {
       const pending = lifecycleMap.get(candidateKey);
       if (pending && pending.generation === generation) {
         return pending.promise;
+      }
+    }
+    if (!companyId) {
+      const prefix = `${scope}:`;
+      const suffix = `:${ref}`;
+      for (const [candidateKey, pending] of lifecycleMap.entries()) {
+        if (candidateKey.startsWith(prefix) && candidateKey.endsWith(suffix) && pending.generation === generation) {
+          return pending.promise;
+        }
       }
     }
   }
@@ -373,8 +414,10 @@ export function fetchAgentDetailWithAliases(
   companyId?: string | null,
   options?: FetchAgentDetailOptions,
 ): Promise<AgentDetail> {
+  const owner = captureQuerySessionOwner(queryClient);
+  const scope = queryOwnerScopeKey(queryClient);
   const inFlightMap = getInFlightMap(queryClient);
-  const key = inFlightKey(agentRef, companyId);
+  const key = inFlightKey(agentRef, companyId, scope);
   const seedDetailCache = options?.seedDetailCache ?? true;
 
   const coalesced = findAlternateInFlightAgentDetailFetch(
@@ -390,11 +433,21 @@ export function fetchAgentDetailWithAliases(
   }
 
   if (!seedDetailCache) {
-    const lifecycleMap = getInFlightLifecycleMap(queryClient);
     const generation = currentUuidGen;
+    const existingLifecycle = findSameGenerationLifecycleFetch(
+      queryClient,
+      agentRef,
+      companyId,
+      generation,
+      options?.urlKey,
+    );
+    if (existingLifecycle) {
+      return existingLifecycle;
+    }
+    const lifecycleMap = getInFlightLifecycleMap(queryClient);
     let trackedLifecycle!: Promise<AgentDetail>;
     const lifecycleRequest = agentsApi.get(agentRef, companyId ?? undefined).then((data) => {
-      if (data.id && data.urlKey) {
+      if (isQueryOwnerCurrent(queryClient, owner) && data.id && data.urlKey) {
         registerAgentSlugAlias(queryClient, data.id, data.urlKey, data.companyId ?? companyId ?? null);
       }
       return data;
@@ -415,41 +468,6 @@ export function fetchAgentDetailWithAliases(
       ? pendingInvalidation
       : undefined;
   const fetchRef = matchedPending ? matchedPending.uuid : agentRef;
-  const sharedLifecyclePromise = matchedPending
-    ? findSameGenerationLifecycleFetch(queryClient, matchedPending.uuid, companyId, matchedPending.generation)
-    : undefined;
-
-  let tracked!: Promise<AgentDetail>;
-  const baseRequest = sharedLifecyclePromise ?? agentsApi.get(fetchRef, companyId ?? undefined);
-  const request = baseRequest.then((data) => {
-    const isLatest = inFlightMap.get(key) === tracked;
-    if (data.id && data.urlKey) {
-      registerAgentSlugAlias(queryClient, data.id, data.urlKey, data.companyId ?? companyId ?? null);
-    }
-    if (!isLatest) {
-      return data;
-    }
-    const companyKey = companyId ?? data.companyId ?? null;
-    const requestedCompanyKey = companyId ?? null;
-    const seedCompanyKeys = companyKey !== null ? [companyKey, null] : [null];
-    const seedRefs = [data.id, data.urlKey].filter((ref): ref is string => Boolean(ref));
-    for (const ref of seedRefs) {
-      for (const cKey of seedCompanyKeys) {
-        if (ref === agentRef && cKey === requestedCompanyKey) continue;
-        queryClient.setQueryData(agentDetailQueryKey(ref, cKey), data);
-      }
-    }
-    if (data.id) {
-      queryClient.setQueryData(agentLifecycleQueryKey(data.id, data.companyId), data);
-    }
-    return data;
-  });
-
-  tracked = request.finally(() => {
-    if (inFlightMap.get(key) === tracked) {
-      inFlightMap.delete(key);
-    }
-  });
   let detailGen = matchedPending?.generation ?? getUuidInvalidationGen(queryClient, agentRef);
   if (detailGen === 0) {
     const aliasMap = agentSlugAliases.get(queryClient);
@@ -461,6 +479,49 @@ export function fetchAgentDetailWithAliases(
       }
     }
   }
+  const sharedLifecyclePromise = findSameGenerationLifecycleFetch(
+    queryClient,
+    fetchRef,
+    companyId,
+    detailGen,
+    options?.urlKey,
+  );
+
+  let tracked!: Promise<AgentDetail>;
+  const baseRequest = sharedLifecyclePromise ?? agentsApi.get(fetchRef, companyId ?? undefined);
+  const request = baseRequest.then((data) => {
+    const isLatest = inFlightMap.get(key) === tracked;
+    if (!isQueryOwnerCurrent(queryClient, owner)) {
+      return data;
+    }
+    if (data.id && data.urlKey) {
+      registerAgentSlugAlias(queryClient, data.id, data.urlKey, data.companyId ?? companyId ?? null);
+    }
+    if (!isLatest) {
+      return data;
+    }
+    const updatedAt = Date.now();
+    const companyKey = companyId ?? data.companyId ?? null;
+    const requestedCompanyKey = companyId ?? null;
+    const seedCompanyKeys = companyKey !== null ? [companyKey, null] : [null];
+    const seedRefs = [data.id, data.urlKey].filter((ref): ref is string => Boolean(ref));
+    for (const ref of seedRefs) {
+      for (const cKey of seedCompanyKeys) {
+        if (ref === agentRef && cKey === requestedCompanyKey) continue;
+        queryClient.setQueryData(agentDetailQueryKey(ref, cKey), data, { updatedAt });
+      }
+    }
+    if (data.id) {
+      queryClient.setQueryData(agentLifecycleQueryKey(data.id, data.companyId), data, { updatedAt });
+    }
+    return data;
+  });
+
+  tracked = request.finally(() => {
+    if (inFlightMap.get(key) === tracked) {
+      inFlightMap.delete(key);
+    }
+  });
   inFlightDetailGen.set(tracked, detailGen);
   inFlightMap.set(key, tracked);
   return tracked;

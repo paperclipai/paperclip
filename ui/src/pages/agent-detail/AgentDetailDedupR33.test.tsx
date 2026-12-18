@@ -6,9 +6,11 @@ import { focusManager, QueryClient, QueryClientProvider, useQuery } from "@tanst
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import type { Agent } from "@paperclipai/shared";
+import { queryKeys } from "@/lib/queryKeys";
 import {
   AGENT_DETAIL_STALE_TIME_MS,
   agentDetailQueryKey,
+  agentLifecycleQueryKey,
   fetchAgentDetailWithAliases,
 } from "@/lib/agent-detail-query";
 import {
@@ -666,5 +668,83 @@ describe("Agent detail R33 deduplication and lifecycle polling", () => {
 
     expect(container.querySelector("[data-name]")?.getAttribute("data-name")).toBe("Codie Fresh");
     expect(container.querySelector("[data-version]")?.getAttribute("data-version")).toBe("3");
+  });
+
+  it("coalesces concurrent slug and UUID fetches via cached company roster and seeds both alias keys with true updatedAt", async () => {
+    const agent = makeAgent();
+    let resolveAgent!: (value: Agent) => void;
+    mockAgentsApi.get.mockImplementation(
+      () => new Promise<Agent>((resolve) => { resolveAgent = resolve; }),
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(queryKeys.agents.list(COMPANY_ID), [agent]);
+
+    const slugPromise = fetchAgentDetailWithAliases(queryClient, agent.urlKey, COMPANY_ID);
+    const uuidPromise = fetchAgentDetailWithAliases(queryClient, agent.id, COMPANY_ID);
+    const lifecycleA = fetchAgentDetailWithAliases(queryClient, agent.id, COMPANY_ID, {
+      seedDetailCache: false,
+      urlKey: agent.urlKey,
+    });
+    const lifecycleB = fetchAgentDetailWithAliases(queryClient, agent.id, COMPANY_ID, {
+      seedDetailCache: false,
+      urlKey: agent.urlKey,
+    });
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+    const beforeResolve = Date.now();
+    resolveAgent(agent);
+    const [a, b, c, d] = await Promise.all([slugPromise, uuidPromise, lifecycleA, lifecycleB]);
+    expect(a.id).toBe(AGENT_ID);
+    expect(b.id).toBe(AGENT_ID);
+    expect(c.id).toBe(AGENT_ID);
+    expect(d.id).toBe(AGENT_ID);
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+
+    const uuidState = queryClient.getQueryState(agentDetailQueryKey(agent.id, COMPANY_ID));
+    const lifecycleState = queryClient.getQueryState(agentLifecycleQueryKey(agent.id, COMPANY_ID));
+    expect(uuidState?.dataUpdatedAt).toBeGreaterThanOrEqual(beforeResolve);
+    expect(lifecycleState?.dataUpdatedAt).toBeGreaterThanOrEqual(beforeResolve);
+  });
+
+  it("coalesces concurrent lifecycle-first and detail fetches and isolates sessions", async () => {
+    const agent = makeAgent();
+    let resolveFirst!: (value: Agent) => void;
+    let resolveSecond!: (value: Agent) => void;
+    mockAgentsApi.get
+      .mockImplementationOnce(() => new Promise<Agent>((resolve) => { resolveFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise<Agent>((resolve) => { resolveSecond = resolve; }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: "user-a" } });
+    queryClient.setQueryData(queryKeys.agents.list(COMPANY_ID), [agent]);
+
+    const lcFirst = fetchAgentDetailWithAliases(queryClient, agent.id, COMPANY_ID, {
+      seedDetailCache: false,
+      urlKey: agent.urlKey,
+    });
+    const lcSecond = fetchAgentDetailWithAliases(queryClient, agent.id, COMPANY_ID, {
+      seedDetailCache: false,
+      urlKey: agent.urlKey,
+    });
+    const detailSecond = fetchAgentDetailWithAliases(queryClient, agent.urlKey, COMPANY_ID);
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: "user-b" } });
+    const otherSessionFetch = fetchAgentDetailWithAliases(queryClient, agent.urlKey, COMPANY_ID);
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
+
+    resolveFirst(agent);
+    resolveSecond({ ...agent, name: "Codie Session B" });
+    const [r1, r2, r3, r4] = await Promise.all([lcFirst, lcSecond, detailSecond, otherSessionFetch]);
+    expect(r1.id).toBe(AGENT_ID);
+    expect(r2.id).toBe(AGENT_ID);
+    expect(r3.id).toBe(AGENT_ID);
+    expect(r4.name).toBe("Codie Session B");
+    expect((queryClient.getQueryData(agentDetailQueryKey(agent.id, COMPANY_ID)) as Agent | undefined)?.name).toBe("Codie Session B");
   });
 });
