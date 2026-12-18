@@ -6238,6 +6238,61 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 /* Highlight the existing border when its artifact is open, keeping the same width. */
 .coordinator-decision-card[data-reviewing],
 .coordinator-decision-motion:has(.coordinator-decision-card[data-reviewing]) { border-color: var(--ring); }
+.coordinator-decision-card[data-keyboard-selected="true"],
+.coordinator-decision-motion:has(.coordinator-decision-card[data-keyboard-selected="true"]) {
+  border-color: var(--ring);
+  box-shadow: 0 0 0 var(--task-row-rule-width, 1px) var(--ring), var(--coordinator-card-shadow);
+}
+:where([data-ui-refresh]) .coordinator-decision-motion:has(.coordinator-decision-card[data-keyboard-selected="true"]) {
+  border-color: var(--ring);
+  box-shadow: 0 0 0 var(--task-row-rule-width, 1px) var(--ring), var(--shadow-decision);
+}
+/* Reveal keyboard shortcut badges on the selected card only while holding Cmd/Ctrl. */
+.coordinator-needs-you[data-shortcut-hints="cmd"] {
+  --decision-shortcut-primary: "⌘↵";
+}
+.coordinator-needs-you[data-shortcut-hints="cmd"][data-shortcut-platform="other"] {
+  --decision-shortcut-primary: "Ctrl↵";
+}
+.coordinator-needs-you[data-shortcut-hints="cmd"] .coordinator-decision-card[data-keyboard-selected="true"] [data-decision-actions] :is(button, a):is([data-variant="default"], [data-variant="cta"]):not(:disabled):not([aria-disabled="true"])::after {
+  content: var(--decision-shortcut-primary, "⌘↵");
+  display: inline-flex;
+  align-items: center;
+  margin-inline-start: calc(var(--spacing) * 1.5);
+  padding-inline: calc(var(--spacing) * 1.25);
+  height: calc(var(--spacing) * 4.5);
+  border-radius: var(--radius-sm);
+  border: var(--task-row-rule-width, 1px) solid color-mix(in oklab, currentColor 28%, transparent);
+  background: color-mix(in oklab, currentColor 14%, transparent);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  font-weight: var(--font-weight-medium);
+  line-height: 1;
+  letter-spacing: 0;
+}
+.coordinator-needs-you[data-shortcut-hints="cmd"] .coordinator-decision-card[data-keyboard-selected="true"] :is([data-attention-artifact-row], [data-attention-task-link])::after {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-inline-start: calc(var(--spacing) * 1);
+  padding-inline: calc(var(--spacing) * 1.25);
+  height: calc(var(--spacing) * 4.5);
+  border-radius: var(--radius-sm);
+  border: var(--task-row-rule-width, 1px) solid var(--border);
+  background: var(--muted);
+  color: var(--foreground);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  font-weight: var(--font-weight-medium);
+  line-height: 1;
+}
+.coordinator-needs-you[data-shortcut-hints="cmd"] .coordinator-decision-card[data-keyboard-selected="true"] [data-attention-artifact-row]::after {
+  content: "↵";
+}
+.coordinator-needs-you[data-shortcut-hints="cmd"] .coordinator-decision-card[data-keyboard-selected="true"] [data-attention-task-link]::after {
+  content: "O";
+}
 .coordinator-task-commitment[data-motion="arrive"] { animation: coordinator-task-arrive var(--coordinator-task-arrive-duration) var(--coordinator-task-ease) both; }
 .coordinator-task-light { display: none; position: absolute; inset: 1px; border-radius: inherit; overflow: hidden; pointer-events: none; }
 .coordinator-task-commitment[data-motion="gather"] > .coordinator-task-light { display: block; background: radial-gradient(ellipse at 25% 20%, color-mix(in oklab, var(--foreground) 8%, transparent), transparent 75%); animation: coordinator-task-gather var(--coordinator-task-light-duration) var(--coordinator-task-ease) both; }
