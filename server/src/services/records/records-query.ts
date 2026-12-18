@@ -761,6 +761,8 @@ function encodePaginationCursor(fingerprint: string, offset: number): string {
   return Buffer.from(JSON.stringify({ f: fingerprint, o: offset }), "utf8").toString("base64url");
 }
 
+const MAX_PAGINATION_OFFSET = 2_147_483_647;
+
 function decodePaginationCursor(cursor: string, expectedFingerprint: string): number {
   let parsed: { f?: unknown; o?: unknown };
   try {
@@ -774,8 +776,9 @@ function decodePaginationCursor(cursor: string, expectedFingerprint: string): nu
   if (
     parsed.f !== expectedFingerprint ||
     typeof parsed.o !== "number" ||
-    !Number.isInteger(parsed.o) ||
-    parsed.o < 0
+    !Number.isSafeInteger(parsed.o) ||
+    parsed.o < 0 ||
+    parsed.o > MAX_PAGINATION_OFFSET
   ) {
     throw badRequest("Pagination cursor is invalid or belongs to a different query");
   }
@@ -880,11 +883,9 @@ async function loadPermissionsAndColumnsForQuery(
   actor: RecordServiceActor | undefined,
   speculativeInput?: QueryCompanyRecordsInput,
 ): Promise<{ activeColumns: RecordColumnRow[]; speculative?: SpeculativeRowsFetch }> {
-  const permissionPromise = assertDatabasePermission(db, database, actor, "read");
+  await assertDatabasePermission(db, database, actor, "read");
   const columnsPromise = loadActiveColumnsForDatabase(db, companyId, database.id);
-  columnsPromise.catch(() => {});
   const speculative = speculativeInput ? startSpeculativeRowsFetch(db, companyId, database.id, speculativeInput) : undefined;
-  await permissionPromise;
   return { activeColumns: await columnsPromise, speculative };
 }
 
