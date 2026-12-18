@@ -24,14 +24,18 @@ import {
   type IssuePriority,
   type IssueStatus,
   type LinkRecordIssueInput,
+  type RecordChangeIssueRef,
+  type RecordChangeIssueUpdateRef,
   type RecordDocumentSummary,
   type RecordExternalRef,
+  type RecordHydratedAttachment,
   type RecordHydratedRelationItem,
   type RecordIssueLinkRelationship,
   type RecordLinkedIssueSummary,
 } from "@paperclipai/shared";
 import { notFound } from "../../errors.js";
 import { authorizationService, issueReadSqlCondition } from "../authorization.js";
+import { prepareDocumentRevisionStorageInTx } from "../document-revision-delta.js";
 import {
   assertDatabasePermission,
   decodeRefParam,
@@ -44,6 +48,7 @@ import {
   type RecordServiceActor,
 } from "./common.js";
 import { loadHydratedAttachmentsForRecordsInTx } from "./records-attachments.js";
+import { appendRecordChangeInTx } from "./records-history.js";
 
 function extractExternalRef(row: CompanyRecordRow): RecordExternalRef | null {
   if (!row.externalProvider || !row.externalId) return null;
@@ -74,7 +79,7 @@ export async function loadActiveColumnsForDatabase(
     .orderBy(asc(recordColumns.position), asc(recordColumns.createdAt));
 }
 
-async function loadHydratedRelationsForRecords(params: {
+export async function loadHydratedRelationsForRecords(params: {
   tx: DbOrTx;
   companyId: string;
   recordIds: readonly string[];
@@ -109,106 +114,106 @@ async function loadHydratedRelationsForRecords(params: {
     targetDatabaseCreatedByUserId: string | null;
   }
 
-  const rawTargets: RawEdgeTarget[] = [];
-
-  // Forward edges: canonical_column_id = col.id, from_record_id IN recordIds -> target = to_record_id
-  if (forwardCols.length > 0) {
-    const forwardCanonicalIds = [...new Set(forwardCols.map((c) => c.id))];
-    const rows = await tx
-      .select({
-        canonicalColumnId: recordRelations.canonicalColumnId,
-        fromRecordId: recordRelations.fromRecordId,
-        toRecordId: records.id,
-        toRecordKey: records.recordKey,
-        toTitle: records.title,
-        toDatabaseId: records.databaseId,
-        toDatabasePath: recordDatabases.path,
-        toDatabaseAccessMode: recordDatabases.accessMode,
-        toDatabaseCreatedByUserId: recordDatabases.createdByUserId,
-      })
-      .from(recordRelations)
-      .innerJoin(
-        records,
-        and(eq(records.id, recordRelations.toRecordId), isNull(records.archivedAt)),
-      )
-      .innerJoin(recordDatabases, eq(recordDatabases.id, records.databaseId))
-      .where(
-        and(
-          eq(recordRelations.companyId, companyId),
-          inArray(recordRelations.canonicalColumnId, forwardCanonicalIds),
-          inArray(recordRelations.fromRecordId, [...recordIds]),
-        ),
-      )
-      .orderBy(asc(recordRelations.fromPosition), asc(recordRelations.createdAt));
-
-    for (const row of rows) {
-      rawTargets.push({
-        sourceRecordId: row.fromRecordId,
-        columnIds: [row.canonicalColumnId],
-        targetId: row.toRecordId,
-        targetRecordKey: row.toRecordKey ?? null,
-        targetTitle: row.toTitle,
-        targetDatabaseId: row.toDatabaseId,
-        targetDatabasePath: row.toDatabasePath,
-        targetDatabaseAccessMode: row.toDatabaseAccessMode,
-        targetDatabaseCreatedByUserId: row.toDatabaseCreatedByUserId ?? null,
-      });
-    }
+  const reverseByCanonicalId = new Map<string, RecordColumnRow[]>();
+  for (const col of reverseCols) {
+    const canonicalId = col.pairedColumnId!;
+    const list = reverseByCanonicalId.get(canonicalId) ?? [];
+    list.push(col);
+    reverseByCanonicalId.set(canonicalId, list);
   }
 
-  // Reverse edges: canonical_column_id = col.pairedColumnId, to_record_id IN recordIds -> target = from_record_id
-  if (reverseCols.length > 0) {
-    const reverseByCanonicalId = new Map<string, RecordColumnRow[]>();
-    for (const col of reverseCols) {
-      const canonicalId = col.pairedColumnId!;
-      const list = reverseByCanonicalId.get(canonicalId) ?? [];
-      list.push(col);
-      reverseByCanonicalId.set(canonicalId, list);
-    }
+  const [forwardRows, reverseRows] = await Promise.all([
+    forwardCols.length > 0
+      ? tx
+          .select({
+            canonicalColumnId: recordRelations.canonicalColumnId,
+            fromRecordId: recordRelations.fromRecordId,
+            toRecordId: records.id,
+            toRecordKey: records.recordKey,
+            toTitle: records.title,
+            toDatabaseId: records.databaseId,
+            toDatabasePath: recordDatabases.path,
+            toDatabaseAccessMode: recordDatabases.accessMode,
+            toDatabaseCreatedByUserId: recordDatabases.createdByUserId,
+          })
+          .from(recordRelations)
+          .innerJoin(
+            records,
+            and(eq(records.id, recordRelations.toRecordId), isNull(records.archivedAt)),
+          )
+          .innerJoin(recordDatabases, eq(recordDatabases.id, records.databaseId))
+          .where(
+            and(
+              eq(recordRelations.companyId, companyId),
+              inArray(
+                recordRelations.canonicalColumnId,
+                [...new Set(forwardCols.map((c) => c.id))],
+              ),
+              inArray(recordRelations.fromRecordId, [...recordIds]),
+            ),
+          )
+          .orderBy(asc(recordRelations.fromPosition), asc(recordRelations.createdAt))
+      : Promise.resolve([]),
+    reverseCols.length > 0
+      ? tx
+          .select({
+            canonicalColumnId: recordRelations.canonicalColumnId,
+            toRecordId: recordRelations.toRecordId,
+            fromRecordId: records.id,
+            fromRecordKey: records.recordKey,
+            fromTitle: records.title,
+            fromDatabaseId: records.databaseId,
+            fromDatabasePath: recordDatabases.path,
+            fromDatabaseAccessMode: recordDatabases.accessMode,
+            fromDatabaseCreatedByUserId: recordDatabases.createdByUserId,
+          })
+          .from(recordRelations)
+          .innerJoin(
+            records,
+            and(eq(records.id, recordRelations.fromRecordId), isNull(records.archivedAt)),
+          )
+          .innerJoin(recordDatabases, eq(recordDatabases.id, records.databaseId))
+          .where(
+            and(
+              eq(recordRelations.companyId, companyId),
+              inArray(recordRelations.canonicalColumnId, [...reverseByCanonicalId.keys()]),
+              inArray(recordRelations.toRecordId, [...recordIds]),
+            ),
+          )
+          .orderBy(asc(recordRelations.toPosition), asc(recordRelations.createdAt))
+      : Promise.resolve([]),
+  ]);
 
-    const reverseCanonicalIds = [...reverseByCanonicalId.keys()];
-    const rows = await tx
-      .select({
-        canonicalColumnId: recordRelations.canonicalColumnId,
-        toRecordId: recordRelations.toRecordId,
-        fromRecordId: records.id,
-        fromRecordKey: records.recordKey,
-        fromTitle: records.title,
-        fromDatabaseId: records.databaseId,
-        fromDatabasePath: recordDatabases.path,
-        fromDatabaseAccessMode: recordDatabases.accessMode,
-        fromDatabaseCreatedByUserId: recordDatabases.createdByUserId,
-      })
-      .from(recordRelations)
-      .innerJoin(
-        records,
-        and(eq(records.id, recordRelations.fromRecordId), isNull(records.archivedAt)),
-      )
-      .innerJoin(recordDatabases, eq(recordDatabases.id, records.databaseId))
-      .where(
-        and(
-          eq(recordRelations.companyId, companyId),
-          inArray(recordRelations.canonicalColumnId, reverseCanonicalIds),
-          inArray(recordRelations.toRecordId, [...recordIds]),
-        ),
-      )
-      .orderBy(asc(recordRelations.toPosition), asc(recordRelations.createdAt));
+  const rawTargets: RawEdgeTarget[] = [];
 
-    for (const row of rows) {
-      const mappedCols = reverseByCanonicalId.get(row.canonicalColumnId) ?? [];
-      if (mappedCols.length === 0) continue;
-      rawTargets.push({
-        sourceRecordId: row.toRecordId,
-        columnIds: mappedCols.map((c) => c.id),
-        targetId: row.fromRecordId,
-        targetRecordKey: row.fromRecordKey ?? null,
-        targetTitle: row.fromTitle,
-        targetDatabaseId: row.fromDatabaseId,
-        targetDatabasePath: row.fromDatabasePath,
-        targetDatabaseAccessMode: row.fromDatabaseAccessMode,
-        targetDatabaseCreatedByUserId: row.fromDatabaseCreatedByUserId ?? null,
-      });
-    }
+  for (const row of forwardRows) {
+    rawTargets.push({
+      sourceRecordId: row.fromRecordId,
+      columnIds: [row.canonicalColumnId],
+      targetId: row.toRecordId,
+      targetRecordKey: row.toRecordKey ?? null,
+      targetTitle: row.toTitle,
+      targetDatabaseId: row.toDatabaseId,
+      targetDatabasePath: row.toDatabasePath,
+      targetDatabaseAccessMode: row.toDatabaseAccessMode,
+      targetDatabaseCreatedByUserId: row.toDatabaseCreatedByUserId ?? null,
+    });
+  }
+
+  for (const row of reverseRows) {
+    const mappedCols = reverseByCanonicalId.get(row.canonicalColumnId) ?? [];
+    if (mappedCols.length === 0) continue;
+    rawTargets.push({
+      sourceRecordId: row.toRecordId,
+      columnIds: mappedCols.map((c) => c.id),
+      targetId: row.fromRecordId,
+      targetRecordKey: row.fromRecordKey ?? null,
+      targetTitle: row.fromTitle,
+      targetDatabaseId: row.fromDatabaseId,
+      targetDatabasePath: row.fromDatabasePath,
+      targetDatabaseAccessMode: row.fromDatabaseAccessMode,
+      targetDatabaseCreatedByUserId: row.fromDatabaseCreatedByUserId ?? null,
+    });
   }
 
   const unreadableDbIds = new Set<string>();
@@ -292,6 +297,89 @@ async function loadHydratedRelationsForRecords(params: {
   return result;
 }
 
+export async function buildVisibleLinkedIssueJoinCondition(
+  tx: DbOrTx,
+  companyId: string,
+  actor?: RecordServiceActor,
+) {
+  const issueReadCond = actor
+    ? await issueReadSqlCondition(tx as Db, toAuthorizationActorForRecords(actor, companyId))
+    : undefined;
+  return and(
+    eq(issues.id, recordIssueLinks.issueId),
+    isNull(issues.hiddenAt),
+    ...(issueReadCond ? [issueReadCond] : []),
+  );
+}
+
+export function projectHydratedCompanyRecord(params: {
+  row: CompanyRecordRow;
+  databasePath: string;
+  activeColumns: readonly RecordColumnRow[];
+  relationsByColumnId: Record<string, RecordHydratedRelationItem[]>;
+  attachmentsByColumnId: Record<
+    string,
+    Awaited<ReturnType<typeof loadHydratedAttachmentsForRecordsInTx>>["attachmentsByRecordId"] extends Map<
+      string,
+      Record<string, infer T>
+    >
+      ? T
+      : never
+  >;
+  attachments?: RecordHydratedAttachment[];
+  docMeta?: { hasBody: boolean; body: string | null };
+  includeBody: boolean;
+  linkedIssueCount: number;
+}): CompanyRecord {
+  const {
+    row,
+    databasePath,
+    activeColumns,
+    relationsByColumnId,
+    attachmentsByColumnId,
+    attachments,
+    docMeta,
+    includeBody,
+    linkedIssueCount,
+  } = params;
+  const rawValues = row.values ?? {};
+  const properties = projectRecordPropertiesOutput(
+    activeColumns,
+    rawValues,
+    relationsByColumnId,
+    attachmentsByColumnId,
+  );
+
+  return {
+    id: row.id,
+    companyId: row.companyId,
+    databaseId: row.databaseId,
+    databasePath,
+    title: row.title,
+    properties,
+    rawValues,
+    relationsByColumnId,
+    attachmentsByColumnId,
+    ...(attachments !== undefined ? { attachments } : {}),
+    recordKey: row.recordKey ?? null,
+    naturalKeyHash: row.naturalKeyHash ?? null,
+    documentId: row.documentId ?? null,
+    hasBody: docMeta?.hasBody ?? false,
+    ...(includeBody ? { body: docMeta?.body ?? null } : {}),
+    externalRef: extractExternalRef(row),
+    generation: row.generation,
+    position: row.position,
+    linkedIssueCount,
+    createdByUserId: row.createdByUserId ?? null,
+    createdByAgentId: row.createdByAgentId ?? null,
+    updatedByUserId: row.updatedByUserId ?? null,
+    updatedByAgentId: row.updatedByAgentId ?? null,
+    archivedAt: row.archivedAt ? row.archivedAt.toISOString() : null,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
 export async function hydrateCompanyRecordsInTx(params: {
   tx: DbOrTx;
   companyId: string;
@@ -319,36 +407,29 @@ export async function hydrateCompanyRecordsInTx(params: {
   const documentIds = recordRows
     .map((r) => r.documentId)
     .filter((id): id is string => Boolean(id));
-  const issueReadCond = actor
-    ? await issueReadSqlCondition(tx as Db, toAuthorizationActorForRecords(actor, companyId))
-    : undefined;
 
   const [relationsByRecordId, attachmentsResult, issueCountRows, docRows] = await Promise.all([
     loadHydratedRelationsForRecords({ tx, companyId, recordIds, activeColumns, actor }),
     preloadedAttachments
       ? Promise.resolve(preloadedAttachments)
       : loadHydratedAttachmentsForRecordsInTx({ tx, companyId, recordRows, activeColumns }),
-    tx
-      .select({
-        recordId: recordIssueLinks.recordId,
-        cnt: sql<number>`count(*)::int`,
-      })
-      .from(recordIssueLinks)
-      .innerJoin(
-        issues,
-        and(
-          eq(issues.id, recordIssueLinks.issueId),
-          isNull(issues.hiddenAt),
-          ...(issueReadCond ? [issueReadCond] : []),
-        ),
-      )
-      .where(
-        and(
-          eq(recordIssueLinks.companyId, companyId),
-          inArray(recordIssueLinks.recordId, recordIds),
-        ),
-      )
-      .groupBy(recordIssueLinks.recordId),
+    (async () => {
+      const visibleIssueJoin = await buildVisibleLinkedIssueJoinCondition(tx, companyId, actor);
+      return tx
+        .select({
+          recordId: recordIssueLinks.recordId,
+          cnt: sql<number>`count(*)::int`,
+        })
+        .from(recordIssueLinks)
+        .innerJoin(issues, visibleIssueJoin)
+        .where(
+          and(
+            eq(recordIssueLinks.companyId, companyId),
+            inArray(recordIssueLinks.recordId, recordIds),
+          ),
+        )
+        .groupBy(recordIssueLinks.recordId);
+    })(),
     documentIds.length > 0
       ? tx
           .select({
@@ -378,46 +459,75 @@ export async function hydrateCompanyRecordsInTx(params: {
     });
   }
 
-  return recordRows.map((row) => {
-    const rawValues = row.values ?? {};
-    const relationsByColumnId = relationsByRecordId.get(row.id) ?? {};
-    const attachmentsByColumnId = attachmentsResult.attachmentsByRecordId.get(row.id) ?? {};
-    const properties = projectRecordPropertiesOutput(
-      activeColumns,
-      rawValues,
-      relationsByColumnId,
-      attachmentsByColumnId,
-    );
-    const docMeta = row.documentId ? docById.get(row.documentId) : undefined;
-
-    return {
-      id: row.id,
-      companyId: row.companyId,
-      databaseId: row.databaseId,
+  return recordRows.map((row) =>
+    projectHydratedCompanyRecord({
+      row,
       databasePath: database.path,
-      title: row.title,
-      properties,
-      rawValues,
-      relationsByColumnId,
-      attachmentsByColumnId,
-      recordKey: row.recordKey ?? null,
-      naturalKeyHash: row.naturalKeyHash ?? null,
-      documentId: row.documentId ?? null,
-      hasBody: docMeta?.hasBody ?? false,
-      ...(includeBody ? { body: docMeta?.body ?? null } : {}),
-      externalRef: extractExternalRef(row),
-      generation: row.generation,
-      position: row.position,
+      activeColumns,
+      relationsByColumnId: relationsByRecordId.get(row.id) ?? {},
+      attachmentsByColumnId: attachmentsResult.attachmentsByRecordId.get(row.id) ?? {},
+      attachments: attachmentsResult.allAttachmentsByRecordId.get(row.id) ?? [],
+      docMeta: row.documentId ? docById.get(row.documentId) : undefined,
+      includeBody,
       linkedIssueCount: issueCounts.get(row.id) ?? 0,
-      createdByUserId: row.createdByUserId ?? null,
-      createdByAgentId: row.createdByAgentId ?? null,
-      updatedByUserId: row.updatedByUserId ?? null,
-      updatedByAgentId: row.updatedByAgentId ?? null,
-      archivedAt: row.archivedAt ? row.archivedAt.toISOString() : null,
-      createdAt: row.createdAt.toISOString(),
-      updatedAt: row.updatedAt.toISOString(),
-    };
+    }),
+  );
+}
+
+export function assembleCompanyRecordDetail(params: {
+  row: CompanyRecordRow;
+  database: Pick<RecordDatabaseRow, "path"> & Partial<Pick<RecordDatabaseRow, "accessMode">>;
+  activeColumns: readonly RecordColumnRow[];
+  relationsByColumnId: Record<string, RecordHydratedRelationItem[]>;
+  attachmentsByColumnId: Record<
+    string,
+    Awaited<ReturnType<typeof loadHydratedAttachmentsForRecordsInTx>>["attachmentsByRecordId"] extends Map<
+      string,
+      Record<string, infer T>
+    >
+      ? T
+      : never
+  >;
+  attachments: RecordHydratedAttachment[];
+  documentSummary: RecordDocumentSummary | null;
+  linkedIssues: RecordLinkedIssueSummary[];
+  effectivePermissions?: Record<import("@paperclipai/shared").RecordPermissionAction, boolean>;
+}): CompanyRecordDetail {
+  const {
+    row,
+    database,
+    activeColumns,
+    relationsByColumnId,
+    attachmentsByColumnId,
+    attachments,
+    documentSummary,
+    linkedIssues,
+    effectivePermissions,
+  } = params;
+
+  const hydratedBase = projectHydratedCompanyRecord({
+    row,
+    databasePath: database.path,
+    activeColumns,
+    relationsByColumnId,
+    attachmentsByColumnId,
+    docMeta: {
+      hasBody: Boolean(documentSummary && documentSummary.body.length > 0),
+      body: documentSummary?.body ?? null,
+    },
+    includeBody: true,
+    linkedIssueCount: linkedIssues.length,
   });
+
+  return {
+    ...hydratedBase,
+    body: documentSummary?.body ?? null,
+    document: documentSummary,
+    linkedIssues,
+    attachments,
+    ...(database.accessMode !== undefined ? { databaseAccessMode: database.accessMode } : {}),
+    ...(effectivePermissions !== undefined ? { effectivePermissions } : {}),
+  };
 }
 
 export async function hydrateCompanyRecordDetailInTx(params: {
@@ -428,39 +538,86 @@ export async function hydrateCompanyRecordDetailInTx(params: {
   recordRow: CompanyRecordRow;
   activeColumns?: readonly RecordColumnRow[];
   actor?: RecordServiceActor;
+  /** Permission rows for `database` the caller already loaded in this transaction. */
+  permissionRows?: readonly RecordDatabasePermissionRow[];
+  /** The record's current document summary when the caller just wrote or read it. */
+  documentSummary?: RecordDocumentSummary | null;
 }): Promise<CompanyRecordDetail> {
   const { tx, companyId, database, recordRow, actor } = params;
   const activeColumns =
     params.activeColumns ?? (await loadActiveColumnsForDatabase(tx, companyId, database.id));
+  const preloadedDocument =
+    params.documentSummary !== undefined &&
+    (params.documentSummary?.documentId ?? null) === (recordRow.documentId ?? null)
+      ? params.documentSummary
+      : undefined;
 
-  const attachmentsPromise = loadHydratedAttachmentsForRecordsInTx({
-    tx,
-    companyId,
-    recordRows: [recordRow],
-    activeColumns,
-  });
-
-  const [hydratedBase, attachmentsResult, permRows, issueReadCond] = await Promise.all([
-    attachmentsPromise.then((preloadedAttachments) =>
-      hydrateCompanyRecordsInTx({
+  const [relationsByRecordId, attachmentsResult, permRows, documentSummary, issueRows] =
+    await Promise.all([
+      loadHydratedRelationsForRecords({
         tx,
         companyId,
-        database,
+        recordIds: [recordRow.id],
+        activeColumns,
+        actor,
+      }),
+      loadHydratedAttachmentsForRecordsInTx({
+        tx,
+        companyId,
         recordRows: [recordRow],
         activeColumns,
-        includeBody: false,
-        actor,
-        preloadedAttachments,
-      }).then((items) => items[0]!),
-    ),
-    attachmentsPromise,
-    database.accessMode
-      ? loadDatabasePermissionRows(tx, companyId, database.id)
-      : Promise.resolve(undefined),
-    actor
-      ? issueReadSqlCondition(tx as Db, toAuthorizationActorForRecords(actor, companyId))
-      : Promise.resolve(undefined),
-  ]);
+      }),
+      database.accessMode
+        ? params.permissionRows
+          ? Promise.resolve(params.permissionRows)
+          : loadDatabasePermissionRows(tx, companyId, database.id)
+        : Promise.resolve(undefined),
+      preloadedDocument !== undefined
+        ? Promise.resolve<RecordDocumentSummary | null>(preloadedDocument)
+        : recordRow.documentId
+        ? tx
+            .select({
+              id: documents.id,
+              format: documents.format,
+              latestBody: documents.latestBody,
+              latestRevisionId: documents.latestRevisionId,
+              latestRevisionNumber: documents.latestRevisionNumber,
+              updatedAt: documents.updatedAt,
+              updatedByUserId: documents.updatedByUserId,
+              updatedByAgentId: documents.updatedByAgentId,
+            })
+            .from(documents)
+            .where(and(eq(documents.companyId, companyId), eq(documents.id, recordRow.documentId)))
+            .limit(1)
+            .then(([docRow]) => (docRow ? mapDocumentSummary(docRow) : null))
+        : Promise.resolve<RecordDocumentSummary | null>(null),
+      (async () => {
+        const visibleIssueJoin = await buildVisibleLinkedIssueJoinCondition(tx, companyId, actor);
+        return tx
+          .select({
+            linkId: recordIssueLinks.id,
+            issueId: issues.id,
+            identifier: issues.identifier,
+            title: issues.title,
+            status: issues.status,
+            priority: issues.priority,
+            assigneeAgentId: issues.assigneeAgentId,
+            assigneeUserId: issues.assigneeUserId,
+            relationship: recordIssueLinks.relationship,
+            note: recordIssueLinks.note,
+            createdAt: recordIssueLinks.createdAt,
+          })
+          .from(recordIssueLinks)
+          .innerJoin(issues, visibleIssueJoin)
+          .where(
+            and(
+              eq(recordIssueLinks.companyId, companyId),
+              eq(recordIssueLinks.recordId, recordRow.id),
+            ),
+          )
+          .orderBy(asc(recordIssueLinks.createdAt));
+      })(),
+    ]);
 
   const effectivePermissions =
     database.accessMode && permRows
@@ -473,59 +630,6 @@ export async function hydrateCompanyRecordDetailInTx(params: {
           permRows,
         )
       : undefined;
-
-  let documentSummary: RecordDocumentSummary | null = null;
-  if (recordRow.documentId) {
-    const [docRow] = await tx
-      .select({
-        id: documents.id,
-        format: documents.format,
-        latestBody: documents.latestBody,
-        latestRevisionId: documents.latestRevisionId,
-        latestRevisionNumber: documents.latestRevisionNumber,
-        updatedAt: documents.updatedAt,
-        updatedByUserId: documents.updatedByUserId,
-        updatedByAgentId: documents.updatedByAgentId,
-      })
-      .from(documents)
-      .where(and(eq(documents.companyId, companyId), eq(documents.id, recordRow.documentId)))
-      .limit(1);
-
-    if (docRow) {
-      documentSummary = mapDocumentSummary(docRow);
-    }
-  }
-
-  const issueRows = await tx
-    .select({
-      linkId: recordIssueLinks.id,
-      issueId: issues.id,
-      identifier: issues.identifier,
-      title: issues.title,
-      status: issues.status,
-      priority: issues.priority,
-      assigneeAgentId: issues.assigneeAgentId,
-      assigneeUserId: issues.assigneeUserId,
-      relationship: recordIssueLinks.relationship,
-      note: recordIssueLinks.note,
-      createdAt: recordIssueLinks.createdAt,
-    })
-    .from(recordIssueLinks)
-    .innerJoin(
-      issues,
-      and(
-        eq(issues.id, recordIssueLinks.issueId),
-        isNull(issues.hiddenAt),
-        ...(issueReadCond ? [issueReadCond] : []),
-      ),
-    )
-    .where(
-      and(
-        eq(recordIssueLinks.companyId, companyId),
-        eq(recordIssueLinks.recordId, recordRow.id),
-      ),
-    )
-    .orderBy(asc(recordIssueLinks.createdAt));
 
   const linkedIssues: RecordLinkedIssueSummary[] = issueRows.map((row) => ({
     linkId: row.linkId,
@@ -541,17 +645,17 @@ export async function hydrateCompanyRecordDetailInTx(params: {
     createdAt: row.createdAt.toISOString(),
   }));
 
-  return {
-    ...hydratedBase,
-    hasBody: Boolean(documentSummary && documentSummary.body.length > 0),
-    body: documentSummary?.body ?? null,
-    linkedIssueCount: linkedIssues.length,
-    document: documentSummary,
-    linkedIssues,
+  return assembleCompanyRecordDetail({
+    row: recordRow,
+    database,
+    activeColumns,
+    relationsByColumnId: relationsByRecordId.get(recordRow.id) ?? {},
+    attachmentsByColumnId: attachmentsResult.attachmentsByRecordId.get(recordRow.id) ?? {},
     attachments: attachmentsResult.allAttachmentsByRecordId.get(recordRow.id) ?? [],
-    ...(database.accessMode !== undefined ? { databaseAccessMode: database.accessMode } : {}),
-    ...(effectivePermissions !== undefined ? { effectivePermissions } : {}),
-  };
+    documentSummary,
+    linkedIssues,
+    effectivePermissions,
+  });
 }
 
 async function resolveValidRunIdInTx(
@@ -576,7 +680,13 @@ export async function upsertRecordDocumentInTx(params: {
   body: string;
   changeSummary?: string | null;
   actor?: RecordServiceActor;
-}): Promise<{ documentId: string; document: RecordDocumentSummary }> {
+}): Promise<{
+  documentId: string;
+  document: RecordDocumentSummary;
+  revisionId: string | null;
+  revisionNumber: number;
+  changed: boolean;
+}> {
   const { tx, companyId, existingDocumentId, title, body, changeSummary, actor } = params;
   const now = new Date();
   const createdByRunId = await resolveValidRunIdInTx(tx, companyId, actor?.runId);
@@ -609,6 +719,9 @@ export async function upsertRecordDocumentInTx(params: {
         title,
         format: "markdown",
         body,
+        storageMode: "snapshot",
+        baseRevisionNumber: null,
+        bodyLength: body.length,
         changeSummary: changeSummary ?? null,
         createdByAgentId: actor?.agentId ?? null,
         createdByUserId: actor?.userId ?? null,
@@ -626,6 +739,9 @@ export async function upsertRecordDocumentInTx(params: {
     return {
       documentId: updatedDoc!.id,
       document: mapDocumentSummary(updatedDoc!),
+      revisionId: revision!.id,
+      revisionNumber: 1,
+      changed: true,
     };
   }
 
@@ -643,7 +759,34 @@ export async function upsertRecordDocumentInTx(params: {
     });
   }
 
+  // No-op guard: skip inserting a duplicate revision when body text did not change.
+  if (existingDoc.latestBody === body) {
+    let currentDoc = existingDoc;
+    if (existingDoc.title !== title) {
+      const [renamed] = await tx
+        .update(documents)
+        .set({ title, updatedAt: now })
+        .where(eq(documents.id, existingDoc.id))
+        .returning();
+      if (renamed) currentDoc = renamed;
+    }
+    return {
+      documentId: currentDoc.id,
+      document: mapDocumentSummary(currentDoc),
+      revisionId: currentDoc.latestRevisionId ?? null,
+      revisionNumber: currentDoc.latestRevisionNumber,
+      changed: false,
+    };
+  }
+
   const nextRevisionNumber = existingDoc.latestRevisionNumber + 1;
+  const prepared = await prepareDocumentRevisionStorageInTx(tx, {
+    documentId: existingDoc.id,
+    nextRevisionNumber,
+    prevBody: existingDoc.latestBody,
+    nextBody: body,
+  });
+
   const [revision] = await tx
     .insert(documentRevisions)
     .values({
@@ -652,7 +795,10 @@ export async function upsertRecordDocumentInTx(params: {
       revisionNumber: nextRevisionNumber,
       title,
       format: "markdown",
-      body,
+      body: prepared.storedBody,
+      storageMode: prepared.storageMode,
+      baseRevisionNumber: prepared.baseRevisionNumber,
+      bodyLength: prepared.bodyLength,
       changeSummary: changeSummary ?? null,
       createdByAgentId: actor?.agentId ?? null,
       createdByUserId: actor?.userId ?? null,
@@ -678,6 +824,9 @@ export async function upsertRecordDocumentInTx(params: {
   return {
     documentId: updatedDoc!.id,
     document: mapDocumentSummary(updatedDoc!),
+    revisionId: revision!.id,
+    revisionNumber: nextRevisionNumber,
+    changed: true,
   };
 }
 
@@ -761,6 +910,11 @@ export async function resolveIssueInCompanyOrThrow(
   return found;
 }
 
+export interface LinkIssuesToRecordResult {
+  added: RecordChangeIssueRef[];
+  updated: RecordChangeIssueUpdateRef[];
+}
+
 export async function linkIssuesToRecordInTx(params: {
   tx: DbOrTx;
   companyId: string;
@@ -771,9 +925,11 @@ export async function linkIssuesToRecordInTx(params: {
     note?: string | null;
   }>;
   actor?: RecordServiceActor;
-}): Promise<void> {
+}): Promise<LinkIssuesToRecordResult> {
   const { tx, companyId, recordId, items, actor } = params;
-  if (items.length === 0) return;
+  const added: RecordChangeIssueRef[] = [];
+  const updated: RecordChangeIssueUpdateRef[] = [];
+  if (items.length === 0) return { added, updated };
   const now = new Date();
 
   for (const item of items) {
@@ -781,9 +937,24 @@ export async function linkIssuesToRecordInTx(params: {
     const relationship = item.relationship ?? "related";
     const note = item.note ?? null;
 
-    await tx
-      .insert(recordIssueLinks)
-      .values({
+    const [existing] = await tx
+      .select({
+        id: recordIssueLinks.id,
+        relationship: recordIssueLinks.relationship,
+        note: recordIssueLinks.note,
+      })
+      .from(recordIssueLinks)
+      .where(
+        and(
+          eq(recordIssueLinks.companyId, companyId),
+          eq(recordIssueLinks.recordId, recordId),
+          eq(recordIssueLinks.issueId, issue.id),
+        ),
+      )
+      .limit(1);
+
+    if (!existing) {
+      await tx.insert(recordIssueLinks).values({
         companyId,
         recordId,
         issueId: issue.id,
@@ -792,15 +963,43 @@ export async function linkIssuesToRecordInTx(params: {
         createdByUserId: actor?.userId ?? null,
         createdByAgentId: actor?.agentId ?? null,
         createdAt: now,
-      })
-      .onConflictDoUpdate({
-        target: [recordIssueLinks.recordId, recordIssueLinks.issueId],
-        set: {
-          relationship,
-          note,
-        },
       });
+      added.push({
+        issueId: issue.id,
+        identifier: issue.identifier ?? null,
+        relationship,
+      });
+      continue;
+    }
+
+    const relationshipChanged = existing.relationship !== relationship;
+    const noteChanged = (existing.note ?? null) !== note;
+    if (!relationshipChanged && !noteChanged) {
+      continue;
+    }
+
+    await tx
+      .update(recordIssueLinks)
+      .set({
+        relationship,
+        note,
+      })
+      .where(eq(recordIssueLinks.id, existing.id));
+
+    updated.push({
+      issueId: issue.id,
+      identifier: issue.identifier ?? null,
+      ...(relationshipChanged
+        ? {
+            fromRelationship: existing.relationship,
+            toRelationship: relationship,
+          }
+        : {}),
+      ...(noteChanged ? { noteChanged: true } : {}),
+    });
   }
+
+  return { added, updated };
 }
 
 export async function linkIssueToRecordInTx(params: {
@@ -812,28 +1011,65 @@ export async function linkIssueToRecordInTx(params: {
   actor?: RecordServiceActor;
 }): Promise<CompanyRecordDetail> {
   const { tx, companyId, database, recordRow, input, actor } = params;
-  await assertDatabasePermission(tx, database, actor, "update");
+  const permissionRows = await loadDatabasePermissionRows(tx, companyId, database.id);
+  await assertDatabasePermission(tx, database, actor, "update", permissionRows);
 
-  await linkIssuesToRecordInTx({
+  const now = new Date();
+  const { added, updated } = await linkIssuesToRecordInTx({
     tx,
     companyId,
     recordId: recordRow.id,
     items: [
       {
         issueRef: input.issueId,
-        relationship: input.relationship,
+        relationship: input.relationship ?? "related",
         note: input.note ?? null,
       },
     ],
     actor,
   });
 
+  let effectiveRecordRow = recordRow;
+  if (added.length > 0 || updated.length > 0) {
+    const [bumped] = await tx
+      .update(records)
+      .set({
+        generation: sql`${records.generation} + 1`,
+        updatedAt: now,
+      })
+      .where(and(eq(records.companyId, companyId), eq(records.id, recordRow.id)))
+      .returning();
+    if (bumped) {
+      effectiveRecordRow = bumped;
+    }
+
+    await appendRecordChangeInTx({
+      tx,
+      companyId,
+      databaseId: database.id,
+      recordId: effectiveRecordRow.id,
+      generation: effectiveRecordRow.generation,
+      eventKind: "issues_changed",
+      changes: [
+        {
+          field: "issues",
+          added,
+          removed: [],
+          ...(updated.length > 0 ? { updated } : {}),
+        },
+      ],
+      actor,
+      createdAt: now,
+    });
+  }
+
   return hydrateCompanyRecordDetailInTx({
     tx,
     companyId,
     database,
-    recordRow,
+    recordRow: effectiveRecordRow,
     actor,
+    permissionRows,
   });
 }
 
@@ -846,10 +1082,11 @@ export async function unlinkIssueFromRecordInTx(params: {
   actor?: RecordServiceActor;
 }): Promise<CompanyRecordDetail> {
   const { tx, companyId, database, recordRow, issueRef, actor } = params;
-  await assertDatabasePermission(tx, database, actor, "update");
+  const permissionRows = await loadDatabasePermissionRows(tx, companyId, database.id);
+  await assertDatabasePermission(tx, database, actor, "update", permissionRows);
 
   const issue = await resolveIssueInCompanyOrThrow(tx, companyId, issueRef, actor);
-  await tx
+  const deleted = await tx
     .delete(recordIssueLinks)
     .where(
       and(
@@ -857,14 +1094,55 @@ export async function unlinkIssueFromRecordInTx(params: {
         eq(recordIssueLinks.recordId, recordRow.id),
         eq(recordIssueLinks.issueId, issue.id),
       ),
-    );
+    )
+    .returning({ id: recordIssueLinks.id });
+
+  let effectiveRecordRow = recordRow;
+  if (deleted.length > 0) {
+    const now = new Date();
+    const [bumped] = await tx
+      .update(records)
+      .set({
+        generation: sql`${records.generation} + 1`,
+        updatedAt: now,
+      })
+      .where(and(eq(records.companyId, companyId), eq(records.id, recordRow.id)))
+      .returning();
+    if (bumped) {
+      effectiveRecordRow = bumped;
+    }
+
+    await appendRecordChangeInTx({
+      tx,
+      companyId,
+      databaseId: database.id,
+      recordId: effectiveRecordRow.id,
+      generation: effectiveRecordRow.generation,
+      eventKind: "issues_changed",
+      changes: [
+        {
+          field: "issues",
+          added: [],
+          removed: [
+            {
+              issueId: issue.id,
+              identifier: issue.identifier ?? null,
+            },
+          ],
+        },
+      ],
+      actor,
+      createdAt: now,
+    });
+  }
 
   return hydrateCompanyRecordDetailInTx({
     tx,
     companyId,
     database,
-    recordRow,
+    recordRow: effectiveRecordRow,
     actor,
+    permissionRows,
   });
 }
 

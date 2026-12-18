@@ -1,3 +1,5 @@
+import { ToolbarSearch } from "@/components/ToolbarSearch";
+import { uiRefresh } from "@/lib/ui-refresh";
 import { describeError } from "@/api/errors";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -15,7 +17,8 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useSearchParams } from "@/lib/router";
-import { relativeTime } from "@/lib/utils";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { cn, relativeTime } from "@/lib/utils";
 
 const PAGE_SIZE = 50;
 const ALL = "all";
@@ -33,8 +36,8 @@ function CommentaryRow({ entry, onOpen }: { entry: AgentCommentaryEntry; onOpen:
         <div className="flex items-center justify-between gap-3 md:col-span-2"><AgentIdentity agent={entry.agent} size="sm" /><span className="md:hidden"><MessageKind kind={entry.kind} /></span></div>
         <div className="hidden md:col-span-2 md:block"><MessageKind kind={entry.kind} /></div>
         <div className="flex min-w-0 flex-col gap-2 md:col-span-6">
-          <p className="line-clamp-2 whitespace-pre-line break-words text-sm leading-relaxed text-foreground">{entry.preview.trim()}{entry.preview.length >= 280 ? "…" : ""}</p>
-          {entry.task && <span className="truncate text-xs text-muted-foreground"><span className="font-mono">{entry.task.identifier ?? "Task"}</span> · {entry.task.title}</span>}
+          <p className={cn("line-clamp-2 whitespace-pre-line break-words text-sm leading-relaxed text-foreground", ANALYTICS_MASK_CLASS)}>{entry.preview.trim()}{entry.preview.length >= 280 ? "…" : ""}</p>
+          {entry.task && <span className="truncate text-xs text-muted-foreground"><span className="font-mono">{entry.task.identifier ?? "Task"}</span> · <span className={ANALYTICS_WORK_CONTENT_CLASS}>{entry.task.title}</span></span>}
         </div>
         <time dateTime={entry.createdAt} title={new Date(entry.createdAt).toLocaleString()} className="font-mono text-xs text-muted-foreground md:col-span-2 md:text-right">{relativeTime(entry.createdAt)}</time>
       </button>
@@ -47,6 +50,8 @@ function CommentaryDetail({ companyId, id, onClose, triggerRef }: { companyId: s
     queryKey: queryKeys.agentCommentary.detail(companyId, id),
     queryFn: ({ signal }) => agentCommentaryApi.get(companyId, id!, signal),
     enabled: id !== null,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const entry = detail.data;
   return (
@@ -111,8 +116,18 @@ export function AgentCommentary({ companyId }: { companyId: string }) {
     }, { replace: id === null });
   }
   const filters = { q: q || undefined, agentId: agentId === ALL ? undefined : agentId, kind, offset, limit: PAGE_SIZE };
-  const messages = useQuery({ queryKey: queryKeys.agentCommentary.list(companyId, filters), queryFn: ({ signal }) => agentCommentaryApi.list(companyId, filters, signal) });
-  const agents = useQuery({ queryKey: queryKeys.agents.list(companyId), queryFn: () => agentsApi.list(companyId) });
+  const messages = useQuery({
+    queryKey: queryKeys.agentCommentary.list(companyId, filters),
+    queryFn: ({ signal }) => agentCommentaryApi.list(companyId, filters, signal),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
+  const agents = useQuery({
+    queryKey: queryKeys.agents.list(companyId),
+    queryFn: ({ signal }) => agentsApi.list(companyId, { signal }),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
   const hasFilters = Boolean(q || agentId !== ALL || kind);
   const clearFilters = () => updateFilters({ q: "", agentId: "", kind: "" });
 
@@ -120,7 +135,11 @@ export function AgentCommentary({ companyId }: { companyId: string }) {
     <section className="flex flex-col gap-5" aria-label="Commentary">
       <div className="flex flex-col gap-1"><h2 className="text-lg font-semibold">Commentary</h2><p className="text-sm text-muted-foreground">Suggestions and complaints from your agents.</p></div>
       <div data-canonical-toolbar="audit-commentary" role="toolbar" aria-label="Commentary filters" className="flex flex-wrap items-center gap-2">
-        <div className="relative min-w-48 flex-1 sm:max-w-sm"><Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" /><Input aria-label="Search commentary" placeholder="Search messages…" maxLength={200} value={search} onChange={(event) => setSearch(event.target.value)} className="pl-9" /></div>
+        {uiRefresh ? (
+          <ToolbarSearch query={search} onQueryChange={setSearch} label="Search commentary" placeholder="Search messages…" maxLength={200} />
+        ) : (
+          <div className="relative min-w-48 flex-1 sm:max-w-sm"><Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" /><Input aria-label="Search commentary" placeholder="Search messages…" maxLength={200} value={search} onChange={(event) => setSearch(event.target.value)} className="pl-9" /></div>
+        )}
         <Select value={agentId} onValueChange={(value) => updateFilters({ agentId: value })}><SelectTrigger aria-label="Filter by agent" className="min-w-40"><SelectValue placeholder="All agents" /></SelectTrigger><SelectContent><SelectItem value={ALL}>All agents</SelectItem>{agents.data?.map((agent) => <SelectItem key={agent.id} value={agent.id}><AgentIdentity agent={agent} size="xs" /></SelectItem>)}</SelectContent></Select>
         <Select value={kind ?? ALL} onValueChange={(value) => updateFilters({ kind: value })}><SelectTrigger aria-label="Filter by message type" className="min-w-36"><SelectValue /></SelectTrigger><SelectContent><SelectItem value={ALL}>All types</SelectItem><SelectItem value="suggestion">Suggestions</SelectItem><SelectItem value="complaint">Complaints</SelectItem></SelectContent></Select>
         {hasFilters && <Button variant="ghost" size="sm" onClick={clearFilters}>Clear filters</Button>}

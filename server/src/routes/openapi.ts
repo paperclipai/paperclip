@@ -31,6 +31,8 @@ import {
 } from "./experimental-api-paths.js";
 import { registerRecordOpenApiRoutes } from "./openapi-records.js";
 import { Router } from "express";
+import type { DeploymentMode } from "@paperclipai/shared";
+import { unauthorized } from "../errors.js";
 import { subscriptionPriceSchema, mergeSubscriptionsSchema, CLOUD_TRIAL_INFERENCE_STATUSES, cloudTrialTelemetryEventSchema, migrateCloudTrialAgentsSchema, onboardingTelemetryEventSchema } from "@paperclipai/shared";
 import { z } from "zod";
 import { getHiddenSettings } from "../services/settings-visibility.js";
@@ -259,6 +261,7 @@ import {
   respondIssueThreadInteractionSchema,
   skipIssueThreadInteractionSchema,
   submitIssueThreadInteractionVerdictsSchema,
+  submitIssueThreadInteractionDecisionSchema,
   withdrawIssueThreadInteractionSchema,
   // Auth / profile
   updateCurrentUserProfileSchema,
@@ -1444,7 +1447,6 @@ const PUBLIC_OPERATIONS = new Set([
   "HEAD /api/liveness",
   "GET /api/ready",
   "HEAD /api/ready",
-  "GET /api/openapi.json",
   "GET /api/board-claim/{token}",
   "POST /api/cli-auth/challenges",
   "GET /api/cli-auth/challenges/{id}",
@@ -1566,6 +1568,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "PUT /api/companies/{companyId}/observability",
   "DELETE /api/companies/{companyId}/observability",
   "POST /api/companies/{companyId}/observability/test",
+  "GET /api/companies/{companyId}/telemetry/tool-timings",
   ...browserUseOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpAppsOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpSkillsBoardOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
@@ -2166,7 +2169,7 @@ registry.registerPath({
   path: "/api/openapi.json",
   tags: ["health"],
   summary: "Get the generated OpenAPI document",
-  responses: { 200: r.ok() },
+  responses: { 200: r.ok(), 401: r.unauthorized },
 });
 
 // ─── Companies ───────────────────────────────────────────────────────────────
@@ -4129,6 +4132,31 @@ registry.registerPath({
       publicKeyPem: z.string(),
       createdAt: z.string().datetime(),
     }).nullable()),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/agents/{id}/activity-summary",
+  tags: ["agents"],
+  summary: "Get bounded visible activity count for an agent since a timestamp",
+  request: {
+    params: z.object({ id: z.string() }),
+    query: z.object({
+      since: z.string().datetime({ offset: true }),
+      cap: z.coerce.number().int().min(1).max(500).optional(),
+      companyId: z.string().uuid().optional(),
+    }),
+  },
+  responses: {
+    200: r.ok(z.object({
+      count: z.number().int().min(0),
+      capped: z.boolean(),
+    })),
+    400: r.badRequest,
     401: r.unauthorized,
     403: r.forbidden,
     404: r.notFound,
@@ -9319,6 +9347,24 @@ registry.registerPath({
 
 registry.registerPath({
   method: "post",
+  path: "/api/issues/{id}/interactions/{interactionId}/decision",
+  tags: ["issues"],
+  summary: "Submit a structured decision from an interactive decision view interaction",
+  request: {
+    params: z.object({ id: z.string(), interactionId: z.string() }),
+    body: jsonBody(submitIssueThreadInteractionDecisionSchema),
+  },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "post",
   path: "/api/issues/{id}/interactions/{interactionId}/withdraw",
   tags: ["issues"],
   summary: "Withdraw a pending issue thread interaction. For agents, withdraw is only for the agent's own obsolete card; to accept or decline a confirmation card on the person's explicit instruction, an agent records the person's comment with POST /api/issues/{id}/interactions/{interactionId}/resolve-from-comment when the card's resolver policy allows (not for question forms or governed approvals)",
@@ -12800,6 +12846,21 @@ registerCurrentRoute({
   responses: { 200: r.ok(observabilitySettingsEnvelopeSchema), 401: r.unauthorized, 403: r.forbidden },
 });
 registerCurrentRoute({
+  method: "get", path: "/api/companies/{companyId}/telemetry/tool-timings", tags: ["telemetry"],
+  summary: "Report native tool execution timing per operation from the company's run log",
+  description: "Board only. Aggregates `tool.execute` run performance spans recorded in the last `sinceHours` hours (default 24, at most 336). "
+    + "Operations use Paperclip's closed tool vocabulary; app and assigned MCP tools appear as `connector_tool` or `assigned_mcp_tool`. Sorted by total time.",
+  query: z.object({ sinceHours: z.coerce.number().positive().max(336).optional() }),
+  responses: { 200: r.ok(z.object({
+    companyId: z.string().uuid(), sinceHours: z.number(), since: z.string().datetime(), generatedAt: z.string().datetime(),
+    totals: z.object({ calls: z.number().int(), failed: z.number().int(), totalMs: z.number() }).strict(),
+    operations: z.array(z.object({
+      operation: z.string(), calls: z.number().int(), failed: z.number().int(), errorRate: z.number(),
+      p50Ms: z.number(), p95Ms: z.number(), avgMs: z.number(), minMs: z.number(), maxMs: z.number(), totalMs: z.number(),
+    }).strict()),
+  }).strict()), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+registerCurrentRoute({
   method: "get", path: "/api/companies/{companyId}/observability/status", tags: ["agent-observability"],
   summary: "Read whether the company's agent trace export (observability to an OTLP collector or Braintrust) is configured and enabled",
   description: "Readable by the company's agents and members. Reports whether company agent trace export to an OpenTelemetry (OTLP) collector or Braintrust is configured, enabled, has saved credentials, and the result of its latest delivery test. It never returns the destination or any credential. "
@@ -14667,9 +14728,18 @@ export function buildOpenApiDocument(): any {
 
 export const buildOpenApiSpec = buildOpenApiDocument;
 
-export function openApiRoutes() {
+export function openApiRoutes(
+  opts: { deploymentMode?: DeploymentMode } = {},
+) {
   const router = Router();
-  router.get("/openapi.json", (_req, res) => {
+  const deploymentMode = opts.deploymentMode ?? "local_trusted";
+  router.get("/openapi.json", (req, res) => {
+    if (
+      deploymentMode === "authenticated" &&
+      (!req.actor || req.actor.type === "none")
+    ) {
+      throw unauthorized();
+    }
     res.json(buildOpenApiDocument());
   });
   return router;

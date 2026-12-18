@@ -57,7 +57,7 @@ export interface RecordServiceActor {
 
 const RECORD_RUN_ID_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function sanitizeAuthorizationActorForRecords(authActor: AuthorizationActor): AuthorizationActor {
+export function sanitizeAuthorizationActorForRecords(authActor: AuthorizationActor): AuthorizationActor {
   if (authActor.type === "agent" && authActor.runId && !RECORD_RUN_ID_UUID_RE.test(authActor.runId)) {
     return { ...authActor, runId: undefined };
   }

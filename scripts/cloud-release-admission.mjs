@@ -1,7 +1,7 @@
 import { appendFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { createActionsReader } from "./github-actions-reader.mjs";
+import { createActionsReader, listAttemptJobs } from "./github-actions-reader.mjs";
 
 const repository = "paperclipai/paperclip";
 const repositoryId = 1170821064;
@@ -118,18 +118,16 @@ export function deferredProducer(jobs, run, admissionJob) {
 }
 
 async function producerJobs(run, api) {
-  const jobs = [];
-  let total;
-  for (let page = 1; page <= 10; page++) {
-    const batch = await api(`/repos/${repository}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100&page=${page}`);
-    if (!Array.isArray(batch.jobs) || !Number.isSafeInteger(batch.total_count) || batch.total_count < 0) throw new Error("Invalid release producer job list.");
-    if ((total !== undefined && total !== batch.total_count) ||
-        batch.jobs.length !== Math.min(100, Math.max(0, batch.total_count - (page - 1) * 100))) throw new Error("Incomplete release producer job list.");
-    total = batch.total_count;
-    jobs.push(...batch.jobs);
-    if (page * 100 >= total) return jobs.filter(job => isWorkflowJob(job, run));
-  }
-  throw new Error("Incomplete release producer job list.");
+  const jobs = await listAttemptJobs({
+    api,
+    repository,
+    runId: run.id,
+    attempt: run.run_attempt,
+    requireTotal: true,
+    malformedMessage: "Invalid release producer job list.",
+    incompleteMessage: "Incomplete release producer job list.",
+  });
+  return jobs.filter(job => isWorkflowJob(job, run));
 }
 
 /** Admission is not publication. The final image gate requires the exact

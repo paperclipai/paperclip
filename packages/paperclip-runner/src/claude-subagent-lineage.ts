@@ -29,6 +29,8 @@ import type { AcpRuntimeEventShape } from "./provider-events.js";
 export type AcpxSubagentState = "running" | "completed" | "failed" | "interrupted";
 
 export interface AcpxSubagentIdentity {
+  /** Override delegation id when a separate call (e.g. swarm kill) settles an earlier spawn. */
+  delegationId?: string;
   role: string | null;
   description: string | null;
   prompt: string | null;
@@ -42,9 +44,15 @@ export interface AcpxSubagentIdentity {
   async: boolean;
 }
 
+export interface AcpxSettledSubagent {
+  toolCallId: string;
+  subagent: AcpxSubagentIdentity;
+}
+
 export interface AcpxSubagentAnnotations {
   paperclipSubagent?: AcpxSubagentIdentity;
   paperclipParentToolCallId?: string;
+  paperclipSettledSubagents?: readonly AcpxSettledSubagent[];
 }
 
 const SUBAGENT_TOOL_NAMES = new Set(["agent", "task"]);

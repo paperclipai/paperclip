@@ -4642,7 +4642,11 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
     await act(async () => takeover()!.querySelector<HTMLButtonElement>('[aria-label^="Dismiss "]')!.click());
   };
   const click = async (text: string) => {
-    const button = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(button => button.textContent?.trim() === text);
+    const button = Array.from(
+      container.querySelectorAll<HTMLElement>(
+        'button, [role="radio"], [role="checkbox"]',
+      ),
+    ).find(button => button.textContent?.trim() === text);
     expect(button).toBeTruthy();
     await act(async () => button!.click());
   };
@@ -5759,6 +5763,52 @@ describe("TaskChatThread Paperclip Runner queue", () => {
     return container.textContent?.split(text).length! - 1;
   }
 
+  it("keeps a chat follow-up in the conversation while its previous turn finishes", async () => {
+    const props = {
+      conversationMode: true,
+      currentUserId: "user-1",
+      comments: [queuedComment],
+      onAdd: async () => {},
+      queuedCommentQueue: { ...queue, steeringDisposition: "temporarily_unavailable" as const },
+      onInterruptQueued: vi.fn(async () => {}),
+      onEditQueuedComment: async () => {},
+      onDiscardQueuedComment: async () => {},
+    };
+    render(<TaskChatThread {...props} />);
+    const pane = container.querySelector('[data-testid="task-chat-queued-messages"]');
+    expect(pane).not.toBeNull();
+    expect(pane?.closest('[data-testid="task-chat-composer-stack"]')).toBeNull();
+    expect(pane?.querySelector('[data-testid="task-chat-human-bubble"]')?.textContent).toBe(queuedComment.body);
+    expect(pane?.textContent).toContain("Waiting for agent");
+    expect(occurrenceCount(queuedComment.body)).toBe(1);
+    expect(props.onInterruptQueued).not.toHaveBeenCalled();
+    await act(async () => {
+      render(<TaskChatThread {...props} queuedCommentQueue={{ ...queue, entries: [] }} />);
+    });
+    expect(container.querySelector('[data-testid="task-chat-queued-messages"]')).toBeNull();
+    expect(occurrenceCount(queuedComment.body)).toBe(1);
+  });
+
+  it("automatically delivers an in-conversation follow-up when steering becomes available", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2099-01-01T00:00:00Z"));
+    try {
+      const onSteerQueuedComment = vi.fn(async () => {});
+      const props = { conversationMode: true, comments: [queuedComment], onAdd: async () => {}, onSteerQueuedComment,
+        onEditQueuedComment: async () => {}, queuedCommentQueue: queue };
+      render(<TaskChatThread {...props} queuedCommentQueue={{ ...queue, steeringDisposition: "temporarily_unavailable" }} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(onSteerQueuedComment).not.toHaveBeenCalled();
+      render(<TaskChatThread {...props} />);
+      expect(container.querySelector('[data-testid="task-chat-human-bubble"]')?.textContent).toBe(queuedComment.body);
+      expect(occurrenceCount(queuedComment.body)).toBe(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(onSteerQueuedComment).toHaveBeenCalledExactlyOnceWith(queuedComment.id, queue.revision);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("hides queued actions while paused and restores the queue after resume", () => {
     const onSteerQueuedComment = vi.fn(async () => {});
     const props = {
@@ -5909,9 +5959,10 @@ describe("TaskChatThread Paperclip Runner queue", () => {
     expect(onInterruptQueued).toHaveBeenCalledWith(targetRunId);
   });
 
-  it("cancels an optimistic queued row locally before server acknowledgement", async () => {
+  it.each([false, true])("cancels an optimistic queued row locally before server acknowledgement (conversation=%s)", async conversationMode => {
     const onCancelQueued = vi.fn();
     renderThread({
+      conversationMode,
       comments: [],
       onAdd: async () => {},
       onCancelQueued: onCancelQueued,
@@ -6476,7 +6527,9 @@ describe("TaskChatThread live transcript", () => {
       />,
     );
 
-    const option = Array.from(container.querySelectorAll("button")).find(
+    const option = Array.from(
+      container.querySelectorAll<HTMLElement>('[role="radio"], [role="checkbox"]'),
+    ).find(
       (button) => button.textContent?.includes("Starter API"),
     );
     await act(async () => option?.click());

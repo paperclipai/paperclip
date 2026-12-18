@@ -1,7 +1,9 @@
+import { uiRefresh } from "@/lib/ui-refresh";
+import { Badge } from "@/components/ui/badge";
 import { InboxLimitCards, InboxProviderLimit } from "./InboxProviderLimit";
 import { InboxRunHistory } from "./InboxRunHistory";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
-import { useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight, ChevronDown, FileText, Image as ImageIcon, Loader2, X } from "lucide-react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
@@ -15,11 +17,10 @@ import { usePanel } from "@/context/PanelContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
-import { useAttentionCloseActions, useAttentionEveryoneAccess, useAttentionViewFeed, useClaimAttentionItem, useDismissAttentionReceipt, type SharedAttentionSummaryCounts } from "@/hooks/useAttentionViews";
+import { attentionSummaryQueryOptions, useAttentionCloseActions, useAttentionEveryoneAccess, useAttentionViewFeed, useClaimAttentionItem, useDismissAttentionReceipt } from "@/hooks/useAttentionViews";
 import { useNavigate, useSearchParams } from "@/lib/router";
-import { OFF_SURFACE_ATTENTION_SPACING_MS } from "@/lib/query-invalidation-batcher";
 import { queryKeys } from "@/lib/queryKeys";
-import { COORDINATOR_ASSIGNEE_PARAM, COORDINATOR_RECENT_DECISION_MS, DEFAULT_DECISION_HISTORY_SCOPE, coordinatorAssignee, coordinatorAssigneeNeedsEveryone, coordinatorAssigneeTarget, coordinatorAttentionSummaryQueryKey, coordinatorAudienceKey, coordinatorCardDetail, coordinatorCardTitle, loadNeedsYouToolbar, needsYouToolbarStorageKey, openingCoordinatorAssignee, recentDecisionReceipts, saveNeedsYouToolbar, type CoordinatorAssignee, type NeedsYouGroup, type NeedsYouToolbar } from "@/lib/coordinator-attention";
+import { COORDINATOR_ASSIGNEE_PARAM, COORDINATOR_RECENT_DECISION_MS, DEFAULT_DECISION_HISTORY_SCOPE, coordinatorAssignee, coordinatorAssigneeNeedsEveryone, coordinatorAssigneeTarget, coordinatorAudienceKey, coordinatorCardDetail, coordinatorCardTitle, loadNeedsYouToolbar, needsYouToolbarStorageKey, openingCoordinatorAssignee, recentDecisionReceipts, saveNeedsYouToolbar, type CoordinatorAssignee, type NeedsYouGroup, type NeedsYouToolbar } from "@/lib/coordinator-attention";
 import { attentionDetailLine, isInlineResolvable } from "@/lib/attention";
 import { ATTENTION_VIEW_PARAM, EMPTY_ATTENTION_VIEW_COUNTS, attentionAudienceLineNamesResponders, parseAttentionView } from "@/lib/attention-views";
 import { splitArchivedAttentionItems, splitStaleAttentionItems } from "@/lib/attention-close";
@@ -35,8 +36,8 @@ import { DecisionResolver } from "@/components/DecisionResolver";
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { useSidePanelTabs } from "@/components/side-panel";
 import { EmptyState } from "@/components/EmptyState";
-import { InboxFilter } from "@/components/InboxFilter";
 import { ToolbarSearch } from "@/components/ToolbarSearch";
+import { CoordinatorNeedsYouFiltersPopover } from "./CoordinatorNeedsYouFiltersPopover";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
@@ -76,6 +77,10 @@ function documentKeyLabel(key: string) {
   const words = key.replace(/[-_]+/g, " ").trim();
   return words.charAt(0).toLocaleUpperCase() + words.slice(1);
 }
+
+const EMPTY_AGENTS: ReadonlyArray<{ id: string; name: string }> = [];
+const RECENT_HISTORY_LIMIT = 30;
+const RECENT_HISTORY_STALE_TIME_MS = 60_000;
 
 const EMPTY_VIEW_TEXT: Record<AttentionPersonalView, string> = {
   mine: "You're caught up.",
@@ -169,12 +174,7 @@ export function CoordinatorNeedsYou() {
   // Keyed by person and view; the For you key is the one the badge reads.
   const feed = useAttentionViewFeed(selectedCompanyId, waitingOpen ? "waiting" : view, { enabled: !historyOpen && (waitingOpen || !awaitingEveryone) });
   const mineFeedCache = useAttentionViewFeed(selectedCompanyId, "mine", { enabled: false });
-  const summary = useQuery<SharedAttentionSummaryCounts>({
-    queryKey: coordinatorAttentionSummaryQueryKey(selectedCompanyId ?? "", userId),
-    queryFn: () => attentionApi.summary(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId && userId && historyOpen && typeof attentionApi.summary === "function"),
-    staleTime: OFF_SURFACE_ATTENTION_SPACING_MS,
-  });
+  const summary = useQuery(attentionSummaryQueryOptions(selectedCompanyId, userId, { enabled: historyOpen }));
   useEffect(() => {
     setSavedIds(current => {
       const pending = new Map([...current].filter(([, hidden]) => hidden.closed || hidden.version === feed.dataUpdatedAt));
@@ -182,7 +182,10 @@ export function CoordinatorNeedsYou() {
     });
   }, [feed.dataUpdatedAt]);
   const feedView = useQueryView(feed);
-  const feedWaiting = feedView.kind === "loading" || feedView.kind === "reconnecting";
+  const feedWaiting =
+    feedView.kind === "loading" ||
+    feedView.kind === "reconnecting" ||
+    (feed.isPlaceholderData && (feed.data?.items.length ?? 0) === 0);
   const latestCounts = useMemo(() => {
     const candidates = [feed, mineFeedCache, summary].filter((snapshot) => snapshot.data !== undefined);
     return candidates.sort(
@@ -215,12 +218,31 @@ export function CoordinatorNeedsYou() {
   const onCardRestored = useCallback((item: AttentionItem) => (archivedView ? hideCard : showCard)(item), [archivedView, hideCard, showCard]);
   const closeActions = useAttentionCloseActions(selectedCompanyId, { userLabelMap, onClosed: onCardClosed, onRestored: onCardRestored });
   const agentQuery = useQuery({ queryKey: queryKeys.agents.list(selectedCompanyId!), queryFn: () => agentsApi.list(selectedCompanyId!), enabled: !!selectedCompanyId });
+  const lastRecentSinceMsRef = useRef(0);
   // History has one home, the main-pane Decision history view (PAP-775, IA3/IA4).
   // The newest page is read here only so an answered card can turn into its
   // receipt in place before it leaves, and so a card already answered elsewhere
-  // never shows twice.
-  const recent = useQuery({ queryKey: [...queryKeys.attention(selectedCompanyId!), "history", "recent", DEFAULT_DECISION_HISTORY_SCOPE],
-    queryFn: () => attentionApi.history(selectedCompanyId!, { limit: 100, scope: DEFAULT_DECISION_HISTORY_SCOPE, since: new Date(Date.now() - COORDINATOR_RECENT_DECISION_MS).toISOString() }), enabled: !!selectedCompanyId && !historyOpen && !waitingOpen, refetchOnWindowFocus: true });
+  // never shows twice. `since` stays strictly monotonic across refetches so a
+  // post-answer `recent.refetch()` never coalesces onto a pre-answer in-flight GET.
+  const recent = useQuery({
+    queryKey: [...queryKeys.attention(selectedCompanyId!), "history", "recent", DEFAULT_DECISION_HISTORY_SCOPE],
+    queryFn: ({ signal }) => {
+      const sinceMs = Math.max(Date.now() - COORDINATOR_RECENT_DECISION_MS, lastRecentSinceMsRef.current + 1);
+      lastRecentSinceMsRef.current = sinceMs;
+      return attentionApi.history(
+        selectedCompanyId!,
+        {
+          limit: RECENT_HISTORY_LIMIT,
+          scope: DEFAULT_DECISION_HISTORY_SCOPE,
+          since: new Date(sinceMs).toISOString(),
+        },
+        { signal },
+      );
+    },
+    enabled: !!selectedCompanyId && !historyOpen && !waitingOpen,
+    staleTime: RECENT_HISTORY_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+  });
   const agentMap = useMemo(() => new Map((agentQuery.data ?? []).map((agent) => [agent.id, agent])), [agentQuery.data]);
   const activeAgentId = waitingOpen ? waitingFilters.agentId : toolbar.agentId;
   const agentFilter = agentMap.has(activeAgentId) ? activeAgentId : "";
@@ -266,7 +288,7 @@ export function CoordinatorNeedsYou() {
     return groupBy === "type" ? [...result].sort(([a], [b]) => (a === "decisions" ? 0 : 1) - (b === "decisions" ? 0 : 1)) : [...result];
   }, [currentItems, groupBy, renderLimit]);
   useEffect(() => {
-    if (!deepLinkDecisionId || !selectedCompanyId) return;
+    if (!deepLinkDecisionId || !selectedCompanyId || feed.isPlaceholderData) return;
     if (!pendingItems.some(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId)) {
       if (!feedWaiting && everyone && view !== "all") setView("all");
       return;
@@ -283,7 +305,7 @@ export function CoordinatorNeedsYou() {
     card.focus({ preventScroll: true });
     card.scrollIntoView({ block: "center", behavior: reducedMotion ? "auto" : "smooth" });
     setSearchParams(current => { const next = new URLSearchParams(current); next.delete("decisionId"); return next; }, { replace: true });
-  }, [deepLinkDecisionId, selectedCompanyId, pendingItems, currentItems, staleItems, feedWaiting, everyone, view, query, toolbar.agentId, projectFilter, forUserId, setView, clearToolbarFilters, renderLimit, reducedMotion, setSearchParams]);
+  }, [deepLinkDecisionId, selectedCompanyId, pendingItems, currentItems, staleItems, feedWaiting, feed.isPlaceholderData, everyone, view, query, toolbar.agentId, projectFilter, forUserId, setView, clearToolbarFilters, renderLimit, reducedMotion, setSearchParams]);
   const keptProjectId = waitingOpen ? undefined : toolbar.project?.id;
   const keptProjectName = waitingOpen ? undefined : toolbar.project?.name;
   const projects = useMemo(() => {
@@ -313,6 +335,20 @@ export function CoordinatorNeedsYou() {
     const target = coordinatorAssigneeTarget(value, userId);
     keepToolbar({ assignee: value });
     setView(target.view, target.forUserId);
+  };
+  const clearAllFilters = () => {
+    if (waitingOpen) {
+      setWaitingFilters({ agentId: "", projectId: "" });
+      keepToolbar({ groupBy: "type" });
+      return;
+    }
+    keepToolbar({
+      agentId: "",
+      project: null,
+      groupBy: "type",
+      ...(assignee && assignee !== "me" ? { assignee: "me" } : {}),
+    });
+    if (assignee && assignee !== "me") setView("mine", null);
   };
   const showHistory = () => changeFolder("history");
   // Cards whose artifact can open beside them: the + launcher lists these.
@@ -374,6 +410,7 @@ export function CoordinatorNeedsYou() {
     const taskRef = needsYouTaskRef(item);
     // null when there is no task, so the footer keeps its actions on the right (UI4).
     const taskLink = taskRef?.href ? <NeedsYouTaskLink task={taskRef} onOpen={navigate} /> : null;
+    const strictMaskTaskLink = taskRef?.href ? <NeedsYouTaskLink task={taskRef} insideStrictMask onOpen={navigate} /> : null;
     const id = `${item.sourceKind}:${item.subject.id}`;
     const receipt = settlingIds.has(id) ? recentItems.find(entry => entry.id === id) : undefined;
     const phase = !receipt ? "pending" : ["cancelled", "expired"].includes(receipt.outcome) ? "closed" : "resolved";
@@ -441,11 +478,11 @@ export function CoordinatorNeedsYou() {
       </div>
       <AttentionForOtherGate item={item} currentUserId={userId} userLabelMap={userLabelMap}>
       {item.providerLimit ? <InboxProviderLimit item={item} evidence={attentionObligationEvidence(obligations, item)} />
-        : interaction ? <AttentionInteractionResolver footerSlot={taskLink} artifactRow={artifactRow} presentation="coordinator-decision" audienceStated={attentionAudienceLineNamesResponders(item, userId)} companyId={selectedCompanyId!} issueId={issueId} interactionId={item.subject.id} initialInteraction={item.interaction} shareReviseDraft agentMap={agentMap} currentUserId={userId} onResolved={resolved => {
+        : interaction ? <AttentionInteractionResolver footerSlot={strictMaskTaskLink} artifactRow={artifactRow} presentation="coordinator-decision" audienceStated={attentionAudienceLineNamesResponders(item, userId)} companyId={selectedCompanyId!} issueId={issueId} interactionId={item.subject.id} initialInteraction={item.interaction} shareReviseDraft agentMap={agentMap} currentUserId={userId} onResolved={resolved => {
         if (!resolved || resolved.status === "pending") { refetchAll(); return; }
         onResolved(item);
       }} />
-        : decision ? <DecisionResolver companyId={selectedCompanyId!} decisionId={item.subject.id} originIssue={item.relatedIssue} agentMap={agentMap} leading={taskLink} onResolved={() => onResolved(item)} />
+        : decision ? <DecisionResolver companyId={selectedCompanyId!} decisionId={item.subject.id} originIssue={item.relatedIssue} agentMap={agentMap} leading={strictMaskTaskLink} onResolved={() => onResolved(item)} />
         : stalledReview ? <><div className="space-y-1.5"><h2>Choose how this task continues</h2><p className="text-sm text-muted-foreground">This task is still in review with no active reviewer or continuation. Return it to work, request changes, or mark the task done.</p></div><BlockedTaskCardBody item={item} companyId={selectedCompanyId!} agentMap={agentMap} userLabelMap={userLabelMap} leading={taskLink} footerContext={footerContext} onOpen={navigate} onResolved={refetchAll} /></>
         : failedRun ? <>{heading}<FailedRunActions item={item} companyId={selectedCompanyId!} leading={taskLink} footerContext={footerContext} presentation="card" onResolved={refetchAll} /></>
         : budget ? <>{heading}<BudgetAlertActions item={item} companyId={selectedCompanyId!} leading={taskLink} footerContext={footerContext} presentation="card" onResolved={refetchAll} /></>
@@ -469,7 +506,12 @@ export function CoordinatorNeedsYou() {
     <nav className="flex gap-1" aria-label="Inbox views">{inboxFolders.map(({ value, label }) => {
       const selected = value === activeFolder?.value;
       return <Button key={value} size="sm" variant={selected ? "secondary" : "ghost"} aria-current={selected ? "page" : undefined}
-        onClick={() => changeFolder(value)}>{label}{value === "waiting" && waitingCount ? ` · ${waitingCount}` : ""}</Button>;
+        onClick={() => changeFolder(value)}>
+        {label}
+        {value === "waiting" && waitingCount
+          ? uiRefresh ? <Badge variant="secondary">{waitingCount}</Badge> : ` · ${waitingCount}`
+          : null}
+      </Button>;
     })}</nav>
     {activeFolder?.description && <p className="text-sm text-muted-foreground">{activeFolder.description}</p>}
   </div>;
@@ -505,19 +547,24 @@ export function CoordinatorNeedsYou() {
     <div data-canonical-toolbar="inbox" className="design-page-toolbar" role="toolbar" aria-label="Decisions controls">
       <ToolbarSearch query={query} onQueryChange={setQuery} label="Search decisions" placeholder="Search…" />
       <div className="design-toolbar-actions">
-        <InboxFilter label="Filter decisions by agent" heading="Agents" value={agentFilter} onChange={chooseAgent}
-          defaultLabel={agentFilter ? undefined : "By agents"}
-          options={[{ value: "", label: "All agents" }, ...(agentQuery.data ?? []).map(agent => ({ value: agent.id, label: agent.name }))]} />
-        <InboxFilter label="Filter decisions by project" heading="Projects" value={projectFilter} onChange={chooseProject}
-          defaultLabel={projectFilter ? undefined : "By projects"}
-          options={[{ value: "", label: "All projects" }, ...projects.map(([value, label]) => ({ value, label }))]} />
-        {!waitingOpen && assignee && <InboxFilter label="Filter decisions by assignee" heading="Assigned to" value={assignee} onChange={chooseAssignee}
-          disabled={awaitingEveryone}
-          options={assignee.startsWith("user:") && !assigneeOptions.some(option => option.value === assignee)
-            ? [...assigneeOptions, { value: assignee, label: "Someone else" }] : assigneeOptions} />}
-        <InboxFilter<NeedsYouGroup> label="Group decisions" heading="Group by" value={groupBy} onChange={next => keepToolbar({ groupBy: next })}
-          options={[{ value: "type", label: "By type" }, { value: "task", label: "By task" }, { value: "agent", label: "By agent" },
-            { value: "project", label: "By project" }, { value: "none", label: "No grouping" }]} />
+        <div className="design-toolbar-filter">
+          <CoordinatorNeedsYouFiltersPopover
+            agentFilter={agentFilter}
+            onAgentChange={chooseAgent}
+            agents={agentQuery.data ?? EMPTY_AGENTS}
+            projectFilter={projectFilter}
+            onProjectChange={chooseProject}
+            projects={projects}
+            assignee={assignee}
+            assigneeOptions={assigneeOptions}
+            onAssigneeChange={chooseAssignee}
+            assigneeDisabled={awaitingEveryone}
+            showAssigneeFilter={!waitingOpen && Boolean(assignee)}
+            groupBy={groupBy}
+            onGroupByChange={(next) => keepToolbar({ groupBy: next })}
+            onClear={clearAllFilters}
+          />
+        </div>
         <DropdownMenu>
           <DropdownMenuTrigger asChild><Button variant="ghost" size="sm" data-attention-view-menu>View<ChevronDown className="size-4" /></Button></DropdownMenuTrigger>
           <DropdownMenuContent align="end" collisionPadding={8} className="w-(--sz-260px)">

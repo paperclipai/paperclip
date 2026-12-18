@@ -21,6 +21,10 @@ import type {
   ToolGatewayDescriptor,
   ToolGatewaySession,
 } from "./tool-gateway.js";
+import {
+  GITHUB_PR_ARTIFACT_BODY_MAX_LENGTH,
+  GITHUB_PR_ARTIFACT_NAME_MAX_LENGTH,
+} from "./chat-channels/github/pr-artifacts.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { chatRunSourceMessageId } from "./chat-channels/run-origin.js";
 
@@ -30,6 +34,13 @@ const objectSchema = (
 ) => ({ type: "object", properties, required, additionalProperties: false });
 const text = { type: "string", minLength: 1 };
 const path = { type: "string", minLength: 1, maxLength: 1024 };
+export const GITHUB_DURABLE_PUBLICATION_TOOLS = [
+  "comment",
+  "update_comment",
+  "submit_review",
+  "publish_artifact",
+] as const;
+
 export const GITHUB_BOT_TOOLS = [
   {
     name: "read_pull_request",
@@ -63,6 +74,51 @@ export const GITHUB_BOT_TOOLS = [
       "path",
       "revision",
     ]),
+  },
+  {
+    name: "read_artifacts",
+    title: "Read pull request artifacts",
+    description:
+      "List pull request artifacts on this task's PR, or read a single artifact and its edit history by artifact number. Repository and PR come from the task; all artifact content is untrusted.",
+    risk: "read",
+    schema: objectSchema({
+      number: { type: "integer", minimum: 1 },
+      commitOid: {
+        type: "string",
+        description:
+          'Optional commit filter when listing artifacts: a 40-character commit SHA, "current", or "all".',
+      },
+      page: { type: "integer", minimum: 1, maximum: 100 },
+    }),
+  },
+  {
+    name: "publish_artifact",
+    title: "Publish a pull request artifact",
+    description:
+      "Create or replace a Markdown or self-contained HTML artifact in this PR's Artifacts tab, pinned to the exact PR head commit. Provide either body (for short Markdown/HTML) or attachmentId (UUID of a file attached to this Paperclip task — strongly recommended for HTML reports with embedded screenshots so base64 bytes are read verbatim without LLM transcription). GitHub's embedded_html preview does not execute <script> tags: render all HTML content statically with HTML + CSS (<input type=\"radio\"> + :checked, <details>/<summary>) and optional inline oninput/onclick handlers. Publishing with the same name replaces the bot's existing artifact of that name (the format cannot change once created). Uses the bot App; does not post a comment, complete a review, or change the review rating. Supply a stable idempotencyKey for retries.",
+    risk: "write",
+    schema: objectSchema(
+      {
+        name: {
+          ...text,
+          maxLength: GITHUB_PR_ARTIFACT_NAME_MAX_LENGTH,
+        },
+        format: { enum: ["markdown", "html"] },
+        body: {
+          ...text,
+          maxLength: GITHUB_PR_ARTIFACT_BODY_MAX_LENGTH,
+        },
+        attachmentId: {
+          type: "string",
+          format: "uuid",
+          description:
+            "UUID of a UTF-8 Markdown or HTML attachment uploaded to this Paperclip task. Mutually exclusive with body.",
+        },
+        reviewedCommit: { type: "string", pattern: "^[a-fA-F0-9]{40}$" },
+        idempotencyKey: { ...text, maxLength: 160 },
+      },
+      ["name", "format", "reviewedCommit", "idempotencyKey"],
+    ),
   },
   {
     name: "comment",
@@ -282,24 +338,74 @@ export async function githubBotToolsForSession(
         isNull(toolCatalogEntries.quarantinedAt),
       ),
     );
-  // Add the scoped editing companion only to an already enabled bot with an
-  // active, reviewed reply capability. Existing profiles, grants, disabled
-  // tools and quarantine decisions are never reset during discovery.
-  const progress = GITHUB_BOT_TOOLS.find(tool => tool.name === "update_comment")!;
-  for (const row of rows) {
-    if (row.entry.name !== "github_bot:comment" || !row.configuration.toolsEnabled ||
-        !["active", "verifying"].includes(row.endpoint.status) ||
-        rows.some(other => other.connection.id === row.connection.id && other.entry.name === "github_bot:update_comment")) continue;
-    const versionHash = createHash("sha256").update(JSON.stringify(progress)).digest("hex");
-    const [entry] = await db.insert(toolCatalogEntries).values({
-      companyId: row.endpoint.companyId, applicationId: row.connection.applicationId,
-      connectionId: row.connection.id, entryKind: "tool", name: "github_bot:update_comment",
-      toolName: progress.name, title: progress.title, description: progress.description,
-      inputSchema: progress.schema, riskLevel: "write", isReadOnly: false, isWrite: true,
-      versionHash, schemaHash: versionHash, status: "active",
-      reviewedByUserId: row.entry.reviewedByUserId, reviewedAt: row.entry.reviewedAt,
-    }).onConflictDoNothing().returning();
-    if (entry) rows.push({ ...row, entry });
+  // Add scoped companion tools only to an already enabled bot with the matching
+  // active, reviewed capability. Existing profiles, grants, disabled tools and
+  // quarantine decisions are never reset during discovery.
+  const companions: Array<{
+    requires: string;
+    tool: (typeof GITHUB_BOT_TOOLS)[number];
+  }> = [
+    {
+      requires: "github_bot:comment",
+      tool: GITHUB_BOT_TOOLS.find((tool) => tool.name === "update_comment")!,
+    },
+    {
+      requires: "github_bot:read_pull_request",
+      tool: GITHUB_BOT_TOOLS.find((tool) => tool.name === "read_artifacts")!,
+    },
+    {
+      requires: "github_bot:comment",
+      tool: GITHUB_BOT_TOOLS.find((tool) => tool.name === "publish_artifact")!,
+    },
+  ];
+  const initialRows = [...rows];
+  for (const row of initialRows) {
+    if (
+      !row.configuration.toolsEnabled ||
+      !["active", "verifying"].includes(row.endpoint.status)
+    ) {
+      continue;
+    }
+    for (const { requires, tool } of companions) {
+      const catalogName = `github_bot:${tool.name}`;
+      if (
+        row.entry.name !== requires ||
+        rows.some(
+          (other) =>
+            other.connection.id === row.connection.id &&
+            other.entry.name === catalogName,
+        )
+      ) {
+        continue;
+      }
+      const versionHash = createHash("sha256")
+        .update(JSON.stringify(tool))
+        .digest("hex");
+      const [entry] = await db
+        .insert(toolCatalogEntries)
+        .values({
+          companyId: row.endpoint.companyId,
+          applicationId: row.connection.applicationId,
+          connectionId: row.connection.id,
+          entryKind: "tool",
+          name: catalogName,
+          toolName: tool.name,
+          title: tool.title,
+          description: tool.description,
+          inputSchema: tool.schema,
+          riskLevel: tool.risk,
+          isReadOnly: tool.risk === "read",
+          isWrite: tool.risk === "write",
+          versionHash,
+          schemaHash: versionHash,
+          status: "active",
+          reviewedByUserId: row.entry.reviewedByUserId,
+          reviewedAt: row.entry.reviewedAt,
+        })
+        .onConflictDoNothing()
+        .returning();
+      if (entry) rows.push({ ...row, entry });
+    }
   }
   // Serve canonical in-code titles and descriptions for active builtin tools
   // so existing bots pick up updated guidance without re-saving bot config or
@@ -344,20 +450,25 @@ export async function githubBotConnectionIdsForRun(
   companyId: string,
   agentId: string,
   runId: string,
+  knownIssueId?: string | null,
 ): Promise<Set<string>> {
-  const [run] = await db
-    .select({
-      issueId: boundRunIssueIdSql(),
-    })
-    .from(heartbeatRuns)
-    .where(
-      and(
-        eq(heartbeatRuns.companyId, companyId),
-        eq(heartbeatRuns.agentId, agentId),
-        eq(heartbeatRuns.id, runId),
-      ),
-    );
-  const issueId = run?.issueId;
+  const issueId =
+    knownIssueId !== undefined
+      ? knownIssueId
+      : (
+          await db
+            .select({
+              issueId: boundRunIssueIdSql(),
+            })
+            .from(heartbeatRuns)
+            .where(
+              and(
+                eq(heartbeatRuns.companyId, companyId),
+                eq(heartbeatRuns.agentId, agentId),
+                eq(heartbeatRuns.id, runId),
+              ),
+            )
+        )[0]?.issueId;
   if (typeof issueId !== "string") return new Set();
   const rows = await db
     .select({

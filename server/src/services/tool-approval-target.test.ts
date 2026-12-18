@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { approvalSnapshotsMatch, approvalTargetChangeMessage, oauthApprovalConfig, oauthGrantApprovalIdentity,
-  approvalGrantTenantIdentity, externalCredentialApprovalIdentity } from "./tool-approval-target.js";
+  approvalGrantTenantIdentity, externalCredentialApprovalIdentity, githubGrantAccessUnchanged } from "./tool-approval-target.js";
 
 function snapshot() {
   return { approvalSnapshotVersion: 2, connectionConfigHash: "old expiry", connectionTransportConfigHash: "old expiry",
@@ -97,9 +97,38 @@ describe("durable tool approval target", () => {
   });
 
   it("retains installation identity while ignoring GitHub health and refresh bookkeeping", () => {
-    const tenant = { github: { installationId: 123, accountId: 456, lastAccessRefreshAt: "old", bindingSync: { status: "pending" } } };
+    const tenant = {
+      github: {
+        installationId: 123,
+        accountId: 456,
+        accessRevision: "rev-old",
+        lastAccessRefreshAt: "old",
+        bindingSync: { status: "pending" },
+        repositories: [{ id: "1", fullName: "octocat/demo", installationId: "123" }],
+      },
+    };
     expect(approvalGrantTenantIdentity(tenant, {})).toEqual(approvalGrantTenantIdentity({ github: {
-      ...tenant.github, lastAccessRefreshAt: "new", bindingSync: { status: "complete" }, lastWebhookAt: "new", webhookHealth: "healthy" } }, {}));
+      ...tenant.github,
+      accessRevision: "rev-new",
+      lastAccessRefreshAt: "new",
+      bindingSync: { status: "complete" },
+      lastWebhookAt: "new",
+      webhookHealth: "healthy",
+    } }, {}));
     expect(approvalGrantTenantIdentity(tenant, {})).not.toEqual(approvalGrantTenantIdentity({ github: { ...tenant.github, installationId: 789 } }, {}));
+    expect(githubGrantAccessUnchanged(tenant.github, {
+      ...tenant.github,
+      accessRevision: "rev-new",
+      lastAccessRefreshAt: "new",
+      lastWebhookAt: "new",
+      webhookHealth: "healthy",
+    })).toBe(true);
+    expect(githubGrantAccessUnchanged(tenant.github, {
+      ...tenant.github,
+      repositories: [
+        ...tenant.github.repositories,
+        { id: "2", fullName: "octocat/extra", installationId: "123" },
+      ],
+    })).toBe(false);
   });
 });

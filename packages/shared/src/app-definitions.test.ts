@@ -339,7 +339,7 @@ describe("AppDefinition catalog", () => {
         (entry) => !connectableSlugs.has(entry.slug),
       ),
     ).toEqual([]);
-    for (const entry of BLOCKED_MCP_PROVIDERS.filter(entry => entry.slug !== "vercel"))
+    for (const entry of BLOCKED_MCP_PROVIDERS.filter(entry => entry.slug !== "vercel" && entry.slug !== "monday"))
       expect(getAppStoreDefinition(entry.slug)).toBeNull();
   });
   it("separates GitHub tools from the review bot without changing the provider identity", () => {
@@ -866,6 +866,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "spreadjam" ||
           app.slug === "okara" ||
           app.slug === "kitful" ||
+          app.slug === "lovable" ||
           app.slug === "remembrance" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
@@ -964,14 +965,13 @@ describe("AppDefinition catalog", () => {
       "embat",
       "klaviyo",
       "manufact",
-      "monday",
       "oreilly",
       "planetscale",
       "razorpay",
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(315);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(318);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1039,9 +1039,13 @@ describe("AppDefinition catalog", () => {
         true,
       );
     for (const blocked of BLOCKED_MCP_PROVIDERS) {
-      // MCP client eligibility does not apply to Vercel's reviewed REST adapter.
       if (blocked.slug === "vercel") {
         expect(getAppStoreDefinition(blocked.slug)?.methods).toMatchObject([{ key: "rest-api-key", transport: "rest_api" }]);
+      } else if (blocked.slug === "monday") {
+        expect(getAppStoreDefinition(blocked.slug)?.methods).toMatchObject([
+          { key: "rest-api-key", transport: "rest_api" },
+          { key: "mcp-oauth", transport: "mcp_remote" },
+        ]);
       } else expect(getAppStoreDefinition(blocked.slug)).toBeNull();
     }
   });
@@ -1967,17 +1971,122 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     expect(isRetiredReconnectableConnectionMethod("buffer", "mcp-api-key")).toBe(false);
   });
 
+  it("registers Dreamdata with managed Cloud OAuth, own-app fallback, local DCR OAuth, reviewed tools, and agent instructions", () => {
+    const dreamdata = getConnectableAppDefinition("dreamdata");
+    expect(dreamdata).toBeDefined();
+    expect(dreamdata!.name).toBe("Dreamdata");
+    expect(dreamdata!.experimentalFeatureKey).toBe("enableDreamdataConnector");
+    expect(dreamdata!.branding).toEqual({
+      logoUrl: "/brands/apps/dreamdata.png",
+    });
+    expect(dreamdata!.redirectConstraints).toBe("https-or-loopback-http");
+    expect(dreamdata!.docsUrl).toBe("https://developer.dreamdata.io/mcp/mcp-server/");
+    expect(APP_STORE_DEFINITIONS.some((app) => app.slug === "dreamdata")).toBe(true);
+    expect(dreamdata!.agentInstructions).toMatchObject({
+      id: "dreamdata-default-v1",
+      version: 1,
+    });
+    expect(dreamdata!.agentInstructions!.text).toContain("list_my_accounts");
+    expect(dreamdata!.agentInstructions!.text).toContain("get_account_currency");
+    expect(dreamdata!.agentInstructions!.text).toContain("save_audience");
+    expect(dreamdata!.reviewedTools).toMatchObject({
+      sourceUrl: "https://developer.dreamdata.io/mcp/mcp-server/",
+      unlisted: "write",
+      quarantineNewEntries: true,
+    });
+    expect(dreamdata!.reviewedTools?.read).toHaveLength(24);
+    expect(dreamdata!.reviewedTools?.read).toEqual(
+      expect.arrayContaining([
+        "list_saved_reports",
+        "run_saved_report",
+        "run_saved_report_for_date_range",
+        "list_report_metric_drilldown_entities",
+        "get_account_currency",
+        "list_my_accounts",
+        "run_audience_query",
+        "list_audiences",
+        "get_audience_definition",
+        "search_companies",
+        "get_company_journey",
+        "list_company_journey_stages",
+        "report_builder_start",
+        "report_builder_run_config",
+      ]),
+    );
+    expect(dreamdata!.reviewedTools?.write).toEqual([
+      "save_audience",
+      "report_builder_save_report",
+      "create_dashboard",
+    ]);
+    expect(dreamdata!.reviewedTools?.destructive).toEqual([]);
+    expect(getAppDefinitionForUrl("https://mcp.dreamdata.io/mcp")?.slug).toBe("dreamdata");
+    expect(getAppDefinitionForUrl("https://app.dreamdata.io/paperclip_ing/home")?.slug).toBe("dreamdata");
+
+    expect(dreamdata!.methods.map((method) => method.key)).toEqual([
+      "managed",
+      "mcp-oauth",
+    ]);
+    expect(getRecommendedConnectionMethod(dreamdata!.methods)?.key).toBe("managed");
+    expect(
+      getRecommendedConnectionMethod(
+        dreamdata!.methods.filter((method) => method.key !== "managed"),
+      )?.key,
+    ).toBe("mcp-oauth");
+
+    const managed = dreamdata!.methods.find((method) => method.key === "managed");
+    expect(managed).toMatchObject({
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["platform_shared"],
+      oauthStrategy: "paperclip_cloud_connector",
+      connectorProfile: "dreamdata.mcp",
+      defaults: {
+        serverUrl: "https://mcp.dreamdata.io/mcp",
+        scopesHint: ["read", "reports:write", "audiences:write", "dashboards:write"],
+      },
+      riskTier: "S3",
+    });
+    expect(managed!.defaults?.scopesHint).not.toContain("configuration:write");
+    expect(managed!.defaults?.scopesHint).not.toContain("configuration:delete");
+    expect(managed!.defaults?.scopesHint).not.toContain("activation:write");
+    expect(recommendedDefaultsForApp(dreamdata!, "managed")).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: [],
+    });
+
+    const localOAuth = dreamdata!.methods.find((method) => method.key === "mcp-oauth");
+    expect(localOAuth).toMatchObject({
+      transport: "mcp_remote",
+      auth: "oauth",
+      ownershipModes: ["dcr", "customer"],
+      oauthClientRegistration: "dcr",
+      defaults: {
+        serverUrl: "https://mcp.dreamdata.io/mcp",
+        discoveryUrl: "https://mcp.dreamdata.io/.well-known/oauth-protected-resource/mcp",
+        tokenEndpoint: "https://authenticate.dreamdata.io/oauth/2.1/token",
+        scopesHint: ["read", "reports:write", "audiences:write", "dashboards:write"],
+      },
+      riskTier: "S3",
+    });
+  });
+
   it("classifies managed connector methods and resolves availability-filtered fallbacks", () => {
     const buffer = getConnectableAppDefinition("buffer")!;
+    const dreamdata = getConnectableAppDefinition("dreamdata")!;
     const github = getConnectableAppDefinition("github")!;
     const asana = getConnectableAppDefinition("asana")!;
 
     expect(connectionMethodUsesManagedConnector(github.methods.find((m) => m.key === "managed"))).toBe(true);
     expect(connectionMethodUsesManagedConnector(asana.methods.find((m) => m.key === "mcp-own-oauth"))).toBe(false);
     expect(connectionMethodUsesManagedConnector(buffer.methods.find((m) => m.key === "mcp-api-key"))).toBe(false);
+    expect(connectionMethodUsesManagedConnector(dreamdata.methods.find((m) => m.key === "managed"))).toBe(true);
+    expect(connectionMethodUsesManagedConnector(dreamdata.methods.find((m) => m.key === "mcp-oauth"))).toBe(false);
 
     expect(getManagedConnectorFallbackMethod(asana)?.key).toBe("mcp-own-oauth");
     expect(getManagedConnectorFallbackMethod(buffer)?.key).toBe("mcp-api-key");
+    // Dreamdata's combined mcp-oauth method supports automatic DCR + customer credentials under Advanced,
+    // so when managed dreamdata.mcp is withheld it falls back directly to mcp-oauth rather than a manual-only fallback card.
+    expect(getManagedConnectorFallbackMethod(dreamdata)).toBeNull();
     expect(getManagedConnectorFallbackMethod(github)?.key).toBe("mcp-key");
 
     expect(
@@ -6054,6 +6163,54 @@ it("exposes Marketstack in the app store with API-key read-only REST and Allowed
   ]);
   expect(app!.agentInstructions?.id).toBe("marketstack-default-v1");
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Lovable in the app store with hosted MCP OAuth (CIMD/DCR + customer fallback), reviewed tools, and Ask-first write/destructive defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "lovable");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/lovable.svg");
+  expect(app!.docsUrl).toBe("https://docs.lovable.dev/integrations/lovable-mcp-server");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr", "customer"],
+    grantKinds: ["user"],
+    riskTier: "S4",
+    defaults: {
+      serverUrl: "https://mcp.lovable.dev",
+      discoveryUrl: "https://mcp.lovable.dev/.well-known/oauth-protected-resource",
+      authorizationEndpoint: "https://lovable.dev/oauth/authorize",
+      tokenEndpoint: "https://lovable.dev/oauth/token",
+      scopesHint: [
+        "offline",
+        "projects:read",
+        "projects:write",
+        "workspaces:read",
+        "workspaces:write",
+        "lovable:mcp",
+      ],
+    },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.reviewedTools?.read).toEqual(
+    expect.arrayContaining(["list_workspaces", "list_projects", "get_project", "read_file", "get_diff"]),
+  );
+  expect(app!.reviewedTools?.write).toEqual(
+    expect.arrayContaining(["create_project", "send_message", "deploy_project", "remix_project"]),
+  );
+  expect(app!.reviewedTools?.destructive).toEqual(
+    expect.arrayContaining(["delete_workspace_skill", "query_database"]),
+  );
+  expect(app!.agentInstructions?.id).toBe("lovable-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: ["write", "destructive"],
+  });
 });
 
 describe("Remembrance remote MCP connector", () => {

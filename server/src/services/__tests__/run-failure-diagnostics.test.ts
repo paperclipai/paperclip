@@ -5,6 +5,7 @@ import type { heartbeatRuns } from "@paperclipai/db";
 import { UNCONNECTED_AUTHORITY_RELAUNCH_REFUSALS } from "../native-runtime/native-bootstrap-proof.js";
 import { attachRemoteRunnerRecoveryDiagnostic, RemoteRunnerRecoveryError } from "../native-runtime/remote-runner-recovery-diagnostics.js";
 import { nativeSupervisorBusyError } from "../native-runtime/native-supervisor-busy-diagnostics.js";
+import { NATIVE_STAGED_ATTACHMENT_REFUSALS, nativeStagedAttachmentRefusal } from "../native-runtime/native-staged-attachment-diagnostics.js";
 import { collectRunFailureDiagnostics, collectRunFailureHostTokenSecrets, collectRunFailureSecretValues, redactRunFailureSecretValues, sanitizeRunFailureDiagnostics, sanitizeRunFailureText } from "../run-failure-diagnostics.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -323,6 +324,32 @@ describe("run failure diagnostics", () => {
       stage: "warm_retirement", owner: "someone", reasons: ["busy"] } });
     expect(collectRunFailureDiagnostics(run({ errorCode: "native_continuation_requires_reconciliation" }), { error: unknownOwner })
       .execution.nativeSupervisorBusyOwner).toBeUndefined();
+  });
+
+  it("exports which staged attachment restart check refused and why", () => {
+    const thrown = nativeStagedAttachmentRefusal({ check: "restart_proof", refusedBy: ["sandbox_replaced", "provider_lease_changed"] });
+    expect(sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: thrown })).execution)
+      .toEqual({ nativeStagedAttachmentCheck: "restart_proof", nativeStagedAttachmentRefusedBy: "sandbox_replaced,provider_lease_changed" });
+    const wrapped = new Error("outer", { cause: Object.assign(new Error("native_runner_staged_attachment_recovery_unproven"),
+      { nativeStagedAttachment: { check: "connect_recheck", refusedBy: ["private path /tmp/x", 7, "target_identity_changed"] } }) });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: wrapped }).execution)
+      .toEqual({ nativeStagedAttachmentCheck: "connect_recheck", nativeStagedAttachmentRefusedBy: "target_identity_changed" });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: Object.assign(
+      new Error("native_runner_staged_attachment_recovery_unproven"), { nativeStagedAttachment: { check: "secret", refusedBy: [] } }) })
+      .execution).toEqual({});
+    const every = sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), {
+      error: nativeStagedAttachmentRefusal({ check: "restart_proof", refusedBy: [...NATIVE_STAGED_ATTACHMENT_REFUSALS] }) }));
+    expect(every.execution.nativeStagedAttachmentRefusedBy).toBe(NATIVE_STAGED_ATTACHMENT_REFUSALS.join(","));
+    expect(every.truncatedFields).toEqual([]);
+  });
+
+  it("exports staged attachment refusals the executor reports as its close failure", () => {
+    const closeFailure = nativeStagedAttachmentRefusal({ check: "connect_recheck", refusedBy: ["target_identity_changed"] });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { nativeCloseFailure: closeFailure }).execution)
+      .toMatchObject({ nativeStagedAttachmentCheck: "connect_recheck", nativeStagedAttachmentRefusedBy: "target_identity_changed" });
+    const remote = nativeStagedAttachmentRefusal({ check: "remote_runner_state", refusedBy: ["warm_transition_unproven"] });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { nativeCloseFailure: remote }).execution)
+      .toMatchObject({ nativeStagedAttachmentCheck: "remote_runner_state", nativeStagedAttachmentRefusedBy: "warm_transition_unproven" });
   });
 
   it("exports the remote recovery stage and reason from an error thrown before the result was saved", () => {

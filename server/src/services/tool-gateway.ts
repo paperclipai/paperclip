@@ -18,6 +18,7 @@ import { isToolApprovalConnectionError, toolApprovalConnectionRevision, toolAppr
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { McpSkillVerificationError, mcpSkillContentBytes, mcpSkillManifestFile, mcpSkillsService, verifyMcpSkillFileBytes, verifyMcpSkillFrontmatter, type McpSkillRow } from "./mcp-skills.js";
 import { writeToolConnectionHealthChange } from "./tool-connection-health-notifications.js";
+import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "./assigned-mcp-invalidation-guard.js";
 import { writeApprovalChange } from "./approval-work-notifications.js";
 import { toolReviewProjectionService } from "./tool-review-projection.js";
 import { toolReviewInterruptionService } from "./tool-review-interruption.js";
@@ -38,7 +39,7 @@ import { nativeProviderCatalogFor } from "./native-provider-catalogs.js";
 import {
   callGoogleWorkspaceRest, googleWorkspaceCatalogToolTitle, googleWorkspaceMcpErrorDetails, googleWorkspaceMcpPreflightRefusal, googleWorkspaceRestAuditEndpoint,
 } from "./google-workspace-rest-dispatch.js";
-import { currentConnectionToolDefinition } from "./connectors/paperclip-defined-tools.js";
+import { createConnectionToolDefinitionResolver } from "./connectors/paperclip-defined-tools.js";
 import { composeConnectionInstructions } from "./connection-instructions.js";
 import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
 import { isInsufficientConnectionScope, INSUFFICIENT_CONNECTION_SCOPE_MESSAGE } from "./connection-permission-errors.js";
@@ -68,7 +69,11 @@ import { mcpAppCallToolResult, recordMcpAppView } from "./mcp-app-views.js";
 import { slackToolsForSession } from "./connectors/slack-catalog.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { executeSlackTool } from "./connectors/slack.js";
-import { githubGuestBotConnectionForSession, githubBotToolsForSession } from "./chat-github-tools.js";
+import {
+  GITHUB_DURABLE_PUBLICATION_TOOLS,
+  githubGuestBotConnectionForSession,
+  githubBotToolsForSession,
+} from "./chat-github-tools.js";
 import { githubChatReviewService, type StopSupersededGitHubReviewRun } from "./chat-github-reviews.js";
 import { runIdentityContexts } from "@paperclipai/db";
 import { executeSpekoVoiceTool, spekoToolsForSession } from "./voice/speko-agent-tools.js";
@@ -1205,6 +1210,24 @@ export function shortStableId(id: string): string {
   return id.replace(/-/g, "").slice(0, 8);
 }
 
+/** How often an unchanged healthy connection refreshes its health timestamps. */
+export const HEALTHY_CONNECTION_REFRESH_INTERVAL_MS = 60_000;
+/** How often a named gateway token in steady use refreshes its last-used time. */
+export const GATEWAY_TOKEN_LAST_USED_REFRESH_INTERVAL_MS = 60_000;
+
+/** A successful call that would rewrite the same recent healthy state. */
+export function isUnchangedRecentHealthyState(
+  connection: Pick<typeof toolConnections.$inferSelect, "healthStatus" | "healthMessage" | "lastError" | "healthCheckedAt">,
+  status: string,
+  message: string | null,
+  now: Date,
+): boolean {
+  if (status !== "ok" || connection.healthStatus !== "ok" || connection.healthMessage !== message) return false;
+  if (connection.lastError != null || !(connection.healthCheckedAt instanceof Date)) return false;
+  const age = now.getTime() - connection.healthCheckedAt.getTime();
+  return age >= 0 && age < HEALTHY_CONNECTION_REFRESH_INTERVAL_MS;
+}
+
 /**
  * The `transport.namespace-id` part of a connected tool's gateway name. Every
  * place that rebuilds a gateway tool name (listing, icons) must use this.
@@ -2325,44 +2348,67 @@ export function createToolGatewayService(
     connection: typeof toolConnections.$inferSelect;
     application: typeof toolApplications.$inferSelect;
   }>): ToolGatewayDescriptor[] {
-    const baseNames = eligibleRows.map(
-      ({ catalogEntry, connection, application }) => {
-        const toolSlug = slugSegment(catalogEntry.toolName, CONNECTED_TOOL_SLUG_FALLBACK);
-        return `${connectionToolNamespace({
-          connectionId: connection.id, transport: connection.transport, connectionName: connection.name,
-          config: connection.config, applicationKey: application.applicationKey, applicationName: application.name,
-        })}:${toolSlug}`;
-      },
-    );
-    const baseNameCounts = baseNames.reduce<Map<string, number>>(
-      (counts, name) => {
-        counts.set(name, (counts.get(name) ?? 0) + 1);
-        return counts;
-      },
-      new Map(),
-    );
+    const connectionMetaById = new Map<string, {
+      namespace: string;
+      exposable: boolean;
+      onDemandTools: boolean;
+      resolveDefinition: ReturnType<typeof createConnectionToolDefinitionResolver>;
+    }>();
+    const getConnectionMeta = (
+      connection: typeof toolConnections.$inferSelect,
+      application: typeof toolApplications.$inferSelect,
+    ) => {
+      let meta = connectionMetaById.get(connection.id);
+      if (!meta) {
+        meta = {
+          namespace: connectionToolNamespace({
+            connectionId: connection.id, transport: connection.transport, connectionName: connection.name,
+            config: connection.config, applicationKey: application.applicationKey, applicationName: application.name,
+          }),
+          exposable:
+            connection.transport === "mcp_remote"
+            || connection.transport === "local_stdio"
+            || connection.transport === "plugin"
+            || isBrowserUseConnection(connection)
+            || Boolean(nativeProviderCatalogFor(connection))
+            || Boolean(restConnectorFor(connection)),
+          onDemandTools: readOnDemandToolsEnabled(connection),
+          resolveDefinition: createConnectionToolDefinitionResolver(connection),
+        };
+        connectionMetaById.set(connection.id, meta);
+      }
+      return meta;
+    };
+
+    const baseNames = new Array<string>(eligibleRows.length);
+    const baseNameCounts = new Map<string, number>();
+    for (let index = 0; index < eligibleRows.length; index += 1) {
+      const { catalogEntry, connection, application } = eligibleRows[index]!;
+      const toolSlug = slugSegment(catalogEntry.toolName, CONNECTED_TOOL_SLUG_FALLBACK);
+      const baseName = `${getConnectionMeta(connection, application).namespace}:${toolSlug}`;
+      baseNames[index] = baseName;
+      baseNameCounts.set(baseName, (baseNameCounts.get(baseName) ?? 0) + 1);
+    }
 
     return eligibleRows.map(
       ({ catalogEntry, connection, application }, index) => {
-        if (
-          connection.transport !== "mcp_remote" &&
-          connection.transport !== "local_stdio" && connection.transport !== "plugin" && !isBrowserUseConnection(connection) && !nativeProviderCatalogFor(connection) && !restConnectorFor(connection)
-        ) {
+        const meta = getConnectionMeta(connection, application);
+        if (!meta.exposable) {
           throw new Error(
             `Non-MCP connection ${connection.id} cannot be exposed through the MCP gateway`,
           );
         }
         const baseName = baseNames[index]!;
-        const unboundedGatewayToolName =
-          baseNameCounts.get(baseName)! > 1
-            ? `${baseName}-${shortStableId(catalogEntry.id)}`
-            : baseName;
+        const hasDuplicateBaseName = baseNameCounts.get(baseName)! > 1;
+        const unboundedGatewayToolName = hasDuplicateBaseName
+          ? `${baseName}-${shortStableId(catalogEntry.id)}`
+          : baseName;
         const gatewayToolName = boundedMcpToolName(unboundedGatewayToolName, [
           connection.id, application.id, catalogEntry.toolName,
-          ...(baseNameCounts.get(baseName)! > 1 ? [catalogEntry.id] : []),
+          ...(hasDuplicateBaseName ? [catalogEntry.id] : []),
         ]);
         const applicationKey = application.applicationKey ?? null;
-        const currentDefinition = currentConnectionToolDefinition(connection, catalogEntry.toolName);
+        const currentDefinition = meta.resolveDefinition(catalogEntry.toolName);
         const inputSchema = projectedConnectionToolInputSchema(
           connection,
           currentDefinition?.inputSchema ?? catalogEntry.inputSchema ?? {},
@@ -2372,7 +2418,7 @@ export function createToolGatewayService(
         const annotations = currentDefinition?.annotations ?? catalogEntry.annotations ?? {};
         const description = currentDefinition?.description ?? catalogEntry.description;
         const risk = riskFromCatalogEntry(catalogEntry);
-        const onDemandTools = readOnDemandToolsEnabled(connection);
+        const onDemandTools = meta.onDemandTools;
         const providerMetadata: ConnectedMcpGatewayMetadata = {
           applicationId: application.id,
           applicationKey,
@@ -4083,7 +4129,17 @@ export function createToolGatewayService(
     session: ToolGatewaySession,
     signal?: AbortSignal,
     candidateToolNames?: ReadonlySet<string>,
+    candidateConnectionIds?: ReadonlySet<string>,
   ): Promise<ToolGatewayDescriptor[]> {
+    if (candidateToolNames && candidateToolNames.size > 0 && candidateConnectionIds && candidateConnectionIds.size > 0) {
+      const narrowed = await measureRunPhase("connectors.discovery.candidates", () =>
+        candidateConnectionToolsForContext(session, candidateToolNames, candidateConnectionIds));
+      if (narrowed) {
+        // Only the candidates' own connections are read, so this is not a whole
+        // listing and does not wait behind them in the discovery scheduler.
+        return buildToolsForContext(session, signal, candidateToolNames, narrowed);
+      }
+    }
     try {
       return await measureToolDiscovery(work => toolDiscoveryScheduler.run(work, signal), () => buildToolsForContext(session, signal, candidateToolNames));
     } catch (error) {
@@ -4092,6 +4148,29 @@ export function createToolGatewayService(
       }
       throw error;
     }
+  }
+
+  /**
+   * Connection descriptors for an exact-name candidate listing (a pinned
+   * assigned-tool search), read only from the connections the caller names as
+   * the candidates' own. The connection ids are an untrusted narrowing hint:
+   * reads stay company scoped and every tool is still policy checked, and this
+   * returns null, so the caller performs the whole listing, unless the narrowed
+   * read contains every candidate. Narrowing therefore never hides a tool.
+   */
+  async function candidateConnectionToolsForContext(
+    session: ToolGatewaySession,
+    candidateToolNames: ReadonlySet<string>,
+    candidateConnectionIds: ReadonlySet<string>,
+  ): Promise<ToolGatewayDescriptor[] | null> {
+    const connectionIds = new Set([...candidateConnectionIds].filter((id) => uuidPattern.test(id)));
+    if (connectionIds.size === 0) return null;
+    const tools = await connectionToolsForContext(session, connectionIds);
+    const names = new Set(tools.map((tool) => tool.name));
+    for (const name of candidateToolNames) {
+      if (!names.has(name)) return null;
+    }
+    return tools;
   }
 
   /** Shared connection descriptors and task restrictions; no provider calls. */
@@ -4197,13 +4276,14 @@ export function createToolGatewayService(
     session: ToolGatewaySession,
     signal?: AbortSignal,
     candidateToolNames?: ReadonlySet<string>,
+    preloadedConnectionTools?: ToolGatewayDescriptor[],
   ): Promise<ToolGatewayDescriptor[]> {
     signal?.throwIfAborted();
-    if (session.agentId) {
-      await measureRunPhase("connectors.discovery.agent", () => assertAgentInCompany(session.companyId, session.agentId!, session.runId));
-    }
-    const [connectionTools, agentTools] = await Promise.all([
-      connectionToolsForContext(session),
+    const [, connectionTools, agentTools] = await Promise.all([
+      session.agentId
+        ? measureRunPhase("connectors.discovery.agent", () => assertAgentInCompany(session.companyId, session.agentId!, session.runId))
+        : Promise.resolve(),
+      preloadedConnectionTools ?? connectionToolsForContext(session),
       toolsForAgent(session.companyId, session.agentId, session.runId),
     ]);
     const virtualTools = VIRTUAL_TOOLS.filter((tool) => !candidateToolNames || candidateToolNames.has(tool.name));
@@ -4864,17 +4944,45 @@ export function createToolGatewayService(
     message: string | null,
   ) {
     const now = new Date();
-    await writeToolConnectionHealthChange(db, connection, tx => tx
-      .update(toolConnections)
-      .set({
-        healthStatus: status,
-        healthMessage: message,
-        healthCheckedAt: now,
-        lastHealthAt: now,
-        lastError: status === "ok" ? null : message,
-        updatedAt: now,
-      })
-      .where(eq(toolConnections.id, connection.id)));
+    // Every successful call reports the same healthy state. Rewriting it each
+    // time locks the shared connection row (serializing concurrent calls) and
+    // wakes the health/recovery delivery queues for a non-change. Skip only
+    // when both the caller's snapshot and a fresh unlocked read show the same
+    // recent healthy state, so a sibling call's failure recorded while this
+    // call ran is still overwritten by this later success.
+    if (isUnchangedRecentHealthyState(connection, status, message, now)) {
+      const [current] = await db
+        .select({
+          healthStatus: toolConnections.healthStatus,
+          healthMessage: toolConnections.healthMessage,
+          lastError: toolConnections.lastError,
+          healthCheckedAt: toolConnections.healthCheckedAt,
+        })
+        .from(toolConnections)
+        .where(eq(toolConnections.id, connection.id))
+        .limit(1);
+      if (current && isUnchangedRecentHealthyState(current, status, message, now)) return;
+    }
+    await writeToolConnectionHealthChange(db, connection, async tx => {
+      const [current] = await tx
+        .select({ healthStatus: toolConnections.healthStatus })
+        .from(toolConnections)
+        .where(eq(toolConnections.id, connection.id))
+        .for("update")
+        .limit(1);
+      const healthStatusChanged = !current || current.healthStatus !== status;
+      return tx
+        .update(toolConnections)
+        .set({
+          ...(healthStatusChanged ? { healthStatus: status } : {}),
+          healthMessage: message,
+          healthCheckedAt: now,
+          lastHealthAt: now,
+          lastError: status === "ok" ? null : message,
+          updatedAt: now,
+        })
+        .where(eq(toolConnections.id, connection.id));
+    });
   }
 
   function grantRefForCredential(
@@ -5082,19 +5190,21 @@ export function createToolGatewayService(
               : {}),
           },
         };
-        const [updated] = await db
-          .update(connectionGrants)
-          .set({
-            providerTenant,
-            updatedAt: new Date(options.now?.() ?? Date.now()),
-          })
-          .where(
-            and(
-              eq(connectionGrants.id, grant.id),
-              eq(connectionGrants.status, "active"),
-            ),
-          )
-          .returning();
+        const [updated] = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+          db
+            .update(connectionGrants)
+            .set({
+              providerTenant,
+              updatedAt: new Date(options.now?.() ?? Date.now()),
+            })
+            .where(
+              and(
+                eq(connectionGrants.id, grant.id),
+                eq(connectionGrants.status, "active"),
+              ),
+            )
+            .returning(),
+        );
         if (!updated) {
           throw new ToolGatewayHttpError(
             409,
@@ -5248,26 +5358,33 @@ export function createToolGatewayService(
             502,
           );
         }
-        await db
-          .update(connectionGrants)
-          .set({
-            externalCredential: vercelGrantReference({
-              credential: connection.externalCredential,
-              token,
-              subjectId: grant.externalCredential?.subjectId,
-              verifiedAt: new Date(options.now?.() ?? Date.now()),
-            }),
-            status: "active",
-            revokedAt: null,
-            updatedAt: new Date(options.now?.() ?? Date.now()),
-          })
-          .where(
-            and(
-              eq(connectionGrants.id, grant.id),
-              eq(connectionGrants.companyId, connection.companyId),
-              eq(connectionGrants.connectionId, connection.id),
-            ),
-          );
+        const externalCredential = connection.externalCredential;
+        const updateGrant = () =>
+          db
+            .update(connectionGrants)
+            .set({
+              externalCredential: vercelGrantReference({
+                credential: externalCredential,
+                token,
+                subjectId: grant.externalCredential?.subjectId,
+                verifiedAt: new Date(options.now?.() ?? Date.now()),
+              }),
+              status: "active",
+              revokedAt: null,
+              updatedAt: new Date(options.now?.() ?? Date.now()),
+            })
+            .where(
+              and(
+                eq(connectionGrants.id, grant.id),
+                eq(connectionGrants.companyId, connection.companyId),
+                eq(connectionGrants.connectionId, connection.id),
+              ),
+            );
+        if (grant.status === "active" && grant.revokedAt === null) {
+          await withIgnoredAssignedMcpBackgroundRefreshInvalidation(updateGrant);
+        } else {
+          await updateGrant();
+        }
         return {
           [connection.externalCredential.headerName]:
             `${connection.externalCredential.headerPrefix ?? ""}${token.token}`,
@@ -7612,7 +7729,7 @@ export function createToolGatewayService(
       { agentId: input.agentId },
       // Each provider question is independent: a new one must never expire
       // another that is still waiting, which would read as a decline.
-      { supersedePendingSiblingInteractions: false },
+      { supersedePendingSiblingInteractions: false, allowAgentHumanOnlyQuestion: true },
     );
   }
 
@@ -10683,8 +10800,15 @@ export function createToolGatewayService(
         row.token.expiresAt ??
         new Date(Date.now() + 3650 * 24 * 60 * 60 * 1000),
     };
+    // Every request of a run presents the same token. Refresh its last-used
+    // time at most once per interval so concurrent calls do not queue on the
+    // token row lock for a display-only timestamp.
+    const lastUsedAt = row.token.lastUsedAt;
+    const lastUsedIsRecent = lastUsedAt instanceof Date
+      && now.getTime() - lastUsedAt.getTime() >= 0
+      && now.getTime() - lastUsedAt.getTime() < GATEWAY_TOKEN_LAST_USED_REFRESH_INTERVAL_MS;
     const [lastUsedResult, limitResult] = await Promise.allSettled([
-      db
+      lastUsedIsRecent ? Promise.resolve() : db
         .update(toolMcpGatewayTokens)
         .set({ lastUsedAt: now, updatedAt: now })
         .where(eq(toolMcpGatewayTokens.id, row.token.id)),
@@ -12308,19 +12432,21 @@ export function createToolGatewayService(
             updatedAt: now,
           })
           .returning();
-        await tx
-          .insert(toolProfileBindings)
-          .values({
-            companyId: input.companyId,
-            profileId: input.body.profileId,
-            targetType: "gateway",
-            targetId: gateway.id,
-            priority: 10,
-            metadata: { source: "named_mcp_gateway" },
-            createdByAgentId: input.actor?.agentId ?? null,
-            createdByUserId: input.actor?.userId ?? null,
-          })
-          .onConflictDoNothing();
+        await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+          tx
+            .insert(toolProfileBindings)
+            .values({
+              companyId: input.companyId,
+              profileId: input.body.profileId,
+              targetType: "gateway",
+              targetId: gateway.id,
+              priority: 10,
+              metadata: { source: "named_mcp_gateway" },
+              createdByAgentId: input.actor?.agentId ?? null,
+              createdByUserId: input.actor?.userId ?? null,
+            })
+            .onConflictDoNothing(),
+        );
         return gateway;
       }));
       await writeAudit({
@@ -12611,6 +12737,11 @@ export function createToolGatewayService(
       signal?: AbortSignal;
       /** Exact gateway operation names from a pinned assigned-tool search. */
       candidateToolNames?: readonly string[];
+      /**
+       * The candidates' own connection ids, from the pinned catalog. A hint
+       * that narrows catalog reads; it never widens what the listing returns.
+       */
+      candidateConnectionIds?: readonly string[];
     }): Promise<ToolGatewayDescriptor[]> {
       input.signal?.throwIfAborted();
       const session = await measureRunPhase("connectors.discovery.auth", async () => {
@@ -12625,7 +12756,8 @@ export function createToolGatewayService(
         return resolved;
       });
       const candidateToolNames = input.candidateToolNames && new Set(input.candidateToolNames);
-      const tools = candidateToolNames?.size === 0 ? [] : await listToolsForContext(session, input.signal, candidateToolNames);
+      const tools = candidateToolNames?.size === 0 ? [] : await listToolsForContext(session, input.signal, candidateToolNames,
+        input.candidateConnectionIds && new Set(input.candidateConnectionIds));
       await measureRunPhase("connectors.discovery.audit", () => writeAudit({
         session,
         companyId: session.companyId,
@@ -12642,6 +12774,41 @@ export function createToolGatewayService(
         },
       }));
       return tools;
+    },
+
+    async validateNamedGatewayToken(input: {
+      gatewayId?: string | null;
+      gatewayPublicId?: string | null;
+      bearerToken: string;
+      expectedAssignmentDigest: string;
+      callerHeaders?: Record<string, string | string[] | undefined>;
+      signal?: AbortSignal;
+    }): Promise<boolean> {
+      input.signal?.throwIfAborted();
+      const session = await measureRunPhase("connectors.discovery.auth", async () => {
+        const resolved = await namedGatewaySessionFromBearer({
+          gatewayId: input.gatewayId ?? null,
+          gatewayPublicId: input.gatewayPublicId ?? null,
+          bearerToken: input.bearerToken,
+          protocolMethod: "tools/list",
+          callerHeaders: input.callerHeaders,
+        });
+        await assertGatewayTokenAction(resolved, "tools/list");
+        return resolved;
+      });
+      const expectedDigest = input.expectedAssignmentDigest?.trim();
+      if (!expectedDigest || !input.gatewayPublicId) {
+        return false;
+      }
+      const [gw] = await db
+        .select({ metadata: toolMcpGateways.metadata })
+        .from(toolMcpGateways)
+        .where(and(
+          eq(toolMcpGateways.companyId, session.companyId),
+          eq(toolMcpGateways.gatewayPublicId, input.gatewayPublicId),
+        ))
+        .limit(1);
+      return gw?.metadata?.nativeRuntimeAssignmentDigest === expectedDigest;
     },
 
     async executeContextForNamedGateway(input: {
@@ -14133,7 +14300,7 @@ export function createToolGatewayService(
       if (session.runId && session.issueId && tool.connectionId && tool.risk !== "read" &&
           // This owner has an exact publication receipt/reconciliation protocol.
           !(tool.providerType === "paperclip_github_chat" &&
-            ["comment", "update_comment", "submit_review"].includes(tool.upstreamToolName ?? ""))) {
+            (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? ""))) {
         const unresolved = await unresolvedRecoveryToolInvocation(db, {
           companyId: session.companyId, issueId: session.issueId, runId: session.runId,
           connectionId: tool.connectionId, toolName: tool.name, risk: tool.risk,
@@ -14152,7 +14319,7 @@ export function createToolGatewayService(
         });
         if (replay?.matched) {
           let replayResult: unknown = replay.result;
-          if (tool.providerType === "paperclip_github_chat" && ["comment", "update_comment", "submit_review"].includes(tool.upstreamToolName ?? "")) {
+          if (tool.providerType === "paperclip_github_chat" && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "")) {
             const access = await policyService.decide(policyInputForTool({ session, tool, parameters: effectiveParameters, consumeRateLimit: false }));
             if (!access.allowed && access.decision !== "require_approval")
               throw new ToolGatewayHttpError(policyErrorStatus(access), access.explanation, access.reasonCode);
@@ -14596,7 +14763,8 @@ export function createToolGatewayService(
           : false;
         const gitHubPublicationReplay = recorded.replayed &&
           tool.providerType === "paperclip_github_chat" &&
-          ["begin_review", "comment", "update_comment", "submit_review"].includes(tool.upstreamToolName ?? "") &&
+          (tool.upstreamToolName === "begin_review" ||
+            (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "")) &&
           recorded.invocation.approvalState === "not_required";
         const gitHubReplayPolicyAllowed = accessDecision.allowed;
         const gitHubReplayBindingMatches =
@@ -15528,9 +15696,11 @@ export function createToolGatewayService(
           .orderBy(asc(toolMcpGatewayTokens.expiresAt), asc(toolMcpGatewayTokens.id))
           .limit(500);
         if (expiredTokens.length > 0) {
-          await db.delete(toolMcpGatewayTokens)
-            .where(and(inArray(toolMcpGatewayTokens.id, expiredTokens.map((token) => token.id)), lte(toolMcpGatewayTokens.expiresAt, now)))
-            .returning({ id: toolMcpGatewayTokens.id });
+          await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+            db.delete(toolMcpGatewayTokens)
+              .where(and(inArray(toolMcpGatewayTokens.id, expiredTokens.map((token) => token.id)), lte(toolMcpGatewayTokens.expiresAt, now)))
+              .returning({ id: toolMcpGatewayTokens.id }),
+          );
         }
         const expiredSessions = await db.select({ id: toolGatewaySessions.id })
           .from(toolGatewaySessions)

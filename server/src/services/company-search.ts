@@ -39,10 +39,17 @@ import {
   type CompanySearchUpdatedWithinOption,
 } from "@paperclipai/shared";
 import { companyArtifactsService } from "./company-artifacts.js";
+import {
+  attachmentArtifactSearchCondition,
+  dedupeWorkProductTextMatchCondition,
+  documentArtifactSearchCondition,
+  workProductArtifactSearchCondition,
+} from "./company-artifact-search.js";
 import { companySearchExtractService } from "./company-search-extract.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore, taskSearchFieldMatch, taskSearchTermMatch } from "./task-search.js";
 import { listIssueStatusBlockerAttention } from "./issue-status-presentation.js";
+import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 
 const SNIPPET_MAX_CHARS = 240;
 export const COMPANY_SEARCH_BRANCH_FETCH_LIMIT = COMPANY_SEARCH_MAX_OFFSET + COMPANY_SEARCH_MAX_LIMIT + 1;
@@ -540,8 +547,8 @@ function artifactResult(artifact: CompanyArtifact, normalizedQuery: string, toke
 }
 
 function simpleTextCondition(fields: SQL[], containsPattern: string, tokenPatternArray: SQL) {
-  const phraseConditions = fields.map((field) => sql<boolean>`coalesce(${field}, '') ILIKE ${containsPattern}`);
-  const tokenConditions = fields.map((field) => sql<boolean>`coalesce(${field}, '') ILIKE ANY(${tokenPatternArray})`);
+  const phraseConditions = fields.map((field) => sql<boolean>`${field} ILIKE ${containsPattern}`);
+  const tokenConditions = fields.map((field) => sql<boolean>`${field} ILIKE ANY(${tokenPatternArray})`);
   return sql<boolean>`(${sql.join([...phraseConditions, ...tokenConditions], sql` OR `)})`;
 }
 
@@ -588,6 +595,7 @@ export function companySearchService(db: Db) {
       }
 
       const fetchLimit = companySearchBranchFetchLimit(limit, offset);
+      const fetchLimitSql = sqlPositiveIntLiteral(fetchLimit);
       const tokenPatternArray = sqlTextArray(taskSearch.patterns);
       const containsPattern = hasSearchText && tokens.length > 0 ? taskSearch.containsPattern : "__paperclip_no_match__";
       const tokenCount = tokens.length;
@@ -651,61 +659,184 @@ export function companySearchService(db: Db) {
               : sort === "priority"
                 ? sql`${priorityOrderSql} ASC, m.updated_at DESC, score DESC, m.id DESC`
                 : sql`score DESC, m.updated_at DESC, m.id DESC`;
+          const matchedFieldsSql = hasSearchText
+            ? sql`array_remove(ARRAY[
+                CASE WHEN ranked.ident_exact OR ranked.ident_starts
+                  OR issue_text.identifier ILIKE ${containsPattern}
+                  OR ${taskSearchFieldMatch(sql`issue_text.identifier`, taskSearch)} THEN 'identifier' END,
+                CASE WHEN ${taskSearchFieldMatch(sql`issue_text.title`, taskSearch)}
+                  OR ranked.fuzzy_title THEN 'title' END,
+                CASE WHEN ${taskSearchFieldMatch(sql`issue_text.description`, taskSearch)} THEN 'description' END,
+                CASE WHEN ranked.comment_match THEN 'comment' END,
+                CASE WHEN ranked.document_match THEN 'document' END
+              ], NULL)::text[]`
+            : sql`ARRAY[]::text[]`;
           branches.push(sql`(
             SELECT
               'result'::text AS kind,
               NULL::text AS value,
               0 AS count,
-              m.id,
-              m.identifier,
-              m.title,
-              (SELECT issue_text.description FROM issues issue_text
-                WHERE issue_text.id = m.id AND issue_text.company_id = ${companyId}) AS description,
-              m.status,
-              m.display_status AS "displayStatus",
-              m.priority,
-              m.assignee_agent_id AS "assigneeAgentId",
-              m.assignee_user_id AS "assigneeUserId",
-              m.project_id AS "projectId",
-              m.created_at AS "createdAt",
-              m.updated_at AS "updatedAt",
-              ${scoreSql} AS score,
-              array_remove(ARRAY[
-                CASE WHEN m.ident_exact OR m.ident_starts OR m.ident_phrase OR m.ident_token THEN 'identifier' END,
-                CASE WHEN m.title_token OR m.fuzzy_title THEN 'title' END,
-                CASE WHEN m.desc_token THEN 'description' END,
-                CASE WHEN m.comment_match THEN 'comment' END,
-                CASE WHEN m.document_match THEN 'document' END
-              ], NULL)::text[] AS "matchedFields"
-            FROM matched m
-            ${branchWhere([...facetsAll, scopeCond])}
-            ORDER BY ${orderBySql}
-            LIMIT ${fetchLimit}
+              ranked.id,
+              ranked.identifier,
+              ranked.title,
+              issue_text.description,
+              ranked.status,
+              ranked.display_status AS "displayStatus",
+              ranked.priority,
+              ranked.assignee_agent_id AS "assigneeAgentId",
+              ranked.assignee_user_id AS "assigneeUserId",
+              ranked.project_id AS "projectId",
+              ranked.created_at AS "createdAt",
+              ranked.updated_at AS "updatedAt",
+              ranked.score,
+              ${matchedFieldsSql} AS "matchedFields"
+            FROM (
+              SELECT
+                m.id,
+                m.identifier,
+                m.title,
+                m.status,
+                m.display_status,
+                m.priority,
+                m.assignee_agent_id,
+                m.assignee_user_id,
+                m.project_id,
+                m.created_at,
+                m.updated_at,
+                m.ident_exact,
+                m.ident_starts,
+                m.fuzzy_title,
+                m.comment_match,
+                m.document_match,
+                ${scoreSql} AS score
+              FROM matched m
+              ${branchWhere([...facetsAll, scopeCond])}
+              ORDER BY ${orderBySql}
+              LIMIT ${fetchLimitSql}
+            ) ranked
+            INNER JOIN issues issue_text
+              ON issue_text.id = ranked.id
+              AND issue_text.company_id = ${companyId}
           )`);
         }
 
+        const filterExpr = (conditions: SQL[]) =>
+          conditions.length > 0 ? sql`FILTER (WHERE ${sql.join(conditions, sql` AND `)})` : sql``;
+        const scalarSelects: SQL[] = [];
+        const scalarValues: SQL[] = [];
+        let scalarIndex = 0;
+        const addScalarCount = (kind: string, value: string | null, conditions: SQL[]) => {
+          const alias = sql.raw(`c_${scalarIndex++}`);
+          scalarSelects.push(sql`count(*) ${filterExpr(conditions)}::int AS ${alias}`);
+          scalarValues.push(sql`(${kind}::text, ${value === null ? sql`NULL::text` : sql`${value}::text`}, agg.${alias})`);
+        };
+
         if (scope === "all" || scope === "issues") {
-          branches.push(sql`SELECT 'type:issue' AS kind, NULL::text AS value, count(*)::int AS count ${countTail} FROM matched m ${branchWhere([...facetsAll, titleCond])}`);
+          addScalarCount("type:issue", null, [...facetsAll, titleCond]);
         }
         if (hasSearchText && (scope === "all" || scope === "comments")) {
-          branches.push(sql`SELECT 'type:comment' AS kind, NULL::text AS value, count(*)::int AS count ${countTail} FROM matched m ${branchWhere([...facetsAll, flagScopeCondition("m", "comments")])}`);
+          addScalarCount("type:comment", null, [...facetsAll, flagScopeCondition("m", "comments")]);
         }
         if (hasSearchText && (scope === "all" || scope === "documents")) {
-          branches.push(sql`SELECT 'type:document' AS kind, NULL::text AS value, count(*)::int AS count ${countTail} FROM matched m ${branchWhere([...facetsAll, flagScopeCondition("m", "documents")])}`);
+          addScalarCount("type:document", null, [...facetsAll, flagScopeCondition("m", "documents")]);
         }
 
-        const facetBranch = (kind: string, valueSql: SQL, omit: CompanySearchIssueFilterKey, extra: SQL[] = []) => sql`
-          SELECT ${kind}::text AS kind, ${valueSql}::text AS value, count(*)::int AS count ${countTail}
-          FROM matched m
-          ${branchWhere([optionCond, ...matchedFacetConditions(companyId, query, omit), ...extra])}
-          GROUP BY 2
-        `;
-        branches.push(facetBranch("facet:status", sql`m.status`, "status"));
-        branches.push(facetBranch("facet:displayStatus", sql`m.display_status`, "status"));
-        branches.push(facetBranch("facet:priority", sql`m.priority`, "priority"));
-        branches.push(facetBranch("facet:assigneeAgentId", sql`m.assignee_agent_id`, "assigneeAgentId", [sql`m.assignee_agent_id IS NOT NULL`]));
-        branches.push(facetBranch("facet:assigneeUserId", sql`m.assignee_user_id`, "assigneeUserId", [sql`m.assignee_user_id IS NOT NULL`]));
-        branches.push(facetBranch("facet:projectId", sql`m.project_id`, "projectId", [sql`m.project_id IS NOT NULL`]));
+        const updatedBaseQuery = { ...query, updatedWithin: undefined, updatedAfter: undefined };
+        const updatedBaseFacets = matchedFacetConditions(companyId, updatedBaseQuery);
+        for (const option of COMPANY_SEARCH_UPDATED_WITHIN_OPTIONS) {
+          const start = updatedWithinStart(option);
+          if (!start) continue;
+          addScalarCount("facet:updatedWithin", option, [
+            optionCond,
+            ...updatedBaseFacets,
+            sql`m.updated_at >= ${start.toISOString()}::timestamptz`,
+          ]);
+        }
+
+        if (scopeIncludesIssues(scope)) {
+          addScalarCount("total:current", null, [scopeCond, ...facetsAll]);
+          if (filtersActive.length > 0) {
+            addScalarCount("total:unfiltered", null, [scopeCond]);
+            for (const filter of filtersActive) {
+              addScalarCount(`total:omit:${filter.key}`, null, [scopeCond, ...matchedFacetConditions(companyId, query, filter.key)]);
+            }
+          }
+        }
+
+        const membershipWindow = companySearchUpdatedWithinMs(query.updatedWithin);
+        if (options?.onNextMembershipChange && membershipWindow !== null && scopeIncludesIssues(scope)) {
+          // Includes rows outside the visible page: their expiry can move an
+          // offset/priority-ranked result into the watched set without a write.
+          const expiryAlias = sql.raw(`t_${scalarIndex++}`);
+          scalarSelects.push(sql`min(m.updated_at) ${filterExpr([scopeCond, ...facetsAll])}::text AS ${expiryAlias}`);
+          scalarValues.push(sql`('membership-expiry'::text, agg.${expiryAlias}, 0::int)`);
+        }
+
+        if (scalarSelects.length > 0) {
+          branches.push(sql`
+            SELECT v.kind, v.value, v.count ${countTail}
+            FROM (
+              SELECT ${sql.join(scalarSelects, sql`, `)}
+              FROM matched m
+            ) agg
+            CROSS JOIN LATERAL (
+              VALUES ${sql.join(scalarValues, sql`, `)}
+            ) AS v(kind, value, count)
+          `);
+        }
+
+        const activeFilterKeySet = new Set(filtersActive.map((filter) => filter.key));
+        const facetSpecs: Array<{
+          kind: string;
+          columnSql: SQL;
+          omit: CompanySearchIssueFilterKey;
+          nonNull?: boolean;
+        }> = [
+          { kind: "facet:status", columnSql: sql`m.status`, omit: "status" },
+          { kind: "facet:displayStatus", columnSql: sql`m.display_status`, omit: "status" },
+          { kind: "facet:priority", columnSql: sql`m.priority`, omit: "priority" },
+          { kind: "facet:assigneeAgentId", columnSql: sql`m.assignee_agent_id`, omit: "assigneeAgentId", nonNull: true },
+          { kind: "facet:assigneeUserId", columnSql: sql`m.assignee_user_id`, omit: "assigneeUserId", nonNull: true },
+          { kind: "facet:projectId", columnSql: sql`m.project_id`, omit: "projectId", nonNull: true },
+        ];
+        const facetGroups = new Map<string, { omit?: CompanySearchIssueFilterKey; specs: typeof facetSpecs }>();
+        for (const spec of facetSpecs) {
+          const groupKey = activeFilterKeySet.has(spec.omit) ? spec.omit : "__all__";
+          let group = facetGroups.get(groupKey);
+          if (!group) {
+            group = { omit: groupKey === "__all__" ? undefined : spec.omit, specs: [] };
+            facetGroups.set(groupKey, group);
+          }
+          group.specs.push(spec);
+        }
+        for (const { omit, specs } of facetGroups.values()) {
+          const groupConditions = [optionCond, ...matchedFacetConditions(companyId, query, omit)];
+          if (specs.length === 1) {
+            const spec = specs[0]!;
+            const extra = spec.nonNull ? [sql`${spec.columnSql} IS NOT NULL`] : [];
+            branches.push(sql`
+              SELECT ${spec.kind}::text AS kind, ${spec.columnSql}::text AS value, count(*)::int AS count ${countTail}
+              FROM matched m
+              ${branchWhere([...groupConditions, ...extra])}
+              GROUP BY 2
+            `);
+          } else {
+            const kindCases = specs.map((spec) => sql`WHEN grouping(${spec.columnSql}) = 0 THEN ${spec.kind}::text`);
+            const valueCases = specs.map((spec) => sql`WHEN grouping(${spec.columnSql}) = 0 THEN ${spec.columnSql}::text`);
+            const groupingSets = specs.map((spec) => sql`(${spec.columnSql})`);
+            branches.push(sql`
+              SELECT
+                CASE ${sql.join(kindCases, sql` `)} END AS kind,
+                CASE ${sql.join(valueCases, sql` `)} END AS value,
+                count(*)::int AS count
+                ${countTail}
+              FROM matched m
+              ${branchWhere(groupConditions)}
+              GROUP BY GROUPING SETS (${sql.join(groupingSets, sql`, `)})
+            `);
+          }
+        }
+
         branches.push(sql`
           SELECT 'facet:labelId' AS kind, matched_labels.label_id::text AS value, count(DISTINCT m.id)::int AS count ${countTail}
           FROM matched m
@@ -716,41 +847,11 @@ export function companySearchService(db: Db) {
           GROUP BY 2
         `);
 
-        const updatedBaseQuery = { ...query, updatedWithin: undefined, updatedAfter: undefined };
-        const updatedBaseFacets = matchedFacetConditions(companyId, updatedBaseQuery);
-        for (const option of COMPANY_SEARCH_UPDATED_WITHIN_OPTIONS) {
-          const start = updatedWithinStart(option);
-          if (!start) continue;
-          branches.push(sql`
-            SELECT 'facet:updatedWithin'::text AS kind, ${option}::text AS value, count(*)::int AS count ${countTail}
-            FROM matched m
-            ${branchWhere([optionCond, ...updatedBaseFacets, sql`m.updated_at >= ${start.toISOString()}::timestamptz`])}
-          `);
-        }
-
-        if (scopeIncludesIssues(scope)) {
-          branches.push(sql`SELECT 'total:current' AS kind, NULL::text AS value, count(*)::int AS count ${countTail} FROM matched m ${branchWhere([scopeCond, ...facetsAll])}`);
-          if (filtersActive.length > 0) {
-            branches.push(sql`SELECT 'total:unfiltered' AS kind, NULL::text AS value, count(*)::int AS count ${countTail} FROM matched m ${branchWhere([scopeCond])}`);
-            for (const filter of filtersActive) {
-              branches.push(sql`
-                SELECT ${`total:omit:${filter.key}`}::text AS kind, NULL::text AS value, count(*)::int AS count ${countTail}
-                FROM matched m
-                ${branchWhere([scopeCond, ...matchedFacetConditions(companyId, query, filter.key)])}
-              `);
-            }
-          }
-        }
-
-        const membershipWindow = companySearchUpdatedWithinMs(query.updatedWithin);
-        if (options?.onNextMembershipChange && membershipWindow !== null && scopeIncludesIssues(scope)) {
-          // Includes rows outside the visible page: their expiry can move an
-          // offset/priority-ranked result into the watched set without a write.
-          branches.push(sql`SELECT 'membership-expiry' AS kind, min(m.updated_at)::text AS value,
-            0::int AS count ${countTail} FROM matched m ${branchWhere([scopeCond, ...facetsAll])}`);
-        }
         const resultRows = await db.execute(sql`
-          ${taskSearchCtes(companyId, taskSearch, scope !== "issues", and(...issueFilters), options?.issueReadCondition)}
+          ${taskSearchCtes(companyId, taskSearch, scope !== "issues", and(...issueFilters), options?.issueReadCondition, {
+            includeDisplayStatus: true,
+            includeFieldMatchFlags: false,
+          })}
           ${sql.join(branches, sql` UNION ALL `)}
         `) as unknown as Array<SearchAggregateRow & Omit<IssueSearchRow, "commentSnippet" | "commentId" | "documentSnippet" | "documentTitle" | "documentKey">>;
 
@@ -911,9 +1012,11 @@ export function companySearchService(db: Db) {
       ], containsPattern, tokenPatternArray);
       const projectReadCondition = options?.projectReadCondition ?? sql<boolean>`true`;
 
-      async function fetchAgentRows() {
-        if (options?.issueResultsOnly || !hasSearchText || !scopeIncludesAgents(scope) || hasIssueOnlyFilters) return [];
-        return db
+      async function fetchAgentsWithCount() {
+        if (options?.issueResultsOnly || !hasSearchText || !scopeIncludesAgents(scope) || hasIssueOnlyFilters) {
+          return { rows: [] as SimpleSearchRow[], count: 0 };
+        }
+        const rows = await db
           .select({
             id: agents.id,
             title: agents.name,
@@ -921,28 +1024,39 @@ export function companySearchService(db: Db) {
             role: agents.role,
             createdAt: agents.createdAt,
             updatedAt: agents.updatedAt,
+            totalCount: sql<number>`count(*) OVER()::int`,
           })
           .from(agents)
           .where(and(eq(agents.companyId, companyId), simpleCondition))
           .orderBy(desc(agents.updatedAt), desc(agents.id))
-          .limit(fetchLimit);
+          .limit(fetchLimitSql as unknown as number);
+        return { rows, count: Number(rows[0]?.totalCount ?? 0) };
       }
 
-      async function fetchProjectRows() {
-        if (options?.issueResultsOnly || !hasSearchText || !scopeIncludesProjects(scope) || hasIssueOnlyFilters) return [];
-        return db
+      async function fetchProjectsWithCount() {
+        if (options?.issueResultsOnly || !hasSearchText || !scopeIncludesProjects(scope) || hasIssueOnlyFilters) {
+          return { rows: [] as SimpleSearchRow[], count: 0 };
+        }
+        const rows = await db
           .select({
             id: projects.id,
             title: projects.name,
             description: projects.description,
             createdAt: projects.createdAt,
             updatedAt: projects.updatedAt,
+            totalCount: sql<number>`count(*) OVER()::int`,
           })
           .from(projects)
           .where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt), projectCondition, projectReadCondition))
           .orderBy(desc(projects.updatedAt), desc(projects.id))
-          .limit(fetchLimit);
+          .limit(fetchLimitSql as unknown as number);
+        return { rows, count: Number(rows[0]?.totalCount ?? 0) };
       }
+
+      const artifactQuery = normalizedQuery.slice(0, COMPANY_ARTIFACTS_MAX_QUERY_LENGTH);
+      const artifactContainsPattern = artifactQuery.length > 0
+        ? `%${artifactQuery.replace(/[\\%_]/g, (match) => `\\${match}`)}%`
+        : "__paperclip_no_match__";
 
       async function countArtifacts(filters: CompanySearchQuery = query) {
         if (options?.issueResultsOnly || !hasSearchText) return 0;
@@ -958,35 +1072,31 @@ export function companySearchService(db: Db) {
           eq(documents.companyId, companyId),
           or(isNotNull(documents.createdByAgentId), isNotNull(documents.updatedByAgentId))!,
           notInArray(issueDocuments.key, [...SYSTEM_ISSUE_DOCUMENT_KEYS]),
-          sql<boolean>`(
-            coalesce(${documents.title}, '') ILIKE ${containsPattern} ESCAPE '\\'
-            OR ${documents.latestBody} ILIKE ${containsPattern} ESCAPE '\\'
-            OR coalesce(${issues.identifier}, '') ILIKE ${containsPattern} ESCAPE '\\'
-            OR ${issues.title} ILIKE ${containsPattern} ESCAPE '\\'
-          )`,
+          documentArtifactSearchCondition(companyId, artifactContainsPattern),
           ...artifactIssueConditions,
         ];
         const workProductConditions = [
           eq(issueWorkProducts.companyId, companyId),
           eq(issueWorkProducts.type, "artifact"),
           eq(issueWorkProducts.provider, "paperclip"),
-          sql<boolean>`(
-            ${issueWorkProducts.title} ILIKE ${containsPattern} ESCAPE '\\'
-            OR coalesce(${issueWorkProducts.summary}, '') ILIKE ${containsPattern} ESCAPE '\\'
-            OR coalesce(${issues.identifier}, '') ILIKE ${containsPattern} ESCAPE '\\'
-            OR ${issues.title} ILIKE ${containsPattern} ESCAPE '\\'
-          )`,
+          workProductArtifactSearchCondition(companyId, artifactContainsPattern),
           ...artifactIssueConditions,
         ];
         const attachmentConditions = [
           eq(issueAttachments.companyId, companyId),
           isNull(issueAttachments.issueCommentId),
           isNotNull(assets.createdByAgentId),
-          sql<boolean>`(
-            coalesce(${assets.originalFilename}, '') ILIKE ${containsPattern} ESCAPE '\\'
-            OR coalesce(${issues.identifier}, '') ILIKE ${containsPattern} ESCAPE '\\'
-            OR ${issues.title} ILIKE ${containsPattern} ESCAPE '\\'
+          sql<boolean>`NOT EXISTS (
+            SELECT 1
+            FROM ${issueWorkProducts} AS "dedupe_work_product"
+            WHERE "dedupe_work_product"."company_id" = ${issueAttachments.companyId}
+              AND "dedupe_work_product"."issue_id" = ${issueAttachments.issueId}
+              AND "dedupe_work_product"."type" = 'artifact'
+              AND "dedupe_work_product"."provider" = 'paperclip'
+              AND "dedupe_work_product"."metadata"->>'attachmentId' = ${issueAttachments.id}::text
+              AND ${dedupeWorkProductTextMatchCondition(artifactContainsPattern)}
           )`,
+          attachmentArtifactSearchCondition(companyId, artifactContainsPattern),
           ...artifactIssueConditions,
         ];
         const [documentRows, workProductRows, attachmentRows] = await Promise.all([
@@ -1031,29 +1141,37 @@ export function companySearchService(db: Db) {
         return Number(rows[0]?.count ?? 0);
       }
 
-      async function fetchArtifactRows() {
-        if (options?.issueResultsOnly || !hasSearchText || !scopeIncludesArtifacts(scope)) return [];
+      async function fetchArtifactsWithCount() {
+        if (options?.issueResultsOnly || !hasSearchText || !scopeIncludesArtifacts(scope)) {
+          return { rows: [] as CompanyArtifact[], count: 0 };
+        }
+        const artifactFetchLimit = Math.min(fetchLimit, COMPANY_ARTIFACTS_MAX_LIMIT);
         const result = await companyArtifactsService(db).list(companyId, {
-          q: normalizedQuery.slice(0, COMPANY_ARTIFACTS_MAX_QUERY_LENGTH),
-          limit: Math.min(fetchLimit, COMPANY_ARTIFACTS_MAX_LIMIT),
-        }, { issueConditions: issueFilters, readCondition: options?.issueReadCondition });
-        return result.artifacts;
+          q: artifactQuery,
+          limit: artifactFetchLimit,
+        }, {
+          issueConditions: issueFilters,
+          readCondition: options?.issueReadCondition,
+          includeTotalCount: true,
+        });
+        const count = result.totalCount ?? result.artifacts.length;
+        return { rows: result.artifacts, count };
       }
 
-      const [company, issueSearchData, artifactRows, agentRows, projectRows, artifactCount, agentCount, projectCount] = await Promise.all([
+      const [company, issueSearchData, artifactData, agentData, projectData] = await Promise.all([
         db
           .select({ issuePrefix: companies.issuePrefix })
           .from(companies)
           .where(eq(companies.id, companyId))
           .then((rows) => rows[0] ?? null),
         fetchIssueSearchData(),
-        fetchArtifactRows(),
-        fetchAgentRows(),
-        fetchProjectRows(),
-        scopeIncludesArtifacts(scope) ? countArtifacts(query) : Promise.resolve(0),
-        scopeIncludesAgents(scope) ? countAgents(query) : Promise.resolve(0),
-        scopeIncludesProjects(scope) ? countProjects(query) : Promise.resolve(0),
+        fetchArtifactsWithCount(),
+        fetchAgentsWithCount(),
+        fetchProjectsWithCount(),
       ]);
+      const { rows: artifactRows, count: artifactCount } = artifactData;
+      const { rows: agentRows, count: agentCount } = agentData;
+      const { rows: projectRows, count: projectCount } = projectData;
       const prefix = routePrefix(company?.issuePrefix);
       const { rows: issueRows, aggregates } = issueSearchData;
 

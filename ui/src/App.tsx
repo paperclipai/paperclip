@@ -40,7 +40,7 @@ import { QueryClientContext, useQuery } from "@tanstack/react-query";
 import { prefetchInboxMineIssues } from "./hooks/useInboxMineIssues";
 import { useDialogActions, useDialogState } from "./context/DialogContext";
 import { loadLastInboxTab } from "./lib/inbox";
-import { isLikelyMineRoute, TASK_VIEW_PARAM, taskViewForInboxTab, type TaskViewKey } from "./lib/task-views";
+import { isLikelyMineRoute, saveTasksBareRouteContext, TASK_VIEW_PARAM, taskViewForInboxTab, type TaskViewKey } from "./lib/task-views";
 import {
   isOnboardingWizardActive,
   onboardingStepForCompany,
@@ -92,19 +92,12 @@ const Workspaces = lazy(() => import("./pages/Workspaces").then((module) => ({ d
 const Search = lazy(() => import("./pages/Search").then((module) => ({ default: module.Search })));
 const Routines = lazy(() => import("./pages/Routines").then((module) => ({ default: module.Routines })));
 const StatusCards = lazy(() => import("./pages/StatusCards").then((module) => ({ default: module.StatusCards })));
+import { RecordsExperimentalGate } from "./components/records/RecordsExperimentalGate";
+
 const RecordDatabases = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDatabases })));
 const RecordDetail = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDetail })));
 const RecordPathRoute = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordPathRoute })));
 const RequirementDetail = lazy(() => import("./components/coordination/RecordRequirementsSection").then((module) => ({ default: module.RequirementDetail })));
-
-function RecordsExperimentalGate({ children }: { children: ReactNode }) {
-  const { data: experimentalSettings, isFetched } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-  });
-  if (!isFetched) return null;
-  return experimentalSettings?.enableRecords === true ? <>{children}</> : <CompanyHomeRedirect />;
-}
 const RoutineDetail = lazy(() => import("./pages/RoutineDetail").then((module) => ({ default: module.RoutineDetail })));
 const UserProfile = lazy(() => import("./pages/UserProfile").then((module) => ({ default: module.UserProfile })));
 const ExecutionWorkspaceDetail = lazy(() => import("./pages/ExecutionWorkspaceDetail").then((module) => ({ default: module.ExecutionWorkspaceDetail })));
@@ -812,7 +805,25 @@ export function App() {
   const { enabled: coordinatorWorkspaceEnabled, loaded: coordinatorWorkspaceLoaded, userId } = useCoordinatorWorkspaceEnabled();
   const streamlinedUiEnabled = classicStreamlinedUiEnabled || coordinatorWorkspaceEnabled;
   const streamlinedUiLoaded = classicStreamlinedUiLoaded && coordinatorWorkspaceLoaded;
-  const { enabled: combinedInboxTasksEnabled } = useCombinedInboxTasksEnabled();
+  const { enabled: combinedInboxTasksEnabled, loaded: combinedInboxTasksLoaded } = useCombinedInboxTasksEnabled();
+  useEffect(() => {
+    if (!streamlinedUiLoaded || !combinedInboxTasksLoaded) return;
+    saveTasksBareRouteContext({
+      userId,
+      mode: coordinatorWorkspaceEnabled
+        ? "coordinator"
+        : streamlinedUiEnabled && combinedInboxTasksEnabled
+          ? "streamlined"
+          : "organization",
+    });
+  }, [
+    combinedInboxTasksEnabled,
+    combinedInboxTasksLoaded,
+    coordinatorWorkspaceEnabled,
+    streamlinedUiEnabled,
+    streamlinedUiLoaded,
+    userId,
+  ]);
   useEffect(() => {
     // Download the requested collection while access/company checks run. Detail
     // code is already prefetched by row intent; don't compete with the cold list.
@@ -823,10 +834,32 @@ export function App() {
     // Start the Mine snapshot request as soon as company + identity resolve,
     // without waiting for ShellConfigurationGate (workspace preferences) to settle.
     if (!queryClient || !selectedCompanyId || !userId) return;
-    if (isLikelyMineRoute(pathname, search)) {
+    if (
+      isLikelyMineRoute(pathname, search, {
+        companyId: selectedCompanyId,
+        userId,
+        coordinatorEnabled: coordinatorWorkspaceLoaded ? coordinatorWorkspaceEnabled : undefined,
+        combinedInboxTasksEnabled:
+          streamlinedUiLoaded && combinedInboxTasksLoaded
+            ? streamlinedUiEnabled && combinedInboxTasksEnabled
+            : undefined,
+      })
+    ) {
       void prefetchInboxMineIssues(queryClient, selectedCompanyId, userId, { includeAuxiliary: true });
     }
-  }, [pathname, queryClient, search, selectedCompanyId, userId]);
+  }, [
+    combinedInboxTasksEnabled,
+    combinedInboxTasksLoaded,
+    coordinatorWorkspaceEnabled,
+    coordinatorWorkspaceLoaded,
+    pathname,
+    queryClient,
+    search,
+    selectedCompanyId,
+    streamlinedUiEnabled,
+    streamlinedUiLoaded,
+    userId,
+  ]);
 
   // One route tree for both the router and the page-load measurement, so
   // every page is measured under its route pattern.

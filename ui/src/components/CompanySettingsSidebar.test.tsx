@@ -1,0 +1,135 @@
+// @vitest-environment jsdom
+
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { MemoryRouter } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CompanySettingsSidebar } from "./CompanySettingsSidebar";
+import { CompanySettingsSidebar as ProductionCompanySettingsSidebar } from "./CompanySettingsSidebar.production";
+import { sidebarBadgesApi } from "@/api/sidebarBadges";
+import { api } from "@/api/client";
+import { queryKeys } from "@/lib/queryKeys";
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+vi.mock("@/context/CompanyContext", () => ({
+  useCompany: () => ({
+    selectedCompany: { id: "company-1", name: "Acme", issuePrefix: "ACME", status: "active" },
+    selectedCompanyId: "company-1",
+  }),
+}));
+
+vi.mock("@/context/SidebarContext", () => ({
+  useSidebar: () => ({
+    isMobile: false,
+    sidebarOpen: true,
+    setSidebarOpen: vi.fn(),
+    toggleSidebar: vi.fn(),
+  }),
+}));
+
+vi.mock("@/hooks/useCloudInstance", () => ({
+  useCloudInstance: () => null,
+}));
+
+vi.mock("@/hooks/useHiddenSettings", () => ({
+  useHiddenSettings: () => ({ hidden: new Set<string>(), loaded: true }),
+}));
+
+vi.mock("@/plugins/slots", () => ({
+  usePluginSlots: () => ({ slots: [] }),
+}));
+
+vi.mock("@/api/plugins", () => ({
+  pluginsApi: {
+    list: vi.fn(async () => []),
+  },
+}));
+
+describe("CompanySettingsSidebar joins-scoped badge query", () => {
+  let container: HTMLDivElement;
+  let root: Root | null = null;
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    vi.restoreAllMocks();
+  });
+
+  afterEach(async () => {
+    if (root) {
+      await act(async () => {
+        root?.unmount();
+      });
+      root = null;
+    }
+    container.remove();
+  });
+
+  it.each([
+    ["default", CompanySettingsSidebar],
+    ["production", ProductionCompanySettingsSidebar],
+  ] as const)("fetches ?scope=joins under a prefix-invalidatable query key (%s)", async (_variant, SidebarComponent) => {
+    const apiGetSpy = vi.spyOn(api, "get").mockResolvedValue({
+      inbox: 3,
+      approvals: 0,
+      failedRuns: 0,
+      joinRequests: 3,
+      unreadIssueIds: [],
+    });
+    const badgesGetSpy = vi.spyOn(sidebarBadgesApi, "get");
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+      },
+    });
+    // Pre-populate full sidebar badges so we verify the settings sidebar never overwrites them.
+    queryClient.setQueryData(queryKeys.sidebarBadges("company-1"), {
+      inbox: 9,
+      approvals: 2,
+      failedRuns: 4,
+      joinRequests: 3,
+      unreadIssueIds: ["issue-1"],
+    });
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/ACME/company/settings"]}>
+            <SidebarComponent />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(badgesGetSpy).toHaveBeenCalledWith("company-1", { scope: "joins" });
+      expect(apiGetSpy).toHaveBeenCalledWith("/companies/company-1/sidebar-badges?scope=joins");
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("3");
+    });
+
+    // Full sidebar-badges cache entry stays intact while joins-scoped entry lives at [...sidebarBadges, "joins"].
+    expect(queryClient.getQueryData(queryKeys.sidebarBadges("company-1"))).toEqual({
+      inbox: 9,
+      approvals: 2,
+      failedRuns: 4,
+      joinRequests: 3,
+      unreadIssueIds: ["issue-1"],
+    });
+    expect(queryClient.getQueryData([...queryKeys.sidebarBadges("company-1"), "joins"])).toMatchObject({
+      joinRequests: 3,
+    });
+
+    // Prefix invalidation on queryKeys.sidebarBadges("company-1") invalidates and refetches the joins query.
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges("company-1") });
+    });
+    expect(apiGetSpy).toHaveBeenCalledTimes(2);
+  });
+});

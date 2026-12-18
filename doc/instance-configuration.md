@@ -44,6 +44,12 @@ credentials, query strings, fragments, and wildcards are ignored. Matching is
 by exact normalized origin, so allowing one port does not allow another.
 Link-local destinations remain denied even when explicitly listed.
 
+On a Cloud managed instance, the OpenClaw and Hermes gateway adapters follow the
+same rules and use the same list. For a WebSocket gateway, list the `http` or
+`https` form of its origin: `http://host:port` allows `ws://host:port`. On a
+self-hosted instance these two adapters can connect to any address, because the
+gateway often runs on the same machine or network.
+
 ## Company Deletion Toggle
 
 Permanent company deletion needs the company `owner` role, an instance admin or

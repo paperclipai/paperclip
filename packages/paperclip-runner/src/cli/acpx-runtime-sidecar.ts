@@ -34,8 +34,10 @@ import type {
 
 import { acpxProfileClientCapabilities, bindAcpxExtensionTurn, validateAcpxRichEvent, createAcpxProfileExtensionAdapter, type AcpxExtensionInput } from "../drivers/acpx/profile-extensions.js";
 import type { PaperclipQuestionSet } from "../contracts/question-set.js";
-import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, claudePlanProposalEvent, type AcpRuntimeEventShape, createAcpxToolEventNormalizer, createGrokMessageNormalizer } from "../provider-events.js";
+import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, claudePlanProposalEvent, type AcpRuntimeEventShape, createAcpxToolBoundaryMessageNormalizer, createAcpxToolEventNormalizer, createGrokMessageNormalizer } from "../provider-events.js";
 import { acpxOpaqueToolItemId, createClaudeSubagentLineageTracker } from "../claude-subagent-lineage.js";
+import { createAntigravitySubagentLineageTracker } from "../drivers/acpx/antigravity-subagent-lineage.js";
+import { createGrokSubagentLineageTracker } from "../grok-subagent-lineage.js";
 import { claudeHookCanonicalEvent } from "../governance-events.js";
 import { createPiMessageProjection, type PiProjectedMessageEvent } from "../drivers/acpx/pi-message-projection.js";
 import { createKimiMessageProjection, type KimiProjectedMessageEvent } from "../drivers/acpx/kimi-message-boundary.js";
@@ -215,6 +217,7 @@ let bootstrapFailure: Error | null = null;
 let initializedAgent: QualifiedAcpxAgent | null = null;
 let initializedModel: string | null = null;
 let initializedCandidateAdmission: AcpxCandidateStartupAdmission | undefined;
+let grokSubagents: ReturnType<typeof createGrokSubagentLineageTracker<AcpRuntimeEventShape>> | null = null;
 let inputClosed = false;
 const tools = new Map<string, PendingTool>();
 const abortedTools = new Map<string, string>();
@@ -349,6 +352,9 @@ async function dispatch(
     }
     if (!initializedModel) throw new Error("initialize the ACPX sidecar first");
     const params = sidecarRequestContract(() => parseOpenParams(request.params));
+    grokSubagents = params.agent === "grok"
+      ? createGrokSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool"))
+      : null;
     if (
       params.agent !== initializedAgent ||
       params.model !== initializedModel
@@ -775,13 +781,40 @@ function createRuntimeEventStep(
   const piMessages = initializedAgent === "pi" ? createPiMessageProjection<AcpRuntimeEvent>() : null;
   const kimiMessages = initializedAgent === "kimi" ? createKimiMessageProjection<AcpRuntimeEvent>() : null;
   const normalizeMessage = kimiMessages ? kimiMessages.normalize : piMessages ? piMessages.normalize : initializedAgent === "grok"
-    ? createGrokMessageNormalizer<AcpRuntimeEvent>() : (event: AcpRuntimeEvent) => event;
-  // Claude subagent lineage reads the bounded `_meta` and `rawInput` before
-  // they are dropped at this boundary. Only display data leaves: a
-  // schema-checked delegation rich event and a child tool's parent id.
+    ? createGrokMessageNormalizer<AcpRuntimeEvent>()
+    : initializedAgent === "antigravity"
+      ? createAcpxToolBoundaryMessageNormalizer<AcpRuntimeEvent>("antigravity")
+      : (event: AcpRuntimeEvent) => event;
+  // Subagent lineage reads the bounded `_meta`, `rawInput`, and Antigravity
+  // swarm annotations before they are dropped at this boundary. Only display
+  // data leaves: a schema-checked delegation rich event and any child parent id.
+  const antigravitySubagents = initializedAgent === "antigravity"
+    ? createAntigravitySubagentLineageTracker<AcpRuntimeEventShape>()
+    : null;
   const trackSubagents = initializedAgent === "claude"
     ? createClaudeSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool"))
-    : null;
+    : initializedAgent === "grok"
+      ? (grokSubagents ??= createGrokSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool")))
+      : antigravitySubagents;
+  const emitDelegationRichEvents = (
+    lineageEvent: AcpRuntimeEventShape & { paperclipSubagent?: { delegationId?: string } },
+    fallbackToolCallId: string,
+  ): void => {
+    if (!lineageEvent.paperclipSubagent) return;
+    // Rust names the tool call (and each child's parentItemId) with
+    // acpx_opaque_item_id; the delegation must use the same identity.
+    const delegationId = acpxOpaqueToolItemId(String(lineageEvent.paperclipSubagent.delegationId ?? fallbackToolCallId));
+    for (const mapped of canonicalProviderEventsFromAcpxRuntimeEvent(lineageEvent, `${currentTurnId}:subagent`, currentTurnId)) {
+      if (mapped.payload.schema !== "paperclip.delegation.v1") continue;
+      const rich = withDelegationIdentity(mapped, delegationId);
+      try {
+        validateAcpxRichEvent(rich);
+        emit("runtime.rich_event", { ...rich }, currentTurnId);
+      } catch {
+        // Display-only lineage must never fail the provider turn.
+      }
+    }
+  };
   const projectToolEvent = acpxProfileActivity(openParams?.agent ?? initializedAgent).createToolEventProjection?.()
     ?? ((event: AcpRuntimeEvent) => event);
   const accept = (raw: AcpRuntimeEvent): void => {
@@ -804,30 +837,58 @@ function createRuntimeEventStep(
           type: "tool_call",
           toolCallId: sanitized.toolCallId,
           tag: event.tag,
+          title: event.title,
           status: event.status,
           rawInput: event.rawInput,
           rawOutput: event.rawOutput,
+          content: event.content,
+          paperclipToolDetail: (event as { paperclipToolDetail?: unknown }).paperclipToolDetail,
+          paperclipAntigravitySwarm: (event as { paperclipAntigravitySwarm?: unknown }).paperclipAntigravitySwarm,
           _meta: boundedAcpMeta((event as { _meta?: unknown })._meta),
         })
       : null;
     if (lineage?.paperclipParentToolCallId) sanitized.parentToolCallId = lineage.paperclipParentToolCallId;
     emit("runtime.event", sanitized, currentTurnId);
     if (lineage?.paperclipSubagent) {
-      // Rust names the tool call (and each child's parentItemId) with
-      // acpx_opaque_item_id; the delegation must use the same identity.
-      const delegationId = acpxOpaqueToolItemId(String(sanitized.toolCallId));
-      for (const mapped of canonicalProviderEventsFromAcpxRuntimeEvent(lineage, `${currentTurnId}:subagent`, currentTurnId)) {
-        const rich = withDelegationIdentity(mapped, delegationId);
-        try {
-          validateAcpxRichEvent(rich);
-          emit("runtime.rich_event", { ...rich }, currentTurnId);
-        } catch {
-          // Display-only lineage must never fail the provider turn.
+      emitDelegationRichEvents(lineage, String(sanitized.toolCallId));
+    }
+    if (lineage?.paperclipSettledSubagents?.length) {
+      for (const settled of lineage.paperclipSettledSubagents) {
+        const delegationId = acpxOpaqueToolItemId(settled.toolCallId);
+        for (const mapped of canonicalProviderEventsFromAcpxRuntimeEvent(
+          {
+            type: "tool_call",
+            tag: "tool_call_update",
+            toolCallId: settled.toolCallId,
+            status: settled.subagent.state ?? "completed",
+            paperclipSubagent: settled.subagent,
+          },
+          `${currentTurnId}:subagent`,
+          currentTurnId,
+        )) {
+          const rich = withDelegationIdentity(mapped, delegationId);
+          try {
+            validateAcpxRichEvent(rich);
+            emit("runtime.rich_event", { ...rich }, currentTurnId);
+          } catch {
+            // Display-only lineage must never fail the provider turn.
+          }
         }
       }
     }
   };
-  return { accept, settle: () => { piMessages?.settle(); kimiMessages?.settle(); } };
+  return {
+    accept,
+    settle: () => {
+      piMessages?.settle();
+      kimiMessages?.settle();
+      if (antigravitySubagents) {
+        for (const settled of antigravitySubagents.settle()) {
+          emitDelegationRichEvents(settled, String(settled.toolCallId ?? ""));
+        }
+      }
+    },
+  };
 }
 
 /** Turns whose native plan approval was declined after capturing the proposal. */

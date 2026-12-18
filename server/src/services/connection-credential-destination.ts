@@ -144,6 +144,12 @@ async function catalogApp(
   const [application] = await db.select({ key: toolApplications.applicationKey, metadata: toolApplications.metadata }).from(toolApplications)
     .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, connection.companyId)))
     .limit(1);
+  return appFromApplication(application, connection);
+}
+
+type ApplicationLabels = { key: string | null; metadata: unknown };
+
+export function appFromApplication(application: ApplicationLabels | null | undefined, connection: Settings): AppDefinition | null {
   const labels = [connection.config.sourceTemplateKey, connection.transportConfig?.sourceTemplateKey];
   for (const slug of [
     /^app-gallery:([^:]+)/.exec(application?.key ?? "")?.[1],
@@ -169,9 +175,12 @@ async function matchesCatalog(
   db: DestinationDb,
   connection: Pick<Connection, "companyId" | "applicationId" | "transport"> & Settings,
 ): Promise<boolean> {
+  return !credentialDestinations(connection.config).endpoint || matchesApp(await catalogApp(db, connection), connection);
+}
+
+export function matchesApp(app: AppDefinition | null, connection: Pick<Connection, "transport"> & Settings): boolean {
   const { endpoint, tokenEndpoint } = credentialDestinations(connection.config);
   if (!endpoint) return true;
-  const app = await catalogApp(db, connection);
   const origins = app && catalogOrigins(app, connection);
   if (!app || !origins) return true;
   if (!origins.includes(endpoint) && !providerHost(app, connection)) return false;
@@ -205,15 +214,17 @@ function providerHost(app: AppDefinition, connection: Pick<Connection, "transpor
 const sameSettings = (left: Record<string, string> = {}, right: Record<string, string> = {}) =>
   HOST_SETTINGS.every((key) => left[key] === right[key]);
 
-function sameDestinations(recorded: ConnectionCredentialDestinations, current: ConnectionCredentialDestinations) {
+export function sameDestinations(recorded: ConnectionCredentialDestinations, current: ConnectionCredentialDestinations) {
   return recorded.endpoint === current.endpoint && sameSettings(recorded.settings, current.settings)
     // An endpoint first discovered after the record was written has no earlier value to compare.
     && (!recorded.tokenEndpoint || !current.tokenEndpoint || recorded.tokenEndpoint === current.tokenEndpoint)
     && (!recorded.broker || (current.broker ?? []).every((origin) => recorded.broker!.includes(origin)));
 }
 
+export const ADDRESS_CHANGED_MESSAGE = "This app's address has changed since you signed in, so your sign-in wasn't sent. Add the app again to keep using it.";
+
 function destinationChanged(connection: Pick<Connection, "id">) {
-  return unprocessable("This app's address has changed since you signed in, so your sign-in wasn't sent. Add the app again to keep using it.", {
+  return unprocessable(ADDRESS_CHANGED_MESSAGE, {
     code: CREDENTIAL_DESTINATION_CHANGED, connectionId: connection.id, setupUrl: ADD_APP_URL,
   });
 }
@@ -225,7 +236,7 @@ function addressInUse(connection: Pick<Connection, "id">, what = "address") {
 }
 
 /** False when another writer recorded the destinations or changed the settings first. */
-async function recordDestinations(
+export async function recordDestinations(
   db: DestinationDb, connection: Pick<Connection, "id" | "companyId" | "config">, destinations: ConnectionCredentialDestinations,
 ): Promise<boolean> {
   const rows = await db.update(toolConnections).set({ credentialDestinations: destinations }).where(and(
@@ -233,26 +244,6 @@ async function recordDestinations(
     isNull(toolConnections.credentialDestinations), eq(toolConnections.config, connection.config),
   )).returning({ id: toolConnections.id });
   return rows.length > 0;
-}
-
-/**
- * Record the destinations of connections saved before the column existed. It runs
- * at startup, before the server takes requests, so an older server that still runs
- * during a rollout cannot move a connection unnoticed. A gallery connection that
- * does not match the gallery stays unrecorded, and its credential stays unused.
- */
-export async function recordExistingCredentialDestinations(db: Db): Promise<number> {
-  const rows = await db.select().from(toolConnections).where(and(
-    isNull(toolConnections.credentialDestinations), ne(toolConnections.status, "archived"),
-    inArray(toolConnections.transport, ["mcp_remote", "rest_api"]),
-  ));
-  let recorded = 0;
-  for (const connection of rows) {
-    const destinations = credentialDestinations(connection.config);
-    if (Object.keys(destinations).length === 0 || !(await matchesCatalog(db, connection))) continue;
-    if (await recordDestinations(db, connection, destinations)) recorded += 1;
-  }
-  return recorded;
 }
 
 /**
@@ -322,14 +313,24 @@ function keepsAddress(existing: Settings, next: Settings): boolean {
 
 /** True when a token, key or external sign-in is saved on the connection or on anyone's grant. */
 async function holdsSecret(db: DestinationDb, connection: Connection): Promise<boolean> {
+  return (await connectionsHoldingSecret(db, [connection])).has(connection.id);
+}
+
+export async function connectionsHoldingSecret(db: DestinationDb, connections: Connection[]): Promise<Set<string>> {
   // A client that Paperclip registered itself is replaced along with its server.
-  const ownRefs = connection.credentialSecretRefs.filter((ref) => connection.ownership !== "dcr" || ref.configPath !== "oauth.client_secret");
-  if (connection.credentialRefs.length || ownRefs.length || connection.externalCredential) return true;
-  const grants = await db.select({ refs: connectionGrants.credentialSecretRefs, external: connectionGrants.externalCredential })
-    .from(connectionGrants).where(and(
-      eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id),
-    ));
-  return grants.some((grant) => grant.refs.length > 0 || grant.external);
+  const holdsOwn = (connection: Connection) => connection.credentialRefs.length > 0 || Boolean(connection.externalCredential)
+    || connection.credentialSecretRefs.some((ref) => connection.ownership !== "dcr" || ref.configPath !== "oauth.client_secret");
+  const held = new Set(connections.filter(holdsOwn).map(({ id }) => id));
+  const rest = connections.filter(({ id }) => !held.has(id));
+  if (rest.length === 0) return held;
+  const grants = await db.select({
+    connectionId: connectionGrants.connectionId, refs: connectionGrants.credentialSecretRefs, external: connectionGrants.externalCredential,
+  }).from(connectionGrants).where(and(
+    inArray(connectionGrants.companyId, [...new Set(rest.map(({ companyId }) => companyId))]),
+    inArray(connectionGrants.connectionId, rest.map(({ id }) => id)),
+  ));
+  for (const grant of grants) if (grant.refs.length > 0 || grant.external) held.add(grant.connectionId);
+  return held;
 }
 
 async function holdsCredential(db: DestinationDb, connection: Connection): Promise<boolean> {

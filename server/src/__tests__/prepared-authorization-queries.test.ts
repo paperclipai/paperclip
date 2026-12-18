@@ -292,4 +292,82 @@ describe.skipIf(!supported)("prepared authorization hot-loop queries", () => {
       `[prepared-authz-bench] ${iterations}x(agent+runPolicy+issue+membership): before=${beforeMs.toFixed(2)}ms after=${afterMs.toFixed(2)}ms speedup=${(beforeMs / Math.max(afterMs, 0.01)).toFixed(1)}x`,
     );
   });
+
+  it("reuses cached prepared statements in single-actor decideReadsForActors across privacy and bypass shapes", async () => {
+    const memberUserId = `member-${randomUUID()}`;
+    const now = new Date();
+    await db.insert(authUsers).values({
+      id: memberUserId,
+      name: "Member User",
+      email: `${memberUserId}@example.com`,
+      emailVerified: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: memberUserId,
+      status: "active",
+      membershipRole: "member",
+    });
+    const [privateProject] = await db
+      .insert(projects)
+      .values({
+        companyId,
+        name: "Private Prepared Project",
+        status: "in_progress",
+        visibility: "private",
+      })
+      .returning();
+    const [privateIssue] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        projectId: privateProject.id,
+        title: "Private Prepared Issue",
+        status: "todo",
+        priority: "medium",
+        visibility: "private",
+      })
+      .returning();
+
+    const resources = [
+      { type: "issue" as const, companyId, issueId, projectId },
+      { type: "issue" as const, companyId, issueId: privateIssue.id, projectId: privateProject.id },
+      { type: "project" as const, companyId, projectId: privateProject.id },
+    ];
+    const actors = [
+      { type: "board" as const, userId: memberUserId, source: "session" as const, isInstanceAdmin: false },
+      { type: "agent" as const, agentId, companyId },
+      { type: "agent" as const, agentId, companyId, onBehalfOfUserId: memberUserId },
+      { type: "board" as const, userId, source: "local_implicit" as const, isInstanceAdmin: true },
+    ];
+
+    const authz = authorizationService(db);
+    for (const actor of actors) {
+      await authz.decideReadsForActors([actor], resources);
+    }
+
+    const selectSpy = vi.spyOn(db, "select");
+    try {
+      for (const actor of actors) {
+        const [batched] = await authz.decideReadsForActors([actor], resources);
+        expect(batched).toHaveLength(resources.length);
+        if (actor.isInstanceAdmin) {
+          expect(batched![1]!.allowed).toBe(true);
+          expect(batched![2]!.allowed).toBe(true);
+        } else {
+          expect(batched![0]!.allowed).toBe(true);
+          expect(batched![1]!.allowed).toBe(false);
+          expect(batched![1]!.reason).toBe("deny_issue_private");
+          expect(batched![2]!.allowed).toBe(false);
+          expect(batched![2]!.reason).toBe("deny_project_private");
+        }
+      }
+      expect(selectSpy).not.toHaveBeenCalled();
+    } finally {
+      selectSpy.mockRestore();
+    }
+  });
 });
