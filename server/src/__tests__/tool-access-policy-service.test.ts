@@ -1352,6 +1352,65 @@ describeEmbeddedPostgres("tool access policy service", () => {
     })).rejects.toThrow("Tool policy conditions include unsupported runtime semantics");
   });
 
+  it("allows require_approval provenance config on create, update, and duplicate while rejecting unknown keys", async () => {
+    const company = await createCompany(db);
+    const svc = toolAccessPolicyService(db);
+
+    const appConfig = {
+      source: "app_gallery_finish",
+      connectionId: randomUUID(),
+      catalogEntryId: randomUUID(),
+    };
+    const created = await svc.createPolicy(company.id, {
+      name: "App setup ask first",
+      policyType: "require_approval",
+      priority: 50,
+      enabled: true,
+      selectors: { catalogEntryId: appConfig.catalogEntryId },
+      config: appConfig,
+    });
+    expect(created.config).toEqual(appConfig);
+
+    const updated = await svc.updatePolicy({
+      companyId: company.id,
+      policyId: created.id,
+      body: { enabled: false },
+    });
+    expect(updated.enabled).toBe(false);
+    expect(updated.config).toEqual(appConfig);
+
+    const duplicated = await svc.duplicatePolicy({
+      companyId: company.id,
+      policyId: created.id,
+      body: { name: "App setup ask first copy" },
+    });
+    expect(duplicated.config).toEqual(appConfig);
+
+    const intentConfig = {
+      source: "connection_intent",
+      connectionId: randomUUID(),
+      agentId: randomUUID(),
+    };
+    const intentPolicy = await svc.createPolicy(company.id, {
+      name: "Intent ask first",
+      policyType: "require_approval",
+      priority: 0,
+      enabled: true,
+      selectors: { connectionId: intentConfig.connectionId },
+      config: intentConfig,
+    });
+    expect(intentPolicy.config).toEqual(intentConfig);
+
+    await expect(svc.createPolicy(company.id, {
+      name: "Invalid provenance type",
+      policyType: "require_approval",
+      priority: 50,
+      enabled: true,
+      selectors: { toolName: "send_email" },
+      config: { source: 123 },
+    })).rejects.toThrow("Tool policy type 'require_approval' does not support config");
+  });
+
   it("rejects fieldMatches patterns with nested quantifiers", async () => {
     const company = await createCompany(db);
     const svc = toolAccessPolicyService(db);
