@@ -376,7 +376,7 @@ describe("activityRoutes audit auth overlap and error parity", () => {
     expect(res.body).toEqual({ items: [], nextCursor: null, accessTier: "basic" });
   });
 
-  it("validates query params early with 400 for actorScope=all while preserving 403-before-400 for default actorScope=agents", async () => {
+  it("preserves 403-before-400 parity for both actorScope=all and default actorScope=agents", async () => {
     const companyId = randomUUID();
     const { db } = createMockDrizzleDb(() => []);
     mockAccessService.canUser.mockResolvedValue(false);
@@ -389,12 +389,17 @@ describe("activityRoutes audit auth overlap and error parity", () => {
       isInstanceAdmin: false,
     });
 
-    const allScopeInvalid = await request(app)
+    mockAccessService.decide.mockResolvedValueOnce({ allowed: false });
+    const allScopeDeniedInvalid = await request(app)
       .get(`/api/companies/${companyId}/audit/agent-actions?actorScope=all&limit=invalid`);
-    expect(allScopeInvalid.status).toBe(400);
-    expect(allScopeInvalid.body.error).toBe("Invalid agent action audit query");
-    expect(mockAccessService.decide).not.toHaveBeenCalled();
-    expect(mockAccessService.canUser).not.toHaveBeenCalled();
+    expect(allScopeDeniedInvalid.status).toBe(403);
+    expect(allScopeDeniedInvalid.body.error).toContain("authorization boundary");
+
+    mockAccessService.decide.mockResolvedValueOnce({ allowed: true });
+    const allScopeAllowedInvalid = await request(app)
+      .get(`/api/companies/${companyId}/audit/agent-actions?actorScope=all&limit=invalid`);
+    expect(allScopeAllowedInvalid.status).toBe(400);
+    expect(allScopeAllowedInvalid.body.error).toBe("Invalid agent action audit query");
 
     const defaultScopeInvalid = await request(app)
       .get(`/api/companies/${companyId}/audit/agent-actions?limit=invalid`);
@@ -402,7 +407,7 @@ describe("activityRoutes audit auth overlap and error parity", () => {
     expect(defaultScopeInvalid.body.error).toContain("audit:view_agent_actions");
   });
 
-  it("emits zero unhandled rejections when assertCompanyScopeReadAllowed throws 403 or 401 while hasAgentAuditPermission rejects", async () => {
+  it("emits zero unhandled rejections when scope check throws 403/401 or denies while hasAgentAuditPermission rejects", async () => {
     const companyId = randomUUID();
     const { db } = createMockDrizzleDb(() => []);
     const unhandled: unknown[] = [];
@@ -420,34 +425,48 @@ describe("activityRoutes audit auth overlap and error parity", () => {
         isInstanceAdmin: false,
       });
 
-      const canUserDeferred403 = createDeferred<boolean>();
       mockAccessService.decide.mockRejectedValueOnce(forbidden("Scope denied"));
-      mockAccessService.canUser.mockImplementationOnce(() => canUserDeferred403.promise);
+      mockAccessService.canUser.mockImplementationOnce(() =>
+        Promise.resolve().then(() => {
+          throw new Error("late permission check failure");
+        }),
+      );
 
       const res403 = await request(app)
         .get(`/api/companies/${companyId}/audit/agent-actions?actorScope=all`);
       expect(res403.status).toBe(403);
-      canUserDeferred403.reject(new Error("late permission check failure"));
       await flushMicrotasks(10);
 
-      const canUserDeferred401 = createDeferred<boolean>();
       mockAccessService.decide.mockRejectedValueOnce(unauthorized("Session expired"));
-      mockAccessService.canUser.mockImplementationOnce(() => canUserDeferred401.promise);
+      mockAccessService.canUser.mockImplementationOnce(() =>
+        Promise.resolve().then(() => {
+          throw new Error("late permission check failure 401");
+        }),
+      );
 
       const res401 = await request(app)
         .get(`/api/companies/${companyId}/audit/agent-actions?actorScope=all`);
       expect(res401.status).toBe(401);
-      canUserDeferred401.reject(new Error("late permission check failure 401"));
       await flushMicrotasks(10);
 
-      const canUserDeferredDenied = createDeferred<boolean>();
       mockAccessService.decide.mockResolvedValueOnce({ allowed: false });
-      mockAccessService.canUser.mockImplementationOnce(() => canUserDeferredDenied.promise);
+      mockAccessService.canUser.mockImplementationOnce(() =>
+        Promise.resolve().then(() => {
+          throw new Error("late permission check failure after 403 response");
+        }),
+      );
 
       const resDenied = await request(app)
         .get(`/api/companies/${companyId}/audit/agent-actions?actorScope=all`);
       expect(resDenied.status).toBe(403);
-      canUserDeferredDenied.reject(new Error("late permission check failure after 403 response"));
+      await flushMicrotasks(10);
+
+      mockAccessService.decide.mockResolvedValueOnce({ allowed: true });
+      mockAccessService.canUser.mockRejectedValueOnce(new Error("permission store error"));
+
+      const resPermError = await request(app)
+        .get(`/api/companies/${companyId}/audit/agent-actions?actorScope=all`);
+      expect(resPermError.status).toBe(500);
       await flushMicrotasks(10);
 
       expect(unhandled).toEqual([]);

@@ -194,12 +194,16 @@ export function activityRoutes(db: Db) {
     };
   }
 
-  async function assertCompanyScopeReadAllowed(req: Parameters<typeof assertCompanyAccess>[0], res: any, companyId: string) {
-    const decision = await access.decide({
+  async function decideCompanyScopeRead(req: Parameters<typeof assertCompanyAccess>[0], companyId: string) {
+    return access.decide({
       actor: req.actor,
       action: "company_scope:read",
       resource: { type: "company", companyId },
     });
+  }
+
+  async function assertCompanyScopeReadAllowed(req: Parameters<typeof assertCompanyAccess>[0], res: any, companyId: string) {
+    const decision = await decideCompanyScopeRead(req, companyId);
     if (decision.allowed) return true;
     res.status(403).json({ error: "Activity is outside this actor's authorization boundary" });
     return false;
@@ -307,23 +311,25 @@ export function activityRoutes(db: Db) {
     }
 
     assertCompanyAccess(req, companyId);
+    const [scopeDecisionResult, canViewAttributionResult] = await Promise.allSettled([
+      decideCompanyScopeRead(req, companyId),
+      hasAgentAuditPermission(req, companyId),
+    ]);
+    if (scopeDecisionResult.status === "rejected") {
+      throw scopeDecisionResult.reason;
+    }
+    if (!scopeDecisionResult.value.allowed) {
+      res.status(403).json({ error: "Activity is outside this actor's authorization boundary" });
+      return;
+    }
+
     const parsedQuery = agentActionAuditQuerySchema.safeParse(req.query);
     if (!parsedQuery.success) {
       throw badRequest("Invalid agent action audit query", parsedQuery.error.issues);
     }
-
-    const scopeReadAllowedPromise = assertCompanyScopeReadAllowed(req, res, companyId);
-    const canViewAttributionPromise = hasAgentAuditPermission(req, companyId);
-    canViewAttributionPromise.catch(() => {});
-    const [scopeReadAllowed, canViewAttributionResult] = await Promise.all([
-      scopeReadAllowedPromise,
-      canViewAttributionPromise.then(
-        (value) => ({ ok: true as const, value }),
-        (error) => ({ ok: false as const, error }),
-      ),
-    ]);
-    if (!scopeReadAllowed) return;
-    if (!canViewAttributionResult.ok) throw canViewAttributionResult.error;
+    if (canViewAttributionResult.status === "rejected") {
+      throw canViewAttributionResult.reason;
+    }
     const canViewAttribution = canViewAttributionResult.value;
     if (!canViewAttribution && hasAttributionFilters(parsedQuery.data)) {
       throw forbidden("Audit filters require permission: audit:view_agent_actions");
