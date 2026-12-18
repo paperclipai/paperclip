@@ -482,11 +482,18 @@ export function activityRoutes(db: Db) {
     }
     assertCompanyAccess(req, run.companyId);
     if (!(await assertCompanyScopeReadAllowed(req, res, run.companyId))) return;
-    if (!(await canActorReadHeartbeatRun(db, access, req.actor, run))) {
+    const [canRead, readCondition] = await Promise.all([
+      canActorReadHeartbeatRun(db, access, req.actor, run, { verifiedCompanyScopeReadId: run.companyId }),
+      issueReadSqlCondition(db, req.actor),
+    ]);
+    if (!canRead) {
       res.json([]);
       return;
     }
-    const result = await svc.issuesForRun(runId, await issueReadSqlCondition(db, req.actor));
+    const result = await svc.issuesForRun(runId, readCondition, {
+      companyId: run.companyId,
+      issueId: run.issueId,
+    });
     res.json(result);
   });
 
