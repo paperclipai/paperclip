@@ -23,10 +23,12 @@ import {
 import {
   EMPTY_DISMISSAL_MAP,
   applyAttentionPresentationBundle,
+  applySummaryEnrichmentFlags,
   loadAttentionPresentationBundle,
   type InteractionDetailMeta,
 } from "./attention-post-hydration.js";
 import { createAttentionReadTiming } from "./attention-read-timing.js";
+import { enrichAttentionItemsForSummary } from "./attention-summary-enrichment.js";
 import {
   loadCompanyAgents,
   loadInteractionLane,
@@ -255,6 +257,7 @@ export async function loadTaskQuestions<TDismissal, TAudienceCtx extends { issue
   const candidateIssueIds = [...new Set(feedInteractionRows.map((row) => row.issueId))];
   const needsCompanyAgents = feedInteractionRows.some((row) =>
     row.addresseeAgentId !== null
+    || row.createdByAgentId !== null
     || canonicalizeStoredResolverPolicy(row.effectiveResolverPolicy, row.resolverPolicyProvenance) === "not_creator",
   );
   const readConditionPromise = options.precomputedReadCondition
@@ -266,13 +269,19 @@ export async function loadTaskQuestions<TDismissal, TAudienceCtx extends { issue
         issueSummaryMap(readDb, companyId, candidateIssueIds, readCondition, true, false, []),
       );
 
-  const [readCondition, companyConfig, dismissals, companyAgentRows, fetchedIssues, audienceContext] = await Promise.all([
+  const summaryStubs = feedInteractionRows.map((row) => ({
+    sourceKind: "issue_thread_interaction" as const,
+    subject: { id: row.id },
+  }) as AttentionItem);
+
+  const [readCondition, companyConfig, dismissals, companyAgentRows, fetchedIssues, audienceContext, summaryEnriched] = await Promise.all([
     readConditionPromise,
     deps.loadCompanyAttentionConfig(readDb, companyId),
     deps.dismissalByKey(readDb, companyId, options.userId),
     needsCompanyAgents ? loadCompanyAgents(readDb, companyId) : Promise.resolve([]),
     fetchedIssuesPromise,
     deps.resolveIssueAudienceContextMap(readDb, companyId, candidateIssueIds),
+    enrichAttentionItemsForSummary(readDb, companyId, summaryStubs, now),
   ]);
 
   const companyAgentMap = new Map(companyAgentRows.map((agent) => [agent.id, agent]));
@@ -364,16 +373,23 @@ export async function loadTaskQuestions<TDismissal, TAudienceCtx extends { issue
 
   if (viewMatchedItems.length === 0) return [];
 
-  viewMatchedItems.sort(deps.compareAttentionItems);
+  const activeItems = applySummaryEnrichmentFlags(viewMatchedItems, summaryEnriched).filter((item) => {
+    if (Boolean(item.archivedAt)) return false;
+    if (item.snoozedUntil && deps.timestamp(item.snoozedUntil) > now) return false;
+    return true;
+  });
+  if (activeItems.length === 0) return [];
+
+  activeItems.sort(deps.compareAttentionItems);
 
   const [{ queueRows, triageRows }, retentionBySource] = await Promise.all([
-    materializeAndReadQueueAndTriage(db, readDb, companyId, viewMatchedItems),
-    decisionRetentionService(readDb).syncItems(companyId, viewMatchedItems),
+    materializeAndReadQueueAndTriage(db, readDb, companyId, activeItems),
+    decisionRetentionService(readDb).syncItems(companyId, activeItems),
   ]);
   const enrichedCandidates = await deps.enrichAttentionItems(
     readDb,
     companyId,
-    viewMatchedItems,
+    activeItems,
     now,
     { queueRows, triageRows, retentionBySource },
   );

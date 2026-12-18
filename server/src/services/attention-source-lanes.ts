@@ -645,7 +645,8 @@ async function loadReviewAndInteractionPreLane(
   void companyPendingOrRevisionApprovalsPromise.catch(() => undefined);
   const interactionNeedsAgents = (rows: Awaited<ReturnType<typeof loadInteractionLane>>["feedInteractionRows"]) =>
     rows.some((row) => row.addresseeAgentId !== null
-      || (!summaryOnly && canonicalizeStoredResolverPolicy(row.effectiveResolverPolicy, row.resolverPolicyProvenance) === "not_creator"));
+      || (!summaryOnly && (row.createdByAgentId !== null
+        || canonicalizeStoredResolverPolicy(row.effectiveResolverPolicy, row.resolverPolicyProvenance) === "not_creator")));
 
   void interactionsPromise.then(({ feedInteractionRows }) => {
     if (interactionNeedsAgents(feedInteractionRows)) ensureCompanyAgents();
