@@ -7,6 +7,8 @@ import {
   activityLog,
   agents,
   companies,
+  connectionGrants,
+  toolConnectionInstalls,
   createDb,
   heartbeatRuns,
   issues,
@@ -68,6 +70,58 @@ describeEmbeddedPostgres("tool gateway listing memory", () => {
     const tools = await createToolGatewayService(recorder.db).listToolsForNamedGateway(listing);
     return { tools, statements: recorder.statements, statementParams: recorder.statementParams };
   }
+
+  it("reads only requested live tools while preserving aliases, policy and the current task mode", async () => {
+    const f = await createListingFixture(db, 50);
+    const companyId = f.company.id;
+    const agentId = f.agent.id;
+    const connectionId = f.connection.id;
+    await db.insert(toolConnectionInstalls).values({ companyId, connectionId, targetType: "agent", targetId: agentId });
+    await db.insert(connectionGrants).values({ companyId, connectionId, kind: "organization", isDefault: true });
+    await db.update(toolProfiles).set({ defaultAction: "allow" }).where(eq(toolProfiles.companyId, companyId));
+    await db.update(toolCatalogEntries).set({ toolName: "tool-0004" }).where(eq(toolCatalogEntries.id, f.entries[5]!.id));
+    const gateway = createToolGatewayService(db);
+    const binding = { companyId, agentId, runId: f.run.id, issueId: f.issue.id };
+    const session = await gateway.createSession(binding);
+    const catalogEntryIds = [0, 2, 4].map(index => f.entries[index]!.id);
+    const resolve = () => gateway.resolveRunTools({ ...binding, sessionToken: session.token, catalogEntryIds });
+    const aliases = (await gateway.listToolsForSession(session.token)).filter(t => catalogEntryIds.includes(t.catalogEntryId!));
+    const live = await resolve();
+    expect(live.map(t => t.catalogEntryId).sort()).toEqual([catalogEntryIds[0], catalogEntryIds[2]].sort());
+    expect(live.map(t => t.name)).toEqual(aliases.map(t => t.name));
+    await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, binding.issueId));
+    expect((await resolve()).map(t => t.catalogEntryId)).toEqual([catalogEntryIds[2]]);
+    await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, connectionId));
+    expect(await resolve()).toEqual([]);
+  });
+
+  it("keeps alias reads paired to the candidate connection even with many matching Unicode names", async () => {
+    const f = await createListingFixture(db, 11, { connectionCount: 11 });
+    const companyId = f.company.id;
+    const agentId = f.agent.id;
+    const entries = await db.select().from(toolCatalogEntries).where(eq(toolCatalogEntries.companyId, companyId));
+    await db.insert(toolConnectionInstalls).values(entries.map(({ connectionId }) => ({
+      companyId, connectionId, targetType: "agent" as const, targetId: agentId,
+    })));
+    await db.insert(connectionGrants).values(entries.map(({ connectionId }) => ({
+      companyId, connectionId, kind: "organization" as const, isDefault: true,
+    })));
+    await db.update(toolProfiles).set({ defaultAction: "allow" }).where(eq(toolProfiles.companyId, companyId));
+    const copies = entries.flatMap(({ connectionId }) => entries.filter(t => t.connectionId !== connectionId)
+      .map(t => ({ ...t, id: randomUUID(), connectionId })));
+    const multilingual = Array.from({ length: 110 }, (_, index) => ({
+      ...entries[0]!, id: randomUUID(), name: "unicode" + index, toolName: "工具_" + index,
+    }));
+    await db.insert(toolCatalogEntries).values([...copies, ...multilingual]);
+    const gateway = createToolGatewayService(db);
+    const binding = { companyId, agentId, runId: f.run.id, issueId: f.issue.id };
+    const session = await gateway.createSession(binding);
+    const tools = await gateway.resolveRunTools({
+      ...binding, sessionToken: session.token, catalogEntryIds: [...entries.map(t => t.id), multilingual[0]!.id],
+    });
+    expect(tools).toHaveLength(11);
+    expect(tools.map(t => t.catalogEntryId)).toContain(multilingual[0]!.id);
+  });
 
   it("does not load task text when authenticating a named gateway listing", async () => {
     const fixture = await createListingFixture(db, 3);
