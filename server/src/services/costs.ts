@@ -715,52 +715,69 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
      * purely internal consumption data, no external rate-limit sources.
      */
     windowSpend: async (companyId: string) => {
+      const now = new Date();
+      const since5h = new Date(now.getTime() - 5 * 60 * 60 * 1000);
+      const since24h = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+      const since7d = new Date(now.getTime() - 168 * 60 * 60 * 1000);
+      const in5h = gte(costEvents.occurredAt, since5h);
+      const in24h = gte(costEvents.occurredAt, since24h);
+
+      const rows = await db
+        .select({
+          provider: costEvents.provider,
+          count5h: sql<number>`count(*) filter (where ${in5h})::int`,
+          biller5h: sql<string>`case when min(${costEvents.biller}) filter (where ${in5h}) = max(${costEvents.biller}) filter (where ${in5h}) then min(${costEvents.biller}) filter (where ${in5h}) else 'mixed' end`,
+          costCents5h: sql<number>`coalesce(sum(${costEvents.costCents}) filter (where ${in5h}), 0)::double precision`,
+          costCentsExact5h: sql<string>`coalesce(sum(${costEvents.costCents}) filter (where ${in5h}), 0)::text`,
+          inputTokens5h: sql<number>`coalesce(sum(${ordinaryInputTokens}) filter (where ${in5h}), 0)::double precision`,
+          cachedInputTokens5h: sql<number>`coalesce(sum(${costEvents.cachedInputTokens}) filter (where ${in5h}), 0)::double precision`,
+          outputTokens5h: sql<number>`coalesce(sum(${costEvents.outputTokens}) filter (where ${in5h}), 0)::double precision`,
+          count24h: sql<number>`count(*) filter (where ${in24h})::int`,
+          biller24h: sql<string>`case when min(${costEvents.biller}) filter (where ${in24h}) = max(${costEvents.biller}) filter (where ${in24h}) then min(${costEvents.biller}) filter (where ${in24h}) else 'mixed' end`,
+          costCents24h: sql<number>`coalesce(sum(${costEvents.costCents}) filter (where ${in24h}), 0)::double precision`,
+          costCentsExact24h: sql<string>`coalesce(sum(${costEvents.costCents}) filter (where ${in24h}), 0)::text`,
+          inputTokens24h: sql<number>`coalesce(sum(${ordinaryInputTokens}) filter (where ${in24h}), 0)::double precision`,
+          cachedInputTokens24h: sql<number>`coalesce(sum(${costEvents.cachedInputTokens}) filter (where ${in24h}), 0)::double precision`,
+          outputTokens24h: sql<number>`coalesce(sum(${costEvents.outputTokens}) filter (where ${in24h}), 0)::double precision`,
+          biller7d: sql<string>`case when min(${costEvents.biller}) = max(${costEvents.biller}) then min(${costEvents.biller}) else 'mixed' end`,
+          costCents7d: sumAsNumber(costEvents.costCents),
+          costCentsExact7d: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text`,
+          inputTokens7d: sumAsNumber(ordinaryInputTokens),
+          cachedInputTokens7d: sumAsNumber(costEvents.cachedInputTokens),
+          outputTokens7d: sumAsNumber(costEvents.outputTokens),
+        })
+        .from(costEvents)
+        .where(
+          and(
+            eq(costEvents.companyId, companyId),
+            gte(costEvents.occurredAt, since7d),
+            lte(costEvents.occurredAt, now),
+          ),
+        )
+        .groupBy(costEvents.provider);
+
       const windows = [
-        { label: "5h", hours: 5 },
-        { label: "24h", hours: 24 },
-        { label: "7d", hours: 168 },
+        { label: "5h", hours: 5, suffix: "5h" },
+        { label: "24h", hours: 24, suffix: "24h" },
+        { label: "7d", hours: 168, suffix: "7d" },
       ] as const;
 
-      const now = new Date();
-      const results = await Promise.all(
-        windows.map(async ({ label, hours }) => {
-          const since = new Date(now.getTime() - hours * 60 * 60 * 1000);
-          const rows = await db
-            .select({
-              provider: costEvents.provider,
-              biller: sql<string>`case when count(distinct ${costEvents.biller}) = 1 then min(${costEvents.biller}) else 'mixed' end`,
-              costCents: sumAsNumber(costEvents.costCents),
-          costCentsExact: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text`,
-              inputTokens: sumAsNumber(ordinaryInputTokens),
-              cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens),
-              outputTokens: sumAsNumber(costEvents.outputTokens),
-            })
-            .from(costEvents)
-            .where(
-              and(
-                eq(costEvents.companyId, companyId),
-                gte(costEvents.occurredAt, since),
-                lte(costEvents.occurredAt, now),
-              ),
-            )
-            .groupBy(costEvents.provider)
-            .orderBy(desc(sumAsNumber(costEvents.costCents)));
-
-          return rows.map((row) => ({
+      return windows.flatMap(({ label, hours, suffix }) =>
+        rows
+          .filter((row) => suffix === "7d" || row[`count${suffix}`] > 0)
+          .sort((a, b) => b[`costCents${suffix}`] - a[`costCents${suffix}`])
+          .map((row) => ({
             provider: row.provider,
-            biller: row.biller,
+            biller: row[`biller${suffix}`],
             window: label as string,
             windowHours: hours,
-            costCents: row.costCents,
-            costCentsExact: normalizeCents(row.costCentsExact),
-            inputTokens: row.inputTokens,
-            cachedInputTokens: row.cachedInputTokens,
-            outputTokens: row.outputTokens,
-          }));
-        }),
+            costCents: row[`costCents${suffix}`],
+            costCentsExact: normalizeCents(row[`costCentsExact${suffix}`]),
+            inputTokens: row[`inputTokens${suffix}`],
+            cachedInputTokens: row[`cachedInputTokens${suffix}`],
+            outputTokens: row[`outputTokens${suffix}`],
+          })),
       );
-
-      return results.flat();
     },
 
     byAgentModel: async (companyId: string, range?: CostDateRange) => {
