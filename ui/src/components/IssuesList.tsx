@@ -14,7 +14,8 @@ import { startTransition, useDeferredValue, useEffect, useMemo, useState, useCal
 import type { ReactNode } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVisibilityRefetchInterval } from "@/lib/polling";
-import { accessApi } from "../api/access";
+import { companyLabelsQuery } from "../lib/company-labels-query";
+import { companyUserDirectoryQueryOptions } from "../lib/companyUserDirectoryQuery";
 import { describeError } from "../api/errors";
 import { useDialogActions } from "../context/DialogContext";
 import { useCompany } from "../context/CompanyContext";
@@ -803,11 +804,7 @@ function StreamlinedIssuesList({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
   });
-  const { data: companyMembers } = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId!),
-    queryFn: () => accessApi.listUserDirectory(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
-  });
+  const { data: companyMembers } = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId));
   const { data: experimentalSettings } = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
@@ -1284,8 +1281,7 @@ function StreamlinedIssuesList({
     issueIdsForExternalObjectSummaries,
   );
   const { data: labels } = useQuery({
-    queryKey: queryKeys.issues.labels(selectedCompanyId!),
-    queryFn: () => issuesApi.listLabels(selectedCompanyId!),
+    ...companyLabelsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
   const labelCatalogById = useMemo(

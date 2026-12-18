@@ -1,5 +1,5 @@
-import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -114,6 +114,39 @@ async function filesystemFixture() {
   };
   return { ...f, source, remote };
 }
+
+it("transfers only missing or changed skills when a retained Runner proves the full digest", async () => {
+  const { input, root } = await filesystemFixture();
+  input.retainedSession = true;
+  input.isolatedCodexSkills = undefined;
+  const context = input.runtimeContext!;
+  context.filesystemRoot = join(root, "remote");
+  const skill = context.source.skills[0]!;
+  const sha = (value: string) => createHash("sha256").update(value).digest("hex");
+  const digest = sha(JSON.stringify([{ path: "SKILL.md", sha256: sha("body"), mode: 0o444, size: 4 }]));
+  const target = join(context.filesystemRoot, "context", "skills", "0-" + digest.slice(0, 12));
+  skill.bundle = { ...skill.bundle, digest, fileCount: 1, totalBytes: 4 };
+  context.target.skills = [{ ...skill, bundle: { ...skill.bundle, rootPath: target } }];
+  mkdirSync(target, { recursive: true });
+  const file = join(target, "SKILL.md");
+  writeFileSync(file, "body", { mode: 0o444 });
+  const stage = vi.fn(async () => {});
+  input.stageDirectory = stage;
+  input.stageFile = vi.fn(async () => {});
+  await stageRemoteLaunchAssets(input);
+  expect(stage).toHaveBeenCalledTimes(1); // Instructions only.
+  chmodSync(file, 0o555);
+  await stageRemoteLaunchAssets(input);
+  expect(stage).toHaveBeenCalledTimes(3);
+  chmodSync(file, 0o644);
+  writeFileSync(file, "edit");
+  chmodSync(file, 0o444);
+  await stageRemoteLaunchAssets(input);
+  expect(stage).toHaveBeenCalledTimes(5);
+  rmSync(file);
+  await stageRemoteLaunchAssets(input);
+  expect(stage).toHaveBeenCalledTimes(7);
+});
 
 it.each(["ancestor", "home", "auth", "config"] as const)("rejects a retained credential destination link before copying: %s", async link => {
   const f = await filesystemFixture();
@@ -692,5 +725,197 @@ describe("remote launch asset staging", () => {
     }];
     f2.input.stageDirectory = vi.fn(async () => undefined);
     await expect(stageRemoteLaunchAssets(f2.input)).rejects.toThrow("runner_remote_codex_skills_mirror_failed");
+  });
+
+  it.each(["directory", "symlink"] as const)(
+    "handles concurrent ancestor creation between lstatSync and mkdirSync safely (%s)",
+    async (raceKind) => {
+      const f = await filesystemFixture();
+      f.input.runner.allowConcurrentSyncOperations = true;
+      const remoteSessionRoot = join(f.root, "fresh-session");
+      const remoteFilesystemRoot = join(remoteSessionRoot, "filesystem");
+      const remoteCodexHome = join(remoteFilesystemRoot, "codex-home");
+      const remoteContextRoot = join(remoteFilesystemRoot, "context");
+      writeFileSync(join(f.root, "runtime-context.json"), "{}\n");
+      f.input.persistenceDirectories = [{ name: "codex-home", location: "filesystem", targetPath: remoteCodexHome }];
+      f.input.runtimeContext!.filesystemRoot = remoteContextRoot;
+      f.input.runtimeContext!.target.instructions.bundle.rootPath = join(remoteContextRoot, "instructions");
+      f.input.runtimeContext!.target.skills = [{
+        ...f.source.skills[0]!,
+        bundle: { ...f.source.skills[0]!.bundle, rootPath: join(remoteContextRoot, "skills", "0-digest") },
+      }];
+
+      const outside = join(f.root, "outside-race-target");
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(outside, "sentinel"), "untouched");
+
+      const doneFlag = join(f.root, "race-done.flag");
+      const preloadPath = join(f.root, "mkdir-race-preload.cjs");
+      writeFileSync(
+        preloadPath,
+        `const fs = require("node:fs");
+const target = process.env.RACE_TARGET_DIR;
+const doneFlag = process.env.RACE_DONE_FLAG;
+const origMkdirSync = fs.mkdirSync;
+const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+let triggered = false;
+fs.mkdirSync = function (p, ...rest) {
+  if (!triggered && p === target && typeof process.send === "function") {
+    triggered = true;
+    process.send({ event: "before_mkdir", path: p });
+    const deadline = Date.now() + 5000;
+    while (!fs.existsSync(doneFlag) && Date.now() < deadline) {
+      Atomics.wait(sleepBuf, 0, 0, 5);
+    }
+  }
+  return origMkdirSync.call(this, p, ...rest);
+};
+`,
+      );
+
+      const beforeMkdir = deferred();
+      let preloadTriggered = false;
+      let raceInjected = false;
+      const realStageDirectory = f.input.stageDirectory;
+      f.input.stageDirectory = vi.fn(async (asset) => {
+        if (!raceInjected && asset.targetPath === join(remoteContextRoot, "instructions")) {
+          await beforeMkdir.promise;
+          raceInjected = true;
+          if (raceKind === "symlink") {
+            mkdirSync(remoteSessionRoot, { recursive: true });
+            symlinkSync(outside, remoteFilesystemRoot);
+            writeFileSync(doneFlag, "done");
+            return;
+          }
+          await realStageDirectory(asset);
+          writeFileSync(doneFlag, "done");
+          return;
+        }
+        if (raceKind === "symlink" && asset.targetPath.startsWith(remoteFilesystemRoot)) return;
+        await realStageDirectory(asset);
+      });
+      const realStageFile = f.input.stageFile;
+      f.input.stageFile = vi.fn(async (asset) => {
+        if (raceKind === "symlink" && asset.targetPath.startsWith(remoteFilesystemRoot)) return;
+        await realStageFile(asset);
+      });
+
+      f.input.runner.execute = async ({ command, args }) => {
+        if (command === "node" && !raceInjected) {
+          return await new Promise((resolveExec) => {
+            const child = spawn(command, ["-r", preloadPath, ...(args ?? [])], {
+              env: { ...process.env, RACE_TARGET_DIR: join(realpathSync(f.root), "fresh-session", "filesystem"), RACE_DONE_FLAG: doneFlag },
+              stdio: ["ignore", "pipe", "pipe", "ipc"],
+            });
+            let stdout = "";
+            let stderr = "";
+            child.stdout?.on("data", (chunk) => { stdout += chunk.toString(); });
+            child.stderr?.on("data", (chunk) => { stderr += chunk.toString(); });
+            child.on("message", (msg: { event?: string }) => {
+              if (msg?.event === "before_mkdir") {
+                preloadTriggered = true;
+                beforeMkdir.resolve();
+              }
+            });
+            child.on("close", (code, signal) => {
+              beforeMkdir.resolve();
+              resolveExec({
+                exitCode: code ?? 1,
+                signal: signal ?? null,
+                pid: child.pid ?? null,
+                startedAt: null,
+                timedOut: false,
+                stdout,
+                stderr,
+              });
+            });
+          });
+        }
+        try {
+          const stdout = execFileSync(command, args, { encoding: "utf8", stdio: "pipe" });
+          return { exitCode: 0, signal: null, pid: null, startedAt: null, timedOut: false, stdout: stdout.toString(), stderr: "" };
+        } catch (error) {
+          const err = error as { status?: number | null; stderr?: Buffer | string; stdout?: Buffer | string };
+          return {
+            exitCode: err.status ?? 1,
+            signal: null,
+            pid: null,
+            startedAt: null,
+            timedOut: false,
+            stdout: err.stdout?.toString() ?? "",
+            stderr: err.stderr?.toString() ?? "fixture command rejected",
+          };
+        }
+      };
+
+      if (raceKind === "directory") {
+        await stageRemoteLaunchAssets(f.input);
+        expect(preloadTriggered).toBe(true);
+        expect(raceInjected).toBe(true);
+        expect(lstatSync(remoteFilesystemRoot).isSymbolicLink()).toBe(false);
+        expect(readFileSync(join(remoteCodexHome, "skills", "test", "SKILL.md"), "utf8")).toContain("Use a native confirmation.");
+        expect(readFileSync(join(remoteContextRoot, "instructions", "AGENTS.md"), "utf8")).toContain("Agent instructions");
+      } else {
+        await expect(stageRemoteLaunchAssets(f.input)).rejects.toThrow(/runner_remote_codex_skills_reset_failed.*unsafe_codex_home/s);
+        expect(preloadTriggered).toBe(true);
+        expect(raceInjected).toBe(true);
+        expect(lstatSync(remoteFilesystemRoot).isSymbolicLink()).toBe(true);
+        expect(readFileSync(join(outside, "sentinel"), "utf8")).toBe("untouched");
+        expect(existsSync(join(outside, "codex-home"))).toBe(false);
+        expect(existsSync(join(outside, "context"))).toBe(false);
+        expect(
+          vi.mocked(f.input.stageFile).mock.calls.some(([asset]) => asset.targetPath.startsWith(remoteCodexHome)),
+        ).toBe(false);
+      }
+    },
+  );
+
+  it("includes bounded redacted diagnostics and ENOSPC tagging when a remote codex skills command fails", async () => {
+    const f = await filesystemFixture();
+    const longPrefix = "HEAD_MARKER_".padEnd(1_500, "x");
+    f.input.runner.execute = vi.fn(async () => ({
+      exitCode: 1,
+      signal: null,
+      pid: null,
+      startedAt: null,
+      timedOut: false,
+      stdout: "",
+      stderr: `${longPrefix}\nError: EEXIST: Authorization: Bearer super-secret-token-123`,
+    }));
+    let caught: unknown;
+    try {
+      await stageRemoteLaunchAssets(f.input);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    const message = (caught as Error).message;
+    expect(message).toContain("runner_remote_codex_skills_reset_failed");
+    expect(message).toContain("exitCode=1");
+    expect(message).toContain("timedOut=false");
+    expect(message).toContain("EEXIST");
+    expect(message).not.toContain("HEAD_MARKER_");
+    expect(message).not.toContain("super-secret-token-123");
+    expect(message.length).toBeLessThan(1_150);
+
+    const diskFullFixture = await filesystemFixture();
+    diskFullFixture.input.runner.execute = vi.fn(async () => ({
+      exitCode: 1,
+      signal: null,
+      pid: null,
+      startedAt: null,
+      timedOut: false,
+      stdout: "",
+      stderr: "Error: ENOSPC: no space left on device, mkdir",
+    }));
+    let diskFullError: unknown;
+    try {
+      await stageRemoteLaunchAssets(diskFullFixture.input);
+    } catch (err) {
+      diskFullError = err;
+    }
+    expect(diskFullError).toBeInstanceOf(Error);
+    expect((diskFullError as NodeJS.ErrnoException).code).toBe("ENOSPC");
+    expect((diskFullError as Error).message).toContain("no space left on device");
   });
 });

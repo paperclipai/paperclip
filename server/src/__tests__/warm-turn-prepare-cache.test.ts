@@ -1,3 +1,6 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -8,6 +11,7 @@ import {
   agents,
   companyMemberships,
   companySecrets,
+  companySkills,
   environments,
   executionWorkspaces,
   issueComments,
@@ -291,6 +295,28 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     }
   });
 
+  it("reads local edits before pinning the next turn even if no database revision changed", async () => {
+    const f = await seedFixture();
+    const cache = new WarmTurnPrepareCache();
+    const directory = path.join(process.env.PAPERCLIP_HOME!, "local", randomUUID());
+    await mkdir(directory, { recursive: true });
+    await writeFile(path.join(directory, "SKILL.md"), "# Linked");
+    await writeFile(path.join(directory, "note.txt"), "initial");
+    const [linked] = await db.insert(companySkills).values({ companyId: f.companyId, key: "linked", slug: "linked",
+      name: "Linked", markdown: "# Linked", sourceType: "local_path", sourceLocator: directory,
+      fileInventory: [{ path: "SKILL.md", kind: "skill" }, { path: "note.txt", kind: "other" }] }).returning();
+    await companySkillService(db).createVersion(f.companyId, linked!.id);
+    await db.update(agents).set({ adapterConfig: { provider: "codex", model: "agent-model",
+      paperclipSkillSync: { desiredSkills: [linked!.key] } } }).where(eq(agents.id, f.agentId));
+    const first = await runPrepare(f, cache);
+    await writeFile(path.join(directory, "note.txt"), "updated");
+    const second = await runPrepare(f, cache);
+    expect(second.context.skillVersions).not.toEqual(first.context.skillVersions);
+    if (!second.prepared.prepared) throw new Error("Missing local skill");
+    const entry = second.prepared.runtimeSkillEntries.find(skill => skill.key === linked!.key)!;
+    expect(await readFile(path.join(entry.source, "note.txt"), "utf8")).toBe("updated");
+  });
+
   it("hits cache when contextSnapshot skillVersions match resolved skills, and invalidates when they differ or are invalid", async () => {
     const f = await seedFixture();
     const cache = new WarmTurnPrepareCache();
@@ -331,6 +357,14 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
       expect(turn2.prepared.observability).toBeDefined();
       expect(turn2.prepared.observability).toEqual(turn1.prepared.observability);
     }
+
+    // A durable pin must outlive a disposable bundle even on a configuration hit.
+    if (!turn2.prepared.prepared) throw new Error("Missing cached selection");
+    const root = turn2.prepared.runtimeSkillEntries.find(entry => entry.key === createdSkill.key)!.source;
+    await removeRuntimeAssetTree(root);
+    const restored = await runPrepare(f, cache, { context: { skillVersions: resolvedSkillVersions } });
+    expect(restored.prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledOnce();
 
     // Mismatched valid skillVersions with the exact same inputDigest misses with "skill_versions_changed" and evicts.
     const mismatchedVersions = { [createdSkill.key]: randomUUID() };

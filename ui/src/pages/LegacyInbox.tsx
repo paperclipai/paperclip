@@ -92,6 +92,7 @@ import { BlockedInboxView } from "../components/BlockedInboxView";
 import { SwipeToArchive } from "../components/SwipeToArchive";
 
 import { StatusIcon } from "../components/StatusIcon";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "../lib/utils";
 import { StatusBadge } from "../components/StatusBadge";
 import { approvalLabel, defaultTypeIcon, typeIcon } from "../components/ApprovalPayload";
@@ -373,7 +374,7 @@ export function FailedRunInboxRow({
                   <span className="font-mono text-muted-foreground mr-1.5">
                     {issue.identifier ?? issue.id.slice(0, 8)}
                   </span>
-                  {issue.title}
+                  <span className={ANALYTICS_WORK_CONTENT_CLASS}>{issue.title}</span>
                 </>
               ) : (
                 <>Failed run{linkedAgentName ? ` — ${linkedAgentName}` : ""}</>

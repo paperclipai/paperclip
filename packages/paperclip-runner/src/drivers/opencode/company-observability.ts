@@ -212,7 +212,9 @@ export function createOpenCodeCompanyObservability(input: {
       const dynamic = payload.kind === "dynamicToolCall" && ["item.started", "item.completed"].includes(event.eventType);
       const item = record(payload.item);
       const canonicalTool = event.eventType.startsWith("tool.execution.");
-      if ((dynamic || canonicalTool) && event.itemId && capture("OTEL_LOG_TOOL_DETAILS")) {
+      const delegation = event.eventType.startsWith("delegation.");
+      const delegationChild = delegation && Array.isArray(payload.children) ? record(payload.children[0]) : {};
+      if ((dynamic || canonicalTool || delegation) && event.itemId && capture("OTEL_LOG_TOOL_DETAILS")) {
         if (dynamic && stop?.source === "dispatch" && stop.receipt && turn.stopReceipts.size < maxRows)
           turn.stopReceipts.add(stop.receipt);
         const key = `${dynamic ? "dispatch" : "native"}:${event.itemId}`;
@@ -228,8 +230,8 @@ export function createOpenCodeCompanyObservability(input: {
               turn.truncated ||= atCapacity;
               return;
             }
-            const name = clean(dynamic ? item.name : payload.name, 128);
-            span = makeSpan(`${!dynamic && managedTools.has(String(payload.name)) ? "opencode tool" : "tool"} ${name || "execution"}`, start, {
+            const name = clean(dynamic ? item.name : delegation ? "task" : payload.name, 128);
+            span = makeSpan(`${!dynamic && !delegation && managedTools.has(String(payload.name)) ? "opencode tool" : "tool"} ${name || "execution"}`, start, {
               "gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": name,
               "paperclip.tool.source": dynamic ? "dispatch" : "provider" });
             if (atCapacity) {
@@ -243,7 +245,7 @@ export function createOpenCodeCompanyObservability(input: {
         if (span) {
           if (confirmedReceipt && turn.tools.has(key)) turn.receipt = { span, overflow: false };
           span.end = time;
-          const settled = event.eventType === "item.completed" || event.eventType === "tool.execution.completed";
+          const settled = event.eventType === "item.completed" || event.eventType === "tool.execution.completed" || event.eventType === "delegation.completed";
           if (settled) {
             span.settled = true;
             span.failed = dynamic ? item.is_error === true : payload.status === "failed";
@@ -257,10 +259,16 @@ export function createOpenCodeCompanyObservability(input: {
           if (capture("OTEL_LOG_TOOL_CONTENT")) {
             if (dynamic && event.eventType === "item.started") {
               span.attributes["braintrust.input"] = argumentDiagnostics(item.arguments);
+            } else if (delegation) {
+              if (!settled && !span.attributes["braintrust.input"] && (delegationChild.prompt || delegationChild.summary)) {
+                span.attributes["braintrust.input"] = cleanOutput(delegationChild.prompt ?? delegationChild.summary);
+              } else if (settled && delegationChild.result) {
+                span.attributes["braintrust.output"] = cleanOutput(delegationChild.result);
+              }
             } else {
               span.attributes["braintrust.output"] = cleanOutput(dynamic ? outputText(item.result ?? item.error) : payload.output);
             }
-            if (!dynamic && payload.outputTruncated === true) turn.truncated = true;
+            if (!dynamic && !delegation && payload.outputTruncated === true) turn.truncated = true;
           }
         } else turn.truncated = true;
       }

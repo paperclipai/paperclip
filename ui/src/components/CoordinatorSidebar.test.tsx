@@ -190,13 +190,16 @@ vi.mock("@/context/SidebarContext", () => ({
   useSidebar: () => ({ isMobile: false, setSidebarOpen: vi.fn() }),
 }));
 
+let mockSessionIsSuccess = true;
+const mockUseRecentTasksCalls: Array<{ companyId: string | null | undefined; userId: string | null | undefined }> = [];
+
 vi.mock("@/hooks/useAgentChatNavigation", () => ({
   useAgentChatNavigation: () => ({
     companyId: COMPANY_ID,
-    userId: USER_ID,
+    userId: mockSessionIsSuccess ? USER_ID : null,
     agents: { data: mockAgents },
     chats: { data: mockChats },
-    session: { isSuccess: true },
+    session: { isSuccess: mockSessionIsSuccess },
   }),
 }));
 
@@ -213,11 +216,22 @@ vi.mock("@/hooks/useResponsibilitiesEnabled", () => ({
 }));
 
 vi.mock("@/hooks/useRecentTasks", () => ({
-  useRecentTasks: ({ pinnedTaskIds = [] }: { pinnedTaskIds?: readonly string[] }) => ({
-    entries: mockRecentTasks,
-    pinnedTasks: mockTaskSummaries.filter((task) => pinnedTaskIds.includes(task.id)),
-    storageKey: `recent:${COMPANY_ID}:${USER_ID}`,
-  }),
+  useRecentTasks: ({
+    companyId,
+    userId,
+    pinnedTaskIds = [],
+  }: {
+    companyId: string | null | undefined;
+    userId: string | null | undefined;
+    pinnedTaskIds?: readonly string[];
+  }) => {
+    mockUseRecentTasksCalls.push({ companyId, userId });
+    return {
+      entries: mockRecentTasks,
+      pinnedTasks: mockTaskSummaries.filter((task) => pinnedTaskIds.includes(task.id)),
+      storageKey: `recent:${COMPANY_ID}:${USER_ID}`,
+    };
+  },
 }));
 
 vi.mock("@/hooks/useRecentTaskOpenWarmup", () => ({
@@ -376,5 +390,24 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
 
     expect(container.querySelector('a[href="/PAP/records"]')).toBeTruthy();
     expect(container.querySelector('button[aria-label="Unpin Databases"]')).toBeTruthy();
+  });
+
+  it("defers useRecentTasks until session settles to avoid duplicate __local_board__ fetches", () => {
+    mockUseRecentTasksCalls.length = 0;
+    mockSessionIsSuccess = false;
+    try {
+      renderSidebar("/PAP/issues");
+      expect(mockUseRecentTasksCalls.at(-1)).toEqual({ companyId: null, userId: null });
+
+      act(() => {
+        root?.unmount();
+      });
+      root = null;
+      mockSessionIsSuccess = true;
+      renderSidebar("/PAP/issues");
+      expect(mockUseRecentTasksCalls.at(-1)).toEqual({ companyId: COMPANY_ID, userId: USER_ID });
+    } finally {
+      mockSessionIsSuccess = true;
+    }
   });
 });

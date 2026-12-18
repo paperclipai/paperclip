@@ -10,6 +10,7 @@ import { NativeControllerRecoveryWaitingError } from "../native-runtime/native-c
 import { describeFailedAttachment } from "../native-runtime/remote-warm-session-recovery.js";
 
 import { usesNativeUsageDelivery } from "../native-runtime/native-usage-accounting.js";
+import { readNativeWorkspaceSyncReference } from "../native-runtime/native-workspace-sync.js";
 import { INTERACTION_DELIVERY_DENIED, preparedRunInteractionDeliveryDenied } from "../agent-interaction-delivery.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
@@ -753,6 +754,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             );
             return executePaperclipNativeSession({
               responsibilitiesEnabled: context.paperclipResponsibilitiesEnabled === true,
+              codeModeEnabled: context.paperclipCodeModeEnabled === true,
               db,
               execution: nativeExecution,
               observability,
@@ -824,7 +826,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               managedAiCredentialWriteback: managedAiRuntime?.credentialWriteback,
               managedAiCredentialHome: resolveManagedAiCredentialHome(managedAiRuntime, nativeExecution.provider),
               outputSecrets: [...identityRedactor.secretSources, ...observabilitySecretValues(observability)],
-              dotWorkspaceRoot: nativeExecution.provider.kind === "openai_dot" && resolvedConfig.dotWorkspaceAccess === true ? executionWorkspace.cwd : undefined,
+              dotWorkspaceRoot: nativeExecution.provider.kind === "openai_dot" && resolvedConfig.dotWorkspaceAccess === true
+                && !readNativeWorkspaceSyncReference(run.runnerProfileJson?.nativeWorkspaceSync)?.controllerOnly
+                ? executionWorkspace.cwd : undefined,
               runnerEnvironment: {
                 ...configuredEnvironmentProjection(configuredTaskEnvironment, secretKeys ?? []),
                 ...buildNativeProviderEnvironment(

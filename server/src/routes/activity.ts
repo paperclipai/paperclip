@@ -279,20 +279,14 @@ export function activityRoutes(db: Db) {
       skillCondition,
       dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
     };
-    const listed = await svc.list(filters);
+    const listed = await svc.listWithActorNames(filters);
+    if (listed.length === 0) {
+      res.json([]);
+      return;
+    }
     const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed);
-    const [sanitized, named] = await Promise.all([
-      redactUnauthorizedRecordActivityRows(db, req.actor, companyId, withoutGoogle),
-      svc.withActorNames(listed),
-    ]);
-    res.json(
-      sanitized === listed
-        ? named
-        : sanitized.map((row, index) => ({
-            ...row,
-            actorName: named[index]?.actorName ?? row.actorId,
-          })),
-    );
+    const sanitized = await redactUnauthorizedRecordActivityRows(db, req.actor, companyId, withoutGoogle);
+    res.json(sanitized);
   });
 
   router.get("/companies/:companyId/audit/agent-actions", async (req, res) => {
@@ -390,6 +384,11 @@ export function activityRoutes(db: Db) {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    const normalizedEntityType = typeof req.body.entityType === "string" ? req.body.entityType.trim().toLowerCase() : "";
+    const normalizedAction = typeof req.body.action === "string" ? req.body.action.trim().toLowerCase() : "";
+    if (normalizedEntityType === "plugin" || normalizedAction.startsWith("plugin.")) {
+      throw forbidden("Plugin lifecycle activity events cannot be submitted directly");
+    }
     const event = await svc.create({
       companyId,
       ...req.body,
@@ -488,11 +487,18 @@ export function activityRoutes(db: Db) {
     }
     assertCompanyAccess(req, run.companyId);
     if (!(await assertCompanyScopeReadAllowed(req, res, run.companyId))) return;
-    if (!(await canActorReadHeartbeatRun(db, access, req.actor, run))) {
+    const [canRead, readCondition] = await Promise.all([
+      canActorReadHeartbeatRun(db, access, req.actor, run, { verifiedCompanyScopeReadId: run.companyId }),
+      issueReadSqlCondition(db, req.actor),
+    ]);
+    if (!canRead) {
       res.json([]);
       return;
     }
-    const result = await svc.issuesForRun(runId, await issueReadSqlCondition(db, req.actor));
+    const result = await svc.issuesForRun(runId, readCondition, {
+      companyId: run.companyId,
+      issueId: run.issueId,
+    });
     res.json(result);
   });
 

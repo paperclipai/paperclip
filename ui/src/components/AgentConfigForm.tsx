@@ -8,15 +8,22 @@ import { useVisibilityLoginRecovery } from "@/lib/use-visibility-login-recovery"
 import { matchesAdapterLoginTarget, useAdapterLoginCancellation } from "./useAdapterLoginCancellation";
 import { QueryStateConflictError } from "@/lib/query-client";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, antigravityModelGroup, isAccountBoundAcpxAgent } from "@/lib/native-model-catalog";
-import { useConnectionModels } from "./ai-connections/useConnectionModels";
+import { resolveModelForAiConnectionChange, useConnectionModels } from "./ai-connections/useConnectionModels";
 import { agentHarnessName, agentHarnessType, agentRunner, paperclipRunnerProfileForHarness, normalizeClaudeRunnerOptions, type AgentRunnerChoice } from "@paperclipai/shared";
 import { adaptersApi } from "../api/adapters";
 import { canQualifyRunnerEnvironment, qualifyRunnerEnvironment } from "../lib/qualify-claude-setup";
 import { aiRoutingHarness } from "@paperclipai/shared";
 import { AiConnectionField } from "./ai-connections/AiConnectionField";
+import {
+  findManagedAiHarnessForAgent,
+  listManagedAiHarnesses,
+  managedAiHarnessBinding,
+  type ManagedAiHarnessOption,
+} from "./ai-connections/managed-harness";
 import { isAiConnectionCompatibleForSelection, personalAiDefault } from "./ai-connections/model";
 import { aiConnectionsApi } from "@/api/ai-connections";
-import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, isAiConnectionCompatible } from "@paperclipai/shared";
+import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, isAiConnectionCompatible, parseManagedAiHarnessChoiceId, type AiConnectionList } from "@paperclipai/shared";
+import { AppLogo } from "@/pages/apps/AppLogo";
 import { testAgentSetup } from "@/lib/test-agent-setup";
 import { agentDetailQueryKey } from "../lib/agent-detail-query";
 import { setupEfforts } from "../lib/agent-setup-fields";
@@ -46,6 +53,7 @@ import { agentsApi } from "../api/agents";
 import { ApiError } from "../api/client";
 import { describeError } from "@/api/errors";
 import { environmentsApi } from "../api/environments";
+import { companyEnvironmentsQuery } from "../lib/company-environments-query";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { secretsApi } from "../api/secrets";
 import { assetsApi } from "../api/assets";
@@ -492,16 +500,12 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     queryFn: () => instanceSettingsApi.get(),
   });
 
-  const { data: environments = [] } = useQuery<Environment[]>({
-    queryKey: selectedCompanyId ? queryKeys.environments.list(selectedCompanyId) : ["environments", "none"],
-    queryFn: () => environmentsApi.list(selectedCompanyId!),
+  const { data: environments = [] } = useQuery(companyEnvironmentsQuery(selectedCompanyId, {
     // Load environments when the picker is enabled OR when execution is forced
     // onto Kubernetes (so we can resolve and default to the managed K8s env even
     // when the experimental environments picker is otherwise hidden).
-    enabled:
-      Boolean(selectedCompanyId) &&
-      (environmentsEnabled || !isCreate || generalSettings?.executionMode === "kubernetes"),
-  });
+    enabled: environmentsEnabled || !isCreate || generalSettings?.executionMode === "kubernetes",
+  }));
 
   // Setting-driven: resolve whether the instance forces Kubernetes execution and
   // which loaded environment is the managed Kubernetes sandbox.
@@ -717,8 +721,14 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     commitSecretEnvBinding(binding.envKey, binding.secretId, binding.version, flushedEnv);
   }, [isCreate, overlay.adapterConfig, !isCreate ? props.agent : undefined, commitSecretEnvBinding]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const pendingConnectionModelSyncRef = useRef<{
+    bindingKey: string;
+    snapshot: AiConnectionList | undefined;
+  } | null>(null);
+
   /** Build accumulated patch and send to parent */
   const handleCancel = useCallback(() => {
+    pendingConnectionModelSyncRef.current = null;
     setOverlay({ ...emptyOverlay });
     setEnvironmentDraftDirty(false);
     setEnvironmentEditorKey(key => key + 1);
@@ -1194,14 +1204,38 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const harnessPolicy = useCloudHarnessPolicy();
   const cloudHarnessAllowed = !cloud || harnessPolicy.isCloudHarnessAllowed(adapterType, { provider: runnerProvider, acpxAgent: runnerAcpxAgent });
   const modelAiBinding = aiConnectionBindingSchema.safeParse(currentAiConnection).data;
+  const [createManagedHarnessKey, setCreateManagedHarnessKey] = useState<string | null>(null);
+  const editedAgentId = isCreate ? undefined : props.agent.id;
   const aiAccounts = useQuery({
-    queryKey: ["ai-connections", selectedCompanyId],
-    queryFn: () => aiConnectionsApi.list(selectedCompanyId!),
-    enabled: !isCreate && Boolean(selectedCompanyId && currentAiConnection),
+    queryKey: editedAgentId
+      ? ["ai-connections", selectedCompanyId, editedAgentId]
+      : ["ai-connections", selectedCompanyId],
+    queryFn: () => aiConnectionsApi.list(selectedCompanyId!, editedAgentId),
+    enabled: Boolean(selectedCompanyId),
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
   const selectedHarness = aiRoutingHarness(adapterType, runnerProvider, runnerAcpxAgent);
+  const managedHarnesses = useMemo(() => {
+    const listed = listManagedAiHarnesses(aiAccounts.data?.pluginProviders);
+    return listed.filter(
+      (item) => (!cloud || harnessPolicy.isCloudHarnessAllowed(item.baseHarness)) && !adapterPickerDisabledTypes.has(item.baseHarness),
+    );
+  }, [aiAccounts.data?.pluginProviders, cloud, harnessPolicy, adapterPickerDisabledTypes]);
+  const activeManagedHarness = useMemo(() => {
+    if (isCreate) {
+      return createManagedHarnessKey
+        ? managedHarnesses.find((item) => item.pluginKey === createManagedHarnessKey) ?? null
+        : null;
+    }
+    return findManagedAiHarnessForAgent({
+      harnessType: selectedHarness,
+      aiConnection: aiRuntimeConnectionBindingSchema.safeParse(currentAiConnection).data,
+      connections: aiAccounts.data?.connections,
+      pluginProviders: aiAccounts.data?.pluginProviders,
+    });
+  }, [isCreate, createManagedHarnessKey, managedHarnesses, selectedHarness, currentAiConnection, aiAccounts.data?.connections, aiAccounts.data?.pluginProviders]);
+  const hideModelForManagedHarness = Boolean(activeManagedHarness?.hideModelSelector);
   const selectedConnectionModel = isCreate ? undefined : String(eff("adapterConfig", "model", config.model) ?? "");
   useEffect(() => {
     if (isCreate || agentHarnessType(props.agent.adapterType, props.agent.adapterConfig)
@@ -1214,6 +1248,13 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       if (!pool) return;
       compatible = pool.members.some(member => isAiConnectionCompatible(member.binding, adapterType,
         member.profile.model, member.profile.provider, member.profile.acpxAgent));
+    } else if (findManagedAiHarnessForAgent({
+      harnessType: selectedHarness,
+      aiConnection: binding,
+      connections: aiAccounts.data?.connections,
+      pluginProviders: aiAccounts.data?.pluginProviders,
+    })) {
+      compatible = true;
     } else {
       const accounts = aiAccounts.data;
       const account = binding.mode === "responsible_user"
@@ -1236,6 +1277,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     isExternalRunner || !cloudHarnessAllowed ? null : selectedCompanyId,
     isCreate ? undefined : modelAiBinding,
     aiRoutingHarness(adapterType, runnerProvider, runnerAcpxAgent),
+    editedAgentId,
   );
   // Fetch adapter models for the effective provider, including unsaved changes.
   const modelAdapterType = accountBoundCatalog ? "paperclip_runner" : isRunnerHarness ? harnessType : adapterType;
@@ -1434,10 +1476,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 queryKey: queryKeys.instance.settings,
                 queryFn: () => instanceSettingsApi.get(),
               }),
-              queryClient.ensureQueryData({
-                queryKey: queryKeys.environments.list(selectedCompanyId),
-                queryFn: () => environmentsApi.list(selectedCompanyId),
-              }),
+              queryClient.ensureQueryData(companyEnvironmentsQuery(selectedCompanyId)),
               queryClient.ensureQueryData({
                 queryKey: queryKeys.instance.experimentalSettings,
                 queryFn: () => instanceSettingsApi.getExperimental(),
@@ -1758,6 +1797,46 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     && adapterType !== "gemini_local"
     && harnessType !== "cursor_cloud"
     && (adapterType !== "paperclip_runner" || isRunnerHarness);
+  const applyReconciledConnectionModel = (nextModel: string) => {
+    mark("adapterConfig", "model", nextModel || undefined);
+    const effectiveEffortHarness = isRunnerHarness ? harnessType : adapterType;
+    const supportedEfforts = setupEfforts(effectiveEffortHarness, nextModel);
+    const clearUnsupportedEffort =
+      ["codex_local", "claude_local", "grok_local"].includes(effectiveEffortHarness)
+      && Boolean(currentThinkingEffort)
+      && !supportedEfforts.includes(String(currentThinkingEffort));
+    if (clearUnsupportedEffort) {
+      for (const key of ["modelReasoningEffort", "reasoningEffort", "effort"]) {
+        mark("adapterConfig", key, undefined);
+      }
+    }
+  };
+  useEffect(() => {
+    const pending = pendingConnectionModelSyncRef.current;
+    if (isCreate || !pending) return;
+    const binding = aiRuntimeConnectionBindingSchema.safeParse(currentAiConnection).data;
+    if (!binding || hashKey([binding]) !== pending.bindingKey) {
+      pendingConnectionModelSyncRef.current = null;
+      return;
+    }
+    const accounts = aiAccounts.data ?? (selectedCompanyId ? queryClient.getQueryData<AiConnectionList>(["ai-connections", selectedCompanyId]) : undefined);
+    const resolution = resolveModelForAiConnectionChange({
+      binding,
+      harness: selectedHarness,
+      currentModel: selectedConnectionModel ?? "",
+      accounts,
+    });
+    if (resolution.status === "pending") {
+      if (aiAccounts.data && aiAccounts.data !== pending.snapshot && !aiAccounts.isFetching) {
+        pendingConnectionModelSyncRef.current = null;
+      }
+      return;
+    }
+    pendingConnectionModelSyncRef.current = null;
+    if (resolution.status === "update") {
+      applyReconciledConnectionModel(resolution.model);
+    }
+  }, [isCreate, currentAiConnection, aiAccounts.data, aiAccounts.isFetching, queryClient, selectedCompanyId, selectedHarness, selectedConnectionModel, isRunnerHarness, harnessType, adapterType, currentThinkingEffort]);
   const codexSearchEnabled = adapterType === "codex_local"
     ? (isCreate ? Boolean(val!.search) : eff("adapterConfig", "search", Boolean(config.search)))
     : false;
@@ -2154,28 +2233,73 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
             </Field>
           )}
           {showAdapterTypeField && !isGrokBotRunner && (() => {
-            const currentHarnessChoice = isDotRunner
-              ? "openai_dot"
-              : isMuseRunner
-                ? "muse"
-                : isAntigravityRunner
-                  ? "antigravity_runtime"
-                  : isCopilotRunner
-                    ? "copilot_runtime"
-                    : isRunnerHarness
-                      ? harnessType
-                      : adapterType;
+            const currentHarnessChoice = activeManagedHarness
+              ? activeManagedHarness.choiceId
+              : isDotRunner
+                ? "openai_dot"
+                : isMuseRunner
+                  ? "muse"
+                  : isAntigravityRunner
+                    ? "antigravity_runtime"
+                    : isCopilotRunner
+                      ? "copilot_runtime"
+                      : isRunnerHarness
+                        ? harnessType
+                        : adapterType;
+            const dropdownManagedHarnesses = activeManagedHarness && !managedHarnesses.some(item => item.choiceId === activeManagedHarness.choiceId)
+              ? [activeManagedHarness, ...managedHarnesses]
+              : managedHarnesses;
             return (
             <Field label="Harness" hint={help.adapterType}>
               <AdapterTypeDropdown
                 value={currentHarnessChoice}
                 disabledTypes={adapterPickerDisabledTypes}
+                managedHarnesses={dropdownManagedHarnesses}
                 openAiDotEnabled={experimentalSettings?.enableOpenAiDot === true}
                 nativeRunnerEnabled={experimentalSettings?.enableNativeRunner === true}
                 nativeAcpxHarnessesEnabled
                 museEnabled={experimentalSettings?.enableMuse === true && experimentalSettings?.enableNativeRunner === true}
                 onChange={(choice) => {
                   if (choice === currentHarnessChoice) return;
+                  const nextManagedKey = parseManagedAiHarnessChoiceId(choice);
+                  if (nextManagedKey) {
+                    const nextManaged = dropdownManagedHarnesses.find(item => item.pluginKey === nextManagedKey);
+                    if (!nextManaged) return;
+                    if (isCreate) {
+                      setCreateManagedHarnessKey(nextManaged.pluginKey);
+                      const { adapterType: _at, ...defaults } = defaultCreateValues;
+                      set!({
+                        ...defaults,
+                        adapterType: nextManaged.baseHarness,
+                        model: nextManaged.resolvedModel,
+                        runner: undefined,
+                      });
+                    } else {
+                      pendingConnectionModelSyncRef.current = null;
+                      setOverlay((prev) => ({
+                        ...prev,
+                        adapterType: nextManaged.baseHarness,
+                        runner: ["codex_local", "claude_local", "opencode_local", "pi_local"].includes(nextManaged.baseHarness) ? "auto" : undefined,
+                        adapterConfig: {
+                          model: nextManaged.resolvedModel,
+                          effort: "",
+                          modelReasoningEffort: "",
+                          variant: "",
+                          mode: "",
+                        },
+                        runtime: {
+                          ...prev.runtime,
+                          runtimeConfig: {
+                            ...((prev.runtime.runtimeConfig as Record<string, unknown> | undefined) ?? runtimeConfig),
+                            aiConnection: managedAiHarnessBinding(nextManaged),
+                          },
+                        },
+                      }));
+                    }
+                    return;
+                  }
+                  const leavingManagedHarness = Boolean(activeManagedHarness);
+                  if (isCreate) setCreateManagedHarnessKey(null);
                   const dot = choice === "openai_dot";
                   const muse = choice === "muse";
                   const antigravity = choice === "antigravity_runtime";
@@ -2214,41 +2338,71 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                     }
                     set!(nextValues);
                   } else {
+                    pendingConnectionModelSyncRef.current = null;
+                    const candidateModel =
+                      t === "gemini_local"
+                        ? DEFAULT_GEMINI_LOCAL_MODEL
+                        : t === "kimi_local"
+                          ? DEFAULT_KIMI_LOCAL_MODEL
+                        : t === "opencode_local"
+                          ? DEFAULT_OPENCODE_LOCAL_MODEL
+                        : t === "cursor"
+                          ? DEFAULT_CURSOR_LOCAL_MODEL
+                        : external || dedicatedAcpx ? ""
+                        : t === "paperclip_runner"
+                          ? resolvePaperclipRunnerTransitionModel(adapterType, config.model)
+                          : "";
+                    const nextHarness = aiRoutingHarness(
+                      t,
+                      external ? (muse ? "muse" : "openai_dot") : dedicatedAcpx ? "acpx" : undefined,
+                      dedicatedAcpx ? (antigravity ? "antigravity" : "copilot") : undefined,
+                    );
+                    const activeBinding = leavingManagedHarness
+                      ? undefined
+                      : aiRuntimeConnectionBindingSchema.safeParse(currentAiConnection).data;
+                    const cachedAccounts = aiAccounts.data ?? (selectedCompanyId ? queryClient.getQueryData<AiConnectionList>(["ai-connections", selectedCompanyId]) : undefined);
+                    const modelResolution = activeBinding
+                      ? resolveModelForAiConnectionChange({
+                          binding: activeBinding,
+                          harness: nextHarness,
+                          currentModel: candidateModel,
+                          accounts: cachedAccounts,
+                        })
+                      : { status: "keep" as const };
+                    const resolvedTransitionModel =
+                      modelResolution.status === "update" ? modelResolution.model : candidateModel;
                     // Clear all adapter config and explicitly blank out model + effort/mode keys
                     // so the old adapter's values don't bleed through via eff()
-                    setOverlay((prev) => ({
-                      ...prev,
-                      adapterType: t,
-                      runner: ["codex_local", "claude_local", "opencode_local", "pi_local"].includes(t) ? "auto" : undefined,
-                      adapterConfig: {
-                        model:
-                          t === "gemini_local"
-                            ? DEFAULT_GEMINI_LOCAL_MODEL
-                            : t === "kimi_local"
-                              ? DEFAULT_KIMI_LOCAL_MODEL
-                            : t === "opencode_local"
-                              ? DEFAULT_OPENCODE_LOCAL_MODEL
-                            : t === "cursor"
-                              ? DEFAULT_CURSOR_LOCAL_MODEL
-                            : external || dedicatedAcpx ? ""
+                    setOverlay((prev) => {
+                      let nextRuntime = prev.runtime;
+                      if (leavingManagedHarness) {
+                        const { aiConnection: _removed, ...restRuntimeConfig } =
+                          (prev.runtime.runtimeConfig as Record<string, unknown> | undefined) ?? runtimeConfig;
+                        nextRuntime = { ...prev.runtime, runtimeConfig: restRuntimeConfig };
+                      }
+                      return {
+                        ...prev,
+                        runtime: nextRuntime,
+                        adapterType: t,
+                        runner: ["codex_local", "claude_local", "opencode_local", "pi_local"].includes(t) ? "auto" : undefined,
+                        adapterConfig: {
+                          model: resolvedTransitionModel,
+                          effort: dedicatedAcpx ? undefined : "",
+                          modelReasoningEffort: dedicatedAcpx ? undefined : "",
+                          variant: dedicatedAcpx ? undefined : "",
+                          mode: dedicatedAcpx ? undefined : "",
+                          ...(external
+                              ? { provider: muse ? "muse" : "openai_dot", lifecycleMode: "per_turn", allowUnmeteredProvider: false, ...(dot ? { dotAttachmentAccess: false, dotWorkspaceAccess: false } : {}) }
+                            : dedicatedAcpx
+                              ? { provider: "acpx", acpxAgent: antigravity ? "antigravity" : "copilot", lifecycleMode: "per_turn" }
                             : t === "paperclip_runner"
-                              ? resolvePaperclipRunnerTransitionModel(adapterType, config.model)
-                              : "",
-                        effort: dedicatedAcpx ? undefined : "",
-                        modelReasoningEffort: dedicatedAcpx ? undefined : "",
-                        variant: dedicatedAcpx ? undefined : "",
-                        mode: dedicatedAcpx ? undefined : "",
-                        ...(external
-                            ? { provider: muse ? "muse" : "openai_dot", lifecycleMode: "per_turn", allowUnmeteredProvider: false, ...(dot ? { dotAttachmentAccess: false, dotWorkspaceAccess: false } : {}) }
-                          : dedicatedAcpx
-                            ? { provider: "acpx", acpxAgent: antigravity ? "antigravity" : "copilot", lifecycleMode: "per_turn" }
-                          : t === "paperclip_runner"
-                            ? {
-                                ...paperclipRunnerTransitionConfig(adapterType, eff("adapterConfig", "model", config.model)),
-                              }
-                          : {}),
-                      },
-                    }));
+                              ? {
+                                  ...paperclipRunnerTransitionConfig(adapterType, eff("adapterConfig", "model", config.model)),
+                                }
+                            : {}),
+                        },
+                      };
+                    });
                   }
                 }}
               />
@@ -2261,11 +2415,29 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
               action="load agent setup data" retrying={runnerDiscoveryView.isFetching}
               onRetry={runnerDiscoveryView.retry} />
           )}
-          {!isExternalRunner && !isCreate && selectedCompanyId && <AiConnectionField companyId={selectedCompanyId} agentId={props.agent.id} agentName={props.agent.name} adapterType={aiRoutingHarness(adapterType, eff("adapterConfig", "provider", config.provider), eff("adapterConfig", "acpxAgent", config.acpxAgent))}
+          {!isExternalRunner && !isCreate && selectedCompanyId && !activeManagedHarness && <AiConnectionField companyId={selectedCompanyId} agentId={props.agent.id} agentName={props.agent.name} adapterType={aiRoutingHarness(adapterType, eff("adapterConfig", "provider", config.provider), eff("adapterConfig", "acpxAgent", config.acpxAgent))}
             routerAdapterType={adapterType} value={aiRuntimeConnectionBindingSchema.safeParse(currentAiConnection).data}
             model={String(eff("adapterConfig", "model", config.model) ?? "")} environmentId={currentDefaultEnvironmentId || undefined} legacy
             onChange={binding => {
               mark("runtime", "runtimeConfig", { ...(runtimeOverlay ?? runtimeConfig), aiConnection: binding });
+              const accounts = aiAccounts.data ?? queryClient.getQueryData<AiConnectionList>(["ai-connections", selectedCompanyId]);
+              const resolution = resolveModelForAiConnectionChange({
+                binding,
+                harness: selectedHarness,
+                currentModel: currentModelId,
+                accounts,
+              });
+              if (resolution.status === "pending") {
+                pendingConnectionModelSyncRef.current = {
+                  bindingKey: hashKey([binding]),
+                  snapshot: accounts,
+                };
+              } else {
+                pendingConnectionModelSyncRef.current = null;
+                if (resolution.status === "update") {
+                  applyReconciledConnectionModel(resolution.model);
+                }
+              }
               if (accountBoundCatalog && hashKey([modelAiBinding ?? null]) === hashKey([binding ?? null])) void refreshConnectionModels();
             }} />}
 
@@ -2321,7 +2493,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           )}
 
           {renderAdapterFields("adapter")}
-          {isLocal && cloudHarnessAllowed && (<>
+          {isLocal && cloudHarnessAllowed && !hideModelForManagedHarness && (<>
               <ModelDropdown
                 models={models}
                 loadingModels={connectionModels?.isLoading ?? (fetchingModels || fetchedModelsView.kind === "reconnecting")}
@@ -4539,6 +4711,7 @@ export function AdapterTypeDropdown({
   value,
   onChange,
   disabledTypes,
+  managedHarnesses = [],
   openAiDotEnabled = false,
   museEnabled = false,
   nativeRunnerEnabled = false,
@@ -4547,6 +4720,7 @@ export function AdapterTypeDropdown({
   value: string;
   onChange: (type: string) => void;
   disabledTypes: Set<string>;
+  managedHarnesses?: readonly ManagedAiHarnessOption[];
   openAiDotEnabled?: boolean;
   museEnabled?: boolean;
   nativeRunnerEnabled?: boolean;
@@ -4554,6 +4728,7 @@ export function AdapterTypeDropdown({
 }) {
   const cloud = Boolean(useCloudInstance());
   const harnessPolicy = useCloudHarnessPolicy();
+  const selectedManaged = managedHarnesses.find((item) => item.choiceId === value);
   const selectedDisplay = getAdapterDisplay(value);
   const antigravityQualified = nativeAcpxHarnessesEnabled && PAPERCLIP_RUNNER_ACPX_PROFILES.some(profile => profile.value === "antigravity" && profile.qualified);
   const copilotQualified = nativeAcpxHarnessesEnabled && PAPERCLIP_RUNNER_ACPX_PROFILES.some(profile => profile.value === "copilot" && profile.qualified);
@@ -4567,15 +4742,51 @@ export function AdapterTypeDropdown({
       .sort((a, b) => Number(a.value === "paperclip_runner") - Number(b.value === "paperclip_runner")),
     [cloud, harnessPolicy, disabledTypes, openAiDotEnabled, nativeRunnerEnabled, museEnabled, antigravityQualified, copilotQualified]);
   return <SelectPopover aria-label="Harness" value={value} onValueChange={onChange}
-    displayValue={<span className="inline-flex min-w-0 items-center gap-1.5">
-      <span aria-hidden="true" className="inline-flex shrink-0"><AdapterMark type={value} className="size-4" /></span>
-      <span className="truncate">{adapterLabels[value] ?? getAdapterLabel(value)}</span>
-      {selectedDisplay.experimental && <ExperimentalBadge />}
-    </span>}
-    options={adapterList.map(item => ({ value: item.value,
-      group: item.value === "paperclip_runner" ? "Advanced" : undefined,
-      label: <span className="inline-flex items-center gap-1.5"><span aria-hidden="true" className="inline-flex shrink-0"><AdapterMark type={item.value} className="size-4" /></span><span>{item.label}</span>{item.experimental && <ExperimentalBadge />}</span>,
-    }))} />;
+    displayValue={selectedManaged ? (
+      <span className="inline-flex min-w-0 items-center gap-1.5">
+        <span aria-hidden="true" className="inline-flex shrink-0">
+          <AppLogo
+            name={selectedManaged.label}
+            brandKey={selectedManaged.slug}
+            logoUrl={selectedManaged.logoUrl}
+            darkLogoUrl={selectedManaged.darkLogoUrl}
+            size={16}
+            compact
+          />
+        </span>
+        <span className="truncate">{selectedManaged.label}</span>
+      </span>
+    ) : (
+      <span className="inline-flex min-w-0 items-center gap-1.5">
+        <span aria-hidden="true" className="inline-flex shrink-0"><AdapterMark type={value} className="size-4" /></span>
+        <span className="truncate">{adapterLabels[value] ?? getAdapterLabel(value)}</span>
+        {selectedDisplay.experimental && <ExperimentalBadge />}
+      </span>
+    )}
+    options={[
+      ...managedHarnesses.map((managed) => ({
+        value: managed.choiceId,
+        label: (
+          <span className="inline-flex items-center gap-1.5">
+            <span aria-hidden="true" className="inline-flex shrink-0">
+              <AppLogo
+                name={managed.label}
+                brandKey={managed.slug}
+                logoUrl={managed.logoUrl}
+                darkLogoUrl={managed.darkLogoUrl}
+                size={16}
+                compact
+              />
+            </span>
+            <span>{managed.label}</span>
+          </span>
+        ),
+      })),
+      ...adapterList.map(item => ({ value: item.value,
+        group: item.value === "paperclip_runner" ? "Advanced" : undefined,
+        label: <span className="inline-flex items-center gap-1.5"><span aria-hidden="true" className="inline-flex shrink-0"><AdapterMark type={item.value} className="size-4" /></span><span>{item.label}</span>{item.experimental && <ExperimentalBadge />}</span>,
+      })),
+    ]} />;
 }
 
 function ExperimentalBadge() {

@@ -402,6 +402,7 @@ describe("auth routes", () => {
 
     const res = await request(app)
       .patch("/api/auth/profile")
+      .set("Origin", "http://localhost:3100")
       .send({ name: "Jane Example", image: "/api/assets/asset-1/content" });
 
     expect(res.status).toBe(200);
@@ -420,8 +421,34 @@ describe("auth routes", () => {
 
     const res = await request(app)
       .patch("/api/auth/profile")
+      .set("Origin", "http://localhost:3100")
       .send({ name: "Jane Example", image: "not-a-url" });
 
     expect(res.status).toBe(400);
+  });
+
+  it("enforces boardMutationGuard CSRF origin checks on session-backed PATCH /api/auth/profile", async () => {
+    const app = await createApp(
+      {
+        type: "board",
+        userId: "user-1",
+        source: "session",
+      },
+      baseUser,
+    );
+
+    const missingOrigin = await request(app)
+      .patch("/api/auth/profile")
+      .send({ name: "Attacker Name" });
+    expect(missingOrigin.status).toBe(403);
+    expect(missingOrigin.body).toEqual({
+      error: "Board mutation requires trusted browser origin",
+    });
+
+    const evilOrigin = await request(app)
+      .patch("/api/auth/profile")
+      .set("Origin", "https://evil.example")
+      .send({ name: "Attacker Name" });
+    expect(evilOrigin.status).toBe(403);
   });
 });

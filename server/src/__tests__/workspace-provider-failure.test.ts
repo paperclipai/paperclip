@@ -193,6 +193,19 @@ describe("workspace provider call failures", () => {
     }
   });
 
+  it.each([true, false])("names a Git repository that was in use and claims an automatic retry only when one continues (%s)", continuesAutomatically => {
+    const notice = buildStrandedRecoveryEscalationNotice({
+      recoveryActionId: id(18),
+      recoveryOwner: null,
+      continuesAutomatically,
+      sourceRun: { id: id(19), status: "failed", errorCode: "workspace_repository_busy" },
+    });
+    expect(JSON.stringify(notice.presentation)).toContain("Task files were in use");
+    expect(notice.body).toContain("no agent work started");
+    expect(notice.body).toContain(continuesAutomatically ? "Paperclip tries again automatically." : "Press Retry to start it again.");
+    if (!continuesAutomatically) expect(notice.body).not.toContain("tries again automatically");
+  });
+
   it("names incomplete workspace storage without claiming a retry that recovery did not schedule", () => {
     const saved = readWorkspaceProviderFailure({
       workspaceProviderFailure: { kind: "provider", reason: "remote_incomplete", retryable: true },

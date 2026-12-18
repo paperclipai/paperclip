@@ -3,13 +3,17 @@ import { once } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createLinkPreviewService, type LinkPreviewProvider } from "../services/link-previews.js";
 import { createLinkPreviewStore, type StoredLinkPreview } from "../services/link-preview-store.js";
+import { idleWorkSnapshot, startTaskDrain, stopTaskDrain } from "../services/task-admission.js";
 import { recognizeLinkPreview } from "@paperclipai/shared";
 
 const scope = { companyId: "company-a", userId: "alice" };
 const url = "https://github.com/acme/web/pull/42";
 const unavailable = { preview: null, maxAgeMs: 60_000 };
 const provider = (resolve = vi.fn(async () => unavailable)): LinkPreviewProvider => ({ key: "github", resolve });
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  stopTaskDrain();
+  vi.useRealTimers();
+});
 
 describe("demand-driven link preview cache", () => {
   it.each(["failure", "success", "timeout", "write"])("keeps concurrent hydration newer than a pending provider %s", async (settlement) => {
@@ -396,5 +400,76 @@ describe("demand-driven link preview cache", () => {
 
     expect(await service.get(scope, url)).toEqual({ preview: newPreview, maxAgeMs: 30_000 });
     expect(write).not.toHaveBeenCalled();
+  });
+
+  it("tracks background SWR refreshes with trackIdleWork and skips them during idle drain", async () => {
+    let now = 10_000;
+    const target = recognizeLinkPreview(url)!;
+    const stalePreview = { target, title: "Stale PR", state: "open" as const, author: "alice", updatedAt: null };
+    const freshPreview = { target, title: "Fresh PR", state: "merged" as const, author: "alice", updatedAt: null };
+    const stored: StoredLinkPreview = {
+      result: { preview: stalePreview, maxAgeMs: 60_000 },
+      expiresAt: 5_000,
+      checkedAt: 1_000,
+    };
+    let finishProvider!: (value: { preview: typeof freshPreview; maxAgeMs: number }) => void;
+    const resolve = vi.fn(
+      () => new Promise<{ preview: typeof freshPreview; maxAgeMs: number }>(done => { finishProvider = done; }),
+    );
+    const service = createLinkPreviewService([{ key: "github", resolve }], {
+      now: () => now,
+      store: { read: async () => new Map([[url, stored]]), write: async () => {} },
+    });
+
+    startTaskDrain({ purpose: "idle" });
+    expect(await service.get(scope, url)).toEqual({ preview: stalePreview, maxAgeMs: 0 });
+    expect(resolve).not.toHaveBeenCalled();
+
+    expect(await service.get(scope, url)).toEqual({ preview: stalePreview, maxAgeMs: 0 });
+    expect(resolve).not.toHaveBeenCalled();
+
+    stopTaskDrain();
+    const beforeIdle = idleWorkSnapshot();
+    expect(await service.get(scope, url)).toEqual({ preview: stalePreview, maxAgeMs: 0 });
+    await vi.waitFor(() => expect(resolve).toHaveBeenCalledTimes(1));
+    expect(idleWorkSnapshot().active).toBe(beforeIdle.active + 1);
+
+    finishProvider({ preview: freshPreview, maxAgeMs: 120_000 });
+    await vi.waitFor(() => expect(idleWorkSnapshot().active).toBe(beforeIdle.active));
+    expect(await service.get(scope, url)).toEqual({ preview: freshPreview, maxAgeMs: 120_000 });
+  });
+
+  it("never leaks stale SWR previews across users or companies", async () => {
+    let now = 10_000;
+    const target = recognizeLinkPreview(url)!;
+    const alicePreview = { target, title: "Private Alice PR", state: "open" as const, author: "alice", updatedAt: null };
+    const bobPreview = { target, title: "Public Bob PR", state: "merged" as const, author: "bob", updatedAt: null };
+    const resolve = vi.fn(async (_target, reqScope) => ({
+      preview: reqScope.userId === "bob" ? bobPreview : alicePreview,
+      maxAgeMs: 60_000,
+    }));
+    const service = createLinkPreviewService([{ key: "github", resolve }], {
+      now: () => now,
+      store: {
+        read: async (reqScope) =>
+          reqScope.companyId === "company-a" && reqScope.userId === "alice"
+            ? new Map([[url, { result: { preview: alicePreview, maxAgeMs: 60_000 }, expiresAt: 5_000, checkedAt: 1_000 }]])
+            : new Map(),
+        write: async () => {},
+      },
+    });
+
+    expect(await service.get({ companyId: "company-a", userId: "alice" }, url)).toEqual({
+      preview: alicePreview,
+      maxAgeMs: 0,
+    });
+    expect(await service.get({ companyId: "company-a", userId: "bob" }, url)).toEqual({
+      preview: bobPreview,
+      maxAgeMs: 60_000,
+    });
+    expect(await service.get({ companyId: "company-b", userId: "alice" }, url)).toEqual({
+      preview: alicePreview,
+      maxAgeMs: 60_000,
+    });
   });
 });

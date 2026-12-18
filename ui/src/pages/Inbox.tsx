@@ -27,6 +27,7 @@ import { agentsApi } from "../api/agents";
 import { heartbeatsApi } from "../api/heartbeats";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { companyAgentsQuery } from "../lib/company-agents-query";
+import { companyLabelsQuery } from "../lib/company-labels-query";
 import { companyProjectsQuery } from "../lib/company-projects-query";
 import {
   BLOCKED_GROUP_OPTIONS,
@@ -122,6 +123,7 @@ const BlockedInboxView = lazy(() =>
 const LegacyInbox = lazy(() => import("./LegacyInbox").then((module) => ({ default: module.Inbox })));
 
 import { StatusIcon } from "../components/StatusIcon";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "../lib/utils";
 import { StatusBadge } from "../components/StatusBadge";
 import { approvalLabel, defaultTypeIcon, typeIcon } from "../components/ApprovalPayload";
@@ -482,7 +484,7 @@ export function FailedRunInboxRow({
                   <span className="font-mono text-muted-foreground mr-1.5">
                     {issue.identifier ?? issue.id.slice(0, 8)}
                   </span>
-                  {issue.title}
+                  <span className={ANALYTICS_WORK_CONTENT_CLASS}>{issue.title}</span>
                 </>
               ) : (
                 <>Failed run{linkedAgentName ? ` — ${linkedAgentName}` : ""}</>
@@ -966,11 +968,8 @@ function StreamlinedInbox({
     enabled: !!selectedCompanyId,
   });
   const { data: labels } = useQuery({
-    queryKey: queryKeys.issues.labels(selectedCompanyId!),
-    queryFn: () => issuesApi.listLabels(selectedCompanyId!),
+    ...companyLabelsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
   });
   const isolatedWorkspacesEnabled = experimentalSettings?.enableIsolatedWorkspaces === true;
   const externalObjectsEnabled = experimentalSettings?.enableExternalObjects === true;

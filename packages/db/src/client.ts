@@ -520,7 +520,7 @@ export async function withDedicatedDbConnection<T>(db: Db, action: (dedicated: D
     hold.active = false;
     try {
       if (dedicated && completed && !set.closed && !set.ended.has(dedicated)
-        && (set.idle.length < DEDICATED_CONNECTION_IDLE_MAX || set.idle.length + set.inUse <= set.limit)) {
+        && set.idle.length + set.inUse <= set.limit) {
         set.idle.push(dedicated);
       } else if (dedicated && !set.ended.has(dedicated)) {
         await dedicated.$client.end({ timeout: 1 });
@@ -1017,6 +1017,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0552_opposite_sabretooth.sql",
   "0554_conscious_zaran.sql",
   "0555_jazzy_carnage.sql",
+  "0557_tearful_star_brand.sql",
 ]);
 
 async function applyPendingMigrationsManually(

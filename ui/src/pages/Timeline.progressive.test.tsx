@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-import { act, type ReactNode } from "react";
+import { act, StrictMode, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WorkTimelineResult } from "@paperclipai/shared";
 import { mergeTimelinePages, Timeline } from "./Timeline";
@@ -14,6 +14,7 @@ const routeState = vi.hoisted(() => ({
   setBreadcrumbs: vi.fn(),
   streamlined: false,
   streamlinedLoaded: true,
+  usePageContentReady: vi.fn(),
 }));
 
 vi.mock("@/api/workTimeline", () => ({
@@ -35,6 +36,10 @@ vi.mock("@/hooks/useStreamlinedUiEnabled", () => ({
     enabled: routeState.streamlined,
     loaded: routeState.streamlinedLoaded,
   }),
+}));
+vi.mock("@/hooks/usePageContentReady", () => ({
+  usePageContentReady: (ready: boolean, paintedAt?: number | null, options?: { enabled?: boolean }) =>
+    routeState.usePageContentReady(ready, paintedAt, options),
 }));
 vi.mock("@/components/PageSkeleton", () => ({
   PageSkeleton: () => <div data-testid="timeline-skeleton" />,
@@ -465,5 +470,257 @@ describe("Timeline progressive loading and abort handling", () => {
       expect.objectContaining({ projectId: "project-1", limit: 200, offset: 0 }),
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
+  });
+
+  it("fires only 1x initial GET /timeline without aborting under StrictMode mount", async () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    let resolveFetch!: (value: WorkTimelineResult) => void;
+    timelineApi.get.mockImplementation(
+      (_companyId, _params, options?: { signal?: AbortSignal }) => {
+        signals.push(options?.signal);
+        return new Promise<WorkTimelineResult>((resolve, reject) => {
+          resolveFetch = resolve;
+          options?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      },
+    );
+
+    await act(async () => {
+      root.render(
+        <StrictMode>
+          <QueryClientProvider client={client}>
+            <Timeline />
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(timelineApi.get).toHaveBeenCalledTimes(1);
+    });
+    expect(signals[0]?.aborted).toBe(false);
+
+    await act(async () => {
+      resolveFetch(
+        makePage({
+          offset: 0,
+          limit: 200,
+          totalIssues: 1,
+          hasMore: false,
+          spans: [makeSpan("run-1", "issue-1")],
+        }),
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="timeline-chart"]')).not.toBeNull();
+    });
+    expect(timelineApi.get).toHaveBeenCalledTimes(1);
+    expect(signals[0]?.aborted).toBe(false);
+  });
+
+  it("aborts an in-flight request when switching back to a fresh cached scope", async () => {
+    routeState.streamlined = true;
+    routeState.streamlinedLoaded = true;
+    routeState.search = "?projectId=project-1";
+
+    let secondSignal: AbortSignal | undefined;
+    timelineApi.get.mockImplementation(
+      (_companyId, params, options?: { signal?: AbortSignal }) => {
+        if (params.projectId === "project-1") {
+          return Promise.resolve(
+            makePage({
+              offset: 0,
+              limit: 200,
+              totalIssues: 1,
+              hasMore: false,
+              spans: [makeSpan("run-1", "issue-1")],
+            }),
+          );
+        }
+        secondSignal = options?.signal;
+        return new Promise<WorkTimelineResult>((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      },
+    );
+
+    await render(<Timeline />);
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="timeline-chart"]')).not.toBeNull();
+    });
+    expect(timelineApi.get).toHaveBeenCalledTimes(1);
+
+    routeState.search = "?projectId=project-2";
+    await render(<Timeline />);
+    await vi.waitFor(() => {
+      expect(secondSignal).toBeDefined();
+    });
+    expect(secondSignal!.aborted).toBe(false);
+    expect(timelineApi.get).toHaveBeenCalledTimes(2);
+
+    routeState.search = "?projectId=project-1";
+    await render(<Timeline />);
+
+    expect(secondSignal!.aborted).toBe(true);
+    expect(timelineApi.get).toHaveBeenCalledTimes(2);
+  });
+
+  it("aborts an in-flight Load older request when clearing the start date input", async () => {
+    let page2Signal: AbortSignal | undefined;
+    let callIndex = 0;
+    timelineApi.get.mockImplementation(
+      (_companyId, params, options?: { signal?: AbortSignal }) => {
+        callIndex += 1;
+        if (callIndex === 1) {
+          return Promise.resolve(
+            makePage({
+              offset: 0,
+              limit: 200,
+              totalIssues: 450,
+              hasMore: true,
+              spans: [makeSpan("run-1", "issue-1")],
+            }),
+          );
+        }
+        if ((params.offset ?? 0) === 200) {
+          page2Signal = options?.signal;
+        }
+        return new Promise<WorkTimelineResult>((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      },
+    );
+
+    await render(<Timeline />);
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="timeline-chart"]')).not.toBeNull();
+    });
+
+    const loadOlderButton = [...container.querySelectorAll("button")].find((btn) =>
+      /Load older/i.test(btn.textContent ?? ""),
+    );
+    await act(async () => {
+      loadOlderButton!.click();
+    });
+    await vi.waitFor(() => {
+      expect(page2Signal).toBeDefined();
+    });
+    expect(page2Signal!.aborted).toBe(false);
+
+    const startInput = container.querySelector<HTMLInputElement>('input[aria-label="Timeline start date"]');
+    expect(startInput).not.toBeNull();
+    const nativeInputValueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      nativeInputValueSetter.call(startInput!, "");
+      startInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    expect(page2Signal!.aborted).toBe(true);
+    expect(timelineApi.get).toHaveBeenCalledTimes(2);
+  });
+
+  it("allocates distinct AbortSignals per page cursor and aborts in-flight pages on scope change", async () => {
+    const signalsByOffset = new Map<number, AbortSignal | undefined>();
+    timelineApi.get.mockImplementation(
+      (_companyId, params, options?: { signal?: AbortSignal }) => {
+        const offset = params.offset ?? 0;
+        signalsByOffset.set(offset, options?.signal);
+        if (offset === 0) {
+          return Promise.resolve(
+            makePage({
+              offset: 0,
+              limit: 200,
+              totalIssues: 450,
+              hasMore: true,
+              spans: [makeSpan("run-1", "issue-1")],
+            }),
+          );
+        }
+        return new Promise<WorkTimelineResult>((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      },
+    );
+
+    await render(<Timeline />);
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="timeline-chart"]')).not.toBeNull();
+    });
+
+    const loadOlderButton = [...container.querySelectorAll("button")].find((btn) =>
+      /Load older/i.test(btn.textContent ?? ""),
+    );
+    await act(async () => {
+      loadOlderButton!.click();
+    });
+    await vi.waitFor(() => {
+      expect(signalsByOffset.get(200)).toBeDefined();
+    });
+
+    expect(signalsByOffset.get(0)).toBeDefined();
+    expect(signalsByOffset.get(200)).not.toBe(signalsByOffset.get(0));
+    expect(signalsByOffset.get(200)!.aborted).toBe(false);
+
+    const thirtyDayBtn = [...container.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "30 days",
+    );
+    await act(async () => {
+      thirtyDayBtn!.click();
+    });
+    expect(signalsByOffset.get(200)!.aborted).toBe(true);
+  });
+
+  it("wires usePageContentReady and avoids duplicate GET /timeline on reconnect after staleTime expires", async () => {
+    let nowMs = Date.now();
+    const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    try {
+      let resolvePage!: (value: WorkTimelineResult) => void;
+      timelineApi.get.mockImplementation(
+        () =>
+          new Promise<WorkTimelineResult>((resolve) => {
+            resolvePage = resolve;
+          }),
+      );
+
+      await render(<Timeline embedded />);
+      expect(routeState.usePageContentReady.mock.calls.at(-1)).toEqual([false, null, { enabled: true }]);
+      expect(timelineApi.get).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        resolvePage(
+          makePage({
+            offset: 0,
+            limit: 200,
+            totalIssues: 1,
+            hasMore: false,
+            spans: [makeSpan("run-1", "issue-1")],
+          }),
+        );
+      });
+
+      await vi.waitFor(() => {
+        expect(routeState.usePageContentReady.mock.calls.at(-1)).toEqual([true, null, { enabled: true }]);
+      });
+
+      nowMs += 60_001;
+      await act(async () => {
+        onlineManager.setOnline(false);
+        onlineManager.setOnline(true);
+        await Promise.resolve();
+      });
+
+      expect(timelineApi.get).toHaveBeenCalledTimes(1);
+    } finally {
+      dateNowSpy.mockRestore();
+    }
   });
 });

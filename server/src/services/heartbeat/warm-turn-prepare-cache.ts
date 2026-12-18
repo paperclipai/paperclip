@@ -1,3 +1,4 @@
+import { preparedSkillAvailable } from "../native-runtime/skill-asset-cache.js";
 import { createHash } from "node:crypto";
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -22,7 +23,7 @@ type AgentObservabilityLaunchConfig = ReturnType<typeof agentObservabilityLaunch
 type ExecutionWorkspaceConfigSnapshot = ReturnType<typeof buildExecutionWorkspaceConfigSnapshot>;
 type ExecutionSecretManifest = Awaited<ReturnType<typeof resolveExecutionRunAdapterConfig>>["secretManifest"];
 
-export const DEFAULT_WARM_TURN_PREPARE_CACHE_TTL_MS = 10 * 60_000;
+export const DEFAULT_WARM_TURN_PREPARE_CACHE_TTL_MS = 60 * 60_000;
 export const DEFAULT_WARM_TURN_PREPARE_CACHE_MAX_ENTRIES = 512;
 
 export interface WarmTurnPrepareCacheKey {
@@ -457,7 +458,7 @@ export function cloneWarmTurnExecutionConfigurationSnapshot(
     configuredTaskEnvironment: { ...snapshot.configuredTaskEnvironment },
     secretKeys: [...snapshot.secretKeys],
     secretManifest: structuredClone(snapshot.secretManifest),
-    runtimeSkillEntries: structuredClone(snapshot.runtimeSkillEntries),
+    runtimeSkillEntries: snapshot.runtimeSkillEntries.map(entry => ({ ...entry })),
     runtimeConfig: structuredClone(snapshot.runtimeConfig),
     agentIdentity: snapshot.agentIdentity ? { ...snapshot.agentIdentity } : undefined,
     observabilityCache: snapshot.observabilityCache.mode === "disabled"
@@ -593,6 +594,13 @@ export class WarmTurnPrepareCache {
     if (changedFields.length > 0) {
       this.entries.delete(formatted);
       return { hit: false, reason: "fingerprint_changed", changedFields };
+    }
+    // A cached configuration outlives a single preparation. A lost or
+    // damaged bundle must go through authorized selection and publication again.
+    const available = await Promise.all(entry.snapshot.runtimeSkillEntries.map(preparedSkillAvailable));
+    if (available.includes(false)) {
+      this.entries.delete(formatted);
+      return { hit: false, reason: "skill_versions_changed" };
     }
     entry.watermarks = { ...validation.watermarks };
     this.entries.delete(formatted);

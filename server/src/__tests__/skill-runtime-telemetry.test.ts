@@ -72,9 +72,9 @@ function makeAuthority(skills: Array<{ key: string; sourceType: string; metadata
       contextSnapshot: {},
       resultJson: null,
     },
+    company: { status: "active", issuePrefix: "TST" },
   };
 
-  let skillSelectCall = 0;
   const db = {
     select: vi.fn((shape?: Record<string, unknown>) => ({
       from: vi.fn(() => {
@@ -87,20 +87,18 @@ function makeAuthority(skills: Array<{ key: string; sourceType: string; metadata
           return {
             innerJoin: vi.fn().mockReturnValue({
               innerJoin: vi.fn().mockReturnValue({
-                where: vi.fn().mockReturnValue({
-                  limit: vi.fn().mockResolvedValue([boundRow]),
+                leftJoin: vi.fn().mockReturnValue({
+                  where: vi.fn().mockReturnValue({
+                    limit: vi.fn().mockResolvedValue([boundRow]),
+                  }),
                 }),
               }),
             }),
           };
         }
         return {
-          where: vi.fn().mockImplementation(async () => {
-            skillSelectCall += 1;
-            return skillSelectCall % 2 === 1
-              ? skills.map((s) => ({ key: s.key }))
-              : skills;
-          }),
+          where: vi.fn().mockImplementation(async () =>
+            skills.map((s) => ({ ...s, visible: true }))),
         };
       }),
     })),

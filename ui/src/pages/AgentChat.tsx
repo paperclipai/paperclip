@@ -8,6 +8,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
 import { recordAgentChatVisit } from "@/lib/recent-agent-chats";
 import { startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
+import { isColdIssueChat } from "@/lib/issueDetailCache";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation, useParams } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
@@ -77,7 +78,7 @@ export function AgentChat() {
       .then((prefetched) => {
         if (inFlightByRef.current?.promise === promise) inFlightByRef.current = null;
         if (cancelled || !prefetched || prefetched.companyId !== selectedCompanyId) return;
-        if (prefetched.id) {
+        if (prefetched.id && isColdIssueChat(client, [prefetched.id, prefetched.identifier])) {
           startIssueChatBootstrap(client, selectedCompanyId, prefetched.id, [
             prefetched.id,
             prefetched.identifier,
@@ -196,7 +197,12 @@ export function AgentChat() {
       : null;
   if (bootstrapKey !== bootstrappedChatKeyRef.current) {
     bootstrappedChatKeyRef.current = bootstrapKey;
-    if (bootstrapKey && selectedCompanyId && chat.data?.id) {
+    if (
+      bootstrapKey &&
+      selectedCompanyId &&
+      chat.data?.id &&
+      isColdIssueChat(client, [chat.data.id, chat.data.identifier])
+    ) {
       startIssueChatBootstrap(client, selectedCompanyId, chat.data.id, [
         chat.data.id,
         chat.data.identifier,

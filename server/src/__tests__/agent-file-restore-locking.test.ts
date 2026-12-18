@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
-import { agentFileRoots, agents, authUsers, closeFileStorageDb, companies, companyMemberships, createDb, principalPermissionGrants } from "@paperclipai/db";
+import { agentFileRoots, agents, authUsers, closeFileStorageDb, companies, companyMemberships, createDb, fileStorageDb, principalPermissionGrants } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentFileStore, fileHash } from "../services/agent-file-store.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
@@ -15,7 +15,7 @@ const objects = vi.hoisted(() => ({
   bytes: new Map<string, Buffer>(),
   downloads: [] as Array<{ objectKey: string; agentRowLocked: boolean | null }>,
   probe: null as null | (() => Promise<boolean>),
-  gate: null as null | { opened: Promise<void>; reached: () => void },
+  gate: null as null | { opened: Promise<void>; reached: () => void; holdAll?: boolean },
   delayMs: 0,
 }));
 vi.mock("../storage/index.js", () => ({ getStorageService: () => ({
@@ -30,9 +30,13 @@ vi.mock("../storage/index.js", () => ({ getStorageService: () => ({
   async getObject(_companyId: string, objectKey: string) {
     const body = objects.bytes.get(objectKey);
     if (!body) throw new Error("fixture object missing");
-    objects.downloads.push({ objectKey, agentRowLocked: objects.probe ? await objects.probe() : null });
     const gate = objects.gate;
-    if (gate) { objects.gate = null; gate.reached(); await gate.opened; }
+    if (gate) {
+      if (!gate.holdAll) objects.gate = null;
+      gate.reached();
+      await gate.opened;
+    }
+    objects.downloads.push({ objectKey, agentRowLocked: objects.probe ? await objects.probe() : null });
     if (objects.delayMs) await new Promise(resolve => setTimeout(resolve, objects.delayMs));
     return { stream: Readable.from([body]) };
   },
@@ -369,15 +373,32 @@ describe("agent file restore locking", () => {
     let reached!: () => void;
     const opened = new Promise<void>((resolve) => { open = resolve; });
     const reachedPromise = new Promise<void>((resolve) => { reached = resolve; });
-    objects.gate = { opened, reached };
+    objects.gate = { opened, reached, holdAll: true };
     objects.probe = agentRowLocked;
 
     const first = agentInstructionRevisionService(db).readCommittedForRuntime(target());
     await reachedPromise;
+    let secondAttemptSettled!: () => void;
+    const secondJoined = new Promise<void>((resolve) => { secondAttemptSettled = resolve; });
+    let captureSecondTx = true;
+    const storageDb = fileStorageDb(db);
+    const origTransaction = storageDb.transaction.bind(storageDb);
+    const txSpy = vi.spyOn(storageDb, "transaction").mockImplementation(((...args: Parameters<typeof storageDb.transaction>) => {
+      const pending = origTransaction(...args);
+      if (captureSecondTx) {
+        captureSecondTx = false;
+        void pending.catch(() => {}).finally(() => setImmediate(secondAttemptSettled));
+      }
+      return pending;
+    }) as typeof storageDb.transaction);
     const second = agentInstructionRevisionService(db).history({ ...target(), entryFile }, board());
-    // Give the second caller time to reach the singleflight join before releasing the gate.
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    open();
+    try {
+      await secondJoined;
+    } finally {
+      txSpy.mockRestore();
+      objects.gate = null;
+      open();
+    }
 
     const [runtimeCurrent, historyResult] = await Promise.all([first, second]);
     expect(runtimeCurrent?.content).toBe("# Policy\n");

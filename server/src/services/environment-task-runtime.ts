@@ -9,8 +9,10 @@ import { pluginDriverSupportedAdapters } from "./plugin-environment-driver.js";
 import {
   canReadStoppedPluginTaskCredential,
   readPluginTaskCredentialHandoffFailureReason,
+  readPluginTaskCredentialWritebackDiagnostic,
   settlePluginTaskCredentialHandoff,
   type PluginTaskCredentialHandoffFailureReason,
+  type PluginTaskCredentialWritebackDiagnostic,
 } from "./plugin-task-credential-writeback.js";
 import { logger } from "../middleware/logger.js";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
@@ -28,6 +30,7 @@ import { pluginRegistryService } from "./plugin-registry.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { NativeExecutionContext } from "./native-runtime/native-execution-context.js";
+import { runnerStateRequestsFreshBootstrap } from "./native-runtime/remote-runner-recovery-diagnostics.js";
 import { pluginAgentRuntimeIdentity } from "./plugin-agent-runtime-state.js";
 import { runnerLaunchPreparationDigest, runnerLaunchRunDigest } from "../vendor/paperclip-runner/index.js";
 import { assertPluginTaskOwnershipDispatch, PluginTaskOwnershipPendingError, readyPortableTaskSource, reconcilePluginTaskAdmission, withoutPortableTaskHandoff } from "./plugin-task-ownership.js";
@@ -88,6 +91,7 @@ export interface PluginTaskCleanupDiagnostic {
   terminationConfirmed: boolean;
   reason: PluginTaskCleanupFailureReason;
   pluginTaskError?: PluginTaskOperationErrorMetadata;
+  credentialWritebackDiagnostic?: PluginTaskCredentialWritebackDiagnostic;
   recordedAt: string;
 }
 
@@ -162,7 +166,8 @@ export function readPluginTaskError(error: unknown): PluginTaskOperationErrorMet
 
 export function isSettledReadyRunnerState(state: Record<string, unknown>): boolean {
   const commands = state.processedCommands;
-  return state.schema === "paperclip.runner.durable.state.v1" && state.lifecycle === "ready" &&
+  return state.schema === "paperclip.runner.durable.state.v1" &&
+    (state.lifecycle === "ready" || runnerStateRequestsFreshBootstrap(state)) &&
     Array.isArray(state.outbox) && state.outbox.length === 0 && Number.isSafeInteger(state.nextSourceSeq) &&
     Number(state.nextSourceSeq) > 0 && state.ackedSourceSeq === Number(state.nextSourceSeq) - 1 &&
     state.pendingTerminalDelivery == null && state.pendingProviderCleanup == null && state.warmTransition == null &&
@@ -773,7 +778,11 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       return parsed;
     }
     if (stoppedSourceCheckpoint && parsed.kind === "state" && isSettledReadyRunnerState(parsed.state)) {
-      parsed.state = { ...parsed.state, lifecycle: "suspended" };
+      parsed.state = {
+        ...parsed.state,
+        lifecycle: "suspended",
+        ...(parsed.state.recoverableFailure !== undefined ? { recoverableFailure: null } : {}),
+      };
     }
     if (portableCheckpoint && operation.kind === "read_state" || portableAttachment && operation.kind === "prepare") {
       const identity = operation.kind === "read_state" ? operation.identity : operation.priorIdentity;
@@ -850,6 +859,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     // Worker errors and schema diagnostics can contain request credentials.
     const innerPluginTaskError = readPluginTaskError(error);
     const credentialHandoffReason = readPluginTaskCredentialHandoffFailureReason(error);
+    const credentialWritebackDiagnostic = readPluginTaskCredentialWritebackDiagnostic(error);
     const code = readEnvironmentTaskErrorCode(error);
     const rpcErrorCode = readPluginRpcErrorCodeName(error);
     const workspaceFailureReason = readWorkspaceOperationFailureReason(error);
@@ -872,6 +882,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
             : {}),
         pluginTaskError,
         ...(credentialHandoffReason ? { credentialHandoffReason } : {}),
+        ...(credentialWritebackDiagnostic ? { credentialWritebackDiagnostic } : {}),
       });
   }
 }
@@ -894,6 +905,7 @@ export async function settleDispatchedEnvironmentTask(db: Db, workers: PluginWor
   ): Promise<never> => {
     const pluginTaskError = readPluginTaskError(error);
     const credentialHandoffReason = readPluginTaskCredentialHandoffFailureReason(error);
+    const credentialWritebackDiagnostic = readPluginTaskCredentialWritebackDiagnostic(error);
     const reason: PluginTaskCleanupFailureReason =
       !stateInfo.terminationConfirmed
         ? (pluginTaskError ? "task_operation_unavailable" : "termination_unconfirmed")
@@ -904,6 +916,7 @@ export async function settleDispatchedEnvironmentTask(db: Db, workers: PluginWor
       terminationConfirmed: stateInfo.terminationConfirmed,
       reason,
       ...(pluginTaskError ? { pluginTaskError } : {}),
+      ...(credentialWritebackDiagnostic ? { credentialWritebackDiagnostic } : {}),
       recordedAt: new Date().toISOString(),
     };
     await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({ status: "pending_cleanup", cleanupStatus: "failed",

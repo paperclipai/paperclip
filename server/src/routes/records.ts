@@ -10,6 +10,7 @@ import { and, eq } from "drizzle-orm";
 import multer from "multer";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import {
+  batchHydrateCompanyRecordsSchema,
   createCompanyRecordSchema,
   createRecordColumnSchema,
   createRecordDatabaseSchema,
@@ -54,6 +55,7 @@ import {
 } from "../services/index.js";
 import { RecordRequirementBlockedError } from "../services/coordination/index.js";
 import { sanitizeSvgBuffer } from "./assets.js";
+import { registerRecordHistoryRoutes } from "./records-history.js";
 import {
   assertAuthenticated,
   assertCompanyAccess,
@@ -546,6 +548,15 @@ export function recordRoutes(db: Db, storage?: StorageService) {
   // Direct Record Detail, Update, Document Body, Relations & Task Links
   // -------------------------------------------------------------------------
 
+  // Register BEFORE /:recordId so "batch-hydrate" never matches /:recordId
+  router.post("/companies/:companyId/records/batch-hydrate", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const body = batchHydrateCompanyRecordsSchema.parse(req.body);
+    const actor = await resolveRecordServiceActor(db, req, companyId);
+    res.json(await service.batchHydrateRecords(companyId, body, actor));
+  });
+
   router.get("/companies/:companyId/records/:recordId", async (req, res) => {
     const companyId = req.params.companyId as string;
     const recordId = req.params.recordId as string;
@@ -603,6 +614,14 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       if (respondDomainError(res, err)) return;
       throw err;
     }
+  });
+
+  registerRecordHistoryRoutes({
+    router,
+    db,
+    service,
+    logMutation,
+    respondDomainError,
   });
 
   router.post("/companies/:companyId/records/:recordId/relations", async (req, res) => {

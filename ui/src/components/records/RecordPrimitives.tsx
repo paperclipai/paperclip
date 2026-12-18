@@ -52,6 +52,7 @@ import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { NativeSelect } from "@/components/ui/select";
 import { Link } from "@/lib/router";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import {
   isRecordUuidLike,
@@ -173,7 +174,7 @@ export function RecordBreadcrumbsNav({
   trailing?: ReactNode;
 }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2">
+    <div className={cn("flex flex-wrap items-center justify-between gap-2", ANALYTICS_WORK_CONTENT_CLASS)}>
       <nav aria-label="Database breadcrumb" className="flex flex-wrap items-center gap-1.5 text-sm">
         {crumbs.map((crumb, idx) => {
           const isLast = idx === crumbs.length - 1;
@@ -387,7 +388,7 @@ export function RecordFolderTreeRail({
                   <MoreHorizontal className="size-3.5" />
                 </Button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
+              <DropdownMenuContent align="end" className={ANALYTICS_WORK_CONTENT_CLASS}>
                 <DropdownMenuItem onClick={() => onRenameFolder(node.path)}>
                   <Pencil className="size-3.5" />
                   Rename
@@ -409,7 +410,7 @@ export function RecordFolderTreeRail({
   return (
     <aside
       aria-label="Database folders"
-      className="w-full shrink-0 md:w-(--sz-folder-rail)"
+      className={cn("w-full shrink-0 md:w-(--sz-folder-rail)", ANALYTICS_WORK_CONTENT_CLASS)}
     >
       <ul className="space-y-0.5">
         <li>
@@ -557,7 +558,10 @@ export function RecordViewToolbarActions({
         </PopoverTrigger>
         <PopoverContent
           align="end"
-          className="w-72 max-h-(--sz-record-popover-max-h) max-w-(--sz-record-popover-max-w) space-y-3 overflow-y-auto p-3"
+          className={cn(
+            "w-72 max-h-(--sz-record-popover-max-h) max-w-(--sz-record-popover-max-w) space-y-3 overflow-y-auto p-3",
+            ANALYTICS_WORK_CONTENT_CLASS,
+          )}
         >
           <form onSubmit={handleAddFilter} className="space-y-2.5">
             <div className="space-y-1">
@@ -689,7 +693,13 @@ export function RecordViewToolbarActions({
             <ArrowUpDown className="size-3.5" />
           </Button>
         </PopoverTrigger>
-        <PopoverContent align="end" className="w-64 max-w-(--sz-record-popover-max-w) space-y-2.5 p-3">
+        <PopoverContent
+          align="end"
+          className={cn(
+            "w-64 max-w-(--sz-record-popover-max-w) space-y-2.5 p-3",
+            ANALYTICS_WORK_CONTENT_CLASS,
+          )}
+        >
           <div className="text-xs font-medium text-foreground">Sort by</div>
           <div className="flex items-center gap-1.5">
             <NativeSelect
@@ -887,7 +897,7 @@ export function RecordActiveFiltersRow({
   };
 
   return (
-    <div className="flex flex-wrap items-center gap-1.5">
+    <div className={cn("flex flex-wrap items-center gap-1.5", ANALYTICS_WORK_CONTENT_CLASS)}>
       {filters.map((clause, idx) => {
         const formattedValue = formatClauseValue(clause);
         return (

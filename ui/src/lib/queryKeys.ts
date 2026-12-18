@@ -344,6 +344,10 @@ export const queryKeys = {
       ["records", companyId, "query", dbRef, query] as const,
     detail: (companyId: string, recordId: string) =>
       ["records", companyId, "detail", recordId] as const,
+    documentRevisions: (companyId: string, recordId: string, includeBody = false) =>
+      ["records", companyId, "document-revisions", recordId, includeBody] as const,
+    history: (companyId: string, recordId: string, filters?: object) =>
+      ["records", companyId, "history", recordId, filters ?? {}] as const,
     forIssue: (issueId: string) => ["records", "for-issue", issueId] as const,
   },
   mcpApps: {
@@ -790,12 +794,20 @@ export const queryKeys = {
   activity: (companyId: string) => ["activity", companyId] as const,
   costs: (companyId: string, from?: string, to?: string) =>
     ["costs", companyId, from, to] as const,
+  costSubscriptions: (companyId: string, from?: string, to?: string) =>
+    ["cost-subscriptions", companyId, from, to] as const,
   usageByProvider: (companyId: string, from?: string, to?: string) =>
     ["usage-by-provider", companyId, from, to] as const,
   usageByBiller: (companyId: string, from?: string, to?: string) =>
     ["usage-by-biller", companyId, from, to] as const,
   financeSummary: (companyId: string, from?: string, to?: string) =>
     ["finance-summary", companyId, from, to] as const,
+  financeBreakdown: (
+    companyId: string,
+    from?: string,
+    to?: string,
+    limit: number = 18,
+  ) => ["finance-breakdown", companyId, from, to, limit] as const,
   financeByBiller: (companyId: string, from?: string, to?: string) =>
     ["finance-by-biller", companyId, from, to] as const,
   financeByKind: (companyId: string, from?: string, to?: string) =>
@@ -908,4 +920,24 @@ export function parseMineOlderPageKey(
       ? (parsed.baseKey[MINE_INDEX_KEY_TEMPLATE.length - 1] as string)
       : null;
   return { userId, offset: parsed.offset };
+}
+
+const COST_REPORT_QUERY_PREFIXES = new Set([
+  "costs",
+  "cost-subscriptions",
+  "usage-by-provider",
+  "usage-by-biller",
+  "finance-summary",
+  "finance-breakdown",
+  "finance-by-biller",
+  "finance-by-kind",
+  "finance-events",
+]);
+
+export function costReportQueryCompanyId(queryKey: readonly unknown[]): string | undefined {
+  const [prefix, companyId] = queryKey;
+  if (typeof prefix === "string" && COST_REPORT_QUERY_PREFIXES.has(prefix) && typeof companyId === "string") {
+    return companyId;
+  }
+  return undefined;
 }

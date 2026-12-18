@@ -26,7 +26,7 @@ import {
   nativeRunFinalizations,
   type Db,
 } from "@paperclipai/db";
-import { conflict } from "../errors.js";
+import { conflict, HttpError } from "../errors.js";
 import { buildExecutionContinuation } from "./execution-continuation.js";
 import {
   EXECUTION_RECONCILIATION_CAUSES,
@@ -41,6 +41,7 @@ import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
 import { reserveAutomaticRunCreation } from "./recovery/automatic-run-brake.js";
 import { automaticFollowUpPacing } from "./recovery/automatic-follow-up-pacing.js";
+import { personInputAwaitsContinuation } from "./recovery/person-input-awaiting-continuation.js";
 import { continuationDeliveryDue, deferContinuationDelivery, deferForUnwakeableAssignee, followsFailedSameRunRetry, recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
 import { continueFreshInTransaction, continueHeldExecutions, freshContinuationCheckDue, recordFreshContinuationCheck,
   settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
@@ -580,6 +581,8 @@ export async function deliverReconciledExecutions(
           continue;
         }
         const pace = await followsFailedSameRunRetry(db, action.companyId, decision.runId)
+          && !await personInputAwaitsContinuation(db, { companyId: action.companyId, issueId: task.id,
+            agentId: action.returnOwnerAgentId, sourceRunId: decision.runId })
           ? automaticFollowUpPacing(db).reserve(new Date()) : null;
         if (pace?.heldUntil) { await deferContinuationDelivery(db, action, pace.heldUntil); continue; }
         releasePace = pace?.release ?? null;
@@ -645,17 +648,24 @@ export async function deliverReconciledExecutions(
             await foldWaitingRetriesIntoContinuation(tx as unknown as Db, { companyId: action.companyId, issueId: task.id, runId: run.id,
               sourceRunId: decision.runId });
         });
-      } catch {
+      } catch (error) {
         releasePace?.();
         if (action.returnOwnerAgentId) seenAgents.add(action.returnOwnerAgentId);
         await deferRefusedContinuation(action).catch(() => undefined);
         logger.warn(
-          { recoveryActionId: action.id },
+          { recoveryActionId: action.id, issueId: action.sourceIssueId, ...refusalReason(error) },
           "Reconciled execution continuation remains pending for retry",
         );
       }
     }
   }
+}
+
+function refusalReason(error: unknown): { refusalType: string; refusalCode: string | null } {
+  const cause = error instanceof Error && error.cause instanceof Error ? error.cause : error;
+  const details = error instanceof HttpError ? error.details as { code?: unknown } | undefined : undefined;
+  const code = details?.code ?? (cause as { code?: unknown } | null)?.code;
+  return { refusalType: cause instanceof Error ? cause.constructor.name : typeof cause, refusalCode: typeof code === "string" ? code : null };
 }
 
 type ContinuationClass = "fresh" | "backlog";

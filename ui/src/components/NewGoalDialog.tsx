@@ -6,6 +6,7 @@ import { useDialog } from "../context/DialogContext";
 import { useCompany } from "../context/CompanyContext";
 import { goalsApi } from "../api/goals";
 import { assetsApi } from "../api/assets";
+import { companyGoalsQuery } from "../lib/company-goals-query";
 import { queryKeys } from "../lib/queryKeys";
 import {
   Dialog,
@@ -55,8 +56,7 @@ export function NewGoalDialog() {
   const appliedParentId = parentId || newGoalDefaults.parentId || "";
 
   const { data: goals } = useQuery({
-    queryKey: queryKeys.goals.list(selectedCompanyId!),
-    queryFn: () => goalsApi.list(selectedCompanyId!),
+    ...companyGoalsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId && newGoalOpen,
   });
 

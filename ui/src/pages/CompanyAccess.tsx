@@ -8,10 +8,10 @@ import {
 } from "@paperclipai/shared";
 import { Shield, ShieldCheck, Trash2, UserPlus } from "lucide-react";
 import { accessApi, type CompanyMember } from "@/api/access";
-import { agentsApi } from "@/api/agents";
 import { cloudApi } from "@/api/cloud";
 import { issuesApi } from "@/api/issues";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { QueryErrorState, isQueryViewSettled, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -28,12 +28,15 @@ import { useCompany } from "@/context/CompanyContext";
 import { useToast } from "@/context/ToastContext";
 import { Link, Navigate, useSearchParams } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 import { cloudStackInviteUrl } from "@/lib/cloudLinks";
 import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { PageTabBar } from "@/components/PageTabBar";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { InvitesSection } from "@/components/access/InvitesSection";
 import { describeError } from "@/api/errors";
 
@@ -136,10 +139,16 @@ export function CompanyAccess() {
     refetchOnWindowFocus: false,
   });
   const membersView = useQueryView(membersQuery);
+  const invitesTabMounted =
+    activeTab === "invites" &&
+    isQueryViewSettled(membersView.kind) &&
+    membersView.kind !== "error";
+  usePageContentReady(!selectedCompanyId || isQueryViewSettled(membersView.kind), null, {
+    enabled: Boolean(selectedCompanyId) && !invitesTabMounted,
+  });
 
   const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId ?? ""),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId ?? ""),
     enabled: !!selectedCompanyId,
   });
 
@@ -615,7 +624,7 @@ export function CompanyAccess() {
                     {assignedIssues.slice(0, 6).map((issue) => (
                       <div key={issue.id} className="border-b border-border px-3 py-2 text-sm last:border-b-0">
                         <div className="font-medium">{issue.identifier ?? issue.id.slice(0, 8)}</div>
-                        <div className="truncate text-muted-foreground">{issue.title}</div>
+                        <div className={cn("truncate text-muted-foreground", ANALYTICS_WORK_CONTENT_CLASS)}>{issue.title}</div>
                       </div>
                     ))}
                     {assignedIssues.length > 6 ? (
@@ -676,6 +685,9 @@ export function CompanyAccessLegacyRoute() {
   }, [setBreadcrumbs]);
 
   const permissionsSlot = slots.find((slot) => slot.routePath === "permissions");
+  usePageContentReady(!selectedCompanyId || !isLoading, null, {
+    enabled: Boolean(selectedCompanyId) && !permissionsSlot,
+  });
   if (permissionsSlot) {
     return <Navigate to="/company/settings/permissions" replace />;
   }

@@ -36,13 +36,15 @@ import {
   Search,
 } from "lucide-react";
 import { Identity } from "./Identity";
-import { agentUrl, projectUrl } from "../lib/utils";
+import { agentUrl, cn, projectUrl } from "../lib/utils";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import {
   SEARCH_OPERATOR_QUICK_FILTERS,
   buildSearchPathFromQuery,
   parseSearchQuery,
   type SearchQueryParserContext,
 } from "../lib/search-query-parser";
+import { companyLabelsQuery } from "@/lib/company-labels-query";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 
 const SEARCH_ALL_VALUE = "__paperclip-search-all__";
@@ -64,7 +66,6 @@ const TASK_LIMIT_WITH_PROJECTS = 6;
 const TASK_LIMIT = 10;
 const QUICK_SEARCH_DEBOUNCE_MS = 160;
 const PALETTE_QUERY_STALE_TIME_MS = 30_000;
-const LABELS_QUERY_STALE_TIME_MS = 60_000;
 const LABEL_OPERATOR_RE = /(?:^|\s)label:/i;
 const EMPTY_LABELS: Awaited<ReturnType<typeof issuesApi.listLabels>> = [];
 
@@ -145,10 +146,8 @@ export function CommandPalette() {
 
   const hasLabelOperator = LABEL_OPERATOR_RE.test(query);
   const labelsQuery = useQuery({
-    queryKey: queryKeys.issues.labels(selectedCompanyId!),
-    queryFn: () => issuesApi.listLabels(selectedCompanyId!),
+    ...companyLabelsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId && open && hasLabelOperator,
-    staleTime: LABELS_QUERY_STALE_TIME_MS,
   });
   const labels = labelsQuery.data ?? EMPTY_LABELS;
   const waitingForLabels = hasLabelOperator && labelsQuery.isLoading;
@@ -296,7 +295,7 @@ export function CommandPalette() {
           }
         }}
       />
-      <CommandList>
+      <CommandList className="h-(--sz-300px) max-h-(--sz-60vh)">
         <CommandEmpty>
           {showSearchAll ? (
             <span>
@@ -472,7 +471,7 @@ export function CommandPalette() {
                   <span className="text-muted-foreground mr-2 font-mono text-xs">
                     {issue.identifier ?? issue.id.slice(0, 8)}
                   </span>
-                  <span className="flex-1 truncate">{issue.title}</span>
+                  <span className={cn("flex-1 truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{issue.title}</span>
                   {issue.assigneeAgentId && (() => {
                     const name = agentName(issue.assigneeAgentId);
                     return name ? <AgentIdentity agent={agents?.find((agent) => agent.id === issue.assigneeAgentId) ?? { id: issue.assigneeAgentId, name }} size="sm" className="ml-2 hidden sm:inline-flex" /> : null;

@@ -7,6 +7,7 @@ import { Link } from "@/lib/router";
 import { issuesApi } from "../api/issues";
 import { queryKeys } from "../lib/queryKeys";
 import { cn, formatDateTime, relativeTime } from "../lib/utils";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 
 interface IssuePlanDecompositionsSectionProps {
   issueId: string;
@@ -144,7 +145,7 @@ export function IssuePlanDecompositionsSection({
                         <span className="font-medium">
                           {child.identifier ?? child.id.slice(0, 8)}
                         </span>
-                        <span className="truncate max-w-(--sz-24ch) text-muted-foreground">
+                        <span className={cn("truncate max-w-(--sz-24ch) text-muted-foreground", ANALYTICS_WORK_CONTENT_CLASS)}>
                           {child.title}
                         </span>
                         <ChevronRight className="h-3 w-3 text-muted-foreground" />
