@@ -104,6 +104,9 @@ type ExecutionReconciliationBaseInput = {
   decision: ExecutionReconciliation | undefined;
   /** Board-only source repair: never authorize a continuation of this run. */
   workspaceRepairOnly?: boolean;
+  /** Board-only reconciliation of a legacy hold whose execution moved to a new
+   * task owner: record verified outcomes without replaying or waking the run. */
+  legacyHoldOnly?: boolean;
 };
 
 type ExecutionReconciliationInput =
@@ -138,7 +141,7 @@ async function validateExecutionReconciliationInScope(
   telemetryDb: Db | undefined,
 ) {
   const { db, companyId, issueId, agentId, decision } = input;
-  if (!decision || decision.runId !== input.sourceRunId || (!agentId && !input.workspaceRepairOnly)) {
+  if (!decision || decision.runId !== input.sourceRunId || (!agentId && !input.workspaceRepairOnly && !input.legacyHoldOnly)) {
     throw conflict(
       "Reconcile the recorded execution and its action outcomes before continuing this task.",
     );
@@ -188,7 +191,7 @@ async function validateExecutionReconciliationInScope(
     (input.workspaceRepairOnly && !retainedWorkspace) ||
     !run ||
     !task ||
-    (!repairOnly && (task.assigneeAgentId !== agentId || (run.agentId !== agentId && !isCurrentReviewer))) ||
+    (!repairOnly && !input.legacyHoldOnly && (task.assigneeAgentId !== agentId || (run.agentId !== agentId && !isCurrentReviewer))) ||
     (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== issueId ||
     !terminalRepairSource
   ) {
@@ -267,7 +270,7 @@ async function validateExecutionReconciliationInScope(
     throw conflict(
       "The previous execution environment has not finished releasing its authority.",
     );
-  if (!repairOnly) await buildExecutionContinuation({
+  if (!repairOnly && !input.legacyHoldOnly) await buildExecutionContinuation({
     db,
     companyId,
     issueId,
@@ -289,12 +292,15 @@ export async function markExecutionReconciliation(
   decision: ExecutionReconciliation,
   actorId: string,
   deliveryOwner?: { kind: "chat_failed_run_retry"; actionId: string },
-  options?: { workspaceRepairOnly?: boolean; controllerContainmentOnly?: boolean },
+  options?: { workspaceRepairOnly?: boolean; controllerContainmentOnly?: boolean; legacyHoldOnly?: boolean },
 ) {
   if (options?.controllerContainmentOnly && (!decision.controllerStopped || !decision.controllerAuthorityDigest || deliveryOwner))
     throw conflict("Controller containment records no automatic continuation.");
   if (options?.workspaceRepairOnly && (deliveryOwner || !hasRequiredWorkspaceRecovery(action.evidence))) {
     throw conflict("Workspace repair must target the retained source without a continuation owner.");
+  }
+  if (options?.legacyHoldOnly && deliveryOwner) {
+    throw conflict("Legacy hold reconciliation records verified outcomes without a continuation owner.");
   }
   if (deliveryOwner) {
     const [retry] = await db
@@ -344,7 +350,7 @@ export async function markExecutionReconciliation(
             actorId,
             recordedAt: new Date().toISOString(),
           },
-          continuationDelivery: options?.workspaceRepairOnly || options?.controllerContainmentOnly ? "not_requested" : deliveryOwner ? "delegated" : "pending",
+          continuationDelivery: options?.workspaceRepairOnly || options?.controllerContainmentOnly || options?.legacyHoldOnly ? "not_requested" : deliveryOwner ? "delegated" : "pending",
           ...(deliveryOwner ? { continuationDeliveryOwner: deliveryOwner } : {}),
         },
       })
