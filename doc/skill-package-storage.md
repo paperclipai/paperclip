@@ -7,6 +7,28 @@ The original repository tree, wrappers, binary bytes and executable flags retain
 their existing behavior. New Git packages also retain an immutable restore recipe;
 locally authored/edited packages and unproven legacy packages keep a durable copy.
 
+## Source synchronization
+
+Company creation publishes the bundled distribution and release pins before
+assignments can reference them. The creating transaction saves inline versions
+because a separate uploader cannot see the company until commit. The existing
+package worker can convert them without changing their IDs. Startup reconciliation
+publishes changed bundles for existing companies. A process shares one successful
+read of its immutable distribution. Restart the server to pick up a new distribution.
+
+Repository sync checks the tracked ref or pinned commit before fetching a
+snapshot. GitHub installation, scheduled refresh and manual updates share the
+same publication path. Standalone URL and catalog imports retain their own
+source policy and update checks. Project access still controls selection.
+
+A successful scan that confirms removal retires unpinned delivery. Existing
+pins keep their exact contents subject to Paperclip access checks. A failed
+refresh or loss of upstream access leaves the last publication available
+without an age limit. Plugin manifest changes and uninstall follow the same
+rule. Connector assignments are checked separately on each run. Static tool
+definitions belong to the asset, while assigned resources travel in connection
+instructions and count toward the instructions budget.
+
 ## Installed content authority
 
 Paperclip-owned skills use `sourceType: managed`, `sourceLocator: null`, and an

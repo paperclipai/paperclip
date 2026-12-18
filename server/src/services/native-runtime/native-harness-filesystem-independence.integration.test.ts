@@ -66,7 +66,7 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
     return db.select().from(environmentLeases).where(eq(environmentLeases.companyId, companyId)).orderBy(environmentLeases.id);
   }
 
-  async function fixture(kind: "unversioned" | "repository" | "release" | "package" | "deleted" | "none" | "many-web-files" = "unversioned", managedWorkspace = false) {
+  async function fixture(kind: "unversioned" | "repository" | "inline" | "release" | "package" | "deleted" | "none" | "many-web-files" = "unversioned", managedWorkspace = false) {
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "61".repeat(32));
     const mount = await realpath(await mkdtemp(join(tmpdir(), "native-harness-original-"))); roots.push(mount);
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
@@ -114,10 +114,10 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
         files[0]!.content = "---\nname: retained\ndescription: retained\n---\n# original immutable skill\n";
         projected = repositorySkillProjection(files, "SKILL.md");
       }
-      if (kind === "release") {
+      if (kind === "release" || kind === "inline") {
         const [skill] = await db.insert(companySkills).values({ companyId, key: "release", slug: "release", name: "Release", markdown: files[0]!.content }).returning();
         const [version] = await db.insert(companySkillVersions).values({ companyId, companySkillId: skill!.id, revisionNumber: 1,
-          releaseId: "retained", migrationAt: null, fileInventory: files }).returning();
+          releaseId: kind === "release" ? "retained" : null, migrationAt: null, fileInventory: files }).returning();
         versionId = version!.id;
       } else if (kind === "repository" || kind === "package" || kind === "deleted") {
         const packageId = await skillPackageStore(db, storage).prepare(companyId, files, true);
@@ -1249,7 +1249,7 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
     expect(await hasValidNativeHarnessFilesystemIndependence(db, f.input)).toBe(false);
   });
   it.each([
-    ["repository", false], ["repository", true], ["release", false], ["release", true], ["package", false],
+    ["repository", false], ["repository", true], ["release", false], ["release", true], ["inline", true], ["package", false],
   ] as const)("uses the exact retained %s version rather than today's head (already queued: %s)", async (kind, queued) => {
     const f = await fixture(kind);
     if (queued) await db.update(companySkillVersions).set({ migrationAt: new Date() })
@@ -1259,14 +1259,15 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
     if (kind !== "package") {
       await db.update(companySkillVersions).set({ migrationAt: new Date() }).where(eq(companySkillVersions.companyId, f.input.companyId));
       expect(await hasValidNativeHarnessFilesystemIndependence(db, f.input)).toBe(true);
-      const result = await skillPackageMaintenance(db, f.storage).migrateVersions({ companyId: f.input.companyId, apply: true });
+      const result = await skillPackageMaintenance(db, f.storage).migrateVersions({ companyId: f.input.companyId, apply: true, clearLegacy: true });
       expect(result.migrated).toBe(1);
+      expect(await hasValidNativeHarnessFilesystemIndependence(db, f.input)).toBe(true);
       await preserveNativeHarnessFilesystemIndependence(db, f.input);
       expect(await hasValidNativeHarnessFilesystemIndependence(db, f.input)).toBe(true);
     }
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!.runnerProfileJson)
       .not.toHaveProperty("nativeRuntimeSkillPreservation");
-    if (kind === "release") {
+    if (kind === "release" || kind === "inline") {
       await db.update(companySkillVersions).set({ packageFileMap: [] }).where(eq(companySkillVersions.companyId, f.input.companyId));
       expect(await hasValidNativeHarnessFilesystemIndependence(db, f.input)).toBe(false);
     }

@@ -14,10 +14,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { once } from "node:events";
 import type { SkillSourceDiscoveryEvent, SkillSourceUpdateDiff } from "@paperclipai/shared";
 import { createHash } from "node:crypto";
-import { promises as fs } from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { activityLog, companySkills, companySkillMutationReceipts } from "@paperclipai/db";
 import { persistActivity, publishActivity } from "../services/activity-log.js";
 import { projectToolContext } from "../services/project-tool-context.js";
@@ -125,122 +122,6 @@ type SkillPolicyResourceInput =
   | SkillPolicyEvaluationResource
   | Promise<SkillPolicyEvaluationResource>
   | (() => SkillPolicyEvaluationResource | Promise<SkillPolicyEvaluationResource>);
-
-const bundledAutocompleteSkillKeysCache = new Map<string, string[]>();
-const bundledAutocompleteSkillKeysInFlight = new Map<string, Promise<string[]>>();
-export const BUNDLED_AUTOCOMPLETE_REFRESH_COOLDOWN_MS = 5 * 60_000;
-const bundledAutocompleteRefreshCooldowns = new WeakMap<
-  object,
-  Map<string, { missingKeys: Set<string>; attemptedAt: number }>
->();
-
-export function findMissingVersionedBundledKeys(
-  rows: ReadonlyArray<{ key: string; currentVersionId: string | null }>,
-  expectedBundledKeys: readonly string[],
-): string[] {
-  if (expectedBundledKeys.length === 0) return [];
-  const versionedKeys = new Set(
-    rows.filter((row) => Boolean(row.currentVersionId)).map((row) => row.key),
-  );
-  return expectedBundledKeys.filter((key) => !versionedKeys.has(key));
-}
-
-export function isBundledRefreshCooledDown(
-  db: object,
-  companyId: string,
-  missingKeys: readonly string[],
-  nowMs: number,
-): boolean {
-  const companyMap = bundledAutocompleteRefreshCooldowns.get(db);
-  const entry = companyMap?.get(companyId);
-  if (!entry) return false;
-  if (nowMs - entry.attemptedAt >= BUNDLED_AUTOCOMPLETE_REFRESH_COOLDOWN_MS) {
-    companyMap?.delete(companyId);
-    return false;
-  }
-  return missingKeys.every((key) => entry.missingKeys.has(key));
-}
-
-export function recordBundledRefreshCooldown(
-  db: object,
-  companyId: string,
-  remainingMissingKeys: readonly string[],
-  nowMs: number,
-): void {
-  let companyMap = bundledAutocompleteRefreshCooldowns.get(db);
-  if (remainingMissingKeys.length === 0) {
-    companyMap?.delete(companyId);
-    return;
-  }
-  if (!companyMap) {
-    companyMap = new Map();
-    bundledAutocompleteRefreshCooldowns.set(db, companyMap);
-  }
-  companyMap.set(companyId, {
-    missingKeys: new Set(remainingMissingKeys),
-    attemptedAt: nowMs,
-  });
-}
-
-async function readExpectedBundledSkillKeys(): Promise<string[]> {
-  const cacheKey = process.cwd();
-  const cached = bundledAutocompleteSkillKeysCache.get(cacheKey);
-  if (cached) return cached;
-  const inFlight = bundledAutocompleteSkillKeysInFlight.get(cacheKey);
-  if (inFlight) return inFlight;
-
-  const promise = (async () => {
-    const moduleDir = path.dirname(fileURLToPath(import.meta.url));
-    const roots = [
-      path.resolve(moduleDir, "../../skills"),
-      path.resolve(process.cwd(), "skills"),
-      path.resolve(moduleDir, "../../../skills"),
-    ];
-    let hadTransientError = false;
-    for (const root of roots) {
-      let entries;
-      try {
-        entries = await fs.readdir(root, { withFileTypes: true });
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException | null)?.code;
-        if (code !== "ENOENT" && code !== "ENOTDIR") hadTransientError = true;
-        continue;
-      }
-      const keys: string[] = [];
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        try {
-          await fs.access(path.join(root, entry.name, "SKILL.md"));
-          keys.push(`paperclipai/paperclip/${entry.name.toLowerCase()}`);
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException | null)?.code;
-          if (code !== "ENOENT" && code !== "ENOTDIR") hadTransientError = true;
-        }
-      }
-      if (keys.length > 0) {
-        keys.push("paperclipai/paperclip/first-task");
-        if (!hadTransientError) {
-          bundledAutocompleteSkillKeysCache.set(cacheKey, keys);
-        }
-        return keys;
-      }
-    }
-    const fallback = ["paperclipai/paperclip/first-task"];
-    if (!hadTransientError) {
-      bundledAutocompleteSkillKeysCache.set(cacheKey, fallback);
-    }
-    return fallback;
-  })();
-
-  bundledAutocompleteSkillKeysInFlight.set(cacheKey, promise);
-  try {
-    return await promise;
-  } finally {
-    if (bundledAutocompleteSkillKeysInFlight.get(cacheKey) === promise) {
-      bundledAutocompleteSkillKeysInFlight.delete(cacheKey);
-    }
-  }
-}
 
 export const SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS = 120;
 export const SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS = 360;
@@ -729,67 +610,18 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           res.json([]);
           return;
         }
-        const [visibilityCondition, expectedBundledKeys] = await Promise.all([
-          skillAccess.condition(companyId),
-          readExpectedBundledSkillKeys(),
-        ]);
-        const loadAutocompleteSkills = () =>
-          db
+        const visibilityCondition = await skillAccess.condition(companyId);
+        const rows = await db
             .select({
               id: companySkills.id,
               key: companySkills.key,
               name: companySkills.name,
               slug: companySkills.slug,
               description: sql<string | null>`left(${companySkills.description}, ${SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS + 1})`,
-              currentVersionId: companySkills.currentVersionId,
             })
             .from(companySkills)
             .where(and(eq(companySkills.companyId, companyId), visibilityCondition))
             .orderBy(asc(companySkills.name), asc(companySkills.key));
-        let rows = await loadAutocompleteSkills();
-        let refreshDurationMs = 0;
-        const missingFromVisible = findMissingVersionedBundledKeys(rows, expectedBundledKeys);
-        if (missingFromVisible.length > 0) {
-          const loadCompanyBundledKeys = () =>
-            db
-              .select({
-                key: companySkills.key,
-                currentVersionId: companySkills.currentVersionId,
-              })
-              .from(companySkills)
-              .where(
-                and(
-                  eq(companySkills.companyId, companyId),
-                  inArray(companySkills.key, expectedBundledKeys),
-                ),
-              );
-          const unfilteredBundledRows = await loadCompanyBundledKeys();
-          const missingFromCompany = findMissingVersionedBundledKeys(
-            unfilteredBundledRows,
-            expectedBundledKeys,
-          );
-          if (
-            missingFromCompany.length > 0
-            && !isBundledRefreshCooledDown(db, companyId, missingFromCompany, Date.now())
-          ) {
-            const refreshStart = performance.now();
-            await svc.refreshInventory(companyId);
-            refreshDurationMs = performance.now() - refreshStart;
-            rows = await loadAutocompleteSkills();
-            const remainingVisibleMissing = findMissingVersionedBundledKeys(
-              rows,
-              expectedBundledKeys,
-            );
-            const remainingCompanyMissing =
-              remainingVisibleMissing.length === 0
-                ? []
-                : findMissingVersionedBundledKeys(
-                    await loadCompanyBundledKeys(),
-                    expectedBundledKeys,
-                  );
-            recordBundledRefreshCooldown(db, companyId, remainingCompanyMissing, Date.now());
-          }
-        }
         const descriptionsById = await resolveSkillDescriptionPreviews(db, companyId, rows, {
           maxChars: SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS,
           sqlPrefixChars: SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS,
@@ -797,7 +629,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         });
         res.setHeader(
           "Server-Timing",
-          `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=${refreshDurationMs.toFixed(1)}`,
+          `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=0.0`,
         );
         res.json(
           rows.map(({ id, key, name, slug }) => ({
@@ -2191,7 +2023,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       const managed = await sourceSvc.sourceForSkill(companyId, skillId);
       if (managed) {
         if (managed.entries.find(entry => entry.skillId === skillId)?.selection !== "selected") throw conflict("This skill is no longer selected. Manage its source to resume syncing.");
-        const result = await sourceOperation(req, companyId, context => sourceSvc.refresh(companyId, managed.id, context));
+        const result = await sourceOperation(req, companyId, context => sourceSync.refreshSource(companyId, managed.id, context));
         const entry = result.source.entries.find(entry => entry.skillId === skillId);
         if (entry?.error || !entry?.present) throw conflict(entry?.error ?? "This skill was removed from its source. Its installed copy was kept.");
         const updatedSkill = await svc.getById(companyId, skillId);
