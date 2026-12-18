@@ -610,7 +610,7 @@ export interface RunToolBinding {
 type RunCatalogCandidate = { id: string; connectionId: string; toolName: string };
 
 type ExecuteGatewayToolInput = (
-  | { runTarget: RunToolBinding & { ref: string; deliveredInstructions?: string }; tool?: string }
+  | { runTarget: RunToolBinding & { ref: string; deliveredInstructions?: string; onResolved?: (tool: ToolGatewayDescriptor) => void }; tool?: string }
   | { runTarget?: never; tool: string }
 ) & {
   signal?: AbortSignal;
@@ -13200,6 +13200,12 @@ export function createToolGatewayService(
       });
     },
 
+    async isRunToolReadOnly(input: RunToolBinding & { sessionToken: string; ref: string }) {
+      const session = await toolDiscoveryScopes.exit(() => getActiveSession(input.sessionToken));
+      const { tool } = await verifyRunTool(session, input);
+      return tool.risk === "read";
+    },
+
     async readRunToolSchema(input: RunToolBinding & {
       sessionToken: string; ref: string; schemaOffset: number; maxCharacters?: number; signal?: AbortSignal;
     }) {
@@ -14424,6 +14430,7 @@ export function createToolGatewayService(
             throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
           }
           tool = await findToolForSession(session, verifiedTool.name, verifiedTool);
+          input.runTarget.onResolved?.(tool);
           if (tool.connectionId !== verifiedTool.connectionId || tool.catalogEntryId !== verifiedTool.catalogEntryId) {
             throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
           }

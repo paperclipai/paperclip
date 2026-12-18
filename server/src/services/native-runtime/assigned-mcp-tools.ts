@@ -56,9 +56,9 @@ import {
 
 type WorkMode = "standard" | "planning" | "ask" | "skill_test";
 
-const SEARCH_TOOL = "paperclip_search_assigned_tools";
+export const SEARCH_TOOL = "paperclip_search_assigned_tools";
 export const RUNNER_TOOL_DESCRIPTION_MAX_BYTES = 16 * 1024;
-const CALL_TOOL = "paperclip_call_assigned_tool";
+export const CALL_TOOL = "paperclip_call_assigned_tool";
 // A single valid runner schema can be 512 KiB. Leave room for its description
 // while keeping the complete result below the 768 KiB provider-result bound.
 const SEARCH_PAGE_BYTES = 640 * 1024;
@@ -586,6 +586,11 @@ async function loadAssignedCatalog(input: {
 }
 
 export interface AssignedMcpTools {
+  readonly directToolNames?: readonly string[];
+  readonly catalogDigest?: string;
+  deferDirectTools?(): void;
+  prepareDirectTools?(reserved: readonly ToolDefinition[]): Promise<void>;
+  isReadOnlyCall?(call: { tool: string; arguments: unknown }): Promise<boolean>;
   readonly cacheMeta?: {
     readonly cacheHit: boolean;
     readonly missReason?: string;
@@ -801,44 +806,13 @@ export async function createAssignedMcpTools(input: {
         if (!permits(descriptor) || !permits(descriptor, currentWorkMode)) throw new Error("paperclip_runner_tool_mode_denied");
         // Reauthorize through the existing gateway on every call. Discovery is
         // not a grant: revocation, policy, approval, and audit remain server-owned.
-        let result: Awaited<ReturnType<ToolGatewayService["executeTool"]>>;
-        try {
-          result = await input.gateway.executeTool({
+        return executeAssignedAction(() => input.gateway.executeTool({
             gatewayPublicId: bound.gatewayPublicId,
             sessionToken: bound.bearerToken,
             tool: descriptor.name,
             parameters,
-          });
-        } catch (error) {
-          if (error instanceof ToolGatewayHttpError && error.reasonCode === "tool_error") {
-            throw toolReportedError({
-              toolCode: typeof error.details.toolCode === "string" ? error.details.toolCode : undefined,
-              retryable: error.details.retryable === true,
-              paperclipRefusal: typeof error.details.paperclipRefusal === "string" ? error.details.paperclipRefusal : undefined,
-            });
-          }
-          throw error;
-        }
-        if (result.status !== "completed" && result.status !== "replayed") {
-          throw new Error("assigned_mcp_tool_execution_incomplete");
-        }
-        // The gateway normally throws provider errors. Keep a malformed or older
-        // provider response from being reported as successful through PRP.
-        if (result.result && typeof result.result === "object" && "isError" in result.result && result.result.isError === true) {
-          throw toolReportedError(toolResultErrorDetails(result.result as Record<string, unknown>));
-        }
-        if (input.delivery === "on_demand" && result.result && typeof result.result === "object" && !Array.isArray(result.result)) {
-          const response = result.result as Record<string, unknown>;
-          const data = response.data as { status?: unknown; receipt?: unknown } | undefined;
-          if (reviewPublicationTools.has(descriptor.name) && data?.status === "processed" && data.receipt) {
-            return { ...response, paperclipRetainToolReceipt: true };
-          }
-          if (Object.hasOwn(response, "paperclipRetainToolReceipt")) {
-            const { paperclipRetainToolReceipt: _reserved, ...unmarked } = response;
-            return unmarked;
-          }
-        }
-        return result.result;
+          }),
+          input.delivery === "on_demand", () => reviewPublicationTools.has(descriptor.name));
       },
       async rebindForRun(next: {
         gatewayPublicId: string;
@@ -881,4 +855,45 @@ export async function createAssignedMcpTools(input: {
   });
   collectedSessions.register(assigned, drop, assigned);
   return assigned;
+}
+
+/** Both discovery contracts use the same refusal handling and trusted receipt marker. */
+export async function executeAssignedAction(
+  execute: () => ReturnType<ToolGatewayService["executeTool"]>,
+  onDemand: boolean,
+  retainReceipt: () => boolean,
+) {
+  let result: Awaited<ReturnType<ToolGatewayService["executeTool"]>>;
+  try {
+    result = await execute();
+  } catch (error) {
+    if (error instanceof ToolGatewayHttpError && error.reasonCode === "tool_error") {
+      throw toolReportedError({
+        toolCode: typeof error.details.toolCode === "string" ? error.details.toolCode : undefined,
+        retryable: error.details.retryable === true,
+        paperclipRefusal: typeof error.details.paperclipRefusal === "string" ? error.details.paperclipRefusal : undefined,
+      });
+    }
+    throw error;
+  }
+  if (result.status !== "completed" && result.status !== "replayed") {
+    throw new Error("assigned_mcp_tool_execution_incomplete");
+  }
+  // The gateway normally throws provider errors. Keep a malformed or older
+  // provider response from being reported as successful through PRP.
+  if (result.result && typeof result.result === "object" && "isError" in result.result && result.result.isError === true) {
+    throw toolReportedError(toolResultErrorDetails(result.result as Record<string, unknown>));
+  }
+  if (onDemand && result.result && typeof result.result === "object" && !Array.isArray(result.result)) {
+    const response = result.result as Record<string, unknown>;
+    const data = response.data as { status?: unknown; receipt?: unknown } | undefined;
+    if (retainReceipt() && data?.status === "processed" && data.receipt) {
+      return { ...response, paperclipRetainToolReceipt: true };
+    }
+    if (Object.hasOwn(response, "paperclipRetainToolReceipt")) {
+      const { paperclipRetainToolReceipt: _reserved, ...unmarked } = response;
+      return unmarked;
+    }
+  }
+  return result.result;
 }
