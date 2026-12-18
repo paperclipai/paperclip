@@ -82,7 +82,10 @@ describeEmbeddedPostgres("chat channels: GitHub review summary fallback", () => 
     await expect(submit("unknown", { findings: [{ ...finding, path: "other.ts" }] }))
       .rejects.toMatchObject({ details: { reasonCode: "github_review_path_not_in_pr" } });
     await expect(submit("summary-too-long", { summary: "x".repeat(24000) }))
-      .rejects.toMatchObject({ details: { reasonCode: "github_review_summary_too_long" } });
+      .rejects.toMatchObject({
+        message: expect.stringContaining("Shorten the submitted summary, the bodies of findings outside the diff, or both."),
+        details: { reasonCode: "github_review_summary_too_long" },
+      });
     await configure(enabled.revision, false);
     await expect(submit("inline-only", {}))
       .rejects.toMatchObject({ details: { reasonCode: "github_review_finding_line_not_in_diff" } });

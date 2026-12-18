@@ -111,7 +111,7 @@ export function githubReviewSummaryWithFindings(
   const combined = `${summary}\n\n### Findings without an inline location\n\n${notes.join("\n\n")}`;
   if (combined.length > 24000)
     throw conflict(
-      "The review summary with findings outside the diff exceeds 24000 characters. Shorten the summary or include concise versions of those findings in the summary.",
+      "The review summary with findings outside the diff exceeds 24,000 characters. Shorten the submitted summary, the bodies of findings outside the diff, or both.",
       { reasonCode: "github_review_summary_too_long" },
     );
   return combined;
