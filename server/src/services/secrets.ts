@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { types as utilTypes } from "node:util";
 import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
 import {
   cacheInvalidationBus,
@@ -1110,8 +1111,21 @@ cacheInvalidationBus.subscribe(
   { includeLocal: false },
 );
 
-function isTransactionalDbHandle(db: unknown): boolean {
-  return Boolean(db && typeof db === "object" && typeof (db as { rollback?: unknown }).rollback === "function");
+function isCacheableDrizzleDbHandle(db: unknown): boolean {
+  if (!db || typeof db !== "object" || utilTypes.isProxy(db)) return false;
+  try {
+    if (!Object.isExtensible(db)) return false;
+    if (typeof (db as { rollback?: unknown }).rollback === "function") return false;
+    if (!Object.prototype.hasOwnProperty.call(db, "$client")) return false;
+    const candidate = db as Record<string, unknown>;
+    for (const method of ["insert", "update", "delete", "transaction"] as const) {
+      const fn = candidate[method];
+      if (typeof fn !== "function" || "mock" in fn) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function invalidateSecretReadCacheState(cache: SecretReadCacheState, companyId?: string): void {
@@ -1130,7 +1144,7 @@ function invalidateSecretReadCacheState(cache: SecretReadCacheState, companyId?:
 }
 
 function getSecretReadCache(db: Db | DbTransaction): SecretReadCacheState | null {
-  if (!db || typeof db !== "object" || isTransactionalDbHandle(db) || !Object.isExtensible(db)) {
+  if (!isCacheableDrizzleDbHandle(db)) {
     return null;
   }
   let cache = secretReadCaches.get(db);
@@ -1183,7 +1197,13 @@ export function secretService(db: Db | DbTransaction) {
 
 function createSecretService(db: Db | DbTransaction) {
   const authorization = authorizationService(db);
-  const readCache = getSecretReadCache(db);
+  let resolvedReadCache: SecretReadCacheState | null | undefined;
+  const getReadCache = (): SecretReadCacheState | null => {
+    if (resolvedReadCache === undefined) {
+      resolvedReadCache = getSecretReadCache(db);
+    }
+    return resolvedReadCache;
+  };
 
   type NormalizeEnvOptions = {
     strictMode?: boolean;
@@ -1288,7 +1308,8 @@ function createSecretService(db: Db | DbTransaction) {
     version: number | "latest",
     source: Pick<Db | DbTransaction, "select"> = db,
   ) {
-    const useCache = source === db && readCache !== null;
+    const readCache = source === db ? getReadCache() : null;
+    const useCache = readCache !== null;
     const cacheKey = useCache ? `${secretId.toLowerCase()}\0${version === "latest" ? "latest" : String(version)}` : "";
     const now = useCache ? Date.now() : 0;
     if (useCache) {
@@ -1417,6 +1438,7 @@ function createSecretService(db: Db | DbTransaction) {
     consumerId: string;
     configPath: string;
   }) {
+    const readCache = getReadCache();
     const useCache = readCache !== null;
     const cacheKey = useCache
       ? `${input.companyId}\0${input.secretId.toLowerCase()}\0${input.consumerType}\0${input.consumerId}\0${input.configPath}`

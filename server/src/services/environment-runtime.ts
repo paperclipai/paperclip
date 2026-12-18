@@ -49,6 +49,7 @@ import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
 import { createHash, randomUUID } from "node:crypto";
+import { types as utilTypes } from "node:util";
 import { currentControllerProcess } from "./controller-process-identity.js";
 import { pendingCleanupMetadataObjectSql } from "./environment-cleanup-state.js";
 import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
@@ -3789,12 +3790,17 @@ function invalidatePluginSandboxRuntimeConfigCacheState(
 }
 
 function getPluginSandboxRuntimeConfigCache(db: Db): PluginSandboxRuntimeConfigCacheState | null {
-  if (
-    !db ||
-    typeof db !== "object" ||
-    typeof (db as { rollback?: unknown }).rollback === "function" ||
-    !Object.isExtensible(db)
-  ) {
+  if (!db || typeof db !== "object" || utilTypes.isProxy(db)) return null;
+  try {
+    if (!Object.isExtensible(db)) return null;
+    if (typeof (db as { rollback?: unknown }).rollback === "function") return null;
+    if (!Object.prototype.hasOwnProperty.call(db, "$client")) return null;
+    const candidate = db as unknown as Record<string, unknown>;
+    for (const method of ["insert", "update", "delete", "transaction"] as const) {
+      const fn = candidate[method];
+      if (typeof fn !== "function" || "mock" in fn) return null;
+    }
+  } catch {
     return null;
   }
   let cache = pluginSandboxRuntimeConfigCaches.get(db);
