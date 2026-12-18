@@ -74,11 +74,25 @@ export const REMOTE_WORKSPACE_SANDBOX_DISK_FULL =
 const SANDBOX_PREPARE_DISK_FULL =
   /(?:^|; )remote_workspace_(?:prepare|repository)_failed: stage=[a-z_]{1,32}(?: (?:reason|archive|disk|git|code|exit|signal|syscall|killed|program|name)=[A-Za-z0-9_]{1,64}){0,16}? disk=full(?: |$)/;
 
+const SANDBOX_PREPARE_GIT_AUTH_FAILED =
+  /(?:^|; )remote_workspace_(?:prepare|repository)_failed: stage=[a-z_]{1,32}(?: (?:reason|archive|disk|git|code|exit|signal|syscall|killed|program|name)=[A-Za-z0-9_]{1,64}){0,16}? git=auth_failed(?: |$)/;
+
 export function isRemoteWorkspaceSandboxDiskFullError(error: unknown): boolean {
   let current = error;
   for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
     if (current.message === REMOTE_WORKSPACE_SANDBOX_DISK_FULL) return true;
     if (current instanceof RemoteWorkspaceOperationError && SANDBOX_PREPARE_DISK_FULL.test(current.message)) return true;
+    current = current.cause;
+  }
+  return false;
+}
+
+export function isRemoteWorkspaceGitAuthFailedError(error: unknown): boolean {
+  let current = error;
+  for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
+    if (current instanceof RemoteWorkspaceOperationError && SANDBOX_PREPARE_GIT_AUTH_FAILED.test(current.message)) {
+      return true;
+    }
     current = current.cause;
   }
   return false;

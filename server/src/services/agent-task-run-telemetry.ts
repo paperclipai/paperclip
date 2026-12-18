@@ -83,6 +83,7 @@ const PLATFORM_FAILURE_CODES = new Set<string>([
 
 const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   configuration_incomplete: "missing_access",
+  ephemeral_execution_configuration_required: "missing_access",
   slack_configuration_incomplete: "missing_access",
   signing_secret_unconfigured: "missing_access",
   user_secret_missing: "missing_access",
