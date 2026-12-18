@@ -23,7 +23,11 @@ export function isAgentDetailReadinessGateEnabled(input: {
 }): boolean {
   if (!input.routeAgentRef) return false;
   if (input.agentViewKind === "error" || input.isRedirectingToDefaultTab) return true;
-  return input.activeView === "overview" || input.activeView === "instructions";
+  return (
+    input.activeView === "overview"
+    || input.activeView === "instructions"
+    || input.activeView === "skills"
+  );
 }
 
 export function resolveAgentDetailPageContentReady(input: {
@@ -76,4 +80,21 @@ export function resolvePromptsTabPageContentReady(input: {
   if (!input.selectedFileExists || input.isDirectMediaFile) return true;
   if (input.hasFileError) return true;
   return input.hasSelectedFileDetail || !input.fileLoading;
+}
+
+export function resolveSkillsTabPageContentReady(input: {
+  hasCompanyId: boolean;
+  hasSnapshot: boolean;
+  snapshotLoading: boolean;
+  hasSnapshotError: boolean;
+  hasCompanySkills: boolean;
+  companySkillsLoading: boolean;
+  hasCompanySkillsError: boolean;
+}): boolean {
+  if (!input.hasCompanyId) return true;
+  const snapshotSettled =
+    input.hasSnapshot || input.hasSnapshotError || !input.snapshotLoading;
+  const companySkillsSettled =
+    input.hasCompanySkills || input.hasCompanySkillsError || !input.companySkillsLoading;
+  return snapshotSettled && companySkillsSettled;
 }

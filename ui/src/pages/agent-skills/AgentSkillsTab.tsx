@@ -4,13 +4,18 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, CheckCircle2, ChevronDown, Loader2, Search, Store, X } from "lucide-react";
-import type { Agent, AgentDesiredSkillEntry, CompanySkillListItem } from "@paperclipai/shared";
+import type { Agent, AgentDesiredSkillEntry } from "@paperclipai/shared";
 import { agentsApi } from "../../api/agents";
-import { api } from "../../api/client";
 import { describeError, errorCodes } from "../../api/errors";
-import { companySkillsApi } from "../../api/companySkills";
-import { experimentalSettingsQueryOptions } from "../records/records-queries";
 import { queryKeys } from "../../lib/queryKeys";
+import {
+  agentCompanySkillsListQueryOptions,
+  agentCompanySkillsSearchQueryOptions,
+  agentDetailExperimentalSettingsQueryOptions,
+  agentSkillVersionsQueryOptions,
+} from "../../lib/agent-skills-queries";
+import { usePageContentReady } from "../../hooks/usePageContentReady";
+import { resolveSkillsTabPageContentReady } from "../agent-detail/agent-detail-readiness";
 import { resolveSkillSummaryText } from "../../lib/company-skill-summary";
 import { adapterLabels } from "../../components/agent-config-primitives";
 import { cn } from "../../lib/utils";
@@ -104,42 +109,46 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   // payload on every `isPending` flip (that was an infinite 422 retry storm).
   const failedSkillDraftRef = useRef<string[] | null>(null);
 
-  const { data: skillSnapshot, isLoading } = useQuery(
+  const skillSnapshotQuery = useQuery(
     agentOverviewSkillsSnapshotQueryOptions({
       companyId,
       agentId: agent.id,
       enabled: Boolean(companyId),
     }),
   );
+  const { data: skillSnapshot } = skillSnapshotQuery;
+  const skillSnapshotView = useQueryView(skillSnapshotQuery);
 
-  const { data: companySkills } = useQuery({
-    queryKey: [...queryKeys.companySkills.list(companyId ?? ""), "list"],
-    queryFn: ({ signal }) =>
-      api.get<CompanySkillListItem[]>(
-        `/companies/${encodeURIComponent(companyId!)}/skills?view=list`,
-        { signal },
-      ),
-    enabled: Boolean(companyId),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
+  const companySkillsQuery = useQuery(
+    agentCompanySkillsListQueryOptions({
+      companyId,
+    }),
+  );
+  const { data: companySkills } = companySkillsQuery;
+  const companySkillsView = useQueryView(companySkillsQuery);
 
-  const serverSearchQuery = useQuery({
-    queryKey: [
-      ...queryKeys.companySkills.list(companyId ?? ""),
-      "list",
-      "search",
-      debouncedSearch,
-    ],
-    queryFn: ({ signal }) =>
-      api.get<CompanySkillListItem[]>(
-        `/companies/${encodeURIComponent(companyId!)}/skills?view=list&q=${encodeURIComponent(debouncedSearch)}`,
-        { signal },
-      ),
-    enabled: Boolean(companyId && debouncedSearch),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
+  const isLoading =
+    (skillSnapshotQuery.isLoading && !skillSnapshot)
+    || (companySkillsQuery.isLoading && !companySkills);
+
+  usePageContentReady(
+    resolveSkillsTabPageContentReady({
+      hasCompanyId: Boolean(companyId),
+      hasSnapshot: Boolean(skillSnapshot),
+      snapshotLoading: skillSnapshotQuery.isLoading,
+      hasSnapshotError: Boolean(skillSnapshotQuery.error),
+      hasCompanySkills: Boolean(companySkills),
+      companySkillsLoading: companySkillsQuery.isLoading,
+      hasCompanySkillsError: Boolean(companySkillsQuery.error),
+    }),
+  );
+
+  const serverSearchQuery = useQuery(
+    agentCompanySkillsSearchQueryOptions({
+      companyId,
+      query: debouncedSearch,
+    }),
+  );
   const serverSearchView = useQueryView(serverSearchQuery);
 
   const serverMatchedSkillKeys = useMemo(
@@ -147,25 +156,21 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
     [serverSearchQuery.data],
   );
 
-  // Beta skills experimental flag — gates the per-agent release picker entirely.
-  const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions());
+  const { data: experimentalSettings } = useQuery(agentDetailExperimentalSettingsQueryOptions());
   const betaSkillsEnabled = experimentalSettings?.enableBetaSkills === true;
 
   const paperclipCoreSkill = useMemo(
     () => (companySkills ?? []).find((skill) => skill.key === PAPERCLIP_CORE_SKILL_KEY) ?? null,
-    [companySkills, skillSnapshot],
+    [companySkills],
   );
 
-  // Seeded releases (release_id IS NOT NULL) for the paperclip core skill. Only
-  // fetched when the flag is on and the skill is present in the library.
-  const { data: paperclipVersions } = useQuery({
-    queryKey: queryKeys.companySkills.versions(companyId ?? "", paperclipCoreSkill?.id ?? ""),
-    queryFn: ({ signal }) =>
-      companySkillsApi.versions(companyId!, paperclipCoreSkill!.id, { signal }),
-    enabled: Boolean(companyId && betaSkillsEnabled && paperclipCoreSkill?.id),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
+  const { data: paperclipVersions } = useQuery(
+    agentSkillVersionsQueryOptions({
+      companyId,
+      skillId: paperclipCoreSkill?.id,
+      enabled: Boolean(betaSkillsEnabled),
+    }),
+  );
   const paperclipReleases = useMemo(
     () => (paperclipVersions ?? []).filter((version) => version.releaseId != null),
     [paperclipVersions],
@@ -616,6 +621,22 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
 
       {isLoading ? (
         <PageSkeleton variant="list" />
+      ) : skillSnapshotView.kind === "error" ? (
+        <QueryErrorState
+          size="inline"
+          error={skillSnapshotQuery.error}
+          action="load agent skills"
+          onRetry={skillSnapshotView.retry}
+          retrying={skillSnapshotView.isFetching}
+        />
+      ) : companySkillsView.kind === "error" ? (
+        <QueryErrorState
+          size="inline"
+          error={companySkillsQuery.error}
+          action="load organization skills"
+          onRetry={companySkillsView.retry}
+          retrying={companySkillsView.isFetching}
+        />
       ) : libraryEmpty && detectedRows.length === 0 ? (
         <EmptyLibraryCard />
       ) : (
