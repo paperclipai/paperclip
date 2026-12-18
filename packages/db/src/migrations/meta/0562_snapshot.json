@@ -1,5 +1,5 @@
 {
-  "id": "dca4acbe-0264-4f54-9c9c-780b31ec14c8",
+  "id": "53cda026-d7da-4719-858f-447300810209",
   "prevId": "e21a8614-4e7c-419c-bac5-4cde6ac42c7f",
   "version": "7",
   "dialect": "postgresql",
@@ -22760,6 +22760,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "repository_wrapper": {
+          "name": "repository_wrapper",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "package_snapshot_id": {
           "name": "package_snapshot_id",
           "type": "uuid",
@@ -42062,28 +42068,6 @@
           ],
           "isUnique": false,
           "where": "\"heartbeat_runs\".\"cost_accounting_pending\" = true",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
-        "heartbeat_runs_company_late_receipt_pending_idx": {
-          "name": "heartbeat_runs_company_late_receipt_pending_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "agent_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "(\"heartbeat_runs\".\"usage_json\"->>'accountingLateReceiptPending') = 'true'",
           "concurrently": true,
           "method": "btree",
           "with": {}

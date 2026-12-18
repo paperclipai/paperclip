@@ -177,8 +177,12 @@ export async function verifyAndCaptureTreeSnapshot(
             return false;
           }
           const hash = createHash("sha256");
-          for await (const chunk of handle.createReadStream({ autoClose: false })) {
-            hash.update(chunk);
+          if (before.size <= 1024n * 1024n) {
+            hash.update(await handle.readFile());
+          } else {
+            for await (const chunk of handle.createReadStream({ autoClose: false })) {
+              hash.update(chunk);
+            }
           }
           if (hash.digest("hex") !== expected.sha256) return false;
           const after = await handle.stat({ bigint: true });

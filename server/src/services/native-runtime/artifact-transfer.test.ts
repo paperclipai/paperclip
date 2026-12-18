@@ -193,8 +193,11 @@ describe("plugin workspace artifact installation", () => {
     expect(write).not.toHaveBeenCalled();
   });
 
-  it("reports conflicts as definite and other failures as unconfirmed", async () => {
+  it("reports conflicts and missing destinations as definite and other failures as unconfirmed", async () => {
     await expect(createPluginArtifactInstaller(async () => "conflict")(request())).rejects.toThrow("artifact_install_conflict");
+    const missing = await createPluginArtifactInstaller(async () => "missing")(request()).catch(error => error);
+    expect(missing).not.toBeInstanceOf(SemanticToolOutcomeUnknownError);
+    expect((missing as Error).message).toBe("artifact_install_missing");
     await expect(createPluginArtifactInstaller(async () => { throw new Error("plugin detail"); })(request()))
       .rejects.toBeInstanceOf(SemanticToolOutcomeUnknownError);
     const lateDenial = request();

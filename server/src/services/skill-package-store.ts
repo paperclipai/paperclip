@@ -66,12 +66,16 @@ type PackageFillOutcome = { published: true } | { published: false; root: string
 type PackageFill = {
   work: Promise<void>;
   controller: AbortController;
+  startedAt: number;
   subscribers: number;
   stagingWaiters: number;
   published: boolean;
   outcome: Promise<PackageFillOutcome>;
   notifyIdle: () => void;
 };
+function isTimeoutError(error: unknown): boolean {
+  return error instanceof Error && error.name === "TimeoutError";
+}
 const packageFills = new WeakMap<Db, Map<string, PackageFill>>();
 function awaitWithCancellation<T>(
   promise: Promise<T>,
@@ -627,7 +631,8 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     const receipt = row.storage;
     const paths = skillPackagePaths(row.companyId, row.id);
     const key = `${paths.manifest}:${receipt?.manifestSha256 ?? row.contentHash}`;
-    const map = version.packageFileMap;
+    // Repository installs consume the complete tree beneath .paperclip-repository.
+    const map = version.repositorySnapshotId ? null : version.packageFileMap;
     if (!receipt || receipt.totalBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES
       || receipt.archiveBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES
       || receipt.manifestBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES
@@ -926,7 +931,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
           if (restore && !existing.restorable && existing.storage?.manifestSha256 === packageSha256(skillPackageManifestBytes(manifest))) {
             await db.update(snapshots).set({ restore }).where(and(scope(companyId, existing.id), sql`${snapshots.restore} is null`));
           }
-          return { id: existing.id };
+          return { id: existing.id, durable: existing.storage?.durable === true };
         }
         // A stale claim (expired, or whose uploading process is proven dead/fenced/expired)
         // is replaced atomically; the DB trigger retains its exact keys in the deletion outbox.
@@ -987,7 +992,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
               .where(and(scope(companyId, existing.id), sql`${snapshots.upload}->>'token' = ${token}`)).returning({ id: snapshots.id });
           });
           if (!saved) throw conflict("Skill package upload ownership changed");
-          return { id: saved.id, verifiedManifest: manifest };
+          return { id: saved.id, verifiedManifest: manifest, durable: receipt.durable === true };
         } finally {
           await fs.rm(staging, { recursive: true, force: true });
         }
@@ -996,7 +1001,9 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         throw error;
       });
     });
-    {
+    // An existing durable receipt needs no promotion. Rewriting it before
+    // locking the skill would invert the publisher's skill -> package order.
+    if (!prepared.durable) {
       const [retained] = await db.update(snapshots).set({ maintenanceAt: new Date(Date.now() + 24 * 60 * 60_000),
         ...(!restore ? { storage: sql`jsonb_set(${snapshots.storage}, '{durable}', 'true'::jsonb)` } : {}) })
         .where(and(scope(companyId, prepared.id), sql`${snapshots.storage} is not null`)).returning({ id: snapshots.id });
@@ -1081,6 +1088,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     cancellation: AbortSignal | undefined,
     readFromDirectory: (root: string, signal: AbortSignal) => Promise<T>,
     allowPublishedRetry = true,
+    allowTimeoutRetry = true,
   ): Promise<T> {
     const directory = skillPackagePaths(row.companyId, row.id).directory;
     const cached = await withPackageIo(
@@ -1111,6 +1119,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       let notifyIdle = () => {};
       const created: PackageFill = {
         controller,
+        startedAt: Date.now(),
         subscribers: 1,
         stagingWaiters: 0,
         published: false,
@@ -1202,6 +1211,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     }
 
     const current = entry;
+    const joinedAt = Date.now();
     current.subscribers++;
     current.stagingWaiters++;
     let subscriberReleased = false;
@@ -1219,15 +1229,41 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     };
 
     try {
-      const outcome = await awaitWithCancellation(current.outcome, cancellation, () => {
-        releaseStagingWaiter();
-        releaseSubscriber();
-        if (current.subscribers === 0 && !current.published) {
-          if (pending!.get(key) === current) pending!.delete(key);
-          current.controller.abort(cancellation!.reason);
-          return current.work.then(() => undefined, () => undefined);
+      let outcome: PackageFillOutcome;
+      try {
+        outcome = await awaitWithCancellation(current.outcome, cancellation, () => {
+          releaseStagingWaiter();
+          releaseSubscriber();
+          if (current.subscribers === 0 && !current.published) {
+            if (pending!.get(key) === current) pending!.delete(key);
+            current.controller.abort(cancellation!.reason);
+            return current.work.then(() => undefined, () => undefined);
+          }
+        });
+      } catch (error) {
+        // A late subscriber that joined an already-running fill near expiry
+        // should get one fresh attempt instead of inheriting the owner's timeout.
+        if (
+          allowTimeoutRetry
+          && !cancellation?.aborted
+          && isTimeoutError(error)
+          && joinedAt > current.startedAt
+          && Date.now() - joinedAt < PACKAGE_IO_DEADLINE_MS
+        ) {
+          releaseStagingWaiter();
+          releaseSubscriber();
+          return readFromPackageOrFallback(
+            row,
+            manifest,
+            allowRecovery,
+            cancellation,
+            readFromDirectory,
+            allowPublishedRetry,
+            false,
+          );
         }
-      });
+        throw error;
+      }
       if (outcome.published) {
         releaseStagingWaiter();
         const publishedRead = await withActiveSkillPackage(

@@ -1,7 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Response } from "express";
 import { BROWSER_USE_LIVE_VIEW_ORIGIN } from "@paperclipai/shared";
-import { resolveBrowserTracingConfig } from "./browser-tracing-config.js";
 import { resolveSentryDsns } from "./sentry-dsn.js";
 
 /**
@@ -234,8 +233,6 @@ export function applyUiContentSecurityPolicy(
     nonce,
     extraSources: configuredExtraSources(env),
     sentryDsn: resolveSentryDsns(env).frontend,
-    // Silent warning callback: `/api/auth/get-session` logs any invalid setting once.
-    browserTracesUrl: resolveBrowserTracingConfig(env, () => {})?.tracesUrl,
     devConnectSources: options.devConnectSources,
   });
   res.setHeader(

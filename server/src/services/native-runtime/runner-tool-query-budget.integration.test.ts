@@ -5,7 +5,8 @@ import { activityLog, companies, companySkills, companySkillSources, documents, 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
 import { documentService } from "../documents.js";
-import { createArtifactInstaller } from "./artifact-transfer.js";
+import { createArtifactInstaller, createPluginArtifactInstaller } from "./artifact-transfer.js";
+import { SemanticToolOutcomeUnknownError } from "../../vendor/paperclip-runner/index.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
 // The authority binds the run with one joined heartbeat_runs/issues/agents read.
@@ -36,7 +37,7 @@ describe("runner tool query budget", () => {
       const result = await authority.execute({ tool, callId: randomUUID(), arguments: args }) as any;
       return { result, queries: [...queries] };
     };
-    return { f, execute };
+    return { f, authority, execute };
   }
 
   it("binds once and classifies skill visibility in one read for assigned skills", async () => {
@@ -138,6 +139,77 @@ describe("runner tool query budget", () => {
     const audits = await server.db.select({ details: activityLog.details }).from(activityLog)
       .where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "runner.artifact_install")));
     expect(audits.map(row => (row.details as { outcome?: string }).outcome).sort()).toEqual(["refused", "started"]);
+  });
+
+  it("settles unconfirmed plugin download_artifact failures as ordinary errors instead of leaving MCP calls unsettled", async () => {
+    const { f, authority } = await measuredAuthority({
+      executionTargetKind: "remote",
+      workspaceRoot: "/remote/workspace",
+      installRemoteArtifact: createPluginArtifactInstaller(async () => {
+        throw new Error("plugin rejected hidden path");
+      }),
+    });
+    const bytes = Buffer.from("API escape hatch fixture\n");
+    const error = await authority.execute({
+      tool: "download_artifact",
+      callId: randomUUID(),
+      arguments: {
+        artifactId: f.artifactId,
+        destination: ".standup-tmp/mine.json",
+        byteSize: bytes.length,
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+      },
+    }).catch(err => err);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(SemanticToolOutcomeUnknownError);
+    expect((error as { code?: unknown }).code).not.toBe("semantic_tool_outcome_unknown");
+    expect((error as Error).message).toContain("artifact_install_unconfirmed");
+    expect((error as Error).message).toContain("hidden directory");
+    const audits = await server.db.select({ details: activityLog.details }).from(activityLog)
+      .where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "runner.artifact_install")));
+    expect(audits.map(row => (row.details as { outcome?: string }).outcome).sort()).toEqual(["started", "unconfirmed"]);
+  });
+
+  it("settles unconfirmed commit failures and missing plugin destinations without SemanticToolOutcomeUnknownError", async () => {
+    const bytes = Buffer.from("API escape hatch fixture\n");
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+
+    const missingRun = await measuredAuthority({
+      executionTargetKind: "remote",
+      workspaceRoot: "/remote/workspace",
+      installRemoteArtifact: createPluginArtifactInstaller(async () => "missing"),
+    });
+    const missingErr = await missingRun.authority.execute({
+      tool: "download_artifact",
+      callId: randomUUID(),
+      arguments: { artifactId: missingRun.f.artifactId, destination: "missing-dir/mine.json", byteSize: bytes.length, sha256 },
+    }).catch(err => err);
+    expect(missingErr).toBeInstanceOf(Error);
+    expect(missingErr).not.toBeInstanceOf(SemanticToolOutcomeUnknownError);
+    expect((missingErr as Error).message).toBe("artifact_install_missing");
+
+    const commitFailRunner = {
+      execute: async (input: { args?: string[] }) => {
+        const phase = JSON.parse(input.args!.at(-1)!).phase;
+        if (phase === "commit") throw new Error("transport lost after commit");
+        return { exitCode: 0, signal: null, stdout: "ok", stderr: "", timedOut: false, pid: null, startedAt: null };
+      },
+    };
+    const commitRun = await measuredAuthority({
+      executionTargetKind: "remote",
+      workspaceRoot: "/remote/workspace",
+      installRemoteArtifact: createArtifactInstaller("/remote/workspace", commitFailRunner),
+    });
+    const commitErr = await commitRun.authority.execute({
+      tool: "download_artifact",
+      callId: randomUUID(),
+      arguments: { artifactId: commitRun.f.artifactId, destination: "visible/mine.json", byteSize: bytes.length, sha256 },
+    }).catch(err => err);
+    expect(commitErr).toBeInstanceOf(Error);
+    expect(commitErr).not.toBeInstanceOf(SemanticToolOutcomeUnknownError);
+    expect((commitErr as { code?: unknown }).code).not.toBe("semantic_tool_outcome_unknown");
+    expect((commitErr as Error).message).toContain("artifact_install_unconfirmed");
+    expect((commitErr as Error).message).not.toContain("hidden directory");
   });
 
   it("binds once for get_identity", async () => {

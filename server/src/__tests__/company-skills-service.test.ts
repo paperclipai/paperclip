@@ -811,6 +811,8 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     await svc.list(companyId);
     const before = await db.select().from(companySkillVersions).where(eq(companySkillVersions.companyId, companyId));
     const original = before.find(version => version.releaseId)!;
+    expect(original.packageSnapshotId).toBeTruthy();
+    expect(original.fileInventory.length).toBeGreaterThan(0);
     await db.delete(companySkillVersions).where(eq(companySkillVersions.id, original.id));
     await companySkillService(db).list(companyId);
     const after = await db.select().from(companySkillVersions).where(eq(companySkillVersions.companyId, companyId));

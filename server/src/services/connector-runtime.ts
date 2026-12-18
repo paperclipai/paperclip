@@ -162,10 +162,18 @@ export function isConnectorSkill(key: string) {
   return connectors.some((connector) => skillKey(connector) === key || connector.legacySkillKeys?.includes(key));
 }
 
+const READ_ONLY_CONNECTOR_TOOLS = new Set<string>(
+  SLACK_TOOLS.filter((tool) => tool.risk === "read").map((tool) => tool.name),
+);
+
 export function isConnectorTool(name: string) {
   return connectors.some((connector) =>
     connector.tools.some((tool) => tool.name === name),
   );
+}
+
+export function isReadOnlyConnectorTool(name: string) {
+  return READ_ONLY_CONNECTOR_TOOLS.has(name);
 }
 
 export async function executeConnectorTool(

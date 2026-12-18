@@ -1,8 +1,10 @@
+import { skillPackageRuntime } from "../services/skill-package-runtime.js";
 import { skillPackageWork } from "../services/skill-package-work.js";
 import * as packageCache from "../services/skill-package-cache.js";
 import * as recovery from "../services/skill-package-recovery.js";
 import type { GitHubRead } from "../services/github-skill-source.js";
 import { randomUUID } from "node:crypto";
+import { getEventListeners } from "node:events";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -85,13 +87,13 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     await db.insert(companies).values({ id, name: "Package test", issuePrefix: `P${id.slice(0, 6)}` });
     return id;
   }
-  async function fixture(recoverable = false) {
+  async function fixture(recoverable = false, contents = files) {
     const companyId = await company();
     vi.spyOn(storageModule, "getStorageService").mockReturnValue(storage);
     const store = skillPackageStore(db, storage);
     const recipe = recoverable ? { version: 1 as const, sourceId: randomUUID(), repositoryId: "123", repositoryUrl: "https://github.com/acme/skills",
-      commitSha: "a".repeat(40), skillPath: null, manifest: skillPackageManifest(files) } : undefined;
-    const id = await store.prepare(companyId, files, false, undefined, recipe);
+      commitSha: "a".repeat(40), skillPath: null, manifest: skillPackageManifest(contents) } : undefined;
+    const id = await store.prepare(companyId, contents, false, undefined, recipe);
     const skills: { skill: CompanySkill; version: typeof companySkillVersions.$inferSelect }[] = [];
     for (const name of ["one", "two"]) {
       const [skill] = await db.insert(companySkills).values({ companyId, key: `company/${companyId}/${name}`, slug: name,
@@ -107,6 +109,26 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     const resolve = () => service.listRuntimeSkillEntries(companyId, { onlyKeys: new Set(skills.map(({ skill }) => skill.key)), snapshotLatest: true });
     return { companyId, id, store, skills, service, resolve };
   }
+
+  it("queues historical versions one page at a time and resumes at the next ID", async () => {
+    const { companyId, skills } = await fixture();
+    const { id: _id, ...version } = skills[0]!.version;
+    await db.insert(companySkillVersions).values([2, 3, 4].map(revisionNumber => ({ ...version, revisionNumber })));
+    const worker = skillPackageWork(db, storage);
+    const register = vi.fn<Parameters<typeof worker.start>[0]["register"]>();
+    worker.start({ register });
+    const task = register.mock.calls[0]![1];
+    const read = () => db.select().from(companySkillVersions).where(eq(companySkillVersions.companyId, companyId))
+      .orderBy(companySkillVersions.id);
+    const signal = new AbortController().signal;
+    await task.run(signal);
+    const first = await read();
+    expect(first.slice(0, 4).every(row => row.repositoryWrapper != null)).toBe(true);
+    expect(first[4]).toMatchObject({ migrationAt: null, repositoryWrapper: null });
+    expect(task.nextRunAt!()).not.toBeNull();
+    await task.run(signal);
+    expect((await read()).every(row => row.repositoryWrapper != null && row.migrationAt == null)).toBe(true);
+  });
 
   it("keeps unchanged linked-local execution on the verified manifest path with complete metadata indexes", async () => {
     const companyId = await company();
@@ -295,6 +317,77 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     const [saved] = await db.select().from(companySkillVersions).where(eq(companySkillVersions.id, version!.id));
     expect(saved!.migrationAt).toBeNull();
     expect(await skillPackageStore(db, storage).versionFiles(saved!)).toEqual(projected);
+  });
+
+  it("backfills distinct entrypoints from one pinned archive without changing the installed files", async () => {
+    const contents = [...files, { path: "skills/one/agents/openai.yaml", kind: "other" as const,
+      content: "interface: {}\n", executable: true }];
+    const { companyId, id, skills, store } = await fixture(false, contents);
+    const runtime = skillPackageRuntime(db);
+    const maintenance = skillPackageMaintenance(db, storage);
+    const existing = await Promise.all(skills.map(({ version }) => runtime.prepare(version)));
+    expect((await maintenance.migrateVersions({ companyId, apply: true })).migrated).toBe(2);
+    expect((await maintenance.migrateVersions({ companyId, apply: true })).inspected).toBe(0);
+    for (const [index, { version }] of skills.entries()) {
+      const current = (await store.version(companyId, version.companySkillId, version.id))!;
+      expect(current).toMatchObject({ ...version, repositoryWrapper: expect.stringContaining(version.repositorySkillPath!) });
+      const prepared = await runtime.prepare(current);
+      expect(prepared.files).toEqual(existing[index]!.files);
+      const directory = await fs.mkdtemp(path.join(home, "installed-"));
+      await prepared.populate(directory);
+      expect(await verifySkillPackageDirectory(directory, existing[index]!.files)).toBe(true);
+      expect(current.packageSnapshotId).toBe(id);
+      const expected = repositorySkillProjection(contents, version.repositorySkillPath!);
+      expect(await verifySkillPackageDirectory(directory, skillPackageManifest(expected).files)).toBe(true);
+    }
+    // The shared archive can be installed in a fresh home without ever
+    // materializing its original tree in the package cache.
+    process.env.PAPERCLIP_HOME = await fs.mkdtemp(path.join(home, "cold-"));
+    try {
+      const versions = await Promise.all(skills.map(({ version }) => store.version(companyId, version.companySkillId, version.id)));
+      const reads = vi.spyOn(storage, "getObject");
+      const installs = await withSkillPackageReadScope(db, () => Promise.all(versions.map(async saved => {
+        const install = await runtime.prepare(saved!);
+        const root = await fs.mkdtemp(path.join(home, "runtime-"));
+        await install.populate(root);
+        expect(await verifySkillPackageDirectory(root, install.files)).toBe(true);
+        return fs.readFile(path.join(root, "SKILL.md"), "utf8");
+      })));
+      expect(installs[0]).not.toEqual(installs[1]);
+      expect(reads.mock.calls.filter(([, key]) => key.endsWith("files.tar.gz"))).toHaveLength(1);
+      await expect(fs.stat(skillPackagePaths(companyId, id).directory)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally { process.env.PAPERCLIP_HOME = home; }
+  });
+
+  it("does not clear a missing version as migrated or substitute the current head", async () => {
+    const { companyId, skills } = await fixture();
+    const [lost] = await db.insert(companySkillVersions).values({
+      companyId, companySkillId: skills[0]!.version.companySkillId, revisionNumber: 2, fileInventory: [],
+    }).returning();
+    await expect(skillPackageMaintenance(db, storage).migrateVersions({ id: lost!.id, apply: true, clearLegacy: true }))
+      .rejects.toThrow(/missing.*content/i);
+    expect(await skillPackageStore(db, storage).version(companyId, lost!.companySkillId, lost!.id)).toMatchObject({
+      migrationAt: lost!.migrationAt, packageSnapshotId: null,
+    });
+  });
+
+  it("retries interrupted release conversion without replacing the pinned inventory", async () => {
+    const { companyId, skills, store } = await fixture();
+    const files = [{ path: "SKILL.md", kind: "skill" as const, content: "# Historical release" }];
+    const [version] = await db.insert(companySkillVersions).values({
+      companyId, companySkillId: skills[0]!.version.companySkillId, fileInventory: files,
+      revisionNumber: 3, label: "Pinned label", releaseId: "old", migrationAt: null,
+    }).returning();
+    const migration = skillPackageMaintenance(db, storage);
+    const request = { id: version!.id, apply: true, clearLegacy: true };
+    vi.spyOn(storage, "putFile").mockRejectedValueOnce(new Error("interrupted"));
+    await expect(migration.migrateVersions(request)).rejects.toThrow("interrupted");
+    expect(await store.versionFiles(version!)).toEqual(files);
+    expect((await migration.migrateVersions(request)).migrated).toBe(1);
+    expect((await migration.migrateVersions(request)).inspected).toBe(0);
+    const [saved] = await db.select().from(companySkillVersions).where(eq(companySkillVersions.id, version!.id));
+    expect(saved).toMatchObject({ ...version, packageSnapshotId: expect.any(String), packageFileMap: expect.any(Array) });
+    expect(await store.versionFiles(saved!)).toEqual(files);
   });
 
   it("automatically converts legacy rows, clears verified payloads and preserves version identities", async () => {
@@ -719,9 +812,14 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     });
     const cancellation = new AbortController();
     const cancelled = f.store.versionFiles(f.skills[0]!.version, true, cancellation.signal).catch(error => error);
-    const peer = f.store.versionFiles(f.skills[1]!.version);
+    await downloadStarted;
+    // The manifest is now cached. Wait for the peer's subscription to the
+    // blocked archive fill before cancelling the owner. A lone owner waits
+    // for cleanup, which cannot finish until this test releases the download.
+    const observer = new AbortController();
+    const peer = f.store.versionFiles(f.skills[1]!.version, true, observer.signal);
     try {
-      await downloadStarted;
+      await vi.waitFor(() => expect(getEventListeners(observer.signal, "abort")).not.toHaveLength(0));
       cancellation.abort(new Error("Caller cancelled during cold fill"));
       expect((await cancelled).message).toBe("Caller cancelled during cold fill");
       releaseDownload();
@@ -1551,5 +1649,124 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     expect(inFlight).toBe(0);
     expect(trimSignals.length).toBe(SKILL_PACKAGE_CACHE_TRIM_CONCURRENCY);
     expect(trimSignals.every(signal => signal.aborted)).toBe(true);
+  });
+
+  it("extracts multi-file archives concurrently without redundant verify reads and still catches post-extract tampering", async () => {
+    const root = await fs.mkdtemp(path.join(home, "extract-fast-"));
+    const archive = path.join(root, "files.tar.gz");
+    const manyFiles = [
+      { path: "SKILL.md", kind: "skill" as const, content: "---\nname: many\n---\nMany files\n" },
+      { path: "bin/run.sh", kind: "script" as const, content: "#!/bin/sh\necho ok\n", executable: true },
+      { path: "empty.txt", kind: "other" as const, content: "" },
+      ...Array.from({ length: 120 }, (_, i) => ({
+        path: `nested/dir-${i % 12}/file-${i}.txt`,
+        kind: "reference" as const,
+        content: `payload-${i}-`.repeat(32),
+      })),
+    ];
+    const manifest = skillPackageManifest(manyFiles);
+    await writeSkillPackageArchive(archive, manyFiles);
+
+    const output = path.join(root, "out");
+    await fs.mkdir(output);
+    await extractSkillPackageArchive(archive, output, manifest);
+
+    const openSpy = vi.spyOn(fs, "open");
+    try {
+      expect(await verifySkillPackageDirectory(output, manifest.files)).toBe(true);
+      expect(openSpy).not.toHaveBeenCalled();
+    } finally {
+      openSpy.mockRestore();
+    }
+    expect((await fs.stat(path.join(output, "bin/run.sh"))).mode & 0o111).toBe(0o111);
+    expect((await fs.stat(path.join(output, "empty.txt"))).size).toBe(0);
+
+    // Tampering with a file changes its ctime/content; verification must fail closed.
+    const tampered = path.join(output, "nested/dir-0/file-0.txt");
+    await fs.chmod(tampered, 0o600);
+    await fs.writeFile(tampered, "tampered-content");
+    await fs.chmod(tampered, 0o444);
+    expect(await verifySkillPackageDirectory(output, manifest.files)).toBe(false);
+  });
+
+  it("retries once when a late-joining cold-fill subscriber inherits an already-expiring timeout", async () => {
+    const f = await fixture();
+    const paths = skillPackagePaths(f.companyId, f.id);
+    await fs.rm(paths.directory, { recursive: true, force: true });
+    const row = await f.store.descriptor(f.companyId, f.id);
+    const archiveKey = row.storage!.archiveKey;
+
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => realTimeout(ms === 180_000 ? 250 : ms));
+
+    const realGetObject = storage.getObject.bind(storage);
+    let archiveAttempts = 0;
+    let firstStarted!: () => void;
+    const firstArchiveRequested = new Promise<void>(resolve => { firstStarted = resolve; });
+    vi.spyOn(storage, "getObject").mockImplementation(async (companyId, key, opts) => {
+      if (key === archiveKey) {
+        archiveAttempts++;
+        if (archiveAttempts === 1) {
+          firstStarted();
+          await new Promise<never>((_resolve, reject) => {
+            opts?.signal?.addEventListener("abort", () => reject(opts.signal!.reason), { once: true });
+          });
+        }
+      }
+      return realGetObject(companyId, key, opts);
+    });
+
+    const ownerRead = f.store.readVersionFile(f.skills[0]!.version, "SKILL.md");
+    await firstArchiveRequested;
+    // Wait briefly so the subscriber joins strictly after the owner started.
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const lateSubscriberRead = f.store.readVersionFile(f.skills[1]!.version, "SKILL.md");
+
+    const [ownerOutcome, subscriberOutcome] = await Promise.allSettled([ownerRead, lateSubscriberRead]);
+    expect(ownerOutcome.status).toBe("rejected");
+    expect((ownerOutcome as PromiseRejectedResult).reason).toMatchObject({ name: "TimeoutError" });
+    expect(subscriberOutcome.status).toBe("fulfilled");
+    expect((subscriberOutcome as PromiseFulfilledResult<{ content: string } | undefined>).value?.content).toBe(
+      files.find(file => file.path === "skills/two/SKILL.md")!.content,
+    );
+    expect(archiveAttempts).toBe(2);
+  });
+
+  it("bounds late-subscriber timeout retries to one fresh attempt when storage keeps timing out", async () => {
+    const f = await fixture();
+    const paths = skillPackagePaths(f.companyId, f.id);
+    await fs.rm(paths.directory, { recursive: true, force: true });
+    const row = await f.store.descriptor(f.companyId, f.id);
+    const archiveKey = row.storage!.archiveKey;
+
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => realTimeout(ms === 180_000 ? 200 : ms));
+
+    const realGetObject = storage.getObject.bind(storage);
+    let archiveAttempts = 0;
+    let firstStarted!: () => void;
+    const firstArchiveRequested = new Promise<void>(resolve => { firstStarted = resolve; });
+    vi.spyOn(storage, "getObject").mockImplementation(async (companyId, key, opts) => {
+      if (key === archiveKey) {
+        archiveAttempts++;
+        if (archiveAttempts === 1) firstStarted();
+        await new Promise<never>((_resolve, reject) => {
+          opts?.signal?.addEventListener("abort", () => reject(opts.signal!.reason), { once: true });
+        });
+      }
+      return realGetObject(companyId, key, opts);
+    });
+
+    const ownerRead = f.store.readVersionFile(f.skills[0]!.version, "SKILL.md");
+    await firstArchiveRequested;
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const lateSubscriberRead = f.store.readVersionFile(f.skills[1]!.version, "SKILL.md");
+
+    const [ownerOutcome, subscriberOutcome] = await Promise.allSettled([ownerRead, lateSubscriberRead]);
+    expect(ownerOutcome.status).toBe("rejected");
+    expect((ownerOutcome as PromiseRejectedResult).reason).toMatchObject({ name: "TimeoutError" });
+    expect(subscriberOutcome.status).toBe("rejected");
+    expect((subscriberOutcome as PromiseRejectedResult).reason).toMatchObject({ name: "TimeoutError" });
+    expect(archiveAttempts).toBe(2);
   });
 });

@@ -19,7 +19,7 @@ import {
   type AdapterExecutionTarget,
 } from "@paperclipai/adapter-utils/execution-target";
 import { conflict, notFound, unprocessable } from "../errors.js";
-import { agentInstructionsService, agentInstructionsBundleMode } from "./agent-instructions.js";
+import { agentInstructionsService, agentInstructionsBundleMode, resolveManagedInstructionsRoot } from "./agent-instructions.js";
 import { agentInstructionRevisionService } from "./agent-instruction-revisions.js";
 import { authorizeInstructionRead, resolveInstructionActor } from "./agent-instruction-authorization.js";
 import { assertInstructionPathSafe, instructionBytes, instructionPath, materializeInstructionBytes, MAX_INSTRUCTION_BYTES, readInstructionBytes, instructionGitExcludeProgram, excludeRuntimeFromRemoteGit } from "./agent-instruction-files.js";
@@ -154,14 +154,28 @@ export function agentInstructionWorkingCopyService(db: Db, options: { environmen
       logger.warn({ err: error, runId: row.runId }, "Agent file cleanup deferred; save receipt unchanged");
     }
   }
+  function managedLegacyRemoteStagingRoot(companyId: string, agentId: string, runId: string) {
+    return path.join(
+      path.dirname(resolveManagedInstructionsRoot({ id: agentId, companyId, name: "", adapterConfig: {} })),
+      "instruction-edits",
+      runId,
+      "instructions",
+    );
+  }
   async function prepare(input: { companyId: string; agentId: string; runId: string; target?: AdapterExecutionTarget | null; cwd: string; legacy?: boolean; warm?: boolean; reuseRunId?: string; onWarmHandoff?: (copy: Copy) => void; onNotice?: (message: string) => Promise<void> }) {
     const existing = await get(input.companyId, input.runId);
     if (isAgentDirectoryCopy(existing) || (!existing && !input.legacy)) return directories.prepare({ ...input, existing });
     let refreshStoppedCopy = false;
-    const workspace = await fs.realpath(input.cwd);
-    const expectedLocalRoot = path.join(workspace, ".paperclip-runtime", `instruction-edits-${input.runId}`, "instructions");
+    const target = input.target?.kind === "remote" ? input.target : null;
+    if (target && !/^[a-zA-Z0-9_-]{1,128}$/.test(input.runId)) {
+      throw conflict("Invalid instruction working copy run identifier");
+    }
+    const workspace = target ? null : await fs.realpath(input.cwd);
+    const expectedLocalRoot = workspace
+      ? path.join(workspace, ".paperclip-runtime", `instruction-edits-${input.runId}`, "instructions")
+      : managedLegacyRemoteStagingRoot(input.companyId, input.agentId, input.runId);
     if (existing && existing.localRoot !== expectedLocalRoot) throw conflict("The registered instruction copy belongs to a different run workspace");
-    const location = input.target?.kind === "remote" ? `remote:${input.target.environmentId ?? ""}` : "local";
+    const location = target ? `remote:${target.environmentId ?? ""}` : "local";
     if (existing && (existing.agentId !== input.agentId || existing.location !== location)) {
       throw conflict("The registered instruction copy belongs to a different run environment");
     }
@@ -212,7 +226,6 @@ export function agentInstructionWorkingCopyService(db: Db, options: { environmen
     const entryFile = instructionPath(baseline?.revision.entryFile ?? exported.entryFile);
     const content = instructionBytes(baseline?.content ?? exported.files[entryFile] ?? "");
     const localRoot = existing?.localRoot ?? expectedLocalRoot;
-    const target = input.target?.kind === "remote" ? input.target : null;
     const executionRoot = target
       ? path.posix.join(target.remoteCwd, ".paperclip-runtime", `instruction-edits-${input.runId}`, "instructions")
       : localRoot;
@@ -229,26 +242,36 @@ export function agentInstructionWorkingCopyService(db: Db, options: { environmen
       });
     }
     const row = (await get(input.companyId, input.runId))!;
-    await assertInstructionPathSafe(localRoot, entryFile);
-    await execFile(process.execPath, ["-e", instructionGitExcludeProgram, workspace], { timeout: 15_000 });
-    await fs.mkdir(localRoot, { recursive: true, mode: 0o700 });
-    for (const [name, text] of Object.entries({ ...exported.files, [entryFile]: content.toString("utf8") })) {
-      const relative = instructionPath(name);
-      const filename = await assertInstructionPathSafe(localRoot, relative);
-      await fs.mkdir(path.dirname(filename), { recursive: true, mode: 0o700 });
-      // Atomic replacement also allows interrupted preparation to restage an
-      // already-read-only sibling without writing through its existing inode.
-      await materializeInstructionBytes(localRoot, relative, instructionBytes(text));
-      await fs.chmod(filename, name === entryFile ? 0o600 : 0o400);
-    }
-    if (target) {
-      const staged = await prepareAdapterExecutionTargetRuntime({
-        target, runId: input.runId, adapterKey: `instruction-edits-${input.runId}`,
-        workspaceLocalDir: input.cwd, syncWorkspace: false,
-        assets: [{ key: "instructions", localDir: localRoot, followSymlinks: false }],
-      });
-      if (staged.assetDirs.instructions !== executionRoot) throw new Error("Instruction copy staging path changed");
-      await excludeRuntimeFromRemoteGit(input.runId, target, "Could not exclude private instructions from Git staging");
+    const managedRemoteStaging = target !== null && localRoot === managedLegacyRemoteStagingRoot(input.companyId, input.agentId, input.runId);
+    try {
+      await assertInstructionPathSafe(localRoot, entryFile);
+      if (workspace) {
+        await execFile(process.execPath, ["-e", instructionGitExcludeProgram, workspace], { timeout: 15_000 });
+      }
+      await fs.mkdir(localRoot, { recursive: true, mode: 0o700 });
+      for (const [name, text] of Object.entries({ ...exported.files, [entryFile]: content.toString("utf8") })) {
+        const relative = instructionPath(name);
+        const filename = await assertInstructionPathSafe(localRoot, relative);
+        await fs.mkdir(path.dirname(filename), { recursive: true, mode: 0o700 });
+        // Atomic replacement also allows interrupted preparation to restage an
+        // already-read-only sibling without writing through its existing inode.
+        await materializeInstructionBytes(localRoot, relative, instructionBytes(text));
+        await fs.chmod(filename, name === entryFile ? 0o600 : 0o400);
+      }
+      if (target) {
+        const staged = await prepareAdapterExecutionTargetRuntime({
+          target, runId: input.runId, adapterKey: `instruction-edits-${input.runId}`,
+          workspaceLocalDir: workspace ?? localRoot, syncWorkspace: false,
+          assets: [{ key: "instructions", localDir: localRoot, followSymlinks: false }],
+        });
+        if (staged.assetDirs.instructions !== executionRoot) throw new Error("Instruction copy staging path changed");
+        await excludeRuntimeFromRemoteGit(input.runId, target, "Could not exclude private instructions from Git staging");
+      }
+    } catch (error) {
+      if (managedRemoteStaging) {
+        await fs.rm(path.dirname(localRoot), { recursive: true, force: true }).catch(() => undefined);
+      }
+      throw error;
     }
     // A refresh does not supersede the completed turn until every local and
     // remote staging step succeeds. Keep its receipt and stop evidence intact
@@ -676,7 +699,22 @@ export function agentInstructionWorkingCopyService(db: Db, options: { environmen
       errorMessage: "The registered instruction copy could not be retrieved safely before environment release. No instruction save is claimed.", nextAttemptAt: null });
   }
 
-  async function release(companyId: string, runId: string) { liveTargets.delete(targetKey(companyId, runId)); const row = await get(companyId, runId); if (row && isAgentDirectoryCopy(row)) await directories.release(row); }
+  async function release(companyId: string, runId: string) {
+    liveTargets.delete(targetKey(companyId, runId));
+    const row = await get(companyId, runId);
+    if (!row) return;
+    if (isAgentDirectoryCopy(row)) {
+      await directories.release(row);
+      return;
+    }
+    if (
+      row.location.startsWith("remote:")
+      && /^[a-zA-Z0-9_-]{1,128}$/.test(row.runId)
+      && row.localRoot === managedLegacyRemoteStagingRoot(row.companyId, row.agentId, row.runId)
+    ) {
+      await fs.rm(path.dirname(row.localRoot), { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
   async function reportRetirementUnconfirmed(companyId: string, runId: string) {
     const row = await get(companyId, runId);
     if (!row || !isAgentDirectoryCopy(row) || row.receipt?.retainedByRunId || row.processStoppedAt) return row;

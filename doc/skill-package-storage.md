@@ -22,15 +22,21 @@ company setting, bindings, current versions and package receipts. Project
 restrictions, missing installs and explicit assignments can require further
 queries. A pin follows its skill ID across renames.
 
-The native runtime builds the v1 asset digest from file paths, sizes, hashes
-and modes, including generated repository wrappers. The catalog Markdown can
-supply a complete package when its path, mode and bytes reproduce the saved
-content hash. On a cold read of a small whole package, the server can retrieve
-its archive and manifest concurrently, check both receipts and extract into
-the private runtime staging directory. This skips the intermediate package
-directory. Larger archives, remapped files and repository projections still
-use the package reader. The publisher verifies the final tree in all cases.
-Older inline versions use their saved file inventory. Linked local folders
+Repository entrypoints share one archive. Each version records its entrypoint
+path and the exact discovery wrapper generated from that file at publication.
+The original tree goes under `.paperclip-repository/` so relative links still
+work. An adjacent `agents/openai.yaml` is also copied to the skill root.
+The v1 asset digest covers all paths, sizes, hashes and executable modes,
+including the wrapper and policy. Two skills from one archive therefore have
+distinct runtime identities. A repository checkpoint reuses the source
+version's file mappings. Editable forks own a standalone portable copy.
+
+The catalog Markdown can supply an entire one-file package when its path,
+mode and bytes reproduce the saved content hash. On a cold read of a small
+whole package or shared repository, Core can fetch the archive and manifest
+concurrently, check both receipts and extract straight into private runtime
+staging. Larger archives and remapped subsets still use the package reader.
+The publisher verifies the final tree in both cases. Linked local folders
 still require a change check before selecting the latest version.
 
 A warm native read checks the published bundle and manifest identities. It
@@ -56,12 +62,20 @@ shared delivery coordinator converts four snapshots and four versions per batch,
 reading one legacy body at a time. It verifies the hash, uploads, reads the objects
 back, validates extraction, then clears the legacy JSONB. Version IDs, revision numbers
 and run pins stay unchanged. Failures retain the original bytes and retry after an hour.
-Bundled release inventories keep their existing small inline validation contract.
+Bundled releases also receive packages. They retain their inline inventory
+for release validation and compatibility with older servers.
 
-Readers can use legacy contents while conversion is pending, including when conversion
-commits between the metadata read and the content read. Conversion runs separately
-from turn preparation. Completed migration history has no recurring scan. Normal
-vacuum and backup retention determine when PostgreSQL reclaims physical space.
+The nullable `repository_wrapper` column supports rolling upgrades. At worker
+startup, Core schedules versions with missing representations on the existing
+migration queue. Each pass queues at most four versions in primary key order
+and resumes after the last ID. It leaves deferred retries on their existing
+deadlines. It fills wrappers from the verified pinned archive and
+leaves labels, authorship, IDs and run pins intact. A missing version body
+or repository entrypoint causes a reported failure and retry. Conversion
+never substitutes the current head. Older publishers can still write versions
+without wrappers. Readers use the pinned original until the next startup or
+an operator runs the versions phase. Inline versions remain readable if
+conversion commits between the metadata and content reads.
 
 `PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED=false` is an explicit compatibility override
 for a coordinated rolling upgrade: it disables new external writes and automatic
@@ -184,8 +198,8 @@ pending delete/existence requests; incomplete cleanup retains the receipt for re
   Packages share the Git scanner's limits of 10,000 files and 100 MiB decoded bytes.
   Recovery splits reads within the Git reader's 9,990-file and 61 MiB batch limits.
   Individual manifests are limited to 48 MiB; the manifest cache holds 16 MiB of serialized data.
-  Repository projection metadata is shared; generated
-  wrappers/policies have a 16 MiB budget and 256-entry limit. The stat/digest cache holds
+  Runtime readers use the saved wrapper and the shared manifest directly.
+  The stat/digest cache holds
   at most 128,000 file records, with 24 concurrent file checks.
   Native skill asset manifests hold at most 32,000 file records and 128 entries.
 - Shared extracted packages target 512 MiB and 64 directories per company, trimming
