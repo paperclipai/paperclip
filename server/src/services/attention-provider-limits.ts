@@ -186,6 +186,10 @@ export function groupProviderLimits(items: AttentionItem[], legacyDismissals?: R
 
 /** Only load diagnostic history when opened. Every run must join a task the board actor may read. */
 export function attentionRunHistoryQuery(db: Db, companyId: string, readCondition: SQL, before?: { at: string; id: string }) {
+  const resolvedRunIssue = sql`lateral (
+    select ${taskIdUuid} as "resolved_issue_id"
+    offset 0
+  ) as "resolved_run_issue"`;
   const matchedIssue = sql`lateral (
     select
       ${issues.id} as "task_id",
@@ -194,7 +198,7 @@ export function attentionRunHistoryQuery(db: Db, companyId: string, readConditio
       ${issues.status} as "task_status"
     from ${issues}
     where ${issues.companyId} = ${companyId}
-      and ${issues.id} = ${taskIdUuid}
+      and ${issues.id} = "resolved_run_issue"."resolved_issue_id"
       and ${attentionIssueCondition()}
       and ${readCondition}
     limit 1
@@ -213,6 +217,7 @@ export function attentionRunHistoryQuery(db: Db, companyId: string, readConditio
       status: sql<string>`"matched_issue"."task_status"`.as("task_status"),
     })
       .from(heartbeatRuns)
+      .innerJoin(resolvedRunIssue, sql`true`)
       .innerJoin(matchedIssue, sql`true`)
       .where(and(
         eq(heartbeatRuns.companyId, companyId),

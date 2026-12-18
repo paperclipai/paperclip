@@ -556,19 +556,21 @@ describe.skipIf(!support.supported)("R28 attention presentation, recovery lane, 
 
     const incompressibleBlob = Array.from({ length: 16_000 }, (_, i) => ((i * 2654435761) >>> 0).toString(16).padStart(8, "0")).join("");
     const baseTime = new Date("2025-02-10T00:00:00.000Z").getTime();
+    const historyRuns = Array.from({ length: 120 }, (_, idx) => ({
+      id: randomUUID(),
+      companyId,
+      agentId,
+      nativeIssueId: issueId,
+      status: idx % 5 === 0 ? "cancelled" : "failed",
+      errorCode: idx % 5 === 0 ? "provider_limit_wait" : "adapter_failed",
+      contextSnapshot: idx >= 115 ? { blob: incompressibleBlob } : {},
+      createdAt: new Date(baseTime + idx * 1_000),
+      updatedAt: new Date(baseTime + idx * 1_000),
+    }));
+    const toastedRunIds = historyRuns.slice(115).map((r) => r.id);
     await db.transaction(async (tx) => {
       await tx.insert(heartbeatRuns).values([
-        ...Array.from({ length: 120 }, (_, idx) => ({
-          id: randomUUID(),
-          companyId,
-          agentId,
-          nativeIssueId: issueId,
-          status: idx % 5 === 0 ? "running" : "failed",
-          errorCode: idx % 5 === 0 ? "provider_limit_wait" : "adapter_failed",
-          contextSnapshot: idx < 5 ? { blob: incompressibleBlob } : {},
-          createdAt: new Date(baseTime + idx * 1_000),
-          updatedAt: new Date(baseTime + idx * 1_000),
-        })),
+        ...historyRuns,
         ...Array.from({ length: 400 }, (_, idx) => ({
           id: randomUUID(),
           companyId,
@@ -623,6 +625,8 @@ describe.skipIf(!support.supported)("R28 attention presentation, recovery lane, 
     });
     const toastAfter = await readToastBlocks();
     expect(rows.length).toBe(100);
+    const returnedIds = new Set(rows.map((r) => r.runId));
+    for (const id of toastedRunIds) expect(returnedIds.has(id)).toBe(true);
     expect(toastAfter - toastBefore).toBe(0);
   });
 
