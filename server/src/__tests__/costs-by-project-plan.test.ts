@@ -402,11 +402,18 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
       expect(
         rplDescendants.some((n) => n["Node Type"] === "Result" && typeof n["One-Time Filter"] === "string"),
       ).toBe(true);
-      expect(rplDescendants.some((n) => n["Relation Name"] === "activity_log")).toBe(true);
-      expect(rplDescendants.some((n) => n["Relation Name"] === "issues")).toBe(true);
       expect(
-        rplDescendants.some((n) => n["Node Type"] === "Seq Scan" && n["Relation Name"] === "issues"),
-      ).toBe(false);
+        rplDescendants.some(
+          (n) =>
+            n["Node Type"] === "Memoize" ||
+            n["Node Type"] === "Hash Join" ||
+            n["Node Type"] === "Merge Join",
+        ),
+      ).toBe(true);
+      const issueNodes = rplDescendants.filter((n) => n["Relation Name"] === "issues");
+      expect(issueNodes.length).toBeGreaterThan(0);
+      const issueLoops = issueNodes.reduce((sum, n) => sum + Number(n["Actual Loops"] ?? 0), 0);
+      expect(issueLoops).toBeLessThanOrEqual(10);
     } finally {
       await planDb.$client.end();
     }
@@ -490,8 +497,10 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
         nodes.some((n) => n["Node Type"] === "Result" && typeof n["One-Time Filter"] === "string"),
       ).toBe(true);
       const activityNodes = nodes.filter((n) => n["Relation Name"] === "activity_log");
+      expect(activityNodes.length).toBeGreaterThan(0);
       expect(activityNodes.every((n) => Number(n["Actual Loops"] ?? 0) === 0)).toBe(true);
       const issueNodes = nodes.filter((n) => n["Relation Name"] === "issues");
+      expect(issueNodes.length).toBeGreaterThan(0);
       expect(issueNodes.every((n) => Number(n["Actual Loops"] ?? 0) === 0)).toBe(true);
     } finally {
       await planDb.$client.end();

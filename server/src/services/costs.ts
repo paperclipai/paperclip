@@ -869,24 +869,32 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           WHERE we.project_id IS NULL
             AND we.legacy_run_id IS NOT NULL
         ),
-        run_project_links AS (
+        run_issue_links AS MATERIALIZED (
           SELECT
             lr.legacy_run_id AS run_id,
-            min(iss.project_id::text)::uuid AS linked_project_id
+            CASE
+              WHEN al.entity_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+              THEN al.entity_id::uuid
+            END AS issue_id
           FROM legacy_run_ids AS lr
           INNER JOIN ${activityLog} AS al
             ON al.company_id = ${companyId}
             AND al.entity_type = 'issue'
             AND al.run_id = lr.legacy_run_id
+          WHERE EXISTS (SELECT 1 FROM legacy_run_ids)
+        ),
+        run_project_links AS (
+          SELECT
+            ril.run_id,
+            min(iss.project_id::text)::uuid AS linked_project_id
+          FROM run_issue_links AS ril
           INNER JOIN ${issues} AS iss
-            ON iss.id = CASE
-                WHEN al.entity_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-                THEN al.entity_id::uuid
-              END
+            ON iss.id = ril.issue_id
             AND iss.company_id = ${companyId}
             AND iss.project_id IS NOT NULL
-          WHERE EXISTS (SELECT 1 FROM legacy_run_ids)
-          GROUP BY lr.legacy_run_id
+          WHERE ril.issue_id IS NOT NULL
+            AND EXISTS (SELECT 1 FROM legacy_run_ids)
+          GROUP BY ril.run_id
           HAVING count(distinct iss.project_id) = 1
         ),
         project_rollup AS (
