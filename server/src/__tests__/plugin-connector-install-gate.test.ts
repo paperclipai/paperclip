@@ -237,8 +237,9 @@ const support = await getEmbeddedPostgresTestSupport();
     const f = await liveFixture();
     const connectionId = await f.connect({ galleryKey: SHARED, connectionMethodKey: "none" }, [f.agentA.id]);
     const [tool] = await f.gatewayTools(f.agentA.id);
+    const parameters = path === "approval" ? {} : { query: "q".repeat(600) };
     const call = {
-      sessionToken: f.binding.sessionToken, tool: tool!.name, parameters: {}, idempotencyKey: randomUUID(),
+      sessionToken: f.binding.sessionToken, tool: tool!.name, parameters, idempotencyKey: randomUUID(),
       runTarget: { ...f.binding, catalogEntryId: tool!.catalogEntryId! },
     };
     const companyId = f.company.id;
@@ -253,16 +254,16 @@ const support = await getEmbeddedPostgresTestSupport();
     } else {
       await f.gateway.executeTool(call);
       await expect(f.gateway.executeTool(call)).resolves.toMatchObject({ status: "replayed" });
-      await expect(f.gateway.executeTool({ ...call, parameters: { query: "different" } }))
+      await expect(f.gateway.executeTool({ ...call, parameters: { query: parameters.query + "!" } }))
         .rejects.toMatchObject({ reasonCode: "run_tool_idempotency_conflict" });
     }
     await db.insert(toolPolicies).values({
-      companyId, name: "Block missing query", priority: 0, policyType: "block", selectors: { connectionId },
-      conditions: { arguments: { fieldAbsent: ["query"] } },
+      companyId, name: "Block the reviewed arguments", priority: 0, policyType: "block", selectors: { connectionId },
+      conditions: path === "approval" ? { arguments: { fieldAbsent: ["query"] } } : {},
     });
     const before = executeCalls();
     await expect(f.gateway.executeTool({
-      ...call, approvedActionRequestId, parameters: approvedActionRequestId ? { query: "not reviewed" } : {},
+      ...call, approvedActionRequestId, parameters: approvedActionRequestId ? { query: "not reviewed" } : parameters,
     })).rejects.toMatchObject({ reasonCode: "deny_policy_block" });
     expect(executeCalls()).toBe(before);
   });

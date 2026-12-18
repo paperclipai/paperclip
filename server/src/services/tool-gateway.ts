@@ -14912,6 +14912,12 @@ export function createToolGatewayService(
         });
         const decided = decidedContextFor(decisionInput);
         let accessDecision = await policyService.decide(decisionInput, { captureContext: decided.captureContext });
+        if (input.runTarget && input.idempotencyKey && !decisionInput.request.sideEffecting) {
+          accessDecision.policyExplanation = {
+            ...accessDecision.policyExplanation,
+            runReadRequestHash: toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret),
+          };
+        }
         if (session.createdByUserId) {
           accessDecision = { ...accessDecision, policyExplanation: { ...accessDecision.policyExplanation, sessionOpenedByUserId: session.createdByUserId } };
         }
@@ -14945,12 +14951,11 @@ export function createToolGatewayService(
             throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
           }
           const prior = recorded.invocation;
-          const hash = decisionInput.request.sideEffecting
-            ? toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret)
-            : effectiveArgumentsSummary.sha256;
+          const priorHash = decisionInput.request.sideEffecting ? prior.argumentsHash : prior.policyExplanation?.runReadRequestHash;
+          const hash = toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret);
           if (prior.agentId !== session.agentId || prior.runId !== session.runId || prior.issueId !== session.issueId ||
               prior.connectionId !== tool.connectionId || prior.catalogEntryId !== tool.catalogEntryId ||
-              prior.toolName !== tool.name || prior.argumentsHash !== hash) {
+              prior.toolName !== tool.name || priorHash !== hash) {
             throw new ToolGatewayHttpError(409, "Idempotency key belongs to another request", "run_tool_idempotency_conflict");
           }
         }
