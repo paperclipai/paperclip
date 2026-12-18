@@ -309,6 +309,22 @@ const support = await getEmbeddedPostgresTestSupport();
           .from(providerAdmissionLanes)
           .where(eq(providerAdmissionLanes.id, lane.id)),
       ).toEqual([{ nextAdmissibleAt: null }]);
+
+      const futurePacingAt = new Date(now.getTime() + 3_600_000);
+      await db
+        .update(providerAdmissionLanes)
+        .set({ nextAdmissibleAt: futurePacingAt })
+        .where(eq(providerAdmissionLanes.id, lane.id));
+      const secondAutomationRun = await createRun(companyId, agentId);
+      expect(
+        await providerAdmissionService(db).admitRun(secondAutomationRun, now),
+      ).toMatchObject({ outcome: "deferred", reason: "provider_window_missing" });
+      expect(
+        await db
+          .select({ nextAdmissibleAt: providerAdmissionLanes.nextAdmissibleAt })
+          .from(providerAdmissionLanes)
+          .where(eq(providerAdmissionLanes.id, lane.id)),
+      ).toEqual([{ nextAdmissibleAt: futurePacingAt }]);
     });
 
     /** covers: AC-7 (spec: SOL-23440 design-note §1/§5) */

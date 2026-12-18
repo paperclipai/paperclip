@@ -115,7 +115,10 @@ export function providerAdmissionService(db: Db) {
     lane: typeof providerAdmissionLanes.$inferSelect,
     now: Date,
   ) {
-    if (!lane.nextAdmissibleAt) return;
+    if (
+      !lane.nextAdmissibleAt ||
+      lane.nextAdmissibleAt.getTime() > now.getTime()
+    ) return;
     await tx
       .update(providerAdmissionLanes)
       .set({ nextAdmissibleAt: null, updatedAt: now })
