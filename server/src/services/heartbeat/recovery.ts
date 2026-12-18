@@ -1916,7 +1916,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           backoffMs > 0 ? or(lte(environmentLeases.updatedAt, cutoff), recoveredCleanupFirstAttemptSql()) : undefined,
         ),
       )
-      .orderBy(asc(environmentLeases.updatedAt))
+      .orderBy(asc(pendingCleanupAttemptsSql()), asc(environmentLeases.updatedAt))
       .limit(opts?.environmentRetry ? ENVIRONMENT_CLEANUP_RETRY_LIMIT : PENDING_CLEANUP_SWEEP_PAGE_SIZE);
 
     let destroyed = 0;
