@@ -1814,4 +1814,29 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     expect(executedSql.some((q) => q.includes('"connection_grant_delegations"'))).toBe(false);
   });
 
+  it("bounds connections_search with a deadline and rejects with 504 connections_search_timeout", async () => {
+    const service = connectionIntentService(db);
+    let releaseQuery!: () => void;
+    const stall = new Promise<never[]>((resolve) => { releaseQuery = () => resolve([]); });
+    const selectSpy = vi.spyOn(db, "select").mockImplementationOnce((() => ({
+      from: () => ({ where: () => stall }),
+    })) as unknown as typeof db.select);
+    try {
+      await expect(service.search(claims, "github", { timeoutMs: 25 })).rejects.toMatchObject({
+        status: 504,
+        details: { code: "connections_search_timeout" },
+      });
+    } finally {
+      selectSpy.mockRestore();
+      releaseQuery();
+    }
+  });
+
+  it("aborts connections_search immediately when the caller signal is already aborted", async () => {
+    const service = connectionIntentService(db);
+    const controller = new AbortController();
+    controller.abort(new Error("caller_aborted"));
+    await expect(service.search(claims, "github", { signal: controller.signal })).rejects.toThrow("caller_aborted");
+  });
+
 });

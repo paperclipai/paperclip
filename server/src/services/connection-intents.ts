@@ -114,6 +114,16 @@ type DiscoveryCatalogEntry = Pick<typeof toolCatalogEntries.$inferSelect, "toolN
 type PendingManagement = Map<ConnectionSearchResultItem, () => Promise<ConnectionSearchResultItem["methods"]>>;
 /** Returned search results whose management capability is resolved at once. */
 const SEARCH_MANAGEMENT_CONCURRENCY = 4;
+/** Hard ceiling for a single `connections_search` call (below the 300s MCP client timeout). */
+export const CONNECTIONS_SEARCH_TIMEOUT_MS = 120_000;
+
+function connectionsSearchTimeoutError(timeoutMs: number) {
+  return new HttpError(
+    504,
+    `Connection search did not finish within ${Math.max(1, Math.ceil(timeoutMs / 1000))} seconds; retry with a more specific query.`,
+    { code: "connections_search_timeout" },
+  );
+}
 
 function grantMatchesAudience(grant: DiscoveryGrant, userId: string, agentId: string) {
   return grant.kind === "organization" || (grant.kind === "user" && grant.subjectUserId === userId)
@@ -601,35 +611,75 @@ export function connectionIntentService(db: Db) {
     };
   }
 
-  async function search(claims: ConnectionRunClaims, query: string, options: { retryProviderChoice?: boolean } = {}): Promise<ConnectionsSearchResult> {
-    const pendingManagement: PendingManagement = new Map();
-    const result = await searchResults(claims, query, options, pendingManagement);
-    // Attach management only to returned results, a few at a time. The
-    // resolvers are keyed by the result objects searchResults returns; a
-    // failure stops the other workers before they take another result.
-    const pending = result.results.flatMap(item => {
-      const resolve = pendingManagement.get(item);
-      return resolve ? [{ item, resolve }] : [];
-    });
-    let next = 0;
-    let failed = false;
-    await Promise.all(Array.from({ length: Math.min(SEARCH_MANAGEMENT_CONCURRENCY, pending.length) }, async () => {
-      while (!failed && next < pending.length) {
-        const entry = pending[next++]!;
-        try {
-          entry.item.methods = await entry.resolve();
-        } catch (error) {
-          failed = true;
-          throw error;
-        }
+  async function search(
+    claims: ConnectionRunClaims,
+    query: string,
+    options: { retryProviderChoice?: boolean; timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<ConnectionsSearchResult> {
+    const timeoutMs = options.timeoutMs ?? CONNECTIONS_SEARCH_TIMEOUT_MS;
+    const controller = new AbortController();
+    const onCallerAbort = () => controller.abort(options.signal?.reason);
+    if (options.signal) {
+      if (options.signal.aborted) controller.abort(options.signal.reason);
+      else options.signal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+    const timer = timeoutMs > 0 && Number.isFinite(timeoutMs)
+      ? setTimeout(() => controller.abort(connectionsSearchTimeoutError(timeoutMs)), timeoutMs)
+      : null;
+    const { signal } = controller;
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<never>((_resolve, reject) => {
+      const fail = () => reject(signal.reason ?? connectionsSearchTimeoutError(timeoutMs));
+      if (signal.aborted) fail();
+      else {
+        onAbort = fail;
+        signal.addEventListener("abort", fail, { once: true });
       }
-    }));
-    return result;
+    });
+    const runSearch = (async () => {
+      signal.throwIfAborted();
+      const pendingManagement: PendingManagement = new Map();
+      const result = await searchResults(claims, query, options, pendingManagement, signal);
+      signal.throwIfAborted();
+      // Attach management only to returned results, a few at a time. The
+      // resolvers are keyed by the result objects searchResults returns; a
+      // failure stops the other workers before they take another result.
+      const pending = result.results.flatMap(item => {
+        const resolve = pendingManagement.get(item);
+        return resolve ? [{ item, resolve }] : [];
+      });
+      let next = 0;
+      let failed = false;
+      await Promise.all(Array.from({ length: Math.min(SEARCH_MANAGEMENT_CONCURRENCY, pending.length) }, async () => {
+        while (!failed && !signal.aborted && next < pending.length) {
+          const entry = pending[next++]!;
+          try {
+            entry.item.methods = await entry.resolve();
+          } catch (error) {
+            failed = true;
+            throw error;
+          }
+        }
+      }));
+      signal.throwIfAborted();
+      return result;
+    })();
+    // Prevent unhandled rejection if the timeout/abort wins the race while DB work is still unwinding.
+    runSearch.catch(() => undefined);
+    try {
+      return await Promise.race([runSearch, aborted]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+      if (options.signal) options.signal.removeEventListener("abort", onCallerAbort);
+    }
   }
 
   async function searchResults(claims: ConnectionRunClaims, query: string, options: { retryProviderChoice?: boolean },
-    pendingManagement: PendingManagement): Promise<ConnectionsSearchResult> {
+    pendingManagement: PendingManagement, signal?: AbortSignal): Promise<ConnectionsSearchResult> {
+    signal?.throwIfAborted();
     const { run, agent, issue } = await loadRunContext(claims);
+    signal?.throwIfAborted();
     const settings = await instanceSettingsService(db).getExperimental();
     const [company] = await db.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, run.companyId));
     if (!company) throw notFound("Company was not found");
@@ -692,7 +742,7 @@ export function connectionIntentService(db: Db) {
       let summary = toolAccessSummaries.get(connectionId);
       if (!summary) {
         summary = import("./tool-gateway.js").then(({ createToolGatewayService }) => createToolGatewayService(db).summarizeConnectionAccessForAgent({
-          companyId: run.companyId, connectionId, agentId: agent.id, heartbeatRunId: run.id, issueId: issue?.id,
+          companyId: run.companyId, connectionId, agentId: agent.id, heartbeatRunId: run.id, issueId: issue?.id, signal,
         }));
         toolAccessSummaries.set(connectionId, summary);
       }
@@ -713,6 +763,7 @@ export function connectionIntentService(db: Db) {
     }
 
     for (const [service, { definition, methods: availableMethods, aiOnly, matching }] of serviceConnections) {
+      signal?.throwIfAborted();
       const custom = service.startsWith("connection:");
       const connection = custom ? matching[0] : undefined;
       if (custom && !connection) continue;
@@ -804,6 +855,7 @@ export function connectionIntentService(db: Db) {
     // native service remains the fallback.
     const yieldedRoutes: typeof candidates = [];
     for (const service of yieldingServices) {
+      signal?.throwIfAborted();
       const candidate = candidates.find(({ item }) => item.service === service);
       const routes = candidate ? await aggregatorAlternatives(service, candidate.item.name, findAggregatorService(service)) : [];
       if (!routes.length) continue;
