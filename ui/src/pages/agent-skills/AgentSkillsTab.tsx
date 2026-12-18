@@ -127,11 +127,12 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   const { data: companySkills } = companySkillsQuery;
   const companySkillsView = useQueryView(companySkillsQuery);
 
-  const isLoading =
+  const isLoading = Boolean(companyId) && (
     skillSnapshotView.kind === "loading"
     || skillSnapshotView.kind === "reconnecting"
     || companySkillsView.kind === "loading"
-    || companySkillsView.kind === "reconnecting";
+    || companySkillsView.kind === "reconnecting"
+  );
 
   usePageContentReady(
     resolveSkillsTabPageContentReady({

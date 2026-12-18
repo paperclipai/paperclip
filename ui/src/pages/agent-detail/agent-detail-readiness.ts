@@ -1,3 +1,5 @@
+import type { QueryViewKind } from "../../components/QueryView";
+
 export function resolveInitialInstructionEntryFile(
   adapterConfig: Record<string, unknown> | null | undefined,
 ): string {
@@ -84,8 +86,8 @@ export function resolvePromptsTabPageContentReady(input: {
 
 export function resolveSkillsTabPageContentReady(input: {
   hasCompanyId: boolean;
-  snapshotViewKind: string;
-  companySkillsViewKind: string;
+  snapshotViewKind: QueryViewKind;
+  companySkillsViewKind: QueryViewKind;
 }): boolean {
   if (!input.hasCompanyId) return true;
   const snapshotSettled =

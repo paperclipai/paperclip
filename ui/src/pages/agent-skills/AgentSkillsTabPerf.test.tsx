@@ -348,6 +348,29 @@ describe("AgentSkillsTab readiness and perf", () => {
     expect(container.textContent).toContain("Retry");
   });
 
+  it("does not stay stuck on loading skeleton when companyId is undefined", async () => {
+    mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableBetaSkills: false });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <AgentSkillsTab agent={makeAgent()} companyId={undefined} />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(readPageContentGates().pendingContentCount).toBe(0);
+    expect(container.textContent).toContain("No skills in the organization library");
+    expect(mockAgentsApi.skills).not.toHaveBeenCalled();
+  });
+
   it("renders lazy-decoded img tags in SkillCardIcon", async () => {
     await act(async () => {
       root.render(
