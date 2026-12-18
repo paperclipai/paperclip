@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { constants, createReadStream, createWriteStream, promises as fs } from "node:fs";
+import { constants, createReadStream, createWriteStream, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -8,6 +8,7 @@ import { extract, pack } from "tar-stream";
 import type { CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
 import { REPOSITORY_CONTENT_DIR } from "./skill-repository-package.js";
 import { assertSkillSnapshotPath, skillFileBytes, skillSnapshotHash, MAX_SKILL_SNAPSHOT_BYTES, MAX_SKILL_SNAPSHOT_FILES } from "./skill-snapshot.js";
+import { recordFileManifestVerification } from "./file-manifest-cache.js";
 
 export const MAX_SKILL_PACKAGE_BYTES = MAX_SKILL_SNAPSHOT_BYTES;
 export const MAX_SKILL_PACKAGE_FILES = MAX_SKILL_SNAPSHOT_FILES;
@@ -118,38 +119,133 @@ export async function writeSkillPackageArchive(filename: string, files: CompanyS
   }
 }
 
+const EXTRACT_WRITE_CONCURRENCY = 24;
+const EXTRACT_BUFFERED_ENTRY_MAX_BYTES = 4 * 1024 * 1024;
+const EXTRACT_BUFFERED_INFLIGHT_MAX_BYTES = 16 * 1024 * 1024;
+
 export async function extractSkillPackageArchive(filename: string | Buffer, directory: string, manifest: SkillPackageManifest, signal?: AbortSignal) {
   const archive = extract();
   const expected = new Map(manifest.files.map(file => [`files/${file.path}`, file]));
   const expanded = boundedHashStream(MAX_SKILL_PACKAGE_BYTES + MAX_SKILL_PACKAGE_FILES * 8192);
   const reading = pipeline(typeof filename === "string" ? createReadStream(filename) : Readable.from([filename]), createGunzip(), expanded.stream, archive, { signal });
   void reading.catch(() => {});
+  const umask = process.umask();
+  const rootDir = path.resolve(directory);
+  const dirPromises = new Map<string, Promise<void>>();
+  const ensureDir = (dir: string): Promise<void> => {
+    const resolved = path.resolve(dir);
+    if (resolved === rootDir) return Promise.resolve();
+    let existing = dirPromises.get(resolved);
+    if (!existing) {
+      existing = fs.mkdir(resolved, { recursive: true, mode: 0o700 }).then(() => undefined);
+      dirPromises.set(resolved, existing);
+    }
+    return existing;
+  };
+  const pendingWrites = new Set<Promise<void>>();
+  let inFlightBytes = 0;
+  let hasWriteError = false;
+  let firstWriteError: unknown;
+  const waiters: Array<() => void> = [];
+  const notifyWaiters = () => {
+    while (waiters.length) waiters.shift()!();
+  };
+  const waitForWriteCapacity = async (entryBytes: number) => {
+    while (pendingWrites.size >= EXTRACT_WRITE_CONCURRENCY
+      || (pendingWrites.size > 0 && inFlightBytes + entryBytes > EXTRACT_BUFFERED_INFLIGHT_MAX_BYTES)) {
+      if (hasWriteError) throw firstWriteError;
+      signal?.throwIfAborted();
+      await new Promise<void>((resolve, reject) => {
+        const wake = () => {
+          signal?.removeEventListener("abort", aborted);
+          resolve();
+        };
+        const aborted = () => {
+          const index = waiters.indexOf(wake);
+          if (index >= 0) waiters.splice(index, 1);
+          reject(signal!.reason);
+        };
+        waiters.push(wake);
+        signal?.addEventListener("abort", aborted, { once: true });
+      });
+    }
+    if (hasWriteError) throw firstWriteError;
+    signal?.throwIfAborted();
+  };
   try {
     for await (const entry of archive) {
+      if (hasWriteError) throw firstWriteError;
       signal?.throwIfAborted();
       const file = expected.get(entry.header.name);
       if (!file || entry.header.type !== "file" || entry.header.size !== file.size
         || entry.header.mode !== (file.executable ? 0o555 : 0o444)) throw new Error("Unexpected skill package archive entry");
       expected.delete(entry.header.name);
       const target = path.join(directory, file.path);
-      await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-      const digest = boundedHashStream(file.size);
       const mode = file.executable ? 0o555 : 0o444;
-      const output = await fs.open(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, mode);
-      // Direct publication has no later copy step to restore umask-filtered bits.
-      if (mode & process.umask()) {
-        try { await output.chmod(mode); }
-        catch (error) { await output.close(); throw error; }
+      if (file.size <= EXTRACT_BUFFERED_ENTRY_MAX_BYTES) {
+        const chunks: Buffer[] = [];
+        let bytes = 0;
+        for await (const chunk of entry) {
+          signal?.throwIfAborted();
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          bytes += buf.length;
+          if (bytes > file.size) throw new Error("Skill package stream exceeds its byte bound");
+          chunks.push(buf);
+        }
+        const buffer = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, bytes);
+        if (buffer.length !== file.size || packageSha256(buffer) !== file.sha256) throw new Error("Skill package file checksum mismatch");
+        await waitForWriteCapacity(buffer.length);
+        inFlightBytes += buffer.length;
+        const writeTask = (async () => {
+          await ensureDir(path.dirname(target));
+          signal?.throwIfAborted();
+          const output = await fs.open(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, mode);
+          let stat: BigIntStats;
+          try {
+            // Direct publication has no later copy step to restore umask-filtered bits.
+            if (mode & umask) await output.chmod(mode);
+            if (buffer.length > 0) await output.writeFile(buffer, { signal });
+            stat = await output.stat({ bigint: true });
+          } finally {
+            await output.close();
+          }
+          recordFileManifestVerification(target, stat, file.sha256);
+        })().catch(error => {
+          if (!hasWriteError) {
+            hasWriteError = true;
+            firstWriteError = error;
+          }
+        }).finally(() => {
+          pendingWrites.delete(writeTask);
+          inFlightBytes -= buffer.length;
+          notifyWaiters();
+        });
+        pendingWrites.add(writeTask);
+      } else {
+        await ensureDir(path.dirname(target));
+        const digest = boundedHashStream(file.size);
+        const output = await fs.open(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, mode);
+        let stat: BigIntStats;
+        try {
+          if (mode & umask) await output.chmod(mode);
+          await pipeline(entry, digest.stream, output.createWriteStream({ autoClose: false }), { signal });
+          const actual = digest.result();
+          if (actual.bytes !== file.size || actual.sha256 !== file.sha256) throw new Error("Skill package file checksum mismatch");
+          stat = await output.stat({ bigint: true });
+        } finally {
+          await output.close();
+        }
+        recordFileManifestVerification(target, stat, file.sha256);
       }
-      await pipeline(entry, digest.stream, output.createWriteStream(), { signal });
-      const actual = digest.result();
-      if (actual.bytes !== file.size || actual.sha256 !== file.sha256) throw new Error("Skill package file checksum mismatch");
     }
     await reading;
+    await Promise.all([...pendingWrites]);
+    if (hasWriteError) throw firstWriteError;
     if (expected.size) throw new Error("Skill package archive is incomplete");
   } catch (error) {
     archive.destroy(error as Error);
     await reading.catch(() => {});
+    await Promise.allSettled([...pendingWrites]);
     throw error;
   }
 }

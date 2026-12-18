@@ -36,6 +36,8 @@ function originalFiles(version: StoredSkillVersion, manifest: SkillPackageManife
     return { ...file, ...mapping, encoding: mapping.encoding ?? file.encoding };
   });
 }
+const POPULATE_CONCURRENCY = 24;
+
 export function skillPackageRuntime(db: Db) {
   const store = skillPackageStore(db);
   function readOriginalFile(version: StoredSkillVersion, sourcePath: string, maxBytes?: number, projected?: ProjectedFile) {
@@ -120,13 +122,26 @@ export function skillPackageRuntime(db: Db) {
     });
     async function populate(staging: string) {
       async function write(root?: string) {
+        const parentDirs = new Set<string>();
         for (const file of files) {
-          const target = path.join(staging, file.path);
-          await fs.mkdir(path.dirname(target), { recursive: true });
-          if (file.generated) await fs.writeFile(target, file.generated);
-          else await fs.copyFile(path.join(root!, file.sourcePath!), target);
-          await fs.chmod(target, file.executable ? 0o555 : 0o444);
+          const dir = path.dirname(path.join(staging, file.path));
+          if (dir !== staging) parentDirs.add(dir);
         }
+        await Promise.all([...parentDirs].map(dir => fs.mkdir(dir, { recursive: true })));
+        let nextIndex = 0;
+        const workerCount = Math.min(POPULATE_CONCURRENCY, files.length);
+        await Promise.all(Array.from({ length: workerCount }, async () => {
+          while (true) {
+            const index = nextIndex++;
+            if (index >= files.length) return;
+            const file = files[index]!;
+            const target = path.join(staging, file.path);
+            const mode = file.executable ? 0o555 : 0o444;
+            if (file.generated) await fs.writeFile(target, file.generated, { mode });
+            else await fs.copyFile(path.join(root!, file.sourcePath!), target);
+            await fs.chmod(target, mode);
+          }
+        }));
       }
       if (!packageId || files.every(file => file.generated)) return write();
       if (direct) return extractSkillPackageArchive(direct.archive, staging, direct.manifest);
