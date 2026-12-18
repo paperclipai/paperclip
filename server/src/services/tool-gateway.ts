@@ -6813,6 +6813,40 @@ export function createToolGatewayService(
     }
   }
 
+  async function listNamedGatewayToolsWithActions(input: {
+    gatewayId?: string | null;
+    gatewayPublicId?: string | null;
+    bearerToken: string;
+    callerHeaders?: Record<string, string | string[] | undefined>;
+    signal?: AbortSignal;
+  }): Promise<{ tools: ToolGatewayDescriptor[]; allowedActions: ToolMcpGatewayTokenAction[] | null }> {
+    input.signal?.throwIfAborted();
+    const session = await namedGatewaySessionFromBearer({
+      gatewayId: input.gatewayId ?? null,
+      gatewayPublicId: input.gatewayPublicId ?? null,
+      bearerToken: input.bearerToken,
+      protocolMethod: "tools/list",
+      callerHeaders: input.callerHeaders,
+    });
+    await assertGatewayTokenAction(session, "tools/list");
+    const tools = await listToolsForContext(session, input.signal);
+    await writeAudit({
+      session,
+      companyId: session.companyId,
+      agentId: session.agentId,
+      runId: session.runId,
+      issueId: session.issueId,
+      action: "tool_gateway.discovery",
+      details: {
+        decision: "allow",
+        reasonCode: "named_gateway_discovery_filtered",
+        visibleToolCount: tools.length,
+        visibleToolsHash: createHash("sha256").update(JSON.stringify(tools.map((tool) => tool.name).sort())).digest("hex"),
+      },
+    });
+    return { tools, allowedActions: session.gatewayTokenAllowedActions ?? null };
+  }
+
   async function namedGatewayContextProtocol(input: {
     gatewayId?: string | null;
     gatewayPublicId?: string | null;
@@ -12160,31 +12194,21 @@ export function createToolGatewayService(
       callerHeaders?: Record<string, string | string[] | undefined>;
       signal?: AbortSignal;
     }): Promise<ToolGatewayDescriptor[]> {
-      input.signal?.throwIfAborted();
-      const session = await namedGatewaySessionFromBearer({
-        gatewayId: input.gatewayId ?? null,
-        gatewayPublicId: input.gatewayPublicId ?? null,
-        bearerToken: input.bearerToken,
-        protocolMethod: "tools/list",
-        callerHeaders: input.callerHeaders,
-      });
-      await assertGatewayTokenAction(session, "tools/list");
-      const tools = await listToolsForContext(session, input.signal);
-      await writeAudit({
-        session,
-        companyId: session.companyId,
-        agentId: session.agentId,
-        runId: session.runId,
-        issueId: session.issueId,
-        action: "tool_gateway.discovery",
-        details: {
-          decision: "allow",
-          reasonCode: "named_gateway_discovery_filtered",
-          visibleToolCount: tools.length,
-          visibleToolsHash: createHash("sha256").update(JSON.stringify(tools.map((tool) => tool.name).sort())).digest("hex"),
-        },
-      });
-      return tools;
+      return (await listNamedGatewayToolsWithActions(input)).tools;
+    },
+
+    /**
+     * Same listing, plus the MCP actions the bearer token allows, so the
+     * protocol route only advertises context tools the token may call.
+     */
+    listNamedGatewayToolsWithActions(input: {
+      gatewayId?: string | null;
+      gatewayPublicId?: string | null;
+      bearerToken: string;
+      callerHeaders?: Record<string, string | string[] | undefined>;
+      signal?: AbortSignal;
+    }) {
+      return listNamedGatewayToolsWithActions(input);
     },
 
     async executeContextForNamedGateway(input: {
