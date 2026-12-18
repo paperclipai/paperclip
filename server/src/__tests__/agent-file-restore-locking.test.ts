@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
-import { agentFileRoots, agents, authUsers, closeFileStorageDb, companies, companyMemberships, createDb, principalPermissionGrants } from "@paperclipai/db";
+import { agentFileRoots, agents, authUsers, closeFileStorageDb, companies, companyMemberships, createDb, fileStorageDb, principalPermissionGrants } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentFileStore, fileHash } from "../services/agent-file-store.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
@@ -30,8 +30,6 @@ vi.mock("../storage/index.js", () => ({ getStorageService: () => ({
   async getObject(_companyId: string, objectKey: string) {
     const body = objects.bytes.get(objectKey);
     if (!body) throw new Error("fixture object missing");
-    // Pause gated downloads before probing the row lock so concurrent joiners
-    // finish their brief Attempt 0 check and join singleflight before probes run.
     const gate = objects.gate;
     if (gate) {
       if (!gate.holdAll) objects.gate = null;
@@ -380,11 +378,24 @@ describe("agent file restore locking", () => {
 
     const first = agentInstructionRevisionService(db).readCommittedForRuntime(target());
     await reachedPromise;
+    let secondAttemptSettled!: () => void;
+    const secondJoined = new Promise<void>((resolve) => { secondAttemptSettled = resolve; });
+    let captureSecondTx = true;
+    const storageDb = fileStorageDb(db);
+    const origTransaction = storageDb.transaction.bind(storageDb);
+    const txSpy = vi.spyOn(storageDb, "transaction").mockImplementation(((...args: Parameters<typeof storageDb.transaction>) => {
+      const pending = origTransaction(...args);
+      if (captureSecondTx) {
+        captureSecondTx = false;
+        void pending.catch(() => {}).finally(() => setImmediate(secondAttemptSettled));
+      }
+      return pending;
+    }) as typeof storageDb.transaction);
     const second = agentInstructionRevisionService(db).history({ ...target(), entryFile }, board());
     try {
-      // Give the second caller time to reach the singleflight join before releasing the gate.
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await secondJoined;
     } finally {
+      txSpy.mockRestore();
       objects.gate = null;
       open();
     }
