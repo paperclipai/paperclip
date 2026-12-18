@@ -4,7 +4,12 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_BACKUP_RETENTION } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import {
+  readPageContentGates,
+  resetPageContentGatesForTest,
+} from "@/lib/browser-tracing/page-content-gates";
 import { CompanySettings } from "./CompanySettings";
 
 const state = vi.hoisted(() => ({
@@ -13,7 +18,8 @@ const state = vi.hoisted(() => ({
   hasSelectedCompany: true,
   listMembers: vi.fn(),
   stopStatus: vi.fn(),
-  usePageContentReady: vi.fn(),
+  getGeneral: vi.fn(),
+  getHealth: vi.fn(),
 }));
 
 const mockCompany = vi.hoisted(() => ({
@@ -29,6 +35,22 @@ const mockCompany = vi.hoisted(() => ({
   aiBillingPolicy: "allow_paid" as const,
   interactionResolverGovernance: {},
 }));
+
+const sampleGeneral = {
+  censorUsernameInLogs: false,
+  feedbackDataSharingPreference: "prompt" as const,
+  backupRetention: DEFAULT_BACKUP_RETENTION,
+};
+
+const sampleHealth = {
+  status: "ok",
+  deploymentMode: "local_trusted" as const,
+  deploymentExposure: "private" as const,
+  authReady: true,
+  bootstrapStatus: "ready" as const,
+  bootstrapInviteActive: false,
+  hiddenSettings: [],
+};
 
 vi.mock("react-router-dom", () => ({
   useNavigate: () => vi.fn(),
@@ -54,6 +76,28 @@ vi.mock("../api/assets", () => ({
   assetsApi: {
     uploadCompanyLogo: vi.fn(),
   },
+}));
+
+vi.mock("@/api/instanceSettings", () => ({
+  instanceSettingsApi: {
+    getGeneral: () => state.getGeneral(),
+    updateGeneral: vi.fn(),
+  },
+}));
+
+vi.mock("@/api/health", () => ({
+  healthApi: {
+    get: () => state.getHealth(),
+  },
+}));
+
+vi.mock("@/hooks/useSignOut", () => ({
+  useSignOut: () => ({
+    mutate: vi.fn(),
+    reset: vi.fn(),
+    isPending: false,
+    error: null,
+  }),
 }));
 
 vi.mock("../context/CompanyContext", () => ({
@@ -85,17 +129,8 @@ vi.mock("../hooks/useCompanyLifecycleAccess", () => ({
   }),
 }));
 
-vi.mock("../hooks/usePageContentReady", () => ({
-  usePageContentReady: (ready: boolean, paintedAt?: number | null, options?: { enabled?: boolean }) =>
-    state.usePageContentReady(ready, paintedAt, options),
-}));
-
 vi.mock("../components/observability/AgentObservabilitySettings", () => ({
   AgentObservabilitySettingsSection: () => <div data-testid="observability-settings" />,
-}));
-
-vi.mock("./InstanceGeneralSettings", () => ({
-  InstanceGeneralSettings: () => <div data-testid="instance-general-settings" />,
 }));
 
 vi.mock("@/lib/router", () => ({
@@ -121,12 +156,14 @@ describe("CompanySettings page content readiness", () => {
 
   beforeEach(() => {
     onlineManager.setOnline(true);
+    resetPageContentGatesForTest();
     state.selectedCompanyId = "company-1";
     state.companiesLoading = false;
     state.hasSelectedCompany = true;
     state.listMembers.mockReset();
     state.stopStatus.mockReset();
-    state.usePageContentReady.mockReset();
+    state.getGeneral.mockReset().mockResolvedValue(sampleGeneral);
+    state.getHealth.mockReset().mockResolvedValue(sampleHealth);
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -136,14 +173,19 @@ describe("CompanySettings page content readiness", () => {
   afterEach(async () => {
     onlineManager.setOnline(true);
     await act(async () => root.unmount());
+    resetPageContentGatesForTest();
     container.remove();
     queryClient.clear();
   });
 
-  it("signals ready once members settle even while secondary stop-status query remains pending", async () => {
+  it("waits for both members and the real embedded InstanceGeneralSettings child before signaling ready, without waiting on stop-status", async () => {
     const membersRequest = deferred<{ members: []; access: { currentUserRole: string } }>();
+    const generalRequest = deferred<typeof sampleGeneral>();
+    const healthRequest = deferred<typeof sampleHealth>();
     const stopStatusRequest = deferred<unknown>();
     state.listMembers.mockReturnValue(membersRequest.promise);
+    state.getGeneral.mockReturnValue(generalRequest.promise);
+    state.getHealth.mockReturnValue(healthRequest.promise);
     state.stopStatus.mockReturnValue(stopStatusRequest.promise);
 
     await act(async () => {
@@ -156,8 +198,8 @@ describe("CompanySettings page content readiness", () => {
       );
     });
 
-    expect(state.usePageContentReady).toHaveBeenCalled();
-    expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
+    expect(readPageContentGates().contentCount).toBe(2);
+    expect(readPageContentGates().pendingContentCount).toBe(2);
 
     await act(async () => {
       membersRequest.resolve({ members: [], access: { currentUserRole: "owner" } });
@@ -165,7 +207,19 @@ describe("CompanySettings page content readiness", () => {
     });
 
     await vi.waitFor(() => {
-      expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
+      expect(readPageContentGates().pendingContentCount).toBe(1);
+    });
+    expect(container.textContent).toContain("Loading general settings...");
+
+    await act(async () => {
+      generalRequest.resolve(sampleGeneral);
+      healthRequest.resolve(sampleHealth);
+      await Promise.all([generalRequest.promise, healthRequest.promise]);
+    });
+
+    await vi.waitFor(() => {
+      expect(readPageContentGates().pendingContentCount).toBe(0);
+      expect(readPageContentGates().lastContentReadyAt).not.toBeNull();
     });
   });
 
@@ -184,7 +238,7 @@ describe("CompanySettings page content readiness", () => {
       );
     });
 
-    expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
+    expect(readPageContentGates().pendingContentCount).toBeGreaterThan(0);
   });
 
   it("signals ready when the members query settles in a non-transient error", async () => {
@@ -203,7 +257,7 @@ describe("CompanySettings page content readiness", () => {
 
     await vi.waitFor(() => {
       expect(container.querySelector('[data-query-view="error"]')).not.toBeNull();
-      expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
+      expect(readPageContentGates().pendingContentCount).toBe(0);
     });
   });
 
@@ -222,7 +276,7 @@ describe("CompanySettings page content readiness", () => {
       );
     });
 
-    expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
+    expect(readPageContentGates().pendingContentCount).toBe(1);
 
     state.companiesLoading = false;
     await act(async () => {
@@ -235,6 +289,8 @@ describe("CompanySettings page content readiness", () => {
       );
     });
 
-    expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
+    await vi.waitFor(() => {
+      expect(readPageContentGates().pendingContentCount).toBe(0);
+    });
   });
 });

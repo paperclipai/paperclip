@@ -38,7 +38,6 @@ export function ProfileSettings() {
   const sessionQuery = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
-    staleTime: 30_000,
   });
   const sessionView = useQueryView(sessionQuery);
   const isWaitingForSession =

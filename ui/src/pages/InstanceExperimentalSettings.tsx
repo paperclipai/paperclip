@@ -144,7 +144,6 @@ export function InstanceExperimentalSettings() {
   const experimentalQuery = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
-    staleTime: 30_000,
   });
   const experimentalView = useQueryView(experimentalQuery);
   const isWaitingForExperimental =

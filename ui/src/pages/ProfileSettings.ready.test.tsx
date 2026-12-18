@@ -4,6 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { applyRootShellQueryDefaults } from "@/lib/root-shell-query-defaults";
 import { ProfileSettings } from "./ProfileSettings";
 
 const state = vi.hoisted(() => ({
@@ -82,16 +83,20 @@ describe("ProfileSettings page content readiness", () => {
     document.body.appendChild(container);
     root = createRoot(container);
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    applyRootShellQueryDefaults(queryClient);
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     onlineManager.setOnline(true);
     await act(async () => root.unmount());
     container.remove();
     queryClient.clear();
   });
 
-  it("signals ready once session settles and reuses fresh cache across remounts", async () => {
+  it("signals ready once session settles and preserves production 2-minute cache default beyond 30s", async () => {
+    let now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
     const request = deferred<typeof sampleSession>();
     state.getSession.mockReturnValue(request.promise);
 
@@ -115,6 +120,7 @@ describe("ProfileSettings page content readiness", () => {
       expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
     });
 
+    now += 60_000;
     await act(async () => root.unmount());
     root = createRoot(container);
     await act(async () => {

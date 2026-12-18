@@ -5,6 +5,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_BACKUP_RETENTION } from "@paperclipai/shared";
+import { applyLiveEventFreeQueryDefaults } from "@/lib/live-reconcile";
+import { applyRootShellQueryDefaults } from "@/lib/root-shell-query-defaults";
 import { InstanceGeneralSettings } from "./InstanceGeneralSettings";
 
 const state = vi.hoisted(() => ({
@@ -88,16 +90,21 @@ describe("InstanceGeneralSettings page content readiness", () => {
     document.body.appendChild(container);
     root = createRoot(container);
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    applyLiveEventFreeQueryDefaults(queryClient);
+    applyRootShellQueryDefaults(queryClient);
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     onlineManager.setOnline(true);
     await act(async () => root.unmount());
     container.remove();
     queryClient.clear();
   });
 
-  it("signals ready once general and health queries settle and reuses fresh cache across remounts", async () => {
+  it("signals ready once general and health queries settle and preserves production multi-minute cache defaults beyond 30s", async () => {
+    let now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
     const generalRequest = deferred<typeof sampleGeneral>();
     const healthRequest = deferred<typeof sampleHealth>();
     state.getGeneral.mockReturnValue(generalRequest.promise);
@@ -111,13 +118,13 @@ describe("InstanceGeneralSettings page content readiness", () => {
       );
     });
 
-    expect(state.usePageContentReady.mock.calls.at(-1)).toEqual([false, null, { enabled: true }]);
+    expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
 
     await act(async () => {
       generalRequest.resolve(sampleGeneral);
       await generalRequest.promise;
     });
-    expect(state.usePageContentReady.mock.calls.at(-1)).toEqual([false, null, { enabled: true }]);
+    expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
 
     await act(async () => {
       healthRequest.resolve(sampleHealth);
@@ -125,9 +132,10 @@ describe("InstanceGeneralSettings page content readiness", () => {
     });
 
     await vi.waitFor(() => {
-      expect(state.usePageContentReady.mock.calls.at(-1)).toEqual([true, null, { enabled: true }]);
+      expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
     });
 
+    now += 60_000;
     await act(async () => root.unmount());
     root = createRoot(container);
     await act(async () => {
@@ -155,7 +163,7 @@ describe("InstanceGeneralSettings page content readiness", () => {
       );
     });
 
-    expect(state.usePageContentReady.mock.calls.at(-1)).toEqual([false, null, { enabled: true }]);
+    expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
   });
 
   it("signals ready when general settings fails with a non-transient error", async () => {
@@ -172,12 +180,13 @@ describe("InstanceGeneralSettings page content readiness", () => {
 
     await vi.waitFor(() => {
       expect(container.querySelector('[data-query-view="error"]')).not.toBeNull();
-      expect(state.usePageContentReady.mock.calls.at(-1)).toEqual([true, null, { enabled: true }]);
+      expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
     });
   });
 
-  it("disables the page content gate when embedded inside CompanySettings", async () => {
-    state.getGeneral.mockResolvedValue(sampleGeneral);
+  it("keeps the page content gate active when embedded inside CompanySettings", async () => {
+    const generalRequest = deferred<typeof sampleGeneral>();
+    state.getGeneral.mockReturnValue(generalRequest.promise);
     state.getHealth.mockResolvedValue(sampleHealth);
 
     await act(async () => {
@@ -188,8 +197,15 @@ describe("InstanceGeneralSettings page content readiness", () => {
       );
     });
 
+    expect(state.usePageContentReady.mock.calls.at(-1)).toEqual([false, undefined, undefined]);
+
+    await act(async () => {
+      generalRequest.resolve(sampleGeneral);
+      await generalRequest.promise;
+    });
+
     await vi.waitFor(() => {
-      expect(state.usePageContentReady.mock.calls.at(-1)).toEqual([true, null, { enabled: false }]);
+      expect(state.usePageContentReady.mock.calls.at(-1)).toEqual([true, undefined, undefined]);
     });
   });
 });

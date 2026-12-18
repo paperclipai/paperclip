@@ -41,13 +41,11 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const generalQuery = useQuery({
     queryKey: queryKeys.instance.generalSettings,
     queryFn: () => instanceSettingsApi.getGeneral(),
-    staleTime: 30_000,
   });
   const generalView = useQueryView(generalQuery);
   const healthQuery = useQuery({
     queryKey: queryKeys.health,
     queryFn: () => healthApi.get(),
-    staleTime: 30_000,
   });
   const healthView = useQueryView(healthQuery);
   const isWaitingForSettings =
@@ -57,7 +55,7 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
     healthQuery.isLoading ||
     healthView.kind === "loading" ||
     healthView.kind === "reconnecting";
-  usePageContentReady(!isWaitingForSettings, null, { enabled: !embedded });
+  usePageContentReady(!isWaitingForSettings);
 
   const updateGeneralMutation = useMutation({
     mutationFn: instanceSettingsApi.updateGeneral,

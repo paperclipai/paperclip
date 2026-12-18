@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { instanceExperimentalSettingsSchema } from "@paperclipai/shared";
+import { applyLiveEventFreeQueryDefaults } from "@/lib/live-reconcile";
 import { InstanceExperimentalSettings } from "./InstanceExperimentalSettings";
 
 const state = vi.hoisted(() => ({
@@ -75,16 +76,20 @@ describe("InstanceExperimentalSettings page content readiness", () => {
     document.body.appendChild(container);
     root = createRoot(container);
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    applyLiveEventFreeQueryDefaults(queryClient);
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     onlineManager.setOnline(true);
     await act(async () => root.unmount());
     container.remove();
     queryClient.clear();
   });
 
-  it("signals ready once experimental settings settle and reuses fresh cache across remounts", async () => {
+  it("signals ready once experimental settings settle and preserves production 5-minute cache default beyond 30s", async () => {
+    let now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
     const request = deferred<ReturnType<typeof instanceExperimentalSettingsSchema.parse>>();
     state.getExperimental.mockReturnValue(request.promise);
 
@@ -107,6 +112,7 @@ describe("InstanceExperimentalSettings page content readiness", () => {
       expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
     });
 
+    now += 60_000;
     await act(async () => root.unmount());
     root = createRoot(container);
     await act(async () => {
