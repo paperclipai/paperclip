@@ -36,8 +36,6 @@ export function taskWorkspaceRoutes(db: Db) {
   }
   router.get("/issues/:id/workspace", async (req, res) => {
     const issue = await task(req);
-    // task() read this row under the actor's read condition just now. The
-    // repository list is returned only if the inspection succeeds.
     const [view, repositories] = await Promise.all([
       workspaces.inspectTaskWorkspace(issue.companyId, issue.id, req.actor, issue),
       issue.executionWorkspaceId ? workspaces.listTaskRepositories(issue.companyId, issue.executionWorkspaceId) : [],

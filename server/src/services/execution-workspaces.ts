@@ -1772,10 +1772,6 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     return validateSelection(input, reader, true);
   }
 
-  /**
-   * `readableTask` lets a caller that has just read the task under the same
-   * company and actor read condition skip a second identical read.
-   */
   async function inspectTaskWorkspace(companyId: string, issueId: string, actor: AuthorizationActor,
     readableTask?: typeof issues.$inferSelect) {
     const [task] = readableTask?.id === issueId && readableTask.companyId === companyId ? [readableTask]

@@ -59,7 +59,6 @@ export function acquireRunnerApiResponseSlot(companyId: string): () => void {
   return release;
 }
 
-/** `onWait` runs only when no slot is free at once and the caller must queue. */
 export async function waitForRunnerApiResponseSlot(companyId: string, signal: AbortSignal, onWait?: () => void): Promise<() => void> {
   signal.throwIfAborted();
   const release = tryAcquireSlot(companyId);

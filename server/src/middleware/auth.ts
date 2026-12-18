@@ -498,8 +498,6 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
 
       const normalizedRunIdHeader = normalizeOptionalString(runIdHeader);
       const runHeaderMismatch = Boolean(normalizedRunIdHeader && normalizedRunIdHeader !== claims.run_id);
-      // The agent and run reads depend only on the verified claims, so they
-      // share one database round trip. Their refusals still apply in order.
       const [agentRecord, [identityRun]] = await Promise.all([
         loadAgentAuthentication(db, claims.sub),
         runHeaderMismatch ? Promise.resolve([]) : loadAgentRunAuthentication(db, {

@@ -1576,15 +1576,8 @@ export class PaperclipRunnerToolAuthority {
     const token = this.#apiToken(bound);
     if (!token) throw new Error("Paperclip run authentication is unavailable");
     const execute = async (callKey?: string, current?: CallApiBoundContext) => {
-      // Reads reuse the dispatcher's bind; a mutation binds here, after its
-      // receipt transaction.
       current ??= await this.#boundContext();
       assertAvailable();
-      // The pre-dispatch check is the first beforeDispatch call. Without file
-      // uploads, nothing awaits I/O between the bind above and that call, so
-      // a second bind there would read the same rows. A file upload reads
-      // storage first, so it re-binds. Every later call (response capture,
-      // storage admission) re-binds after its I/O.
       let unchangedSinceBind: CallApiBoundContext | undefined = input.files?.length ? undefined : current;
       const result = await executeRunnerApi(input, { ...context, workMode: current.issue.workMode }, {
         apiUrl, token, callKey,
@@ -1962,11 +1955,6 @@ export class PaperclipRunnerToolAuthority {
     try {
       if (wait) {
         wait.signal.throwIfAborted();
-        // A queued capture can wait while the run is revoked, so recheck
-        // authority after the wait. A slot granted at once has not waited:
-        // the transaction below still locks and rechecks the run binding,
-        // and the capture rechecks full authority after its last network
-        // read, before anything is returned or stored.
         if (waited) await wait.checkAuthority?.();
         wait.signal.throwIfAborted();
       }

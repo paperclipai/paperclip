@@ -9,7 +9,6 @@ import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.
 
 // The authority binds the run with one joined heartbeat_runs/issues/agents read.
 const RUN_BIND = /from "heartbeat_runs" inner join "issues"/;
-// Mutation and capture transactions lock the same join FOR UPDATE; count only authority binds.
 const isAuthorityBind = (query: string) => RUN_BIND.test(query) && !/ for update/.test(query);
 
 describe("runner tool query budget", () => {
@@ -138,9 +137,6 @@ describe("runner tool query budget", () => {
     const { f, execute } = await measuredAuthority();
     const { result, queries } = await execute("call_api", { operationId: "GET /api/issues/{id}", pathParams: { id: f.blockerId } });
     expect(result).toMatchObject({ ok: true, status: 200 });
-    // The dispatch bind is also the pre-dispatch check: nothing awaits I/O
-    // between them. The second bind follows the HTTP response, before the
-    // result is returned.
     expect(queries.filter(query => isAuthorityBind(query))).toHaveLength(2);
 
     const document = await execute("read_task_document", { taskId: f.issueId, key: "notes" });
