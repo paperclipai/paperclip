@@ -76,6 +76,7 @@ import type {
   PluginIssueWakeupBatchResult,
   PluginIssueWakeupResult,
   PluginJobContext,
+  PluginJobResult,
   PluginExecutionWorkspaceMetadata,
   PluginWorkspace,
   PluginProjectSnapshot,
@@ -422,6 +423,16 @@ export interface OnEventParams {
 export interface RunJobParams {
   /** Job execution context. */
   job: PluginJobContext;
+}
+
+export function normalizeJobResult(value: unknown): PluginJobResult | undefined {
+  if (!value || typeof value !== "object" || !("kind" in value) || value.kind !== "paperclip.job-result.v1"
+      || !("logs" in value) || !Array.isArray(value.logs)) {
+    return undefined;
+  }
+  const logs = value.logs.slice(0, 100).filter((line): line is string => typeof line === "string")
+    .map(line => line.slice(0, 1024).replace(/[\u0000\uD800-\uDFFF]/gu, "\uFFFD"));
+  return { kind: "paperclip.job-result.v1", logs };
 }
 
 /**
@@ -1457,7 +1468,7 @@ export interface HostToWorkerMethods {
   /** @see PLUGIN_SPEC.md §13.5 */
   onEvent: [params: OnEventParams, result: void];
   /** @see PLUGIN_SPEC.md §13.6 */
-  runJob: [params: RunJobParams, result: void];
+  runJob: [params: RunJobParams, result: PluginJobResult | null];
   /** @see PLUGIN_SPEC.md §13.7 */
   handleWebhook: [params: PluginWebhookInput, result: void];
   /** Scoped plugin API route dispatch. */

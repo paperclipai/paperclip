@@ -754,6 +754,16 @@ The host provides:
 - run id
 - schedule metadata
 
+A job handler can return `{ kind: "paperclip.job-result.v1", logs: string[] }` to save
+summary lines on its job run. For a failed job, throw an error with the same
+envelope in its `data` property. The run keeps its failed status and original
+error message. The host keeps up to 100 lines and 1024 UTF-16 code units per line.
+It replaces NUL characters and unpaired surrogates before storing the lines.
+Use operator-safe summaries. Do not include secrets or sensitive payloads.
+Handlers that return nothing still work and leave the run logs unchanged.
+The SDK test harness returns the normalized summary, or `null` for a handler
+without a summary.
+
 ### 13.7 `handleWebhook`
 
 Receives inbound webhook payload routed by the host.
