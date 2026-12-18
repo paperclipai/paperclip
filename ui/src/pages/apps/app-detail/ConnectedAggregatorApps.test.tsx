@@ -186,4 +186,80 @@ describe("ConnectedAggregatorApps shared query cache", () => {
 
     expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(1);
   });
+
+  it("skips redundant mount sync when cached aggregator apps are already fresh or syncing", async () => {
+    const freshAvailable: AggregatorAppsResponse = {
+      ...makeResponse(),
+      discovery: { availability: "available", message: null },
+      sync: {
+        status: "ready",
+        coverage: "supported_catalog",
+        checked: 1,
+        total: 1,
+        failed: 0,
+        lastCompletedAt: new Date().toISOString(),
+        error: null,
+      },
+    };
+    vi.mocked(toolsApi.listAggregatorApps).mockResolvedValueOnce(freshAvailable);
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ConnectedAggregatorApps connection={connection} />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(1);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(toolsApi.syncAggregatorApps).not.toHaveBeenCalled();
+  });
+
+  it("still triggers mount sync when sync.status is error despite a recent lastCompletedAt", async () => {
+    const erroredAvailable: AggregatorAppsResponse = {
+      ...makeResponse(),
+      discovery: { availability: "available", message: null },
+      sync: {
+        status: "error",
+        coverage: "supported_catalog",
+        checked: 1,
+        total: 1,
+        failed: 1,
+        lastCompletedAt: new Date().toISOString(),
+        error: "upstream timeout",
+      },
+    };
+    vi.mocked(toolsApi.listAggregatorApps).mockResolvedValueOnce(erroredAvailable);
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ConnectedAggregatorApps connection={connection} />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(toolsApi.syncAggregatorApps).toHaveBeenCalledTimes(1);
+    });
+    expect(toolsApi.syncAggregatorApps).toHaveBeenCalledWith(connection.id, true);
+  });
 });
