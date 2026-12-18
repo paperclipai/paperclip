@@ -2726,6 +2726,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn tool_catalog_matches_driver_limit() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../src/drivers/claude-managed/tool-catalog.json");
+        let catalog: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        assert_eq!(catalog["maxOperations"], MAX_REMOTE_TOOLS);
+    }
+
+    #[test]
     fn fake_service_waits_for_request_bytes_on_an_accepted_nonblocking_socket() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
