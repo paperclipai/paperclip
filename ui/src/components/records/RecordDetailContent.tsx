@@ -53,6 +53,7 @@ import {
 } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
@@ -246,6 +247,7 @@ export interface RecordDetailContentProps {
     | (Pick<RecordDatabase, "id" | "path" | "name"> &
         Partial<Pick<RecordDatabase, "accessMode" | "effectivePermissions">>)
     | null;
+  databaseLoading?: boolean;
   columns: readonly RecordColumn[];
   userLabels?: ReadonlyMap<string, string>;
   agentLabels?: ReadonlyMap<string, string>;
@@ -284,6 +286,7 @@ export function RecordDetailContent({
   companyId,
   record,
   database,
+  databaseLoading = false,
   columns,
   userLabels,
   agentLabels,
@@ -306,6 +309,8 @@ export function RecordDetailContent({
   onRestoreDocumentRevision,
   onToggleArchive,
 }: RecordDetailContentProps) {
+  usePageContentReady(Boolean(database) || !databaseLoading, null, { enabled: mode === "page" });
+
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(record.title);
   const [diffRequest, setDiffRequest] = useState<RecordDocumentDiffRequest | null>(null);

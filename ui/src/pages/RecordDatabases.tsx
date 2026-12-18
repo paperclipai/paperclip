@@ -617,6 +617,7 @@ export function RecordDetail() {
         companyId={selectedCompanyId!}
         record={record}
         database={database}
+        databaseLoading={Boolean(dbRef) && databaseQuery.isPending}
         columns={database?.columns ?? []}
         userLabels={userLabels}
         agentLabels={agentLabels}
