@@ -730,4 +730,102 @@ describe("agent avatar multi-size downscale, dedup, and sleep-safe pool lifecycl
     const routes = agentAvatarRoutes(undefined, { prewarmOnStartup: true });
     await routes.close();
   });
+
+  it("prioritizes live high-priority pool renders ahead of queued low-priority prewarm work", async () => {
+    const pool = createAgentAvatarPool({
+      concurrency: 1,
+      maxQueue: 3,
+      idleTimeoutMs: 5_000,
+      prewarmOnCreate: false,
+    });
+    cleanups.push(() => pool.close());
+
+    const completionOrder: string[] = [];
+    const first = pool.render(
+      makeRequest({ appearance: appearanceForPalette(AGENT_PALETTE_IDS[0]), size: 24, scale: 2 }),
+      { priority: "low" },
+    ).then((buf) => {
+      completionOrder.push("low-1");
+      return buf;
+    });
+    const queuedLowA = pool.render(
+      makeRequest({ appearance: appearanceForPalette(AGENT_PALETTE_IDS[1]), size: 24, scale: 2 }),
+      { priority: "low" },
+    ).then((buf) => {
+      completionOrder.push("low-2");
+      return buf;
+    });
+    const queuedLowB = pool.render(
+      makeRequest({ appearance: appearanceForPalette(AGENT_PALETTE_IDS[2]), size: 24, scale: 2 }),
+      { priority: "low" },
+    ).then((buf) => {
+      completionOrder.push("low-3");
+      return buf;
+    });
+    const liveHigh = pool.render(
+      makeRequest({ appearance: appearanceForPalette("coral-current"), size: 16, scale: 2 }),
+    ).then((buf) => {
+      completionOrder.push("high-coral");
+      return buf;
+    });
+
+    const [r1, r2, r3, r4] = await Promise.all([first, queuedLowA, queuedLowB, liveHigh]);
+    expect(r1.length).toBeGreaterThan(0);
+    expect(r2.length).toBeGreaterThan(0);
+    expect(r3.length).toBeGreaterThan(0);
+    expect(r4.length).toBeGreaterThan(0);
+    expect(completionOrder[0]).toBe("low-1");
+    expect(completionOrder[1]).toBe("high-coral");
+  }, 20_000);
+
+  it("yields prewarmCommonRest while live coral-current requests are active and downscales 32@1x from warm 32@2x", async () => {
+    let releaseFirstPrewarm!: () => void;
+    let releaseLiveCoral!: () => void;
+    const renderCalls: string[] = [];
+    const render = vi.fn(async (req: AgentAvatarRequest) => {
+      const label = `${req.muted ? "muted-dream" : req.appearance.paletteId}@${req.size}x${req.scale}`;
+      renderCalls.push(label);
+      if (renderCalls.length === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirstPrewarm = resolve;
+        });
+      } else if (label === "coral-current@16x2") {
+        await new Promise<void>((resolve) => {
+          releaseLiveCoral = resolve;
+        });
+      }
+      return makeSyntheticPng(req.size * req.scale);
+    });
+
+    const service = createAgentAvatarService(null, render, {
+      prewarmSizes: [24, 32],
+    });
+    cleanups.push(() => service.close());
+
+    const prewarmPromise = service.prewarmCommonRest();
+    await vi.waitFor(() => expect(renderCalls).toHaveLength(1));
+
+    const liveCoral16 = service.get(
+      makeRequest({ appearance: appearanceForPalette("coral-current"), size: 16, scale: 2 }),
+      "live-browser",
+    );
+    await vi.waitFor(() => expect(renderCalls).toContain("coral-current@16x2"));
+
+    releaseFirstPrewarm();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(renderCalls).toEqual([renderCalls[0], "coral-current@16x2"]);
+
+    releaseLiveCoral();
+    const coral16 = await liveCoral16;
+    expect(await sharp(coral16.bytes).metadata()).toMatchObject({ width: 32, height: 32, format: "png" });
+
+    await prewarmPromise;
+    const rendersBefore32x1 = render.mock.calls.length;
+    const coral32x1 = await service.get(
+      makeRequest({ appearance: appearanceForPalette("coral-current"), size: 32, scale: 1 }),
+      "live-browser",
+    );
+    expect(render.mock.calls.length).toBe(rendersBefore32x1);
+    expect(await sharp(coral32x1.bytes).metadata()).toMatchObject({ width: 32, height: 32, format: "png" });
+  });
 });

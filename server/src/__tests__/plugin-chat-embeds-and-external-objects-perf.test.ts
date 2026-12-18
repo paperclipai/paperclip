@@ -559,4 +559,123 @@ describe("plugin-chat-embeds and external-objects performance regressions", () =
 
     clearDeclaredAgentSlotActivationsCache(observed);
   });
+
+  it("preserves PostgreSQL microsecond ordering across same-millisecond cross-run events for both fresh and cached settled runs", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Microsecond Order Co",
+      issuePrefix: "MIC",
+    });
+    const [agentA] = await db
+      .insert(agents)
+      .values({ companyId, name: "Agent A", adapterType: "process" })
+      .returning();
+    const [agentB] = await db
+      .insert(agents)
+      .values({ companyId, name: "Agent B", adapterType: "process" })
+      .returning();
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Same-ms ordering" });
+
+    const pluginKey = `example.microsecond-${randomUUID().slice(0, 8)}`;
+    await db.insert(plugins).values({
+      pluginKey,
+      packageName: pluginKey,
+      version: "1.0.0",
+      status: "ready",
+      manifestJson: {
+        ui: {
+          slots: [
+            {
+              type: "detailTab",
+              id: "desktop",
+              entityTypes: ["agent"],
+              chatEmbed: {
+                availabilityPath: "/agents/:entityId/desktop/availability",
+                activation: { namespace: "example.micro", activityKey: "desktop.used" },
+                preferInline: true,
+              },
+            },
+            {
+              type: "detailTab",
+              id: "browser",
+              entityTypes: ["agent"],
+              chatEmbed: {
+                availabilityPath: "/agents/:entityId/browser/availability",
+                activation: { namespace: "example.micro", activityKey: "view.opened" },
+                preferInline: true,
+              },
+            },
+          ],
+        },
+      } as never,
+    });
+
+    const [run1] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId,
+        agentId: agentA.id,
+        scopeKind: "issue",
+        issueId,
+        status: "succeeded",
+        finishedAt: new Date("2026-04-17T01:00:01.000Z"),
+      })
+      .returning();
+    const [run2] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId,
+        agentId: agentB.id,
+        scopeKind: "issue",
+        issueId,
+        status: "running",
+      })
+      .returning();
+
+    const payloadBrowser = JSON.stringify({
+      prpEvent: {
+        sourceKind: "runner",
+        eventType: "runtime.activity.recorded",
+        payload: { namespace: "example.micro", activityKey: "view.opened" },
+      },
+    });
+    const payloadDesktop = JSON.stringify({
+      prpEvent: {
+        sourceKind: "runner",
+        eventType: "runtime.activity.recorded",
+        payload: { namespace: "example.micro", activityKey: "desktop.used" },
+      },
+    });
+
+    await db.execute(sql`
+      INSERT INTO heartbeat_run_events (company_id, run_id, agent_id, seq, event_type, payload, created_at)
+      VALUES
+        (${companyId}, ${run1.id}, ${agentA.id}, 7, 'runtime.activity.recorded', ${payloadBrowser}::jsonb, '2026-04-17T01:00:00.123400Z'::timestamptz),
+        (${companyId}, ${run2.id}, ${agentB.id}, 2, 'runtime.activity.recorded', ${payloadDesktop}::jsonb, '2026-04-17T01:00:00.123800Z'::timestamptz)
+    `);
+
+    const expectedOrder = [
+      { runId: run1.id, slotId: "browser", lastSeq: 7, recordedAt: "2026-04-17T01:00:00.123Z" },
+      { runId: run2.id, slotId: "desktop", lastSeq: 2, recordedAt: "2026-04-17T01:00:00.123Z" },
+    ];
+    const project = (embeds: Awaited<ReturnType<typeof readIssuePluginChatEmbeds>>) =>
+      embeds.map(({ runId, slotId, lastSeq, recordedAt }) => ({ runId, slotId, lastSeq, recordedAt }));
+
+    const { observed } = createObservedDb();
+    clearDeclaredAgentSlotActivationsCache(observed);
+    const cacheTtlMs = DEFAULT_DECLARED_AGENT_SLOT_ACTIVATIONS_CACHE_TTL_MS;
+
+    const uncached = await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs: 0 });
+    expect(project(uncached)).toEqual(expectedOrder);
+
+    const coldCached = await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs });
+    expect(project(coldCached)).toEqual(expectedOrder);
+
+    const warmCached = await readIssuePluginChatEmbeds(observed, companyId, issueId, { cacheTtlMs });
+    expect(project(warmCached)).toEqual(expectedOrder);
+
+    clearDeclaredAgentSlotActivationsCache(observed);
+  });
 });

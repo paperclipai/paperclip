@@ -4,6 +4,12 @@ import type { AgentAvatarRequest } from "./agent-avatars.js";
 
 type Job = { request: AgentAvatarRequest; resolve: (png: Buffer) => void; reject: (error: Error) => void };
 
+export type AgentAvatarRenderPriority = "high" | "low";
+
+export interface AgentAvatarRenderOptions {
+  priority?: AgentAvatarRenderPriority;
+}
+
 export const DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS = 15 * 60_000;
 export const DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY = Math.min(4, Math.max(2, os.availableParallelism()));
 
@@ -70,7 +76,8 @@ export function createAgentAvatarPool(
   const concurrency = options.concurrency ?? DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY;
   const maxQueue = options.maxQueue ?? 64;
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS;
-  const queue: Job[] = [];
+  const highQueue: Job[] = [];
+  const lowQueue: Job[] = [];
   let active = 0;
   const idle: Worker[] = [];
   const timers = new Map<Worker, ReturnType<typeof setTimeout>>();
@@ -114,8 +121,8 @@ export function createAgentAvatarPool(
     return spawned;
   }
   function drain() {
-    while (!closed && active < concurrency && queue.length) {
-      const job = queue.shift()!;
+    while (!closed && active < concurrency && (highQueue.length > 0 || lowQueue.length > 0)) {
+      const job = highQueue.shift() ?? lowQueue.shift()!;
       let worker: Worker;
       try { worker = idle.pop() ?? spawn(); }
       catch (error) { job.reject(error instanceof Error ? error : new Error(String(error))); continue; }
@@ -147,7 +154,8 @@ export function createAgentAvatarPool(
   }
   async function close() {
     closed = true;
-    for (const job of queue.splice(0)) job.reject(new Error("Avatar pool closed"));
+    for (const job of highQueue.splice(0)) job.reject(new Error("Avatar pool closed"));
+    for (const job of lowQueue.splice(0)) job.reject(new Error("Avatar pool closed"));
     for (const timer of timers.values()) clearTimeout(timer);
     timers.clear();
     idle.length = 0;
@@ -159,9 +167,25 @@ export function createAgentAvatarPool(
     prewarm();
   }
   return {
-    render(request: AgentAvatarRequest): Promise<Buffer> {
-      if (closed || queue.length >= maxQueue) return Promise.reject(new Error("Avatar renderer is busy"));
-      return new Promise((resolve, reject) => { queue.push({ request, resolve, reject }); drain(); });
+    render(request: AgentAvatarRequest, renderOptions?: AgentAvatarRenderOptions): Promise<Buffer> {
+      const priority = renderOptions?.priority ?? "high";
+      if (closed) return Promise.reject(new Error("Avatar renderer is busy"));
+      const totalQueued = highQueue.length + lowQueue.length;
+      if (priority === "low") {
+        if (totalQueued >= maxQueue) return Promise.reject(new Error("Avatar renderer is busy"));
+      } else if (totalQueued >= maxQueue) {
+        if (lowQueue.length > 0) {
+          lowQueue.pop()!.reject(new Error("Avatar renderer is busy"));
+        } else {
+          return Promise.reject(new Error("Avatar renderer is busy"));
+        }
+      }
+      return new Promise((resolve, reject) => {
+        const job: Job = { request, resolve, reject };
+        if (priority === "low") lowQueue.push(job);
+        else highQueue.push(job);
+        drain();
+      });
     },
     prewarm,
     close,

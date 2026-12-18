@@ -18,15 +18,13 @@ export function promptInjectionPreventionRoutes(db: Db) {
     assertCompanyAccess(req, companyId); assertBoard(req);
     const canManage = await canManageAiConnections(db, req, companyId);
     if (!canManage) { res.json({ canManage, settings: null, choices: [] }); return; }
+    warmOpenRouterModelsCache();
     const [settingsResult, choicesResult] = await Promise.allSettled([
       service.settings(companyId),
       service.choices(companyId, getActorInfo(req).actorId),
     ]);
     if (choicesResult.status === "rejected") throw choicesResult.reason;
     if (settingsResult.status === "rejected") throw settingsResult.reason;
-    if (choicesResult.value.length > 0) {
-      warmOpenRouterModelsCache();
-    }
     res.json({ canManage, settings: settingsResult.value, choices: choicesResult.value });
   });
   router.put("/companies/:companyId/prompt-injection-prevention", validate(updatePromptInjectionPreventionSchema), async (req, res) => {

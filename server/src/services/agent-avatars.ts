@@ -12,7 +12,11 @@ import {
 } from "@paperclipai/shared";
 import type { StorageProvider } from "../storage/types.js";
 import { createInviteRateLimiter } from "./invite-rate-limit.js";
-import { createAgentAvatarPool, DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY } from "./agent-avatar-pool.js";
+import {
+  createAgentAvatarPool,
+  DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY,
+  type AgentAvatarRenderPriority,
+} from "./agent-avatar-pool.js";
 import { isIdleTaskDrainActive, trackIdleWork } from "./task-admission.js";
 
 export interface AgentAvatarRequest {
@@ -175,6 +179,8 @@ export function createAgentAvatarService(
   let prewarmTimer: ReturnType<typeof setTimeout> | undefined;
   let prewarmInflight: Promise<number> | undefined;
   let prewarmCompleted = false;
+  let activeLiveRequests = 0;
+  const liveIdleWaiters = new Set<() => void>();
   let activeResizes = 0;
   const activeResizePromises = new Set<Promise<void>>();
   const resizeQueue: Array<{
@@ -351,12 +357,28 @@ export function createAgentAvatarService(
     }
   }
 
+  function notifyLiveIdleWaiters(): void {
+    if (liveIdleWaiters.size === 0) return;
+    for (const wake of [...liveIdleWaiters]) {
+      liveIdleWaiters.delete(wake);
+      wake();
+    }
+  }
+
+  function waitForLiveIdle(): Promise<void> {
+    if (closed || isIdleTaskDrainActive() || activeLiveRequests === 0) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      liveIdleWaiters.add(resolve);
+    });
+  }
+
   async function renderColdUncached(
     request: AgentAvatarRequest,
     key: string,
     cacheBudgetBytes?: number,
+    priority: AgentAvatarRenderPriority = "high",
   ): Promise<AgentAvatarResult> {
-    const bytes = await (render ?? pool!.render)(request);
+    const bytes = await (render ? render(request) : pool!.render(request, { priority }));
     return await storeAndCacheAvatar(request, key, bytes, cacheBudgetBytes);
   }
 
@@ -393,6 +415,9 @@ export function createAgentAvatarService(
         let budgetExceeded = false;
         for (const size of sizes) {
           for (const palette of palettes) {
+            if (activeLiveRequests > 0) {
+              await waitForLiveIdle();
+            }
             if (closed || budgetExceeded || isIdleTaskDrainActive() || cachedBytes >= prewarmBudgetBytes) {
               completedAll = false;
               break;
@@ -411,7 +436,7 @@ export function createAgentAvatarService(
 
             const geometryKey = avatarGeometryKey(req);
             const targetPixelSize = avatarPixelSize(req);
-            const inflight = renderColdUncached(req, key, prewarmBudgetBytes).finally(() => {
+            const inflight = renderColdUncached(req, key, prewarmBudgetBytes, "low").finally(() => {
               pending.delete(key);
               const group = pendingByGeometry.get(geometryKey);
               if (group) {
@@ -474,59 +499,65 @@ export function createAgentAvatarService(
       const key = avatarCacheKey(request);
       const hit = readMemoryCache(key);
       if (hit) return hit;
-      let inflight = pending.get(key);
-      if (!inflight) {
-        const geometryKey = avatarGeometryKey(request);
-        const targetPixelSize = avatarPixelSize(request);
-        const warmSource = findWarmSameGeometrySource(geometryKey, targetPixelSize);
-        if (warmSource) {
-          inflight = withColdAdmission(client, async () => {
-            const derived = await tryDeriveFromPng(request, key, warmSource.bytes, warmSource.pixelSize);
-            if (derived) return derived;
-            return await renderColdUncached(request, key);
-          }).finally(() => pending.delete(key));
-          pending.set(key, inflight);
-        } else {
-          const inflightSource = findInflightSameGeometrySource(geometryKey, targetPixelSize);
-          if (inflightSource) {
+      activeLiveRequests++;
+      try {
+        let inflight = pending.get(key);
+        if (!inflight) {
+          const geometryKey = avatarGeometryKey(request);
+          const targetPixelSize = avatarPixelSize(request);
+          const warmSource = findWarmSameGeometrySource(geometryKey, targetPixelSize);
+          if (warmSource) {
             inflight = withColdAdmission(client, async () => {
-              let sourceResult: AgentAvatarResult | undefined;
-              try {
-                sourceResult = await inflightSource.promise;
-              } catch {
-                // Fall back to an independent render if the larger in-flight render failed.
-              }
-              if (sourceResult) {
-                const derived = await tryDeriveFromPng(request, key, sourceResult.bytes, inflightSource.pixelSize);
-                if (derived) return derived;
-              }
+              const derived = await tryDeriveFromPng(request, key, warmSource.bytes, warmSource.pixelSize);
+              if (derived) return derived;
               return await renderColdUncached(request, key);
             }).finally(() => pending.delete(key));
             pending.set(key, inflight);
           } else {
-            inflight = loadOrRender(request, key, client).finally(() => {
-              pending.delete(key);
-              const group = pendingByGeometry.get(geometryKey);
-              if (group) {
-                group.delete(key);
-                if (group.size === 0) pendingByGeometry.delete(geometryKey);
+            const inflightSource = findInflightSameGeometrySource(geometryKey, targetPixelSize);
+            if (inflightSource) {
+              inflight = withColdAdmission(client, async () => {
+                let sourceResult: AgentAvatarResult | undefined;
+                try {
+                  sourceResult = await inflightSource.promise;
+                } catch {
+                }
+                if (sourceResult) {
+                  const derived = await tryDeriveFromPng(request, key, sourceResult.bytes, inflightSource.pixelSize);
+                  if (derived) return derived;
+                }
+                return await renderColdUncached(request, key);
+              }).finally(() => pending.delete(key));
+              pending.set(key, inflight);
+            } else {
+              inflight = loadOrRender(request, key, client).finally(() => {
+                pending.delete(key);
+                const group = pendingByGeometry.get(geometryKey);
+                if (group) {
+                  group.delete(key);
+                  if (group.size === 0) pendingByGeometry.delete(geometryKey);
+                }
+              });
+              pending.set(key, inflight);
+              let group = pendingByGeometry.get(geometryKey);
+              if (!group) {
+                group = new Map();
+                pendingByGeometry.set(geometryKey, group);
               }
-            });
-            pending.set(key, inflight);
-            let group = pendingByGeometry.get(geometryKey);
-            if (!group) {
-              group = new Map();
-              pendingByGeometry.set(geometryKey, group);
+              group.set(key, { pixelSize: targetPixelSize, promise: inflight });
             }
-            group.set(key, { pixelSize: targetPixelSize, promise: inflight });
           }
         }
+        return await inflight;
+      } finally {
+        activeLiveRequests--;
+        if (activeLiveRequests === 0) notifyLiveIdleWaiters();
       }
-      return await inflight;
     },
     prewarmCommonRest,
     async close() {
       closed = true;
+      notifyLiveIdleWaiters();
       if (prewarmTimer) {
         clearTimeout(prewarmTimer);
         prewarmTimer = undefined;
