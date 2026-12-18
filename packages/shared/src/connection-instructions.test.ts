@@ -10,7 +10,7 @@ import { connectToolAppSchema, createToolConnectionSchema, finishToolAppSchema, 
 import { appDefinitionSchema } from "./validators/app-definition.js";
 
 describe("generic connection instructions", () => {
-  it.each(["honcho", "mem0", "zep", "supermemory", "cognee"])("validates and enables the reviewed %s default", (slug) => {
+  it.each(["honcho", "mem0", "zep", "supermemory", "cognee", "hindsight"])("validates and enables the reviewed %s default", (slug) => {
     const app = appDefinitionSchema.parse(getConnectableAppDefinition(slug));
     const settings = connectionAgentInstructionsSchema.parse(defaultConnectionAgentInstructions(app.agentInstructions));
     expect(settings.enabled).toBe(true);
@@ -62,7 +62,7 @@ describe("generic connection instructions", () => {
       writeApp("notion", notion);
       generate();
       expect(readApp("notion").agentInstructions).toEqual(notion.agentInstructions);
-      for (const slug of ["honcho", "mem0", "zep", "supermemory", "cognee"]) {
+      for (const slug of ["honcho", "mem0", "zep", "supermemory", "cognee", "hindsight"]) {
         expect(readApp(slug).agentInstructions).toEqual(getConnectableAppDefinition(slug)?.agentInstructions);
       }
       expect(readApp("linear").agentInstructions).toBeUndefined();

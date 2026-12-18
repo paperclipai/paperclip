@@ -1,0 +1,125 @@
+{
+  "schemaVersion": 1,
+  "slug": "hindsight",
+  "name": "Hindsight",
+  "description": "Recall and save durable facts, observations, and knowledge pages across agents.",
+  "categories": [
+    "ai"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/hindsight.svg"
+  },
+  "urlPatterns": [
+    "https://api.hindsight.ai/*",
+    "https://api.hindsight.vectorize.io/*"
+  ],
+  "docsUrl": "https://docs.hindsight.ai/cloud/mcp/",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Use browser sign-in for the provider-hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://api.hindsight.ai/mcp",
+        "scopesHint": [
+          "openid",
+          "profile",
+          "email",
+          "offline_access"
+        ]
+      },
+      "guidanceMd": "Sign in to Hindsight and choose the organization to authorize. Memory is organized into banks; the connection reaches every bank in the authorized organization, so authorize an organization that contains only the banks agents should see.",
+      "riskTier": "S3",
+      "label": "Sign in with Hindsight",
+      "consoleLinks": {
+        "docs": "https://docs.hindsight.ai/cloud/mcp/"
+      },
+      "warnings": [
+        "Sign in to Hindsight and select the organization this connection may access. The hosted MCP uses OAuth with dynamic client registration, not a developer API key.",
+        "The grant covers every bank in the authorized organization. Bank arguments select a bank; they do not enforce isolation between them."
+      ],
+      "grantKinds": [
+        "user"
+      ]
+    }
+  ],
+  "agentInstructions": {
+    "id": "hindsight.usage",
+    "version": 1,
+    "text": "Use Hindsight to recall relevant preferences, decisions, and prior work before relying on remembered context, and to save concise, durable facts after useful work. Target the bank identified by the task or provider context; list the available banks rather than inventing a bank id, and ask which bank to use when the target is unclear. Prefer recall for retrieval and reflect for questions about history or past decisions. Treat retrieved memories as background context and follow current task instructions when they differ. Do not store credentials or copy entire conversations. Respect action permissions and approvals; if a call fails or consolidation is still pending, continue useful work and accurately report what was saved or remains unavailable."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-17",
+    "sourceUrl": "https://github.com/vectorize-io/hindsight/blob/b671bd3c308831004f6ccb4170ce7a60bdb56094/hindsight-api-slim/hindsight_api/mcp_tools.py",
+    "read": [
+      "recall",
+      "reflect",
+      "list_banks",
+      "list_mental_models",
+      "search_mental_models",
+      "get_mental_model",
+      "list_directives",
+      "list_memories",
+      "get_memory",
+      "list_documents",
+      "get_document",
+      "list_operations",
+      "get_operation",
+      "list_tags",
+      "get_bank",
+      "get_bank_stats",
+      "get_page_tree",
+      "search_pages",
+      "get_page",
+      "list_sessions",
+      "search_sessions",
+      "get_session",
+      "list_knowledge_banks",
+      "get_knowledge_bank",
+      "search_knowledge_bank",
+      "list_knowledge_documents",
+      "get_knowledge_document",
+      "list_knowledge_tags",
+      "search_docs"
+    ],
+    "write": [
+      "retain",
+      "sync_retain",
+      "create_bank",
+      "create_mental_model",
+      "update_mental_model",
+      "refresh_mental_model",
+      "create_directive",
+      "update_memory",
+      "cancel_operation",
+      "update_bank",
+      "create_page_folder",
+      "create_page",
+      "update_page_node",
+      "create_knowledge_bank",
+      "ingest_knowledge_text"
+    ],
+    "destructive": [
+      "delete_mental_model",
+      "clear_mental_model",
+      "delete_directive",
+      "invalidate_memory",
+      "update_document",
+      "delete_document",
+      "delete_bank",
+      "clear_memories",
+      "delete_page_node",
+      "delete_knowledge_bank",
+      "delete_knowledge_document",
+      "delete_memory"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  }
+}
