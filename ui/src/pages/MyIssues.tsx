@@ -9,7 +9,7 @@ import { StatusIcon } from "../components/StatusIcon";
 import { EntityRow } from "../components/EntityRow";
 import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
-import { QueryErrorState, useQueryView } from "../components/QueryView";
+import { QueryErrorState, isQueryViewSettled, useQueryView } from "../components/QueryView";
 import { formatDate } from "../lib/utils";
 import { ListTodo } from "lucide-react";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
@@ -33,7 +33,7 @@ export function MyIssues() {
   });
   const { data: issues, isLoading } = issuesQuery;
   const issuesView = useQueryView(issuesQuery);
-  const pageReady = !selectedCompanyId || (!isLoading && !issuesQuery.isPending && issuesView.kind !== "loading" && issuesView.kind !== "reconnecting");
+  const pageReady = !selectedCompanyId || isQueryViewSettled(issuesView.kind);
   usePageContentReady(pageReady, null, { enabled: Boolean(selectedCompanyId) });
 
   if (!selectedCompanyId) {

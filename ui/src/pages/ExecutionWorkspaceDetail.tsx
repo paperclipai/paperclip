@@ -5,7 +5,7 @@ import { Link, Navigate, useLocation, useNavigate, useParams } from "@/lib/route
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ExecutionWorkspace, Issue, Project, ProjectWorkspace, RoutineListItem, WorkspaceOperation } from "@paperclipai/shared";
 import { Copy, ExternalLink, Loader2, Play, Repeat } from "lucide-react";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { QueryErrorState, isQueryViewSettled, useQueryView } from "@/components/QueryView";
 import { describeError } from "@/api/errors";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardAction } from "@/components/ui/card";
@@ -986,8 +986,8 @@ export function ExecutionWorkspaceDetail() {
     },
   });
 
-  const workspaceReady = !workspaceQuery.isLoading && !workspaceQuery.isPending && workspaceView.kind !== "loading" && workspaceView.kind !== "reconnecting" && (workspaceView.kind === "error" || Boolean(workspace && form && initialState));
-  const linkedIssuesReady = !linkedIssuesQuery.isLoading && !linkedIssuesQuery.isPending && linkedIssuesView.kind !== "loading" && linkedIssuesView.kind !== "reconnecting";
+  const workspaceReady = isQueryViewSettled(workspaceView.kind) && (workspaceView.kind === "error" || Boolean(workspace && form && initialState));
+  const linkedIssuesReady = isQueryViewSettled(linkedIssuesView.kind);
   const redirectingWorkspaceTab = Boolean(workspaceId && (activeTab === null || (activeTab === "configuration" && workspaceVisibilityLoaded && !workspaceIsolationControlsVisible)));
   usePageContentReady(workspaceView.kind === "error" ? true : activeTab === "issues" ? workspaceReady && linkedIssuesReady : workspaceReady && (activeTab !== "configuration" || workspaceVisibilityLoaded), null, { enabled: Boolean(workspaceId) && !redirectingWorkspaceTab });
 
