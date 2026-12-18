@@ -607,4 +607,40 @@ describe("Dashboard and ActiveAgentsPanel waterfall elimination", () => {
     expect(container.textContent).toContain("Agents (rerendered)");
     expect(idReads).toBe(readsAfterInitialRender);
   });
+
+  it("does not duplicate dashboard summary or activity fetches across remount or window focus while fresh", async () => {
+    api.dashboardSummary.mockResolvedValue(makeDashboardSummary());
+    api.listActivity.mockResolvedValue([]);
+    api.liveRuns.mockResolvedValue([]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Dashboard />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(api.dashboardSummary).toHaveBeenCalledTimes(1);
+      expect(api.listActivity).toHaveBeenCalledTimes(1);
+    });
+
+    await act(async () => {
+      root.render(<QueryClientProvider client={client}><div /></QueryClientProvider>);
+    });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Dashboard />
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+
+    expect(api.dashboardSummary).toHaveBeenCalledTimes(1);
+    expect(api.listActivity).toHaveBeenCalledTimes(1);
+  });
 });

@@ -49,6 +49,7 @@ const DASHBOARD_ACTIVITY_LIMIT = 10;
 const DASHBOARD_RECENT_TASK_LIMIT = 10;
 const DASHBOARD_VISIBLE_AGENT_CARDS = 4;
 const DASHBOARD_FOLLOWER_LIVE_RUNS_WAIT_MS = 250;
+const DASHBOARD_HOT_PATH_STALE_MS = 30_000;
 const EMPTY_ISSUE_IDS: string[] = [];
 
 type SummaryBatchQueryOptions = {
@@ -225,6 +226,8 @@ export function Dashboard() {
     queryKey: dashboardQueryKey,
     queryFn: () => dashboardApi.summary(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: DASHBOARD_HOT_PATH_STALE_MS,
+    refetchOnWindowFocus: false,
   });
   const { data, isLoading, dataUpdatedAt: dashboardUpdatedAt } = dashboardQuery;
   const dashboardView = useQueryView(dashboardQuery);
@@ -317,6 +320,8 @@ export function Dashboard() {
     queryKey: activityQueryKey,
     queryFn: () => activityApi.list(selectedCompanyId!, { limit: DASHBOARD_ACTIVITY_LIMIT }),
     enabled: !!selectedCompanyId,
+    staleTime: DASHBOARD_HOT_PATH_STALE_MS,
+    refetchOnWindowFocus: false,
   });
   usePublishSharedQueryData(sharedActivity, activity, activityUpdatedAt);
 
