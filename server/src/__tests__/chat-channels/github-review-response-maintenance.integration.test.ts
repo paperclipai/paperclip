@@ -82,6 +82,79 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
         eq(chatActions.kind, "github_response_comment"), sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`));
       expect(open).toHaveLength(statusCase === "paused" ? 0 : 1);
     });
+    it("keeps a published review while a later request progresses and replies in its own comment", async () => {
+      const f = await publicationRetryFixture();
+      await f.service.execute(f.session, "submit_review", f.assessment, "review-before-question");
+      const [mainId] = [...f.responseComments.keys()];
+      const mainBody = f.responseComments.get(mainId)!.body;
+      const [sharedBefore] = await db.select().from(chatActions).where(and(
+        eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_pr_response_comment")));
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.run.id));
+
+      const thread = makeThread({ channelId: "paperclipai/paperclip", id: f.conversation.externalThreadId }).thread;
+      await deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread,
+        trigger: "mention", message: makeMessage({ id: "41802", text: "Can you explain this?", userId: "42", userName: "octocat", mentioned: true }) });
+      await githubResponseCommentService(db, f.providerFetch).processPending();
+      expect(f.responseComments.get(mainId)!.body).toBe(mainBody);
+
+      const [next] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
+        status: "running", runtimeMode: "native", contextSnapshot: await chatWakeContext({
+          endpointId: f.endpoint.id, issueId: f.conversation.issueId, provider: "github", providerMessageId: "41802",
+        }) }).returning();
+      const session = { ...f.session, runId: next.id };
+      await f.service.execute(session, "update_comment", { body: "Checking the question", idempotencyKey: "question-progress" });
+      const replyId = [...f.responseComments.keys()].find(id => id !== mainId)!;
+      expect(f.responseComments.get(replyId)?.body).toContain("Checking the question");
+      expect(f.responseComments.get(mainId)!.body).toBe(mainBody);
+
+      await f.service.execute(session, "comment", { body: "Here is the answer", idempotencyKey: "question-answer" });
+      expect([...f.responseComments.keys()]).toEqual([mainId, replyId]);
+      expect(f.responseComments.get(replyId)?.body).toContain("Here is the answer");
+      expect(f.responseComments.get(mainId)!.body).toBe(mainBody);
+      const [delivery] = await db.select().from(chatDeliveries).where(and(eq(chatDeliveries.endpointId, f.endpoint.id),
+        eq(chatDeliveries.providerEventId, `${thread.id}:41802`)));
+      const [response] = await db.select().from(chatActions).where(and(eq(chatActions.deliveryId, delivery.id),
+        eq(chatActions.kind, "github_response_comment")));
+      expect(response).toMatchObject({ status: "processed", result: { id: String(replyId), final: true } });
+      expect((await db.select().from(chatActions).where(eq(chatActions.id, sharedBefore!.id)))[0]!.result).toEqual(sharedBefore!.result);
+      const late = await f.service.execute(session, "update_comment", {
+        body: "Late progress", idempotencyKey: "question-late-progress",
+      });
+      expect(late).toMatchObject({ status: "failed", receipt: { code: "publication_failed", retryable: false } });
+      expect(f.responseComments.get(replyId)?.body).toContain("Here is the answer");
+      expect(f.responseComments.get(mainId)!.body).toBe(mainBody);
+    });
+    it("publishes a later request's failure in its detached progress comment", async () => {
+      const f = await publicationRetryFixture();
+      await f.service.execute(f.session, "submit_review", f.assessment, "review-before-failure");
+      const [mainId] = [...f.responseComments.keys()];
+      const mainBody = f.responseComments.get(mainId)!.body;
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.run.id));
+
+      const thread = makeThread({ channelId: "paperclipai/paperclip", id: f.conversation.externalThreadId }).thread;
+      await deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread,
+        trigger: "mention", message: makeMessage({ id: "41802", text: "Can you check this?", userId: "42", userName: "octocat", mentioned: true }) });
+      await githubResponseCommentService(db, f.providerFetch).processPending();
+      const [next] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
+        status: "running", runtimeMode: "native", contextSnapshot: await chatWakeContext({
+          endpointId: f.endpoint.id, issueId: f.conversation.issueId, provider: "github", providerMessageId: "41802",
+        }) }).returning();
+      const session = { ...f.session, runId: next.id };
+      await f.service.execute(session, "update_comment", { body: "Checking the failure", idempotencyKey: "failure-progress" });
+      const replyId = [...f.responseComments.keys()].find(id => id !== mainId)!;
+      await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, next.id));
+
+      await githubResponseCommentService(db, f.providerFetch).failRun({ companyId: f.companyId,
+        endpointId: f.endpoint.id, issueId: f.conversation.issueId!, runId: next.id,
+        body: "This turn ended without publishing a final response. See the Paperclip task for details." });
+      expect(f.responseComments.get(mainId)!.body).toBe(mainBody);
+      expect(f.responseComments.get(replyId)?.body).toContain("without publishing a final response");
+      const [delivery] = await db.select().from(chatDeliveries).where(and(eq(chatDeliveries.endpointId, f.endpoint.id),
+        eq(chatDeliveries.providerEventId, `${thread.id}:41802`)));
+      const [response] = await db.select().from(chatActions).where(and(eq(chatActions.deliveryId, delivery.id),
+        eq(chatActions.kind, "github_response_comment")));
+      expect(response).toMatchObject({ status: "processed", result: { id: String(replyId), final: true } });
+    });
     it("settles an older request's status without posting when a newer main GitHub PR request is active", async () => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418");
       // The first request's run stopped before the next request arrived.

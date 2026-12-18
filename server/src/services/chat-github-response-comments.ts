@@ -1,7 +1,7 @@
 import { and, asc, desc, eq, gt, inArray, ne, or, sql } from "drizzle-orm";
 import {
   chatActions, chatConversations, chatDeliveries, chatEndpoints,
-  chatEndpointResources, chatGitHubConfigurations, chatMessageLinks, heartbeatRuns, issues,
+  chatEndpointResources, chatGitHubConfigurations, chatGitHubReviews, chatMessageLinks, heartbeatRuns, issues,
   fastResponseRequests, chatPublications,
   type Db,
 } from "@paperclipai/db";
@@ -51,12 +51,13 @@ const responseCommentDeleted = (error: unknown) => {
 };
 const responseMarker = (source: Source) => isMainPullResponse(source) ? pullResponseMarker(source) : requestResponseMarker(source);
 
-async function findResponseComment(source: Source, api: Api, legacyMarkers: string[] = []): Promise<Comment | null> {
+async function findResponseComment(source: Source, api: Api, legacyMarkers: string[] = [],
+  marker = responseMarker(source)): Promise<Comment | null> {
   const list = source.replyId ? `/pulls/${source.number}/comments` : `/issues/${source.number}/comments`;
   let legacy: Comment | null = null;
   for (let page = 1; page <= 100; page++) {
     const rows = await api.request<Comment[]>(`${list}?per_page=100&page=${page}`);
-    const found = rows.find(row => row.body?.includes(responseMarker(source)) && row.user?.login === source.endpoint.botUsername);
+    const found = rows.find(row => row.body?.includes(marker) && row.user?.login === source.endpoint.botUsername);
     if (found) return found;
     legacy ??= rows.find(row => legacyMarkers.some(marker => row.body?.includes(marker)) && row.user?.login === source.endpoint.botUsername) ?? null;
     if (rows.length < 100) return legacy;
@@ -97,19 +98,34 @@ export async function writeGitHubResponseComment(
   db: Db, source: Source, api: Api, lease: Lease,
   input: { body: string; final: boolean; versionAt?: Date; acknowledgement?: boolean; preserveFinal?: boolean; pausedVersion?: string;
     /** A Paperclip status notice (paused, stopped, no reply), not the agent's own words. */
-    status?: boolean },
+    status?: boolean; reviewSummary?: boolean },
   assertCurrent: () => Promise<void>,
 ) {
   await assertCurrent();
   const response = await stageResponse(db, source);
   const shared = isMainPullResponse(source);
-  const target = shared ? await stagePullResponse(db, source) : response;
+  const mainTarget = shared ? await stagePullResponse(db, source) : response;
+  const [protectedReview] = shared && !input.reviewSummary && mainTarget.result?.id
+    ? await db.select({ id: chatGitHubReviews.id }).from(chatGitHubReviews).where(and(
+        eq(chatGitHubReviews.companyId, source.endpoint.companyId),
+        eq(chatGitHubReviews.endpointId, source.endpoint.id),
+        eq(chatGitHubReviews.repositoryId, String(source.repositoryId)),
+        eq(chatGitHubReviews.pullNumber, source.number),
+        eq(chatGitHubReviews.summaryId, String(mainTarget.result.id)),
+        ne(chatGitHubReviews.deliveryId, source.delivery.id),
+      )).limit(1) : [];
+  const hasDetachedReply = Boolean(response.result?.id && response.result.id !== mainTarget.result?.id);
+  const detachedReply = Boolean(protectedReview && !input.acknowledgement && (!input.status || hasDetachedReply));
+  const sharedTarget = shared && !detachedReply;
+  const target = sharedTarget ? mainTarget : detachedReply && response.result?.id === mainTarget.result?.id
+    ? { ...response, result: null }
+    : response;
   const versionAt = input.versionAt ?? source.delivery.createdAt;
   // The main PR comment is shared by every request. A status notice for one
   // request never replaces a newer response or a published review: it settles
   // that request against the comment as it stands, so nothing retries it later.
   const settleStatus = async (current: { id: string; url: string }, code: string) => {
-    if (shared) await retireLegacyResponsePlaceholder(source, response.result, current, api, assertCurrent);
+    if (sharedTarget) await retireLegacyResponsePlaceholder(source, response.result, current, api, assertCurrent);
     await lease.commit(async tx => {
       await tx.update(chatActions).set({ status: "processed", result: {
         ...current, final: true, code, versionAt: versionAt.toISOString(),
@@ -123,10 +139,10 @@ export async function writeGitHubResponseComment(
     return current;
   };
   if (target.result?.id && Date.parse(String(target.result.versionAt)) > versionAt.getTime()) {
-    if (shared && input.status)
+    if (sharedTarget && input.status)
       return settleStatus({ id: String(target.result.id), url: String(target.result.url) }, "status_superseded");
     if (!input.acknowledgement) throw conflict("A newer GitHub response has already been published");
-    if (shared) await retireLegacyResponsePlaceholder(source, response.result,
+    if (sharedTarget) await retireLegacyResponsePlaceholder(source, response.result,
       { id: String(target.result.id), url: String(target.result.url) }, api, assertCurrent);
     await lease.commit(async tx => { await tx.update(chatActions).set({ status: "processed", result: {
       ...response.result, id: target.result!.id, url: target.result!.url,
@@ -135,7 +151,7 @@ export async function writeGitHubResponseComment(
     return { id: String(target.result.id), url: String(target.result.url) };
   }
   // A delayed acknowledgement or progress retry must never replace a result.
-  if (response.result?.id && (!shared || response.result.id === target.result?.id) && (input.acknowledgement || (response.result.final === true && !input.final) ||
+  if (response.result?.id && (!sharedTarget || response.result.id === target.result?.id) && (input.acknowledgement || (response.result.final === true && !input.final) ||
       (input.versionAt && Date.parse(String(response.result.versionAt)) > input.versionAt.getTime()))) {
     if (!input.acknowledgement && response.result.final === true && !input.final)
       throw conflict("This GitHub response is already final");
@@ -147,7 +163,7 @@ export async function writeGitHubResponseComment(
     });
     return { id: String(response.result.id), url: String(response.result.url) };
   }
-  const marker = responseMarker(source);
+  const marker = sharedTarget ? pullResponseMarker(source) : requestResponseMarker(source);
   const list = source.replyId ? `/pulls/${source.number}/comments` : `/issues/${source.number}/comments`;
   const item = source.replyId ? "/pulls/comments" : "/issues/comments";
   await assertCurrent();
@@ -167,32 +183,32 @@ export async function writeGitHubResponseComment(
     if (!previous.body?.includes(marker) || previous.user?.login !== source.endpoint.botUsername)
       throw forbidden("GitHub response is no longer owned by this App");
   } else {
-    previous = await findResponseComment(source, api, shared ? await legacyPullResponseMarkers(db, source) : []);
+    previous = await findResponseComment(source, api, sharedTarget ? await legacyPullResponseMarkers(db, source) : [], marker);
   }
   await assertCurrent();
   const providerVersion = previous?.body?.match(/<!-- paperclip-response-version:([^ ]+) -->/)?.[1];
   const keepsResponse = holdsPublishedResponse(previous?.body);
-  if (shared && input.status && previous && (keepsResponse || (providerVersion && Date.parse(providerVersion) > versionAt.getTime())))
+  if (sharedTarget && input.status && previous && (keepsResponse || (providerVersion && Date.parse(providerVersion) > versionAt.getTime())))
     return settleStatus({ id: String(previous.id), url: previous.html_url }, keepsResponse ? "published_response_kept" : "status_superseded");
   if (providerVersion && Date.parse(providerVersion) > versionAt.getTime()) throw conflict("A newer GitHub response has already been published");
-  const sameRequest = !shared || previous?.body?.includes(requestResponseMarker(source)) === true;
+  const sameRequest = !sharedTarget || previous?.body?.includes(requestResponseMarker(source)) === true;
   const alreadyFinal = sameRequest && previous?.body?.includes("<!-- paperclip-response-state:final -->") === true;
-  const body = `${projectSafeChatPublicationText(input.body)}\n\n${marker}${shared ? `\n${requestResponseMarker(source)}` : ""}\n<!-- paperclip-response-version:${versionAt.toISOString()} -->${input.status ? `\n${statusMarker}` : ""}${input.final ? "\n<!-- paperclip-response-state:final -->" : ""}`;
-  const preserved = previous && (previous.body === body || (input.acknowledgement && (sameRequest || (shared && previous.body?.includes("<!-- paperclip-response-state:final -->")))) || (alreadyFinal && !input.final) ||
+  const body = `${projectSafeChatPublicationText(input.body)}\n\n${marker}${sharedTarget ? `\n${requestResponseMarker(source)}` : ""}\n<!-- paperclip-response-version:${versionAt.toISOString()} -->${input.status ? `\n${statusMarker}` : ""}${input.final ? "\n<!-- paperclip-response-state:final -->" : ""}`;
+  const preserved = previous && (previous.body === body || (input.acknowledgement && (sameRequest || (sharedTarget && previous.body?.includes("<!-- paperclip-response-state:final -->")))) || (alreadyFinal && !input.final) ||
     (input.preserveFinal && previous.body?.includes("<!-- paperclip-response-state:final -->"))) ? previous : null;
-  const posted = preserved && (!shared || preserved.body?.includes(marker)) ? preserved : await api.request<Comment>(
+  const posted = preserved && (!sharedTarget || preserved.body?.includes(marker)) ? preserved : await api.request<Comment>(
     previous ? `${item}/${previous.id}` : source.replyId
       ? `/pulls/${source.number}/comments/${source.replyId}/replies` : list,
     { method: previous ? "PATCH" : "POST", body: { body: preserved ? `${preserved.body}\n${marker}` : body } },
   );
   if (!posted || !Number.isSafeInteger(posted.id) || posted.id <= 0 || !posted.html_url)
     throw conflict("GitHub response delivery was not confirmed");
-  if (shared) await retireLegacyResponsePlaceholder(source, response.result,
+  if (sharedTarget) await retireLegacyResponsePlaceholder(source, response.result,
     { id: String(posted.id), url: posted.html_url }, api, assertCurrent);
   await assertCurrent();
   const receipt = { id: String(posted.id), url: posted.html_url };
   await lease.commit(async tx => {
-    if (shared) await tx.update(chatActions).set({ result: {
+    if (sharedTarget && !protectedReview) await tx.update(chatActions).set({ result: {
       ...receipt, final: input.final || alreadyFinal || Boolean(preserved?.body?.includes("<!-- paperclip-response-state:final -->")),
       versionAt: versionAt.toISOString(), deliveryId: source.delivery.id,
     }, updatedAt: new Date() }).where(eq(chatActions.id, target.id));

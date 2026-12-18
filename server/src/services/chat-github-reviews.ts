@@ -1603,7 +1603,7 @@ export function githubChatReviewService(
               if (!currentSummarySource.policy.publishSummary)
                 throw forbidden("Summary publication is disabled");
               const published = await writeGitHubResponseComment(db, source, api, lease, {
-                body: `${summary}\n\n${summaryMarker}`, final: true, versionAt: action.createdAt,
+                body: `${summary}\n\n${summaryMarker}`, final: true, versionAt: action.createdAt, reviewSummary: true,
               }, async () => { await currentHead(review.headSha); });
               const isNewSummary = !review.publicationReceipts.summary;
               summaryReceipt = { id: Number(published.id), html_url: published.url };
