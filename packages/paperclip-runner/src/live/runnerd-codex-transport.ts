@@ -94,6 +94,9 @@ import {
   type RunnerProcessConnection,
   type DurablePrpControlPlaneOptions,
   runAttachToolCatalogFits,
+  runAttachToolCatalogBytes,
+  initialCatalogRejections,
+  type InitialCatalogIdentity,
 } from "../control-plane/durable-prp-control-plane.js";
 import {
   type QualifiedAcpxAgent,
@@ -8926,6 +8929,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       abortOnClose,
       isClosed: () => this.#closed,
       throwIfFailed: () => this.#throwIfFailed(),
+      identity: this.#core?.store.state.identity,
       command: () => commandId === undefined
         ? this.#core?.store.state.commands.find((candidate) => candidate.type === type)
         : this.#core?.getCommand(commandId),
@@ -10693,6 +10697,21 @@ export function createStateChangeWaiterSet() {
   };
 }
 
+export function rejectedInitialCatalogCommand(error: unknown, identity: InitialCatalogIdentity, input: {
+  reserved: readonly Readonly<Record<string, unknown>>[];
+  direct: readonly Readonly<Record<string, unknown>>[];
+}): string | null {
+  if (!(error instanceof Error) || input.direct.length === 0) return null;
+  const receipt = initialCatalogRejections.get(error);
+  if (!receipt || receipt.runId !== identity.runId || receipt.runnerInstanceId !== identity.runnerInstanceId
+      || receipt.normalizedSessionId !== identity.normalizedSessionId) return null;
+  const required = [...input.reserved, ...codexSemanticToolSpecs()];
+  const initial = authorizedToolSet([...required, ...input.direct]);
+  if (initial.catalogDigest !== receipt.catalogDigest
+      || runAttachToolCatalogBytes(initial) - runAttachToolCatalogBytes(authorizedToolSet(required)) < receipt.requiredReduction) return null;
+  return receipt.commandId;
+}
+
 export async function waitForRunnerCommand(input: {
   type: string;
   deadline: number;
@@ -10701,7 +10720,8 @@ export async function waitForRunnerCommand(input: {
   abortOnClose: boolean;
   isClosed: () => boolean;
   throwIfFailed: () => void;
-  command: () => { status: string; result?: unknown } | undefined;
+  identity?: DurableRecoveryIdentity;
+  command: () => { status: string; result?: unknown; commandId?: string; controllerSeq?: number; payload?: unknown } | undefined;
   runnerHasExited: () => Promise<boolean>;
   failureCode: () => string;
   /** Bounded, content-free evidence of what the command waited behind. */
@@ -10734,6 +10754,17 @@ export async function waitForRunnerCommand(input: {
       const error = new Error(`PRP command ${input.type} ${command.status}: ${JSON.stringify(reportedResult,
         (key, value) => key === "providerFailure" ? undefined : value)}`) as RunnerCommandFailure;
       Object.defineProperty(error, "runnerCommandResult", { value: structuredClone(command.result), enumerable: false });
+      if (input.identity && input.type === "run.prepare" && command.controllerSeq === 1 && command.status === "failed"
+          && detail.code === "command_execution_failed" && detail.classification === "initial_tool_catalog_capacity"
+          && detail.providerFailure === undefined && detail.sidecarRejection === undefined) {
+        const result = record(command.result);
+        const catalogDigest = record(record(command.payload).authorizedTools).catalogDigest;
+        if (command.commandId && result.commandId === command.commandId && result.commandType === input.type
+            && result.controllerSeq === command.controllerSeq && result.status === command.status && typeof catalogDigest === "string") {
+          const { runId, runnerInstanceId, normalizedSessionId } = input.identity;
+          initialCatalogRejections.set(error, { runId, runnerInstanceId, normalizedSessionId, catalogDigest, commandId: command.commandId, requiredReduction: 1 });
+        }
+      }
       throw error;
     }
     return false;

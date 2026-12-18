@@ -36,7 +36,7 @@ use crate::managed_provider::{
 };
 use crate::provider_bridge::{AuthorizedTool, ToolResult};
 
-const MAX_AGENTCORE_TOOLS: usize = 64;
+pub(crate) const MAX_AGENTCORE_TOOLS: usize = 64;
 // Harness invocations can spend substantial time starting a new runtime before
 // response headers (and therefore the event stream) are available. Allow a
 // bounded cold start, but leave enough of the eval's outer deadline for the

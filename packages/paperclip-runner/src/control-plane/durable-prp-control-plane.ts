@@ -83,6 +83,13 @@ const retirementCommandReserve = 64;
 const maxJournalCommands = maxCommands + retirementCommandReserve;
 const maxCommandsAtAttach = 32;
 const maxEventsPerAck = 64;
+export type InitialCatalogIdentity = Pick<DurableRecoveryIdentity, "runId" | "runnerInstanceId" | "normalizedSessionId">;
+export const initialCatalogRejections = new WeakMap<Error, InitialCatalogIdentity & {
+  catalogDigest: string;
+  commandId: string;
+  requiredReduction: number;
+}>();
+
 class CommandJournalLimitError extends Error {
   constructor(readonly code: "command_payload_too_large" | "command_journal_full") {
     super(`Durable PRP command journal bound exceeded: ${code}.`);
@@ -4352,8 +4359,17 @@ export class DurablePrpControlPlane {
       status: "pending",
       result: null,
     };
-    if (Buffer.byteLength(JSON.stringify(command)) > maxCommandBytes)
-      throw new CommandJournalLimitError("command_payload_too_large");
+    const commandBytes = Buffer.byteLength(JSON.stringify(command));
+    if (commandBytes > maxCommandBytes) {
+      const error = new CommandJournalLimitError("command_payload_too_large");
+      const catalog = command.payload.authorizedTools;
+      if (controllerSeq === 1 && type === "run.prepare" && isRecord(catalog) && typeof catalog.catalogDigest === "string") {
+        const { runId, runnerInstanceId, normalizedSessionId } = this.#identity;
+        initialCatalogRejections.set(error, { runId, runnerInstanceId, normalizedSessionId,
+          commandId: command.commandId, catalogDigest: catalog.catalogDigest, requiredReduction: commandBytes - maxCommandBytes });
+      }
+      throw error;
+    }
     const journalLength = this.#store.state.commands.length;
     const isTerminalToolResult =
       type === "semantic_tool.result"
