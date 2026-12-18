@@ -8,7 +8,7 @@ import { resolveGrokDisableWebSearch, admittedGrokWebSearchPolicy } from "../dri
 import { PRP_COMPLETION_TOOL_NAME, PRP_COMPLETION_RESULT_BRIDGE_INPUT_SCHEMA } from "../contracts/completion-result.js";
 import { RunnerLaunchPreparationStore } from "./runner-launch-preparation-store.js";
 import type { PreparedRunnerProviderLaunch, RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
-import { preparedRunnerLaunchWorkingDirectory, validatePreparedRunnerLaunch, runnerLaunchSettingsMatch, runnerProviderLaunchRequirements, createRunnerProviderLaunch, createRunnerdCodexAppServerArgs, codexRuntimeContextReadOnlyRoots, trustedRuntimeReadOnlyRoots } from "./runner-provider-launch.js";
+import { preparedRunnerLaunchWorkingDirectory, validatePreparedRunnerLaunch, runnerLaunchRequirementsDigest, runnerLaunchSettingsMatch, runnerProviderLaunchRequirements, createRunnerProviderLaunch, createRunnerdCodexAppServerArgs, codexRuntimeContextReadOnlyRoots, trustedRuntimeReadOnlyRoots } from "./runner-provider-launch.js";
 export { createRunnerdCodexAppServerArgs, resolveRunnerdAcpxPermissionMode, trustedRuntimeReadOnlyRoots, withCodexCollaborationRuntimeInstructions } from "./runner-provider-launch.js";
 import { applyProviderObservabilityEnvironment, redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
 import type { RunnerExecutionDriver } from "../control-plane/runner-execution-driver.js";
@@ -7715,32 +7715,62 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const preparations = new RunnerLaunchPreparationStore(this.#root);
       const saved = preparations.load(desiredIdentity);
       const previous = preparations.load(controlPlaneIdentity(controlPlaneState!));
-      if ((exactAuthority || warmRecovery !== null) && !saved) {
-        throw new Error("runner_launch_recovery_requirements_unavailable");
-      }
       const { paperclipNextAuthority: _authority, ...savedAttachment } =
         warmRecovery ? core.getCommand(warmRecovery.commandId)!.payload : {};
       const template = warmRecovery ? structuredClone(savedAttachment)
         : rotatedRunAttachPayload(controlPlaneState!, desiredIdentity, this.#authorizedTools,
           this.options.resumeCompletionContract);
+      const recordedProvider = warmRecovery
+        ? core.getCommand(warmRecovery.commandId)?.payload.provider
+        : exactAuthority ? record(controlPlaneState!.runAttachTemplate).provider : undefined;
+      const preparedContext = this.options.runtimeContext === undefined
+        ? previous?.requirements.runtimeContext
+          ?? ((exactAuthority || warmRecovery !== null)
+            ? (record(template.provider).runtimeContext as NativeRuntimeContextSnapshot | null | undefined) ?? null
+            : null)
+        : this.options.runtimeContext;
+      const preparedInstructions = this.options.baseInstructions
+        ?? (previous?.requirements.runtimeContext
+          ? retargetComposedInstructions(previous.requirements.instructions, previous.requirements.runtimeContext, preparedContext)
+          : previous?.requirements.instructions ?? String(record(template.provider).instructions ?? ""));
+      let recoveryPrepared = saved?.prepared;
+      let recoveryRequirements = saved?.requirements;
       if (saved) {
-        const recordedProvider = warmRecovery
-          ? core.getCommand(warmRecovery.commandId)?.payload.provider
-          : exactAuthority ? record(controlPlaneState!.runAttachTemplate).provider : undefined;
         if ((exactAuthority || warmRecovery !== null)
           && (recordedProvider === undefined || controllerCommandDigest(recordedProvider) !== controllerCommandDigest(saved.prepared.provider))) {
           throw new Error("runner_prepared_launch_recovery_changed");
         }
         template.provider = saved.prepared.provider;
+      } else if (exactAuthority || warmRecovery !== null) {
+        // Legacy adoption without authorizeRunnerAdoption still requires the
+        // local launch-preparation record; fresh-controller relaunches can
+        // reconstruct and validate it from the durable control-plane checkpoint.
+        const configurationId = !this.options.adoptExistingRunner
+          ? core.preparedLaunchConfigurationId(desiredIdentity)
+          : undefined;
+        if (!configurationId || !recordedProvider || typeof recordedProvider !== "object" || Array.isArray(recordedProvider)) {
+          throw new Error("runner_launch_recovery_requirements_unavailable");
+        }
+        const prior = record(recordedProvider);
+        const reconstructedRequirements = runnerProviderLaunchRequirements(this.options, desiredIdentity, {
+          model: prior.model,
+          approvalPolicy: prior.approvalPolicy,
+          permissions: prior.readOnly === true || record(prior.providerPolicy).readOnly === true || prior.collaborationMode === "plan"
+            ? "paperclip-runner-workspace-read-only" : "paperclip-runner-workspace-only",
+          conversationMode: prior.conversationMode,
+          config: { include_collaboration_mode_instructions: prior.includeCollaborationModeInstructions !== false },
+        }, preparedContext, preparedInstructions);
+        const reconstructedPrepared: PreparedRunnerProviderLaunch = {
+          configurationId,
+          requirementsDigest: runnerLaunchRequirementsDigest(reconstructedRequirements),
+          provider: structuredClone(recordedProvider as Record<string, unknown>),
+        };
+        validatePreparedRunnerLaunch(reconstructedRequirements, reconstructedPrepared);
+        recoveryPrepared = reconstructedPrepared;
+        recoveryRequirements = reconstructedRequirements;
       }
-      const preparedContext = this.options.runtimeContext === undefined
-        ? previous?.requirements.runtimeContext ?? null : this.options.runtimeContext;
-      const preparedInstructions = this.options.baseInstructions
-        ?? (previous?.requirements.runtimeContext
-          ? retargetComposedInstructions(previous.requirements.instructions, previous.requirements.runtimeContext, preparedContext)
-          : previous?.requirements.instructions ?? String(record(template.provider).instructions ?? ""));
       environmentPrepared = await this.#prepareOwnedProvider(template, desiredIdentity,
-        preparedContext, preparedInstructions, saved?.prepared, saved?.requirements);
+        preparedContext, preparedInstructions, recoveryPrepared, recoveryRequirements);
       this.#runAttachTemplate = structuredClone(template);
     }
     if (rotatedAuthority || sourceAttachmentTarget) {
