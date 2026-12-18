@@ -197,6 +197,46 @@ describe("resolveAdapterTestEnvironmentId", () => {
       }),
     ).toBe("ssh-env");
   });
+
+  it.each(["hermes_gateway", "openclaw_gateway", "http", "headless"])(
+    "returns null for outbound adapter %s even when Paperclip Sandbox is the instance default under managed-sandbox-only",
+    (adapterType) => {
+      expect(
+        resolveAdapterTestEnvironmentId({
+          adapterType,
+          agentDefaultEnvironmentId: null,
+          instanceDefaultEnvironmentId: "managed-env",
+          localDefaultEnvironmentId: null,
+          managedSandboxOnly: true,
+          managedSandboxEnvironmentId: null,
+          visibleEnvironmentIds: ["managed-env"],
+        }),
+      ).toBeNull();
+    },
+  );
+
+  it("still enforces managed-sandbox-only for host-executing adapters like process and claude_local", () => {
+    expect(() =>
+      resolveAdapterTestEnvironmentId({
+        adapterType: "process",
+        agentDefaultEnvironmentId: null,
+        instanceDefaultEnvironmentId: null,
+        localDefaultEnvironmentId: "local-env",
+        managedSandboxOnly: true,
+        managedSandboxEnvironmentId: null,
+      }),
+    ).toThrow(ManagedSandboxUnavailableForTestError);
+    expect(
+      resolveAdapterTestEnvironmentId({
+        adapterType: "claude_local",
+        agentDefaultEnvironmentId: null,
+        instanceDefaultEnvironmentId: "managed-env",
+        localDefaultEnvironmentId: null,
+        managedSandboxOnly: true,
+        managedSandboxEnvironmentId: "managed-env",
+      }),
+    ).toBe("managed-env");
+  });
 });
 
 describe("resolveManagedSandboxEnvironmentId", () => {

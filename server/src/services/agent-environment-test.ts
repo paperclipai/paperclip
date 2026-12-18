@@ -56,6 +56,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
       return kubernetes.id;
     }
     if (environmentId) return environmentId;
+    if (adapterNeedsNoManagedSandbox(adapterType)) return null;
     const settings = await instanceSettings.get();
     if (settings.defaultEnvironmentId) return settings.defaultEnvironmentId;
     if (await managedSandboxFloorActiveForAdapter(instanceSettings, { needsNoManagedSandbox: adapterNeedsNoManagedSandbox(adapterType), startsNoHostProcess: adapterStartsNoHostProcess(adapterType) })) {
@@ -121,6 +122,19 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
             message: "Selected environment was not found. The test did not run.",
           },
         ],
+        release: noopRelease,
+      };
+    }
+
+    // Outbound adapters (hermes_gateway, openclaw_gateway, http, headless)
+    // contact an external service directly from the server and never execute
+    // inside a sandbox or computer. Probe them directly without acquiring a
+    // sandbox lease or rejecting them for the instance's default environment.
+    if (adapterNeedsNoManagedSandbox(input.adapterType)) {
+      return {
+        executionTarget: null,
+        environmentName: requestedEnvironment.name,
+        fallbackChecks: [],
         release: noopRelease,
       };
     }
@@ -527,7 +541,10 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
   ): Promise<void> {
     if (!await assertAdapterTestEnvironmentBinding(companyId, environmentId)) return;
     await assertEnvironmentSelectionForCompany(environmentsSvc, companyId, environmentId, {
-      allowedDrivers: adapterType === "paperclip_runner" ? [...ADAPTER_TEST_ALLOWED_ENVIRONMENT_DRIVERS, "plugin"] : ADAPTER_TEST_ALLOWED_ENVIRONMENT_DRIVERS,
+      allowedDrivers:
+        adapterType === "paperclip_runner" || (adapterType ? adapterNeedsNoManagedSandbox(adapterType) : false)
+          ? [...ADAPTER_TEST_ALLOWED_ENVIRONMENT_DRIVERS, "plugin"]
+          : ADAPTER_TEST_ALLOWED_ENVIRONMENT_DRIVERS,
     });
   }
 
