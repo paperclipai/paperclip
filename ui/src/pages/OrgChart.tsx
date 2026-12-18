@@ -18,8 +18,10 @@ import { layoutOrganization, routeReportingEdges, type LayoutNode } from "./org-
 import { collectChartTasks } from "./org-chart/tasks";
 import { createTaskPreview } from "./org-chart/task-preview";
 import { agentsApi, type OrgNode } from "../api/agents";
+import { companyAgentsQuery } from "../lib/company-agents-query";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { queryKeys } from "../lib/queryKeys";
 import { agentUrl, cn } from "../lib/utils";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
@@ -27,7 +29,7 @@ import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
-import { QueryErrorState, useQueryView } from "../components/QueryView";
+import { QueryErrorState, isQueryViewSettled, useQueryView } from "../components/QueryView";
 import { Download, Network, Upload, Layers, Paperclip } from "lucide-react";
 import { AGENT_ROLE_LABELS, type Agent } from "@paperclipai/shared";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
@@ -156,13 +158,17 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
   });
   const { data: queriedOrgTree, isLoading } = orgTreeQuery;
   const orgTreeView = useQueryView(orgTreeQuery);
+  usePageContentReady(
+    !selectedCompanyId ||
+      providedOrgTree !== undefined ||
+      (!isLoading && !orgTreeQuery.isPending && isQueryViewSettled(orgTreeView.kind)),
+    null,
+    { enabled: !embedded && Boolean(selectedCompanyId) },
+  );
 
   const { data: queriedAgents } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId && providedAgents === undefined,
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
   });
   const orgTree = providedOrgTree ?? queriedOrgTree;
   const agents = providedAgents ?? queriedAgents;

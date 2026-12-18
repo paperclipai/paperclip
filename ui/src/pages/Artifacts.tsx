@@ -13,7 +13,7 @@ import { queryKeys } from "../lib/queryKeys";
 import { ArtifactEmptyGraphic } from "@/components/artifacts/v1/ArtifactEmptyGraphic";
 import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
-import { QueryErrorState, useQueryView } from "../components/QueryView";
+import { QueryErrorState, isQueryViewSettled, useQueryView } from "../components/QueryView";
 import { ArtifactCard } from "../components/artifacts/ArtifactCard";
 import { ArtifactGroupCard } from "../components/artifacts/ArtifactGroupCard";
 import { useSearchParams, Link } from "@/lib/router";
@@ -22,6 +22,7 @@ import { useArtifactPreview } from "@/components/artifacts/ArtifactPreview";
 import { ArtifactsListView } from "@/components/artifacts/ArtifactsListView";
 import { ArtifactSingleTile, ArtifactStackTile, ArtifactTileGrid, ArtifactsV1Filters, artifactsV1View, subjectFromCompanyArtifact, type ArtifactsV1View } from "@/components/artifacts/v1";
 import { useArtifactsV1Enabled } from "@/hooks/useArtifactsV1Enabled";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 export { ARTIFACT_KIND_FILTERS, ARTIFACT_GROUP_OPTIONS, artifactGroupByLabel } from "@/components/artifacts/ArtifactsToolbar";
 
@@ -222,6 +223,12 @@ export function Artifacts() {
     fetchNextPage,
   } = artifactsQuery;
   const artifactsView = useQueryView(artifactsQuery);
+  usePageContentReady(
+    !selectedCompanyId ||
+      (!artifactsQuery.isLoading && !artifactsQuery.isPending && isQueryViewSettled(artifactsView.kind)),
+    null,
+    { enabled: Boolean(selectedCompanyId) },
+  );
 
   useEffect(() => {
     const target = loadMoreRef.current;

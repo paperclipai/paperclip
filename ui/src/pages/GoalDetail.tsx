@@ -8,6 +8,7 @@ import { usePanel } from "../context/PanelContext";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { queryKeys } from "../lib/queryKeys";
 import { GoalProperties } from "../components/GoalProperties";
 import { GoalTree } from "../components/GoalTree";
@@ -15,7 +16,7 @@ import { StatusBadge } from "../components/StatusBadge";
 import { InlineEditor } from "../components/InlineEditor";
 import { EntityRow } from "../components/EntityRow";
 import { PageSkeleton } from "../components/PageSkeleton";
-import { QueryErrorState, useQueryView } from "../components/QueryView";
+import { QueryErrorState, isQueryViewSettled, useQueryView } from "../components/QueryView";
 import { cn, projectUrl } from "../lib/utils";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -99,6 +100,12 @@ export function GoalDetail() {
   });
   const { data: goal, isLoading, error } = goalQuery;
   const goalView = useQueryView(goalQuery);
+  usePageContentReady(
+    !goalId ||
+      (!isLoading && !goalQuery.isPending && isQueryViewSettled(goalView.kind)),
+    null,
+    { enabled: Boolean(goalId) },
+  );
   const resolvedCompanyId = goal?.companyId ?? selectedCompanyId;
 
   const { data: allGoals } = useQuery({

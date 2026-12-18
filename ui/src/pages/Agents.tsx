@@ -14,6 +14,7 @@ import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useSidebar } from "../context/SidebarContext";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { isPlatformManagedEnvironment } from "../lib/managed-sandbox-environment";
 import { AgentStatusBadge, AgentStatusCapsule } from "../components/StatusBadge";
 import { LiveRunIndicator } from "../components/LiveRunIndicator";
@@ -21,7 +22,7 @@ import { EntityRow } from "../components/EntityRow";
 import { BuiltInLifecycleChip } from "../components/BuiltInAgentBadges";
 import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
-import { QueryErrorState, useQueryView } from "../components/QueryView";
+import { QueryErrorState, isQueryViewSettled, useQueryView } from "../components/QueryView";
 import { OrgChart } from "./OrgChart";
 import { relativeTime, cn, agentRouteRef, agentUrl } from "../lib/utils";
 import type { OrgChartActions } from "../components/OrgChartControls";
@@ -258,6 +259,12 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
   const { data: agents, isLoading } = agentsQuery;
   const rosterFilters = useAgentRosterFilters(selectedCompanyId, agents);
   const agentsView = useQueryView(agentsQuery);
+  usePageContentReady(
+    !selectedCompanyId ||
+      (!isLoading && !agentsQuery.isPending && isQueryViewSettled(agentsView.kind)),
+    null,
+    { enabled: Boolean(selectedCompanyId) && requestedTab === "all" },
+  );
 
   // Map agentId -> first live run + live run count
   const liveRunByAgent = useMemo(() => {
