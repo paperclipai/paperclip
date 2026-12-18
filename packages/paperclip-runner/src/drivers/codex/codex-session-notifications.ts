@@ -175,22 +175,23 @@ function resolveDescendantOwnerTurn(
   state: CodexSessionState,
   childThreadId: string | null,
   childTurnId: string | null,
-): string | undefined {
-  if (!childThreadId) return state.activeTurnId ?? undefined;
+): { emit: boolean; turnId: string | undefined } {
+  if (!childThreadId) return { emit: false, turnId: undefined };
   const childTurnKey = childTurnId ? `${childThreadId}:${childTurnId}` : null;
   if (childTurnKey) {
     const bound = state.descendantOwnerTurnByChildTurn.get(childTurnKey);
-    if (bound !== undefined) return bound;
+    if (bound !== undefined) return { emit: true, turnId: bound };
+    if (state.descendantOwnerTurnByChildTurn.size >= MAX_DESCENDANT_CHILD_TURNS) {
+      // Fail closed when the bounded child-turn ownership table is full so an
+      // unrecorded delayed child turn can never be misattributed to a later turn.
+      return { emit: false, turnId: undefined };
+    }
   }
   const owner = state.descendantOwnerTurnByThread.get(childThreadId) ?? state.activeTurnId ?? undefined;
-  if (
-    childTurnKey &&
-    owner &&
-    state.descendantOwnerTurnByChildTurn.size < MAX_DESCENDANT_CHILD_TURNS
-  ) {
+  if (childTurnKey && owner) {
     state.descendantOwnerTurnByChildTurn.set(childTurnKey, owner);
   }
-  return owner;
+  return { emit: true, turnId: owner };
 }
 
 function notificationTransportFailureMessage(error: unknown): string {
@@ -340,23 +341,25 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
         // Bind each child turn to the root turn that spawned or continued it so
         // delayed events from earlier work stay on their original turn while
         // follow-up sendInput/resumeAgent turns reach the active turn.
-        const targetTurnId = resolveDescendantOwnerTurn(
+        const resolvedOwner = resolveDescendantOwnerTurn(
           state,
           identity.threadId,
           identity.turnId,
         );
-        for (const canonical of canonicalProviderEventsFromCodexDescendant(
-          notification.method,
-          notification.params,
-          {
-            workingDirectory: state.workspaceRoots,
-            codexSubagents: state.codexSubagents,
-          },
-        )) {
-          state.emit(canonical.eventType, canonical.payload, {
-            turnId: targetTurnId,
-            itemId: canonical.itemId,
-          });
+        if (resolvedOwner.emit) {
+          for (const canonical of canonicalProviderEventsFromCodexDescendant(
+            notification.method,
+            notification.params,
+            {
+              workingDirectory: state.workspaceRoots,
+              codexSubagents: state.codexSubagents,
+            },
+          )) {
+            state.emit(canonical.eventType, canonical.payload, {
+              turnId: resolvedOwner.turnId,
+              itemId: canonical.itemId,
+            });
+          }
         }
         if (!["thread/started", "thread/status/changed", "thread/closed"].includes(notification.method)) return;
       } else {

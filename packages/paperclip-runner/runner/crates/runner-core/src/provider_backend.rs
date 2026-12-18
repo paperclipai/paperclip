@@ -5720,11 +5720,19 @@ impl CodexCommandExecutor {
                     // Bind each child turn once to the root turn that spawned or continued
                     // it, so delayed events from earlier work never leak into a newer turn
                     // while follow-up sendInput/resumeAgent turns reach the active turn.
+                    // Fail closed if the bounded child-turn ownership table is full.
+                    let mut child_turn_capacity_exhausted = false;
                     let owner_turn = child.as_ref().and_then(|child_id| {
                         if let Some(child_turn_id) = child_turn.as_ref() {
                             let key = (child_id.clone(), child_turn_id.clone());
                             if let Some(bound) = state.descendant_child_turn_owners.get(&key) {
                                 return Some(bound.clone());
+                            }
+                            if state.descendant_child_turn_owners.len()
+                                >= crate::codex_provider::MAX_DESCENDANT_THREAD_IDS * 2
+                            {
+                                child_turn_capacity_exhausted = true;
+                                return None;
                             }
                             let resolved = state
                                 .descendant_owner_turns
@@ -5732,25 +5740,22 @@ impl CodexCommandExecutor {
                                 .cloned()
                                 .or_else(|| state.active_provider_turn_id.clone());
                             if let Some(owner) = resolved.as_ref() {
-                                if state.descendant_child_turn_owners.len()
-                                    < crate::codex_provider::MAX_DESCENDANT_THREAD_IDS * 2
-                                {
-                                    state
-                                        .descendant_child_turn_owners
-                                        .insert(key, owner.clone());
-                                }
+                                state
+                                    .descendant_child_turn_owners
+                                    .insert(key, owner.clone());
                             }
                             resolved
                         } else {
                             state.descendant_owner_turns.get(child_id).cloned()
                         }
                     });
-                    let belongs_to_other_turn = owner_turn.as_deref().is_some_and(|owner| {
-                        state
-                            .active_provider_turn_id
-                            .as_deref()
-                            .is_some_and(|active_turn| active_turn != owner)
-                    });
+                    let belongs_to_other_turn = child_turn_capacity_exhausted
+                        || owner_turn.as_deref().is_some_and(|owner| {
+                            state
+                                .active_provider_turn_id
+                                .as_deref()
+                                .is_some_and(|active_turn| active_turn != owner)
+                        });
                     let cwd = state.config.cwd.clone();
                     let provider_name = state.config.provider.clone();
                     let descendant_events: Vec<NormalizedProviderEvent> = if belongs_to_other_turn {
