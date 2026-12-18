@@ -686,7 +686,7 @@ function Settings({
               }
               detail={
                 endpoint.provider === "zulip"
-                  ? "Require an @mention to start a new stream topic. Direct messages (when allowed above) and replies in topics the bot already joined continue without repeating the mention."
+                  ? "Require an @mention to start a new stream topic or in multi-user group direct messages. 1:1 direct messages (when allowed above) and replies in stream topics the bot already joined continue without repeating the mention."
                   : "In channels, require an @mention to start a conversation with this bot. Replies in existing threads and direct messages do not require an @mention. Direct messages must be allowed above."
               }
               checked={endpoint.requireAtMention ?? false}

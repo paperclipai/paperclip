@@ -2736,8 +2736,14 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           ? currentEndpoint.allowDirectMessages
           : nonDirectDestinationAllowed(currentEndpoint, currentResource);
         const mentionStillAllowed =
-          currentEndpoint.provider !== "slack" ||
-          slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message);
+          (currentEndpoint.provider !== "slack" ||
+            slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message)) &&
+          (currentEndpoint.provider !== "zulip" ||
+            !currentEndpoint.requireAtMention ||
+            thread.isDM ||
+            (trigger === "subscribed_message" && thread.id.startsWith("zulip:stream:")) ||
+            trigger === "mention" ||
+            message.isMention === true);
         if (
           !endpointStillAllowed ||
           !mentionStillAllowed ||

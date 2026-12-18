@@ -233,7 +233,7 @@ export class ZulipChatAdapter implements Adapter<ZulipThread, ZulipRawMessage> {
     const parsed = this.decodeThreadId(threadId);
     // Zulip uses "private" messages for both 1:1 and multi-user group DMs.
     // Treat only single-recipient threads as 1:1 DMs so group DMs enforce
-    // requireAtMention on new threads and honor allowGroupChats.
+    // requireAtMention and honor allowGroupChats.
     return parsed.kind === "direct" && parsed.userIds.length === 1;
   }
 
@@ -447,7 +447,7 @@ export class ZulipChatAdapter implements Adapter<ZulipThread, ZulipRawMessage> {
         this.threadLabels.get(id) ??
         this.channelLabels.get(channelId) ??
         channelId,
-      isDM: parsed.kind === "direct",
+      isDM: this.isDM(id),
       metadata:
         parsed.kind === "stream"
           ? { streamId: parsed.streamId, topic: parsed.topic }
@@ -456,7 +456,7 @@ export class ZulipChatAdapter implements Adapter<ZulipThread, ZulipRawMessage> {
   }
 
   async fetchChannelInfo(channelId: string): Promise<ChannelInfo> {
-    const isDM = channelId.startsWith("zulip:dm:");
+    const isDM = /^zulip:dm:[1-9][0-9]*$/.test(channelId);
     return {
       id: channelId,
       name: this.channelLabels.get(channelId) ?? channelId,

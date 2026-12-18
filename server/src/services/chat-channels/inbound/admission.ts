@@ -200,7 +200,7 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
         (endpoint.provider === "zulip" &&
           currentEndpoint.requireAtMention &&
           !thread.isDM &&
-          trigger !== "subscribed_message" &&
+          !(trigger === "subscribed_message" && thread.id.startsWith("zulip:stream:")) &&
           !addressed);
       const admittedTrigger =
         slackMentionedBot === false && normalized.trigger === "mention"

@@ -590,6 +590,10 @@ describe("ZulipChatAdapter and ZulipReceiver", () => {
     expect(adapter.isDM("zulip:dm:42")).toBe(true);
     expect(adapter.isDM("zulip:dm:42,43")).toBe(false);
     expect(adapter.isDM("zulip:stream:5:b3Bz")).toBe(false);
+    expect((await adapter.fetchThread("zulip:dm:42")).isDM).toBe(true);
+    expect((await adapter.fetchThread("zulip:dm:42,43")).isDM).toBe(false);
+    expect((await adapter.fetchChannelInfo("zulip:dm:42")).isDM).toBe(true);
+    expect((await adapter.fetchChannelInfo("zulip:dm:42,43")).isDM).toBe(false);
 
     const longBody = `${"A".repeat(6_000)}\n\n${"B".repeat(6_000)}`;
     const editRes = await adapter.editMessage("zulip:stream:5:b3Bz", "123", {
