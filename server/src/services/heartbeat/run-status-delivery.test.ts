@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
-import { heartbeatRuns } from "@paperclipai/db";
+import { agents, companies, heartbeatRuns } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { publishLiveEvent } from "../live-events.js";
+import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { deliverExecutionStatuses } from "../execution-status-delivery.js";
 import { callbacks, runControlPostgresSupport, setupRunControlDatabase } from "./__tests__/run-control-fixtures.js";
 
@@ -12,6 +13,10 @@ vi.mock("../local-service-supervisor.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../local-service-supervisor.js")>(),
   terminateLocalService: vi.fn(async () => undefined),
 }));
+vi.mock("../run-secret-redaction.js", async (importOriginal) => {
+  const mod = await importOriginal<typeof import("../run-secret-redaction.js")>();
+  return { ...mod, createRunSecretRedactionRegistry: vi.fn(mod.createRunSecretRedactionRegistry) };
+});
 
 function runStatusPublishes() {
   return vi.mocked(publishLiveEvent).mock.calls.filter(call => call[0]?.type === "heartbeat.run.status");
@@ -21,7 +26,11 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat.run.status deli
   let db: Db;
   const { fixture } = setupRunControlDatabase("paperclip-heartbeat-run-status-delivery", value => { db = value; });
 
-  beforeEach(() => { vi.mocked(publishLiveEvent).mockReset(); });
+  beforeEach(async () => {
+    vi.mocked(publishLiveEvent).mockReset();
+    const mod = await vi.importActual<typeof import("../run-secret-redaction.js")>("../run-secret-redaction.js");
+    vi.mocked(createRunSecretRedactionRegistry).mockImplementation(mod.createRunSecretRedactionRegistry);
+  });
 
   async function runningRun() {
     const { company, agent } = await fixture();
@@ -36,6 +45,11 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat.run.status deli
     const deps = callbacks(db);
     await deps.setRunStatus(run.id, "cancelled");
     expect(runStatusPublishes()).toHaveLength(1);
+    expect(runStatusPublishes()[0]?.[0]?.payload).toMatchObject({
+      runId: run.id,
+      status: "cancelled",
+      deliveryId: expect.any(String),
+    });
     const [row] = await db
       .select({ deliveryId: heartbeatRuns.executionStatusDeliveryId })
       .from(heartbeatRuns)
@@ -65,6 +79,48 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat.run.status deli
       deliveryId,
     });
     expect(call?.[0]?.payload?.error).toBe("Database query failed");
+  });
+
+  it("keeps a company's deliveries pending when its secret registry cannot be prepared", async () => {
+    const bad = await fixture();
+    const [goodCompany] = await db.insert(companies).values({ name: "Run control B", issuePrefix: "RB" }).returning();
+    const [goodAgent] = await db.insert(agents).values({ companyId: goodCompany.id, name: "Controlled agent B", adapterType: "codex_local" }).returning();
+    const good = { company: goodCompany, agent: goodAgent };
+    const badDeliveryId = randomUUID();
+    const goodDeliveryId = randomUUID();
+    const [badRun] = await db.insert(heartbeatRuns).values({
+      companyId: bad.company.id, agentId: bad.agent.id, status: "failed", runtimeMode: "legacy",
+      runtimeModeResolvedAt: new Date(), errorCode: "adapter_failed",
+      executionStatusDeliveryId: badDeliveryId,
+    }).returning();
+    const [goodRun] = await db.insert(heartbeatRuns).values({
+      companyId: good.company.id, agentId: good.agent.id, status: "failed", runtimeMode: "legacy",
+      runtimeModeResolvedAt: new Date(), errorCode: "adapter_failed",
+      executionStatusDeliveryId: goodDeliveryId,
+    }).returning();
+    const mod = await vi.importActual<typeof import("../run-secret-redaction.js")>("../run-secret-redaction.js");
+    vi.mocked(createRunSecretRedactionRegistry).mockImplementation((dbArg) => {
+      const real = mod.createRunSecretRedactionRegistry(dbArg);
+      return {
+        ...real,
+        prepareRedactorForRuns: async (...args: Parameters<typeof real.prepareRedactorForRuns>) => {
+          if (args[0] === bad.company.id) throw new Error("decrypt failed");
+          return real.prepareRedactorForRuns(...args);
+        },
+      };
+    });
+    await expect(deliverExecutionStatuses(db, { publish: publishLiveEvent as never }))
+      .resolves.toMatchObject({ scanned: 2, delivered: 1 });
+    const [row] = await db
+      .select({ deliveryId: heartbeatRuns.executionStatusDeliveryId })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, badRun.id));
+    expect(row.deliveryId).toBe(badDeliveryId);
+    expect(runStatusPublishes()).toHaveLength(1);
+    expect(runStatusPublishes()[0]?.[0]?.payload).toMatchObject({
+      runId: goodRun.id,
+      deliveryId: goodDeliveryId,
+    });
   });
 
   it("keeps a newer pending delivery written after the immediate publish", async () => {
