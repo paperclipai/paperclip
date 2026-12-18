@@ -226,7 +226,9 @@ fn remember_spawned_descendants(
     params: &Value,
 ) -> Result<(), &'static str> {
     let item = &params["item"];
-    if matches!(method, "item/started" | "item/completed") && item["type"] == "subAgentActivity" {
+    if matches!(method, "item/started" | "item/updated" | "item/completed")
+        && item["type"] == "subAgentActivity"
+    {
         if params["threadId"] != root {
             return Err("invalid_spawn_lineage");
         }
@@ -235,6 +237,9 @@ fn remember_spawned_descendants(
             .ok_or("invalid_spawn_lineage")?;
         if agent_thread_id.is_empty() || agent_thread_id.len() > 240 || agent_thread_id == root {
             return Err("invalid_spawn_lineage");
+        }
+        if item.get("displayOnly").and_then(Value::as_bool) == Some(true) {
+            return Ok(());
         }
         remember_descendant_thread(ids, agent_thread_id)?;
         return Ok(());
@@ -7424,6 +7429,22 @@ mod notification_identity_tests {
         });
         remember_spawned_descendants(&mut ids, "root", "item/completed", &completed).unwrap();
         assert!(ids.contains("child-beta"));
+
+        // Display-only delegations (e.g., OpenCode proxy) stay out of descendant thread
+        // tracking so finished sessions remain eligible for host parking.
+        let display_only = json!({
+            "threadId": "root",
+            "turnId": "turn-1",
+            "item": {
+                "type": "subAgentActivity",
+                "id": "prt_task_1",
+                "kind": "running",
+                "agentThreadId": "prt_task_1",
+                "displayOnly": true
+            }
+        });
+        remember_spawned_descendants(&mut ids, "root", "item/updated", &display_only).unwrap();
+        assert!(!ids.contains("prt_task_1"));
 
         // Foreign root or invalid agentThreadId fails closed
         let mut bad_root = started.clone();

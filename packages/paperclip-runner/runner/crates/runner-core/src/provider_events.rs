@@ -1226,6 +1226,7 @@ fn codex_delegation_events(
     provider_item: &Value,
     item_id: &str,
     completed: bool,
+    updated: bool,
     mut subagents: Option<&mut std::collections::BTreeMap<String, CodexSubagentMetadata>>,
 ) -> Vec<(&'static str, Value)> {
     let item_type = string(provider_item.get("type"));
@@ -1240,7 +1241,11 @@ fn codex_delegation_events(
             string(provider_item.get("kind")),
             if completed { "completed" } else { "running" },
         );
-        let event_type = codex_delegation_event_type("spawn", child_status);
+        let event_type = if updated && child_status == "running" {
+            "delegation.updated"
+        } else {
+            codex_delegation_event_type("spawn", child_status)
+        };
         let (role, path_summary) = codex_agent_path_summary(string(provider_item.get("agentPath")));
         let prompt = optional_bounded_string(provider_item.get("prompt"), MAX_TEXT_CHARS);
         let summary = optional_bounded_string(provider_item.get("summary"), MAX_TEXT_CHARS)
@@ -2175,6 +2180,16 @@ pub fn normalize_codex_notification_with_subagents(
                         payload["subject"] = Value::String(subject);
                     }
                 }
+                if let Some(parent_raw) = provider_item
+                    .get("parentItemId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    let parent_item_id = stable_id(parent_raw, "tool-parent");
+                    if parent_item_id != item_id {
+                        payload["parentItemId"] = Value::String(parent_item_id);
+                    }
+                }
                 push(
                     &mut events,
                     if completed {
@@ -2192,9 +2207,13 @@ pub fn normalize_codex_notification_with_subagents(
                     payload,
                 );
             } else if matches!(item_type, "collabAgentToolCall" | "subAgentActivity") {
-                for (event_type, payload) in
-                    codex_delegation_events(provider_item, &item_id, completed, subagents)
-                {
+                for (event_type, payload) in codex_delegation_events(
+                    provider_item,
+                    &item_id,
+                    completed,
+                    method == "item/updated",
+                    subagents,
+                ) {
                     push(
                         &mut events,
                         event_type,
@@ -4850,5 +4869,54 @@ mod tests {
             );
             assert!(empty_wait.is_empty());
         }
+    }
+
+    #[test]
+    fn preserves_parent_item_id_on_tool_items_and_maps_sub_agent_activity_updates() {
+        let updated = normalize_codex_notification(
+            "item/updated",
+            &json!({
+                "threadId": "ses_parent",
+                "turnId": "turn-1",
+                "item": {
+                    "type": "subAgentActivity",
+                    "id": "prt_task_1",
+                    "agentThreadId": "prt_task_1",
+                    "kind": "running",
+                    "agentPath": "explore",
+                    "model": "opencode/big-pickle",
+                    "summary": "Read alpha.txt",
+                    "activitySummary": "Scanning alpha.txt"
+                }
+            }),
+        );
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].event_type, "delegation.updated");
+        assert_eq!(updated[0].payload["delegationId"], "prt_task_1");
+        assert_eq!(
+            updated[0].payload["children"][0]["model"],
+            "opencode/big-pickle"
+        );
+
+        let child_tool = normalize_codex_notification(
+            "item/completed",
+            &json!({
+                "threadId": "ses_parent",
+                "turnId": "turn-1",
+                "item": {
+                    "type": "builtinToolCall",
+                    "id": "prt_child_read_1",
+                    "tool": "read",
+                    "readOnlyHint": true,
+                    "status": "completed",
+                    "parentItemId": "prt_task_1",
+                    "output": "secret=COBALT"
+                }
+            }),
+        );
+        assert_eq!(child_tool.len(), 1);
+        assert_eq!(child_tool[0].event_type, "tool.execution.completed");
+        assert_eq!(child_tool[0].payload["executionId"], "prt_child_read_1");
+        assert_eq!(child_tool[0].payload["parentItemId"], "prt_task_1");
     }
 }
