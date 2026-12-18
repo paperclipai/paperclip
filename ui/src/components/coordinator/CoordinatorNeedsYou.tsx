@@ -17,7 +17,7 @@ import { usePanel } from "@/context/PanelContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
-import { attentionSummaryQueryOptions, useAttentionCloseActions, useAttentionEveryoneAccess, useAttentionViewFeed, useClaimAttentionItem, useDismissAttentionReceipt } from "@/hooks/useAttentionViews";
+import { useAttentionCloseActions, useAttentionEveryoneAccess, useClaimAttentionItem, useCoordinatorAttentionCounts, useDismissAttentionReceipt } from "@/hooks/useAttentionViews";
 import { Link, useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { buildDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { queryKeys } from "@/lib/queryKeys";
@@ -189,9 +189,12 @@ export function CoordinatorNeedsYou() {
     [selectedCompanyId],
   );
   // Keyed by person and view; the For you key is the one the badge reads.
-  const feed = useAttentionViewFeed(selectedCompanyId, waitingOpen ? "waiting" : view, { enabled: !historyOpen && (waitingOpen || !awaitingEveryone) });
-  const mineFeedCache = useAttentionViewFeed(selectedCompanyId, "mine", { enabled: false });
-  const summary = useQuery(attentionSummaryQueryOptions(selectedCompanyId, userId, { enabled: historyOpen }));
+  const { feed, mine, latestCounts } = useCoordinatorAttentionCounts(selectedCompanyId, {
+    view: waitingOpen ? "waiting" : view,
+    enabled: Boolean(selectedCompanyId),
+    enableFeed: !historyOpen && (waitingOpen || !awaitingEveryone),
+    enableSummaryFallback: historyOpen,
+  });
   useEffect(() => {
     setSavedIds(current => {
       const pending = new Map([...current].filter(([, hidden]) => hidden.closed || hidden.version === feed.dataUpdatedAt));
@@ -203,13 +206,6 @@ export function CoordinatorNeedsYou() {
     feedView.kind === "loading" ||
     feedView.kind === "reconnecting" ||
     (feed.isPlaceholderData && (feed.data?.items.length ?? 0) === 0);
-  const latestCounts = useMemo(() => {
-    const candidates = [feed, mineFeedCache, summary].filter((snapshot) => snapshot.data !== undefined);
-    return candidates.sort(
-      (a, b) => ((Date.parse(b.data?.generatedAt ?? "") || 0) - (Date.parse(a.data?.generatedAt ?? "") || 0))
-        || b.dataUpdatedAt - a.dataUpdatedAt,
-    )[0]?.data;
-  }, [feed.data, feed.dataUpdatedAt, mineFeedCache.data, mineFeedCache.dataUpdatedAt, summary.data, summary.dataUpdatedAt]);
   const viewCounts = feed.data?.viewCounts ?? latestCounts?.viewCounts ?? EMPTY_ATTENTION_VIEW_COUNTS;
   const waitingCount = feed.data?.waitingCount ?? latestCounts?.waitingCount;
   const historyReady = readyHistoryCompanyId === selectedCompanyId;
@@ -589,7 +585,7 @@ export function CoordinatorNeedsYou() {
     })}</nav>
     {activeFolder?.description && <p className="text-sm text-muted-foreground">{activeFolder.description}</p>}
   </div>;
-  const receipts = feed.data?.receipts ?? mineFeedCache.data?.receipts ?? [];
+  const receipts = feed.data?.receipts ?? mine.data?.receipts ?? [];
   if (historyOpen) return <section className="coordinator-needs-you w-full space-y-6" aria-label="Decision history" data-coordinator-decision-history>
     <DecisionHistoryPanel companyId={selectedCompanyId} agents={agentQuery.data ?? []} userLabelMap={userLabelMap} onReadyChange={handleHistoryReadyChange} afterControls={<>
       {folders}
