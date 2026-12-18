@@ -589,7 +589,7 @@ export async function reconcileSafeNativeReplacements(
               sql`(${heartbeatRunEvents.eventType} like 'tool.%'
                 or ${heartbeatRunEvents.eventType} like 'semantic_tool.%'
                 or (${heartbeatRunEvents.eventType} in ('item.started', 'item.completed')
-                  and coalesce(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}', ${heartbeatRunEvents.payload} ->> 'kind', '') not in ('', 'agentMessage', 'reasoning', 'usage')))`,
+                  and coalesce(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}', ${heartbeatRunEvents.payload} ->> 'kind', '') not in ('', 'agentMessage', 'userMessage', 'reasoning', 'usage', 'steering_acknowledgement', 'plan')))`,
             ))
             .limit(1)
             .then(rows => rows.length > 0)
