@@ -22,6 +22,7 @@ import {
   AI_CONNECTIONS_STALE_TIME_MS,
   aiConnectionsQueryOptions,
 } from "./ai-connections-query";
+import { queryKeys } from "./queryKeys";
 
 describe("aiConnectionsQueryOptions", () => {
   let container: HTMLDivElement;
@@ -65,18 +66,20 @@ describe("aiConnectionsQueryOptions", () => {
     expect(AI_CONNECTIONS_STALE_TIME_MS).toBe(60_000);
 
     const companyOpts = aiConnectionsQueryOptions("company-1");
+    expect(companyOpts.queryKey).toEqual(queryKeys.aiConnections.all("company-1"));
     expect(companyOpts.queryKey).toEqual(["ai-connections", "company-1"]);
     expect(companyOpts.staleTime).toBe(60_000);
     expect(companyOpts.refetchOnWindowFocus).toBe(false);
     expect(companyOpts.enabled).toBe(true);
 
     const nullAgentOpts = aiConnectionsQueryOptions("company-1", { agentId: null });
-    expect(nullAgentOpts.queryKey).toEqual(["ai-connections", "company-1"]);
+    expect(nullAgentOpts.queryKey).toEqual(queryKeys.aiConnections.all("company-1"));
 
     const emptyAgentOpts = aiConnectionsQueryOptions("company-1", { agentId: "" });
-    expect(emptyAgentOpts.queryKey).toEqual(["ai-connections", "company-1"]);
+    expect(emptyAgentOpts.queryKey).toEqual(queryKeys.aiConnections.all("company-1"));
 
     const agentOpts = aiConnectionsQueryOptions("company-1", { agentId: "agent-1" });
+    expect(agentOpts.queryKey).toEqual(queryKeys.aiConnections.forAgent("company-1", "agent-1"));
     expect(agentOpts.queryKey).toEqual(["ai-connections", "company-1", "agent-1"]);
     expect(agentOpts.enabled).toBe(true);
 
@@ -89,6 +92,17 @@ describe("aiConnectionsQueryOptions", () => {
 
     await queryClient.fetchQuery(agentOpts);
     expect(mocks.list).toHaveBeenLastCalledWith("company-1", "agent-1");
+
+    const customList = vi.fn().mockResolvedValue({
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: [],
+    });
+    await queryClient.fetchQuery(
+      aiConnectionsQueryOptions("company-2", { listConnections: customList }),
+    );
+    expect(customList).toHaveBeenCalledTimes(1);
+    expect(customList).toHaveBeenCalledWith("company-2");
   });
 
   it("reuses warm 60s cache across callers, suppresses window-focus refetch vs a control query, and invalidates company + agent queries via prefix", async () => {

@@ -8,7 +8,8 @@ import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgent
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
 import { findManagedAiHarnessForAgent } from "@/components/ai-connections/managed-harness";
 import { AppLogo } from "@/pages/apps/AppLogo";
-import { aiConnectionsApi } from "@/api/ai-connections";
+import type { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { ProviderFailureNotice } from "@/components/ProviderFailureNotice";
 import {
   AI_PROVIDER_PLUGIN_HARNESSES,
@@ -371,7 +372,6 @@ function agentViewDescription(view: AgentDetailView, name: string): string | nul
 }
 
 const AI_PROVIDER_PLUGIN_HARNESS_SET = new Set<string>(AI_PROVIDER_PLUGIN_HARNESSES);
-const AGENT_DETAIL_HEADER_AI_ACCOUNTS_STALE_TIME_MS = 30_000;
 
 export function agentDetailHeaderAiAccountsQueryOptions(input: {
   companyId: string | null | undefined;
@@ -382,7 +382,6 @@ export function agentDetailHeaderAiAccountsQueryOptions(input: {
   isRedirectingToDefaultTab: boolean;
   listAiConnections?: typeof aiConnectionsApi.list;
 }) {
-  const listAiConnections = input.listAiConnections ?? aiConnectionsApi.list;
   const harnessType = input.adapterType ? agentHarnessType(input.adapterType, input.adapterConfig ?? undefined) : null;
   const canMatchManagedHarness = Boolean(
     !input.isRedirectingToDefaultTab
@@ -394,13 +393,10 @@ export function agentDetailHeaderAiAccountsQueryOptions(input: {
     && (input.aiBinding.mode === "shared" || input.aiBinding.mode === "delegated")
     && input.aiBinding.method === "api_key",
   );
-  return {
-    queryKey: ["ai-connections", input.companyId ?? "__none__"] as const,
-    queryFn: () => listAiConnections(input.companyId!),
+  return aiConnectionsQueryOptions(input.companyId ?? "__none__", {
     enabled: canMatchManagedHarness,
-    staleTime: AGENT_DETAIL_HEADER_AI_ACCOUNTS_STALE_TIME_MS,
-    refetchOnWindowFocus: false as const,
-  };
+    listConnections: input.listAiConnections,
+  });
 }
 
 export function AgentDetail() {

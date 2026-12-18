@@ -21,7 +21,7 @@ import {
   type ManagedAiHarnessOption,
 } from "./ai-connections/managed-harness";
 import { isAiConnectionCompatibleForSelection, personalAiDefault } from "./ai-connections/model";
-import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, isAiConnectionCompatible, parseManagedAiHarnessChoiceId, type AiConnectionList } from "@paperclipai/shared";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { testAgentSetup } from "@/lib/test-agent-setup";
@@ -1206,15 +1206,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const modelAiBinding = aiConnectionBindingSchema.safeParse(currentAiConnection).data;
   const [createManagedHarnessKey, setCreateManagedHarnessKey] = useState<string | null>(null);
   const editedAgentId = isCreate ? undefined : props.agent.id;
-  const aiAccounts = useQuery({
-    queryKey: editedAgentId
-      ? ["ai-connections", selectedCompanyId, editedAgentId]
-      : ["ai-connections", selectedCompanyId],
-    queryFn: () => aiConnectionsApi.list(selectedCompanyId!, editedAgentId),
-    enabled: Boolean(selectedCompanyId),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
+  const aiAccounts = useQuery(aiConnectionsQueryOptions(selectedCompanyId, { agentId: editedAgentId }));
   const selectedHarness = aiRoutingHarness(adapterType, runnerProvider, runnerAcpxAgent);
   const managedHarnesses = useMemo(() => {
     const listed = listManagedAiHarnesses(aiAccounts.data?.pluginProviders);

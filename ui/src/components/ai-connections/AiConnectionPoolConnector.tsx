@@ -93,7 +93,7 @@ function PoolConnector({ companyId, pluginKey, connection }: { companyId: string
   }, [companyId, editing, canManage]);
   async function invalidate() {
     await Promise.all([
-      client.invalidateQueries({ queryKey: ["ai-connections", companyId] }),
+      client.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) }),
       client.invalidateQueries({ queryKey: ["ai-connection-pools", companyId] }),
       client.invalidateQueries({ queryKey: queryKeys.tools.connections(companyId) }),
       client.invalidateQueries({ queryKey: queryKeys.tools.applications(companyId) }),
