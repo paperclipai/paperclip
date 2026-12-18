@@ -40,7 +40,32 @@ export type NeedsYouArtifact =
 export function needsYouArtifact(item: AttentionItem): NeedsYouArtifact | null {
   const issueId = item.relatedIssue?.id ?? (typeof item.subject.metadata?.issueId === "string" ? item.subject.metadata.issueId : null);
   const key = attentionReviewDocumentKey(item);
-  if (key && issueId) return { kind: "document", key, issueId, requestIssueId: issueId };
+  if (key && issueId) {
+    const interaction = item.interaction && item.interaction.id === item.subject.id && isIssueThreadInteraction(item.interaction)
+      ? item.interaction
+      : null;
+    const target = interaction?.kind === "request_confirmation" && interaction.payload.target?.type === "issue_document"
+      ? interaction.payload.target
+      : null;
+    if (target) {
+      return {
+        kind: "document",
+        key: target.key,
+        issueId: target.issueId ?? issueId,
+        requestIssueId: issueId,
+        documentTarget: {
+          documentKey: target.key,
+          revisionId: target.revisionId,
+          interactionId: interaction!.id,
+          documentIssueId: target.issueId ?? issueId,
+          threadId: null,
+          commentId: null,
+          viewer: null,
+        },
+      };
+    }
+    return { kind: "document", key, issueId, requestIssueId: issueId };
+  }
   if (item.sourceKind === "approval") return { kind: "approval" };
   if (attentionDetailImages(item).length > 0) return { kind: "images" };
   return null;

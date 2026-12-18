@@ -1,7 +1,8 @@
 import { forwardRef, type ComponentPropsWithoutRef, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { ArrowUpRight } from "lucide-react";
 import { attentionCardKind, attentionCardType, type AttentionCardType, type AttentionItem } from "@paperclipai/shared";
-import { Link, useInRouterContext } from "@/lib/router";
+import { useInRouterContext } from "react-router-dom";
+import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 

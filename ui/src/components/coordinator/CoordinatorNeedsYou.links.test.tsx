@@ -9,7 +9,8 @@ import { NeedsYouPanelRow } from "./NeedsYouCardKit";
 import { NeedsYouReceiptCard, NeedsYouTaskLink } from "./NeedsYouCardParts";
 import { BlockedTaskCardBody, RecoveryCardBody, ReviewTaskCardBody } from "./NeedsYouCardBodies";
 import { CoordinatorDecisionReceipt } from "./CoordinatorDecisionReceipt";
-import { CoordinatorReviewPanel } from "./CoordinatorReviewPanel";
+import { CoordinatorReviewPanel, needsYouArtifact } from "./CoordinatorReviewPanel";
+import { buildDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { AttentionReceiptList } from "../AttentionViews";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -314,5 +315,57 @@ describe("Decisions page real anchor links", () => {
     );
     expect(openLink).toBeDefined();
     expect(openLink!.getAttribute("href")).toBe("/PAP/approvals/appr-1");
+  });
+
+  it("preserves requested document revision, interaction, and cross-task owner in needsYouArtifact", () => {
+    const item = makeAttentionItem({
+      sourceKind: "issue_thread_interaction",
+      subject: {
+        kind: "issue_thread_interaction",
+        id: "int-1",
+        companyId: "company-1",
+        identifier: null,
+        title: "Review design doc",
+        status: "pending",
+        href: "/PAP/issues/PAP-10688",
+        metadata: { issueId: "issue-1", targetDocumentKey: "design" },
+      },
+      interaction: {
+        id: "int-1",
+        companyId: "company-1",
+        issueId: "issue-1",
+        kind: "request_confirmation",
+        status: "pending",
+        payload: {
+          title: "Review design doc",
+          prompt: "Please review",
+          target: {
+            type: "issue_document",
+            key: "design",
+            revisionId: "rev-99",
+            issueId: "issue-owner-2",
+          },
+        },
+      },
+    } as unknown as Partial<AttentionItem>);
+
+    const artifact = needsYouArtifact(item);
+    expect(artifact).toEqual({
+      kind: "document",
+      key: "design",
+      issueId: "issue-owner-2",
+      requestIssueId: "issue-1",
+      documentTarget: {
+        documentKey: "design",
+        revisionId: "rev-99",
+        interactionId: "int-1",
+        documentIssueId: "issue-owner-2",
+        threadId: null,
+        commentId: null,
+        viewer: null,
+      },
+    });
+    const hash = buildDocumentAnnotationHash((artifact as Extract<typeof artifact, { kind: "document" }>).documentTarget!);
+    expect(hash).toBe("#document-design&revision=rev-99&interaction=int-1&documentIssue=issue-owner-2");
   });
 });
