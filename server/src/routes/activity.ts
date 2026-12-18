@@ -296,25 +296,35 @@ export function activityRoutes(db: Db) {
       throw badRequest("Invalid agent action audit query", parsedActorScope.error.issues);
     }
     if (parsedActorScope.data === "agents") {
-      // Keep the legacy authorization-before-validation behavior for callers
-      // that omit the new flag.
       await assertAgentAuditPermission(req, companyId);
-    } else {
-      assertCompanyAccess(req, companyId);
-      if (!(await assertCompanyScopeReadAllowed(req, res, companyId))) return;
-    }
-
-    const parsedQuery = agentActionAuditQuerySchema.safeParse(req.query);
-    if (!parsedQuery.success) {
-      throw badRequest("Invalid agent action audit query", parsedQuery.error.issues);
-    }
-    if (parsedQuery.data.actorScope === "agents") {
+      const parsedQuery = agentActionAuditQuerySchema.safeParse(req.query);
+      if (!parsedQuery.success) {
+        throw badRequest("Invalid agent action audit query", parsedQuery.error.issues);
+      }
       const result = await listAudit(req, { companyId, ...parsedQuery.data });
       res.json({ ...result, accessTier: "full" });
       return;
     }
 
-    const canViewAttribution = await hasAgentAuditPermission(req, companyId);
+    assertCompanyAccess(req, companyId);
+    const parsedQuery = agentActionAuditQuerySchema.safeParse(req.query);
+    if (!parsedQuery.success) {
+      throw badRequest("Invalid agent action audit query", parsedQuery.error.issues);
+    }
+
+    const scopeReadAllowedPromise = assertCompanyScopeReadAllowed(req, res, companyId);
+    const canViewAttributionPromise = hasAgentAuditPermission(req, companyId);
+    canViewAttributionPromise.catch(() => {});
+    const [scopeReadAllowed, canViewAttributionResult] = await Promise.all([
+      scopeReadAllowedPromise,
+      canViewAttributionPromise.then(
+        (value) => ({ ok: true as const, value }),
+        (error) => ({ ok: false as const, error }),
+      ),
+    ]);
+    if (!scopeReadAllowed) return;
+    if (!canViewAttributionResult.ok) throw canViewAttributionResult.error;
+    const canViewAttribution = canViewAttributionResult.value;
     if (!canViewAttribution && hasAttributionFilters(parsedQuery.data)) {
       throw forbidden("Audit filters require permission: audit:view_agent_actions");
     }
