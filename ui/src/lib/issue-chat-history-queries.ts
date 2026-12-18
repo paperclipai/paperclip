@@ -153,6 +153,7 @@ export async function fetchRecentIssueActivity(
       { extraAliases: options?.extraAliases },
     );
     if (freshAlias) {
+      const priorDataUpdateCount = state?.dataUpdateCount ?? 0;
       setTimeout(() => {
         const current = queryClient.getQueryState<ActivityEvent[]>(key);
         if (
@@ -160,7 +161,7 @@ export async function fetchRecentIssueActivity(
           current?.status === "success" &&
           current.fetchStatus === "idle" &&
           !current.isInvalidated &&
-          current.data === freshAlias.data
+          current.dataUpdateCount === priorDataUpdateCount + 1
         ) {
           queryClient.setQueryData(key, freshAlias.data, { updatedAt: freshAlias.updatedAt });
         }

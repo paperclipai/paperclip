@@ -70,6 +70,7 @@ export async function fetchIssueActivity(
     );
     if (freshAlias) {
       const owner = captureQuerySessionOwner(queryClient);
+      const priorDataUpdateCount = state?.dataUpdateCount ?? 0;
       setTimeout(() => {
         const current = queryClient.getQueryState<ActivityEvent[]>(key);
         if (
@@ -77,7 +78,7 @@ export async function fetchIssueActivity(
           current?.status === "success" &&
           current.fetchStatus === "idle" &&
           !current.isInvalidated &&
-          current.data === freshAlias.data
+          current.dataUpdateCount === priorDataUpdateCount + 1
         ) {
           queryClient.setQueryData(key, freshAlias.data, { updatedAt: freshAlias.updatedAt });
         }
