@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { rmSync, mkdirSync, writeFileSync, cpSync, readFileSync, existsSync, mkdtempSync } from "node:fs";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { applyPendingMigrations, closeRegisteredClients, companies, createDb, plugins } from "@paperclipai/db";
+import { activityLog, applyPendingMigrations, closeRegisteredClients, companies, createDb, plugins } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import type { PluginRecord } from "@paperclipai/shared";
 import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -48,6 +48,7 @@ describePostgres("bundled image registration in PostgreSQL", () => {
     peer = createDb(database.connectionString);
   }, 90_000);
   afterEach(async () => {
+    await db.delete(activityLog);
     await db.delete(plugins);
     await db.delete(companies);
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -336,5 +337,37 @@ describePostgres("bundled image registration in PostgreSQL", () => {
     const row = (await pluginRegistryService(db).getByKey(image.manifest.id))!;
     expect(row.packagePath).toBe(image.packageRoot);
     await expect(loader.installPlugin({ localPath: image.packageRoot })).rejects.toThrow(/already installed/);
+  });
+
+  it("tracks operator disable and re-enable audit history for upgrade_pending recovery", async () => {
+    const image = fixture();
+    await loaderFor(image).installPlugin({ localPath: image.packageRoot });
+    const registry = pluginRegistryService(db);
+    const row = (await registry.getByKey(image.manifest.id))!;
+    const [company] = await db.insert(companies).values({ name: "Audit Co", issuePrefix: "AUD" }).returning();
+
+    expect(await registry.wasOperatorDisabled(row.id)).toBe(false);
+
+    await db.insert(activityLog).values({
+      companyId: company!.id,
+      actorType: "user",
+      actorId: "operator-1",
+      action: "plugin.disabled",
+      entityType: "plugin",
+      entityId: row.id,
+      createdAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    expect(await registry.wasOperatorDisabled(row.id)).toBe(true);
+
+    await db.insert(activityLog).values({
+      companyId: company!.id,
+      actorType: "user",
+      actorId: "operator-1",
+      action: "plugin.enabled",
+      entityType: "plugin",
+      entityId: row.id,
+      createdAt: new Date("2026-01-01T00:01:00Z"),
+    });
+    expect(await registry.wasOperatorDisabled(row.id)).toBe(false);
   });
 });

@@ -235,6 +235,7 @@ export interface BundledPluginProvisionerDeps {
       data: { version?: string; manifest?: PaperclipPluginManifestV1; packagePath?: string; status?: "upgrade_pending" },
     ): Promise<unknown>;
     updateStatus(id: string, input: { status: "ready"; lastError: string | null }): Promise<unknown>;
+    wasOperatorDisabled?: (pluginId: string) => Promise<boolean>;
   };
   loader: {
     installPlugin(options: { localPath: string }): Promise<{
@@ -401,27 +402,27 @@ async function reenableErroredBundledPlugin(
   }
 }
 
-/**
- * Promote a control-plane-managed distribution plugin that an earlier release
- * left in `upgrade_pending` back to `ready` once its manifest matches the
- * digest-verified image bundle. Only called when
- * `autoApproveDistributionCapabilities` is enabled and reconciliation succeeded;
- * fail-safe like `reenableErroredBundledPlugin`.
- */
 async function approvePendingDistributionPlugin(
   existing: RegistryPluginRow,
   install: ResolvedBundledPlugin,
   deps: BundledPluginProvisionerDeps,
 ): Promise<void> {
-  deps.logger.info(
-    {
-      pluginId: existing.id,
-      pluginKey: install.pluginKey,
-      version: install.distribution?.version ?? existing.version,
-    },
-    "managed distribution plugin is upgrade_pending; auto-approving to ready for this boot",
-  );
   try {
+    if (await deps.registry.wasOperatorDisabled?.(existing.id)) {
+      deps.logger.info(
+        { pluginId: existing.id, pluginKey: install.pluginKey },
+        "managed distribution plugin was previously disabled by an operator; leaving upgrade_pending",
+      );
+      return;
+    }
+    deps.logger.info(
+      {
+        pluginId: existing.id,
+        pluginKey: install.pluginKey,
+        version: install.distribution?.version ?? existing.version,
+      },
+      "managed distribution plugin is upgrade_pending; auto-approving to ready for this boot",
+    );
     await deps.registry.updateStatus(existing.id, { status: "ready", lastError: null });
     deps.logger.info(
       { pluginId: existing.id, pluginKey: install.pluginKey },
@@ -448,17 +449,10 @@ async function approvePendingDistributionPlugin(
  *   operator-disabled plugin is not silently re-enabled on reboot. Before the
  *   skip, the persisted manifest is reconciled to the shipped bundle version
  *   (see `reconcileBundledPluginManifest`).
- * - The one general exception is `error`, which the loader sets when an
- *   activation fails and which no automatic path ever clears. A bundled plugin
- *   in `error` is moved back to `ready` once per boot so `loadAll()` gets a
+ * - The one exception is `error`, which the loader sets when an activation
+ *   fails and which no automatic path ever clears. A bundled plugin in
+ *   `error` is moved back to `ready` once per boot so `loadAll()` gets a
  *   fresh attempt (see `reenableErroredBundledPlugin`).
- * - When `autoApproveDistributionCapabilities` is set (managed mode, where the
- *   control plane selects digest-verified image distribution bundles and fresh
- *   installs already activate them with their full manifest capabilities),
- *   capability additions on a verified distribution bundle are auto-approved
- *   and any previously stranded `upgrade_pending` distribution row is promoted
- *   back to `ready` once reconciliation succeeds. Disabled plugins stay
- *   disabled.
  * - A soft-uninstalled plugin is reinstalled only when
  *   `reinstallUninstalled` is set (managed mode, where the control plane
  *   owns provisioning). Self-hosted keeps the pre-refactor behavior of
@@ -471,6 +465,7 @@ export async function ensureBundledPlugins(
     reinstallUninstalled: boolean;
     preservePackagePath?: boolean;
     autoApproveDistributionCapabilities?: boolean;
+    recoverUpgradePendingDistributionPlugins?: boolean;
   },
 ): Promise<void> {
   const bundleManifestExists = deps.bundleManifestExists ?? defaultBundleManifestExists;
@@ -507,7 +502,12 @@ export async function ensureBundledPlugins(
           await reenableErroredBundledPlugin(existing, install, deps);
           continue;
         }
-        if (opts.autoApproveDistributionCapabilities && install.distribution && existing.status === "upgrade_pending") {
+        if (
+          opts.autoApproveDistributionCapabilities &&
+          opts.recoverUpgradePendingDistributionPlugins &&
+          install.distribution &&
+          existing.status === "upgrade_pending"
+        ) {
           await approvePendingDistributionPlugin(existing, install, deps);
           continue;
         }

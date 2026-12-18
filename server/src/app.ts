@@ -262,6 +262,7 @@ import {
 import { resolveManagedPluginUninstallKeys, uninstallManagedPlugins } from "./services/managed-plugin-uninstall.js";
 import { createBundledPluginPackageResolver } from "./services/bundled-plugin-package.js";
 import { readDistributionPluginCatalog, distributionPluginActivationGuard } from "./services/distribution-plugin-catalog.js";
+import { getHiddenSettings } from "./services/settings-visibility.js";
 import {
   createPluginWorkerManager,
   type PluginWorkerManager,
@@ -1597,21 +1598,18 @@ export async function createApp(
   // runs — can sequence on it. It never rejects.
   const managedUninstall = resolveManagedPluginUninstallKeys(managedAutoInstallKeys === null ? [] : opts.managedPluginUninstall ?? [], distributionPlugins);
   if (managedUninstall.unknownKeys.length > 0) logger.warn({ keys: managedUninstall.unknownKeys }, "managed plugin uninstall keys are not in the bundled catalog");
+  const operatorManagedPlugins =
+    managedAutoInstallKeys !== null && getHiddenSettings().has("instance.plugins");
   const bundledPluginManifestsReady = uninstallManagedPlugins(managedUninstall.pluginKeys, {
     registry: pluginRegistry, lifecycle, logger, retireConnections: (pluginKey) => retirePluginAppConnections(db, pluginKey),
   }).then(() => ensureBundledPlugins(
     bundledPluginInstalls,
     { registry: pluginRegistry, loader, lifecycle, logger },
-    // Managed mode reinstalls soft-uninstalled bundles and auto-approves
-    // capability changes on digest-verified distribution bundles selected by
-    // the control plane (matching fresh installs so existing managed stacks
-    // are not stranded in upgrade_pending); self-hosted leaves operator
-    // uninstalls and capability approvals alone. Disabled plugins never start
-    // automatically.
     {
       reinstallUninstalled: managedAutoInstallKeys !== null,
       preservePackagePath: managedAutoInstallKeys !== null,
       autoApproveDistributionCapabilities: managedAutoInstallKeys !== null,
+      recoverUpgradePendingDistributionPlugins: operatorManagedPlugins,
     },
   ));
   app.locals.bundledPluginManifestsReady = trackIdleWork(bundledPluginManifestsReady);
