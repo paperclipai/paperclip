@@ -1,6 +1,6 @@
 import { runsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutRecoveryTextForSupportSession } from "./cloud-support-session.js";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
-import { shouldInvalidateAttentionSummaryForLiveEvent } from "./attention-live-invalidation.js";
+import { shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert, shouldInvalidateAttentionSummaryForLiveEvent } from "./attention-live-invalidation.js";
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { Param, SQL, StringChunk, and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
@@ -545,13 +545,12 @@ function hookSummaryMutationBuilder(
       writable: true,
       value(this: unknown, ...args: unknown[]) {
         const next = origChain.apply(this, args);
+        if (table === heartbeatRunEvents && method === "insert" && chainMethod === "values" && !shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert(args[0])) return next;
         return hookExecutableSummaryMutation(table, method, next, notify);
       },
     });
   }
-  if (!hookedAny) {
-    return hookExecutableSummaryMutation(table, method, builder, notify);
-  }
+  if (!hookedAny) return hookExecutableSummaryMutation(table, method, builder, notify);
   return builder;
 }
 
