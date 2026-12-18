@@ -42,11 +42,15 @@ const STYLE_VARIABLES: Array<[string, string[]]> = [
   ["--color-diff-remove-fg", ["--diff-remove-fg", "--status-task-icon-blocked"]],
   ["--color-diff-remove-bg", ["--diff-remove-bg"]],
   ["--shadow-segment", ["--shadow-segment"]],
+  ["--motion-duration-fast", ["--motion-duration-fast"]],
+  ["--motion-ease-standard", ["--motion-ease-standard"]],
+  ["--scrollbar-thumb", ["--scrollbar-thumb"]],
   ["--font-sans", ["--font-sans"]],
   ["--font-mono", ["--font-mono", "--font-paper-mono"]],
   ["--font-size-body", ["--text-sm"]],
   ["--line-height-body", ["--leading-normal"]],
   ["--border-radius-md", ["--radius"]],
+  ["--border-radius-sm", ["--radius-sm"]],
 ];
 
 function resolvedTheme(): "light" | "dark" {

@@ -32,8 +32,10 @@ export const DECISION_VIEW_KIT_CSS = `
   --pv-shadow-xs:var(--shadow-segment,0 1px 2px color-mix(in srgb,var(--pv-fg) 10%,transparent));
   --pv-mono:var(--font-mono,ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace);
   --pv-radius:var(--border-radius-md,0.5rem);
-  --pv-ease:150ms cubic-bezier(0.2,0,0,1);
+  --pv-radius-sm:var(--border-radius-sm,0.375rem);
+  --pv-ease:var(--motion-duration-fast,160ms) var(--motion-ease-standard,cubic-bezier(0.4,0,0.2,1));
 }
+@media(prefers-reduced-motion:reduce){:root{--pv-ease:0ms linear}}
 *,*::before,*::after{box-sizing:border-box}
 html,body{margin:0;padding:0;width:100%;max-width:100%;background:transparent;color:var(--pv-fg);font-family:var(--font-sans,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);font-size:var(--font-size-body,0.8125rem);line-height:var(--line-height-body,1.52);-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
 body{padding:16px 20px}
@@ -42,7 +44,7 @@ button,input,textarea,select{font:inherit;color:inherit}
 :focus-visible{outline:2px solid var(--pv-interactive);outline-offset:1px}
 ::-webkit-scrollbar{width:6px;height:6px}
 ::-webkit-scrollbar-track{background:transparent}
-::-webkit-scrollbar-thumb{background:var(--pv-border);border-radius:999px}
+::-webkit-scrollbar-thumb{background:var(--scrollbar-thumb,var(--pv-border));border-radius:999px}
 
 .pv-root{display:flex;flex-direction:column;gap:14px;width:100%;max-width:100%;min-width:0;overflow-x:clip}
 .pv-stack{display:flex;flex-direction:column;gap:8px;min-width:0;max-width:100%}
@@ -133,15 +135,15 @@ button,input,textarea,select{font:inherit;color:inherit}
 .pv-check:disabled{opacity:.5;cursor:default}
 
 .pv-switch{position:relative;width:32px;height:18px;border-radius:999px;border:0;background:var(--pv-border-strong);cursor:pointer;padding:0;flex-shrink:0;transition:background var(--pv-ease)}
-.pv-switch::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:999px;background:var(--pv-card);box-shadow:0 1px 2px rgba(0,0,0,0.3);transition:transform var(--pv-ease)}
+.pv-switch::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:999px;background:var(--pv-card);box-shadow:var(--pv-shadow-xs);transition:transform var(--pv-ease)}
 .pv-switch[aria-checked="true"]{background:var(--pv-ok)}
 .pv-switch[aria-checked="true"]::after{transform:translateX(14px)}
 .pv-switch:disabled{opacity:.5;cursor:default}
 
 .pv-slider{-webkit-appearance:none;appearance:none;width:100%;height:5px;border-radius:999px;background:linear-gradient(to right,var(--pv-slider-color,var(--pv-fg)) 0%,var(--pv-slider-color,var(--pv-fg)) var(--pv-pct,0%),var(--pv-border) var(--pv-pct,0%),var(--pv-border) 100%);cursor:pointer;outline:none;transition:opacity var(--pv-ease)}
-.pv-slider::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:14px;height:14px;border-radius:999px;background:var(--pv-fg);border:2px solid var(--pv-card);box-shadow:0 1px 3px rgba(0,0,0,0.35);cursor:pointer;transition:transform var(--pv-ease),box-shadow var(--pv-ease)}
+.pv-slider::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:14px;height:14px;border-radius:999px;background:var(--pv-fg);border:2px solid var(--pv-card);box-shadow:var(--pv-shadow-xs);cursor:pointer;transition:transform var(--pv-ease),box-shadow var(--pv-ease)}
 .pv-slider::-webkit-slider-thumb:hover{transform:scale(1.15)}
-.pv-slider::-moz-range-thumb{width:14px;height:14px;border-radius:999px;background:var(--pv-fg);border:2px solid var(--pv-card);box-shadow:0 1px 3px rgba(0,0,0,0.35);cursor:pointer}
+.pv-slider::-moz-range-thumb{width:14px;height:14px;border-radius:999px;background:var(--pv-fg);border:2px solid var(--pv-card);box-shadow:var(--pv-shadow-xs);cursor:pointer}
 .pv-slider:focus-visible::-webkit-slider-thumb{box-shadow:0 0 0 3px color-mix(in srgb,var(--pv-interactive) 35%,transparent)}
 .pv-slider:disabled{opacity:.42;cursor:default}
 
