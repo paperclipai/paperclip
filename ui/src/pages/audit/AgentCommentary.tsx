@@ -9,7 +9,7 @@ import { agentCommentaryApi } from "@/api/agentCommentary";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { EmptyState } from "@/components/EmptyState";
 import { MarkdownBody } from "@/components/MarkdownBody";
-import { useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, useQueryView } from "@/components/QueryView";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -126,11 +126,9 @@ export function AgentCommentary({ companyId }: { companyId: string }) {
     refetchOnWindowFocus: false,
   });
   const messagesView = useQueryView(messages);
-  usePageContentReady(
-    messagesView.kind !== "loading" && messagesView.kind !== "reconnecting",
-    null,
-    { enabled: Boolean(companyId) },
-  );
+  usePageContentReady(isQueryViewSettled(messagesView.kind), null, {
+    enabled: Boolean(companyId),
+  });
   const agents = useQuery({
     ...companyAgentsQuery(companyId),
     enabled: Boolean(companyId),
@@ -152,7 +150,7 @@ export function AgentCommentary({ companyId }: { companyId: string }) {
         {hasFilters && <Button variant="ghost" size="sm" onClick={clearFilters}>Clear filters</Button>}
       </div>
       {agents.error && <p role="alert" className="text-sm text-destructive">Could not load agent filters. <button type="button" className="underline" onClick={() => void agents.refetch()}>Try again</button></p>}
-      {messagesView.kind === "loading" || messagesView.kind === "reconnecting" ? <p role="status" className="py-12 text-center text-sm text-muted-foreground">Loading commentary…</p> : messagesView.kind === "error" ? (
+      {!isQueryViewSettled(messagesView.kind) ? <p role="status" className="py-12 text-center text-sm text-muted-foreground">Loading commentary…</p> : messagesView.kind === "error" ? (
         <div role="alert" className="flex flex-col items-center gap-3 py-12"><p className="text-sm text-destructive">{describeError(messagesView.error).body}</p><Button variant="outline" size="sm" onClick={messagesView.retry}>Try again</Button></div>
       ) : messages.data?.items.length === 0 ? (
         <EmptyState icon={Lightbulb} message={offset > 0 ? "No messages on this page." : hasFilters ? "No messages match these filters." : "No agent commentary yet."} description={offset > 0 ? "Return to the newest messages." : hasFilters ? "Try another agent, message type, or search." : "Suggestions and complaints will appear here when agents submit them."} action={offset > 0 ? "Back to latest" : hasFilters ? "Clear filters" : undefined} onAction={offset > 0 ? () => updateFilters({ offset: "" }) : hasFilters ? clearFilters : undefined} hideActionIcon />

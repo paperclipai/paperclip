@@ -213,23 +213,99 @@ describe("AuditFeed page content readiness and shared agent roster cache", () =>
     expect(state.usePageContentReady.mock.calls.at(-1)?.[2]).toEqual({ enabled: false });
   });
 
-  it("reuses warm companyAgentsQuery cache across Activity, Runs, and Commentary without refetching /agents", async () => {
-    state.listAgents.mockResolvedValue([{ id: "agent-1", name: "Builder" } as Agent]);
+  it("reuses warm companyAgentsQuery cache across Activity, Runs, and Commentary past 30s and refetches after 60s", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const start = new Date("2026-07-01T12:00:00.000Z");
+      vi.setSystemTime(start);
+      seedBoardAccess(queryClient, true);
+      state.listAgents.mockResolvedValue([{ id: "agent-1", name: "Builder" } as Agent]);
+      state.listUserDirectory.mockResolvedValue({ users: [] });
+      state.listAgentActions.mockResolvedValue({ items: [], nextCursor: null, accessTier: "full" });
+      state.listHeartbeats.mockResolvedValue([]);
+      state.listCommentary.mockResolvedValue({ items: [], total: 0 });
+
+      await renderNode(<AuditFeed companyId="company-1" />);
+      await flush();
+      expect(state.listAgents).toHaveBeenCalledTimes(1);
+
+      vi.setSystemTime(new Date(start.getTime() + 45_000));
+      await renderNode(<AuditRuns companyId="company-1" />);
+      await flush();
+      expect(state.listAgents).toHaveBeenCalledTimes(1);
+
+      await renderNode(<AgentCommentary companyId="company-1" />);
+      await flush();
+      expect(state.listAgents).toHaveBeenCalledTimes(1);
+
+      vi.setSystemTime(new Date(start.getTime() + 65_000));
+      await renderNode(<AuditRuns companyId="company-1" />);
+      await flush();
+      expect(state.listAgents).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stays unready during pending privileged boardAccess, mode fallback, and mixed-tier downgrade recovery", async () => {
+    const boardAccessDeferred = deferred<{
+      userId: string;
+      isInstanceAdmin: boolean;
+      companyIds: string[];
+      memberships: unknown[];
+    }>();
+    queryClient.clear();
+    state.getCurrentBoardAccess.mockReturnValue(boardAccessDeferred.promise);
+    state.listAgents.mockResolvedValue([]);
     state.listUserDirectory.mockResolvedValue({ users: [] });
-    state.listAgentActions.mockResolvedValue({ items: [], nextCursor: null, accessTier: "full" });
-    state.listHeartbeats.mockResolvedValue([]);
-    state.listCommentary.mockResolvedValue({ items: [], total: 0 });
+    state.listAgentActions.mockResolvedValue({ items: [], nextCursor: null, accessTier: "basic" });
 
-    await renderNode(<AuditFeed companyId="company-1" />);
+    const onModeChange = vi.fn();
+    await renderNode(<AuditFeed companyId="company-1" mode="agents" onModeChange={onModeChange} />);
     await flush();
-    expect(state.listAgents).toHaveBeenCalledTimes(1);
+    expect(state.usePageContentReady.mock.calls.at(-1)).toEqual([false, null, { enabled: true }]);
 
-    await renderNode(<AuditRuns companyId="company-1" />);
+    boardAccessDeferred.resolve({
+      userId: "user-1",
+      isInstanceAdmin: false,
+      companyIds: ["company-1"],
+      memberships: [],
+    });
     await flush();
-    expect(state.listAgents).toHaveBeenCalledTimes(1);
+    expect(onModeChange).toHaveBeenCalledWith("all");
+    expect(state.usePageContentReady.mock.calls.at(-1)).toEqual([false, null, { enabled: true }]);
 
-    await renderNode(<AgentCommentary companyId="company-1" />);
+    await renderNode(<AuditFeed companyId="company-1" mode="all" onModeChange={onModeChange} />);
     await flush();
-    expect(state.listAgents).toHaveBeenCalledTimes(1);
+    expect(state.usePageContentReady.mock.calls.at(-1)).toEqual([true, null, { enabled: true }]);
+
+    const recoveryDeferred = deferred<{ items: unknown[]; nextCursor: null; accessTier: "basic" }>();
+    state.listAgentActions.mockReturnValue(recoveryDeferred.promise);
+    queryClient.setQueryData(
+      queryKeys.audit.agentActions("company-1", {
+        actorScope: "all",
+        agentId: undefined,
+        runId: undefined,
+        responsibleUserId: undefined,
+        action: undefined,
+        entityType: undefined,
+        entityId: undefined,
+        from: undefined,
+        to: undefined,
+      }),
+      {
+        pages: [
+          { items: [], nextCursor: "c1", accessTier: "full" },
+          { items: [], nextCursor: null, accessTier: "basic" },
+        ],
+        pageParams: [null, "c1"],
+      },
+    );
+    await flush();
+    expect(state.usePageContentReady.mock.calls.at(-1)).toEqual([false, null, { enabled: true }]);
+
+    recoveryDeferred.resolve({ items: [], nextCursor: null, accessTier: "basic" });
+    await flush();
+    expect(state.usePageContentReady.mock.calls.at(-1)).toEqual([true, null, { enabled: true }]);
   });
 });

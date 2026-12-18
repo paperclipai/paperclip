@@ -31,7 +31,7 @@ import {
 } from "@/api/board-access-query";
 import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useToastActions } from "@/context/ToastContext";
 import { aiSignInRemovalNotice, googleAccessRemovalNotice } from "@/features/connections/googleAccessRemoval";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
@@ -528,9 +528,7 @@ export function AuditFeed({
     !recoveringFromAccessDowngrade &&
     !fallingBackToAllActivity &&
     (permissionDenied ||
-      (!boardAccessPendingForPrivileged &&
-        feedView.kind !== "loading" &&
-        feedView.kind !== "reconnecting"));
+      (!boardAccessPendingForPrivileged && isQueryViewSettled(feedView.kind)));
   usePageContentReady(auditFeedReady, null, { enabled: Boolean(companyId) });
 
   useEffect(() => {

@@ -5,7 +5,7 @@ import { Activity, CircleDotDashed } from "lucide-react";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { routinesApi } from "@/api/routines";
 import { EmptyState } from "@/components/EmptyState";
-import { QueryErrorState, useQueryView, type QueryViewState } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView, type QueryViewState } from "@/components/QueryView";
 import { StatusBadge } from "@/components/StatusBadge";
 import { Button } from "@/components/ui/button";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
@@ -208,11 +208,9 @@ export function AuditRuns({
   const runsView = useQueryView(runs);
   const routineRunsView = useQueryView(routineRuns);
   const activeRunsView = routineId ? routineRunsView : runsView;
-  usePageContentReady(
-    activeRunsView.kind !== "loading" && activeRunsView.kind !== "reconnecting",
-    null,
-    { enabled: Boolean(routineId || companyId) },
-  );
+  usePageContentReady(isQueryViewSettled(activeRunsView.kind), null, {
+    enabled: Boolean(routineId || companyId),
+  });
   const loadedRuns = runs.data ?? [];
   const loadingMoreRuns = runs.isFetching && runs.isPlaceholderData;
   const hasMoreRuns = loadedRuns.length >= runLimit && runLimit < MAX_RUN_LIMIT;
