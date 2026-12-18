@@ -99,6 +99,9 @@ export const nativeRunFinalizations = pgTable(
       .on(table.leaseOwner)
       .where(sql`${table.leaseOwner} is not null`)
       .concurrently(),
+    companyIssueIdx: index("native_run_finalizations_company_issue_idx")
+      .on(table.companyId, table.issueId)
+      .concurrently(),
     issueCompanyFk: foreignKey({
       columns: [table.companyId, table.issueId],
       foreignColumns: [issues.companyId, issues.id],

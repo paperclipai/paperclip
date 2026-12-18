@@ -59,6 +59,7 @@ export async function callWorkspaceProvider(
     /** The run's selected environment; forwarded only to an opted-in provider that owns its driver. */
     environment?: SelectedEnvironment | null;
     assertOwned?: () => void;
+    poolDb?: Db;
   },
 ) {
   const { workspace } = input;
@@ -66,7 +67,13 @@ export async function callWorkspaceProvider(
   const pluginId = binding?.pluginId ?? input.pluginId;
   if (!pluginId || !workspace.projectId)
     throw conflict("Workspace storage ownership is missing");
-  const selectedProvider = await requireWorkspaceProviderWorker(db, workers, workspace.companyId, pluginId, true);
+  const selectedProvider = await requireWorkspaceProviderWorker(
+    input.poolDb ?? db,
+    workers,
+    workspace.companyId,
+    pluginId,
+    true,
+  );
   const verifyExisting = input.operation.kind === "prepare" && input.operation.verifyExisting === true;
   if (verifyExisting && selectedProvider.manifestJson.workspaceProvider?.workspaceVerificationVersion !== 1)
     throw conflict("Workspace verification is unavailable");
@@ -127,16 +134,21 @@ export async function callWorkspaceProvider(
     throw workspaceProviderCallFailure(error);
   }
   // Recheck enablement and ownership after an external effect, including an ambiguous retry.
-  await requireWorkspaceProviderWorker(db, workers, workspace.companyId, pluginId);
-  const [fresh] = await db
-    .select()
-    .from(executionWorkspaces)
-    .where(
-      and(
-        eq(executionWorkspaces.id, workspace.id),
-        eq(executionWorkspaces.companyId, workspace.companyId),
+  const [providerRecheck, freshRowsResult] = await Promise.allSettled([
+    requireWorkspaceProviderWorker(input.poolDb ?? db, workers, workspace.companyId, pluginId),
+    db
+      .select()
+      .from(executionWorkspaces)
+      .where(
+        and(
+          eq(executionWorkspaces.id, workspace.id),
+          eq(executionWorkspaces.companyId, workspace.companyId),
+        ),
       ),
-    );
+  ]);
+  if (providerRecheck.status === "rejected") throw providerRecheck.reason;
+  if (freshRowsResult.status === "rejected") throw freshRowsResult.reason;
+  const [fresh] = freshRowsResult.value;
   if (
     !fresh ||
     fresh.status !== workspace.status ||

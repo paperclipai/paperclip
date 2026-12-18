@@ -1285,4 +1285,140 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
       (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
     }
   });
+
+  it("preserves exact blocker weights, summary counts, queue filtering, and Server-Timing phases across overlapped post-source waves", async () => {
+    const { companyId, workerId } = await seedCompany("POW");
+    const ownerUserId = "owner-user-pow";
+    const now = Date.parse("2026-07-24T12:00:00.000Z");
+
+    const heavyBlockerId = await insertIssue({
+      companyId,
+      identifier: "POW-1",
+      title: "Heavy terminal blocker",
+      status: "blocked",
+      assigneeUserId: ownerUserId,
+      blockedTransitionAt: new Date(ROUTABLE_BLOCKED_ROLLOUT_AT.getTime() - 1),
+    });
+    const lightBlockerId = await insertIssue({
+      companyId,
+      identifier: "POW-2",
+      title: "Light terminal blocker",
+      status: "blocked",
+      assigneeUserId: ownerUserId,
+      blockedTransitionAt: new Date(ROUTABLE_BLOCKED_ROLLOUT_AT.getTime() - 1),
+    });
+    const depA = await insertIssue({ companyId, identifier: "POW-3", title: "Dep A", status: "blocked" });
+    const depB = await insertIssue({ companyId, identifier: "POW-4", title: "Dep B", status: "blocked" });
+    const depC = await insertIssue({ companyId, identifier: "POW-5", title: "Dep C", status: "blocked" });
+    await db.insert(issueRelations).values([
+      { companyId, issueId: heavyBlockerId, relatedIssueId: depA, type: "blocks" },
+      { companyId, issueId: heavyBlockerId, relatedIssueId: depB, type: "blocks" },
+      { companyId, issueId: lightBlockerId, relatedIssueId: depC, type: "blocks" },
+    ]);
+
+    const snoozedBlockerId = await insertIssue({
+      companyId,
+      identifier: "POW-6",
+      title: "Snoozed blocker",
+      status: "blocked",
+      assigneeUserId: ownerUserId,
+      blockedTransitionAt: new Date(ROUTABLE_BLOCKED_ROLLOUT_AT.getTime() - 1),
+    });
+    await db.insert(decisionTriage).values({
+      companyId,
+      sourceKind: "blocker_attention",
+      sourceId: snoozedBlockerId,
+      snoozedUntil: new Date(now + 60 * 60 * 1000),
+      setByType: "user",
+      setByUserId: ownerUserId,
+    });
+
+    const [queue] = await db
+      .insert(decisionQueues)
+      .values({
+        companyId,
+        key: "pow-queue",
+        title: "POW Queue",
+        seedRulesEnabled: false,
+        createdByType: "user",
+        createdByUserId: ownerUserId,
+      })
+      .returning({ id: decisionQueues.id });
+    await db.insert(decisionQueueItems).values({
+      companyId,
+      queueId: queue!.id,
+      sourceKind: "blocker_attention",
+      sourceId: lightBlockerId,
+      addedByType: "user",
+      addedByUserId: ownerUserId,
+    });
+
+    const questionIssueId = await insertIssue({
+      companyId,
+      identifier: "POW-7",
+      title: "Needs confirmation",
+      status: "in_review",
+      assigneeAgentId: workerId,
+    });
+    const interactionId = randomUUID();
+    await db.insert(issueThreadInteractions).values({
+      id: interactionId,
+      companyId,
+      issueId: questionIssueId,
+      kind: "request_confirmation",
+      status: "pending",
+      createdByAgentId: workerId,
+      addresseeUserId: ownerUserId,
+      payload: { version: 1, prompt: "Ship it?" },
+    });
+
+    const svc = attentionService(db, { now: () => now });
+    const { createAttentionReadTiming } = await import("../services/attention-read-timing.js");
+
+    const summaryTiming = createAttentionReadTiming();
+    const summary = await svc.summary(companyId, { userId: ownerUserId, timing: summaryTiming });
+    const summaryHeader = summaryTiming.header();
+    expect(summaryHeader).toContain("attention_audience;");
+    expect(summaryHeader).toContain("attention_enrichment;");
+    expect(summary.viewCounts.mine).toBe(3);
+
+    const allTiming = createAttentionReadTiming();
+    const allFeed = await svc.list(companyId, {
+      userId: ownerUserId,
+      view: "mine",
+      all: true,
+      allowUnscopedAll: true,
+      timing: allTiming,
+    });
+    const allHeader = allTiming.header();
+    expect(allHeader).toContain("attention_audience;");
+    expect(allHeader).toContain("attention_enrichment;");
+    expect(allHeader).toContain("attention_blocked_work_counts;");
+    expect(allHeader).toContain("attention_presentation;");
+
+    expect(allFeed.viewCounts).toEqual(summary.viewCounts);
+    expect(allFeed.items.some((item) => item.subject.id === snoozedBlockerId)).toBe(false);
+    const heavyItem = allFeed.items.find((item) => item.subject.id === heavyBlockerId);
+    const lightItem = allFeed.items.find((item) => item.subject.id === lightBlockerId);
+    expect(heavyItem?.detail).toMatchObject({ kind: "blocker", blockedTaskCount: 2 });
+    expect(lightItem?.detail).toMatchObject({ kind: "blocker", blockedTaskCount: 1 });
+    expect(heavyItem!.rank).toBeLessThan(lightItem!.rank);
+    const interactionItem = allFeed.items.find((item) => item.subject.id === interactionId);
+    expect(interactionItem?.originAgentName).toBeTruthy();
+    expect(interactionItem?.interaction?.id).toBe(interactionId);
+
+    const queueTiming = createAttentionReadTiming();
+    const queueFeed = await svc.list(companyId, {
+      userId: ownerUserId,
+      view: "mine",
+      all: true,
+      queue: "pow-queue",
+      timing: queueTiming,
+    });
+    const queueHeader = queueTiming.header();
+    expect(queueHeader).toContain("attention_blocked_work_counts;");
+    expect(queueHeader).toContain("attention_presentation;");
+    expect(queueFeed.items.map((item) => item.subject.id)).toEqual([lightBlockerId]);
+    expect(queueFeed.items[0]?.detail).toMatchObject({ kind: "blocker", blockedTaskCount: 1 });
+  });
 });

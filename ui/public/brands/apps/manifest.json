@@ -1109,6 +1109,12 @@
       "localAsset": "/brands/apps/loops.png"
     },
     {
+      "slug": "lovable",
+      "provider": "Lovable",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/lovable.svg"
+    },
+    {
       "slug": "lusha",
       "provider": "Lusha",
       "catalogVisible": true,
@@ -1226,7 +1232,7 @@
     {
       "slug": "monday",
       "provider": "monday.com",
-      "catalogVisible": false,
+      "catalogVisible": true,
       "localAsset": "/brands/apps/monday.png",
       "darkAsset": "/brands/apps/monday-dark.png"
     },
@@ -2111,6 +2117,12 @@
       "provider": "ZeroBounce",
       "catalogVisible": true,
       "localAsset": "/brands/apps/zerobounce.png"
+    },
+    {
+      "slug": "dreamdata",
+      "provider": "Dreamdata",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/dreamdata.png"
     }
   ]
 }

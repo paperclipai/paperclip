@@ -31,6 +31,12 @@ import {
   redactAnalyticsUrl,
 } from "./privacy";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+import {
+  REFRESH_SESSION_REPLAY_EVENT,
+  notifyPluginSessionReplayRefresh,
+} from "./plugin-replay-bridge";
+
+export { REFRESH_SESSION_REPLAY_EVENT };
 
 export type FeatureFlagValue = boolean | string;
 
@@ -70,6 +76,9 @@ export type CapturedEvent = {
 export type PostHogInitOptions = {
   api_host: string;
   ui_host?: string;
+  persistence: "localStorage";
+  cross_subdomain_cookie: boolean;
+  secure_cookie: boolean;
   person_profiles: "identified_only";
   capture_pageview: "history_change";
   capture_pageleave: boolean;
@@ -177,6 +186,12 @@ export function buildPostHogInitOptions(
   return {
     api_host: config.apiHost,
     ...(config.uiHost ? { ui_host: config.uiHost } : {}),
+    // Browser storage only: never set non-HttpOnly JavaScript cookies. Cookie
+    // flags stay explicitly hardened as defense in depth if a future SDK path
+    // ever consults cookie options.
+    persistence: "localStorage",
+    cross_subdomain_cookie: false,
+    secure_cookie: true,
     person_profiles: "identified_only",
     capture_pageview: "history_change",
     capture_pageleave: true,
@@ -455,6 +470,7 @@ export function startProductAnalytics(
  * It does nothing when replay is off or not loaded yet.
  */
 export function refreshSessionReplay(): void {
+  notifyPluginSessionReplayRefresh();
   const current = state;
   if (!current?.client || !current.config.replayEnabled) return;
   current.client.stopSessionRecording?.();

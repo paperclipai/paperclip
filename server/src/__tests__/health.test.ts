@@ -648,4 +648,63 @@ describe("GET /health", () => {
       bootstrapInviteActive: false,
     });
   });
+
+  it("omits version and serverVersion on 503 database outages for unauthenticated callers in authenticated mode", async () => {
+    const { healthRoutes } = await import("../routes/health.js");
+    const failingDb = {
+      execute: vi.fn().mockRejectedValue(new Error("connect ECONNREFUSED")),
+    } as unknown as Db;
+
+    const anonApp = express();
+    anonApp.use((req, _res, next) => {
+      (req as any).actor = { type: "none", source: "none" };
+      next();
+    });
+    anonApp.use(
+      "/health",
+      healthRoutes(failingDb, {
+        deploymentMode: "authenticated",
+        deploymentExposure: "public",
+        authReady: true,
+        companyDeletionEnabled: false,
+        serverInfo: testServerInfo,
+      }),
+    );
+
+    const anonRes = await request(anonApp).get("/health").expect(503);
+    expect(anonRes.body).toEqual({
+      status: "unhealthy",
+      commit: testServerInfo.git.fullSha,
+      error: "database_unreachable",
+    });
+    expect(anonRes.body.version).toBeUndefined();
+    expect(anonRes.body.serverVersion).toBeUndefined();
+    expect(anonRes.body.serverInfo).toBeUndefined();
+
+    const boardApp = express();
+    boardApp.use((req, _res, next) => {
+      (req as any).actor = { type: "board", userId: "user-1", source: "session" };
+      next();
+    });
+    boardApp.use(
+      "/health",
+      healthRoutes(failingDb, {
+        deploymentMode: "authenticated",
+        deploymentExposure: "public",
+        authReady: true,
+        companyDeletionEnabled: false,
+        serverInfo: testServerInfo,
+      }),
+    );
+
+    const boardRes = await request(boardApp).get("/health").expect(503);
+    expect(boardRes.body).toEqual({
+      status: "unhealthy",
+      version: serverVersion,
+      serverVersion,
+      commit: testServerInfo.git.fullSha,
+      error: "database_unreachable",
+      serverInfo: testServerInfo,
+    });
+  });
 });

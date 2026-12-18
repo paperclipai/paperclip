@@ -1,12 +1,13 @@
 import { and, desc, eq, getTableName, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { approvals, chatCompletionDeliveries, chatTaskHandoffs, decisions, issueApprovals, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
-import type { AttentionItem, ConversationTaskHandoff, ConversationTaskHandoffPage, DecisionHistoryPage, DecisionHistoryQuery } from "@paperclipai/shared";
+import { isUuidLike, normalizeIssueIdentifier, type AttentionItem, type ConversationTaskHandoff, type ConversationTaskHandoffPage, type DecisionHistoryPage, type DecisionHistoryQuery } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { attentionService } from "./attention.js";
 import { PENDING_INTERACTION_STATUSES } from "./attention-source-lanes.js";
-import { decisionHistoryService, pageDecisionHistory } from "./decision-history.js";
+import { decisionHistoryService } from "./decision-history.js";
 import { badRequest, notFound } from "../errors.js";
 import { z } from "zod";
 
@@ -21,6 +22,25 @@ void _assertSinglePendingInteractionStatus;
  * Both the source chat's current audience and every task's current access are
  * checked on every read, including history pagination after a chat reset. */
 export function conversationDecisionReceiptsService(db: Db) {
+  const conversationAccessContextColumns = {
+    id: issues.id,
+    companyId: issues.companyId,
+    identifier: issues.identifier,
+    projectId: issues.projectId,
+    parentId: issues.parentId,
+    assigneeAgentId: issues.assigneeAgentId,
+    assigneeUserId: issues.assigneeUserId,
+    status: issues.status,
+    originKind: issues.originKind,
+    originId: issues.originId,
+    responsibleUserId: issues.responsibleUserId,
+    executionWorkspaceId: issues.executionWorkspaceId,
+    conversationAgentId: issues.conversationAgentId,
+    conversationUserId: issues.conversationUserId,
+    conversationSessionGeneration: issues.conversationSessionGeneration,
+    conversationBoundaryCommentId: issues.conversationBoundaryCommentId,
+    createdAt: issues.createdAt,
+  };
   type AuthorizedConversation = Pick<
     typeof issues.$inferSelect,
     "id" | "companyId" | "conversationAgentId" | "conversationUserId" | "conversationSessionGeneration" | "conversationBoundaryCommentId" | "createdAt"
@@ -58,7 +78,7 @@ export function conversationDecisionReceiptsService(db: Db) {
     const preauthorized = matchedConversation(companyId, conversationId, options.userId, options.conversation);
     if (preauthorized) return preauthorized;
     const readable = options.readable ?? await issueReadSqlCondition(db, options.actor);
-    const [conversation] = await db.select().from(issues).where(and(eq(issues.id, conversationId), eq(issues.companyId, companyId),
+    const [conversation] = await db.select(conversationAccessContextColumns).from(issues).where(and(eq(issues.id, conversationId), eq(issues.companyId, companyId),
       isNotNull(issues.conversationAgentId), eq(issues.conversationUserId, options.userId), readable));
     if (!conversation) throw notFound("Conversation not found");
     return conversation;
@@ -162,8 +182,24 @@ export function conversationDecisionReceiptsService(db: Db) {
     return { handoffIds, directIds };
   }
   return {
+    /** Narrow conversation lookup for read-access + ownership checks without TOASTed description, displayStatus, or labels. */
+    async getConversationAccessContext(raw: string) {
+      const id = raw.trim();
+      const identifier = normalizeIssueIdentifier(id);
+      if (identifier) {
+        return retryIdempotentDatabaseOperation(() =>
+          db.select(conversationAccessContextColumns).from(issues).where(eq(issues.identifier, identifier)).limit(1)
+            .then((rows) => rows[0] ?? null),
+        );
+      }
+      if (!isUuidLike(id)) return null;
+      return retryIdempotentDatabaseOperation(() =>
+        db.select(conversationAccessContextColumns).from(issues).where(eq(issues.id, id)).limit(1)
+          .then((rows) => rows[0] ?? null),
+      );
+    },
     async listPendingQuestions(companyId: string, conversationId: string, options: {
-      actor: AuthorizationActor; userId: string; conversation?: AuthorizedConversation;
+      actor: AuthorizationActor; userId: string; conversation?: AuthorizedConversation; precomputedReadCondition?: SQL<boolean>;
     }): Promise<AttentionItem[]> {
       const preauthorized = matchedConversation(companyId, conversationId, options.userId, options.conversation);
       // Drive from the partial index issue_thread_interactions_company_pending_created_idx
@@ -171,7 +207,7 @@ export function conversationDecisionReceiptsService(db: Db) {
       // so even generic plans select the index instead of scanning historical issues.
       // Cap the fast-path fetch so large company-wide backlogs stay bounded in memory
       // and parameter size, falling back to an in-SQL EXISTS check above the cap.
-      const loadPendingQuestionIssueIds = () =>
+      const loadPendingQuestionIssueIds = async () =>
         db
           .select({ issueId: issueThreadInteractions.issueId })
           .from(issueThreadInteractions)
@@ -182,22 +218,26 @@ export function conversationDecisionReceiptsService(db: Db) {
           ))
           .limit(PENDING_QUESTION_FAST_PATH_LIMIT + 1);
 
-      let readable: SQL;
+      let readable: SQL<boolean>;
       let conversation: AuthorizedConversation;
       let pendingRows: Array<{ issueId: string }>;
 
       if (preauthorized) {
         conversation = preauthorized;
         [readable, pendingRows] = await Promise.all([
-          issueReadSqlCondition(db, options.actor),
+          options.precomputedReadCondition ? Promise.resolve(options.precomputedReadCondition) : issueReadSqlCondition(db, options.actor),
           loadPendingQuestionIssueIds(),
         ]);
       } else {
-        readable = await issueReadSqlCondition(db, options.actor);
-        // Verify conversation access before querying company-wide pending interactions
-        // so unauthorized or missing conversations always fail closed with 404.
-        conversation = await source(companyId, conversationId, { ...options, readable });
-        pendingRows = await loadPendingQuestionIssueIds();
+        readable = options.precomputedReadCondition ?? await issueReadSqlCondition(db, options.actor);
+        // Start pending-question ID lookup concurrently with conversation access
+        // verification; await source() first so unauthorized or missing
+        // conversations always fail closed with 404 before any rows are used.
+        const sourcePromise = source(companyId, conversationId, { ...options, readable });
+        const pendingRowsPromise = loadPendingQuestionIssueIds();
+        pendingRowsPromise.catch(() => {});
+        conversation = await sourcePromise;
+        pendingRows = await pendingRowsPromise;
       }
 
       const overflowedFastPath = pendingRows.length > PENDING_QUESTION_FAST_PATH_LIMIT;
@@ -221,7 +261,11 @@ export function conversationDecisionReceiptsService(db: Db) {
       const taskIds = new Set([...handoffIds, ...directIds].filter((id) => id !== conversationId));
       if (taskIds.size === 0) return [];
 
-      return attentionService(db).taskQuestions(companyId, [...taskIds], options);
+      return attentionService(db).taskQuestions(companyId, [...taskIds], {
+        actor: options.actor,
+        userId: options.userId,
+        precomputedReadCondition: readable,
+      });
     },
     async listCreatedTasks(companyId: string, conversationId: string, options: {
       actor: AuthorizationActor; userId: string; cursor?: string; limit?: number; conversation?: AuthorizedConversation;
@@ -269,13 +313,14 @@ export function conversationDecisionReceiptsService(db: Db) {
       actor: AuthorizationActor;
       userId: string;
       conversation?: AuthorizedConversation;
+      precomputedReadCondition?: SQL<boolean>;
     } & Pick<DecisionHistoryQuery, "cursor" | "limit">): Promise<DecisionHistoryPage> {
       const preauthorized = matchedConversation(companyId, conversationId, options.userId, options.conversation);
       const boundaryPromise = preauthorized?.conversationBoundaryCommentId
         ? loadBoundaryComment(companyId, conversationId, preauthorized.conversationBoundaryCommentId)
         : null;
       boundaryPromise?.catch(() => {});
-      const readable = await issueReadSqlCondition(db, options.actor);
+      const readable = options.precomputedReadCondition ?? await issueReadSqlCondition(db, options.actor);
       const conversation = preauthorized ?? await source(companyId, conversationId, { ...options, readable });
       const canHaveDirectHistory =
         Boolean(conversation.conversationBoundaryCommentId) || conversation.conversationSessionGeneration === 0;
@@ -294,25 +339,21 @@ export function conversationDecisionReceiptsService(db: Db) {
       const directSince = boundary?.createdAt
         ?? (conversation.conversationSessionGeneration === 0 ? conversation.createdAt : null);
       const effectiveDirectIds = directSince ? directIds : [];
-      const emptyPage: DecisionHistoryPage = { items: [], nextCursor: null };
       if (handoffIds.length === 0 && effectiveDirectIds.length === 0) {
-        return emptyPage;
+        return { items: [], nextCursor: null };
       }
       // Only IDs cross this boundary; the history owner applies task privacy and
       // decision audience checks before selecting a title, answer or artifact.
-      const history = decisionHistoryService(db);
-      const [handoffs, direct] = await Promise.all([
-        handoffIds.length > 0
-          ? history.list(companyId, { ...options, issueIds: handoffIds, sort: "newest" })
-          : Promise.resolve(emptyPage),
-        effectiveDirectIds.length > 0
-          ? history.list(companyId, { ...options, issueIds: effectiveDirectIds, since: directSince!.toISOString(), sort: "newest" })
-          : Promise.resolve(emptyPage),
-      ]);
-      const page = pageDecisionHistory([...handoffs.items, ...direct.items], Math.max(1, Math.min(options.limit ?? 40, 100)), "newest");
-      // Both sources use the same stable cursor ordering. If only one fills the
-      // page, retain its overflow cursor instead of losing the next page.
-      return { ...page, nextCursor: page.nextCursor ?? handoffs.nextCursor ?? direct.nextCursor };
+      const issueScopes = [
+        ...(handoffIds.length > 0 ? [{ issueIds: handoffIds }] : []),
+        ...(effectiveDirectIds.length > 0 ? [{ issueIds: effectiveDirectIds, since: directSince!.toISOString() }] : []),
+      ];
+      return decisionHistoryService(db).list(companyId, {
+        ...options,
+        issueScopes,
+        precomputedReadCondition: readable,
+        sort: "newest",
+      });
     },
   };
 }

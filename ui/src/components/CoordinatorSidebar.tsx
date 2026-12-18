@@ -195,7 +195,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     pinnedTasks,
     hasMore: hasMoreRecentTasks,
     loadMore: loadMoreRecentTasks,
-  } = useRecentTasks({ companyId, userId, pinnedTaskIds });
+  } = useRecentTasks({ companyId: session.isSuccess ? companyId : null, userId, pinnedTaskIds });
   const { isMobile, setSidebarOpen } = useSidebar();
   // Warm opens only while the Recents list is on screen. Switching between
   // agent chat threads keeps a stable navigation key so it does not tear down
@@ -244,7 +244,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     <SquarePen aria-hidden />
     <span className="truncate">New task</span>
   </Button>;
-  return <FlyoutAppearanceProvider><TruncatedTextMarqueeProvider><aside className="coordinator-sidebar design-sidebar w-full">
+  return <FlyoutAppearanceProvider><TruncatedTextMarqueeProvider><aside className="coordinator-sidebar design-sidebar w-full min-w-0">
     <div className="design-sidebar-brand">
       <SidebarCompanyMenu showChevron={false} />
       <Tooltip><TooltipTrigger asChild><Button variant="ghost" size="icon-sm" className="design-sidebar-search" aria-label="Global search" onClick={() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }))}><Search aria-hidden /></Button></TooltipTrigger><TooltipContent side="right">Search tasks, agents, projects</TooltipContent></Tooltip>

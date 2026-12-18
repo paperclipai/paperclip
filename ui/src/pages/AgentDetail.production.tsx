@@ -19,6 +19,7 @@ import { budgetsApi } from "../api/budgets";
 import { heartbeatsApi } from "../api/heartbeats";
 import { runCancellationLabel } from "../lib/run-cancellation-label";
 import { stopFailedNativeRun } from "../lib/native-run-stop";
+import { agentRuntimeStateQueryOptions } from "../lib/agent-runtime-state-query";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { ApiError } from "../api/client";
 import { ChartCard, RunActivityChart, PriorityChart, IssueStatusChart, SuccessRateChart } from "../components/ActivityCharts";
@@ -134,7 +135,7 @@ export {
   heartbeatProgressLogLineKey,
   RunInvocationCard,
 } from "../components/run-log/RunDetails";
-import { ANALYTICS_NO_CAPTURE_CLASS, ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_NO_CAPTURE_CLASS, ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 
 const runStatusIcons: Record<string, { icon: typeof CheckCircle2; color: string }> = {
   succeeded: { icon: CheckCircle2, color: uiStyle("text-green-600 dark:text-green-400", "text-success") },
@@ -407,11 +408,9 @@ export function AgentDetail() {
           ? "disable"
           : null;
 
-  const { data: runtimeState } = useQuery({
-    queryKey: queryKeys.agents.runtimeState(resolvedAgentId ?? routeAgentRef),
-    queryFn: () => agentsApi.runtimeState(resolvedAgentId!, resolvedCompanyId ?? undefined),
-    enabled: Boolean(resolvedAgentId) && needsDashboardData,
-  });
+  const { data: runtimeState } = useQuery(agentRuntimeStateQueryOptions({
+    agentId: resolvedAgentId, fallbackAgentRef: routeAgentRef, companyId: resolvedCompanyId, enabled: needsDashboardData,
+  }));
 
   const { data: heartbeats } = useQuery({
     queryKey: queryKeys.heartbeats(resolvedCompanyId!, agent?.id ?? undefined),
@@ -1251,7 +1250,7 @@ function LatestRunCard({
               <span className="font-mono text-xs text-muted-foreground">
                 {task.identifier ?? task.id.slice(0, 8)}
               </span>
-              <span className="truncate text-xs">{task.title}</span>
+              <span className={cn("truncate text-xs", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span>
             </>
           ) : (
             <>
@@ -3269,7 +3268,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
               >
                 <div className="flex items-center gap-2 min-w-0">
                   <StatusBadge status={issue.status} />
-                  <span className="truncate">{issue.title}</span>
+                  <span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{issue.title}</span>
                 </div>
                 <span className="font-mono text-muted-foreground shrink-0 ml-2">{issue.identifier ?? issue.issueId.slice(0, 8)}</span>
               </Link>

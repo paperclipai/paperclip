@@ -39,6 +39,7 @@ import {
 } from "../lib/live-invalidation-batcher";
 import { refreshPendingTaskBrowserReads, refreshTaskBrowsers } from "../lib/task-browsers-refresh";
 import { refreshRecentTaskSummaries } from "../lib/recent-task-summary-refresh";
+import { consumeOwnRecentTaskMutationEcho } from "../lib/recent-tasks";
 import { invalidateInteractionRecordViews } from "../lib/attention-record-views";
 import {
   createContext,
@@ -2318,11 +2319,9 @@ function invalidateActivityQueries(
   const subtaskParents = Array.isArray(payload.recentSubtaskParentIds)
     ? payload.recentSubtaskParentIds.filter((id): id is string => typeof id === "string") : undefined;
   if (action?.startsWith("recent_tasks.")) {
-    // Recents are personal and kept on the server. The live socket delivers
-    // these events only to the owner's connections and strips details; a
-    // payload that still names another person is not for this client.
     const ownerId = readString(details?.userId);
-    if (!ownerId || ownerId === (currentActor.userId ?? "local-board")) {
+    const clientMutationId = readString(payload.clientMutationId) ?? readString(details?.clientMutationId);
+    if ((!ownerId || ownerId === (currentActor.userId ?? "local-board")) && !consumeOwnRecentTaskMutationEcho(companyId, action, clientMutationId)) {
       queryClient.invalidateQueries({ queryKey: queryKeys.recentTasks.all(companyId) });
     }
     return;
@@ -2741,6 +2740,20 @@ function invalidateActivityQueries(
     if (sourceIssueId) queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(sourceIssueId) });
     if (entityId) queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.detail(companyId, entityId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.list(companyId) });
+    return;
+  }
+
+  if (entityType === "record") {
+    const details = readRecord(payload.details);
+    const sourceIssueId =
+      readString(payload.sourceIssueId) ??
+      readString(details?.sourceIssueId);
+    if (sourceIssueId) {
+      for (const ref of resolveIssueActivityQueryRefs(queryClient, companyId, sourceIssueId, details, options)) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref) });
+      }
+    }
+    queryClient.invalidateQueries({ queryKey: queryKeys.records.all(companyId) });
     return;
   }
 

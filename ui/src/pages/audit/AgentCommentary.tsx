@@ -6,18 +6,21 @@ import { useQuery } from "@tanstack/react-query";
 import type { AgentCommentaryEntry, AgentCommentaryKind } from "@paperclipai/shared";
 import { ArrowUpRight, ChevronLeft, ChevronRight, Lightbulb, MessageSquareWarning, Search } from "lucide-react";
 import { agentCommentaryApi } from "@/api/agentCommentary";
-import { agentsApi } from "@/api/agents";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { EmptyState } from "@/components/EmptyState";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { isQueryViewSettled, useQueryView } from "@/components/QueryView";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useSearchParams } from "@/lib/router";
-import { relativeTime } from "@/lib/utils";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { cn, relativeTime } from "@/lib/utils";
 
 const PAGE_SIZE = 50;
 const ALL = "all";
@@ -35,8 +38,8 @@ function CommentaryRow({ entry, onOpen }: { entry: AgentCommentaryEntry; onOpen:
         <div className="flex items-center justify-between gap-3 md:col-span-2"><AgentIdentity agent={entry.agent} size="sm" /><span className="md:hidden"><MessageKind kind={entry.kind} /></span></div>
         <div className="hidden md:col-span-2 md:block"><MessageKind kind={entry.kind} /></div>
         <div className="flex min-w-0 flex-col gap-2 md:col-span-6">
-          <p className="line-clamp-2 whitespace-pre-line break-words text-sm leading-relaxed text-foreground">{entry.preview.trim()}{entry.preview.length >= 280 ? "…" : ""}</p>
-          {entry.task && <span className="truncate text-xs text-muted-foreground"><span className="font-mono">{entry.task.identifier ?? "Task"}</span> · {entry.task.title}</span>}
+          <p className={cn("line-clamp-2 whitespace-pre-line break-words text-sm leading-relaxed text-foreground", ANALYTICS_MASK_CLASS)}>{entry.preview.trim()}{entry.preview.length >= 280 ? "…" : ""}</p>
+          {entry.task && <span className="truncate text-xs text-muted-foreground"><span className="font-mono">{entry.task.identifier ?? "Task"}</span> · <span className={ANALYTICS_WORK_CONTENT_CLASS}>{entry.task.title}</span></span>}
         </div>
         <time dateTime={entry.createdAt} title={new Date(entry.createdAt).toLocaleString()} className="font-mono text-xs text-muted-foreground md:col-span-2 md:text-right">{relativeTime(entry.createdAt)}</time>
       </button>
@@ -118,14 +121,17 @@ export function AgentCommentary({ companyId }: { companyId: string }) {
   const messages = useQuery({
     queryKey: queryKeys.agentCommentary.list(companyId, filters),
     queryFn: ({ signal }) => agentCommentaryApi.list(companyId, filters, signal),
+    enabled: Boolean(companyId),
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
+  const messagesView = useQueryView(messages);
+  usePageContentReady(isQueryViewSettled(messagesView.kind), null, {
+    enabled: Boolean(companyId),
+  });
   const agents = useQuery({
-    queryKey: queryKeys.agents.list(companyId),
-    queryFn: ({ signal }) => agentsApi.list(companyId, { signal }),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
+    ...companyAgentsQuery(companyId),
+    enabled: Boolean(companyId),
   });
   const hasFilters = Boolean(q || agentId !== ALL || kind);
   const clearFilters = () => updateFilters({ q: "", agentId: "", kind: "" });
@@ -144,8 +150,8 @@ export function AgentCommentary({ companyId }: { companyId: string }) {
         {hasFilters && <Button variant="ghost" size="sm" onClick={clearFilters}>Clear filters</Button>}
       </div>
       {agents.error && <p role="alert" className="text-sm text-destructive">Could not load agent filters. <button type="button" className="underline" onClick={() => void agents.refetch()}>Try again</button></p>}
-      {messages.isPending ? <p role="status" className="py-12 text-center text-sm text-muted-foreground">Loading commentary…</p> : messages.error ? (
-        <div role="alert" className="flex flex-col items-center gap-3 py-12"><p className="text-sm text-destructive">{describeError(messages.error).body}</p><Button variant="outline" size="sm" onClick={() => void messages.refetch()}>Try again</Button></div>
+      {!isQueryViewSettled(messagesView.kind) ? <p role="status" className="py-12 text-center text-sm text-muted-foreground">Loading commentary…</p> : messagesView.kind === "error" ? (
+        <div role="alert" className="flex flex-col items-center gap-3 py-12"><p className="text-sm text-destructive">{describeError(messagesView.error).body}</p><Button variant="outline" size="sm" onClick={messagesView.retry}>Try again</Button></div>
       ) : messages.data?.items.length === 0 ? (
         <EmptyState icon={Lightbulb} message={offset > 0 ? "No messages on this page." : hasFilters ? "No messages match these filters." : "No agent commentary yet."} description={offset > 0 ? "Return to the newest messages." : hasFilters ? "Try another agent, message type, or search." : "Suggestions and complaints will appear here when agents submit them."} action={offset > 0 ? "Back to latest" : hasFilters ? "Clear filters" : undefined} onAction={offset > 0 ? () => updateFilters({ offset: "" }) : hasFilters ? clearFilters : undefined} hideActionIcon />
       ) : messages.data ? <>

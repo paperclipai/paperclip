@@ -929,7 +929,9 @@ function signWebhook(
     expect(saved.status).toBe(200);
     expect(saved.body.number).toMatchObject({ callerAllowlistEnabled: true, allowedCallerNumbers: ["+16616078789", "+12015550199"] });
 
-    // 1. Allowlisted caller -> auto-approved immediately without approval code, and idempotent on webhook retry.
+    // 1. Allowlisted caller -> pre-approved in a single fast call.pre_call transaction
+    //    without approval code (and idempotent on webhook retry), then materializes
+    //    the voice session lazily on the first live tool call.
     const allowedCallId = `call_allow_${randomUUID()}`;
     const allowedBody = JSON.stringify({ type: "call.pre_call", call_id: allowedCallId, session_id: allowedCallId, organization_id: h.providerAccountId, direction: "inbound", phone_number_id: h.providerNumberId, dialed_number: h.phoneNumber, from: "+16616078789" });
     const allowedRes = await request(app).post(`/api/voice-webhooks/${h.publicId}/events`).set(signWebhook(allowedBody, h.signingSecret)).send(allowedBody);
@@ -937,13 +939,24 @@ function signWebhook(
     expect(allowedRes.body.firstMessage).toMatch(/What would you like to work on/i);
     expect(allowedRes.body.firstMessage).not.toMatch(/approve the live call/i);
     expect(allowedRes.body.idleRePrompts).toMatchObject({ enabled: true, delayMs: 25_000, maxPrompts: 10, hangupOnExhausted: false });
-    const [allowedAdmission] = await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.providerSessionId, allowedCallId));
-    expect(allowedAdmission?.state).toBe("approved");
-    expect(allowedAdmission?.sessionId).toBeTruthy();
+    const allowToken = allowedRes.body.toolSecrets?.paperclip_session_token as string;
+    expect(allowToken).toBeTruthy();
+    const [allowedAdmissionBeforeTool] = await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.providerSessionId, allowedCallId));
+    expect(allowedAdmissionBeforeTool?.state).toBe("approving");
+    expect(allowedAdmissionBeforeTool?.sessionId).toBeNull();
 
     const retryRes = await request(app).post(`/api/voice-webhooks/${h.publicId}/events`).set(signWebhook(allowedBody, h.signingSecret)).send(allowedBody);
     expect(retryRes.status).toBe(200);
     expect(retryRes.body.firstMessage).toMatch(/What would you like to work on/i);
+
+    const updatesToolId = `tc_allow_${randomUUID()}`;
+    const updatesBody = JSON.stringify({ session_id: allowedCallId, tool_call_id: updatesToolId, idempotency_key: `${allowedCallId}:${updatesToolId}`, tool: "get_updates", args: { cursor: 0 } });
+    const updatesRes = await request(app).post(`/api/voice-webhooks/${h.publicId}/tools`).set({ ...signWebhook(updatesBody, h.signingSecret), authorization: `Bearer ${allowToken}` }).send(updatesBody);
+    expect(updatesRes.status).toBe(200);
+    expect(updatesRes.body.authorization).toBe("approved");
+    const [allowedAdmission] = await db.select().from(chatVoiceInboundCalls).where(eq(chatVoiceInboundCalls.providerSessionId, allowedCallId));
+    expect(allowedAdmission?.state).toBe("approved");
+    expect(allowedAdmission?.sessionId).toBeTruthy();
 
     // 2. Unknown caller -> still requires 6-digit approval code.
     const unknownCallId = `call_unknown_${randomUUID()}`;

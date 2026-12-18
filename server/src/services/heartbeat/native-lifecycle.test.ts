@@ -1,5 +1,18 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { resolveHeartbeatNativeLifecyclePolicy, type NativeLifecyclePolicy } from "./native-lifecycle.js";
+
+let savedWarmIdleTimeoutEnv: string | undefined;
+beforeEach(() => {
+  savedWarmIdleTimeoutEnv = process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+  delete process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+});
+afterEach(() => {
+  if (savedWarmIdleTimeoutEnv === undefined) {
+    delete process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+  } else {
+    process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS = savedWarmIdleTimeoutEnv;
+  }
+});
 
 type Input = Parameters<typeof resolveHeartbeatNativeLifecyclePolicy>[0];
 const warm: NativeLifecyclePolicy = { mode: "warm", idleTimeoutMs: 900_000 };
@@ -101,5 +114,33 @@ describe("Google Antigravity lifecycle", () => {
     { name: "a mismatched managed provider attribution", change: { managedAiSelected: true, managedAiAttribution: { provider: "openai", method: "api_key" } }, expected: perTurn },
   ])("resolves $name", ({ change, expected }) => {
     expect(resolveHeartbeatNativeLifecyclePolicy({ ...antigravity, ...change })).toEqual(expected);
+  });
+});
+
+describe("PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS default override", () => {
+  it("applies the stack env default when no explicit idleTimeoutMs is set and keeps explicit values authoritative", () => {
+    const previous = process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+    process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS = "600000";
+    try {
+      expect(resolveHeartbeatNativeLifecyclePolicy({
+        ...base,
+        agentMode: "warm",
+        agentIdleTimeoutMs: undefined,
+      })).toEqual({ mode: "warm", idleTimeoutMs: 600_000 });
+      expect(resolveHeartbeatNativeLifecyclePolicy({
+        ...base,
+        agentMode: undefined,
+        agentIdleTimeoutMs: undefined,
+        localTarget: true,
+      })).toEqual({ mode: "warm", idleTimeoutMs: 600_000 });
+      expect(resolveHeartbeatNativeLifecyclePolicy({
+        ...base,
+        agentMode: "warm",
+        agentIdleTimeoutMs: 120_000,
+      })).toEqual({ mode: "warm", idleTimeoutMs: 120_000 });
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+      else process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS = previous;
+    }
   });
 });

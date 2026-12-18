@@ -1,6 +1,6 @@
 import type { Db } from "@paperclipai/db";
 import { executionWorkspaces, issues, heartbeatRuns } from "@paperclipai/db";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import {
   canActorReadExecutionWorkspace,
   executionWorkspaceReadSqlCondition,
@@ -41,7 +41,7 @@ export type HeartbeatRunReadOptions = {
   verifiedCompanyScopeReadId?: string;
 };
 
-function canUseBoardSqlPushdownForActor(
+export function canUseBoardSqlPushdownForActor(
   actor: AuthorizationActor,
   verifiedCompanyScopeReadId?: string,
 ): verifiedCompanyScopeReadId is string {
@@ -53,6 +53,23 @@ function canUseBoardSqlPushdownForActor(
     && !actor.authorizingUserId
     && issuePrivacyMode() !== "shadow",
   );
+}
+
+export function buildHeartbeatRunBoardReadSql(boardReadCondition: SQL<boolean>) {
+  return sql<boolean>`coalesce(
+    ${heartbeatRuns.scopeKind} = 'company'
+    or (
+      ${heartbeatRuns.issueId} is not null
+      and exists (
+        select 1
+        from ${issues}
+        where ${issues.companyId} = ${heartbeatRuns.companyId}
+          and ${issues.id} = ${heartbeatRuns.issueId}
+          and ${boardReadCondition}
+      )
+    ),
+    false
+  )`.as("_canRead");
 }
 
 async function readableIssueIdsForCompany(

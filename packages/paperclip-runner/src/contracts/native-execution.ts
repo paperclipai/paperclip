@@ -56,7 +56,8 @@ export interface NativeInteractionResponseEnvelope {
     | "ask_user_questions"
     | "request_confirmation"
     | "request_checkbox_confirmation"
-    | "request_item_verdicts";
+    | "request_item_verdicts"
+    | "request_decision_view";
   response: Record<string, unknown>;
 }
 
@@ -872,6 +873,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
       "request_confirmation",
       "request_checkbox_confirmation",
       "request_item_verdicts",
+      "request_decision_view",
     ].includes(String(response.kind))) {
       throw new NativeExecutionInputError(`input.interactionResponses[${index}].kind is unsupported`);
     }
