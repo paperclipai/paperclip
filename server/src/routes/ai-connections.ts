@@ -163,7 +163,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
   const managementGuard = connectionManagementGuard(db, "ai");
   const service = aiConnectionService(db);
   const localLogin = localAiLoginService(db);
-  const pools = aiConnectionRouterService(db);
+  const pools = aiConnectionRouterService(db, options.pluginWorkerManager);
   const pluginProviders = aiProviderPluginService(db, options.pluginWorkerManager);
   router.get("/companies/:companyId/ai-connection-pools", managementGuard("connections:read", "GET /companies/:companyId/ai-connection-pools", { personal: true }), async (req, res) => {
     const companyId = req.params.companyId as string;
