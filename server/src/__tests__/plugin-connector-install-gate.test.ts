@@ -7,6 +7,7 @@ import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  toolAccessAuditEvents, toolCatalogEntries,
   agents, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, plugins, principalPermissionGrants, toolConnectionInstalls, toolConnections, toolGatewaySessions, toolPolicies, toolActionRequests, issueThreadInteractions,
 } from "@paperclipai/db";
 import { pluginAppSlug, pluginManifestV1Schema, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
@@ -155,10 +156,10 @@ const support = await getEmbeddedPostgresTestSupport();
     const tools = await f.gatewayTools(f.agentA.id);
     const ids = tools.map(t => t.catalogEntryId!);
     expect((await f.resolve(ids)).map(t => t.connectionId).sort()).toEqual([first, second].sort());
-    const other = tools.find(t => t.connectionId === second)!;
+    const other = (await f.resolve(ids)).find(t => t.connectionId === second)!;
     const call = () => f.gateway.executeTool({
       sessionToken: f.binding.sessionToken, tool: other.name, parameters: {}, idempotencyKey: randomUUID(),
-      runTarget: { ...f.binding, catalogEntryId: other.catalogEntryId! },
+      runTarget: { ...f.binding, ref: other.ref },
     });
     expect((await f.gateway.listToolsForNamedGateway(pinned!)).map(t => t.connectionId)).not.toContain(second);
     const before = executeCalls();
@@ -194,9 +195,10 @@ const support = await getEmbeddedPostgresTestSupport();
     const connectionId = await f.connect({ galleryKey: SHARED, connectionMethodKey: "none" }, [f.agentA.id]);
     const [tool] = await f.gatewayTools(f.agentA.id);
     const ids = [tool!.catalogEntryId!];
+    const [direct] = await f.resolve(ids);
     const call = () => f.gateway.executeTool({
       sessionToken: f.binding.sessionToken, tool: tool!.name, parameters: {}, idempotencyKey: randomUUID(),
-      runTarget: { ...f.binding, catalogEntryId: ids[0]! },
+      runTarget: { ...f.binding, ref: direct!.ref },
     });
     const before = executeCalls();
     await db.update(issues).set({ workMode: "skill_test" }).where(eq(issues.id, f.binding.issueId));
@@ -225,7 +227,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await f.resolve([id])).toEqual([]);
     const call = (parameters: Record<string, unknown>) => f.gateway.executeTool({
       sessionToken: f.binding.sessionToken, tool: tool!.name, parameters, idempotencyKey: randomUUID(),
-      runTarget: { ...f.binding, catalogEntryId: id },
+      runTarget: { ...f.binding, ref: tool!.ref },
     });
     const before = executeCalls();
     await expect(call({})).rejects.toThrow();
@@ -236,11 +238,13 @@ const support = await getEmbeddedPostgresTestSupport();
   it.each(["approval", "keyed replay", "last rate slot replay"])("rechecks the governed payload before %s", async path => {
     const f = await liveFixture();
     const connectionId = await f.connect({ galleryKey: SHARED, connectionMethodKey: "none" }, [f.agentA.id]);
-    const [tool] = await f.gatewayTools(f.agentA.id);
+    const [initial] = await f.gatewayTools(f.agentA.id);
+    const id = initial!.catalogEntryId!;
+    const [tool] = await f.resolve([id]);
     const parameters = path === "approval" ? {} : { query: "q".repeat(600) };
     const call = {
       sessionToken: f.binding.sessionToken, tool: tool!.name, parameters, idempotencyKey: randomUUID(),
-      runTarget: { ...f.binding, catalogEntryId: tool!.catalogEntryId! },
+      runTarget: { ...f.binding, ref: tool!.ref },
     };
     const companyId = f.company.id;
     let approvedActionRequestId: string | undefined;
@@ -268,6 +272,10 @@ const support = await getEmbeddedPostgresTestSupport();
       } else {
         await expect(f.gateway.executeTool({ ...call, parameters: { query: parameters.query + "!" } }))
           .rejects.toMatchObject({ reasonCode: "run_tool_idempotency_conflict" });
+        await db.update(toolCatalogEntries).set({ versionHash: "changed" }).where(eq(toolCatalogEntries.id, id));
+        const [fresh] = await f.resolve([id]);
+        call.runTarget.ref = fresh!.ref;
+        await expect(f.gateway.executeTool(call)).rejects.toMatchObject({ reasonCode: "run_tool_idempotency_conflict" });
       }
     }
     const [block] = await db.insert(toolPolicies).values({
@@ -285,6 +293,64 @@ const support = await getEmbeddedPostgresTestSupport();
       await expect(f.gateway.executeTool(call)).resolves.toMatchObject({ status: "replayed" });
       expect(executeCalls()).toBe(before + 1);
     }
+  });
+
+  it("checks one reference across direct calls, deferred calls and chunked schema reads", async () => {
+    const f = await liveFixture();
+    await f.connect({ galleryKey: SHARED, connectionMethodKey: "none" }, [f.agentA.id]);
+    const [initial] = await f.gatewayTools(f.agentA.id);
+    const id = initial!.catalogEntryId!;
+    const [tool] = await f.resolve([id]);
+    expect(tool).not.toHaveProperty("schemaHash");
+    expect(tool).not.toHaveProperty("versionHash");
+    const { name, ref } = tool!;
+    const call = (reference: string, direct?: string) => f.gateway.executeTool({
+      sessionToken: f.binding.sessionToken, tool: direct, parameters: {}, idempotencyKey: randomUUID(),
+      runTarget: { ...f.binding, ref: reference },
+    });
+    const chunk = (schemaOffset: number) => f.gateway.readRunToolSchema({ ...f.binding, ref, schemaOffset, maxCharacters: 3 });
+    const first = await chunk(0);
+    expect(first.nextSchemaOffset).toBe(3);
+    const before = executeCalls();
+    await call(ref);
+    await call(ref, name);
+    await expect(call(name, name)).rejects.toMatchObject({ reasonCode: "run_tool_reference_invalid" });
+    await expect(call(ref + "!", name)).rejects.toMatchObject({ reasonCode: "run_tool_reference_invalid" });
+    await expect(call(ref, "other")).rejects.toMatchObject({ reasonCode: "run_tool_unavailable" });
+    await db.update(toolCatalogEntries).set({ schemaHash: "changed" }).where(eq(toolCatalogEntries.id, id));
+    await expect(chunk(3)).rejects.toMatchObject({ reasonCode: "tool_definition_changed" });
+    await expect(call(ref, name)).rejects.toMatchObject({ reasonCode: "tool_definition_changed" });
+    const [updated] = await f.resolve([id]);
+    await db.update(toolCatalogEntries).set({ versionHash: "changed" }).where(eq(toolCatalogEntries.id, id));
+    await expect(call(updated!.ref)).rejects.toMatchObject({ reasonCode: "tool_definition_changed" });
+    expect(executeCalls()).toBe(before + 2);
+    const audit = await db.select().from(toolAccessAuditEvents).where(eq(toolAccessAuditEvents.companyId, f.binding.companyId));
+    expect(audit.filter(row => row.action === "call_denied" && row.details.runId === f.binding.runId)).toHaveLength(5);
+    expect(JSON.stringify(audit)).not.toContain(ref);
+  });
+
+  it("sends a versioned ask-first operation through approval and never dispatches it prematurely", async () => {
+    const f = await liveFixture();
+    const connectionId = await f.connect({ galleryKey: SHARED, connectionMethodKey: "none" }, [f.agentA.id]);
+    const [initial] = await f.gatewayTools(f.agentA.id);
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id, name: "Ask first", priority: 1, policyType: "require_approval", selectors: { connectionId },
+    });
+    const [tool] = await f.resolve([initial!.catalogEntryId!]);
+    expect(tool!.description).toContain("Requires human approval");
+    const before = executeCalls();
+    await expect(f.gateway.executeTool({
+      sessionToken: f.binding.sessionToken, parameters: {}, idempotencyKey: randomUUID(),
+      runTarget: { ...f.binding, ref: tool!.ref },
+    })).rejects.toMatchObject({ reasonCode: "approval_required" });
+    const [request] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, f.binding.companyId));
+    await db.update(toolCatalogEntries).set({ versionHash: "changed" }).where(eq(toolCatalogEntries.id, initial!.catalogEntryId!));
+    const [fresh] = await f.resolve([initial!.catalogEntryId!]);
+    const retry = { sessionToken: f.binding.sessionToken, runTarget: { ...f.binding, ref: fresh!.ref }, parameters: {} };
+    await expect(f.gateway.executeTool(retry)).rejects.toMatchObject({ reasonCode: "tool_definition_changed" });
+    await expect(f.gateway.executeTool({ ...retry, approvedActionRequestId: request!.id }))
+      .rejects.toMatchObject({ reasonCode: "action_tool_mismatch" });
+    expect(executeCalls()).toBe(before);
   });
 
   it.each([
