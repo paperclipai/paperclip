@@ -626,6 +626,20 @@ async function tryMaterializeFromSnapshotCache(input: {
   }
 }
 
+async function readExactFromHandle(
+  handle: Awaited<ReturnType<typeof open>>,
+  target: Buffer,
+  position: number,
+): Promise<boolean> {
+  let offset = 0;
+  while (offset < target.length) {
+    const { bytesRead } = await handle.read(target, offset, target.length - offset, position + offset);
+    if (bytesRead === 0) return false;
+    offset += bytesRead;
+  }
+  return true;
+}
+
 async function downloadDecryptAndVerifyToFile(input: {
   storage: StorageService;
   ref: WorkspaceSnapshotRef;
@@ -641,48 +655,39 @@ async function downloadDecryptAndVerifyToFile(input: {
     input.signal?.throwIfAborted();
     const ciphertext = path.join(scratch, "ciphertext");
     let received = 0;
-    let ciphertextHash = createHash("sha256");
-    let headerFilled = 0;
-    const header = Buffer.alloc(GCM_HEADER_BYTES);
-    let tail: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    let lastActivityAt = Date.now();
     const stalled = new DOMException("remote_workspace_snapshot_download_stalled", "TimeoutError");
     const idle = new AbortController();
     const signal = input.signal ? AbortSignal.any([input.signal, idle.signal]) : idle.signal;
-    const timer = setTimeout(() => idle.abort(stalled), DOWNLOAD_IDLE_TIMEOUT_MS);
-    timer.unref();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleIdleTimeout = () => {
+      const remaining = DOWNLOAD_IDLE_TIMEOUT_MS - (Date.now() - lastActivityAt);
+      if (remaining <= 0) {
+        idle.abort(stalled);
+        return;
+      }
+      timer = setTimeout(scheduleIdleTimeout, remaining);
+      timer.unref();
+    };
+    scheduleIdleTimeout();
     try {
       let attempts = 0;
       await timedStep(input.timing, "downloadMs", "storage.snapshot.download", () => sendThroughStorageOutage(async () => {
         if (attempts++ > 0) {
-          timer.refresh();
+          lastActivityAt = Date.now();
           received = 0;
-          ciphertextHash = createHash("sha256");
-          headerFilled = 0;
-          header.fill(0);
-          tail = Buffer.alloc(0);
           await rm(ciphertext, { force: true });
         }
         const object = await input.storage.getObject(ref.companyId, ref.objectKey, { signal });
         const bounded = new Transform({
+          highWaterMark: WORKSPACE_ARCHIVE_IO_BUFFER_BYTES,
           transform(bytes, _encoding, callback) {
             const chunk = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
-            if (chunk.length > 0) timer.refresh();
+            if (chunk.length > 0) lastActivityAt = Date.now();
             received += chunk.length;
             if (received > ref.byteSize) {
               callback(new Error("remote_workspace_snapshot_object_size_mismatch"));
               return;
-            }
-            ciphertextHash.update(chunk);
-            if (headerFilled < GCM_HEADER_BYTES) {
-              const take = Math.min(chunk.length, GCM_HEADER_BYTES - headerFilled);
-              chunk.copy(header, headerFilled, 0, take);
-              headerFilled += take;
-            }
-            if (chunk.length >= GCM_TAG_BYTES) {
-              tail = Buffer.from(chunk.subarray(chunk.length - GCM_TAG_BYTES));
-            } else if (chunk.length > 0) {
-              const combined = Buffer.concat([tail, chunk]);
-              tail = combined.length > GCM_TAG_BYTES ? combined.subarray(combined.length - GCM_TAG_BYTES) : combined;
             }
             callback(null, chunk);
           },
@@ -709,8 +714,20 @@ async function downloadDecryptAndVerifyToFile(input: {
     } finally {
       clearTimeout(timer);
     }
-    if (received !== ref.byteSize || ciphertextHash.digest("hex") !== ref.sha256) failure("object_hash_mismatch");
-    if (!header.subarray(0, MAGIC.length).equals(MAGIC)) failure("ciphertext_header_invalid");
+    if (received !== ref.byteSize) failure("object_hash_mismatch");
+    const header = Buffer.alloc(GCM_HEADER_BYTES);
+    const tail = Buffer.alloc(GCM_TAG_BYTES);
+    const ciphertextHandle = await open(ciphertext, "r");
+    try {
+      if (
+        !(await readExactFromHandle(ciphertextHandle, header, 0))
+        || !(await readExactFromHandle(ciphertextHandle, tail, ref.byteSize - GCM_TAG_BYTES))
+      ) {
+        failure("object_hash_mismatch");
+      }
+    } finally {
+      await ciphertextHandle.close();
+    }
     const key = Buffer.from(wrapped.dataKey, "base64");
     let opened: FileDecryption;
     try {
@@ -725,19 +742,22 @@ async function downloadDecryptAndVerifyToFile(input: {
           iv: header.subarray(MAGIC.length),
           aad: aad(ref),
           authTag: tail,
+          digestCiphertext: true,
+          digestPlaintext: true,
         }, input.signal));
     } finally {
       key.fill(0);
     }
+    if (opened.ciphertextSha256 !== ref.sha256) failure("object_hash_mismatch");
+    if (!header.subarray(0, MAGIC.length).equals(MAGIC)) failure("ciphertext_header_invalid");
     if (opened.authenticationFailure) {
       throw Object.assign(
         new Error(opened.authenticationFailure.message),
         opened.authenticationFailure.code ? { code: opened.authenticationFailure.code } : {},
       );
     }
-    const actual = await timedStep(input.timing, "plaintextVerifyMs", "storage.snapshot.verify_plaintext", () =>
-      digestFileOffThread({ file: input.outputPath, algorithm: "sha256" }, input.signal));
-    if (actual.hex !== wrapped.plaintextSha256 || actual.bytes !== wrapped.plaintextBytes) {
+    if (input.timing) input.timing.plaintextVerifyMs ??= 0;
+    if (opened.plaintextSha256 !== wrapped.plaintextSha256 || opened.plaintextBytes !== wrapped.plaintextBytes) {
       failure("plaintext_hash_mismatch");
     }
   } finally {
