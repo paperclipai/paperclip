@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, useState, type ReactNode } from "react";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { MemoryRouter, useLocation, useSearchParams } from "react-router-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -193,7 +193,7 @@ vi.mock("@/components/AttentionInteractionResolver", () => ({
 function makeCard(
   id: string,
   minutesAgo: number,
-  extra: { withArtifact?: boolean; audienceUserId?: string } = {},
+  extra: { withArtifact?: boolean; audienceUserId?: string; stale?: boolean } = {},
 ): AttentionItem {
   return {
     id,
@@ -201,7 +201,8 @@ function makeCard(
     changeFingerprint: `fp:${id}`,
     sourceKind: "issue_thread_interaction",
     inlineResolvable: true,
-    closeModes: ["archive", "snooze"],
+    closeModes: extra.stale ? ["archive", "snooze", "withdraw"] : ["archive", "snooze"],
+    ...(extra.stale ? { stale: { ageDays: 14, reason: "inactive" }, required: false } : {}),
     subject: {
       id,
       kind: "interaction",
@@ -267,9 +268,11 @@ let root: Root;
 let container: HTMLDivElement;
 let client: QueryClient | null = null;
 let currentPath = "/PAP/decisions";
+let setRouterSearchParams: ReturnType<typeof useSearchParams>[1] | null = null;
 
 function LocationProbe() {
   currentPath = useLocation().pathname;
+  setRouterSearchParams = useSearchParams()[1];
   return null;
 }
 
@@ -315,11 +318,11 @@ async function flush() {
   });
 }
 
-async function rerenderPage() {
+async function rerenderPage(initialEntry = "/PAP/decisions") {
   await act(async () => {
     root.render(
       <QueryClientProvider client={client!}>
-        <MemoryRouter initialEntries={["/PAP/decisions"]}>
+        <MemoryRouter initialEntries={[initialEntry]}>
           <CoordinatorNeedsYou />
           <LocationProbe />
         </MemoryRouter>
@@ -330,9 +333,9 @@ async function rerenderPage() {
   await flush();
 }
 
-async function renderPage() {
+async function renderPage(initialEntry = "/PAP/decisions") {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  await rerenderPage();
+  await rerenderPage(initialEntry);
 }
 
 function selectedCardId(): string | null {
@@ -968,5 +971,121 @@ describe("CoordinatorNeedsYou keyboard shortcuts", () => {
     await flush();
     expect(fixture.restoreCalls).toEqual(["key:1", "key:1"]);
     expect(container.querySelector('[data-attention-card="1"]')).not.toBeNull();
+  });
+
+  it("does not leak a failed later bulk-withdraw card into another folder after switching views", async () => {
+    fixture.itemsByView = {
+      mine: [makeCard("1", 1, { stale: true }), makeCard("2", 2, { stale: true })],
+      waiting: [],
+    };
+    let resolveFirst!: () => void;
+    let rejectSecond!: (error: Error) => void;
+    fixture.closeHandler = (sourceId: string) =>
+      new Promise<{ until: null }>((resolve, reject) => {
+        if (sourceId === "1") {
+          resolveFirst = () => resolve({ until: null });
+        } else {
+          rejectSecond = reject;
+        }
+      });
+
+    await renderPage();
+
+    // Start "Withdraw all stale" for cards 1 and 2 from Needs attention.
+    const openDialogButton = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.includes("Withdraw all stale"),
+    );
+    expect(openDialogButton).toBeDefined();
+    await act(async () => {
+      openDialogButton!.click();
+    });
+    await flush();
+
+    const confirmButton = Array.from(document.body.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.includes("Withdraw 2 requests"),
+    );
+    expect(confirmButton).toBeDefined();
+    await act(async () => {
+      confirmButton!.click();
+    });
+    await flush();
+    expect(fixture.closeCalls).toEqual([
+      { sourceKind: "issue_thread_interaction", sourceId: "1", mode: "withdraw" },
+    ]);
+
+    // Switch to Waiting while card 1's withdraw request is still in flight.
+    const waitingLink = container.querySelector<HTMLAnchorElement>('a[href*="folder=waiting"]')!;
+    expect(waitingLink).not.toBeNull();
+    act(() => {
+      waitingLink.click();
+    });
+    await flush();
+    await flush();
+    expect(container.querySelector('[data-attention-card="2"]')).toBeNull();
+
+    // Hold any subsequent Waiting feed refetch so rollback cannot be masked by a fast refetch.
+    fixture.holdListViews.add("waiting");
+
+    // Card 1 succeeds, starting card 2; then card 2 fails. Card 2 must NOT appear in Waiting.
+    await act(async () => {
+      resolveFirst();
+    });
+    await flush();
+    await flush();
+    expect(fixture.closeCalls).toEqual([
+      { sourceKind: "issue_thread_interaction", sourceId: "1", mode: "withdraw" },
+      { sourceKind: "issue_thread_interaction", sourceId: "2", mode: "withdraw" },
+    ]);
+
+    await act(async () => {
+      rejectSecond(new Error("network error"));
+    });
+    await flush();
+    await flush();
+    expect(container.querySelector("[data-attention-stale-group]")).toBeNull();
+    expect(container.querySelector('[data-attention-card="2"]')).toBeNull();
+  });
+
+  it("clears the keyboard archive undo stack when switching people in Everyone view", async () => {
+    fixture.itemsByView = {
+      all: [
+        makeCard("alice-1", 1, { audienceUserId: "alice" }),
+        makeCard("bob-1", 2, { audienceUserId: "bob" }),
+      ],
+    };
+    fixture.closeHandler = async (sourceId: string) => {
+      fixture.itemsByView!.all = fixture.itemsByView!.all!.filter((entry) => entry.id !== sourceId);
+      return { until: null };
+    };
+
+    await renderPage("/PAP/decisions?view=all&for=alice");
+    expect(container.querySelector('[data-attention-card="alice-1"]')).not.toBeNull();
+    expect(container.querySelector('[data-attention-card="bob-1"]')).toBeNull();
+
+    // Select and archive Alice's card.
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("alice-1");
+    dispatchKey("y");
+    await flush();
+    await flush();
+    expect(fixture.closeCalls).toEqual([
+      { sourceKind: "issue_thread_interaction", sourceId: "alice-1", mode: "archive" },
+    ]);
+    expect(container.querySelector('[data-attention-card="alice-1"]')).toBeNull();
+
+    // Switch the Everyone assignee filter from Alice to Bob (same view=all, different forUserId).
+    await act(async () => {
+      setRouterSearchParams!(new URLSearchParams("view=all&for=bob"), { replace: true });
+    });
+    await flush();
+    await flush();
+    expect(container.querySelector('[data-attention-card="bob-1"]')).not.toBeNull();
+
+    // Pressing u in Bob's scope must NOT restore Alice's archived card.
+    dispatchKey("u");
+    await flush();
+    await flush();
+    expect(fixture.restoreCalls).toEqual([]);
+    expect(container.querySelector('[data-attention-card="alice-1"]')).toBeNull();
   });
 });

@@ -223,7 +223,7 @@ export function CoordinatorNeedsYou() {
     optimisticResolvedKeysRef.current.clear();
     settledMotionIdsRef.current.clear();
     setSettling([]); setOptimisticReceipts(new Map()); setSavedIds(new Map()); setRestoredItems(new Map()); setStaleOpen(false); setSnoozedOpen(true);
-  }, [selectedCompanyId, userId, view, forUserId, folder]);
+  }, [viewScopeKey]);
   useEffect(() => { setWaitingFilters({ agentId: "", projectId: "" }); }, [selectedCompanyId, userId, folder]);
   const archivedView = view === "archived";
   const [renderLimit, setRenderLimit] = useState(40);
@@ -624,7 +624,7 @@ export function CoordinatorNeedsYou() {
     isMobile,
     activeReviewTabId: reviewTabs.activeTabId,
     reducedMotion: Boolean(reducedMotion),
-    resetKey: `${selectedCompanyId ?? ""}:${userId ?? ""}:${view}:${folder}`,
+    resetKey: viewScopeKey,
     archiveCard,
     restoreCard: closeActions.restore,
     showReview,

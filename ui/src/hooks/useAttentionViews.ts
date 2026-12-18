@@ -468,7 +468,7 @@ export function useAttentionCloseActions(
   const enqueueClose = useCallback((
     targetCompanyId: string,
     request: AttentionCloseRequest,
-    closeOptions: { notify: boolean; invalidateOnFinish: boolean },
+    closeOptions: { notify: boolean; invalidateOnFinish: boolean; waitFor?: Promise<unknown> },
   ): Promise<{ ok: true } | { ok: false; error: unknown }> => {
     const { item, mode, reason, until } = request;
     const key = closeKeyFor(targetCompanyId, item);
@@ -504,9 +504,11 @@ export function useAttentionCloseActions(
       payload.fingerprint = item.changeFingerprint;
     }
     const previousOp = cardQueueRef.current.get(key);
+    const waitFor = closeOptions.waitFor;
     let closeOutcome: { ok: true } | { ok: false; error: unknown } = { ok: true };
     const run = (async (): Promise<{ kind: "close" | "restore"; succeeded: boolean }> => {
       try {
+        if (waitFor) await waitFor;
         if (previousOp) await previousOp;
         const result = await attentionApi.close(targetCompanyId, item.sourceKind, item.subject.id, payload);
         if (cardSeqRef.current.get(key) === seq) {
@@ -599,13 +601,22 @@ export function useAttentionCloseActions(
     if (!companyId || items.length === 0) return result;
     const targetCompanyId = companyId;
     setBulkPending(true);
+    // Enqueue every card in the batch synchronously before awaiting any network
+    // call so each card's onCloseStart captures the batch's starting view scope,
+    // while waitFor keeps server requests one-at-a-time.
+    let prevBatchOp: Promise<unknown> | undefined;
+    const queued = items.map((item) => {
+      const op = enqueueClose(
+        targetCompanyId,
+        { item, mode: "withdraw", reason },
+        { notify: false, invalidateOnFinish: false, waitFor: prevBatchOp },
+      );
+      prevBatchOp = op;
+      return { item, op };
+    });
     try {
-      for (const item of items) {
-        const outcome = await enqueueClose(
-          targetCompanyId,
-          { item, mode: "withdraw", reason },
-          { notify: false, invalidateOnFinish: false },
-        );
+      for (const { item, op } of queued) {
+        const outcome = await op;
         if (outcome.ok) {
           result.withdrawn.push(item);
         } else {

@@ -323,6 +323,65 @@ describe("useAttentionCloseActions (PAP-749 task 2c)", () => {
       "close:b:withdraw:end",
     ]);
   });
+
+  it("fires onCloseStart synchronously for every withdrawAll card at batch start while keeping server closes sequential", async () => {
+    const events: string[] = [];
+    let resolveA!: () => void;
+    let rejectB!: (error: Error) => void;
+
+    fixture.close.mockImplementation((_companyId: string, _kind: string, id: string, payload: { mode: string }) => {
+      events.push(`close:${id}:${payload.mode}:start`);
+      if (id === "a") {
+        return new Promise((resolve) => {
+          resolveA = () => {
+            events.push(`close:${id}:${payload.mode}:end`);
+            resolve({ until: null });
+          };
+        });
+      }
+      return new Promise((_resolve, reject) => {
+        rejectB = (error: Error) => {
+          events.push(`close:${id}:${payload.mode}:fail`);
+          reject(error);
+        };
+      });
+    });
+
+    const cardA = item("a");
+    const cardB = item("b");
+    let withdrawPromise!: Promise<AttentionWithdrawAllResult>;
+
+    await act(async () => {
+      withdrawPromise = actions!.withdrawAll([cardA, cardB], "Stale");
+    });
+
+    // Both cards capture the batch's starting scope synchronously before cardA resolves,
+    // while only cardA's server request has started.
+    expect(onCloseStart).toHaveBeenCalledTimes(2);
+    expect(onCloseStart).toHaveBeenNthCalledWith(1, cardA, "withdraw");
+    expect(onCloseStart).toHaveBeenNthCalledWith(2, cardB, "withdraw");
+    expect(events).toEqual(["close:a:withdraw:start"]);
+
+    await act(async () => {
+      resolveA();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(events).toEqual(["close:a:withdraw:start", "close:a:withdraw:end", "close:b:withdraw:start"]);
+    expect(onCloseStart).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      rejectB(new Error("server unavailable"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const result = await withdrawPromise;
+    expect(result.withdrawn.map((entry) => entry.id)).toEqual(["a"]);
+    expect(result.failed.map((entry) => entry.id)).toEqual(["b"]);
+    expect(onClosed).toHaveBeenCalledWith(cardA, "withdraw");
+    expect(onCloseFailed).toHaveBeenCalledWith(cardB, "withdraw");
+    expect(onCloseStart).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("claim and transfer refresh every view of the card (PAP-771)", () => {
