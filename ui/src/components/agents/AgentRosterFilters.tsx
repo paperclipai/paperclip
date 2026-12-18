@@ -5,7 +5,7 @@ import { Filter, User } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
 import { getAdapterDisplay } from "@/adapters/adapter-display-registry";
 import { accessApi } from "@/api/access";
-import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import {
   agentRosterFilterFields,
   buildAgentRosterIndex,
@@ -78,11 +78,7 @@ function renderOptionIcon(field: AgentRosterFilterField, option: AgentRosterOpti
 export function useAgentRosterFilters(companyId: string | null, agents: Agent[] = emptyAgents) {
   const [selection, setSelection] = useState({ companyId, filters: emptyAgentRosterFilters });
   const rawFilters = selection.companyId === companyId ? selection.filters : emptyAgentRosterFilters;
-  const accounts = useQuery({
-    queryKey: ["ai-connections", companyId],
-    queryFn: () => aiConnectionsApi.list(companyId!),
-    enabled: !!companyId,
-  });
+  const accounts = useQuery(aiConnectionsQueryOptions(companyId));
   const userDirectory = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId ?? ""),
     queryFn: () => accessApi.listUserDirectory(companyId!),

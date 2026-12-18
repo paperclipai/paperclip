@@ -153,7 +153,7 @@ function SubscriptionConnectionStep({ defaultAccountDialog, connectPage, renderP
         nameForMethod,
         onOtherModels,
         onComplete: (result) => {
-          void client.invalidateQueries({ queryKey: ["ai-connections", companyId] });
+          void client.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
           void client.invalidateQueries({ queryKey: ["tools"] });
           onComplete(result);
         },
@@ -175,7 +175,7 @@ function ApiKeyConnectionStep({ providerDialog, connectPage, onOtherModels, adva
   const preparing = copilot && (envs.isPending || settings.isPending);
   const save = useMutation({
     mutationFn: () => aiConnectionsApi.create(companyId, { provider, method: "api_key", name: connectionId ? name : nameForMethod?.("api_key") ?? name, ownership, agentIds, allAgents, connectionId, apiKey, ...(copilot ? { environmentId } : {}) }),
-    onSuccess: (result) => { void client.invalidateQueries({ queryKey: ["ai-connections", companyId] }); void client.invalidateQueries({ queryKey: ["tools"] }); onComplete({ ...result, method: "api_key" }); },
+    onSuccess: (result) => { void client.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) }); void client.invalidateQueries({ queryKey: ["tools"] }); onComplete({ ...result, method: "api_key" }); },
     onSettled: () => setApiKey(""),
   });
   return <div className={providerDialog ? "w-full min-w-0 space-y-4" : "mx-auto w-full min-w-0 max-w-xl space-y-4"}>

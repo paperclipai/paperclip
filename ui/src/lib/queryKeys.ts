@@ -873,6 +873,12 @@ export const queryKeys = {
     frontier: (companyId: string, scopeKey = "__all__") =>
       ["coordination", "frontier", companyId, scopeKey] as const,
   },
+  aiConnections: {
+    prefix: ["ai-connections"] as const,
+    all: (companyId: string | null | undefined) => ["ai-connections", companyId] as const,
+    forAgent: (companyId: string | null | undefined, agentId: string) =>
+      ["ai-connections", companyId, agentId] as const,
+  },
 };
 
 export const ISSUE_LIST_OLDER_PAGE_SEGMENT = "older" as const;

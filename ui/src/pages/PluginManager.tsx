@@ -13,6 +13,7 @@ import { AlertTriangle, FlaskConical, Plus, Power, Puzzle, Settings, Trash } fro
 import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { pluginsApi } from "@/api/plugins";
+import { invalidatePluginLifecycleQueries } from "@/lib/ai-connections-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
@@ -127,9 +128,7 @@ export function PluginManager() {
   );
 
   const invalidatePluginQueries = () => {
-    queryClient.invalidateQueries({ queryKey: queryKeys.plugins.all });
-    queryClient.invalidateQueries({ queryKey: queryKeys.plugins.examples });
-    queryClient.invalidateQueries({ queryKey: queryKeys.plugins.uiContributions });
+    invalidatePluginLifecycleQueries(queryClient);
   };
 
   const installMutation = useMutation({
