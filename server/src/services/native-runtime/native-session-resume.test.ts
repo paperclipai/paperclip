@@ -1612,25 +1612,36 @@ const recoveryFakeCodex = resolve(
         ),
         previousDriverSessionId: checkpoint.sessionId,
       });
-      const [epoch] = await readdir(join(root, "authority-epochs"));
+      expect(await readdir(root)).not.toContain("authority-epochs");
+      const [continuityArchive] = await readdir(
+        join(root, "continuity-breaks"),
+      );
+      const continuityArchiveRoot = join(
+        root,
+        "continuity-breaks",
+        continuityArchive!,
+      );
+      const [epoch] = await readdir(
+        join(continuityArchiveRoot, "authority-epochs"),
+      );
       const digest = (value: Buffer) =>
         createHash("sha256").update(value).digest("hex");
       expect(
         digest(
           await readFile(
-            join(root, "authority-epochs", epoch!, "runner-state.json"),
+            join(
+              continuityArchiveRoot,
+              "authority-epochs",
+              epoch!,
+              "runner-state.json",
+            ),
           ),
         ),
       ).toBe(digest(damagedRunnerBytes));
-      const [continuityArchive] = await readdir(
-        join(root, "continuity-breaks"),
-      );
       const archivedProvider = JSON.parse(
         await readFile(
           join(
-            root,
-            "continuity-breaks",
-            continuityArchive!,
+            continuityArchiveRoot,
             "runner",
             "codex-provider-state.json",
           ),
@@ -1656,9 +1667,7 @@ const recoveryFakeCodex = resolve(
       const priorProvider = JSON.parse(
         await readFile(
           join(
-            root,
-            "continuity-breaks",
-            continuityArchive!,
+            continuityArchiveRoot,
             "codex-home",
             "fake-state.json",
           ),
