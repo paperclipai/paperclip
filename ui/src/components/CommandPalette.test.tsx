@@ -6,17 +6,12 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CommandPalette } from "./CommandPalette";
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
 if (typeof globalThis.ResizeObserver === "undefined") {
   globalThis.ResizeObserver = class ResizeObserver {
     observe() {}
     unobserve() {}
     disconnect() {}
   };
-}
-if (typeof Element !== "undefined" && !Element.prototype.scrollIntoView) {
-  Element.prototype.scrollIntoView = () => {};
 }
 
 const COMPANY_ID = "company-1";
@@ -98,6 +93,7 @@ describe("CommandPalette stable modal height", () => {
     expect(list).not.toBeNull();
     expect(list?.classList.contains("h-(--sz-300px)")).toBe(true);
     expect(list?.classList.contains("max-h-(--sz-60vh)")).toBe(true);
+    expect(document.body.querySelector('[data-testid="command-search-all"]')).toBeNull();
 
     const input = document.body.querySelector<HTMLInputElement>('[data-slot="command-input"]');
     expect(input).not.toBeNull();
@@ -107,6 +103,14 @@ describe("CommandPalette stable modal height", () => {
       setter?.call(input, "zzzznonexistentquery");
       input!.dispatchEvent(new Event("input", { bubbles: true }));
     });
+
+    expect(input?.value).toBe("zzzznonexistentquery");
+    const searchAll = document.body.querySelector('[data-testid="command-search-all"]');
+    expect(searchAll).not.toBeNull();
+    expect(searchAll?.textContent).toContain("zzzznonexistentquery");
+    const visibleItems = document.body.querySelectorAll('[data-slot="command-item"]');
+    expect(visibleItems).toHaveLength(1);
+    expect(visibleItems[0]).toBe(searchAll);
 
     const listAfterSearch = document.body.querySelector('[data-slot="command-list"]');
     expect(listAfterSearch).not.toBeNull();
