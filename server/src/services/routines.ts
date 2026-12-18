@@ -3390,20 +3390,23 @@ export function routineService(
       };
     },
 
-    listRevisions: async (routineId: string, options?: { companyId?: string }): Promise<RoutineRevision[]> => {
-      let companyId = options?.companyId;
-      if (!companyId) {
-        const routine = await getRoutineById(routineId);
-        if (!routine) throw notFound("Routine not found");
-        companyId = routine.companyId;
+    listRevisionsForRoutine: async (routine: { id: string; companyId: string }): Promise<RoutineRevision[]> => {
+      if (!isRoutineUuidInput(routine.id) || !isRoutineUuidInput(routine.companyId)) {
+        throw notFound("Routine not found");
       }
       const rows = await db
         .select()
         .from(routineRevisions)
-        .where(and(eq(routineRevisions.companyId, companyId), eq(routineRevisions.routineId, routineId)))
+        .where(and(eq(routineRevisions.companyId, routine.companyId), eq(routineRevisions.routineId, routine.id)))
         .orderBy(desc(routineRevisions.revisionNumber), desc(routineRevisions.createdAt))
         .limit(sqlPositiveIntLiteral(MAX_ROUTINE_REVISIONS) as unknown as number);
       return rows.map(mapRoutineRevision);
+    },
+
+    listRevisions: async function (routineId: string): Promise<RoutineRevision[]> {
+      const routine = await getRoutineById(routineId);
+      if (!routine) throw notFound("Routine not found");
+      return this.listRevisionsForRoutine(routine);
     },
 
     restoreRevision: async (
@@ -3831,8 +3834,18 @@ export function routineService(
       });
     },
 
-    listRuns: async (routineId: string, limit = 50, options?: { companyId?: string }): Promise<RoutineRunSummary[]> =>
-      listRoutineRunSummaries(routineId, limit, options?.companyId),
+    listRunsForRoutine: async (
+      routine: { id: string; companyId: string },
+      limit = 50,
+    ): Promise<RoutineRunSummary[]> => {
+      if (!isRoutineUuidInput(routine.id) || !isRoutineUuidInput(routine.companyId)) return [];
+      return listRoutineRunSummaries(routine.id, limit, routine.companyId);
+    },
+
+    listRuns: async (routineId: string, limit = 50): Promise<RoutineRunSummary[]> => {
+      if (!isRoutineUuidInput(routineId)) return [];
+      return listRoutineRunSummaries(routineId, limit);
+    },
 
     nextScheduledTriggerAt: async (): Promise<number | null> => {
       const [row] = await db.select({ at: routineTriggers.nextRunAt })

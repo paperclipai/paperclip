@@ -11,53 +11,20 @@ import {
   routineTriggers,
 } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
-import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
-  captureClientQueries,
-  flattenPlan,
-  type CapturedQuery,
-  type GenericPlanNode,
-} from "./helpers/query-plan.js";
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "./helpers/embedded-postgres.js";
+import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
 import { routineService } from "../services/routines.js";
 
-async function explainUnderGenericPlanNoSeqScan(
-  planDb: ReturnType<typeof createDb>,
-  captured: CapturedQuery,
-): Promise<GenericPlanNode[]> {
-  const stmtName = `plan_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-  const rawPlan = await planDb.$client.begin(async (tx) => {
-    await tx.unsafe("SET LOCAL enable_seqscan = off");
-    await tx.unsafe("SET LOCAL plan_cache_mode = force_generic_plan");
-    await tx.unsafe(`PREPARE ${stmtName} AS ${captured.query}`);
-    try {
-      const [meta] = await tx`
-        select parameter_types::text[] as parameter_types
-        from pg_prepared_statements
-        where name = ${stmtName}
-      `;
-      const paramTypes = (meta?.parameter_types as string[] | undefined) ?? [];
-      const argsSql = captured.params
-        .map((val, idx) => {
-          const typ = paramTypes[idx] ?? "text";
-          if (val === null || val === undefined) return `NULL::${typ}`;
-          if (val instanceof Date) return `'${val.toISOString()}'::${typ}`;
-          if (Array.isArray(val)) {
-            return `ARRAY[${val.map((v) => `'${String(v).replace(/'/g, "''")}'`).join(",")}]::${typ}`;
-          }
-          return `'${String(val).replace(/'/g, "''")}'::${typ}`;
-        })
-        .join(", ");
-      const execSql = captured.params.length > 0 ? `EXECUTE ${stmtName}(${argsSql})` : `EXECUTE ${stmtName}`;
-      const [explained] = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${execSql}`);
-      return (explained["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan;
-    } finally {
-      await tx.unsafe(`DEALLOCATE ${stmtName}`).catch(() => {});
-    }
-  });
-  return flattenPlan(rawPlan);
+const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+if (!embeddedPostgresSupport.supported) {
+  console.warn(`Skipping routines-index-queries embedded Postgres tests: ${embeddedPostgresSupport.reason}`);
 }
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
-describe("routineService composite-index alignment and redundant lookup elimination", () => {
+describeEmbeddedPostgres("routineService composite-index alignment and redundant lookup elimination", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   let db: ReturnType<typeof createDb>;
   let companyId: string;
@@ -264,12 +231,12 @@ describe("routineService composite-index alignment and redundant lookup eliminat
     await temporary?.cleanup();
   });
 
-  it("uses routine_runs_company_routine_idx with inline literal LIMIT in listRuns under force_generic_plan", async () => {
+  it("uses routine_runs_company_routine_idx with inline literal LIMIT in listRunsForRoutine under force_generic_plan", async () => {
     const svc = routineService(db);
 
     const baseline = await svc.listRuns(routineId, 10);
     const { result, queries } = await captureClientQueries(db, () =>
-      svc.listRuns(routineId, 10, { companyId }),
+      svc.listRunsForRoutine({ id: routineId, companyId }, 10),
     );
 
     expect(result.map((run) => run.id)).toEqual(expectedNewestRunIds.slice(0, 10));
@@ -277,7 +244,7 @@ describe("routineService composite-index alignment and redundant lookup eliminat
     expect(queries).toHaveLength(1);
     expect(queries[0]!.query.toLowerCase()).toContain("limit 10");
 
-    const plan = await explainUnderGenericPlanNoSeqScan(db, queries[0]!);
+    const plan = await explainGenericPlan(db, queries[0]!, { disableSeqScan: true });
     expect(
       plan.some(
         (node) =>
@@ -289,8 +256,9 @@ describe("routineService composite-index alignment and redundant lookup eliminat
       plan.some((node) => node.relation === "routine_runs" && node.type === "Seq Scan"),
     ).toBe(false);
 
-    const wrongCompany = await svc.listRuns(routineId, 10, { companyId: otherCompanyId });
+    const wrongCompany = await svc.listRunsForRoutine({ id: routineId, companyId: otherCompanyId }, 10);
     expect(wrongCompany).toEqual([]);
+    expect(await svc.listRunsForRoutine({ id: "not-a-uuid", companyId }, 10)).toEqual([]);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   it("uses composite company_id indexes for triggers and recentRuns in hydrateDetail under force_generic_plan", async () => {
@@ -308,7 +276,7 @@ describe("routineService composite-index alignment and redundant lookup eliminat
     const triggerQuery = queries.find((q) => /from\s+"routine_triggers"/i.test(q.query));
     expect(triggerQuery).toBeDefined();
     expect(triggerQuery!.query.toLowerCase()).toContain('"routine_triggers"."company_id"');
-    const triggerPlan = await explainUnderGenericPlanNoSeqScan(db, triggerQuery!);
+    const triggerPlan = await explainGenericPlan(db, triggerQuery!, { disableSeqScan: true });
     expect(
       triggerPlan.some(
         (node) => node.index === "routine_triggers_company_routine_idx",
@@ -321,7 +289,7 @@ describe("routineService composite-index alignment and redundant lookup eliminat
     const runsQuery = queries.find((q) => /from\s+"routine_runs"/i.test(q.query));
     expect(runsQuery).toBeDefined();
     expect(runsQuery!.query.toLowerCase()).toContain("limit 25");
-    const runsPlan = await explainUnderGenericPlanNoSeqScan(db, runsQuery!);
+    const runsPlan = await explainGenericPlan(db, runsQuery!, { disableSeqScan: true });
     expect(
       runsPlan.some(
         (node) =>
@@ -334,7 +302,7 @@ describe("routineService composite-index alignment and redundant lookup eliminat
     ).toBe(false);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
-  it("skips redundant routine lookup in listRevisions when companyId is provided while preserving isolation and 404 fallback", async () => {
+  it("skips redundant routine lookup in listRevisionsForRoutine while preserving isolation and 404 contracts", async () => {
     const svc = routineService(db);
 
     const baselineCapture = await captureClientQueries(db, () => svc.listRevisions(routineId));
@@ -342,7 +310,7 @@ describe("routineService composite-index alignment and redundant lookup eliminat
     expect(baselineCapture.result.map((rev) => rev.revisionNumber)).toEqual([2, 1]);
 
     const fastCapture = await captureClientQueries(db, () =>
-      svc.listRevisions(routineId, { companyId }),
+      svc.listRevisionsForRoutine({ id: routineId, companyId }),
     );
     expect(fastCapture.queries).toHaveLength(1);
     expect(fastCapture.result.map((rev) => rev.id)).toEqual(
@@ -350,10 +318,15 @@ describe("routineService composite-index alignment and redundant lookup eliminat
     );
 
     const wrongCompanyCapture = await captureClientQueries(db, () =>
-      svc.listRevisions(routineId, { companyId: otherCompanyId }),
+      svc.listRevisionsForRoutine({ id: routineId, companyId: otherCompanyId }),
     );
     expect(wrongCompanyCapture.queries).toHaveLength(1);
     expect(wrongCompanyCapture.result).toEqual([]);
+
+    await expect(svc.listRevisionsForRoutine({ id: "not-a-uuid", companyId })).rejects.toMatchObject({
+      status: 404,
+      message: "Routine not found",
+    });
 
     await expect(svc.listRevisions(randomUUID())).rejects.toMatchObject({
       status: 404,
