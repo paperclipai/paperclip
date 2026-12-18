@@ -24,9 +24,9 @@ import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_COMPLETED_TURN_CLEANUP_MESSAGE,
 import { prepareCursorCloudRuntime } from "./cursor-cloud-runtime.js";
 import { LocalRuntimeApiListenerClosedError, resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
 import { sandboxProviderFailureLabel } from "../remote-workspace-transport.js";
-import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
+import { providerFailureFromError, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
-import { readProviderFailure } from "@paperclipai/shared";
+import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
 import { nativeCancellationHasUnsettledOwner, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
 import { readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
@@ -155,7 +155,7 @@ import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { redactNativeFailureError } from "./native-failure-redaction.js";
 import { parseCodexCliVersion } from "./codex-runtime-compatibility.js";
 import { createNativeToolTrace, type NativeToolTrace } from "./native-tool-trace.js";
-import { createNativeProviderFailureObservation, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent } from "./native-provider-failure.js";
+import { createNativeProviderFailureObservation, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent, type NativeTurnFailureDiagnostic } from "./native-provider-failure.js";
 import { explainNativeTurnFailure } from "./native-run-failure-explanation.js";
 import { nativeStartupRetryExhaustedAction, nativeStartupRetryWait, planNativeStartupRetry } from "./native-startup-retry.js";
 import { admitUnclaimedNativeBootstrapRetry } from "./native-bootstrap-retry.js";
@@ -16884,16 +16884,20 @@ async function executePaperclipNativeSessionAttempt(
   const providerExplanation = acceptedOutcome ? null : providerFailureObservation.providerFailureForTerminal(native.turnId, native.terminal);
   // Keep the generic failure behavior, but record why the turn failed.
   const unclassifiedTurnFailure = providerFailureObservation.unclassifiedTurnFailure(native.turnId, terminal);
+  const terminalFailureOutcome = resolveNativeTerminalFailureOutcome({
+    terminal,
+    acceptedOutcome: Boolean(acceptedOutcome),
+    providerFailure,
+    providerExplanation,
+    unclassifiedTurnFailure,
+    providerUsageLimitObserved,
+  });
   const adapterResult: AdapterExecutionResult = {
     exitCode: terminal.runTerminalState === "succeeded" ? 0 : 1,
     signal: null,
     timedOut: false,
-    errorMessage:
-      terminal.runTerminalState === "succeeded"
-        ? null
-        : providerFailure?.errorMessage ?? explainNativeTurnFailure(unclassifiedTurnFailure)?.error
-          ?? `Native session ${terminal.runTerminalState}`,
-    ...(providerFailure ? { errorCode: providerFailure.errorCode } : {}),
+    errorMessage: terminalFailureOutcome.errorMessage,
+    ...(terminalFailureOutcome.errorCode ? { errorCode: terminalFailureOutcome.errorCode } : {}),
     resultJson: {
       nativeResult: native.result as unknown as Record<string, unknown>,
       nativeTerminal: terminal as unknown as Record<string, unknown>,
@@ -16936,6 +16940,43 @@ async function executePaperclipNativeSessionAttempt(
     terminal.runTerminalState === "succeeded" ? "ok" : "failed",
   );
   return adapterResult;
+}
+
+export function resolveNativeTerminalFailureOutcome(input: {
+  terminal: Pick<PrpTerminalState, "runTerminalState" | "turnTerminalState" | "reportedWorkDisposition">;
+  acceptedOutcome: boolean;
+  providerFailure: { errorCode: string; errorMessage: string } | null;
+  providerExplanation: ProviderFailure | null;
+  unclassifiedTurnFailure: NativeTurnFailureDiagnostic | null;
+  providerUsageLimitObserved: boolean;
+}): { errorCode?: string; errorMessage: string | null } {
+  if (input.terminal.runTerminalState === "succeeded") {
+    return { errorMessage: null };
+  }
+  const usageLimitTerminal =
+    !input.acceptedOutcome
+    && input.terminal.runTerminalState === "failed"
+    && input.terminal.turnTerminalState === "failed"
+    && (
+      input.providerUsageLimitObserved
+      || input.providerExplanation?.category === "quota_exhausted"
+      || input.providerExplanation?.category === "rate_limit"
+      || (input.unclassifiedTurnFailure?.provider === "codex"
+        && input.unclassifiedTurnFailure.codexErrorInfo === "usageLimitExceeded")
+    );
+  const errorCode =
+    input.providerFailure?.errorCode
+    ?? (usageLimitTerminal ? "native_provider_usage_limit" : undefined);
+  const usageLimitMessage = usageLimitTerminal ? input.providerExplanation?.message.trim() || null : null;
+  const errorMessage =
+    input.providerFailure?.errorMessage
+    ?? usageLimitMessage
+    ?? explainNativeTurnFailure(input.unclassifiedTurnFailure)?.error
+    ?? `Native session ${input.terminal.runTerminalState}`;
+  return {
+    ...(errorCode ? { errorCode } : {}),
+    errorMessage,
+  };
 }
 
 /** Billing identity follows the selected runtime and resolved credentials.
