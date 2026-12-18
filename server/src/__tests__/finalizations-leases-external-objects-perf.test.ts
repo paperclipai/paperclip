@@ -399,6 +399,51 @@ describe("finalizations, leases, and external_objects scan storm regressions", (
       deliveryState: "pending",
     });
 
+    // Seed 1,500 historical delivered status_decision_effects so PostgreSQL planner sees
+    // realistic cardinality and chooses status_decision_effects_pending_delivery_idx.
+    const histAssessmentId = randomUUID();
+    const histEffectDecisionId = randomUUID();
+    await db.insert(workAssessments).values({
+      id: histAssessmentId,
+      companyId,
+      issueId,
+      runId: pendingEffectRunId,
+      resultId: peResultId,
+      contractId,
+      triggerKind: "run_result",
+      triggerActorCompanyId: companyId,
+      priorIssueStatus: "in_progress",
+      priorStatusVersion: 1,
+      policyVersion: "v1",
+      assessmentJson: {},
+      inputDigest: "h".repeat(64),
+    });
+    await db.insert(statusDecisions).values({
+      id: histEffectDecisionId,
+      companyId,
+      issueId,
+      runId: pendingEffectRunId,
+      assessmentId: histAssessmentId,
+      decisionVersion: 2,
+      policyVersion: "v1",
+      fromStatus: "in_progress",
+      toStatus: "in_review",
+      reasonCode: "completed",
+      applicationState: "applied",
+      decisionJson: {},
+      decisionDigest: "g".repeat(64),
+    });
+    await db.$client.unsafe(`
+      INSERT INTO status_decision_effects (
+        company_id, issue_id, decision_id, ordinal, effect_kind, target_type,
+        idempotency_key, payload, delivery_state, delivered_at
+      )
+      SELECT
+        '${companyId}'::uuid, '${issueId}'::uuid, '${histEffectDecisionId}'::uuid, n, 'wake_agent', 'agent',
+        'hist-pe-' || n::text, '{}'::jsonb, 'delivered', now() - (n || ' minutes')::interval
+      FROM generate_series(1, 1500) AS n
+    `);
+
     // Peer environment leases sharing a providerLeaseId for notifyEnvironmentCleanup test
     await db.insert(environmentLeases).values([
       {
