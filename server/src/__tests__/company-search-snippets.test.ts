@@ -674,4 +674,50 @@ describeEmbeddedPostgres("enrichIssueSnippets optimization and parity", () => {
     expect(result.snippets[0]).toEqual(expectedSnippet);
     expect(result.snippet).not.toContain("`");
   });
+
+  it("matches JS Unicode whitespace handling under C locale for nbsp and ideographic spaces around Markdown markers", async () => {
+    const company = await seedCompany();
+    const issueId = await seedIssue(company.id, company.issuePrefix, 13, "Unicode whitespace task");
+
+    const leading = `Intro\u00a0text\u202fwith\u3000spaces `.repeat(150);
+    const trailing = `\u00a0trailing\u202fwords\u3000here `.repeat(150);
+    const longDocBody = `\u00a0${leading}Lead\u00a0##\u00a0unicode_ws_needle\u202f**\u3000tail${trailing}\u00a0`;
+    const docId = randomUUID();
+    await db.insert(documents).values({
+      id: docId,
+      companyId: company.id,
+      title: "Unicode Whitespace Doc",
+      format: "markdown",
+      latestBody: longDocBody,
+      latestRevisionNumber: 1,
+    });
+    await db.insert(issueDocuments).values({
+      id: randomUUID(),
+      companyId: company.id,
+      issueId,
+      documentId: docId,
+      key: "unicode-ws",
+    });
+
+    const queryText = "unicode_ws_needle";
+    const parsedSearch = parseTaskSearch(queryText);
+    const response = await svc.search(
+      company.id,
+      companySearchQuerySchema.parse({ q: queryText, scope: "all" }),
+    );
+    expect(response.results).toHaveLength(1);
+    const result = response.results[0]!;
+    const terms = matchTerms(parsedSearch.normalizedQuery, parsedSearch.tokens);
+    const expectedSnippet = createSnippet(
+      "document",
+      "Unicode Whitespace Doc",
+      `Unicode Whitespace Doc ${longDocBody}`,
+      terms,
+    );
+
+    expect(result.snippet).toBe(expectedSnippet?.text ?? null);
+    expect(result.snippets[0]).toEqual(expectedSnippet);
+    expect(result.snippet).not.toContain("##");
+    expect(result.snippet).not.toContain("\u00a0");
+  });
 });

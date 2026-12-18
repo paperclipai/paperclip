@@ -14,6 +14,9 @@ const SNIPPET_SQL_BEFORE_CHARS = SNIPPET_PREFIX_CHARS + SNIPPET_SQL_MARGIN_CHARS
 const SNIPPET_SQL_WINDOW_CHARS = SNIPPET_MAX_CHARS + SNIPPET_SQL_MARGIN_CHARS * 2;
 const MARKDOWN_IMAGE_PATTERN = /!\[[^\]]*\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)/;
 const SQL_MARKDOWN_IMAGE_PATTERN = '!\\[[^]]*\\]\\([[:space:]]*([^)[:space:]]+)(?:[[:space:]]+"[^"]*")?[[:space:]]*\\)';
+const SQL_JS_WHITESPACE_CLASS = "[[:space:]\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]";
+const SQL_MARKDOWN_EDGE_MARKERS_PATTERN = `(^|${SQL_JS_WHITESPACE_CLASS})[#>*_~|]+|[#>*_~|]+(?=${SQL_JS_WHITESPACE_CLASS}|$)`;
+const SQL_JS_WHITESPACE_RUN_PATTERN = `${SQL_JS_WHITESPACE_CLASS}+`;
 
 export type IssueSearchRow = {
   id: string;
@@ -162,11 +165,11 @@ function sqlPlainTextExpr(sourceExpr: SQL): SQL {
             ${"\\1"},
             'g'
           ),
-          ${"(^|[[:space:]])[#>*_~|]+|[#>*_~|]+(?=[[:space:]]|$)"},
+          ${SQL_MARKDOWN_EDGE_MARKERS_PATTERN},
           ' ',
           'g'
         ),
-        ${"[[:space:]]+"},
+        ${SQL_JS_WHITESPACE_RUN_PATTERN},
         ' ',
         'g'
       )
