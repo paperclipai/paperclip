@@ -872,7 +872,9 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
           : sql`(${snapshots.upload} is null or (${snapshots.upload}->>'expiresAt')::timestamptz <= now())`;
         const [claimed] = await db.update(snapshots).set({
           upload,
-          maintenanceAt: sql`coalesce(${snapshots.maintenanceAt}, now() + interval '24 hours')`,
+          // Push maintenance_at into the future so concurrent skillPackageWork.retire()
+          // (`where maintenance_at <= now()`) cannot clear it while this upload is active.
+          maintenanceAt: sql`greatest(coalesce(${snapshots.maintenanceAt}, now()), now() + interval '24 hours')`,
         }).where(and(scope(companyId, existing.id),
           sql`${snapshots.storage} is null`,
           reclaimGuard)).returning(descriptorColumns);

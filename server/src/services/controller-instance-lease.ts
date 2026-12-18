@@ -30,7 +30,7 @@ function readPositiveMsEnv(name: string, fallback: number, minMs: number): numbe
 }
 
 export function effectiveControllerLeaseTtlMs(): number {
-  return readPositiveMsEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", CONTROLLER_LEASE_TTL_MS, 500);
+  return readPositiveMsEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", CONTROLLER_LEASE_TTL_MS, 1_000);
 }
 
 export function effectiveControllerLeaseRenewMs(): number {
@@ -48,8 +48,12 @@ export function effectiveControllerLeaseFenceGraceMs(): number {
 
 export function effectiveControllerLeaseSelfFenceMs(): number {
   const ttlMs = effectiveControllerLeaseTtlMs();
-  const defaultSelfFenceMs = Math.min(CONTROLLER_LEASE_SELF_FENCE_MS, Math.max(500, Math.floor((ttlMs * 2) / 3)));
-  return Math.min(readPositiveMsEnv("PAPERCLIP_CONTROLLER_LEASE_SELF_FENCE_MS", defaultSelfFenceMs, 500), ttlMs);
+  const renewMs = effectiveControllerLeaseRenewMs();
+  // Ensure renewMs + selfFenceMs <= ttlMs < ttlMs + fenceGraceMs so a failing owner
+  // always stops before any peer can fence it after its last successful renewal.
+  const maxSafeSelfFenceMs = Math.max(500, ttlMs - renewMs);
+  const defaultSelfFenceMs = Math.min(CONTROLLER_LEASE_SELF_FENCE_MS, maxSafeSelfFenceMs);
+  return Math.min(readPositiveMsEnv("PAPERCLIP_CONTROLLER_LEASE_SELF_FENCE_MS", defaultSelfFenceMs, 500), maxSafeSelfFenceMs);
 }
 
 /** A stamp counts as held work for a full lease, so a slow ownership write commits before the lease can lapse. */
@@ -58,7 +62,7 @@ const effectiveStampCommitGraceMs = () => effectiveControllerLeaseTtlMs();
 const effectiveSettleRecheckMinMs = () => Math.min(5_000, effectiveControllerLeaseRenewMs());
 /** A renewal that has not answered within this bound counts as failed. */
 const RENEW_TIMEOUT_MS = 10_000;
-const effectiveRenewTimeoutMs = () => Math.min(RENEW_TIMEOUT_MS, Math.max(500, Math.floor(effectiveControllerLeaseTtlMs() / 2)));
+const effectiveRenewTimeoutMs = () => Math.min(RENEW_TIMEOUT_MS, Math.max(500, effectiveControllerLeaseSelfFenceMs()));
 /** Server-side cancel for a renewal statement, below the client timeout. */
 export const RENEW_STATEMENT_TIMEOUT_MS = 8_000;
 const effectiveRenewStatementTimeoutMs = () => Math.min(RENEW_STATEMENT_TIMEOUT_MS, Math.max(250, effectiveRenewTimeoutMs() - 250));
@@ -71,7 +75,7 @@ type RenewResult = "holding" | "holding_stamp" | "idle" | "fenced";
  * (its write then committed or rolled back), and at most this long. */
 const UNOBSERVED_STAMP_CAP_MS = 10 * 60_000;
 const effectiveUnobservedStampCapMs = () => {
-  const overrideTtlMs = readPositiveMsEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", -1, 500);
+  const overrideTtlMs = readPositiveMsEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", -1, 1_000);
   if (overrideTtlMs < 0) return UNOBSERVED_STAMP_CAP_MS;
   return Math.min(UNOBSERVED_STAMP_CAP_MS, Math.max(overrideTtlMs * 2, 1_000));
 };

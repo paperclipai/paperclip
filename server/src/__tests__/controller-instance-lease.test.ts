@@ -688,11 +688,14 @@ suite("controller instance lease: a replaced container's records are provable", 
     vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", "4000");
     vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_RENEW_MS", "60000");
     vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_SELF_FENCE_MS", "90000");
+    vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_FENCE_GRACE_MS", "250");
     expect(effectiveControllerLeaseTtlMs()).toBe(4_000);
     expect(effectiveControllerLeaseRenewMs()).toBeLessThanOrEqual(2_000);
-    expect(effectiveControllerLeaseFenceGraceMs()).toBe(Math.floor(4_000 / 3));
-    expect(effectiveControllerLeaseSelfFenceMs()).toBeLessThanOrEqual(4_000);
-    expect(effectiveControllerLeaseSelfFenceMs()).toBeLessThan(
+    expect(effectiveControllerLeaseFenceGraceMs()).toBe(250);
+    expect(effectiveControllerLeaseRenewMs() + effectiveControllerLeaseSelfFenceMs()).toBeLessThanOrEqual(
+      effectiveControllerLeaseTtlMs(),
+    );
+    expect(effectiveControllerLeaseRenewMs() + effectiveControllerLeaseSelfFenceMs()).toBeLessThan(
       effectiveControllerLeaseTtlMs() + effectiveControllerLeaseFenceGraceMs(),
     );
   });

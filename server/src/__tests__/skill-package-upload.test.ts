@@ -277,6 +277,7 @@ describe.skipIf(!support.supported)("skill package upload recovery", () => {
     const [pending] = await db.insert(snapshots).values({
       companyId,
       contentHash: skillPackageManifest(files).contentHash,
+      maintenanceAt: new Date(0),
       upload: {
         token,
         legacy: false,
@@ -299,6 +300,7 @@ describe.skipIf(!support.supported)("skill package upload recovery", () => {
     const [saved] = await db.select().from(snapshots).where(eq(snapshots.id, id));
     expect(saved!.upload).toBeNull();
     expect(saved!.storage!.archiveKey).not.toBe(pending!.upload!.archiveKey);
+    expect(saved!.maintenanceAt!.getTime()).toBeGreaterThan(Date.now());
   });
 
   it("reclaims an unexpired upload claim immediately when its owner controller instance is fenced", async () => {
