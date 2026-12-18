@@ -1197,13 +1197,12 @@ export function secretService(db: Db | DbTransaction) {
 
 function createSecretService(db: Db | DbTransaction) {
   const authorization = authorizationService(db);
-  let resolvedReadCache: SecretReadCacheState | null | undefined;
-  const getReadCache = (): SecretReadCacheState | null => {
-    if (resolvedReadCache === undefined) {
-      resolvedReadCache = getSecretReadCache(db);
-    }
-    return resolvedReadCache;
-  };
+  // Install Drizzle write hooks eagerly for real non-Proxy Db handles so a
+  // fresh replica publishes peer invalidations even if its first secret
+  // operation is a write (e.g. updateProviderConfig / disableProviderConfig)
+  // before any secret read. Proxy/mock/transactional handles return null
+  // without accessing any properties.
+  const readCache = getSecretReadCache(db);
 
   type NormalizeEnvOptions = {
     strictMode?: boolean;
@@ -1308,8 +1307,7 @@ function createSecretService(db: Db | DbTransaction) {
     version: number | "latest",
     source: Pick<Db | DbTransaction, "select"> = db,
   ) {
-    const readCache = source === db ? getReadCache() : null;
-    const useCache = readCache !== null;
+    const useCache = source === db && readCache !== null;
     const cacheKey = useCache ? `${secretId.toLowerCase()}\0${version === "latest" ? "latest" : String(version)}` : "";
     const now = useCache ? Date.now() : 0;
     if (useCache) {
@@ -1438,7 +1436,6 @@ function createSecretService(db: Db | DbTransaction) {
     consumerId: string;
     configPath: string;
   }) {
-    const readCache = getReadCache();
     const useCache = readCache !== null;
     const cacheKey = useCache
       ? `${input.companyId}\0${input.secretId.toLowerCase()}\0${input.consumerType}\0${input.consumerId}\0${input.configPath}`
