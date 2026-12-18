@@ -77,7 +77,9 @@ timeout and never follows a redirect.
 The server reads the targets of all due monitors before it dispatches them, at
 most 4 monitors at a time. The reads share one 30 second limit. A read that has
 not finished, or has not started, at that limit fails. A slow forge therefore
-delays a tick by at most 30 seconds.
+delays a tick by at most 30 seconds. In one tick the server reads each
+`{forge, repo, pr}` only once. Monitors that list the same target, or a monitor
+that lists it twice, share that one read.
 
 ### When a check is skipped
 
