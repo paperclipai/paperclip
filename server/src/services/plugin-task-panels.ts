@@ -29,10 +29,15 @@ interface DeclaredActivationsCacheEntry {
   pending?: Promise<DeclaredAgentSlotActivations>;
 }
 
+interface CachedIssuePluginChatEmbed {
+  embed: IssuePluginChatEmbed;
+  recordedAtSortKey: string;
+}
+
 interface SettledRunChatEmbedsCacheEntry {
   generation: number;
   expiresAt: number;
-  embeds: IssuePluginChatEmbed[];
+  embeds: CachedIssuePluginChatEmbed[];
 }
 
 const MAX_SETTLED_CHAT_EMBED_RUNS = 4096;
@@ -250,7 +255,7 @@ function readSettledRunChatEmbedsCache(
   db: Db,
   runCacheKey: string,
   now: number,
-): IssuePluginChatEmbed[] | null {
+): CachedIssuePluginChatEmbed[] | null {
   const byRun = settledRunChatEmbedsCache.get(db);
   if (!byRun) return null;
   const entry = byRun.get(runCacheKey);
@@ -315,13 +320,15 @@ export function buildIssuePluginChatEmbedsEventsQuery(
       "target_runs"."agent_id" AS "agentId",
       "embed_rows"."payload" AS "payload",
       "embed_rows"."lastSeq" AS "lastSeq",
-      "embed_rows"."recordedAt" AS "recordedAt"
+      "embed_rows"."recordedAt" AS "recordedAt",
+      "embed_rows"."recordedAtSortKey" AS "recordedAtSortKey"
     FROM "target_runs"
     CROSS JOIN LATERAL (
       SELECT
         ${activityExpr} AS "payload",
         max(${heartbeatRunEvents.seq})::double precision AS "lastSeq",
-        max(${heartbeatRunEvents.createdAt}) AS "recordedAt"
+        max(${heartbeatRunEvents.createdAt}) AS "recordedAt",
+        to_char(max(${heartbeatRunEvents.createdAt}) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "recordedAtSortKey"
       FROM ${heartbeatRunEvents}
       WHERE ${heartbeatRunEvents.companyId} = ${companyId}
         AND ${heartbeatRunEvents.runId} = "target_runs"."id"
@@ -358,18 +365,19 @@ export async function readIssuePluginChatEmbeds(
 
   const useCache = cacheTtlMs > 0 && !is(db, PgTransaction);
   const now = Date.now();
-  const deduped = new Map<string, IssuePluginChatEmbed>();
+  const deduped = new Map<string, CachedIssuePluginChatEmbed>();
   const uncachedRuns: Array<{ id: string; agentId: string; isSettled: boolean }> = [];
 
   for (const run of matchingRuns) {
     if (useCache && run.isSettled) {
       const cached = readSettledRunChatEmbedsCache(db, `${companyId}\u0000${run.id}\u0000${signature}`, now);
       if (cached !== null) {
-        for (const embed of cached) {
+        for (const cachedEntry of cached) {
+          const { embed } = cachedEntry;
           const key = `${embed.runId}:${embed.pluginKey}:${embed.slotId}`;
           const existing = deduped.get(key);
-          if (!existing || embed.lastSeq >= existing.lastSeq) {
-            deduped.set(key, embed);
+          if (!existing || embed.lastSeq >= existing.embed.lastSeq) {
+            deduped.set(key, cachedEntry);
           }
         }
         continue;
@@ -379,7 +387,7 @@ export async function readIssuePluginChatEmbeds(
   }
 
   if (uncachedRuns.length > 0) {
-    const freshSettledByRun = new Map<string, Map<string, IssuePluginChatEmbed>>();
+    const freshSettledByRun = new Map<string, Map<string, CachedIssuePluginChatEmbed>>();
     for (const run of uncachedRuns) {
       if (useCache && run.isSettled) {
         freshSettledByRun.set(run.id, new Map());
@@ -392,6 +400,7 @@ export async function readIssuePluginChatEmbeds(
       payload: Record<string, unknown> | null;
       lastSeq: number;
       recordedAt: Date | string;
+      recordedAtSortKey: string;
     }>(buildIssuePluginChatEmbedsEventsQuery(companyId, uncachedRuns, declaredPayloads));
 
     for (const row of [...rows].reverse()) {
@@ -403,25 +412,29 @@ export async function readIssuePluginChatEmbeds(
       const recordedAt = row.recordedAt instanceof Date
         ? row.recordedAt.toISOString()
         : new Date(String(row.recordedAt)).toISOString();
+      const recordedAtSortKey = row.recordedAtSortKey;
       const runSettledMap = freshSettledByRun.get(row.runId);
       for (const match of matches) {
         const key = `${row.runId}:${match.pluginKey}:${match.slotId}`;
-        const nextEmbed: IssuePluginChatEmbed = {
-          runId: row.runId,
-          agentId: row.agentId,
-          pluginKey: match.pluginKey,
-          slotId: match.slotId,
-          lastSeq,
-          recordedAt,
+        const nextEntry: CachedIssuePluginChatEmbed = {
+          embed: {
+            runId: row.runId,
+            agentId: row.agentId,
+            pluginKey: match.pluginKey,
+            slotId: match.slotId,
+            lastSeq,
+            recordedAt,
+          },
+          recordedAtSortKey,
         };
         const existing = deduped.get(key);
-        if (!existing || lastSeq >= existing.lastSeq) {
-          deduped.set(key, nextEmbed);
+        if (!existing || lastSeq >= existing.embed.lastSeq) {
+          deduped.set(key, nextEntry);
         }
         if (runSettledMap) {
           const existingSettled = runSettledMap.get(key);
-          if (!existingSettled || lastSeq >= existingSettled.lastSeq) {
-            runSettledMap.set(key, nextEmbed);
+          if (!existingSettled || lastSeq >= existingSettled.embed.lastSeq) {
+            runSettledMap.set(key, nextEntry);
           }
         }
       }
@@ -439,16 +452,19 @@ export async function readIssuePluginChatEmbeds(
     }
   }
 
-  const ordered = [...deduped.values()].sort((a, b) => {
-    const timeDiff = Date.parse(a.recordedAt) - Date.parse(b.recordedAt);
-    if (timeDiff !== 0) return timeDiff;
-    const seqDiff = a.lastSeq - b.lastSeq;
-    if (seqDiff !== 0) return seqDiff;
-    const runDiff = a.runId.localeCompare(b.runId);
-    if (runDiff !== 0) return runDiff;
-    const pluginDiff = a.pluginKey.localeCompare(b.pluginKey);
-    if (pluginDiff !== 0) return pluginDiff;
-    return a.slotId.localeCompare(b.slotId);
-  });
+  const ordered = [...deduped.values()]
+    .sort((a, b) => {
+      if (a.recordedAtSortKey !== b.recordedAtSortKey) {
+        return a.recordedAtSortKey < b.recordedAtSortKey ? -1 : 1;
+      }
+      const seqDiff = a.embed.lastSeq - b.embed.lastSeq;
+      if (seqDiff !== 0) return seqDiff;
+      const runDiff = a.embed.runId.localeCompare(b.embed.runId);
+      if (runDiff !== 0) return runDiff;
+      const pluginDiff = a.embed.pluginKey.localeCompare(b.embed.pluginKey);
+      if (pluginDiff !== 0) return pluginDiff;
+      return a.embed.slotId.localeCompare(b.embed.slotId);
+    })
+    .map((entry) => entry.embed);
   return ordered.length > 256 ? ordered.slice(-256) : ordered;
 }
