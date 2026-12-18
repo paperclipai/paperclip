@@ -119,9 +119,12 @@ The check runs on every path that hands Google content to an agent: direct tool
 calls, repeated calls that collect a long-running result, ask-first actions when
 they run after approval (a later replay returns only the already-checked
 result), board test calls, calls made from an MCP Apps view, and resource reads
-through a named MCP gateway. Results larger than 1,000,000 bytes are rejected
-without being delivered. Results too large for the model request (256 KiB) are
-still checked in full by the built-in patterns.
+through a named MCP gateway. Results larger than the remote MCP response size
+limit (1,000,000 bytes by default, see
+[Response size limit](./connections/GENERIC-REMOTE-MCP.md#response-size-limit))
+are rejected without being delivered. Results too large for the model request
+(256 KiB) are still checked in full by the built-in patterns. A higher limit
+therefore leaves a larger part of each result to the built-in patterns only.
 
 The check does not guarantee that every attack is caught. Built-in patterns
 cover a small set of common English phrasings; reworded, translated or

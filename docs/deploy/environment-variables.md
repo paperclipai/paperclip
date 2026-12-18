@@ -96,7 +96,8 @@ Daytona snapshot for future leases.
   `instance.experimental` floors every experimental toggle write.
 - Any Instance → General section: `instance.general.censorUsernameInLogs`,
   `instance.general.backupRetention`,
-  `instance.general.feedbackDataSharingPreference` (each also rejects
+  `instance.general.feedbackDataSharingPreference`,
+  `instance.general.maxRemoteMcpResponseBytes` (each also rejects
   value-changing writes via `PATCH /api/instance/settings/general`), plus the
   UI-only `instance.general.deploymentStatus` and `instance.general.signOut`.
 - Any experimental toggle: `instance.experimental.<flagKey>` (e.g.
@@ -163,7 +164,7 @@ without a wildcard has no effect.
 
 `PAPERCLIP_SETTING_DEFAULTS` takes a JSON object whose fields come from the
 registry in `packages/shared/src/setting-defaults.ts` (currently
-`feedbackDataSharingPreference`). The operator value substitutes for the
+`feedbackDataSharingPreference` and `maxRemoteMcpResponseBytes`). The operator value substitutes for the
 schema default at read time: any field whose effective value is still the
 schema default resolves to the operator value, while an explicit non-default
 user choice always wins. The overlay is never persisted, so unsetting the
@@ -176,6 +177,10 @@ Example: `PAPERCLIP_SETTING_DEFAULTS='{"feedbackDataSharingPreference":"allowed"
 defaults AI feedback sharing to allowed; pairing it with
 `instance.general.feedbackDataSharingPreference` in `PAPERCLIP_HIDDEN_SETTINGS`
 also hides the control and floors value-changing writes.
+`PAPERCLIP_SETTING_DEFAULTS='{"maxRemoteMcpResponseBytes":2000000}'` sets the
+remote MCP response size limit to 2,000,000 bytes on an instance where the
+admin has not chosen a value. The value must be a whole number from 262,144 to
+10,000,000, or the server does not start.
 
 Unknown field names are logged and ignored (mixed-version fleet safe).
 Malformed JSON or an invalid value for a known field refuses startup — policy
