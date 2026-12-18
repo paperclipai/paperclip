@@ -9,15 +9,18 @@ import type { OrgNode } from "../api/agents";
 import type { CompanyArtifactsResponse } from "../api/artifacts";
 import { readPageContentGates, resetPageContentGatesForTest } from "@/lib/browser-tracing/page-content-gates";
 import { Agents } from "./Agents";
+import { Agents as ProductionAgents } from "./Agents.production";
 import { Artifacts } from "./Artifacts";
 import { GoalDetail } from "./GoalDetail";
 import { OrgChart } from "./OrgChart";
+import { OrgChart as ProductionOrgChart } from "./OrgChart.production";
 import { AgentChats } from "./AgentChats";
 
 type QueryStub<T> = {
   data: T | undefined;
   error: Error | null;
   status: "pending" | "success" | "error";
+  fetchStatus: "fetching" | "paused" | "idle";
   isPending: boolean;
   isLoading: boolean;
   isFetching: boolean;
@@ -32,6 +35,7 @@ function makeQueryStub<T>(overrides: Partial<QueryStub<T>> = {}): QueryStub<T> {
     data: undefined,
     error: null,
     status: "pending",
+    fetchStatus: "fetching",
     isPending: true,
     isLoading: true,
     isFetching: true,
@@ -71,6 +75,7 @@ const state = vi.hoisted(() => ({
   chatAgents: null as unknown as QueryStub<Agent[]>,
   chatHistory: null as unknown as QueryStub<unknown[]>,
   chatSession: null as unknown as QueryStub<{ user?: { id: string } }>,
+  chatRecentIds: [] as string[],
   primary: null as { primaryAgentId: string | null; loading?: boolean } | null,
 }));
 
@@ -289,7 +294,7 @@ vi.mock("@/components/ui/scroll-area", () => ({
 }));
 
 vi.mock("@/lib/recent-agent-chats", () => ({
-  useRecentAgentChats: () => [],
+  useRecentAgentChats: () => state.chatRecentIds,
   recordedAgentChatIssueId: () => null,
 }));
 
@@ -362,6 +367,7 @@ describe("Core pages content readiness gates", () => {
     state.chatUserId = "user-1";
     state.chatEnabled = true;
     state.chatLoaded = true;
+    state.chatRecentIds = [];
     state.primary = null;
     state.chatAgents = makeQueryStub<Agent[]>();
     state.chatHistory = makeQueryStub<unknown[]>();
@@ -419,6 +425,51 @@ describe("Core pages content readiness gates", () => {
     await renderPage(<Agents />);
     await vi.waitFor(() => {
       expect(container.querySelector('[data-query-view="error"]')).not.toBeNull();
+      expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 0 });
+    });
+  });
+
+  it("Agents and Agents.production in org view wait for orgTree after agents settle", async () => {
+    const agentsReq = createDeferred<Agent[]>();
+    const orgReq = createDeferred<OrgNode[]>();
+    state.listAgents.mockReturnValue(agentsReq.promise);
+    state.getOrg.mockReturnValue(orgReq.promise);
+
+    await renderPage(<Agents initialView="org" />);
+    expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 1 });
+
+    await act(async () => {
+      agentsReq.resolve([agentFixture]);
+      await agentsReq.promise;
+    });
+    expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 1 });
+
+    await act(async () => {
+      orgReq.resolve(orgFixture);
+      await orgReq.promise;
+    });
+    await vi.waitFor(() => {
+      expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 0 });
+    });
+
+    queryClient.clear();
+    const prodAgentsReq = createDeferred<Agent[]>();
+    const prodOrgReq = createDeferred<OrgNode[]>();
+    state.listAgents.mockReturnValue(prodAgentsReq.promise);
+    state.getOrg.mockReturnValue(prodOrgReq.promise);
+
+    await renderPage(<ProductionAgents />);
+    await act(async () => {
+      prodAgentsReq.resolve([agentFixture]);
+      await prodAgentsReq.promise;
+    });
+    expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 1 });
+
+    await act(async () => {
+      prodOrgReq.resolve(orgFixture);
+      await prodOrgReq.promise;
+    });
+    await vi.waitFor(() => {
       expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 0 });
     });
   });
@@ -531,6 +582,41 @@ describe("Core pages content readiness gates", () => {
     });
   });
 
+  it("OrgChart.production gates standalone readiness and reuses companyAgentsQuery across a 45s window", async () => {
+    let now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+
+    const orgReq = createDeferred<OrgNode[]>();
+    state.getOrg.mockReturnValue(orgReq.promise);
+    state.listAgents.mockResolvedValue([agentFixture]);
+
+    await renderPage(<ProductionOrgChart />);
+    expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 1 });
+
+    await act(async () => {
+      orgReq.resolve(orgFixture);
+      await orgReq.promise;
+    });
+    await vi.waitFor(() => {
+      expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 0 });
+    });
+    expect(state.listAgents).toHaveBeenCalledTimes(1);
+    expect(state.listAgents).toHaveBeenCalledWith("company-1", expect.objectContaining({ signal: expect.any(AbortSignal) }));
+
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    now += 45_000;
+    await renderPage(<ProductionOrgChart />);
+    await vi.waitFor(() => {
+      expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 0 });
+    });
+    expect(state.listAgents).toHaveBeenCalledTimes(1);
+
+    state.selectedCompanyId = null;
+    await renderPage(<ProductionOrgChart />);
+    expect(readPageContentGates().contentCount).toBe(0);
+  });
+
   it("AgentChats gates readiness across loading, settled data, terminal error, disabled chat, and missing company", async () => {
     state.chatLoaded = false;
     await renderPage(<AgentChats />);
@@ -588,6 +674,70 @@ describe("Core pages content readiness gates", () => {
     state.chatEnabled = true;
     state.selectedCompanyId = null;
     await renderPage(<AgentChats />);
+    expect(readPageContentGates().contentCount).toBe(0);
+  });
+
+  it("AgentChats keeps gate pending across reconnecting, primary.loading, resolvingRecent, and entryPath redirect", async () => {
+    const settledAgents = makeQueryStub<Agent[]>({
+      data: [agentFixture],
+      status: "success",
+      fetchStatus: "idle",
+      isPending: false,
+      isLoading: false,
+      isFetching: false,
+      isFetched: true,
+      isSuccess: true,
+    });
+    const settledSession = makeQueryStub({
+      data: { user: { id: "user-1" } },
+      status: "success",
+      fetchStatus: "idle",
+      isPending: false,
+      isLoading: false,
+      isFetching: false,
+      isFetched: true,
+      isSuccess: true,
+    });
+
+    state.chatAgents = makeQueryStub<Agent[]>({ fetchStatus: "paused" });
+    state.chatSession = settledSession;
+    await renderPage(<AgentChats />);
+    expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 1 });
+
+    state.chatAgents = settledAgents;
+    state.primary = { primaryAgentId: null, loading: true };
+    await renderPage(<AgentChats />);
+    expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 1 });
+
+    state.primary = { primaryAgentId: null, loading: false };
+    state.chatRecentIds = ["agent-missing"];
+    state.chatHistory = makeQueryStub<unknown[]>();
+    await renderPage(<AgentChats />);
+    expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 1 });
+
+    state.chatHistory = makeQueryStub<unknown[]>({
+      data: [],
+      status: "success",
+      fetchStatus: "idle",
+      isPending: false,
+      isLoading: false,
+      isFetching: false,
+      isFetched: true,
+      isSuccess: true,
+    });
+    await renderPage(<AgentChats />);
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Builder");
+      expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 0 });
+    });
+
+    state.chatRecentIds = ["agent-1"];
+    await renderPage(<AgentChats />);
+    expect(state.navigate).toHaveBeenCalledWith("/chats/builder", { replace: true });
+    expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 1 });
+
+    await act(async () => root.unmount());
+    root = createRoot(container);
     expect(readPageContentGates().contentCount).toBe(0);
   });
 });

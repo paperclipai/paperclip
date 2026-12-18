@@ -234,6 +234,7 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
 
   const {
     agentsQuery,
+    orgTreeQuery,
     builtInAgentsEnabled,
     builtInAgents,
     environmentsEnabled,
@@ -259,9 +260,12 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
   const { data: agents, isLoading } = agentsQuery;
   const rosterFilters = useAgentRosterFilters(selectedCompanyId, agents);
   const agentsView = useQueryView(agentsQuery);
+  const orgTreeView = useQueryView(orgTreeQuery);
+  const agentsReady = !isLoading && !agentsQuery.isPending && isQueryViewSettled(agentsView.kind);
+  const orgReady = effectiveView !== "org" || agentsView.kind === "error" ||
+    (!orgTreeQuery.isLoading && !orgTreeQuery.isPending && isQueryViewSettled(orgTreeView.kind));
   usePageContentReady(
-    !selectedCompanyId ||
-      (!isLoading && !agentsQuery.isPending && isQueryViewSettled(agentsView.kind)),
+    !selectedCompanyId || (agentsReady && orgReady),
     null,
     { enabled: Boolean(selectedCompanyId) && requestedTab === "all" },
   );

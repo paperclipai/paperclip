@@ -11,6 +11,16 @@ import { recordedAgentChatIssueId, useRecentAgentChats } from "@/lib/recent-agen
 import { Link, useNavigate } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
 
+type AgentChatsPhase =
+  | "config-loading"
+  | "disabled"
+  | "no-company"
+  | "reconnecting"
+  | "redirecting"
+  | "error"
+  | "agents-loading"
+  | "picker";
+
 export function AgentChats() {
   const { setBreadcrumbs } = useBreadcrumbs();
   const { companyId, userId, enabled, loaded, agents, chats, session } = useAgentChatNavigation();
@@ -59,29 +69,39 @@ function AgentChatsContent({ companyId, userId, enabled, loaded, agents, chats, 
     if (entryPath) navigate(entryPath, { replace: true });
   }, [navigate, entryPath]);
   const error = blockingError ?? (recentIds.length > 0 && chatsView.kind === "error" ? chats.error : null);
-  const contentReady =
-    loaded &&
-    (!enabled ||
-      !companyId ||
-      (!reconnecting &&
-        !resolvingRecent &&
-        !entryPath &&
-        !primary?.loading &&
-        (Boolean(error) || (!agents.isPending && !session.isPending && isQueryViewSettled(agentsView.kind) && isQueryViewSettled(sessionView.kind)))));
-  usePageContentReady(contentReady, null, { enabled: !loaded || !enabled || Boolean(companyId) });
-  if (!loaded) return <p role="status" className="text-sm text-muted-foreground">Loading chat…</p>;
-  if (!enabled) return <p className="text-sm text-muted-foreground">Agent Chat is off for this instance. An administrator can enable it in <Link className="underline underline-offset-4" to="/company/settings/instance/experimental#experimental-enableAgentChat">Experimental settings</Link>. Your workspace preference does not change Chat availability.</p>;
-  if (!companyId) return <p className="text-sm text-muted-foreground">Select a company to start a conversation.</p>;
-  if (reconnecting) return <p role="status" className="text-sm text-muted-foreground">Loading chat…</p>;
-  if (resolvingRecent || entryPath || primary?.loading) return <p role="status" className="text-sm text-muted-foreground">Opening chat…</p>;
+  const phase: AgentChatsPhase = !loaded
+    ? "config-loading"
+    : !enabled
+      ? "disabled"
+      : !companyId
+        ? "no-company"
+        : reconnecting
+          ? "reconnecting"
+          : resolvingRecent || entryPath || primary?.loading
+            ? "redirecting"
+            : error
+              ? "error"
+              : agents.isPending || session.isPending || !isQueryViewSettled(agentsView.kind) || !isQueryViewSettled(sessionView.kind)
+                ? "agents-loading"
+                : "picker";
+  usePageContentReady(
+    phase === "disabled" || phase === "no-company" || phase === "error" || phase === "picker",
+    null,
+    { enabled: phase !== "no-company" },
+  );
+  if (phase === "config-loading") return <p role="status" className="text-sm text-muted-foreground">Loading chat…</p>;
+  if (phase === "disabled") return <p className="text-sm text-muted-foreground">Agent Chat is off for this instance. An administrator can enable it in <Link className="underline underline-offset-4" to="/company/settings/instance/experimental#experimental-enableAgentChat">Experimental settings</Link>. Your workspace preference does not change Chat availability.</p>;
+  if (phase === "no-company") return <p className="text-sm text-muted-foreground">Select a company to start a conversation.</p>;
+  if (phase === "reconnecting") return <p role="status" className="text-sm text-muted-foreground">Loading chat…</p>;
+  if (phase === "redirecting") return <p role="status" className="text-sm text-muted-foreground">Opening chat…</p>;
   return <div className="mx-auto flex h-full max-w-xl flex-col justify-center gap-6 px-4 py-12">
     <div className="flex flex-col gap-3">
       <MessageCircle className="size-6 text-muted-foreground" />
       <h1 className="text-xl font-semibold">Who would you like to talk to?</h1>
       <p className="text-sm leading-relaxed text-muted-foreground">Ask a question, think through an idea, or plan the next step with your team.</p>
     </div>
-    {error ? <QueryErrorState error={error} action="load your chats" onRetry={() => { agentsView.retry(); chatsView.retry(); sessionView.retry(); }} />
-      : agents.isPending || session.isPending ? <p role="status" className="text-sm text-muted-foreground">Loading agents…</p>
+    {phase === "error" ? <QueryErrorState error={error} action="load your chats" onRetry={() => { agentsView.retry(); chatsView.retry(); sessionView.retry(); }} />
+      : phase === "agents-loading" ? <p role="status" className="text-sm text-muted-foreground">Loading agents…</p>
       : <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
         {(agents.data ?? []).slice(0, 6).map(agent => <button key={agent.id} type="button" disabled={openingId !== null}
           onClick={async () => {

@@ -73,13 +73,14 @@ export function useAgentsPageQueries(
     enabled: !!selectedCompanyId,
   });
 
-  const { data: orgTree } = useQuery({
+  const orgTreeQuery = useQuery({
     queryKey: queryKeys.org(selectedCompanyId!),
     queryFn: () => agentsApi.org(selectedCompanyId!),
     enabled: !!selectedCompanyId && effectiveView === "org",
     staleTime: AGENTS_PAGE_METADATA_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });
+  const orgTree = orgTreeQuery.data;
 
   const { data: environments } = useQuery({
     queryKey: queryKeys.environments.list(selectedCompanyId!),
@@ -100,7 +101,7 @@ export function useAgentsPageQueries(
   const { data: runs } = useCompanyLiveRunsQuery(selectedCompanyId);
 
   return {
-    agentsQuery, builtInAgentsEnabled, builtInAgents, environmentsEnabled, environments,
+    agentsQuery, orgTreeQuery, builtInAgentsEnabled, builtInAgents, environmentsEnabled, environments,
     environmentCapabilities, orgTree, runs, instanceDefaultEnvironmentStatus,
     instanceDefaultEnvironmentId: resolvedInstanceSettings?.defaultEnvironmentId ?? null,
   };

@@ -18,7 +18,8 @@ import { EntityRow } from "../components/EntityRow";
 import { BuiltInLifecycleChip } from "../components/BuiltInAgentBadges";
 import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
-import { QueryErrorState, useQueryView } from "../components/QueryView";
+import { QueryErrorState, isQueryViewSettled, useQueryView } from "../components/QueryView";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { relativeTime, cn, agentRouteRef, agentUrl } from "../lib/utils";
 import { Button } from "@/components/ui/button";
 import { AlertTriangle, Bot, Plus, List, GitBranch } from "lucide-react";
@@ -200,6 +201,7 @@ export function Agents() {
 
   const {
     agentsQuery,
+    orgTreeQuery,
     builtInAgentsEnabled,
     builtInAgents,
     environmentsEnabled,
@@ -225,6 +227,15 @@ export function Agents() {
   const { data: agents, isLoading } = agentsQuery;
   const rosterFilters = useAgentRosterFilters(selectedCompanyId, agents);
   const agentsView = useQueryView(agentsQuery);
+  const orgTreeView = useQueryView(orgTreeQuery);
+  const agentsReady = !isLoading && !agentsQuery.isPending && isQueryViewSettled(agentsView.kind);
+  const orgReady = effectiveView !== "org" || agentsView.kind === "error" ||
+    (!orgTreeQuery.isLoading && !orgTreeQuery.isPending && isQueryViewSettled(orgTreeView.kind));
+  usePageContentReady(
+    !selectedCompanyId || (agentsReady && orgReady),
+    null,
+    { enabled: Boolean(selectedCompanyId) && requestedTab === "all" },
+  );
 
   // Map agentId -> first live run + live run count
   const liveRunByAgent = useMemo(() => {
