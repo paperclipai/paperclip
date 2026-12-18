@@ -351,6 +351,8 @@ import { nativeToolTelemetryOperation, PaperclipRunnerToolAuthority } from "./pa
 import {
   dispatchToolCallback, recoverToolCallback, toolCallbackRunningInThisProcess, type SemanticInputAdmission,
 } from "../../vendor/paperclip-runner/index.js";
+import { usesLiveApps } from "./app-tool-contract.js";
+import { liveAppsForExecution } from "./live-assigned-mcp-tools.js";
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
 import { withToolDiscoveryScope } from "../tool-gateway.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -367,7 +369,6 @@ import {
   stageNativeRunnerWakeAttachments,
 } from "./native-runner-file-handoff.js";
 import {
-  LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT,
   NATIVE_PROVIDER_SIDE_EFFECT_PENDING,
   NATIVE_PROVIDER_STATE_INCOMPATIBLE,
   nativeRuntimeContextsMatch,
@@ -4556,11 +4557,9 @@ export async function verifyStoppedNativeSessionForContinuation(
 
 function isCurrentLocalCodexToolContractFingerprint(fingerprint: unknown): boolean {
   return (
-    fingerprint === LEGACY_V21_LOCAL_CODEX_TOOL_CONTRACT_FINGERPRINT ||
-    [false, true].some(
-      (codeModeEnabled) =>
-        fingerprint === nativeToolContractFingerprintForTarget("local", "codex", { codeModeEnabled }),
-    )
+    resolveValidLockedToolContractFingerprint({
+      executionTargetKind: "local", providerKind: "codex", lockedFingerprint: fingerprint,
+    }) !== undefined
   );
 }
 
@@ -8816,7 +8815,7 @@ function nativeSessionConfigDigest(
           recordedToolContractFingerprint ?? nativeToolContractFingerprintForTarget(
             executionTargetKind,
             execution.provider.kind,
-            { codeModeEnabled },
+            { codeModeEnabled, liveApps: usesLiveApps(execution) },
           ),
         runtimeContract: nativeRuntimeContractForProvider(execution.provider),
       }),
@@ -14782,7 +14781,7 @@ async function executePaperclipNativeSessionAttempt(
             ),
           )
           .limit(1),
-        needsAssignedMcpRebind
+        usesLiveApps(input.execution) ? Promise.resolve(null) : needsAssignedMcpRebind
           ? timeController("assigned_mcp", () =>
               warmState.assignedMcpHandle.borrowForRun({
                 gatewayPublicId: assignedGatewayPublicId!,
@@ -14817,6 +14816,7 @@ async function executePaperclipNativeSessionAttempt(
             });
           }
         : rawPluginTask;
+      let rebindPluginTask: (() => void) | undefined;
       if (usesPluginTask) {
         if (!pluginTask || remoteTarget?.transport !== "sandbox" || !warmState.pluginTaskOwner || !warmState.pluginTaskOwnerInputBase || !warmState.pluginTaskDescription) {
           return missFastPath("plugin_task_state_incomplete");
@@ -14831,8 +14831,10 @@ async function executePaperclipNativeSessionAttempt(
               token: input.runnerEnvironment.PAPERCLIP_GITHUB_BROKER_TOKEN,
             }
           : undefined;
-        warmState.pluginTaskOwner.rebind({
-          ...warmState.pluginTaskOwnerInputBase,
+        const owner = warmState.pluginTaskOwner;
+        const ownerInput = warmState.pluginTaskOwnerInputBase;
+        rebindPluginTask = () => owner.rebind({
+          ...ownerInput,
           githubBroker: currentGithubBroker,
           task: pluginTask,
           executionContext: executionContext?.pluginSupported ? executionContext : undefined,
@@ -14910,13 +14912,14 @@ async function executePaperclipNativeSessionAttempt(
         !usesPluginTask && remoteTarget?.remoteCwd && activeRemoteCommandRunner
           ? createRemoteWorkspaceBindings(remoteTarget.remoteCwd, activeRemoteCommandRunner)
           : warmState.remoteWorkspaceBindings;
+      const liveApps = await liveAppsForExecution(input.db, input.execution);
       const authority = new PaperclipRunnerToolAuthority(input.db, {
         apiUrl: resolveLocalRuntimeApiUrl(),
         runAttachReservedBytes: nativeRunAttachReservedBytes(input.execution),
         responsibilitiesEnabled: input.responsibilitiesEnabled === true,
         codeModeEnabled: input.codeModeEnabled === true,
         connectorAssignments,
-        assignedMcpTools: reboundAssignedMcp ?? undefined,
+        assignedMcpTools: liveApps ?? reboundAssignedMcp ?? undefined,
         assignedToolResultPresentation: input.execution.provider.kind === "acpx" && input.execution.provider.agent === "claude"
           ? "claude" : undefined,
         companyId: input.execution.binding.companyId,
@@ -14952,6 +14955,20 @@ async function executePaperclipNativeSessionAttempt(
         syncIssueExternalObjects: input.syncIssueExternalObjects,
         enqueueWakeup: input.enqueueWakeup,
       });
+      try {
+        if (liveApps) {
+          await authority.prepareDirectTools();
+          executionContext?.assertOpen();
+          if (liveApps.catalogDigest !== warmState.assignedMcpHandle.forInitialAuthority?.catalogDigest) {
+            authority.close();
+            return missFastPath("assigned_mcp_catalog_changed");
+          }
+        }
+        rebindPluginTask?.();
+      } catch (error) {
+        authority.close();
+        throw error;
+      }
       const authorityEpoch = new SessionAuthorityEpoch(
         input.execution.binding.runId,
         authority,
@@ -19829,7 +19846,9 @@ async function createRunnerdBackendWithinSessionClaim(
         eq(heartbeatRuns.companyId, input.execution.binding.companyId),
       )).limit(1).then((rows) => rows[0]),
     Promise.resolve().then(() => input.prepareRunnerEnvironment?.() ?? input.runnerEnvironment),
-    Promise.resolve().then(() => !firstPartyOnly && !museRuntime && assignedMcpUrl && assignedMcpToken
+    Promise.resolve().then(() => usesLiveApps(input.execution)
+      ? timeController("assigned_mcp", () => liveAppsForExecution(input.db, input.execution))
+      : !firstPartyOnly && !museRuntime && assignedMcpUrl && assignedMcpToken
       ? timeController("assigned_mcp", () => withToolDiscoveryScope(
         input.db,
         {
@@ -19882,10 +19901,7 @@ async function createRunnerdBackendWithinSessionClaim(
   if (preparedMuseAuthorizingUserId.status === "rejected") { releaseUnusedAssignedMcp(); throw preparedMuseAuthorizingUserId.reason; }
   const runnerEnvironment = preparedEnvironment.value;
   const assignedMcpTools = nativeReview ? undefined : (preparedAssignedMcp.status === "fulfilled" ? preparedAssignedMcp.value : undefined);
-  const catalogAssignments = assignedMcpTools as (typeof assignedMcpTools & {
-    directToolNames?: readonly string[]; deferDirectTools?(): void;
-  }) | undefined;
-  if (input.toolCatalogStartup?.mode === "deferred") catalogAssignments?.deferDirectTools?.();
+  if (input.toolCatalogStartup?.mode === "deferred") assignedMcpTools?.deferDirectTools?.();
   const assignedMcpHandle = createTransferableAssignedMcpHandle(assignedMcpTools);
   const assignedMcpTokenDigest = assignedMcpToken ? nativeSha256(assignedMcpToken) : null;
   const assignedMcpKey = computeWarmAssignedMcpKey({
@@ -19971,7 +19987,10 @@ async function createRunnerdBackendWithinSessionClaim(
     ReturnType<SessionAuthorityEpoch["definitions"]>
   >;
   try {
-    dynamicTools = await timeController("tool_authority", () => authorityEpoch.definitions());
+    dynamicTools = await timeController("tool_authority", async () => {
+      if (assignedMcpTools?.prepareDirectTools) await authority.prepareDirectTools();
+      return authorityEpoch.definitions();
+    });
     input.executionContext?.signal.throwIfAborted();
   } catch (error) {
     authorityEpoch.revoke();
@@ -20086,7 +20105,7 @@ async function createRunnerdBackendWithinSessionClaim(
     rebuild: () => NativeSessionBackend,
     archiveSubmitted?: () => Promise<void>,
   ) {
-    if (!input.toolCatalogStartup || !catalogAssignments?.directToolNames?.length
+    if (!input.toolCatalogStartup || !assignedMcpTools?.directToolNames?.length
         || input.recoveryPurpose === "stop_cleanup" || durableIdentity || retainedTransition || input.remoteWarmRecovery
         || input.retainedPluginTaskOwner || input.relaunchReleased || input.restartRecovery) return backend.openSession(session);
     const runId = input.execution.binding.runId;
@@ -20097,7 +20116,7 @@ async function createRunnerdBackendWithinSessionClaim(
         throw new Error("native_tool_authority_epoch_revoked");
     };
     return openWithNativeToolCatalog(input.db, {
-      startup: input.toolCatalogStartup, assignments: catalogAssignments,
+      startup: input.toolCatalogStartup, assignments: assignedMcpTools,
       identity: { runId, runnerInstanceId: effectiveRunnerInstanceId, environmentLeaseId: effectiveEnvironmentLeaseId,
         normalizedSessionId: nativeSessionKey(input.execution), turnId: `turn-${runId}`, itemId: `item-${runId}` },
       execution: input.execution, preparedExecutionAdmission: input.preparedExecutionAdmission,
@@ -22369,7 +22388,7 @@ async function createRunnerdBackendWithinSessionClaim(
     companyId: input.execution.binding.companyId, agentId: input.execution.binding.agentId,
     normalizedSessionId: nativeSessionKey(input.execution), runnerInstanceId: effectiveRunnerInstanceId, event, liveWriteback: credentials.liveWriteback,
   }));
-  const onSpawn: typeof input.onSpawn = input.toolCatalogStartup?.mode === "initial" && catalogAssignments?.directToolNames?.length
+  const onSpawn: typeof input.onSpawn = input.toolCatalogStartup?.mode === "initial" && assignedMcpTools?.directToolNames?.length
     ? async meta => {
         await input.onSpawn?.(meta);
         launchedProcess = meta;

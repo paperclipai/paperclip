@@ -73,7 +73,7 @@ export function runAppCatalog(db: Db, gateway: ToolGatewayService, binding: RunT
                 continue;
               }
               const definition = {
-                name: assignedToolName(action.name),
+                name: assignedToolName(action.name, action.operationDigest),
                 description: `${action.displayName}: ${action.description}`,
                 inputSchema: action.parametersSchema ?? { type: "object", properties: {} },
               };

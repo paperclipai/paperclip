@@ -1,8 +1,10 @@
+import { describeRunnerdNativeSessionBackend, nativeRunAttachReservedBytes, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import { usesLiveApps } from "./app-tool-contract.js";
 import type { Db } from "@paperclipai/db";
 import { z } from "zod";
 import { hashToolValue } from "../tool-content-guards.js";
 import type { RunToolBinding, ToolGatewayService } from "../tool-gateway.js";
-import { CALL_TOOL, SEARCH_TOOL, executeAssignedAction, type AssignedMcpTools } from "./assigned-mcp-tools.js";
+import { CALL_TOOL, SEARCH_TOOL, executeAssignedAction, getAssignedMcpGateway, type AssignedMcpTools } from "./assigned-mcp-tools.js";
 import { runAppCatalog, type RunCatalogBudget } from "./run-app-catalog.js";
 
 const reference = z.string().min(1).max(4096);
@@ -30,6 +32,20 @@ const wrappers = [
     inputSchema: z.toJSONSchema(invoke, { target: "draft-7" }),
   },
 ];
+
+export async function liveAppsForExecution(db: Db, execution: NativeExecutionInput) {
+  if (!usesLiveApps(execution) || !("runtimeContext" in execution) ||
+      execution.provider.kind === "grok_bot" || execution.provider.kind === "muse" ||
+      execution.task.workMode === "skill_test" || ("homeMode" in execution && execution.homeMode === "preconfigured")) return;
+  const { capabilities } = await describeRunnerdNativeSessionBackend(execution);
+  const { companyId, agentId, issueId, runId } = execution.binding;
+  return createLiveAssignedMcpTools({
+    db, binding: { companyId, agentId, issueId, runId },
+    gateway: getAssignedMcpGateway(db),
+    deliveredInstructions: execution.runtimeContext.connectionInstructions?.text,
+    budget: { toolCatalog: capabilities.toolCatalog, reservedRunAttachBytes: nativeRunAttachReservedBytes(execution) },
+  });
+}
 
 export function createLiveAssignedMcpTools(input: {
   db: Db;

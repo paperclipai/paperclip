@@ -240,21 +240,23 @@ function sanitizeAssignedToolSegment(value: string): string {
   return value.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
 }
 
-export function assignedToolName(name: string): string {
-  const cached = assignedToolNameCache.get(name);
+export function assignedToolName(name: string, operation?: string): string {
+  // A retained provider may still send an old name after controller recovery.
+  const key = operation ? JSON.stringify([name, operation]) : name;
+  const cached = assignedToolNameCache.get(key);
   if (cached !== undefined) {
-    assignedToolNameCache.delete(name);
-    assignedToolNameCache.set(name, cached);
+    assignedToolNameCache.delete(key);
+    assignedToolNameCache.set(key, cached);
     return cached;
   }
   const separator = name.lastIndexOf(":");
   const readable = separator >= 0
     ? `${sanitizeAssignedToolSegment(name.slice(0, separator)).slice(0, 20) || "tool"}_${sanitizeAssignedToolSegment(name.slice(separator + 1)).slice(-26) || "action"}`
     : sanitizeAssignedToolSegment(name).slice(0, 47) || "tool";
-  const digest = createHash("sha256").update(name).digest("hex").slice(0, 12);
+  const digest = createHash("sha256").update(key).digest("hex").slice(0, 12);
   const result = `app_${readable}_${digest}`;
-  if (name.length <= ASSIGNED_TOOL_NAME_CACHE_MAX_KEY_LENGTH) {
-    assignedToolNameCache.set(name, result);
+  if (key.length <= ASSIGNED_TOOL_NAME_CACHE_MAX_KEY_LENGTH) {
+    assignedToolNameCache.set(key, result);
     while (assignedToolNameCache.size > ASSIGNED_TOOL_NAME_CACHE_ENTRIES) {
       assignedToolNameCache.delete(assignedToolNameCache.keys().next().value!);
     }

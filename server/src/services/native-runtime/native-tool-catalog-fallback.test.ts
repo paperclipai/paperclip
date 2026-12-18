@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as runtimeApi from "../../runtime-api.js";
 import * as runner from "../../vendor/paperclip-runner/index.js";
-import * as assigned from "./assigned-mcp-tools.js";
+import * as live from "./live-assigned-mcp-tools.js";
+import { LIVE_APP_CONTRACT } from "./app-tool-contract.js";
 import { createRunnerdBackend, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { eq } from "drizzle-orm";
@@ -36,6 +37,9 @@ const support = await getEmbeddedPostgresTestSupport();
   async function fixture() {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
     const runnerInstanceId = randomUUID(), normalizedSessionId = randomUUID();
+    const runtimeContext = nativeRuntimeContextFixture();
+    runtimeContext.mcp.assignmentSetId = LIVE_APP_CONTRACT;
+    runtimeContext.aggregateDigest = runner.canonicalNativeRuntimeContextDigest(runtimeContext);
     const execution = buildNativeExecutionInput({
       companyId, agentId, runId, normalizedSessionId, provider: "codex",
       issue: { id: issueId, identifier: "FB-1", title: "Fixture", description: null, workMode: "standard" },
@@ -45,7 +49,7 @@ const support = await getEmbeddedPostgresTestSupport();
         id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
         contract: { revision: "1", objective: "Test", criteria: [{ id: "objective", requirement: "Answer" }] },
       },
-      runtimeContext: nativeRuntimeContextFixture(),
+      runtimeContext,
     });
     const claim = { controllerBootId: randomUUID(), attempt: 1, controllerGeneration: 1, leaseOwner: randomUUID() };
     await db.insert(companies).values({ id: companyId, name: "Fallback", issuePrefix: `FB${companyId.slice(0, 5).toUpperCase()}` });
@@ -95,10 +99,9 @@ const support = await getEmbeddedPostgresTestSupport();
       const identity = { runId, runnerInstanceId, normalizedSessionId, environmentLeaseId: executionWorkspaceId,
         turnId: `turn-${runId}`, itemId: `item-${runId}` };
       if (outcome === "unsent") for (const tool of direct) tool.description = "a".repeat(1024);
-      const assignments = { directToolNames: direct.map(tool => tool.name), deferDirectTools: vi.fn(), close: vi.fn() };
+      const assignments = { prepareDirectTools: vi.fn(), directToolNames: direct.map(tool => tool.name), deferDirectTools: vi.fn(), close: vi.fn() };
       vi.spyOn(runtimeApi, "resolveLocalRuntimeApiUrl").mockReturnValue("http://localhost");
-      vi.spyOn(assigned, "getAssignedMcpGateway").mockReturnValue({} as never);
-      vi.spyOn(assigned, "createAssignedMcpTools").mockResolvedValue(assignments as never);
+      vi.spyOn(live, "liveAppsForExecution").mockResolvedValue(assignments as never);
       vi.spyOn(PaperclipRunnerToolAuthority.prototype, "definitions").mockReturnValue([...reserved, ...direct]);
       const accepted = vi.fn();
       const onSpawn = vi.fn(async ({ pid, processGroupId, startedAt }: { pid: number; processGroupId: number | null; startedAt: string }) => {
@@ -133,9 +136,8 @@ const support = await getEmbeddedPostgresTestSupport();
           } finally { await core.stop(); }
         },
       } as never));
-      const backend = await createRunnerdBackend({ db, execution, runnerInstanceId, onSpawn, toolCatalogStartup: { mode: "initial", claim },
-        runnerEnvironment: { PAPERCLIP_NATIVE_MCP_NAME: "fixture", PAPERCLIP_NATIVE_MCP_URL: "http://localhost/mcp/gateways/fixture",
-          PAPERCLIP_NATIVE_MCP_TOKEN: "fixture" } });
+      const backend = await createRunnerdBackend({ db, execution, runnerInstanceId, onSpawn, toolCatalogStartup: { mode: "initial", claim } });
+      expect(assignments.prepareDirectTools).toHaveBeenCalledOnce();
       const session = { identity: { companyId, issueId, agentId, runId, sessionId: normalizedSessionId } };
       if (outcome === "unconfirmed" || outcome === "other process") {
         await expect(backend.openSession(session)).rejects.toThrow("initial_tool_catalog_capacity");
