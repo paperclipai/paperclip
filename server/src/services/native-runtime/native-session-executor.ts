@@ -10948,7 +10948,7 @@ function classifyNativeSessionFailure(
   if (/^(?:runner_ingress_unavailable: runnerd exited unexpectedly with code 1: )?runner_task_admission_rejected: (session_state_unavailable|account_binding_mismatch)$/.test(message)) {
     return "runner_task_admission_rejected";
   }
-  if (/\brunner_harness_state_mismatch:\s*[a-z0-9_]+\b/i.test(message)) {
+  if (/\brunner_harness_state_mismatch:\s*backup_without_reusable_lease\b/i.test(message)) {
     return NATIVE_HARNESS_STATE_MISMATCH;
   }
   if (/classification=runtime_package_missing\)/.test(message))
