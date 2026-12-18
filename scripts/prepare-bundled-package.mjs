@@ -35,7 +35,6 @@ export function materializePublishManifest(pkg) {
 
 export function createBundledInstallManifest(publishManifest, bundledDependencies) {
   const bundledDependencyNames = new Set(bundledDependencies);
-  // Reserve these direct versions so npm cannot hoist incompatible transitive copies.
   const serverConstraints = publishManifest.name === "@paperclipai/server"
     ? ["@agentclientprotocol/sdk", "tar-stream", "zod"]
     : [];
