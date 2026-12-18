@@ -441,13 +441,22 @@ An `attachmentViewer` slot shows issue attachments that the core preview does no
 support, such as office documents. It requires `issue.attachments.read` and an
 `attachmentMatch` with at least one lowercase content type (`type/subtype`) or
 extension (`.docx`). The host matches the attachment's content type without
-parameters, or the end of its filename, and skips files over `maxBytes`. When a
-viewer matches, the task side panel offers the file in a tab and mounts the
-first matching viewer by `order`. The host keeps the file name and the download
-control above the viewer. The viewer reads the file with the host-provided
-`attachment.readContent()`. A viewer that fails to render shows a host message,
-and the download control stays available. Images and videos keep the core
-gallery.
+parameters, or the end of its filename, and skips files over `maxBytes`, or of
+unknown size when `maxBytes` is set. Files the core previews never go to a
+viewer, even when they match: text files (including Markdown, CSV, HTML, JSON
+and patches) keep the core text preview, and images and videos keep the core
+gallery. When several viewers match, the host uses the first one by `order`
+(lowest first; slots without `order` come last), then by plugin display name,
+then by slot display name. Only that viewer mounts.
+
+When a viewer matches, a plain click on the file opens it in a task side panel
+tab from the issue attachment list, artifact cards and rows, work product cards
+and chat file links, the same way text files open. A modifier click on a file
+link and every surface outside the task view keep the normal link. The host keeps the file
+name and the download control above the viewer. The viewer reads the file with
+the host-provided `attachment.readContent()`. A viewer that fails to render
+shows a host message, and the download control stays available. While the
+viewer module loads, the panel shows the core view.
 
 A task side panel can declare an optional `closePath` with the same path rules as
 `availabilityPath`. The host sends a POST to it when the person closes the panel
