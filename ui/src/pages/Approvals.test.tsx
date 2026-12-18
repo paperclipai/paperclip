@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { expect, it, vi } from "vitest";
 import { Approvals } from "./Approvals";
+import { ApprovalCard } from "../components/ApprovalCard";
 
 const scope = vi.hoisted(() => ({ companyId: "company-a" }));
 const noop = vi.hoisted(() => vi.fn());
@@ -92,6 +93,41 @@ it("shows a failed decision beside its card, focuses it, and clears it on retry"
     await act(async () => root.unmount());
     client.clear();
     container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("keeps user focus across unrelated re-renders after the alert mounts", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const focusTarget = document.createElement("button");
+  focusTarget.textContent = "other control";
+  document.body.append(focusTarget);
+  const root = createRoot(container);
+  const render = (extra: Record<string, unknown>) =>
+    root.render(
+      <ApprovalCard
+        approval={{ ...approval(1), ...extra } as never}
+        requesterAgent={null}
+        onApprove={() => {}}
+        onReject={() => {}}
+        actionError="Only pending or revision requested approvals can be approved"
+      />,
+    );
+  try {
+    await act(async () => render({}));
+    const alert = container.querySelector('[role="alert"]')!;
+    expect(document.activeElement).toBe(alert);
+    await act(async () => focusTarget.focus());
+    expect(document.activeElement).toBe(focusTarget);
+    await act(async () => render({ updatedAt: "2026-05-02T00:00:00.000Z" }));
+    expect(container.querySelector('[role="alert"]')).toBe(alert);
+    expect(document.activeElement).toBe(focusTarget);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    focusTarget.remove();
     vi.unstubAllGlobals();
   }
 });
