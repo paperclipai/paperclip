@@ -50,7 +50,7 @@ describe("query-plan test helpers", () => {
   });
 
   it("filters plan-inspection utility SQL and restores txClient.unsafe in captureTransactionQueries", async () => {
-    const origUnsafe = (query: string) => Promise.resolve([query]);
+    const origUnsafe = (query: string, _params?: unknown[]) => Promise.resolve([query]);
     const txClient = { unsafe: origUnsafe };
     const fakeDb = {
       async transaction(cb: (tx: unknown) => Promise<unknown>) {
