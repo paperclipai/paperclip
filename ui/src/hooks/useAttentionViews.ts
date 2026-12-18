@@ -465,9 +465,11 @@ export function useAttentionCloseActions(
     restoreForCompany(companyId, item)
   ), [companyId, restoreForCompany]);
 
-  const close = useCallback((request: AttentionCloseRequest) => {
-    if (!companyId) return;
-    const targetCompanyId = companyId;
+  const enqueueClose = useCallback((
+    targetCompanyId: string,
+    request: AttentionCloseRequest,
+    closeOptions: { notify: boolean; invalidateOnFinish: boolean },
+  ): Promise<{ ok: true } | { ok: false; error: unknown }> => {
     const { item, mode, reason, until } = request;
     const key = closeKeyFor(targetCompanyId, item);
     const seq = (cardSeqRef.current.get(key) ?? 0) + 1;
@@ -476,7 +478,7 @@ export function useAttentionCloseActions(
     if (currentCompanyIdRef.current === targetCompanyId) {
       callbacksRef.current.onCloseStart?.(item, mode);
     }
-    if (mode === "archive") {
+    if (closeOptions.notify && mode === "archive") {
       toastsRef.current?.pushToast({
         id: `attention-close-${item.id}`,
         dedupeKey: `attention-close-${item.dismissalKey}`,
@@ -487,22 +489,31 @@ export function useAttentionCloseActions(
         action: { label: "Undo", onClick: () => void restoreForCompany(targetCompanyId, item) },
       });
     }
+    const payload: {
+      mode: AttentionCloseMode;
+      reason?: string;
+      until?: string;
+      fingerprint?: string;
+    } = {
+      mode,
+      reason: reason?.trim() || undefined,
+    };
+    if (until != null) payload.until = until;
+    if (mode !== "withdraw" && item.changeFingerprint) {
+      // The version the person saw: the card returns only when it changes.
+      payload.fingerprint = item.changeFingerprint;
+    }
     const previousOp = cardQueueRef.current.get(key);
+    let closeOutcome: { ok: true } | { ok: false; error: unknown } = { ok: true };
     const run = (async (): Promise<{ kind: "close" | "restore"; succeeded: boolean }> => {
       try {
         if (previousOp) await previousOp;
-        const result = await attentionApi.close(targetCompanyId, item.sourceKind, item.subject.id, {
-          mode,
-          reason: reason?.trim() || undefined,
-          until: until ?? undefined,
-          // The version the person saw: the card returns only when it changes.
-          fingerprint: mode === "withdraw" ? undefined : item.changeFingerprint || undefined,
-        });
+        const result = await attentionApi.close(targetCompanyId, item.sourceKind, item.subject.id, payload);
         if (cardSeqRef.current.get(key) === seq) {
           if (currentCompanyIdRef.current === targetCompanyId) {
             callbacksRef.current.onClosed?.(item, mode);
           }
-          if (mode !== "archive") {
+          if (closeOptions.notify && mode !== "archive") {
             toastsRef.current?.pushToast({
               id: `attention-close-${item.id}`,
               dedupeKey: `attention-close-${item.dismissalKey}`,
@@ -516,21 +527,29 @@ export function useAttentionCloseActions(
                 : { ttlMs: 8000, action: { label: "Undo", onClick: () => void restoreForCompany(targetCompanyId, item) } }),
             });
           }
-          invalidateCompany(targetCompanyId);
+          if (closeOptions.invalidateOnFinish) {
+            invalidateCompany(targetCompanyId);
+          }
         }
+        closeOutcome = { ok: true };
         return { kind: "close", succeeded: true };
       } catch (error) {
+        closeOutcome = { ok: false, error };
         if (cardSeqRef.current.get(key) === seq) {
           if (currentCompanyIdRef.current === targetCompanyId) {
             callbacksRef.current.onCloseFailed?.(item, mode);
           }
-          toastsRef.current?.pushToast({
-            id: `attention-close-${item.id}`,
-            title: mode === "withdraw" ? "Could not withdraw this request" : "Could not hide this card",
-            body: errorBodyRef.current(error),
-            tone: "error",
-          });
-          invalidateCompany(targetCompanyId);
+          if (closeOptions.notify) {
+            toastsRef.current?.pushToast({
+              id: `attention-close-${item.id}`,
+              title: mode === "withdraw" ? "Could not withdraw this request" : "Could not hide this card",
+              body: errorBodyRef.current(error),
+              tone: "error",
+            });
+          }
+          if (closeOptions.invalidateOnFinish) {
+            invalidateCompany(targetCompanyId);
+          }
         }
         return { kind: "close", succeeded: false };
       } finally {
@@ -541,7 +560,13 @@ export function useAttentionCloseActions(
       }
     })();
     cardQueueRef.current.set(key, run);
-  }, [companyId, invalidateCompany, restoreForCompany]);
+    return run.then(() => closeOutcome);
+  }, [invalidateCompany, restoreForCompany]);
+
+  const close = useCallback((request: AttentionCloseRequest) => {
+    if (!companyId) return;
+    void enqueueClose(companyId, request, { notify: true, invalidateOnFinish: true });
+  }, [companyId, enqueueClose]);
 
   const transfer = useMutation({
     mutationFn: ({ item, userId, reason }: { item: AttentionItem; userId: string; reason?: string | null }) =>
@@ -565,38 +590,43 @@ export function useAttentionCloseActions(
 
   /**
    * Withdraw each confirmed stale card, one at a time so one failure does not
-   * hide the others. A card that a different person closed first is reported,
-   * not retried.
+   * hide the others. Each card goes through the shared per-card close queue so
+   * bulk withdraws cannot race with an in-flight archive or undo on the same
+   * card. A card that a different person closed first is reported, not retried.
    */
   const withdrawAll = useCallback(async (items: AttentionItem[], reason?: string | null): Promise<AttentionWithdrawAllResult> => {
     const result: AttentionWithdrawAllResult = { withdrawn: [], alreadyClosed: [], failed: [] };
     if (!companyId || items.length === 0) return result;
+    const targetCompanyId = companyId;
     setBulkPending(true);
     try {
       for (const item of items) {
-        try {
-          await attentionApi.close(companyId, item.sourceKind, item.subject.id, { mode: "withdraw", reason: reason?.trim() || undefined });
+        const outcome = await enqueueClose(
+          targetCompanyId,
+          { item, mode: "withdraw", reason },
+          { notify: false, invalidateOnFinish: false },
+        );
+        if (outcome.ok) {
           result.withdrawn.push(item);
-          onClosed?.(item, "withdraw");
-        } catch (error) {
-          (readAttentionAlreadyClosed(error) ? result.alreadyClosed : result.failed).push(item);
+        } else {
+          (readAttentionAlreadyClosed(outcome.error) ? result.alreadyClosed : result.failed).push(item);
         }
       }
     } finally {
       setBulkPending(false);
-      invalidate();
+      invalidateCompany(targetCompanyId);
     }
     const notes = [
       result.alreadyClosed.length ? `${result.alreadyClosed.length} already answered by someone else.` : null,
       result.failed.length ? `${result.failed.length} could not be withdrawn.` : null,
     ].filter(Boolean).join(" ");
-    toasts?.pushToast({
+    toastsRef.current?.pushToast({
       title: result.withdrawn.length === 1 ? "Withdrew 1 stale request" : `Withdrew ${result.withdrawn.length} stale requests`,
       body: notes || undefined,
       tone: result.failed.length ? "error" : "success",
     });
     return result;
-  }, [companyId, invalidate, onClosed, toasts]);
+  }, [companyId, enqueueClose, invalidateCompany]);
 
   return {
     close,

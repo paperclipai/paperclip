@@ -251,6 +251,78 @@ describe("useAttentionCloseActions (PAP-749 task 2c)", () => {
     expect(onRestored).toHaveBeenCalledTimes(1);
     expect(await restorePromise).toBe(true);
   });
+
+  it("serializes withdrawAll through the per-card queue behind an in-flight restore and calls onCloseStart", async () => {
+    const events: string[] = [];
+    let resolveRestore!: () => void;
+    let resolveWithdrawA!: () => void;
+
+    fixture.restore.mockImplementationOnce(() => {
+      events.push("restore:a:start");
+      return new Promise((resolve) => {
+        resolveRestore = () => {
+          events.push("restore:a:end");
+          resolve({});
+        };
+      });
+    });
+    fixture.close.mockImplementation((_companyId: string, _kind: string, id: string, payload: { mode: string }) => {
+      events.push(`close:${id}:${payload.mode}:start`);
+      if (id === "a") {
+        return new Promise((resolve) => {
+          resolveWithdrawA = () => {
+            events.push(`close:${id}:${payload.mode}:end`);
+            resolve({ until: null });
+          };
+        });
+      }
+      events.push(`close:${id}:${payload.mode}:end`);
+      return Promise.resolve({ until: null });
+    });
+
+    const cardA = item("a");
+    const cardB = item("b");
+    let restorePromise!: Promise<boolean>;
+    let withdrawPromise!: Promise<AttentionWithdrawAllResult>;
+
+    await act(async () => {
+      restorePromise = actions!.restore(cardA);
+      withdrawPromise = actions!.withdrawAll([cardA, cardB], "Stale");
+    });
+
+    // Bulk withdraw must call onCloseStart for cardA immediately and wait for the in-flight restore.
+    expect(onCloseStart).toHaveBeenCalledWith(cardA, "withdraw");
+    expect(events).toEqual(["restore:a:start"]);
+
+    await act(async () => {
+      resolveRestore();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    // Superseded restore must not fire onRestored; only now does withdraw for cardA begin.
+    expect(onRestored).not.toHaveBeenCalled();
+    expect(await restorePromise).toBe(true);
+    expect(events).toEqual(["restore:a:start", "restore:a:end", "close:a:withdraw:start"]);
+
+    await act(async () => {
+      resolveWithdrawA();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const result = await withdrawPromise;
+    expect(result.withdrawn.map((entry) => entry.id)).toEqual(["a", "b"]);
+    expect(onCloseStart).toHaveBeenCalledWith(cardB, "withdraw");
+    expect(onClosed).toHaveBeenCalledWith(cardA, "withdraw");
+    expect(onClosed).toHaveBeenCalledWith(cardB, "withdraw");
+    expect(events).toEqual([
+      "restore:a:start",
+      "restore:a:end",
+      "close:a:withdraw:start",
+      "close:a:withdraw:end",
+      "close:b:withdraw:start",
+      "close:b:withdraw:end",
+    ]);
+  });
 });
 
 describe("claim and transfer refresh every view of the card (PAP-771)", () => {

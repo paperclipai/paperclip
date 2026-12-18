@@ -203,7 +203,7 @@ export function CoordinatorNeedsYou() {
   const [snoozedOpen, setSnoozedOpen] = useState(true);
   const sectionRef = useRef<HTMLElement | null>(null);
   const markCardArchivedRef = useRef<(item: AttentionItem) => void>(() => {});
-  const markCardRestoredRef = useRef<(item: AttentionItem) => void>(() => {});
+  const markCardRestoredRef = useRef<(item: AttentionItem) => boolean>(() => false);
   const selectRestoredCardRef = useRef<(cardId: string) => void>(() => {});
   const activeCompanyIdRef = useRef(selectedCompanyId);
   activeCompanyIdRef.current = selectedCompanyId;
@@ -215,7 +215,7 @@ export function CoordinatorNeedsYou() {
     viewScopeGenRef.current += 1;
   }
   const closeOriginGenRef = useRef<Map<string, number>>(new Map());
-  const restoreOriginGenRef = useRef<Map<string, number>>(new Map());
+  const restoreOriginRef = useRef<Map<string, { gen: number; wasUndoable: boolean }>>(new Map());
   const optimisticResolvedKeysRef = useRef<Set<string>>(new Set());
   const settledMotionIdsRef = useRef<Set<string>>(new Set());
   const toasts = useOptionalToastActions();
@@ -331,8 +331,8 @@ export function CoordinatorNeedsYou() {
   }, [archivedView, feed.dataUpdatedAt, showCard]);
   const onCardRestoreStart = useCallback((item: AttentionItem) => {
     const key = `${item.sourceKind}:${item.subject.id}`;
-    restoreOriginGenRef.current.set(key, viewScopeGenRef.current);
-    markCardRestoredRef.current(item);
+    const wasUndoable = markCardRestoredRef.current(item);
+    restoreOriginRef.current.set(key, { gen: viewScopeGenRef.current, wasUndoable });
     if (archivedView) {
       hideCard(item, false, true);
       return;
@@ -343,9 +343,9 @@ export function CoordinatorNeedsYou() {
   }, [archivedView, feed.dataUpdatedAt, hideCard, showCard]);
   const onCardRestored = useCallback((item: AttentionItem) => {
     const key = `${item.sourceKind}:${item.subject.id}`;
-    const originGen = restoreOriginGenRef.current.get(key);
-    restoreOriginGenRef.current.delete(key);
-    if (originGen !== undefined && originGen !== viewScopeGenRef.current) return;
+    const origin = restoreOriginRef.current.get(key);
+    restoreOriginRef.current.delete(key);
+    if (origin !== undefined && origin.gen !== viewScopeGenRef.current) return;
     markCardRestoredRef.current(item);
     if (archivedView) {
       settleHiddenCard(item, false);
@@ -359,12 +359,15 @@ export function CoordinatorNeedsYou() {
   }, [archivedView, feed.dataUpdatedAt, settleHiddenCard]);
   const onCardRestoreFailed = useCallback((item: AttentionItem) => {
     const key = `${item.sourceKind}:${item.subject.id}`;
-    const originGen = restoreOriginGenRef.current.get(key);
-    restoreOriginGenRef.current.delete(key);
-    if (originGen !== undefined && originGen !== viewScopeGenRef.current) return;
+    const origin = restoreOriginRef.current.get(key);
+    restoreOriginRef.current.delete(key);
+    if (origin !== undefined && origin.gen !== viewScopeGenRef.current) return;
     if (archivedView) {
       showCard(item);
       return;
+    }
+    if (origin?.wasUndoable) {
+      markCardArchivedRef.current(item);
     }
     setRestoredItems(current => {
       if (!current.has(key)) return current;

@@ -21,6 +21,7 @@ const fixture = vi.hoisted(() => ({
   openPanel: vi.fn(),
   closePanel: vi.fn(),
   setPanelVisible: vi.fn(),
+  pushToast: vi.fn(),
   closeCalls: [] as Array<{ sourceKind: string; sourceId: string; mode: string }>,
   restoreCalls: [] as string[],
   closeHandler: null as null | ((sourceId: string) => Promise<{ until: null }>),
@@ -43,6 +44,10 @@ vi.mock("@/api/inboxDismissals", () => ({
   },
 }));
 vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: fixture.selectedCompanyId }) }));
+vi.mock("@/context/ToastContext", () => ({
+  useOptionalToastActions: () => ({ pushToast: fixture.pushToast }),
+  useToastActions: () => ({ pushToast: fixture.pushToast }),
+}));
 vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: fixture.breadcrumbs }) }));
 vi.mock("@/context/PanelContext", () => ({
   usePanel: () => ({
@@ -288,6 +293,7 @@ beforeEach(() => {
   fixture.navigate.mockReset();
   fixture.openPanel.mockReset();
   fixture.closePanel.mockReset();
+  fixture.pushToast.mockReset();
   localStorage.clear();
   Object.defineProperty(navigator, "platform", { value: "MacIntel", configurable: true });
   container = document.createElement("div");
@@ -917,5 +923,50 @@ describe("CoordinatorNeedsYou keyboard shortcuts", () => {
     });
     await flush();
     expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
+  });
+
+  it("preserves keyboard u retry when a restore started from the archive toast Undo button fails", async () => {
+    let failFirstRestore = true;
+    fixture.restoreHandler = async () => {
+      if (failFirstRestore) {
+        failFirstRestore = false;
+        throw new Error("temporary restore error");
+      }
+      fixture.items = [makeCard("1", 1, { withArtifact: true }), ...fixture.items];
+      return {};
+    };
+
+    await renderPage();
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("1");
+
+    // Archive card 1 with y and let close settle.
+    dispatchKey("y");
+    await flush();
+    await flush();
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
+
+    // Trigger Undo from the archive toast action button rather than the keyboard handler.
+    const archiveToast = fixture.pushToast.mock.calls
+      .map(([arg]) => arg as { id?: string; action?: { label?: string; onClick?: () => void } })
+      .find((toast) => toast.id === "attention-close-1" && toast.action?.label === "Undo");
+    expect(archiveToast?.action?.onClick).toBeTypeOf("function");
+
+    await act(async () => {
+      archiveToast!.action!.onClick!();
+    });
+    await flush();
+    await flush();
+
+    // The toast Undo failed and rolled the card back to hidden.
+    expect(fixture.restoreCalls).toEqual(["key:1"]);
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
+
+    // Pressing u must still retry restoring card 1 and bring it back.
+    dispatchKey("u");
+    await flush();
+    await flush();
+    expect(fixture.restoreCalls).toEqual(["key:1", "key:1"]);
+    expect(container.querySelector('[data-attention-card="1"]')).not.toBeNull();
   });
 });

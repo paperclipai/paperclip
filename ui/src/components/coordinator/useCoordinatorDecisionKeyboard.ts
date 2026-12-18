@@ -67,36 +67,40 @@ export function useCoordinatorDecisionKeyboard({
   navigate,
 }: UseCoordinatorDecisionKeyboardOptions) {
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
-  const [archivedUndoStack, setArchivedUndoStack] = useState<AttentionItem[]>([]);
+  const archivedUndoStackRef = useRef<AttentionItem[]>([]);
   const selectedIndexRef = useRef(-1);
   const scrollSelectionRef = useRef(false);
   const focusSelectionRef = useRef(false);
   const resetGenerationRef = useRef(0);
+  const lastResetKeyRef = useRef(resetKey);
+  if (lastResetKeyRef.current !== resetKey) {
+    lastResetKeyRef.current = resetKey;
+    resetGenerationRef.current += 1;
+    archivedUndoStackRef.current = [];
+  }
 
   const isMac = useMemo(() => isMacPlatform(), []);
   const cmdHeld = useCommandKeyHeld(!historyOpen && selectedCardId !== null);
 
   useEffect(() => {
-    resetGenerationRef.current += 1;
     setSelectedCardId(null);
     selectedIndexRef.current = -1;
-    setArchivedUndoStack([]);
   }, [resetKey]);
 
   const markCardArchived = useCallback((item: AttentionItem) => {
     if (!archivedView) {
-      setArchivedUndoStack((current) => [
-        ...current.filter((entry) => entry.id !== item.id),
+      archivedUndoStackRef.current = [
+        ...archivedUndoStackRef.current.filter((entry) => entry.id !== item.id),
         item,
-      ]);
+      ];
     }
   }, [archivedView]);
 
-  const markCardRestored = useCallback((item: AttentionItem) => {
-    setArchivedUndoStack((current) => {
-      if (!current.some((entry) => entry.id === item.id)) return current;
-      return current.filter((entry) => entry.id !== item.id);
-    });
+  const markCardRestored = useCallback((item: AttentionItem): boolean => {
+    const current = archivedUndoStackRef.current;
+    if (!current.some((entry) => entry.id === item.id)) return false;
+    archivedUndoStackRef.current = current.filter((entry) => entry.id !== item.id);
+    return true;
   }, []);
 
   const selectRestoredCard = useCallback((cardId: string) => {
@@ -151,7 +155,6 @@ export function useCoordinatorDecisionKeyboard({
     keyboardItems,
     selectedCardId,
     archivedView,
-    archivedUndoStack,
     closingItemId,
     reviewPanelOpen,
     panelVisible,
@@ -162,11 +165,12 @@ export function useCoordinatorDecisionKeyboard({
     showReview,
     closeReviewTab,
     navigate,
+    markCardArchived,
+    markCardRestored,
   });
   stateRef.current.keyboardItems = keyboardItems;
   stateRef.current.selectedCardId = selectedCardId;
   stateRef.current.archivedView = archivedView;
-  stateRef.current.archivedUndoStack = archivedUndoStack;
   stateRef.current.closingItemId = closingItemId;
   stateRef.current.reviewPanelOpen = reviewPanelOpen;
   stateRef.current.panelVisible = panelVisible;
@@ -177,6 +181,8 @@ export function useCoordinatorDecisionKeyboard({
   stateRef.current.showReview = showReview;
   stateRef.current.closeReviewTab = closeReviewTab;
   stateRef.current.navigate = navigate;
+  stateRef.current.markCardArchived = markCardArchived;
+  stateRef.current.markCardRestored = markCardRestored;
 
   useEffect(() => {
     if (historyOpen) return;
@@ -194,22 +200,21 @@ export function useCoordinatorDecisionKeyboard({
         hasOpenDialog: hasBlockingShortcutDialog(document),
         hasOpenPopoverOrMenu: hasOpenShortcutPopoverOrMenu(document),
         hasSelection: st.selectedCardId !== null,
-        hasUndoableArchive: st.archivedUndoStack.length > 0,
+        hasUndoableArchive: archivedUndoStackRef.current.length > 0,
       });
       if (action === "ignore") return;
 
       if (action === "undo_archive") {
-        const itemToRestore = st.archivedUndoStack[st.archivedUndoStack.length - 1];
+        const stack = archivedUndoStackRef.current;
+        const itemToRestore = stack[stack.length - 1];
         if (!itemToRestore) return;
         event.preventDefault();
         const generation = resetGenerationRef.current;
-        setArchivedUndoStack((current) => current.filter((entry) => entry.id !== itemToRestore.id));
-        void st.restoreCard(itemToRestore).then((restored) => {
+        const restorePromise = st.restoreCard(itemToRestore);
+        st.markCardRestored(itemToRestore);
+        void restorePromise.then((restored) => {
           if (!restored && resetGenerationRef.current === generation) {
-            setArchivedUndoStack((current) => [
-              ...current.filter((entry) => entry.id !== itemToRestore.id),
-              itemToRestore,
-            ]);
+            st.markCardArchived(itemToRestore);
           }
         });
         return;
