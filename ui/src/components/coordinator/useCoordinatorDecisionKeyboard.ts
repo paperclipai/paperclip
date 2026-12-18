@@ -67,11 +67,10 @@ export function useCoordinatorDecisionKeyboard({
   navigate,
 }: UseCoordinatorDecisionKeyboardOptions) {
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
-  const [lastArchivedItem, setLastArchivedItem] = useState<AttentionItem | null>(null);
+  const [archivedUndoStack, setArchivedUndoStack] = useState<AttentionItem[]>([]);
   const selectedIndexRef = useRef(-1);
   const scrollSelectionRef = useRef(false);
   const focusSelectionRef = useRef(false);
-  const undoInFlightRef = useRef(false);
   const resetGenerationRef = useRef(0);
 
   const isMac = useMemo(() => isMacPlatform(), []);
@@ -81,18 +80,29 @@ export function useCoordinatorDecisionKeyboard({
     resetGenerationRef.current += 1;
     setSelectedCardId(null);
     selectedIndexRef.current = -1;
-    setLastArchivedItem(null);
-    undoInFlightRef.current = false;
+    setArchivedUndoStack([]);
   }, [resetKey]);
 
   const markCardArchived = useCallback((item: AttentionItem) => {
     if (!archivedView) {
-      setLastArchivedItem(item);
+      setArchivedUndoStack((current) => [
+        ...current.filter((entry) => entry.id !== item.id),
+        item,
+      ]);
     }
   }, [archivedView]);
 
   const markCardRestored = useCallback((item: AttentionItem) => {
-    setLastArchivedItem((current) => (current?.id === item.id ? null : current));
+    setArchivedUndoStack((current) => {
+      if (!current.some((entry) => entry.id === item.id)) return current;
+      return current.filter((entry) => entry.id !== item.id);
+    });
+  }, []);
+
+  const selectRestoredCard = useCallback((cardId: string) => {
+    scrollSelectionRef.current = true;
+    focusSelectionRef.current = true;
+    setSelectedCardId(cardId);
   }, []);
 
   useEffect(() => {
@@ -141,7 +151,7 @@ export function useCoordinatorDecisionKeyboard({
     keyboardItems,
     selectedCardId,
     archivedView,
-    lastArchivedItem,
+    archivedUndoStack,
     closingItemId,
     reviewPanelOpen,
     panelVisible,
@@ -156,7 +166,7 @@ export function useCoordinatorDecisionKeyboard({
   stateRef.current.keyboardItems = keyboardItems;
   stateRef.current.selectedCardId = selectedCardId;
   stateRef.current.archivedView = archivedView;
-  stateRef.current.lastArchivedItem = lastArchivedItem;
+  stateRef.current.archivedUndoStack = archivedUndoStack;
   stateRef.current.closingItemId = closingItemId;
   stateRef.current.reviewPanelOpen = reviewPanelOpen;
   stateRef.current.panelVisible = panelVisible;
@@ -184,23 +194,22 @@ export function useCoordinatorDecisionKeyboard({
         hasOpenDialog: hasBlockingShortcutDialog(document),
         hasOpenPopoverOrMenu: hasOpenShortcutPopoverOrMenu(document),
         hasSelection: st.selectedCardId !== null,
-        hasUndoableArchive: st.lastArchivedItem !== null,
+        hasUndoableArchive: st.archivedUndoStack.length > 0,
       });
       if (action === "ignore") return;
 
       if (action === "undo_archive") {
-        if (!st.lastArchivedItem || undoInFlightRef.current) return;
+        const itemToRestore = st.archivedUndoStack[st.archivedUndoStack.length - 1];
+        if (!itemToRestore) return;
         event.preventDefault();
-        const itemToRestore = st.lastArchivedItem;
         const generation = resetGenerationRef.current;
-        undoInFlightRef.current = true;
+        setArchivedUndoStack((current) => current.filter((entry) => entry.id !== itemToRestore.id));
         void st.restoreCard(itemToRestore).then((restored) => {
-          if (restored && resetGenerationRef.current === generation) {
-            setLastArchivedItem((current) => (current?.id === itemToRestore.id ? null : current));
-          }
-        }).finally(() => {
-          if (resetGenerationRef.current === generation) {
-            undoInFlightRef.current = false;
+          if (!restored && resetGenerationRef.current === generation) {
+            setArchivedUndoStack((current) => [
+              ...current.filter((entry) => entry.id !== itemToRestore.id),
+              itemToRestore,
+            ]);
           }
         });
         return;
@@ -344,5 +353,6 @@ export function useCoordinatorDecisionKeyboard({
     cmdHeld,
     markCardArchived,
     markCardRestored,
+    selectRestoredCard,
   };
 }

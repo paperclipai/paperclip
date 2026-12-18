@@ -313,20 +313,38 @@ export function useAttentionCloseActions(
   companyId: string | null | undefined,
   options: {
     userLabelMap?: ReadonlyMap<string, string> | null;
+    /** Called synchronously when a close starts, for optimistic hiding. */
+    onCloseStart?: (item: AttentionItem, mode: AttentionCloseMode) => void;
     /** Called after the server accepted a close, before the feed refetches. */
     onClosed?: (item: AttentionItem, mode: AttentionCloseMode) => void;
     /** Called when a close failed, so an optimistic hide can come back. */
     onCloseFailed?: (item: AttentionItem, mode: AttentionCloseMode) => void;
+    /** Called synchronously when a Restore (or Undo) starts, for optimistic unhiding. */
+    onRestoreStart?: (item: AttentionItem) => void;
     /** Called after a Restore (or an Undo) succeeded, before the feed refetches. */
     onRestored?: (item: AttentionItem) => void;
+    /** Called when a Restore (or Undo) failed, so an optimistic restore can roll back. */
+    onRestoreFailed?: (item: AttentionItem) => void;
   } = {},
 ) {
   const queryClient = useQueryClient();
   const toasts = useOptionalToastActions();
-  const { userLabelMap, onClosed, onCloseFailed, onRestored } = options;
+  const {
+    userLabelMap,
+    onCloseStart,
+    onClosed,
+    onCloseFailed,
+    onRestoreStart,
+    onRestored,
+    onRestoreFailed,
+  } = options;
   const [bulkPending, setBulkPending] = useState(false);
   const currentCompanyIdRef = useRef(companyId);
   currentCompanyIdRef.current = companyId;
+  const inFlightClosesRef = useRef<Map<string, Promise<boolean>>>(new Map());
+
+  const closeKeyFor = (targetCompanyId: string, item: AttentionItem) =>
+    `${targetCompanyId}:${item.sourceKind}:${item.subject.id}`;
 
   const invalidateCompany = useCallback((targetCompanyId: string | null | undefined) => {
     if (!targetCompanyId) return;
@@ -347,14 +365,29 @@ export function useAttentionCloseActions(
 
   /**
    * Restore deletes your dismissal, so an archived or snoozed card shows in its
-   * view again (PAP-749 plan §3). Resolves `false` when the server refused, so
-   * a page can bring back a card it hid optimistically.
+   * view again (PAP-749 plan §3). Fires `onRestoreStart` synchronously for
+   * optimistic UI, sequences behind any in-flight close for the same card so
+   * Undo never races an optimistic archive, and resolves `false` on error.
    */
   const restoreForCompany = useCallback(async (
     targetCompanyId: string | null | undefined,
     item: AttentionItem,
   ): Promise<boolean> => {
     if (!targetCompanyId) return false;
+    if (currentCompanyIdRef.current === targetCompanyId) {
+      onRestoreStart?.(item);
+    }
+    const pendingClose = inFlightClosesRef.current.get(closeKeyFor(targetCompanyId, item));
+    if (pendingClose) {
+      const closeSucceeded = await pendingClose;
+      if (!closeSucceeded) {
+        // The archive itself never landed on the server, so the card is already open.
+        if (currentCompanyIdRef.current === targetCompanyId) {
+          onRestored?.(item);
+        }
+        return true;
+      }
+    }
     let restored = true;
     try {
       await inboxDismissalsApi.restore(targetCompanyId, item.dismissalKey);
@@ -369,47 +402,98 @@ export function useAttentionCloseActions(
       });
     } catch (error) {
       restored = false;
+      if (currentCompanyIdRef.current === targetCompanyId) {
+        onRestoreFailed?.(item);
+      }
       toasts?.pushToast({ title: "Could not restore this card", body: errorBody(error), tone: "error" });
     }
     invalidateCompany(targetCompanyId);
     return restored;
-  }, [errorBody, invalidateCompany, onRestored, toasts]);
+  }, [errorBody, invalidateCompany, onRestoreFailed, onRestoreStart, onRestored, toasts]);
 
   const restore = useCallback((item: AttentionItem): Promise<boolean> => (
     restoreForCompany(companyId, item)
   ), [companyId, restoreForCompany]);
 
   const closeMutation = useMutation({
-    mutationFn: ({ companyId: targetCompanyId, item, mode, reason, until }: AttentionCloseRequest & { companyId: string }) =>
-      attentionApi.close(targetCompanyId, item.sourceKind, item.subject.id, {
+    mutationFn: ({
+      companyId: targetCompanyId,
+      item,
+      mode,
+      reason,
+      until,
+      pending,
+      resolvePending,
+    }: AttentionCloseRequest & {
+      companyId: string;
+      pending: Promise<boolean>;
+      resolvePending: (succeeded: boolean) => void;
+    }) => {
+      const key = closeKeyFor(targetCompanyId, item);
+      return attentionApi.close(targetCompanyId, item.sourceKind, item.subject.id, {
         mode,
         reason: reason?.trim() || undefined,
         until: until ?? undefined,
         // The version the person saw: the card returns only when it changes.
         fingerprint: mode === "withdraw" ? undefined : item.changeFingerprint || undefined,
-      }),
+      }).then(
+        (result) => {
+          if (inFlightClosesRef.current.get(key) === pending) {
+            inFlightClosesRef.current.delete(key);
+          }
+          resolvePending(true);
+          return result;
+        },
+        (error) => {
+          if (inFlightClosesRef.current.get(key) === pending) {
+            inFlightClosesRef.current.delete(key);
+          }
+          resolvePending(false);
+          throw error;
+        },
+      );
+    },
+    onMutate: ({ companyId: targetCompanyId, item, mode }) => {
+      if (currentCompanyIdRef.current === targetCompanyId) {
+        onCloseStart?.(item, mode);
+      }
+      if (mode === "archive") {
+        toasts?.pushToast({
+          id: `attention-close-${item.id}`,
+          dedupeKey: `attention-close-${item.dismissalKey}`,
+          title: CLOSE_TOAST_TITLE[mode],
+          body: item.subject.title ?? undefined,
+          tone: "info",
+          ttlMs: 8000,
+          action: { label: "Undo", onClick: () => void restoreForCompany(targetCompanyId, item) },
+        });
+      }
+    },
     onSuccess: (result, { companyId: targetCompanyId, item, mode }) => {
       if (currentCompanyIdRef.current === targetCompanyId) {
         onClosed?.(item, mode);
       }
-      toasts?.pushToast({
-        id: `attention-close-${item.id}`,
-        dedupeKey: `attention-close-${item.dismissalKey}`,
-        title: CLOSE_TOAST_TITLE[mode],
-        body: mode === "snooze" && result.until
-          ? `Back ${new Date(result.until).toLocaleString()}.`
-          : item.subject.title ?? undefined,
-        tone: mode === "withdraw" ? "success" : "info",
-        ...(mode === "withdraw"
-          ? {}
-          : { ttlMs: 8000, action: { label: "Undo", onClick: () => void restoreForCompany(targetCompanyId, item) } }),
-      });
+      if (mode !== "archive") {
+        toasts?.pushToast({
+          id: `attention-close-${item.id}`,
+          dedupeKey: `attention-close-${item.dismissalKey}`,
+          title: CLOSE_TOAST_TITLE[mode],
+          body: mode === "snooze" && result.until
+            ? `Back ${new Date(result.until).toLocaleString()}.`
+            : item.subject.title ?? undefined,
+          tone: mode === "withdraw" ? "success" : "info",
+          ...(mode === "withdraw"
+            ? {}
+            : { ttlMs: 8000, action: { label: "Undo", onClick: () => void restoreForCompany(targetCompanyId, item) } }),
+        });
+      }
     },
     onError: (error, { companyId: targetCompanyId, item, mode }) => {
       if (currentCompanyIdRef.current === targetCompanyId) {
         onCloseFailed?.(item, mode);
       }
       toasts?.pushToast({
+        id: `attention-close-${item.id}`,
         title: mode === "withdraw" ? "Could not withdraw this request" : "Could not hide this card",
         body: errorBody(error),
         tone: "error",
@@ -422,7 +506,13 @@ export function useAttentionCloseActions(
 
   const close = useCallback((request: AttentionCloseRequest) => {
     if (!companyId) return;
-    closeMutation.mutate({ ...request, companyId });
+    const key = closeKeyFor(companyId, request.item);
+    let resolvePending!: (succeeded: boolean) => void;
+    const pending = new Promise<boolean>((resolve) => {
+      resolvePending = resolve;
+    });
+    inFlightClosesRef.current.set(key, pending);
+    closeMutation.mutate({ ...request, companyId, pending, resolvePending });
   }, [closeMutation.mutate, companyId]);
 
   const transfer = useMutation({

@@ -23,6 +23,7 @@ const fixture = vi.hoisted(() => ({
   restoreCalls: [] as string[],
   closeHandler: null as null | ((sourceId: string) => Promise<{ until: null }>),
   restoreHandler: null as null | ((key: string) => Promise<object>),
+  primaryActionHandler: null as null | ((interactionId: string) => Promise<void>),
 }));
 
 vi.mock("@/api/inboxDismissals", () => ({
@@ -94,6 +95,7 @@ vi.mock("@/api/attention", () => ({
   },
 }));
 vi.mock("motion/react", () => ({
+  AnimatePresence: ({ children }: { children: ReactNode }) => children,
   LayoutGroup: ({ children }: { children: ReactNode }) => children,
   useReducedMotion: () => true,
   motion: {
@@ -109,10 +111,16 @@ vi.mock("@/components/AttentionInteractionResolver", () => ({
     interactionId,
     footerSlot,
     artifactRow,
+    onResolving,
+    onResolveFailed,
+    onResolved,
   }: {
     interactionId: string;
     footerSlot?: ReactNode;
     artifactRow?: ReactNode;
+    onResolving?: (optimistic?: { label?: string; outcome?: string }) => void;
+    onResolveFailed?: (error?: unknown) => void;
+    onResolved?: (resolved?: { status: string }) => void;
   }) => (
     <div>
       {artifactRow}
@@ -127,7 +135,16 @@ vi.mock("@/components/AttentionInteractionResolver", () => ({
             type="button"
             data-slot="button"
             data-variant="default"
-            onClick={() => fixture.primaryClicks.push(interactionId)}
+            onClick={() => {
+              fixture.primaryClicks.push(interactionId);
+              if (fixture.primaryActionHandler) {
+                onResolving?.({ label: "Approved", outcome: "accepted" });
+                void fixture.primaryActionHandler(interactionId).then(
+                  () => onResolved?.({ status: "accepted" }),
+                  (err) => onResolveFailed?.(err),
+                );
+              }
+            }}
           >
             Approve {interactionId}
           </button>
@@ -228,6 +245,7 @@ beforeEach(() => {
   fixture.restoreCalls = [];
   fixture.closeHandler = null;
   fixture.restoreHandler = null;
+  fixture.primaryActionHandler = null;
   currentPath = "/PAP/decisions";
   fixture.navigate.mockReset();
   fixture.openPanel.mockReset();
@@ -428,19 +446,20 @@ describe("CoordinatorNeedsYou keyboard shortcuts", () => {
     dispatchKey("j");
     expect(selectedCardId()).toBe("1");
 
-    // Start archive; while still in flight, pressing u must NOT call restore
+    // Start archive (hides immediately); pressing u while close is in flight
+    // optimistically brings the card back without racing the close request.
     dispatchKey("y");
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
     dispatchKey("u");
+    expect(container.querySelector('[data-attention-card="1"]')).not.toBeNull();
+    expect(selectedCardId()).toBe("1");
     await flush();
     expect(fixture.closeCalls).toHaveLength(1);
     expect(fixture.restoreCalls).toEqual([]);
 
-    // Once archive succeeds, u becomes available; a failed restore preserves undo for retry
+    // Once archive settles, the queued restore runs; a failed restore preserves undo for retry.
     resolveClose();
     await flush();
-    await flush();
-
-    dispatchKey("u");
     await flush();
     expect(fixture.restoreCalls).toEqual(["key:1"]);
 
@@ -571,5 +590,109 @@ describe("CoordinatorNeedsYou keyboard shortcuts", () => {
     expect(text).toContain("Expand or collapse decision");
     expect(text).not.toContain("Undo last archive");
     expect(text).not.toContain("Open card actions menu");
+  });
+
+  it("optimistically hides cards and advances selection immediately on y before the roundtrip finishes, and rolls back on failure", async () => {
+    let resolveFirst!: () => void;
+    let rejectSecond!: (error: Error) => void;
+    fixture.closeHandler = (sourceId: string) =>
+      new Promise<{ until: null }>((resolve, reject) => {
+        if (sourceId === "1") {
+          resolveFirst = () => {
+            fixture.items = fixture.items.filter((item) => item.id !== sourceId);
+            resolve({ until: null });
+          };
+        } else {
+          rejectSecond = reject;
+        }
+      });
+
+    await renderPage();
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("1");
+
+    // Press y on card 1 — must hide immediately and advance to card 2 BEFORE close resolves.
+    dispatchKey("y");
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
+    expect(selectedCardId()).toBe("2");
+
+    // Rapid-fire second y on card 2 while card 1's request is still in flight.
+    dispatchKey("y");
+    expect(container.querySelector('[data-attention-card="2"]')).toBeNull();
+    expect(selectedCardId()).toBe("3");
+    await flush();
+    expect(fixture.closeCalls).toEqual([
+      { sourceKind: "issue_thread_interaction", sourceId: "1", mode: "archive" },
+      { sourceKind: "issue_thread_interaction", sourceId: "2", mode: "archive" },
+    ]);
+
+    // Card 2 fails on server -> rolls back into view; card 1 succeeds -> stays hidden.
+    await act(async () => {
+      resolveFirst();
+      rejectSecond(new Error("server unavailable"));
+    });
+    await flush();
+    await flush();
+
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
+    expect(container.querySelector('[data-attention-card="2"]')).not.toBeNull();
+  });
+
+  it("optimistically restores an archived card immediately on u even after refetch removed it, before restore resolves", async () => {
+    let resolveRestore!: () => void;
+    fixture.restoreHandler = () =>
+      new Promise<object>((resolve) => {
+        resolveRestore = () => {
+          fixture.items = [makeCard("1", 1, { withArtifact: true }), ...fixture.items];
+          resolve({});
+        };
+      });
+
+    await renderPage();
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("1");
+
+    // Archive card 1 and let close + feed refetch remove it from server items.
+    dispatchKey("y");
+    await flush();
+    await flush();
+    expect(container.querySelector('[data-attention-card="1"]')).toBeNull();
+    expect(selectedCardId()).toBe("2");
+
+    // Press u — card 1 must reappear immediately and become selected BEFORE restore resolves.
+    dispatchKey("u");
+    expect(container.querySelector('[data-attention-card="1"]')).not.toBeNull();
+    expect(selectedCardId()).toBe("1");
+    expect(fixture.restoreCalls).toEqual(["key:1"]);
+
+    await act(async () => {
+      resolveRestore();
+    });
+    await flush();
+    expect(container.querySelector('[data-attention-card="1"]')).not.toBeNull();
+  });
+
+  it("optimistically advances selection on Cmd+Enter primary action before mutation settles, and rolls back on failure", async () => {
+    let rejectPrimary!: (error: Error) => void;
+    fixture.primaryActionHandler = () =>
+      new Promise<void>((_resolve, reject) => {
+        rejectPrimary = reject;
+      });
+
+    await renderPage();
+    dispatchKey("j");
+    expect(selectedCardId()).toBe("1");
+
+    // Cmd+Enter immediately starts optimistic resolve and advances selection to card 2.
+    dispatchKey("Enter", { metaKey: true });
+    expect(fixture.primaryClicks).toEqual(["1"]);
+    expect(selectedCardId()).toBe("2");
+
+    // When the mutation rejects, card 1 rolls back into the list.
+    await act(async () => {
+      rejectPrimary(new Error("conflict"));
+    });
+    await flush();
+    expect(container.querySelector('[data-attention-card="1"]')).not.toBeNull();
   });
 });

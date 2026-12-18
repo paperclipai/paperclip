@@ -76,6 +76,7 @@ vi.mock("@/api/attention", () => ({
   },
 }));
 vi.mock("motion/react", () => ({
+  AnimatePresence: ({ children }: { children: ReactNode }) => children,
   LayoutGroup: ({ children }: { children: ReactNode }) => children,
   useReducedMotion: () => true,
   motion: {
