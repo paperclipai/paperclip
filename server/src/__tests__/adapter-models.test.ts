@@ -302,7 +302,7 @@ describe("adapter model listing", () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     writeManagedCodexCache(codexEnvRoot, ["gpt-cli-only"]);
 
-    const models = await listAdapterModels("codex_local");
+    const models = await listAdapterModels("codex_local", { companyId: "company-1" });
 
     expect(models.map((model) => model.id)).toEqual([
       "gpt-cli-only",
@@ -313,11 +313,20 @@ describe("adapter model listing", () => {
 
   it("re-reads the Codex CLI catalog when refreshing", async () => {
     writeManagedCodexCache(codexEnvRoot, ["gpt-cli-first"]);
-    expect((await listAdapterModels("codex_local")).map((model) => model.id)).toContain("gpt-cli-first");
+    const options = { companyId: "company-1" };
+    expect((await listAdapterModels("codex_local", options)).map((model) => model.id)).toContain("gpt-cli-first");
 
     writeManagedCodexCache(codexEnvRoot, ["gpt-cli-second"]);
-    expect((await listAdapterModels("codex_local")).map((model) => model.id)).not.toContain("gpt-cli-second");
-    expect((await refreshAdapterModels("codex_local")).map((model) => model.id)).toContain("gpt-cli-second");
+    expect((await listAdapterModels("codex_local", options)).map((model) => model.id)).not.toContain("gpt-cli-second");
+    expect((await refreshAdapterModels("codex_local", options)).map((model) => model.id)).toContain("gpt-cli-second");
+  });
+
+  it("does not show another company's Codex CLI catalog", async () => {
+    writeManagedCodexCache(codexEnvRoot, ["gpt-company-one"]);
+
+    expect((await listAdapterModels("codex_local", { companyId: "company-2" })).map((model) => model.id))
+      .not.toContain("gpt-company-one");
+    expect((await listAdapterModels("codex_local")).map((model) => model.id)).not.toContain("gpt-company-one");
   });
 
   it("uses a custom Codex adapter's model and refresh hooks", async () => {

@@ -1284,7 +1284,10 @@ export function canRefreshAdapterModels(type: string): boolean {
   return Boolean(adapter?.refreshModels || adapter?.listModels);
 }
 
-export async function listAdapterModels(type: string): Promise<{ id: string; label: string }[]> {
+export async function listAdapterModels(
+  type: string,
+  options?: { companyId?: string | null },
+): Promise<{ id: string; label: string }[]> {
   const declaredModels = declaredModelsForAdapter(type);
   if (declaredModels) return declaredModels;
   const adapter = findActiveServerAdapter(type);
@@ -1293,7 +1296,7 @@ export async function listAdapterModels(type: string): Promise<{ id: string; lab
   // embedding models that Codex cannot run. Use its curated list and the
   // Codex CLI's own catalog; declared models above and custom adapter
   // discovery remain authoritative.
-  if (adapter === codexLocalAdapter) return listCodexCliModels();
+  if (adapter === codexLocalAdapter) return listCodexCliModels({ companyId: options?.companyId });
   if (adapter.listModels) {
     const discovered = await adapter.listModels();
     if (discovered.length > 0) return discovered;
@@ -1301,10 +1304,15 @@ export async function listAdapterModels(type: string): Promise<{ id: string; lab
   return adapter.models ?? [];
 }
 
-export async function refreshAdapterModels(type: string): Promise<{ id: string; label: string }[]> {
+export async function refreshAdapterModels(
+  type: string,
+  options?: { companyId?: string | null },
+): Promise<{ id: string; label: string }[]> {
   const declaredModels = declaredModelsForAdapter(type);
   if (declaredModels) return declaredModels;
-  if (findActiveServerAdapter(type) === codexLocalAdapter) return listCodexCliModels({ forceRefresh: true });
+  if (findActiveServerAdapter(type) === codexLocalAdapter) {
+    return listCodexCliModels({ forceRefresh: true, companyId: options?.companyId });
+  }
   const adapter = findActiveServerAdapter(type);
   if (!adapter) return [];
   if (adapter.refreshModels) {
