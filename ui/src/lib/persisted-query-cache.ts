@@ -413,9 +413,6 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     }) : [];
   };
   type SavedQuery = DehydratedState["queries"][number];
-  // Saved reads are settled data with no promise, so hydrate() does not read
-  // dehydratedAt. Use dataUpdatedAt to keep it stable: dehydrate() stamps the
-  // wall clock, which would make unchanged records look changed on every write.
   const projectQuery = (query: SavedQuery, userId: string): SavedQuery => {
     let data = queryDisplayData(query.queryKey, query.state.data, deniedIssues);
     if (hashKey(query.queryKey) === hashKey(queryKeys.auth.session)) {
