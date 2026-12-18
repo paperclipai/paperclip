@@ -237,6 +237,24 @@ describe("workspace provider call failures", () => {
     ]) expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: failure }))).toBeNull();
   });
 
+  it("retries a retryable provider error with null or generic retryable reason as incomplete storage", async () => {
+    const unclassifiedProvider = workspaceProviderCallFailure(
+      new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "private provider failure" }),
+    );
+    expect(unclassifiedProvider.summary()).toEqual({ kind: "provider", reason: null, retryable: true });
+    expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: unclassifiedProvider }))).toBe("workspace_storage_incomplete");
+
+    for (const reason of ["context_changed", "deadline_exceeded"] as const) {
+      const failure = workspaceProviderCallFailure(await providerRejection(new PluginWorkspaceOperationError(reason, "private detail")));
+      expect(failure.summary()).toEqual({ kind: "provider", reason, retryable: true });
+      expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: failure }))).toBe("workspace_storage_incomplete");
+    }
+
+    const nonRetryable = workspaceProviderCallFailure(await providerRejection(new PluginWorkspaceOperationError("credential_unavailable", "private detail")));
+    expect(nonRetryable.summary()).toEqual({ kind: "provider", reason: "credential_unavailable", retryable: false });
+    expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: nonRetryable }))).toBeNull();
+  });
+
   it("waits for an updating runtime in its own setup lane and names it when that wait ends", async () => {
     const failure = workspaceProviderCallFailure(await providerRejection(
       new PluginWorkspaceOperationError("runtime_updating", "private fence holder text")));
