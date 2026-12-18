@@ -56,7 +56,6 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
       return kubernetes.id;
     }
     if (environmentId) return environmentId;
-    if (adapterNeedsNoManagedSandbox(adapterType)) return null;
     const settings = await instanceSettings.get();
     if (settings.defaultEnvironmentId) return settings.defaultEnvironmentId;
     if (await managedSandboxFloorActiveForAdapter(instanceSettings, { needsNoManagedSandbox: adapterNeedsNoManagedSandbox(adapterType), startsNoHostProcess: adapterStartsNoHostProcess(adapterType) })) {

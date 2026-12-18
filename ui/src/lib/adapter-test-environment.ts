@@ -50,15 +50,7 @@ export class ManagedSandboxUnavailableForTestError extends Error {
  * hidden local row, or a stale reference, so the function redirects it to the
  * managed sandbox too. Omit the list to skip this visibility check.
  */
-const OUTBOUND_NO_SANDBOX_ADAPTERS = new Set([
-  "http",
-  "openclaw_gateway",
-  "hermes_gateway",
-  "headless",
-]);
-
 export function resolveAdapterTestEnvironmentId(input: {
-  adapterType?: string | null;
   agentDefaultEnvironmentId: string | null | undefined;
   instanceDefaultEnvironmentId: string | null | undefined;
   localDefaultEnvironmentId: string | null | undefined;
@@ -66,9 +58,6 @@ export function resolveAdapterTestEnvironmentId(input: {
   managedSandboxEnvironmentId?: string | null | undefined;
   visibleEnvironmentIds?: readonly string[] | null | undefined;
 }): string | null {
-  if (input.adapterType && OUTBOUND_NO_SANDBOX_ADAPTERS.has(input.adapterType)) {
-    return null;
-  }
   const resolved =
     input.agentDefaultEnvironmentId ||
     input.instanceDefaultEnvironmentId ||

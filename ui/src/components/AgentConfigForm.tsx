@@ -1489,7 +1489,6 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       // resolver throws when no managed sandbox is available, which the mutation
       // surfaces as a fail-closed error rather than a local host probe.
       const environmentId = isCursorCloudRunner ? null : resolveAdapterTestEnvironmentId({
-        adapterType,
         agentDefaultEnvironmentId: rawCurrentDefaultEnvironmentId || null,
         instanceDefaultEnvironmentId: settings?.defaultEnvironmentId ?? null,
         localDefaultEnvironmentId: resolveLocalDefaultEnvironmentId(environmentList),

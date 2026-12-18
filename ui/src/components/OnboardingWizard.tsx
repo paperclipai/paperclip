@@ -1856,7 +1856,6 @@ function OnboardingWizardInner({
         // resolver throws when no managed sandbox is available, which the outer
         // catch surfaces as a fail-closed error rather than a local host probe.
         const environmentId = resolveAdapterTestEnvironmentId({
-          adapterType,
           agentDefaultEnvironmentId: savedAgent?.companyId === createdCompanyId ? savedAgent.defaultEnvironmentId : null,
           instanceDefaultEnvironmentId: settings?.defaultEnvironmentId ?? null,
           localDefaultEnvironmentId: resolveLocalDefaultEnvironmentId(environmentList),
