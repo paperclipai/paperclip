@@ -161,10 +161,10 @@ describe("claude_local failure classification precedence", () => {
     const result = await execute(buildContext() as never);
 
     expect(result).toMatchObject({
-      exitCode: stop.exitCode,
-      signal: stop.signal,
+      exitCode: 0,
+      signal: null,
       errorCode: null,
-      resultJson: { unmanagedBackgroundTask: terminalResultCleanup },
+      resultJson: { unmanagedBackgroundTask: terminalResultCleanup, terminalResultCleanupWarning: expect.any(String) },
     });
     expect(result.resultJson).not.toHaveProperty("stopReason", cleanup.stopReason);
   });
