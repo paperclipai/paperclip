@@ -3,6 +3,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
+  chatActions,
   chatConversations,
   chatDeliveries,
   chatEndpoints,
@@ -88,6 +89,7 @@ describeEmbeddedPostgres(
     let targetIssueId!: string;
     let targetConversationId!: string;
     let targetPublicationId!: string;
+    let targetDeliveryId!: string;
 
     beforeAll(async () => {
       temporary = await startEmbeddedPostgresTestDatabase("chat-pubs-perf-");
@@ -290,6 +292,35 @@ describeEmbeddedPostgres(
         JOIN convs c ON c.idx = ((g - 1) % 50) + 1
       `);
 
+      const [sampleDelivery] = await db.$client.unsafe(
+        `SELECT id FROM chat_deliveries WHERE company_id = $1 AND conversation_id = $2 LIMIT 1`,
+        [companyId, targetConversationId],
+      );
+      targetDeliveryId = String(sampleDelivery!.id);
+
+      // Seed 2,000 processed inbound_wakeup chat_actions so openGlobalDeliveryIds()
+      // is tested against realistic wakeup history.
+      await db.$client.unsafe(`
+        INSERT INTO chat_actions (
+          id, company_id, endpoint_id, delivery_id, conversation_id,
+          kind, provider_action_id, payload, status, created_at, updated_at
+        )
+        SELECT
+          gen_random_uuid(),
+          d.company_id,
+          d.endpoint_id,
+          d.id,
+          d.conversation_id,
+          'inbound_wakeup',
+          'wake-history:' || d.id::text,
+          '{}'::jsonb,
+          'processed',
+          d.created_at,
+          d.updated_at
+        FROM chat_deliveries d
+        WHERE d.company_id = '${companyId}'::uuid
+      `);
+
       await db.$client.unsafe(
         `ANALYZE chat_publications, chat_message_links, chat_conversations, chat_deliveries, chat_actions, chat_teams_file_transfers`,
       );
@@ -454,7 +485,7 @@ describeEmbeddedPostgres(
       }
     });
 
-    it("openGlobalDeliveryIds avoids scanning processed chat_deliveries when idle", async () => {
+    it("openGlobalDeliveryIds avoids scanning processed chat_deliveries and chat_actions when idle, and returns pending wakeups", async () => {
       const deliveryQuery = db
         .select({ id: chatDeliveries.id })
         .from(chatDeliveries)
@@ -469,7 +500,40 @@ describeEmbeddedPostgres(
       expect(
         plan.scans.some((s) => s.includes("chat_deliveries:Seq Scan")),
       ).toBe(false);
+      expect(
+        plan.scans.some((s) => s.includes("chat_actions:Seq Scan")),
+      ).toBe(false);
+      expect(
+        plan.scans.some((s) =>
+          s.includes("chat_actions_inbound_wakeup_work_idx"),
+        ),
+      ).toBe(true);
       expect(plan.rowsExamined).toBeLessThanOrEqual(5);
+
+      const pendingActionId = randomUUID();
+      await db.insert(chatActions).values({
+        id: pendingActionId,
+        companyId,
+        endpointId,
+        deliveryId: targetDeliveryId,
+        conversationId: targetConversationId,
+        kind: "inbound_wakeup",
+        providerActionId: `wake-pending:${pendingActionId}`,
+        payload: {},
+        status: "issued",
+      });
+      try {
+        const matched = await db
+          .select({ id: chatDeliveries.id })
+          .from(chatDeliveries)
+          .where(inArray(chatDeliveries.id, openGlobalDeliveryIds()))
+          .limit(25);
+        expect(matched.map((r) => r.id)).toContain(targetDeliveryId);
+      } finally {
+        await db
+          .delete(chatActions)
+          .where(eq(chatActions.id, pendingActionId));
+      }
     });
 
     it("chatConversationColumnsWithoutGuidance omits the wide communication_guidance column", async () => {

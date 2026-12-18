@@ -1,5 +1,5 @@
 {
-  "id": "02a13657-8023-4be2-9aca-78833efb5333",
+  "id": "88c4b76b-c3ac-4a8d-85e6-18844701639b",
   "prevId": "3cc6c550-a67d-4cca-919c-01c78318e939",
   "version": "7",
   "dialect": "postgresql",
@@ -11539,6 +11539,34 @@
           "isUnique": false,
           "where": "\"chat_actions\".\"kind\" = 'interaction_wakeup' AND \"chat_actions\".\"status\" IN ('issued', 'processing')",
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_actions_inbound_wakeup_work_idx": {
+          "name": "chat_actions_inbound_wakeup_work_idx",
+          "columns": [
+            {
+              "expression": "delivery_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "endpoint_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_actions\".\"kind\" = 'inbound_wakeup' AND \"chat_actions\".\"delivery_id\" IS NOT NULL AND \"chat_actions\".\"status\" IN ('issued', 'processing')",
+          "concurrently": true,
           "method": "btree",
           "with": {}
         },

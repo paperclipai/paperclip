@@ -720,6 +720,12 @@ export const chatActions = pgTable(
     index("chat_actions_continuation_work_idx")
       .on(table.companyId, table.id)
       .where(sql`${table.kind} = 'interaction_wakeup' AND ${table.status} IN ('issued', 'processing')`),
+    index("chat_actions_inbound_wakeup_work_idx")
+      .on(table.deliveryId, table.companyId, table.endpointId)
+      .where(
+        sql`${table.kind} = 'inbound_wakeup' AND ${table.deliveryId} IS NOT NULL AND ${table.status} IN ('issued', 'processing')`,
+      )
+      .concurrently(),
     index("chat_actions_confirmation_recovery_idx")
       .on(table.companyId, table.id)
       .where(sql`${table.kind} = 'confirmation_response' AND ${table.status} = 'processing'`),
