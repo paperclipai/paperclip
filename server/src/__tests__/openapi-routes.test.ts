@@ -487,6 +487,15 @@ describe("openapi routes", () => {
     const sourceId = close.parameters.find((parameter: { name: string }) => parameter.name === "sourceId");
     expect(sourceId.schema).toMatchObject({ type: "string" });
     expect(sourceId.schema.format).toBeUndefined();
+    expect(sourceId.schema.pattern).toEqual(expect.any(String));
+    const pattern = new RegExp(sourceId.schema.pattern);
+    const commentId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    for (const value of [commentId, `${commentId}:user-123`, `${commentId}:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`]) {
+      expect(pattern.test(value), value).toBe(true);
+    }
+    for (const value of ["", "not-a-uuid", `${commentId}:`, `:user-123`, "aaaaaaaa-aaaa-4aaa-0aaa-aaaaaaaaaaaa"]) {
+      expect(pattern.test(value), JSON.stringify(value)).toBe(false);
+    }
     expect(close.description).toContain("<commentId>:<recipientUserId>");
   });
 
