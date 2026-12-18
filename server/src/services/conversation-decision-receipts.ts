@@ -7,7 +7,7 @@ import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { attentionService } from "./attention.js";
 import { PENDING_INTERACTION_STATUSES } from "./attention-source-lanes.js";
-import { decisionHistoryService, pageDecisionHistory } from "./decision-history.js";
+import { decisionHistoryService } from "./decision-history.js";
 import { badRequest, notFound } from "../errors.js";
 import { z } from "zod";
 
@@ -313,13 +313,14 @@ export function conversationDecisionReceiptsService(db: Db) {
       actor: AuthorizationActor;
       userId: string;
       conversation?: AuthorizedConversation;
+      precomputedReadCondition?: SQL<boolean>;
     } & Pick<DecisionHistoryQuery, "cursor" | "limit">): Promise<DecisionHistoryPage> {
       const preauthorized = matchedConversation(companyId, conversationId, options.userId, options.conversation);
       const boundaryPromise = preauthorized?.conversationBoundaryCommentId
         ? loadBoundaryComment(companyId, conversationId, preauthorized.conversationBoundaryCommentId)
         : null;
       boundaryPromise?.catch(() => {});
-      const readable = await issueReadSqlCondition(db, options.actor);
+      const readable = options.precomputedReadCondition ?? await issueReadSqlCondition(db, options.actor);
       const conversation = preauthorized ?? await source(companyId, conversationId, { ...options, readable });
       const canHaveDirectHistory =
         Boolean(conversation.conversationBoundaryCommentId) || conversation.conversationSessionGeneration === 0;
@@ -338,25 +339,21 @@ export function conversationDecisionReceiptsService(db: Db) {
       const directSince = boundary?.createdAt
         ?? (conversation.conversationSessionGeneration === 0 ? conversation.createdAt : null);
       const effectiveDirectIds = directSince ? directIds : [];
-      const emptyPage: DecisionHistoryPage = { items: [], nextCursor: null };
       if (handoffIds.length === 0 && effectiveDirectIds.length === 0) {
-        return emptyPage;
+        return { items: [], nextCursor: null };
       }
       // Only IDs cross this boundary; the history owner applies task privacy and
       // decision audience checks before selecting a title, answer or artifact.
-      const history = decisionHistoryService(db);
-      const [handoffs, direct] = await Promise.all([
-        handoffIds.length > 0
-          ? history.list(companyId, { ...options, issueIds: handoffIds, sort: "newest" })
-          : Promise.resolve(emptyPage),
-        effectiveDirectIds.length > 0
-          ? history.list(companyId, { ...options, issueIds: effectiveDirectIds, since: directSince!.toISOString(), sort: "newest" })
-          : Promise.resolve(emptyPage),
-      ]);
-      const page = pageDecisionHistory([...handoffs.items, ...direct.items], Math.max(1, Math.min(options.limit ?? 40, 100)), "newest");
-      // Both sources use the same stable cursor ordering. If only one fills the
-      // page, retain its overflow cursor instead of losing the next page.
-      return { ...page, nextCursor: page.nextCursor ?? handoffs.nextCursor ?? direct.nextCursor };
+      const issueScopes = [
+        ...(handoffIds.length > 0 ? [{ issueIds: handoffIds }] : []),
+        ...(effectiveDirectIds.length > 0 ? [{ issueIds: effectiveDirectIds, since: directSince!.toISOString() }] : []),
+      ];
+      return decisionHistoryService(db).list(companyId, {
+        ...options,
+        issueScopes,
+        precomputedReadCondition: readable,
+        sort: "newest",
+      });
     },
   };
 }
