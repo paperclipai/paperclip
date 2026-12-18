@@ -60,7 +60,7 @@ export function TaskDocumentPanel({
   const location = useLocation();
   const [annotationPanelOpen, setAnnotationPanelOpen] = useState(false);
   const query = useQuery<PanelDocument | null>({
-    queryKey: [...queryKeys.issues.documents(issueId), documentKey, ...(revisionId ? ["revision", revisionId] : []), ...(documentIssueId && companyId ? ["company", companyId] : [])],
+    queryKey: [...queryKeys.issues.documents(issueId), "panel", documentKey, ...(revisionId ? ["revision", revisionId] : []), ...(documentIssueId && companyId ? ["company", companyId] : [])],
     queryFn: async () => {
       try {
         const current = await issuesApi.getDocument(issueId, documentKey);

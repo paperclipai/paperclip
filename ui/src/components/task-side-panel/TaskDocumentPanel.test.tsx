@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ExactDocumentRevision, IssueDocument } from "@paperclipai/shared";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { queryKeys } from "@/lib/queryKeys";
 import { TaskDocumentPanel } from "./TaskDocumentPanel";
 
 const getDocument = vi.hoisted(() => vi.fn());
@@ -96,4 +97,15 @@ it("shows the current document with annotations when no revision is pinned", asy
   expect(historical()).toBe("false");
   expect(container.querySelector("[data-testid=annotations-chip]")).not.toBeNull();
   expect(container.textContent).toContain("Current body");
+});
+
+it("leaves the shared plan document cache untouched when the plan cache is already populated", async () => {
+  const planKey = [...queryKeys.issues.documents("task"), "plan"];
+  const cachedPlan = { ...current, body: "Cached plan body" } as IssueDocument;
+  client.setQueryData(planKey, cachedPlan);
+  await render();
+  expect(container.textContent).toContain("Current body");
+  expect(container.textContent).not.toContain("Document no longer available");
+  expect(client.getQueryData(planKey)).toBe(cachedPlan);
+  expect(client.getQueryCache().findAll({ queryKey: queryKeys.issues.documents("task") })).toHaveLength(2);
 });
