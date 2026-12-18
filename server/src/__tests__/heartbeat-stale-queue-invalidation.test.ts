@@ -2102,6 +2102,35 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     expect(issue?.status).toBe("in_progress");
   });
 
+  it("carries a payload-only interaction mutation into a non-question continuation wake context", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const issueId = randomUUID();
+    const interactionId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Waiting for plan approval",
+      status: "in_review", priority: "medium", assigneeAgentId: agentId });
+    await db.insert(issueThreadInteractions).values({
+      id: interactionId, companyId, issueId, kind: "request_confirmation", status: "accepted",
+      continuationPolicy: "wake_assignee", payload: { version: 1, prompt: "Approve the plan?" },
+      result: { version: 1, outcome: "accepted" }, createdByAgentId: agentId, resolvedAt: new Date(),
+    });
+    const run = await heartbeat.wakeup(agentId, {
+      source: "automation", triggerDetail: "system", reason: "issue_commented",
+      payload: { issueId, interactionId, interactionKind: "request_confirmation",
+        interactionStatus: "accepted", mutation: "interaction" },
+      idempotencyKey: `interaction:${interactionId}:accepted`,
+      requestedByActorType: "user", requestedByActorId: "responsible-user",
+      contextSnapshot: { issueId, taskId: issueId, interactionId, interactionKind: "request_confirmation",
+        interactionStatus: "accepted", wakeReason: "issue_commented", source: "issue.interaction.accepted" },
+    });
+    expect(run?.contextSnapshot).toMatchObject({
+      mutation: "interaction",
+      interactionId,
+      interactionKind: "request_confirmation",
+      interactionStatus: "accepted",
+      wakeReason: "issue_commented",
+    });
+  });
+
   async function seedAnsweredQuestion(input: {
     companyId: string;
     issueId: string;
