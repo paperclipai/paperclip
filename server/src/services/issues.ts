@@ -4,6 +4,7 @@ import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHos
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
 import { issueDisplayStatusSql } from "./issue-display-status.js";
+import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
@@ -4408,6 +4409,8 @@ export type PreloadedBlockerAttentionFacts = {
     issueId: string;
     status: string;
     continuationPolicy?: string;
+    /** Result of `activeIssueInteractionCondition()`; historical or deferred rows are `false`. */
+    active?: boolean;
   }[];
   pendingOrRevisionApprovals?: readonly {
     companyId: string;
@@ -5678,6 +5681,7 @@ async function readIssueBlockerAttentionBatch(
               (row) =>
                 row.companyId === companyId &&
                 row.status === "pending" &&
+                row.active !== false &&
                 explicitWaitCandidateIdSet.has(row.issueId),
             )
             .map((row) => ({
@@ -5702,6 +5706,7 @@ async function readIssueBlockerAttentionBatch(
                   and(
                     eq(issueThreadInteractions.companyId, companyId),
                     sql`${issueThreadInteractions.status} = 'pending'`,
+                    activeIssueInteractionCondition(),
                     inArray(issueThreadInteractions.issueId, chunk),
                   ),
                 )),

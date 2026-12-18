@@ -115,6 +115,7 @@ export type InteractionFact = {
   effectiveResolverPolicy: string;
   resolverPolicyProvenance: string;
   createdAt: Date;
+  active?: boolean;
 };
 
 export type ActiveChatEndpointFact = {

@@ -245,6 +245,7 @@ export async function loadInteractionLane(
     effectiveResolverPolicy: row.effectiveResolverPolicy,
     resolverPolicyProvenance: row.resolverPolicyProvenance,
     createdAt: row.createdAt,
+    active: row.active,
   }));
   return { feedInteractionRows, pendingInteractionFacts };
 }
