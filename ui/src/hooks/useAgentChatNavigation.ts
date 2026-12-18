@@ -30,7 +30,7 @@ export function useAgentChatNavigation() {
   });
   const chats = useQuery({
     queryKey: queryKeys.agentChats.list(companyId, userId),
-    queryFn: () => agentChatsApi.list(companyId!),
+    queryFn: ({ signal }) => agentChatsApi.list(companyId!, { signal }),
     enabled: enabled && !!companyId && sessionCurrent,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
