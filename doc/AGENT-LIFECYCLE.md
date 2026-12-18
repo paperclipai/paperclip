@@ -333,6 +333,9 @@ periodic agent heartbeats to be enabled.
 
 A cancelled run record does not prove that execution stopped.
 The host also checks process ownership, controller leases, and environment cleanup.
+The dispatch gate can cancel a claimed run before the adapter starts.
+The gate then records that no provider work started.
+After the run's executor settles, the host accepts this record as proof that the run stopped.
 Required plugin cleanup cannot start while these checks are incomplete.
 
 The worker starts after a committed command.

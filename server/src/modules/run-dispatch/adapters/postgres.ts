@@ -1231,6 +1231,9 @@ export function createPostgresRunDispatchAdapter(
             ...(providerDispatchNotStarted && decision.errorCode === "issue_waiting_for_response"
               ? { preDispatchResponseWait: { version: 1, providerWorkStarted: false } }
               : {}),
+            ...(providerDispatchNotStarted
+              ? { dispatchGateCancellation: { version: 1, providerWorkStarted: false } }
+              : {}),
             ...(decision.errorCode === "execution_reconciliation_required"
               ? { executionWait: decision.details }
               : {}),
