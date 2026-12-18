@@ -482,4 +482,36 @@ describeEmbeddedPostgres("companySearchService broad-term performance and parity
     const attachmentPlan = await explainGenericPlanTree(planDb, countAttachmentQuery!);
     expect(findCorrelatedSubplans(attachmentPlan, new Set(["issue_work_products"]))).toEqual([]);
   }, 60_000);
+
+  it("does not double-count label facets when a filtered search triggers both literal and fuzzy matches on the same task", async () => {
+    const labelX = randomUUID();
+    const labelY = randomUUID();
+    await db.insert(labels).values([
+      { id: labelX, companyId, name: "overlap-x", color: "#111111" },
+      { id: labelY, companyId, name: "overlap-y", color: "#222222" },
+    ]);
+    const overlapIssueId = randomUUID();
+    await db.insert(issues).values({
+      id: overlapIssueId,
+      companyId,
+      identifier: "BRDS-9099",
+      title: "quasarflx overlap task",
+      description: "Exact quasarflux token in description",
+      status: "todo",
+      priority: "medium",
+    });
+    await db.insert(issueLabels).values({
+      companyId,
+      issueId: overlapIssueId,
+      labelId: labelX,
+    });
+
+    const svc = companySearchService(db);
+    const resp = await svc.search(
+      companyId,
+      companySearchQuerySchema.parse({ q: "quasarflux", scope: "all", labelId: labelY, limit: 20 }),
+    );
+    expect(resp.filterOptionCounts.labelId[labelX]).toBe(1);
+    expect(resp.filterOptionCounts.labelId[labelY]).toBeUndefined();
+  }, 60_000);
 });

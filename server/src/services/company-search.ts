@@ -592,7 +592,7 @@ export function companySearchService(db: Db) {
         }
 
         branches.push(sql`
-          SELECT 'facet:labelId' AS kind, matched_labels.label_id::text AS value, count(*)::int AS count ${countTail}
+          SELECT 'facet:labelId' AS kind, matched_labels.label_id::text AS value, ${issueFilters.length === 0 ? sql`count(*)::int` : sql`count(DISTINCT m.id)::int`} AS count ${countTail}
           FROM matched m
           INNER JOIN issue_labels matched_labels
             ON matched_labels.issue_id = m.id
