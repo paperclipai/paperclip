@@ -888,4 +888,35 @@ describe("agent avatar multi-size downscale, dedup, and sleep-safe pool lifecycl
     expect(await sharp(liveResult.bytes).metadata()).toMatchObject({ width: 48, height: 48, format: "png" });
     await prewarmPromise;
   }, 20_000);
+
+  it("holds low-priority jobs while any high-priority render is active and resumes them once activeHigh reaches zero", async () => {
+    const pool = createAgentAvatarPool({
+      concurrency: 2,
+      maxQueue: 4,
+      idleTimeoutMs: 5_000,
+      prewarmOnCreate: false,
+    });
+    cleanups.push(() => pool.close());
+
+    const high1 = pool.render(
+      makeRequest({ appearance: appearanceForPalette("coral-current"), size: 24, scale: 2 }),
+    );
+    expect(pool.workerCount).toBe(1);
+
+    const low1 = pool.render(
+      makeRequest({ appearance: appearanceForPalette(AGENT_PALETTE_IDS[0]), size: 24, scale: 2 }),
+      { priority: "low" },
+    );
+    expect(pool.workerCount).toBe(1);
+
+    const high2 = pool.render(
+      makeRequest({ appearance: appearanceForPalette(AGENT_PALETTE_IDS[1]), size: 24, scale: 2 }),
+    );
+    expect(pool.workerCount).toBe(2);
+
+    const [r1, r2, r3] = await Promise.all([high1, high2, low1]);
+    expect(r1.length).toBeGreaterThan(0);
+    expect(r2.length).toBeGreaterThan(0);
+    expect(r3.length).toBeGreaterThan(0);
+  }, 20_000);
 });

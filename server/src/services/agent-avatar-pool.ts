@@ -4,6 +4,7 @@ import type { AgentAvatarRequest } from "./agent-avatars.js";
 
 type Job = {
   key?: string;
+  priority: AgentAvatarRenderPriority;
   request: AgentAvatarRequest;
   resolve: (png: Buffer) => void;
   reject: (error: Error) => void;
@@ -85,6 +86,7 @@ export function createAgentAvatarPool(
   const highQueue: Job[] = [];
   const lowQueue: Job[] = [];
   let active = 0;
+  let activeHigh = 0;
   const idle: Worker[] = [];
   const timers = new Map<Worker, ReturnType<typeof setTimeout>>();
   const workers = new Set<Worker>();
@@ -127,13 +129,14 @@ export function createAgentAvatarPool(
     return spawned;
   }
   function drain() {
-    while (!closed && active < concurrency && (highQueue.length > 0 || lowQueue.length > 0)) {
+    while (!closed && active < concurrency && (highQueue.length > 0 || (activeHigh === 0 && lowQueue.length > 0))) {
       const job = highQueue.shift() ?? lowQueue.shift()!;
       let worker: Worker;
       try { worker = idle.pop() ?? spawn(); }
       catch (error) { job.reject(error instanceof Error ? error : new Error(String(error))); continue; }
       clearTimeout(timers.get(worker)); timers.delete(worker);
       worker.ref(); active++;
+      if (job.priority === "high") activeHigh++;
       let finished = false;
       const timeout = setTimeout(() => finish(new Error("Avatar rendering timed out")), 15_000);
       const onError = (error: Error) => finish(error);
@@ -144,6 +147,7 @@ export function createAgentAvatarPool(
       function finish(error?: Error, png?: Uint8Array) {
         if (finished) return;
         finished = true; clearTimeout(timeout); active--;
+        if (job.priority === "high") activeHigh--;
         worker.off("message", onMessage); worker.off("error", onError); worker.off("exit", onExit);
         if (error || closed) {
           workers.delete(worker); void worker.terminate();
@@ -187,7 +191,7 @@ export function createAgentAvatarPool(
         }
       }
       return new Promise((resolve, reject) => {
-        const job: Job = { key: renderOptions?.key, request, resolve, reject };
+        const job: Job = { key: renderOptions?.key, priority, request, resolve, reject };
         if (priority === "low") lowQueue.push(job);
         else highQueue.push(job);
         drain();
@@ -198,6 +202,7 @@ export function createAgentAvatarPool(
       const index = lowQueue.findIndex((job) => job.key === key);
       if (index < 0) return false;
       const [job] = lowQueue.splice(index, 1);
+      job!.priority = "high";
       highQueue.push(job!);
       drain();
       return true;
