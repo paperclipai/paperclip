@@ -366,4 +366,132 @@ describeEmbeddedPostgres("issue-agent-participation-candidates perf & parity", (
       await planDb.$client.end();
     }
   });
+
+  it("gates remaining_probed lateral loops when remaining_cnt exceeds 3000 while preserving cross-actor ordering parity", async () => {
+    const companyId = randomUUID();
+    const userId = `large-user-${randomUUID()}`;
+    await ctx.db.insert(companies).values({
+      id: companyId,
+      name: "Large Agent Perf Co",
+      issuePrefix: `LA${companyId.slice(0, 5).toUpperCase()}`,
+    });
+    const [largeAgent, otherAgent] = await ctx.db
+      .insert(agents)
+      .values([
+        { companyId, name: "Mega Agent", adapterType: "process", status: "active" },
+        { companyId, name: "Peer Actor", adapterType: "process", status: "active" },
+      ])
+      .returning();
+
+    await ctx.db.$client.unsafe(
+      `insert into issues(id, company_id, title, status, priority, assignee_agent_id, created_by_agent_id, created_at, updated_at)
+       select gen_random_uuid(), $1::uuid, 'Mega ' || n, 'done', 'medium', $2::uuid, $3::uuid,
+              '2026-01-01T00:00:00Z'::timestamptz + n * interval '1 second',
+              '2026-01-01T00:00:00Z'::timestamptz + n * interval '1 second'
+       from generate_series(1, 3100) n`,
+      [companyId, largeAgent!.id, otherAgent!.id],
+    );
+
+    const [olderBoostedByComment] = await ctx.db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "Older mega issue boosted by other actor comment",
+        status: "in_progress",
+        priority: "medium",
+        assigneeAgentId: largeAgent!.id,
+        createdByAgentId: otherAgent!.id,
+        createdAt: new Date("2025-11-01T00:00:00Z"),
+        updatedAt: new Date("2025-11-01T00:00:00Z"),
+      })
+      .returning();
+    await ctx.db.insert(issueComments).values({
+      companyId,
+      issueId: olderBoostedByComment!.id,
+      authorAgentId: otherAgent!.id,
+      body: "Other actor comment pushing old issue to top",
+      createdAt: new Date("2026-06-01T12:00:00Z"),
+    });
+
+    const [olderBoostedByLog] = await ctx.db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "Older mega issue boosted by other actor log",
+        status: "todo",
+        priority: "medium",
+        assigneeAgentId: otherAgent!.id,
+        createdByAgentId: largeAgent!.id,
+        createdAt: new Date("2025-11-02T00:00:00Z"),
+        updatedAt: new Date("2025-11-02T00:00:00Z"),
+      })
+      .returning();
+    await ctx.db.insert(activityLog).values({
+      companyId,
+      entityType: "issue",
+      entityId: olderBoostedByLog!.id,
+      actorType: "agent",
+      actorId: otherAgent!.id,
+      agentId: otherAgent!.id,
+      action: "issue.updated",
+      details: {},
+      createdAt: new Date("2026-06-01T13:00:00Z"),
+    });
+
+    await ctx.db.$client.unsafe("VACUUM ANALYZE issues, issue_comments, activity_log");
+
+    const planDb = createDb(ctx.connectionString, { maxConnections: 1 });
+    try {
+      const svc = issueService(planDb);
+      const readCondition = await issueReadSqlCondition(planDb, {
+        type: "board",
+        source: "session",
+        userId,
+        authorizingUserId: userId,
+      } as never);
+      const baseFilters: IssueFilters = {
+        readCondition,
+        participantAgentId: largeAgent!.id,
+        listProjection: "index",
+        includeRoutineExecutions: true,
+        includeAgentCreatedTasks: true,
+        sortField: "updated",
+        sortDir: "desc",
+      };
+
+      const fullReference = await svc.list(companyId, {
+        ...baseFilters,
+        participantAgentId: undefined,
+        limit: undefined,
+        offset: 0,
+      });
+      expect(fullReference).toHaveLength(3102);
+      expect(fullReference[0]!.id).toBe(olderBoostedByLog!.id);
+      expect(fullReference[1]!.id).toBe(olderBoostedByComment!.id);
+
+      const { result: top5, queries } = await captureClientQueries(planDb, () =>
+        svc.list(companyId, {
+          ...baseFilters,
+          limit: 5,
+          offset: 0,
+        }),
+      );
+      expect(JSON.parse(JSON.stringify(top5))).toEqual(
+        JSON.parse(JSON.stringify(fullReference.slice(0, 5))),
+      );
+      expect(queries.some((q) => q.query.includes("matched_recent AS MATERIALIZED"))).toBe(true);
+
+      const firstCandidateQuery = queries.find((q) =>
+        q.query.includes("agent_participant_ids AS MATERIALIZED"),
+      );
+      expect(firstCandidateQuery).toBeDefined();
+      const firstPlanNodes = collectPlanNodes(
+        await explainGenericPlanTree(planDb, firstCandidateQuery!),
+      );
+      expect(sumLoopsForIndex(firstPlanNodes, "issue_comments_company_issue_created_at_idx")).toBeLessThanOrEqual(15);
+      expect(sumLoopsForIndex(firstPlanNodes, "activity_log_company_entity_created_idx")).toBeLessThanOrEqual(15);
+    } finally {
+      await planDb.$client.end();
+    }
+  });
 });

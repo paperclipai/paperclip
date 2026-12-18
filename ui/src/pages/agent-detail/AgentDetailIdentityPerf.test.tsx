@@ -113,6 +113,7 @@ vi.mock("@/context/CompanyContext", () => ({
 
 vi.mock("@/context/ToastContext", () => ({
   useToastActions: () => ({ pushToast: vi.fn() }),
+  useOptionalToastActions: () => ({ pushToast: vi.fn() }),
 }));
 
 vi.mock("@/context/PanelContext", () => ({
@@ -524,5 +525,74 @@ describe("AgentDetail Identity readiness, parallel entry fetch, and agents dedup
     const gates = readPageContentGates();
     expect(gates.contentCount).toBeGreaterThanOrEqual(1);
     expect(gates.pendingContentCount).toBe(0);
+  });
+
+  it("reconciles optimistic basename guess to nested bundle.entryFile even when root supporting file exists", async () => {
+    const fry = makeAgent({
+      adapterConfig: { instructionsFilePath: "/managed/fry/sub/CLAUDE.md" },
+    });
+    setupCommonMocks(fry);
+    mockAgentsApi.instructionsBundle.mockResolvedValue(
+      makeBundle({
+        entryFile: "sub/CLAUDE.md",
+        files: [
+          {
+            path: "CLAUDE.md",
+            size: 16,
+            language: "markdown",
+            markdown: true,
+            isEntryFile: false,
+            editable: true,
+            deprecated: false,
+            virtual: false,
+            contentHash: "hash-root-claude",
+          },
+          {
+            path: "sub/CLAUDE.md",
+            size: 20,
+            language: "markdown",
+            markdown: true,
+            isEntryFile: true,
+            editable: true,
+            deprecated: false,
+            virtual: false,
+            contentHash: "hash-nested-claude",
+          },
+        ],
+      }),
+    );
+    mockAgentsApi.instructionsFile.mockImplementation((_agentId: string, path: string) =>
+      Promise.resolve(makeFileDetail(path, `# ${path}`)),
+    );
+    mockAgentsApi.instructionCandidates.mockResolvedValue([]);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    renderAt("/agents/fry/identity", queryClient);
+    await flushReact();
+    await flushAnimationFrames();
+
+    expect(mockAgentsApi.instructionsFile).toHaveBeenCalledWith(
+      fry.id,
+      "sub/CLAUDE.md",
+      COMPANY_ID,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(readPageContentGates().pendingContentCount).toBe(0);
+  });
+
+  it("leaves uncovered AgentDetail tabs on default query-idle readiness instead of marking them ready early", async () => {
+    const fry = makeAgent();
+    setupCommonMocks(fry);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    renderAt("/agents/fry/runtime", queryClient);
+    await flushReact();
+    await flushAnimationFrames();
+
+    expect(readPageContentGates()).toMatchObject({ contentCount: 0, pendingContentCount: 0 });
   });
 });

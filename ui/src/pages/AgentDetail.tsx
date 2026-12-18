@@ -192,6 +192,7 @@ import {
   selectAgentOverviewSkillNames,
 } from "./agent-detail/overview-queries";
 import {
+  isAgentDetailReadinessGateEnabled,
   resolveAgentDetailPageContentReady,
   resolveInitialInstructionEntryFile,
   resolvePromptsTabPageContentReady,
@@ -948,7 +949,14 @@ export function AgentDetail() {
       overviewHeartbeatsViewKind: heartbeatsView.kind,
     }),
     null,
-    { enabled: Boolean(routeAgentRef) },
+    {
+      enabled: isAgentDetailReadinessGateEnabled({
+        routeAgentRef,
+        activeView,
+        agentViewKind: agentView.kind,
+        isRedirectingToDefaultTab,
+      }),
+    },
   );
 
   if (isLoading || agentView.kind === "reconnecting") return <PageSkeleton variant="detail" />;
@@ -2130,11 +2138,17 @@ export function PromptsTab({
     () => resolveInitialInstructionEntryFile(asRecord(agent.adapterConfig)),
     [agent.adapterConfig],
   );
-  const [selectedFileState, setSelectedFileState] = useState<{ agentId: string; path: string }>(() => ({
+  const [selectedFileState, setSelectedFileState] = useState<{
+    agentId: string;
+    path: string;
+    explicit: boolean;
+  }>(() => ({
     agentId: agent.id,
     path: initialEntryFile,
+    explicit: false,
   }));
   const selectedFile = selectedFileState.agentId === agent.id ? selectedFileState.path : initialEntryFile;
+  const hasExplicitFileSelection = selectedFileState.agentId === agent.id && selectedFileState.explicit;
   const [instructionMode, setInstructionMode] = useState<InstructionViewMode>("raw");
   const [showFilePanel, setShowFilePanel] = useState(false);
   const [draft, setDraft] = useState<{ path: string; content: string } | null>(null);
@@ -2183,19 +2197,23 @@ export function PromptsTab({
     editorInteractedRef.current = false;
     setInstructionMode(mode);
   }, []);
-  const setSelectedFile = useCallback((filePath: string, mode: InstructionViewMode = "raw") => {
+  const setSelectedFile = useCallback((
+    filePath: string,
+    mode: InstructionViewMode = "raw",
+    explicit = true,
+  ) => {
     changeInstructionMode(mode);
     draftBaseRevisionRef.current = undefined;
     draftBaseHashRef.current = undefined;
     setCandidateRunId(null);
-    setSelectedFileState({ agentId: agent.id, path: filePath });
+    setSelectedFileState({ agentId: agent.id, path: filePath, explicit });
   }, [agent.id, changeInstructionMode]);
 
   const initialEntryFileRef = useRef(initialEntryFile);
   initialEntryFileRef.current = initialEntryFile;
 
   useEffect(() => {
-    setSelectedFile(initialEntryFileRef.current);
+    setSelectedFile(initialEntryFileRef.current, "raw", false);
     setShowFilePanel(false);
     setDraft(null);
     setReadOnlyCandidateRunId(null);
@@ -2456,13 +2474,21 @@ export function PromptsTab({
     const availablePaths = bundle.files.map((file) => file.path);
     if (pendingFiles.includes(selectedFile)) return;
     if (availablePaths.length === 0) {
-      if (selectedFile !== bundle.entryFile) setSelectedFile(bundle.entryFile);
+      if (selectedFile !== bundle.entryFile) setSelectedFile(bundle.entryFile, "raw", false);
+      return;
+    }
+    if (!hasExplicitFileSelection && bundle.entryFile && selectedFile !== bundle.entryFile) {
+      setSelectedFile(
+        availablePaths.includes(bundle.entryFile) ? bundle.entryFile : availablePaths[0]!,
+        "raw",
+        false,
+      );
       return;
     }
     if (!availablePaths.includes(selectedFile) && selectedFile !== currentEntryFile && !pendingFiles.includes(selectedFile)) {
-      setSelectedFile(availablePaths.includes(bundle.entryFile) ? bundle.entryFile : availablePaths[0]!);
+      setSelectedFile(availablePaths.includes(bundle.entryFile) ? bundle.entryFile : availablePaths[0]!, "raw", false);
     }
-  }, [bundle, bundleMatchesDraft, currentEntryFile, draft, pendingFiles, selectedFile, setSelectedFile]);
+  }, [bundle, bundleMatchesDraft, currentEntryFile, draft, hasExplicitFileSelection, pendingFiles, selectedFile, setSelectedFile]);
 
   useEffect(() => {
     const nextExpanded = new Set<string>();

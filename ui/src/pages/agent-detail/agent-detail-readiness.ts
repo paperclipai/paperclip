@@ -15,6 +15,17 @@ export function resolveInitialInstructionEntryFile(
   return "AGENTS.md";
 }
 
+export function isAgentDetailReadinessGateEnabled(input: {
+  routeAgentRef: string;
+  activeView: string;
+  agentViewKind: string;
+  isRedirectingToDefaultTab: boolean;
+}): boolean {
+  if (!input.routeAgentRef) return false;
+  if (input.agentViewKind === "error" || input.isRedirectingToDefaultTab) return true;
+  return input.activeView === "overview" || input.activeView === "instructions";
+}
+
 export function resolveAgentDetailPageContentReady(input: {
   canFetchAgent: boolean;
   agentViewKind: string;
