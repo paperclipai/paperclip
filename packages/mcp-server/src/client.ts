@@ -25,6 +25,7 @@ export class PaperclipApiError extends Error {
 export interface JsonRequestOptions {
   body?: unknown;
   includeRunId?: boolean;
+  runId?: string | null;
 }
 
 function isWriteMethod(method: string): boolean {
@@ -88,8 +89,9 @@ export class PaperclipApiClient {
     if (options.body !== undefined) {
       headers["Content-Type"] = "application/json";
     }
-    if ((options.includeRunId ?? isWriteMethod(method)) && this.config.runId) {
-      headers["X-Paperclip-Run-Id"] = this.config.runId;
+    const resolvedRunId = options.runId?.trim() || this.config.runId;
+    if ((options.includeRunId ?? isWriteMethod(method)) && resolvedRunId) {
+      headers["X-Paperclip-Run-Id"] = resolvedRunId;
     }
 
     const response = await fetch(url, {
