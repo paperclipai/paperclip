@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
@@ -22,6 +23,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { explainGenericPlan } from "./helpers/query-plan.js";
 import { workTimelineService } from "../services/work-timeline.js";
 import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
 
@@ -413,5 +415,387 @@ describeEmbeddedPostgres("work timeline truncation discovery and straddling pari
 
     const returnedIssueIds = new Set(result.events.map((event) => event.issueId));
     expect(returnedIssueIds).toEqual(new Set([newerCreatedIssueBId, newerCreatedIssueCId]));
+  });
+
+  it("matches spans identically across complete-prefetch, truncated-SQL, and single-issue paths for native, inline, legacy, and out-of-window runs", async () => {
+    const { companyId, userId, agentId } = await seedBase("BND");
+    const issueId = randomUUID();
+    const nativeRunId = randomUUID();
+    const inlineRunId = randomUUID();
+    const legacyRunId = randomUUID();
+    const beforeWindowActivityRunId = randomUUID();
+    const afterWindowActivityRunId = randomUUID();
+
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Binding parity issue",
+      status: "in_progress",
+      priority: "medium",
+      createdByUserId: userId,
+      assigneeAgentId: agentId,
+      createdAt: new Date("2026-02-01T00:00:00Z"),
+      updatedAt: new Date("2026-03-04T10:00:00Z"),
+    });
+
+    await db.insert(heartbeatRuns).values([
+      {
+        id: nativeRunId,
+        companyId,
+        agentId,
+        scopeKind: "company",
+        nativeIssueId: issueId,
+        issueId: null,
+        status: "succeeded",
+        invocationSource: "issue_assigned",
+        startedAt: new Date("2026-03-04T09:00:00Z"),
+        finishedAt: new Date("2026-03-04T09:10:00Z"),
+        createdAt: new Date("2026-03-04T09:00:00Z"),
+        updatedAt: new Date("2026-03-04T09:10:00Z"),
+        usageJson: { inputTokens: 10, cachedInputTokens: 2, outputTokens: 3 },
+        contextSnapshot: {},
+      },
+      {
+        id: inlineRunId,
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        nativeIssueId: null,
+        issueId,
+        status: "succeeded",
+        invocationSource: "issue_assigned",
+        startedAt: new Date("2026-03-04T10:00:00Z"),
+        finishedAt: new Date("2026-03-04T10:10:00Z"),
+        createdAt: new Date("2026-03-04T10:00:00Z"),
+        updatedAt: new Date("2026-03-04T10:10:00Z"),
+        usageJson: { inputTokens: 20, cachedInputTokens: 4, outputTokens: 6 },
+        contextSnapshot: {},
+      },
+      {
+        id: legacyRunId,
+        companyId,
+        agentId,
+        scopeKind: "company",
+        nativeIssueId: null,
+        issueId: null,
+        status: "succeeded",
+        invocationSource: "issue_assigned",
+        startedAt: new Date("2026-03-04T11:00:00Z"),
+        finishedAt: new Date("2026-03-04T11:10:00Z"),
+        createdAt: new Date("2026-03-04T11:00:00Z"),
+        updatedAt: new Date("2026-03-04T11:10:00Z"),
+        usageJson: { inputTokens: 30, cachedInputTokens: 6, outputTokens: 9 },
+        contextSnapshot: { issueId },
+      },
+      {
+        id: beforeWindowActivityRunId,
+        companyId,
+        agentId,
+        scopeKind: "company",
+        status: "succeeded",
+        invocationSource: "on_demand",
+        startedAt: new Date("2026-03-03T10:00:00Z"),
+        finishedAt: new Date("2026-03-03T11:00:00Z"),
+        createdAt: new Date("2026-03-03T10:00:00Z"),
+        updatedAt: new Date("2026-03-03T11:00:00Z"),
+        contextSnapshot: {},
+      },
+      {
+        id: afterWindowActivityRunId,
+        companyId,
+        agentId,
+        scopeKind: "company",
+        status: "succeeded",
+        invocationSource: "on_demand",
+        startedAt: new Date("2026-03-05T10:00:00Z"),
+        finishedAt: new Date("2026-03-05T11:00:00Z"),
+        createdAt: new Date("2026-03-05T10:00:00Z"),
+        updatedAt: new Date("2026-03-05T11:00:00Z"),
+        contextSnapshot: {},
+      },
+    ]);
+
+    await db.insert(activityLog).values([
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: issueId,
+        agentId,
+        runId: beforeWindowActivityRunId,
+        createdAt: new Date("2026-03-03T10:30:00Z"),
+      },
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: issueId,
+        agentId,
+        runId: afterWindowActivityRunId,
+        createdAt: new Date("2026-03-05T10:30:00Z"),
+      },
+    ]);
+
+    const window = {
+      companyId,
+      from: new Date("2026-03-04T00:00:00Z"),
+      to: new Date("2026-03-05T00:00:00Z"),
+    };
+
+    const completePrefetch = await workTimelineService(db).getTimeline(window);
+    const truncatedSql = await workTimelineService(db, { maxSourceRows: 1 }).getTimeline(window);
+    const singleIssueSql = await workTimelineService(db).getTimeline({ ...window, issueId });
+
+    expect(new Set(completePrefetch.spans.map((span) => span.runId))).toEqual(
+      new Set([nativeRunId, inlineRunId, legacyRunId]),
+    );
+    expect(truncatedSql.spans).toEqual(completePrefetch.spans);
+    expect(singleIssueSql.spans).toEqual(completePrefetch.spans);
+  });
+
+  it("uses issue-scoped index probes, zero heartbeat_runs TOAST detoasting, and bounded non-run arms when truncated", async () => {
+    const { companyId, userId, agentId } = await seedBase("TPL");
+    const targetIssueId = randomUUID();
+    const straddlingRunId = randomUUID();
+    const targetNativeRunId = randomUUID();
+
+    const distractorIssueIds = Array.from({ length: 80 }, () => randomUUID());
+    await db.insert(issues).values([
+      {
+        id: targetIssueId,
+        companyId,
+        title: "Target issue",
+        status: "in_progress",
+        priority: "medium",
+        createdByUserId: userId,
+        assigneeAgentId: agentId,
+        createdAt: new Date("2026-03-04T20:00:00Z"),
+        updatedAt: new Date("2026-03-04T20:00:00Z"),
+      },
+      ...distractorIssueIds.map((id, idx) => ({
+        id,
+        companyId,
+        title: `Distractor issue ${idx}`,
+        status: "in_progress",
+        priority: "medium",
+        createdByUserId: userId,
+        assigneeAgentId: agentId,
+        createdAt: new Date(Date.parse("2026-03-04T01:00:00Z") + idx * 60_000),
+        updatedAt: new Date(Date.parse("2026-03-04T01:00:00Z") + idx * 60_000),
+      })),
+    ]);
+
+    const largeContext = { blob: randomBytes(16384).toString("hex") };
+    const distractorRuns = Array.from({ length: 240 }, (_, idx) => {
+      const distId = distractorIssueIds[idx % distractorIssueIds.length]!;
+      const mode = idx % 10;
+      return {
+        id: randomUUID(),
+        companyId,
+        agentId,
+        scopeKind: mode >= 7 ? ("company" as const) : ("issue" as const),
+        nativeIssueId: mode < 4 ? distId : null,
+        issueId: mode < 7 ? distId : null,
+        status: "succeeded",
+        invocationSource: "issue_assigned",
+        startedAt: new Date(Date.parse("2026-03-04T02:00:00Z") + idx * 10_000),
+        finishedAt: new Date(Date.parse("2026-03-04T02:30:00Z") + idx * 10_000),
+        createdAt: new Date(Date.parse("2026-03-04T02:00:00Z") + idx * 10_000),
+        updatedAt: new Date(Date.parse("2026-03-04T02:30:00Z") + idx * 10_000),
+        contextSnapshot: mode >= 7 ? { issueId: distId } : largeContext,
+      };
+    });
+
+    await db.transaction(async (tx) => {
+      await tx.insert(heartbeatRuns).values([
+        ...distractorRuns,
+        {
+          id: targetNativeRunId,
+          companyId,
+          agentId,
+          scopeKind: "issue",
+          nativeIssueId: targetIssueId,
+          issueId: targetIssueId,
+          status: "succeeded",
+          invocationSource: "issue_assigned",
+          startedAt: new Date("2026-03-04T10:00:00Z"),
+          finishedAt: new Date("2026-03-04T10:15:00Z"),
+          createdAt: new Date("2026-03-04T10:00:00Z"),
+          updatedAt: new Date("2026-03-04T10:15:00Z"),
+          contextSnapshot: largeContext,
+        },
+        {
+          id: straddlingRunId,
+          companyId,
+          agentId,
+          scopeKind: "issue",
+          nativeIssueId: distractorIssueIds[0]!,
+          issueId: distractorIssueIds[0]!,
+          status: "succeeded",
+          invocationSource: "on_demand",
+          startedAt: new Date("2026-03-03T23:30:00Z"),
+          finishedAt: new Date("2026-03-04T00:30:00Z"),
+          createdAt: new Date("2026-03-03T23:30:00Z"),
+          updatedAt: new Date("2026-03-04T00:30:00Z"),
+          contextSnapshot: largeContext,
+        },
+      ]);
+      await tx.insert(activityLog).values([
+        {
+          companyId,
+          actorType: "agent",
+          actorId: agentId,
+          action: "issue.updated",
+          entityType: "issue",
+          entityId: targetIssueId,
+          agentId,
+          runId: straddlingRunId,
+          createdAt: new Date("2026-03-03T23:45:00Z"),
+        },
+        ...distractorRuns.slice(0, 80).map((run, idx) => ({
+          companyId,
+          actorType: "agent",
+          actorId: agentId,
+          action: "issue.updated",
+          entityType: "issue",
+          entityId: distractorIssueIds[idx % distractorIssueIds.length]!,
+          agentId,
+          runId: run.id,
+          createdAt: new Date(Date.parse("2026-03-03T10:00:00Z") + idx * 10_000),
+        })),
+      ]);
+      await tx.execute(sql`select pg_stat_force_next_flush()`);
+    });
+
+    await db.execute(sql`analyze heartbeat_runs`);
+    await db.execute(sql`analyze activity_log`);
+
+    const toastSizeRows = await db.$client.unsafe(
+      `select pg_relation_size(reltoastrelid)::bigint as toast_bytes from pg_class where oid = 'heartbeat_runs'::regclass`,
+    );
+    expect(Number(toastSizeRows[0]?.toast_bytes ?? 0)).toBeGreaterThan(0);
+
+    const readRunToastBlocks = async () => {
+      await db.execute(sql`select pg_stat_clear_snapshot()`);
+      const statRows = await db.$client.unsafe(
+        `select coalesce(toast_blks_read, 0)::bigint + coalesce(toast_blks_hit, 0)::bigint as toast_blks from pg_statio_user_tables where relname = 'heartbeat_runs'`,
+      );
+      return Number(statRows[0]?.toast_blks ?? 0);
+    };
+
+    const queries: Array<{ query: string; parameters: unknown[] }> = [];
+    const previousDebug = db.$client.options.debug;
+    const beforeToastBlks = await readRunToastBlocks();
+    let result!: Awaited<ReturnType<ReturnType<typeof workTimelineService>["getTimeline"]>>;
+    await db.transaction(async (tx) => {
+      db.$client.options.debug = (_connection, query, parameters) => queries.push({ query, parameters });
+      try {
+        result = await workTimelineService(tx as unknown as typeof db, { maxSourceRows: 5 }).getTimeline({
+          companyId,
+          from: new Date("2026-03-04T00:00:00Z"),
+          to: new Date("2026-03-05T00:00:00Z"),
+          limit: 1,
+        });
+      } finally {
+        db.$client.options.debug = previousDebug;
+      }
+      await tx.execute(sql`select pg_stat_force_next_flush()`);
+    });
+    const afterToastBlks = await readRunToastBlocks();
+
+    expect(afterToastBlks - beforeToastBlks).toBe(0);
+    expect(new Set(result.spans.map((span) => span.runId))).toEqual(new Set([targetNativeRunId, straddlingRunId]));
+
+    const scopedRunsQuery = queries.find(
+      (entry) =>
+        entry.query.includes('"heartbeat_runs"')
+        && entry.query.includes("usage_json")
+        && /union all/i.test(entry.query),
+    );
+    expect(scopedRunsQuery).toBeDefined();
+    expect(scopedRunsQuery!.query).not.toContain("in ('queued', 'running', 'scheduled_retry')");
+
+    const straddlingJoinQuery = queries.find(
+      (entry) =>
+        entry.query.includes('"activity_log"')
+        && entry.query.includes('"heartbeat_runs"')
+        && /inner join/i.test(entry.query),
+    );
+    expect(straddlingJoinQuery).toBeDefined();
+
+    const fullWindowStraddlingScans = queries.filter(
+      (entry) =>
+        entry.query.includes('"heartbeat_runs"')
+        && !entry.query.includes('"activity_log"')
+        && !entry.query.includes("arm_index")
+        && !entry.query.includes("usage_json")
+        && !entry.query.includes("run_candidates")
+        && /union all/i.test(entry.query),
+    );
+    expect(fullWindowStraddlingScans).toHaveLength(0);
+
+    const nonRunCandidateQuery = queries.find(
+      (entry) => entry.query.includes('"interaction_candidates"') && entry.query.includes('"approval_candidates"'),
+    );
+    expect(nonRunCandidateQuery).toBeDefined();
+    expect(nonRunCandidateQuery!.query.match(/\blimit\s+5\b/gi)?.length ?? 0).toBeGreaterThanOrEqual(11);
+
+    const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    try {
+      const scopedPlan = await explainGenericPlan(
+        planDb,
+        { query: scopedRunsQuery!.query, params: scopedRunsQuery!.parameters },
+        { disableSeqScan: true },
+      );
+      const scopedIndexes = new Set(scopedPlan.map((node) => node.index).filter(Boolean));
+      expect(
+        scopedIndexes.has("heartbeat_runs_company_native_issue_created_idx")
+        || scopedIndexes.has("heartbeat_runs_company_native_issue_id_uq")
+        || scopedIndexes.has("heartbeat_runs_company_native_issue_contract_id_uq"),
+      ).toBe(true);
+      expect(scopedIndexes.has("heartbeat_runs_company_issue_created_idx")).toBe(true);
+      expect(
+        scopedIndexes.has("heartbeat_runs_company_ctx_issue_created_idx")
+        || scopedIndexes.has("heartbeat_runs_company_issue_created_idx"),
+      ).toBe(true);
+      expect(scopedIndexes.has("heartbeat_runs_company_finished_idx")).toBe(false);
+      expect(scopedIndexes.has("heartbeat_runs_company_created_at_desc_idx")).toBe(false);
+      expect(scopedPlan.some((node) => node.type === "Seq Scan")).toBe(false);
+
+      const straddlingPlan = await explainGenericPlan(
+        planDb,
+        { query: straddlingJoinQuery!.query, params: straddlingJoinQuery!.parameters },
+        { disableSeqScan: true },
+      );
+      const straddlingIndexes = new Set(straddlingPlan.map((node) => node.index).filter(Boolean));
+      expect(straddlingIndexes.has("activity_log_company_entity_created_idx")).toBe(true);
+      expect(straddlingIndexes.has("heartbeat_runs_company_finished_idx")).toBe(false);
+      expect(straddlingPlan.some((node) => node.type === "Seq Scan")).toBe(false);
+
+      await planDb.$client.unsafe("SET enable_seqscan = off");
+      let explainActualStraddling: any[];
+      try {
+        explainActualStraddling = await planDb.$client.unsafe(
+          `explain (analyze, format json) ${straddlingJoinQuery!.query}`,
+          straddlingJoinQuery!.parameters as any[],
+        );
+      } finally {
+        await planDb.$client.unsafe("RESET enable_seqscan").catch(() => {});
+      }
+      const collectNodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(collectNodes)];
+      const actualStraddlingIndexes = new Set(
+        collectNodes(explainActualStraddling[0]!["QUERY PLAN"][0].Plan)
+          .map((node) => node["Index Name"])
+          .filter(Boolean),
+      );
+      expect(actualStraddlingIndexes.has("activity_log_company_entity_created_idx")).toBe(true);
+      expect(actualStraddlingIndexes.has("heartbeat_runs_pkey")).toBe(true);
+    } finally {
+      await planDb.$client.end();
+    }
   });
 });

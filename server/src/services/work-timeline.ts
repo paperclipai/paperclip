@@ -24,7 +24,7 @@ import {
   loadScopedActivityFacts,
   loadScopedApprovals,
   loadScopedInteractions,
-  loadStraddlingRunIds,
+  loadScopedStraddlingActivityPairs,
   type OverlappingRunRow,
   type OverlappingRunSummary,
   type OverlappingRunSummaryResult,
@@ -479,8 +479,7 @@ export function workTimelineService(db: Db, options?: { maxSourceRows?: number }
       scopedContextRuns,
       prefetchedContextUsageRows,
       activityFacts,
-      prefetchedStraddlingPairs,
-      loadedStraddlingRuns,
+      straddlingPairs,
       commentRows,
       approvalRows,
       interactionRows,
@@ -488,17 +487,15 @@ export function workTimelineService(db: Db, options?: { maxSourceRows?: number }
       () => (useCompletePrefetch ? Promise.resolve([] as OverlappingRunRow[]) : loadOverlappingRuns(db, input.companyId, from, to, readableIssueIds)),
       () => (useCompletePrefetch && contextRunIds.length > 0 ? loadRunUsageByIds(db, input.companyId, contextRunIds) : Promise.resolve([])),
       () => loadScopedActivityFacts(db, input.companyId, readableIssueIds, from, to),
-      () => (useCompletePrefetch ? queryStraddlingPairs(maybeUuidList(prefetchedStraddlingRunIds)) : Promise.resolve([])),
-      () => (useCompletePrefetch ? Promise.resolve([]) : loadStraddlingRunIds(db, input.companyId, from, to)),
+      () => (useCompletePrefetch
+        ? queryStraddlingPairs(maybeUuidList(prefetchedStraddlingRunIds))
+        : loadScopedStraddlingActivityPairs(db, input.companyId, readableIssueIds, from, to)),
       queryComments,
       () => loadScopedApprovals(db, input.companyId, readableIssueIds, from, to),
       () => loadScopedInteractions(db, input.companyId, readableIssueIds, from, to),
     ] as const);
 
     const { inWindowPairs, ownershipLogs: logRows } = activityFacts;
-    const straddlingPairs = useCompletePrefetch
-      ? prefetchedStraddlingPairs
-      : await queryStraddlingPairs(maybeUuidList(loadedStraddlingRuns.map((row) => row.runId)));
 
     const pairs = [...inWindowPairs, ...straddlingPairs];
     const usageByRunId = new Map<string, RunUsageScalars>(

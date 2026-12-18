@@ -730,8 +730,8 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     const straddlingActivityQuery = queries.find(
       (entry) =>
         entry.query.includes('"activity_log"')
-        && !entry.query.includes('"heartbeat_runs"')
-        && /"activity_log"\."run_id"\s*=\s*any\(/i.test(entry.query),
+        && entry.query.includes('"heartbeat_runs"')
+        && /inner join/i.test(entry.query),
     );
     const activityRunsPkQuery = queries.find(
       (entry) =>
@@ -744,7 +744,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     expect(activityPairsQuery).toBeDefined();
     expect(straddlingActivityQuery).toBeDefined();
     expect(activityRunsPkQuery).toBeDefined();
-    expect(contextRunsQuery!.query).toContain("in ('queued', 'running', 'scheduled_retry')");
+    expect(contextRunsQuery!.query).toMatch(/"heartbeat_runs"\."native_issue_id"\s*=\s*any\(/i);
     // activityRunRows fetches window-bounded deduplicated (run_id, entity_id) from activity_log + straddling run links,
     // then PK-fetches heartbeat_runs by id without a second wide 3-arm scan or GROUP BY usage_json.
     expect(activityPairsQuery!.query).not.toContain("usage_json");
@@ -772,17 +772,36 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     };
     // In-window activity_log lookup skips all 1,200 historical activity_log rows outside [from, to].
     expect((await measurePlan(activityPairsQuery!)).scannedRows).toBeLessThan(400);
-    // Straddling-run activity_log lookup uses activity_log_run_id_idx, scanning only the straddling runs' links.
-    expect((await measurePlan(straddlingActivityQuery!)).scannedRows).toBeLessThan(100);
+    const straddlingPlan = await measurePlan(straddlingActivityQuery!);
+    expect(straddlingPlan.nodes).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ "Index Name": "heartbeat_runs_company_finished_idx" })]),
+    );
+    expect(
+      straddlingPlan.nodes.some(
+        (node) =>
+          node["Index Name"] === "activity_log_company_entity_created_idx"
+          || node["Index Name"] === "activity_log_company_created_idx",
+      ),
+    ).toBe(true);
     // activityRunsPkQuery uses heartbeat_runs_pkey, skipping all 1,200 historical runs and all 250 other-issue runs.
     const pkPlan = await measurePlan(activityRunsPkQuery!);
     expect(pkPlan.scannedRows).toBeLessThan(100);
     expect(pkPlan.nodes).toEqual(
       expect.arrayContaining([expect.objectContaining({ "Index Name": "heartbeat_runs_pkey" })]),
     );
-    // contextRunsQuery skips all 1,200 historical finished runs outside [from, to] (250 in-window runs across arms 1 & 3).
-    const contextPlan = await measurePlan(contextRunsQuery!);
-    expect(contextPlan.scannedRows).toBeLessThan(600);
+    const contextPlanDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    try {
+      const contextGenericTree = await explainGenericPlanTree(
+        contextPlanDb,
+        { query: contextRunsQuery!.query, params: contextRunsQuery!.parameters },
+        { disableSeqScan: true },
+      );
+      const contextIndexes = new Set(collectNodes(contextGenericTree).map((node) => node["Index Name"]).filter(Boolean));
+      expect(contextIndexes.has("heartbeat_runs_company_finished_idx")).toBe(false);
+      expect(contextIndexes.has("heartbeat_runs_company_issue_created_idx")).toBe(true);
+    } finally {
+      await contextPlanDb.$client.end();
+    }
   });
 
   it("resolves inline native_issue_id and issue_id without unconditional context_snapshot detoasting and pre-filters ownership activity_log actions", async () => {
