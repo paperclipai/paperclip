@@ -48,6 +48,7 @@ import { budgetService } from "./budgets.js";
 import { activeIssueInteractionCondition, deferrableInteractionCondition } from "./issue-question-context.js";
 import { loadSharedAttentionLivenessFacts, type InteractionFact } from "./issue-review-attention-queries.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
+import { listExternalReviewWaits } from "./native-runtime/external-review-wait.js";
 import { BLOCKER_ATTENTION_MAX_NODES, issueService, type PreloadedBlockerAttentionFacts } from "./issues.js";
 
 const EXCLUDED_FEED_INTERACTION_KINDS: ReadonlySet<string> = new Set([
@@ -781,6 +782,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
       fastBlockedRootsPromise,
     );
 
+    let sharedLivenessSettled = false;
     const sharedLivenessFactsPromise = includeAllSources
       ? new Promise<Awaited<ReturnType<typeof loadSharedAttentionLivenessFacts>> | null>((resolve, reject) => {
           let settled = false;
@@ -790,14 +792,13 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
           const start = (loadActiveChatEndpoints: boolean, loadReviewFacts: boolean) => {
             if (settled) return;
             settled = true;
-            loadSharedAttentionLivenessFacts(readDb, companyId, { loadActiveChatEndpoints, loadReviewFacts }).then(resolve, reject);
+            loadSharedAttentionLivenessFacts(readDb, companyId, { loadActiveChatEndpoints, loadReviewFacts })
+              .then((result) => { sharedLivenessSettled = true; resolve(result); }, reject);
           };
-          const doneEmpty = () => { if (!settled && --remaining === 0) { settled = true; resolve(null); } };
+          const doneEmpty = () => { if (!settled && --remaining === 0) { settled = true; sharedLivenessSettled = true; resolve(null); } };
           const fail = (err: unknown) => { if (!settled) { settled = true; reject(err); } };
           fastBlockedRootsPromise.then((rows) => rows.length > 0 ? start(true, !reviewsEmpty) : doneEmpty(), fail);
-          reviewAndInteractionPrePromise.then((pre) => pre.suspectReviewRows.length > 0
-            ? start(pre.suspectReviewRows.some((r) => r.lastStatusDecisionId !== null && r.assigneeAgentId !== null), true)
-            : doneEmpty(), fail);
+          reviewAndInteractionPrePromise.then((pre) => pre.suspectReviewRows.length > 0 ? start(false, true) : doneEmpty(), fail);
         })
       : Promise.resolve(null);
     // Avoid unhandled rejections when another lane fails or no consumer needs the bundle.
@@ -817,12 +818,24 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
     // facts complete, in parallel with blocker graph traversal and issue hydration.
     const reviewAttentionLanePromise = reviewAndInteractionPrePromise.then(async (pre) => {
       if (pre.suspectReviewRows.length === 0) return new Map<string, { state: string }>();
-      const shared = await sharedLivenessFactsPromise;
-      const hasExternalWaitSuspects = pre.suspectReviewRows.some((row) => row.lastStatusDecisionId !== null && row.assigneeAgentId !== null);
+      const externalWaitSuspectIds = pre.suspectReviewRows
+        .filter((row) => row.lastStatusDecisionId !== null && row.assigneeAgentId !== null)
+        .map((row) => row.id);
+      const prefetchedExternalWaitsPromise = !sharedLivenessSettled && externalWaitSuspectIds.length > 0
+        ? listExternalReviewWaits(readDb, companyId, externalWaitSuspectIds, { traceSubPhase: timing.traceReviewLiveness })
+        : null;
+      void prefetchedExternalWaitsPromise?.catch(() => undefined);
+      const [shared, prefetchedExternalWaits] = await Promise.all([
+        sharedLivenessFactsPromise,
+        prefetchedExternalWaitsPromise ?? Promise.resolve(null),
+      ]);
       return timing.time("lane_review_liveness", (setAttrs) => {
         setAttrs({ "attention.read.review_liveness.input_count": pre.suspectReviewRows.length });
         return issueService(readDb).listReviewAttention(companyId, pre.suspectReviewRows, readDb, {
           traceSubPhase: timing.traceReviewLiveness,
+          ...(prefetchedExternalWaits !== null
+            ? { readExternalReviewWaits: async (ids) => { const set = new Set(ids); return prefetchedExternalWaits.filter((w) => set.has(w.issueId)); } }
+            : {}),
           preloaded: {
             reviewIssues: pre.suspectReviewRows.map((row) => ({
               id: row.id, companyId: row.companyId, identifier: row.identifier, title: row.title,
@@ -842,7 +855,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
             undeliveredToolDeliveries: shared?.undeliveredToolDeliveries,
             runLinkedToolWakes: shared?.runLinkedToolWakes,
             deliveredToolContinuationCandidates: shared?.deliveredToolContinuationCandidates,
-            activeChatEndpoints: hasExternalWaitSuspects ? shared?.activeChatEndpoints : undefined,
+            activeChatEndpoints: shared?.activeChatEndpoints,
             skipUserNames: true,
           },
         });
