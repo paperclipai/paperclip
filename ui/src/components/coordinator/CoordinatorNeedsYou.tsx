@@ -4,7 +4,7 @@ import { InboxLimitCards, InboxProviderLimit } from "./InboxProviderLimit";
 import { InboxRunHistory } from "./InboxRunHistory";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight, ChevronDown, FileText, Image as ImageIcon, Loader2, X } from "lucide-react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
 import { attentionCardType, type AttentionCloseMode, type AttentionItem, type AttentionPersonalView } from "@paperclipai/shared";
@@ -21,7 +21,7 @@ import { attentionSummaryQueryOptions, useAttentionCloseActions, useAttentionEve
 import { Link, useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { buildDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { queryKeys } from "@/lib/queryKeys";
-import { COORDINATOR_ASSIGNEE_PARAM, COORDINATOR_RECENT_DECISION_MS, DEFAULT_DECISION_HISTORY_SCOPE, coordinatorAssignee, coordinatorAssigneeNeedsEveryone, coordinatorAssigneeTarget, coordinatorAudienceKey, coordinatorCardDetail, coordinatorCardTitle, loadNeedsYouToolbar, needsYouToolbarStorageKey, openingCoordinatorAssignee, recentDecisionReceipts, saveNeedsYouToolbar, type CoordinatorAssignee, type NeedsYouGroup, type NeedsYouToolbar } from "@/lib/coordinator-attention";
+import { COORDINATOR_ASSIGNEE_PARAM, COORDINATOR_RECENT_DECISION_MS, DEFAULT_DECISION_HISTORY_SCOPE, coordinatorAssignee, coordinatorAssigneeNeedsEveryone, coordinatorAssigneeTarget, coordinatorAttentionQueryKey, coordinatorAudienceKey, coordinatorCardDetail, coordinatorCardTitle, loadNeedsYouToolbar, needsYouToolbarStorageKey, openingCoordinatorAssignee, recentDecisionReceipts, saveNeedsYouToolbar, type CoordinatorAssignee, type NeedsYouGroup, type NeedsYouToolbar } from "@/lib/coordinator-attention";
 import { attentionDetailLine, isInlineResolvable } from "@/lib/attention";
 import { ATTENTION_VIEW_PARAM, EMPTY_ATTENTION_VIEW_COUNTS, attentionAudienceLineNamesResponders, parseAttentionView } from "@/lib/attention-views";
 import { splitArchivedAttentionItems, splitStaleAttentionItems } from "@/lib/attention-close";
@@ -188,10 +188,21 @@ export function CoordinatorNeedsYou() {
     },
     [selectedCompanyId],
   );
+  const queryClient = useQueryClient();
   // Keyed by person and view; the For you key is the one the badge reads.
-  const feed = useAttentionViewFeed(selectedCompanyId, waitingOpen ? "waiting" : view, { enabled: !historyOpen && (waitingOpen || !awaitingEveryone) });
   const mineFeedCache = useAttentionViewFeed(selectedCompanyId, "mine", { enabled: false });
-  const summary = useQuery(attentionSummaryQueryOptions(selectedCompanyId, userId, { enabled: historyOpen }));
+  const mineFeedInFlight = mineFeedCache.fetchStatus === "fetching";
+  const mineQueryState = selectedCompanyId && userId
+    ? queryClient.getQueryState(coordinatorAttentionQueryKey(selectedCompanyId, userId, "mine"))
+    : undefined;
+  const mineFeedWarm = mineFeedCache.data !== undefined && mineQueryState?.isInvalidated !== true;
+  const feed = useAttentionViewFeed(selectedCompanyId, waitingOpen ? "waiting" : view, {
+    enabled: (!historyOpen || (!waitingOpen && view === "mine" && mineFeedInFlight)) && (waitingOpen || !awaitingEveryone),
+  });
+  const summary = useQuery(attentionSummaryQueryOptions(selectedCompanyId, userId, {
+    enabled: historyOpen && !mineFeedInFlight,
+    staleTime: mineFeedWarm ? Number.POSITIVE_INFINITY : undefined,
+  }));
   useEffect(() => {
     setSavedIds(current => {
       const pending = new Map([...current].filter(([, hidden]) => hidden.closed || hidden.version === feed.dataUpdatedAt));

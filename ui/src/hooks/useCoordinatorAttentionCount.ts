@@ -4,8 +4,9 @@ import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-quer
 import { attentionApi } from "@/api/attention";
 import { isAttentionFeedLocation, isAttentionTasksLocation } from "@/lib/live-invalidation-policy";
 import { useCoordinatorWorkspaceEnabled } from "./useCoordinatorWorkspaceEnabled";
-import { attentionSummaryQueryOptions, seedSharedAttentionSummaryCache } from "./useAttentionViews";
+import { ATTENTION_VIEW_FEED_STALE_TIME_MS, attentionSummaryQueryOptions, seedSharedAttentionSummaryCache } from "./useAttentionViews";
 import { coordinatorAttentionQueryKey, coordinatorAttentionTasksQueryKey } from "@/lib/coordinator-attention";
+import { toCompanyRelativePath } from "@/lib/company-routes";
 import { useLocation } from "@/lib/router";
 
 const MAX_TRACKED_FIRED_SNOOZES = 64;
@@ -48,18 +49,28 @@ export function useCoordinatorAttentionCount(
   const canRead = enabled && !!companyId && !!userId;
   const feedPage = isAttentionFeedLocation(location.pathname, location.search ?? "");
   const taskPage = coordinatorWorkspaceEnabled !== false && isAttentionTasksLocation(location.pathname, location.search ?? "");
-  const attention = useQuery({ queryKey: coordinatorAttentionQueryKey(companyId!, userId, "mine"),
-    queryFn: () => attentionApi.list(companyId!, { all: true, view: "mine" }), enabled: false });
+  const queryClient = useQueryClient();
+  const attentionKey = coordinatorAttentionQueryKey(companyId ?? "", userId, "mine");
+  const attention = useQuery({
+    queryKey: attentionKey,
+    queryFn: ({ signal }) => attentionApi.list(companyId!, { all: true, view: "mine" }, { signal }),
+    enabled: false,
+    staleTime: ATTENTION_VIEW_FEED_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+  });
+  const attentionState = companyId && userId ? queryClient.getQueryState(attentionKey) : undefined;
+  const attentionWarm = attention.data !== undefined && attentionState?.isInvalidated !== true;
+  const onDecisionsRoute = toCompanyRelativePath(location.pathname) === "/decisions";
   const summary = useQuery(attentionSummaryQueryOptions(companyId, userId, {
-    enabled: canRead && !feedPage && !taskPage,
+    enabled: canRead && !feedPage && !taskPage && attention.fetchStatus !== "fetching",
     refetchInterval: options.refetchInterval,
+    staleTime: attentionWarm && onDecisionsRoute ? Number.POSITIVE_INFINITY : ATTENTION_VIEW_FEED_STALE_TIME_MS,
   }));
   const tasks = useQuery({ queryKey: coordinatorAttentionTasksQueryKey(companyId!, userId),
     queryFn: () => attentionApi.taskIndex(companyId!), enabled: false });
   // These are three projections of the same company/person count. Keep the
   // newest known count during route changes, including an explicit fresh zero.
   // Server generation time wins over a delayed older response arriving later.
-  const queryClient = useQueryClient();
   useEffect(() => {
     if (!canRead || !companyId || !userId || !tasks.data) return;
     const { taskIds: _taskIds, ...sharedSummary } = tasks.data;

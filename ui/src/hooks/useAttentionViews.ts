@@ -41,6 +41,7 @@ export type SharedAttentionSummaryCounts = Pick<
 export interface AttentionSummaryQueryOptions {
   enabled?: boolean;
   refetchInterval?: number | false;
+  staleTime?: number;
 }
 
 /**
@@ -56,7 +57,7 @@ export function attentionSummaryQueryOptions(
     queryKey: coordinatorAttentionSummaryQueryKey(companyId ?? "", userId ?? null),
     queryFn: ({ signal }: { signal: AbortSignal }) => attentionApi.summary(companyId!, { signal }),
     enabled: Boolean(companyId && userId && (options.enabled ?? true) && typeof attentionApi.summary === "function"),
-    staleTime: ATTENTION_VIEW_FEED_STALE_TIME_MS,
+    staleTime: options.staleTime ?? ATTENTION_VIEW_FEED_STALE_TIME_MS,
     refetchOnWindowFocus: false as const,
     refetchInterval: options.refetchInterval,
     refetchIntervalInBackground: false as const,
