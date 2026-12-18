@@ -699,4 +699,133 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     expect(connectorSpy).toHaveBeenCalledTimes(1);
     expect(githubSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("caches routine runs by routineId + routineEnv and invalidates fail-closed when routineEnv or secrets change", async () => {
+    const f = await seedFixture();
+    const cache = new WarmTurnPrepareCache();
+    const routineId = randomUUID();
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
+    const githubSpy = vi.spyOn(gitCredentials, "resolveManagedGitHubIdentitySelection");
+
+    const turn1 = await runPrepare(f, cache, {
+      routineEnvContext: {
+        routineId,
+        env: { ROUTINE_MODE: { type: "plain", value: "v1" } },
+        responsibleUserId: f.userId,
+      },
+    });
+    expect(turn1.prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    expect(githubSpy).toHaveBeenCalledTimes(1);
+    expect(cache.size).toBe(1);
+    connectorSpy.mockClear();
+    githubSpy.mockClear();
+
+    const turn2 = await runPrepare(f, cache, {
+      routineEnvContext: {
+        routineId,
+        env: { ROUTINE_MODE: { type: "plain", value: "v1" } },
+        responsibleUserId: f.userId,
+      },
+    });
+    expect(turn2.prepared.prepared).toBe(true);
+    expect(connectorSpy).not.toHaveBeenCalled();
+    expect(githubSpy).not.toHaveBeenCalled();
+
+    const turn3 = await runPrepare(f, cache, {
+      routineEnvContext: {
+        routineId,
+        env: { ROUTINE_MODE: { type: "plain", value: "v2" } },
+        responsibleUserId: f.userId,
+      },
+    });
+    expect(turn3.prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    expect(githubSpy).toHaveBeenCalledTimes(1);
+    connectorSpy.mockClear();
+    githubSpy.mockClear();
+
+    await db.insert(companySecrets).values({
+      companyId: f.companyId,
+      key: "ROUTINE_ROTATED_SECRET",
+      name: "ROUTINE_ROTATED_SECRET",
+      provider: "local_encrypted",
+      latestVersion: 1,
+    });
+    const turn4 = await runPrepare(f, cache, {
+      routineEnvContext: {
+        routineId,
+        env: { ROUTINE_MODE: { type: "plain", value: "v2" } },
+        responsibleUserId: f.userId,
+      },
+    });
+    expect(turn4.prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    expect(githubSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("hits WarmTurnPrepareCache for persistedNativeExecutionInput retries and fails closed if AI account identity changed", async () => {
+    const f = await seedFixture();
+    const cache = new WarmTurnPrepareCache();
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
+    const githubSpy = vi.spyOn(gitCredentials, "resolveManagedGitHubIdentitySelection");
+
+    const turn1 = await runPrepare(f, cache);
+    expect(turn1.prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    expect(githubSpy).toHaveBeenCalledTimes(1);
+    connectorSpy.mockClear();
+    githubSpy.mockClear();
+
+    const persistedInput = {
+      session: { homeMode: "isolated" },
+    } as never;
+    const turn2 = await runPrepare(f, cache, {
+      persistedNativeExecutionInput: persistedInput,
+    });
+    expect(turn2.prepared.prepared).toBe(true);
+    expect(connectorSpy).not.toHaveBeenCalled();
+    expect(githubSpy).not.toHaveBeenCalled();
+
+    const aiCache = new WarmTurnPrepareCache();
+    const aiSpy = vi.spyOn(aiConnectionRuntime, "prepareManagedAiRuntime").mockResolvedValue({
+      config: { env: { OPENAI_API_KEY: "sk-live-1" } },
+      attribution: { connectionId: "conn-1", provider: "openai", method: "api_key" },
+      accountName: "Account A",
+      identity: "acct-a",
+      sessionIdentity: "sess-acct-a",
+      cleanup: async () => undefined,
+    } as never);
+    try {
+      const aiTurn1 = await runPrepare(f, aiCache, {
+        aiBinding: { provider: "openai", method: "api_key", mode: "responsible_user" },
+      });
+      expect(aiTurn1.prepared.prepared).toBe(true);
+      expect(aiCache.size).toBe(1);
+
+      aiSpy.mockResolvedValueOnce({
+        config: { env: { OPENAI_API_KEY: "sk-live-2" } },
+        attribution: { connectionId: "conn-2", provider: "openai", method: "api_key" },
+        accountName: "Account B",
+        identity: "acct-b",
+        sessionIdentity: "sess-acct-b",
+        cleanup: async () => undefined,
+      } as never);
+      await expect(
+        runPrepare(f, aiCache, {
+          aiBinding: { provider: "openai", method: "api_key", mode: "responsible_user" },
+          persistedNativeExecutionInput: persistedInput,
+          context: {
+            aiConnection: {
+              identity: "acct-a",
+              sessionIdentity: "sess-acct-a",
+            },
+          },
+        }),
+      ).rejects.toThrow("The AI account changed while this native run was suspended");
+      expect(aiCache.size).toBe(0);
+    } finally {
+      aiSpy.mockRestore();
+    }
+  });
 });

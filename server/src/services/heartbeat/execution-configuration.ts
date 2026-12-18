@@ -270,6 +270,8 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         explicitTaskDirectory: input.policy.explicitTaskDirectory,
         requestedExecutionWorkspaceMode: input.policy.requestedExecutionWorkspaceMode,
         projectEnv: taskProjectContext?.env ?? null,
+        routineId: routineEnvContext.routineId,
+        routineEnv: routineEnvContext.env,
       })
     : "";
   if (!warmEligible && warmCacheKey) {
@@ -338,7 +340,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
           }));
           onManagedAiRuntimeAcquired(managedAiRuntime);
         } catch (error) {
-          if (isAiConnectionBusy(error)) {
+          if (isAiConnectionBusy(error) && !persistedNativeExecutionInput) {
             const authorizedNonAssigneeWake =
               parseObject(run.runnerProfileJson).aiConnectionNonAssigneeCommentWake === true ||
               (run.scheduledRetryReason === AI_CONNECTION_BUSY_RETRY_REASON &&
@@ -354,11 +356,23 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
           }
           throw new ConfigurationIncompleteFailure(error instanceof Error ? error.message : "Configure this agent’s AI connection", {
             configurationIncomplete: { reason: "ai_connection_unavailable", companyId: agent.companyId, agentId: agent.id, responsibleUserId,
-              ...(readAiConnectionConfigurationFailure(error) ? { selectionFailure: readAiConnectionConfigurationFailure(error) } : {}),
+              ...(!persistedNativeExecutionInput && readAiConnectionConfigurationFailure(error) ? { selectionFailure: readAiConnectionConfigurationFailure(error) } : {}),
               ...(readAiCredentialAccessFailure(error) ? { credentialAccess: readAiCredentialAccessFailure(error) } : {}),
               provider: aiBinding.provider, method: aiBinding.method, actionUrl: `/agents/${agent.id}/runtime`,
               fingerprint: `ai:${agent.id}:${responsibleUserId}:${JSON.stringify(aiBinding)}` },
           });
+        }
+        const savedAiAccount = parseObject(run.contextSnapshot?.aiConnection);
+        if (persistedNativeExecutionInput && !managedAiSessionIdentityCompatible(
+          savedAiAccount.sessionIdentity ?? savedAiAccount.identity,
+          managedAiRuntime.sessionIdentity,
+          managedAiRuntime.identity,
+        )) {
+          warmCache.invalidate(warmCacheKey);
+          throw new ConfigurationIncompleteFailure(
+            "The AI account changed while this native run was suspended. Start a new execution.",
+            { configurationIncomplete: { reason: "ai_connection_changed", actionUrl: `/agents/${agent.id}/runtime` } },
+          );
         }
         Object.assign(cached.resolvedConfig, managedAiRuntime.config);
         const preservedSkillSync = cached.runtimeConfig.paperclipSkillSync;

@@ -147,9 +147,13 @@ export function computeWarmTurnPrepareInputDigest(input: {
   explicitTaskDirectory: boolean;
   requestedExecutionWorkspaceMode: string;
   projectEnv: unknown;
+  routineId?: string | null;
+  routineEnv?: unknown;
 }): string {
   return createHash("sha256").update(JSON.stringify({
     ...input,
+    routineId: input.routineId ?? null,
+    routineEnv: input.routineEnv ?? null,
     selectedEnvironmentForConfig: normalizeEnvironmentForDigest(input.selectedEnvironmentForConfig),
   })).digest("hex");
 }
@@ -659,10 +663,10 @@ export function getWarmTurnPrepareCacheIneligibilityReason(input: {
   agentStatus: string;
   trustPresetKind?: string;
   pinnedSkillTest: unknown;
-  persistedNativeExecutionInput: unknown;
+  persistedNativeExecutionInput?: unknown;
   adoptingLiveRunner?: boolean;
   acceptedPlanContinuationWake: boolean;
-  routineId: string | null;
+  routineId?: string | null;
   usesCloudTrialInference: boolean;
 }): string | null {
   if (!input.issueId) return "no_issue_id";
@@ -672,10 +676,8 @@ export function getWarmTurnPrepareCacheIneligibilityReason(input: {
   if (input.context.refreshTools === true || input.context.paperclipRefreshTools === true) return "refresh_tools";
   if (input.storedSkillVersionsInvalid === true) return "stored_skill_versions_invalid";
   if (input.pinnedSkillTest) return "pinned_skill_test";
-  if (input.persistedNativeExecutionInput) return "persisted_native_execution_input";
   if (input.adoptingLiveRunner) return "adopting_live_runner";
   if (input.acceptedPlanContinuationWake) return "accepted_plan_continuation_wake";
-  if (input.routineId) return "routine_run";
   if (input.usesCloudTrialInference) return "cloud_trial_inference";
   return null;
 }
@@ -811,10 +813,10 @@ export function isWarmTurnPrepareCacheEligible(input: {
   agentStatus: string;
   trustPresetKind?: string;
   pinnedSkillTest: unknown;
-  persistedNativeExecutionInput: unknown;
+  persistedNativeExecutionInput?: unknown;
   adoptingLiveRunner?: boolean;
   acceptedPlanContinuationWake: boolean;
-  routineId: string | null;
+  routineId?: string | null;
   usesCloudTrialInference: boolean;
 }): boolean {
   return getWarmTurnPrepareCacheIneligibilityReason(input) === null;
