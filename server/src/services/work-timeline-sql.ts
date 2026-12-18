@@ -549,6 +549,48 @@ export type ScopedOwnershipLogRow = {
   createdAt: Date;
 };
 
+const SCOPED_ACTIVITY_CTE = "scoped_activity";
+
+const SCOPED_ACTIVITY_FACT_COLS = {
+  rowKind: "row_kind",
+  issueId: "issue_id",
+  runId: "run_id",
+  actorType: "actor_type",
+  actorId: "actor_id",
+  action: "action",
+  creationRecorded: "creation_recorded",
+  creationParentId: "creation_parent_id",
+  creationAgentId: "creation_agent_id",
+  creationUserId: "creation_user_id",
+  assignmentCleared: "assignment_cleared",
+  assignmentRecorded: "assignment_recorded",
+  assignmentAgentId: "assignment_agent_id",
+  assignmentUserId: "assignment_user_id",
+  createdAt: "created_at",
+} as const;
+
+type ScopedActivityFactColumnTypes = {
+  rowKind: string;
+  issueId: string;
+  runId: string | null;
+  actorType: string | null;
+  actorId: string | null;
+  action: string | null;
+  creationRecorded: boolean | null;
+  creationParentId: string | null;
+  creationAgentId: string | null;
+  creationUserId: string | null;
+  assignmentCleared: boolean | null;
+  assignmentRecorded: boolean | null;
+  assignmentAgentId: string | null;
+  assignmentUserId: string | null;
+  createdAt: Date | string | null;
+};
+
+type ScopedActivityFactRow = {
+  [K in keyof typeof SCOPED_ACTIVITY_FACT_COLS as (typeof SCOPED_ACTIVITY_FACT_COLS)[K]]: ScopedActivityFactColumnTypes[K];
+};
+
 export async function loadScopedActivityFacts(
   db: Db,
   companyId: string,
@@ -559,97 +601,103 @@ export async function loadScopedActivityFacts(
   inWindowPairs: Array<{ runId: string | null; issueId: string }>;
   ownershipLogs: ScopedOwnershipLogRow[];
 }> {
-  const scopedActivity = db.$with("scoped_activity").as(
-    db
-      .select({
-        companyId: activityLog.companyId,
-        entityId: activityLog.entityId,
-        runId: activityLog.runId,
-        actorType: activityLog.actorType,
-        actorId: activityLog.actorId,
-        action: activityLog.action,
-        details: activityLog.details,
-        createdAt: activityLog.createdAt,
-      })
-      .from(activityLog)
-      .where(
-        and(
-          eq(activityLog.companyId, companyId),
-          eq(activityLog.entityType, "issue"),
-          inArray(activityLog.entityId, readableIssueIds),
-          gte(activityLog.createdAt, from),
-          lte(activityLog.createdAt, to),
-          or(isNotNull(activityLog.runId), ownershipActivityActionCondition()),
-        ),
+  const scopedActivitySelect = db
+    .select({
+      companyId: activityLog.companyId,
+      entityId: activityLog.entityId,
+      runId: activityLog.runId,
+      actorType: activityLog.actorType,
+      actorId: activityLog.actorId,
+      action: activityLog.action,
+      details: sql<unknown>`case when ${ownershipActivityActionCondition()} then ${activityLog.details} else null::jsonb end`.as("details"),
+      createdAt: activityLog.createdAt,
+    })
+    .from(activityLog)
+    .where(
+      and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.entityType, "issue"),
+        inArray(activityLog.entityId, readableIssueIds),
+        gte(activityLog.createdAt, from),
+        lte(activityLog.createdAt, to),
+        or(isNotNull(activityLog.runId), ownershipActivityActionCondition()),
       ),
-  );
-
+    );
+  const scopedActivity = db.$with(SCOPED_ACTIVITY_CTE).as(scopedActivitySelect);
   const ownership = timelineOwnershipProjection(scopedActivity);
+  const cols = SCOPED_ACTIVITY_FACT_COLS;
   const facts = unionAll(
     db
       .select({
-        rowKind: sql<string>`'pair'::text`.as("row_kind"),
-        issueId: scopedActivity.entityId,
-        runId: scopedActivity.runId,
-        actorType: sql<string | null>`null::text`.as("actor_type"),
-        actorId: sql<string | null>`null::text`.as("actor_id"),
-        action: sql<string | null>`null::text`.as("action"),
-        creationRecorded: sql<boolean | null>`null::boolean`.as("creation_recorded"),
-        creationParentId: sql<string | null>`null::text`.as("creation_parent_id"),
-        creationAgentId: sql<string | null>`null::text`.as("creation_agent_id"),
-        creationUserId: sql<string | null>`null::text`.as("creation_user_id"),
-        assignmentCleared: sql<boolean | null>`null::boolean`.as("assignment_cleared"),
-        assignmentRecorded: sql<boolean | null>`null::boolean`.as("assignment_recorded"),
-        assignmentAgentId: sql<string | null>`null::text`.as("assignment_agent_id"),
-        assignmentUserId: sql<string | null>`null::text`.as("assignment_user_id"),
-        createdAt: sql<Date | null>`null::timestamptz`.as("created_at"),
+        rowKind: sql<string>`'pair'::text`.as(cols.rowKind),
+        issueId: sql<string>`${scopedActivity.entityId}`.as(cols.issueId),
+        runId: sql<string | null>`${scopedActivity.runId}`.as(cols.runId),
+        actorType: sql<string | null>`null::text`.as(cols.actorType),
+        actorId: sql<string | null>`null::text`.as(cols.actorId),
+        action: sql<string | null>`null::text`.as(cols.action),
+        creationRecorded: sql<boolean | null>`null::boolean`.as(cols.creationRecorded),
+        creationParentId: sql<string | null>`null::text`.as(cols.creationParentId),
+        creationAgentId: sql<string | null>`null::text`.as(cols.creationAgentId),
+        creationUserId: sql<string | null>`null::text`.as(cols.creationUserId),
+        assignmentCleared: sql<boolean | null>`null::boolean`.as(cols.assignmentCleared),
+        assignmentRecorded: sql<boolean | null>`null::boolean`.as(cols.assignmentRecorded),
+        assignmentAgentId: sql<string | null>`null::text`.as(cols.assignmentAgentId),
+        assignmentUserId: sql<string | null>`null::text`.as(cols.assignmentUserId),
+        createdAt: sql<Date | null>`null::timestamptz`.as(cols.createdAt),
       })
       .from(scopedActivity)
       .where(isNotNull(scopedActivity.runId))
       .groupBy(scopedActivity.runId, scopedActivity.entityId),
     db
       .select({
-        rowKind: sql<string>`'ownership'::text`.as("row_kind"),
-        issueId: scopedActivity.entityId,
-        runId: sql<string | null>`null::uuid`.as("run_id"),
-        actorType: scopedActivity.actorType,
-        actorId: scopedActivity.actorId,
-        action: scopedActivity.action,
-        creationRecorded: ownership.creationRecorded.as("creation_recorded"),
-        creationParentId: ownership.creationParentId.as("creation_parent_id"),
-        creationAgentId: ownership.creationAgentId.as("creation_agent_id"),
-        creationUserId: ownership.creationUserId.as("creation_user_id"),
-        assignmentCleared: ownership.cleared.as("assignment_cleared"),
-        assignmentRecorded: ownership.recorded.as("assignment_recorded"),
-        assignmentAgentId: ownership.agentId.as("assignment_agent_id"),
-        assignmentUserId: ownership.userId.as("assignment_user_id"),
-        createdAt: scopedActivity.createdAt,
+        rowKind: sql<string>`'ownership'::text`.as(cols.rowKind),
+        issueId: sql<string>`${scopedActivity.entityId}`.as(cols.issueId),
+        runId: sql<string | null>`null::uuid`.as(cols.runId),
+        actorType: sql<string | null>`${scopedActivity.actorType}`.as(cols.actorType),
+        actorId: sql<string | null>`${scopedActivity.actorId}`.as(cols.actorId),
+        action: sql<string | null>`${scopedActivity.action}`.as(cols.action),
+        creationRecorded: ownership.creationRecorded.as(cols.creationRecorded),
+        creationParentId: ownership.creationParentId.as(cols.creationParentId),
+        creationAgentId: ownership.creationAgentId.as(cols.creationAgentId),
+        creationUserId: ownership.creationUserId.as(cols.creationUserId),
+        assignmentCleared: ownership.cleared.as(cols.assignmentCleared),
+        assignmentRecorded: ownership.recorded.as(cols.assignmentRecorded),
+        assignmentAgentId: ownership.agentId.as(cols.assignmentAgentId),
+        assignmentUserId: ownership.userId.as(cols.assignmentUserId),
+        createdAt: sql<Date | null>`${scopedActivity.createdAt}`.as(cols.createdAt),
       })
       .from(scopedActivity)
       .where(ownershipActivityActionCondition(scopedActivity.action)),
-  ).as("scoped_activity_facts");
-
-  const rows = await db.with(scopedActivity).select().from(facts);
+  );
+  const rows = await db.execute<ScopedActivityFactRow>(
+    sql`with ${sql.identifier(SCOPED_ACTIVITY_CTE)} as materialized (${scopedActivitySelect}) ${facts}`,
+  );
   const inWindowPairs: Array<{ runId: string | null; issueId: string }> = [];
   const ownershipLogs: ScopedOwnershipLogRow[] = [];
   for (const row of rows) {
-    if (row.rowKind === "pair") {
-      inWindowPairs.push({ runId: row.runId, issueId: row.issueId });
-    } else if (row.actorType !== null && row.actorId !== null && row.action !== null && row.createdAt !== null) {
+    if (row[cols.rowKind] === "pair") {
+      inWindowPairs.push({ runId: row[cols.runId], issueId: row[cols.issueId] });
+      continue;
+    }
+    const actorType = row[cols.actorType];
+    const actorId = row[cols.actorId];
+    const action = row[cols.action];
+    const createdAt = row[cols.createdAt];
+    if (actorType !== null && actorId !== null && action !== null && createdAt !== null) {
       ownershipLogs.push({
-        issueId: row.issueId,
-        actorType: row.actorType,
-        actorId: row.actorId,
-        action: row.action,
-        creationRecorded: Boolean(row.creationRecorded),
-        creationParentId: row.creationParentId,
-        creationAgentId: row.creationAgentId,
-        creationUserId: row.creationUserId,
-        assignmentCleared: Boolean(row.assignmentCleared),
-        assignmentRecorded: Boolean(row.assignmentRecorded),
-        assignmentAgentId: row.assignmentAgentId,
-        assignmentUserId: row.assignmentUserId,
-        createdAt: row.createdAt instanceof Date ? row.createdAt : new Date(row.createdAt),
+        issueId: row[cols.issueId],
+        actorType,
+        actorId,
+        action,
+        creationRecorded: Boolean(row[cols.creationRecorded]),
+        creationParentId: row[cols.creationParentId],
+        creationAgentId: row[cols.creationAgentId],
+        creationUserId: row[cols.creationUserId],
+        assignmentCleared: Boolean(row[cols.assignmentCleared]),
+        assignmentRecorded: Boolean(row[cols.assignmentRecorded]),
+        assignmentAgentId: row[cols.assignmentAgentId],
+        assignmentUserId: row[cols.assignmentUserId],
+        createdAt: createdAt instanceof Date ? createdAt : new Date(createdAt),
       });
     }
   }
