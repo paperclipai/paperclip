@@ -712,9 +712,10 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
       const [vmRow] = await planDb.execute<{ relpages: number; relallvisible: number; server_version_num: number }>(
         sql`select relpages::int as relpages, relallvisible::int as relallvisible, current_setting('server_version_num')::int as server_version_num from pg_class where oid = 'heartbeat_runs'::regclass`,
       );
-      const allPagesVisible =
-        Number(vmRow?.relpages ?? 0) > 0 && Number(vmRow?.relallvisible ?? 0) >= Number(vmRow?.relpages ?? 0);
-      if (!allPagesVisible && Number(vmRow?.relpages ?? 0) > 0 && Number(vmRow?.server_version_num ?? 0) >= 180000) {
+      expect(vmRow).toBeDefined();
+      expect(Number(vmRow?.relpages)).toBeGreaterThan(0);
+      const allPagesVisible = Number(vmRow!.relallvisible) >= Number(vmRow!.relpages);
+      if (!allPagesVisible && Number(vmRow!.server_version_num) >= 180000) {
         await planDb.execute(
           sql`select pg_restore_relation_stats(
             'schemaname', current_schema()::text,
