@@ -61,6 +61,7 @@ export const DECISION_VIEW_KIT_CSS = `
 }
 *,*::before,*::after{box-sizing:border-box}
 html,body{margin:0;padding:0;width:100%;max-width:100%;overflow-x:hidden;background:transparent;color:var(--pv-fg);font-family:var(--font-sans,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);font-size:13px;line-height:1.52;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+body{padding:16px 20px}
 :root[data-display-mode="inline"]:not([data-overflow="true"]),:root[data-display-mode="inline"]:not([data-overflow="true"]) body{overflow-y:hidden}
 button,input,textarea,select{font:inherit;color:inherit}
 :focus-visible{outline:2px solid var(--pv-interactive);outline-offset:1px}

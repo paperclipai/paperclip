@@ -294,11 +294,26 @@ parent.postMessage({
 },"*");
 var lastHeight=0;
 var rafId=0;
+var sizingProse=false;
+function autoGrowProse(rootEl){
+  if(sizingProse)return;
+  sizingProse=true;
+  try{
+    var list=(rootEl||document).querySelectorAll("textarea.pv-prose");
+    for(var i=0;i<list.length;i++){
+      var ta=list[i];
+      ta.style.height="auto";
+      var next=(ta.scrollHeight+2)+"px";
+      if(ta.style.height!==next)ta.style.height=next;
+    }
+  }finally{sizingProse=false;}
+}
 function reportSize(){
   rafId=0;
   var body=document.body;
   var doc=document.documentElement;
   if(!body||!doc)return;
+  autoGrowProse(body);
   var rectH=body.getBoundingClientRect?body.getBoundingClientRect().height:0;
   var h=Math.ceil(Math.max(body.scrollHeight,body.offsetHeight,rectH))+4;
   doc.setAttribute("data-overflow",h>640?"true":"false");
@@ -308,6 +323,14 @@ function reportSize(){
   }
 }
 function scheduleSize(){if(!rafId)rafId=requestAnimationFrame(reportSize);}
+document.addEventListener("input",function(e){
+  var t=e.target;
+  if(t&&t.tagName==="TEXTAREA"&&t.classList&&t.classList.contains("pv-prose")){
+    t.style.height="auto";
+    t.style.height=(t.scrollHeight+2)+"px";
+    scheduleSize();
+  }
+},true);
 window.addEventListener("DOMContentLoaded",function(){
   scheduleSize();
   if(document.fonts&&document.fonts.ready){document.fonts.ready.then(scheduleSize);}
@@ -317,7 +340,7 @@ window.addEventListener("DOMContentLoaded",function(){
     if(document.body)ro.observe(document.body);
   }
   if(typeof MutationObserver!=="undefined"&&document.body){
-    var mo=new MutationObserver(scheduleSize);
+    var mo=new MutationObserver(function(){if(!sizingProse)scheduleSize();});
     mo.observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});
   }
 });

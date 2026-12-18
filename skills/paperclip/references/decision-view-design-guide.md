@@ -26,6 +26,7 @@ Design stance: **calm, crisp, editorial, dense without chrome.** Hierarchy comes
    - Budget allocations use a proportional color-coded `.pv-stacked-bar` + filled-track `.pv-slider`s + icon-only lock `.pv-icon-btn`s.
    - Specs are pure editorial outlines with left mono section numbers, quiet `.pv-icon-btn` approve/comment icons, and `.pv-callout` only where commented.
 4. **Make tweaks effortless and keep quiet controls out of the way.**
+   - **Inline height budget:** Keep the initial inline view under **~560px tall** (inline frames cap at `640px`). When a decision has multiple sections (e.g. deal terms + reply email, or cohort + guardrails + invite), split secondary sections into `.pv-tabs` or progressive disclosure so the default view fits cleanly without scrolling.
    - Use progressive disclosure (`.pv-ghost-btn` `+ Add note` or `.pv-callout` only when active — **never** leave a lonely empty text input sitting at the bottom of a card).
    - Dim and/or strike through skipped, ignored, cut, held, or archived rows (`.pv-row--dimmed`, `.pv-strike`) so the reviewer immediately feels the list clearing out.
    - Use filled-track sliders (`.pv-slider` with `--pv-pct`), `.pv-prose` without resize grips, and `.pv-mono` (tabular numerals) for all numbers, counts, percentages, costs, and IDs.
