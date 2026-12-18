@@ -12,6 +12,10 @@ export type GenericPlanNode = {
   removed: number;
 };
 
+export function isPlanInspectionUtilityQuery(query: string): boolean {
+  return /^\s*(?:prepare\s+plan_[0-9a-f]+\s+as\b|execute\s+plan_[0-9a-f]+\b|deallocate\s+plan_[0-9a-f]+\b|explain\s*\(|set\s+plan_cache_mode\b|reset\s+plan_cache_mode\b)/i.test(query);
+}
+
 export async function captureClientQueries<T>(
   planDb: ReturnType<typeof createDb>,
   fn: () => Promise<T>,
@@ -20,7 +24,7 @@ export async function captureClientQueries<T>(
   const client = planDb.$client as unknown as { unsafe: (...args: unknown[]) => unknown };
   const origUnsafe = client.unsafe.bind(client);
   client.unsafe = (query: unknown, params?: unknown, opts?: unknown) => {
-    if (typeof query === "string") {
+    if (typeof query === "string" && !isPlanInspectionUtilityQuery(query)) {
       queries.push({ query, params: Array.isArray(params) ? params : [] });
     }
     return origUnsafe(query, params, opts);
@@ -32,7 +36,7 @@ export async function captureClientQueries<T>(
   }
 }
 
-function flattenPlan(node: Record<string, unknown>, out: GenericPlanNode[] = []): GenericPlanNode[] {
+export function flattenPlan(node: Record<string, unknown>, out: GenericPlanNode[] = []): GenericPlanNode[] {
   out.push({
     type: String(node["Node Type"] ?? ""),
     index: typeof node["Index Name"] === "string" ? node["Index Name"] : undefined,
@@ -51,6 +55,9 @@ export async function explainGenericPlanTree(
   planDb: ReturnType<typeof createDb>,
   captured: CapturedQuery,
 ): Promise<Record<string, unknown>> {
+  if (isPlanInspectionUtilityQuery(captured.query)) {
+    throw new Error(`Refusing to prepare plan-inspection utility statement: ${captured.query.slice(0, 80)}`);
+  }
   const stmtName = `plan_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
   await planDb.$client.unsafe("SET plan_cache_mode = force_generic_plan");
   try {
