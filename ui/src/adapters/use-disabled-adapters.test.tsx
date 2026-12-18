@@ -2,8 +2,10 @@
 
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { focusManager, QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ADAPTERS_LIST_STALE_TIME_MS } from "./adapters-query";
+import { queryKeys } from "@/lib/queryKeys";
 import { useAdapterCapabilities } from "./use-adapter-capabilities";
 import { useAdapterRegistryLoaded, useDisabledAdaptersSync } from "./use-disabled-adapters";
 
@@ -42,9 +44,11 @@ describe("useDisabledAdaptersSync", () => {
     flushSync(() => {
       root.unmount();
     });
+    focusManager.setFocused(undefined);
     queryClient.unmount();
     queryClient.clear();
     container.remove();
+    vi.restoreAllMocks();
     vi.clearAllMocks();
   });
 
@@ -60,7 +64,10 @@ describe("useDisabledAdaptersSync", () => {
     expect(mockAdaptersApi.list).not.toHaveBeenCalled();
   });
 
-  it("shares a single unscoped adaptersApi.list call across capabilities, disabled sync, and registry loaded without window-focus refetch", async () => {
+  it("shares a single unscoped adaptersApi.list call across capabilities, disabled sync, and registry loaded without window-focus refetch even once stale", async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const controlFetch = vi.fn().mockResolvedValue("ok");
     mockAdaptersApi.list.mockResolvedValue([
       {
         type: "claude_local",
@@ -83,6 +90,11 @@ describe("useDisabledAdaptersSync", () => {
       useDisabledAdaptersSync();
       useAdapterRegistryLoaded();
       useAdapterCapabilities();
+      useQuery({
+        queryKey: ["adapters-focus-control"],
+        queryFn: controlFetch,
+        staleTime: ADAPTERS_LIST_STALE_TIME_MS,
+      });
       return null;
     }
 
@@ -95,13 +107,20 @@ describe("useDisabledAdaptersSync", () => {
     });
 
     await vi.waitFor(() => {
-      expect(mockAdaptersApi.list).toHaveBeenCalledTimes(1);
+      expect(queryClient.getQueryData(queryKeys.adapters.all)).toBeDefined();
+      expect(queryClient.getQueryData(["adapters-focus-control"])).toBe("ok");
     });
+    expect(mockAdaptersApi.list).toHaveBeenCalledTimes(1);
     expect(mockAdaptersApi.list).toHaveBeenCalledWith();
+    expect(controlFetch).toHaveBeenCalledTimes(1);
 
+    now += ADAPTERS_LIST_STALE_TIME_MS + 1_000;
     focusManager.setFocused(false);
     focusManager.setFocused(true);
-    await Promise.resolve();
+
+    await vi.waitFor(() => {
+      expect(controlFetch).toHaveBeenCalledTimes(2);
+    });
     expect(mockAdaptersApi.list).toHaveBeenCalledTimes(1);
   });
 });
