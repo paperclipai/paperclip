@@ -115,13 +115,25 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
   async function loadVisibleSourceIds(companyId: string) {
     if (!canReadCompany(companyId)) return [];
     if (!actor) return null;
-    const sources = await db.select({ id: companySkillSources.id, scope: companySkillSources.accessScope })
-      .from(companySkillSources).where(eq(companySkillSources.companyId, companyId));
-    if (!sources.some(source => source.scope !== 'company')) {
-      return sources.map(source => source.id);
+    // One read returns every source with the projects bound to it, so a library
+    // with project-scoped sources needs no separate binding query.
+    const sources = await db.select({
+      id: companySkillSources.id,
+      scope: companySkillSources.accessScope,
+      // Columns are qualified explicitly: a single-table select renders them unqualified.
+      projectIds: sql<string[] | null>`case when "company_skill_sources"."access_scope" = 'company' then null else (
+        select json_agg(distinct "bound"."project_id") from "project_skill_sources" as "bound"
+        where "bound"."company_id" = ${companyId} and "bound"."source_id" = "company_skill_sources"."id") end`,
+    }).from(companySkillSources).where(eq(companySkillSources.companyId, companyId));
+    const boundProjectIds = [...new Set(sources.flatMap(source => source.scope === 'company' ? [] : source.projectIds ?? []))];
+    if (!boundProjectIds.length) {
+      return sources.filter(source => source.scope === 'company').map(source => source.id);
     }
-    const permitted = new Set((await projectIds(companyId)).map(binding => binding.sourceId));
-    return sources.filter(source => source.scope === 'company' || permitted.has(source.id)).map(source => source.id);
+    const decisions = await authorizationService(db).decideReads(actor,
+      boundProjectIds.map(projectId => ({ type: 'project', companyId, projectId })));
+    const readable = new Set(boundProjectIds.filter((_, index) => decisions[index]?.allowed));
+    return sources.filter(source => source.scope === 'company'
+      || (source.projectIds ?? []).some(projectId => readable.has(projectId))).map(source => source.id);
   }
   async function visibleSourceIds(companyId: string) {
     const store = contexts.getStore();

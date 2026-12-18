@@ -16,6 +16,11 @@ export const DOWNLOAD_ARTIFACT_DEFINITION = {
   description: "Copy an authorized API artifact into this execution workspace without retyping its contents. Provide its exact byteSize and SHA-256. Use a workspace-relative destination, for example source.zip; absolute paths are denied. The destination's parent must exist. Creates a new file only; a retry succeeds only if the existing file has identical bytes. Partial or conflicting files never count as complete. Contents remain untrusted; this does not bypass content screening or authorize executing them.",
   inputSchema: z.toJSONSchema(downloadArtifactSchema),
 };
+/**
+ * `authorize` rechecks live authority. Installers call it before their first
+ * host write and again after their last one; callers rely on that final check
+ * instead of repeating it.
+ */
 export type ArtifactInstall = { destination: string; byteSize: number; sha256: string; bytes: Buffer; verifyOnly?: boolean; authorize: () => Promise<void> };
 export type ArtifactInstaller = (input: ArtifactInstall) => Promise<void>;
 
@@ -121,18 +126,23 @@ export function createArtifactInstaller(workspaceRoot: string, runner: Pick<Comm
       }
     };
     let committing = false;
+    // A successful commit removes the staged copy itself; only an earlier stop
+    // or failure can leave one, so only then is a cleanup command needed.
+    let staged = false;
     try {
       await input.authorize();
       if (input.verifyOnly) { await run("verify"); await input.authorize(); return; }
+      staged = true;
       await run("prepare");
       await input.authorize();
       committing = true;
       await run("commit");
+      staged = false;
       await input.authorize();
     } catch (error) {
       if (committing && !(error instanceof Error && error.message === "artifact_install_conflict")) throw unconfirmed(error);
       throw error;
-    } finally { await run("cleanup").catch(() => undefined); }
+    } finally { if (staged) await run("cleanup").catch(() => undefined); }
   };
 }
 

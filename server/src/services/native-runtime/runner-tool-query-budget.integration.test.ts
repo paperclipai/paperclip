@@ -1,10 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
-import { companies, companySkills, companySkillSources, documents, issueDocuments, issues } from "@paperclipai/db";
+import { companies, companySkills, companySkillSources, documents, issueDocuments, issues, projectSkillSources } from "@paperclipai/db";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
 import { documentService } from "../documents.js";
+import { createArtifactInstaller } from "./artifact-transfer.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
 // The authority binds the run with one joined heartbeat_runs/issues/agents read.
@@ -66,6 +67,44 @@ describe("runner tool query budget", () => {
     const denied = await authority.execute({ tool: "read_assigned_skill", callId: randomUUID(), arguments: { skill: "fixture/hidden" } });
     expect(denied).toMatchObject({ outcome: "failed", code: "runner_skill_not_assigned" });
     expect(queries.filter(query => RUN_BIND.test(query))).toHaveLength(1);
+  });
+
+  it("searches skills with one visibility read when the actor is unchanged", async () => {
+    const { f, execute } = await measuredAuthority();
+    const [boundSource] = await server.db.insert(companySkillSources).values({ companyId: f.companyId, repositoryUrl: "https://example.invalid/b",
+      fullName: "fixture/bound", trackingRef: "main", accessScope: "projects" }).returning();
+    await server.db.insert(projectSkillSources).values({ companyId: f.companyId, projectId: f.projectId, sourceId: boundSource.id,
+      repositoryUrl: "https://example.invalid/b", trackingRef: "main", active: true, status: "ready" });
+    const [hiddenSource] = await server.db.insert(companySkillSources).values({ companyId: f.companyId, repositoryUrl: "https://example.invalid/h",
+      fullName: "fixture/hidden", trackingRef: "main", accessScope: "projects" }).returning();
+    await server.db.insert(companySkills).values([
+      { companyId: f.companyId, key: "fixture/open-helper", slug: "open-helper", name: "Open helper", markdown: "# Open" },
+      { companyId: f.companyId, key: "fixture/bound-helper", slug: "bound-helper", name: "Bound helper", markdown: "# Bound", accessSourceId: boundSource.id },
+      { companyId: f.companyId, key: "fixture/hidden-helper", slug: "hidden-helper", name: "Hidden helper", markdown: "# Hidden", accessSourceId: hiddenSource.id },
+    ]);
+    const { result, queries } = await execute("search_skills", { query: "helper" });
+    expect(result.skills.map((skill: { key: string }) => skill.key).sort()).toEqual(["fixture/bound-helper", "fixture/open-helper"]);
+    // The run is rechecked after the read; the same actor's visibility is not recomputed.
+    expect(queries.filter(query => RUN_BIND.test(query))).toHaveLength(2);
+    expect(queries.filter(query => /^select .* from "company_skills"/s.test(query))).toHaveLength(1);
+    expect(queries.filter(query => /^select .* from "company_skill_sources"/s.test(query))).toHaveLength(1);
+  });
+
+  it("downloads an artifact with four authority checks and two host commands", async () => {
+    const phases: string[] = [];
+    const runner = { execute: async (input: { args?: string[] }) => {
+      phases.push(JSON.parse(input.args!.at(-1)!).phase);
+      return { exitCode: 0, signal: null, stdout: "ok", stderr: "", timedOut: false, pid: null, startedAt: null };
+    } };
+    const { f, execute } = await measuredAuthority({ executionTargetKind: "remote", workspaceRoot: "/remote/workspace",
+      installRemoteArtifact: createArtifactInstaller("/remote/workspace", runner) });
+    const bytes = Buffer.from("API escape hatch fixture\n");
+    const { result, queries } = await execute("download_artifact", { artifactId: f.artifactId, destination: "sample-copy.txt",
+      byteSize: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
+    expect(result).toMatchObject({ outcome: "completed", artifactId: f.artifactId });
+    expect(phases).toEqual(["prepare", "commit"]);
+    // Before the storage read, after it, and after each host command.
+    expect(queries.filter(query => RUN_BIND.test(query))).toHaveLength(4);
   });
 
   it("binds once for get_identity", async () => {

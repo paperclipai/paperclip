@@ -87,6 +87,11 @@ const summaryColumns = {
 
 const fail = (code: string, message: string) => ({ outcome: "failed", code, message });
 
+/** Skill visibility depends only on the actor; equal actors see the same skills. */
+function privacyIdentity(actor: AuthorizationActor): string {
+  return JSON.stringify(actor);
+}
+
 function escapeLike(value: string): string {
   return value.replace(/[\\%_]/g, character => `\\${character}`);
 }
@@ -192,16 +197,22 @@ export async function executeSkillLibraryTool(input: {
       asc(companySkills.id),
     ).limit(args.limit + 1);
 
-    const currentAccess = skillAccessService(input.db, await input.authorize());
-    const allowed = await input.db.select({ id: companySkills.id }).from(companySkills).where(and(
-      eq(companySkills.companyId, input.companyId), await currentAccess.condition(input.companyId),
-      rows.length ? or(...rows.map(row => eq(companySkills.id, row.id))) : sql`false`,
-    ));
-    const permitted = new Set(allowed.map(row => row.id));
+    // Recheck the run after the read. The read applied this actor's visibility,
+    // so rows are filtered again only when the privacy actor itself changed.
+    const currentActor = await input.authorize();
+    let permitted: Set<string> | null = null;
+    if (privacyIdentity(currentActor) !== privacyIdentity(actor)) {
+      const currentAccess = skillAccessService(input.db, currentActor);
+      const allowed = await input.db.select({ id: companySkills.id }).from(companySkills).where(and(
+        eq(companySkills.companyId, input.companyId), await currentAccess.condition(input.companyId),
+        rows.length ? or(...rows.map(row => eq(companySkills.id, row.id))) : sql`false`,
+      ));
+      permitted = new Set(allowed.map(row => row.id));
+    }
     const assignedKeys = input.assignedSkillKeys ?? new Set<string>();
     const pageRows = rows.slice(0, args.limit);
     const skills = pageRows
-      .filter(row => permitted.has(row.id))
+      .filter(row => !permitted || permitted.has(row.id))
       .map(({ _score: _ignoredScore, _installCount: _ignoredInstallCount, ...skill }) => ({
         ...skill,
         assigned: assignedKeys.has(skill.key),
