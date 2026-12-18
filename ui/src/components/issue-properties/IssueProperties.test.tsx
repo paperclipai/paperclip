@@ -339,4 +339,38 @@ describe("IssueProperties lazy query gating", () => {
     expect(accessApi.listUserDirectory).not.toHaveBeenCalled();
     expect(issuesApi.listLabels).not.toHaveBeenCalled();
   });
+
+  it("forwards AbortSignal and reuses warm cache when opening the Parent picker", async () => {
+    vi.mocked(issuesApi.list).mockResolvedValue([
+      makeIssue({ id: "issue-uuid-2", identifier: "ABC-2", title: "Parent candidate", displayStatus: "in_review" }),
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <IssueProperties issue={makeIssue()} onUpdate={vi.fn()} sidePanelContentOnly />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    const parentRow = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("None") && button.closest("div")?.previousElementSibling?.textContent?.includes("Parent"),
+    ) ?? Array.from(container.querySelectorAll("div")).find((div) => div.textContent?.trim() === "Parent")?.nextElementSibling?.querySelector("button");
+    expect(parentRow).toBeTruthy();
+
+    await act(async () => {
+      parentRow!.click();
+    });
+    await flush();
+
+    expect(issuesApi.list).toHaveBeenCalledTimes(1);
+    expect(issuesApi.list).toHaveBeenCalledWith(
+      "company-1",
+      undefined,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+  });
 });

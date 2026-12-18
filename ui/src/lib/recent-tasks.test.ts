@@ -8,6 +8,7 @@ import {
   RECENT_TASKS_UPDATED_EVENT,
   applyServerRecentTasks,
   beginRecentTasksFetch,
+  consumeOwnRecentTaskMutationEcho,
   getRecentTasksStorageKey,
   importLegacyRecentTasks,
   readRecentTasks,
@@ -367,5 +368,31 @@ describe("recent task client mirror", () => {
     recordRecentTask({ ...issue("visible"), hiddenAt: null }, "user-1", 100);
 
     expect(readRecentTasks(storageKey, "company-1").map((entry) => entry.id)).toEqual(["visible"]);
+  });
+
+  it("consumes exactly one self-echo per local recent-tasks mutation and releases on failure or no-op", async () => {
+    vi.useFakeTimers();
+    try {
+      api.record.mockResolvedValueOnce({ entry: { issueId: "1", recordedAt: new Date(100).toISOString() } });
+      recordRecentTask(issue("1"), "user-1", 100);
+      expect(consumeOwnRecentTaskMutationEcho("company-1", "recent_tasks.recorded")).toBe(true);
+      expect(consumeOwnRecentTaskMutationEcho("company-1", "recent_tasks.recorded")).toBe(false);
+
+      api.record.mockResolvedValueOnce({ entry: null });
+      recordRecentTask(issue("2"), "user-1", 200);
+      await vi.runAllTimersAsync();
+      expect(consumeOwnRecentTaskMutationEcho("company-1", "recent_tasks.recorded")).toBe(false);
+
+      api.remove.mockRejectedValue(new Error("offline"));
+      removeRecentTask("company-1", "1", "user-1");
+      await vi.runAllTimersAsync();
+      expect(consumeOwnRecentTaskMutationEcho("company-1", "recent_tasks.removed")).toBe(false);
+
+      api.record.mockResolvedValueOnce({ entry: { issueId: "3", recordedAt: new Date(300).toISOString() } });
+      recordRecentTask(issue("3"), "user-1", 300);
+      expect(consumeOwnRecentTaskMutationEcho("company-1", "recent_tasks.recorded", Date.now() + 15_000)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
