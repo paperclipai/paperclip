@@ -2314,6 +2314,15 @@ mod tests {
     }
 
     #[test]
+    fn tool_catalog_matches_driver_limit() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../src/drivers/aws-agentcore/tool-catalog.json");
+        let catalog: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        assert_eq!(catalog["maxOperations"], MAX_AGENTCORE_TOOLS);
+    }
+
+    #[test]
     fn stop_runtime_targets_the_runtime_arn_and_endpoint_qualifier() {
         let config = config();
         let (runtime_arn, qualifier) = stop_runtime_target(&config);

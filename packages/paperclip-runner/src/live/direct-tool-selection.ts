@@ -2,24 +2,15 @@ import { setImmediate } from "node:timers/promises";
 import { runAttachToolCatalogBytes, runAttachToolCatalogByteLimit } from "../control-plane/durable-prp-control-plane.js";
 import { codexSemanticToolSpecs } from "../drivers/codex/codex-driver-values.js";
 import { admitToolInputSchema } from "../drivers/tool-input-schema.js";
-import { antigravityBridgeToolListBudget } from "../drivers/tool-list-budget.js";
+import type { NativeToolCatalog } from "../contracts/types.js";
+import { bridgeToolListBudget } from "../drivers/tool-list-budget.js";
 import {
-  authorizedToolSetForProvider,
+  authorizedToolSet,
   RUNNER_AUTHORIZED_TOOL_BYTES,
   RUNNER_AUTHORIZED_TOOL_LIMIT,
-  type CapabilityRunnerdCodexTransportOptions,
 } from "./runnerd-codex-transport.js";
 
-type Provider = NonNullable<CapabilityRunnerdCodexTransportOptions["provider"]>;
 type Definition = Readonly<Record<string, unknown>>;
-
-function operationLimit(provider: Provider) {
-  switch (provider) {
-    case "aws_agentcore": return 64;
-    case "claude_managed": return 128;
-    default: return RUNNER_AUTHORIZED_TOOL_LIMIT;
-  }
-}
 
 function bytes(value: unknown) {
   return Buffer.byteLength(JSON.stringify(value), "utf8");
@@ -33,24 +24,28 @@ function usable(tool: Definition): tool is Definition & { inputSchema: Record<st
 }
 
 export async function selectRunnerDirectTools<T extends Definition>(input: {
-  provider: Provider;
-  acpxAgent?: string;
+  toolCatalog?: NativeToolCatalog;
   extraMcpServerCount?: number;
   reservedRunAttachBytes?: number;
   reserved: readonly Definition[];
   authorizedCandidates(limit: number): AsyncIterable<T | null> | Iterable<T | null>;
 }): Promise<T[]> {
-  if (input.provider === "opencode") return [];
+  const { toolCatalog } = input;
+  if (toolCatalog?.appToolDelivery === "deferred") return [];
   const required = [...input.reserved, ...codexSemanticToolSpecs()];
-  const slots = operationLimit(input.provider) - required.length;
-  if (slots <= 0) return [];
-  const catalogLimit = Math.min(RUNNER_AUTHORIZED_TOOL_BYTES, runAttachToolCatalogByteLimit(input.reservedRunAttachBytes));
+  const slots = Math.min(RUNNER_AUTHORIZED_TOOL_LIMIT, toolCatalog?.maxOperations ?? Infinity) - required.length;
+  if (!Number.isInteger(slots) || slots <= 0) return [];
+  const catalogLimit = Math.min(
+    RUNNER_AUTHORIZED_TOOL_BYTES,
+    runAttachToolCatalogByteLimit(input.reservedRunAttachBytes),
+    toolCatalog?.maxBytes ?? Infinity,
+  );
   const catalogBytes = (tools: readonly Definition[]) =>
-    runAttachToolCatalogBytes(authorizedToolSetForProvider(input.provider, tools));
+    runAttachToolCatalogBytes(authorizedToolSet(tools));
   let remaining = catalogLimit - catalogBytes(required);
   if (!(remaining > 0)) return [];
-  const bridge = input.provider === "acpx" && input.acpxAgent === "antigravity"
-    ? antigravityBridgeToolListBudget(input.extraMcpServerCount)
+  const bridge = toolCatalog?.bridge
+    ? bridgeToolListBudget(toolCatalog.bridge, input.extraMcpServerCount)
     : null;
   const bridgeBytes = (tool: Definition) => bridge ? bytes(tool) + bridge.perToolOverheadBytes : 0;
   let bridgeRemaining = bridge ? bridge.maxBytes - required.reduce((n, tool) => n + bridgeBytes(tool), 0) : Infinity;
