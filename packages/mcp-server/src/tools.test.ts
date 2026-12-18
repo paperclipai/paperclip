@@ -497,18 +497,20 @@ describe("paperclip MCP tools", () => {
     }
   });
 
-  it("overrides default PAPERCLIP_RUN_ID per call and rejects malformed runId", async () => {
+  it("keeps process-pinned PAPERCLIP_RUN_ID ahead of per-call runId and rejects malformed runId", async () => {
     const fetchMock = vi.fn().mockResolvedValue(mockJsonResponse({ ok: true }));
     vi.stubGlobal("fetch", fetchMock);
 
-    const overrideRunId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const attemptedOverrideRunId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     await getTool("paperclipAddComment").execute({
       issueId: "PAP-11",
-      body: "Per-turn override",
-      runId: overrideRunId,
+      body: "Per-turn attempt while pinned",
+      runId: attemptedOverrideRunId,
     });
     const [, overrideInit] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect((overrideInit.headers as Record<string, string>)["X-Paperclip-Run-Id"]).toBe(overrideRunId);
+    expect((overrideInit.headers as Record<string, string>)["X-Paperclip-Run-Id"]).toBe(
+      "33333333-3333-3333-3333-333333333333",
+    );
 
     const invalidResult = await getTool("paperclipAddComment").execute({
       issueId: "PAP-11",
