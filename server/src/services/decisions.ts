@@ -6,6 +6,7 @@ import type { Db } from "@paperclipai/db";
 import { databaseWorkScopeKey, companyMemberships, decisionBundles, decisionEffectExecutions, decisions, decisionTargetIssues, heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
 import { ATTENTION_SOURCE_KINDS, decisionEffectTargetIssueIds } from "@paperclipai/shared";
 import type { AttentionArchiveManifestEntry, DecisionEffect, DecisionInput, DecisionOption, DecisionStatsCounts, DecisionStatsResponse } from "@paperclipai/shared";
+import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 import { conflict, forbidden, notFound, tooManyRequests, unprocessable } from "../errors.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
@@ -313,13 +314,25 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
   }
 
   const get = (id: string) => db.select().from(decisions).where(eq(decisions.id, id)).then((rows) => rows[0] ?? null);
-  async function outcome(id: string) {
-    const decision = await get(id);
-    const executions = await db.select().from(decisionEffectExecutions).where(eq(decisionEffectExecutions.decisionId, id)).orderBy(asc(decisionEffectExecutions.effectIndex));
-    return { ...decision, executions };
+  const listExecutions = (id: string) => db.select().from(decisionEffectExecutions)
+    .where(eq(decisionEffectExecutions.decisionId, id))
+    .orderBy(asc(decisionEffectExecutions.effectIndex));
+  async function outcome(id: string, prefetchedDecision?: DecisionRow) {
+    if (prefetchedDecision) {
+      const executions = await listExecutions(id);
+      return { ...prefetchedDecision, executions };
+    }
+    const [decisionResult, executionsResult] = await Promise.allSettled([
+      get(id),
+      listExecutions(id),
+    ]);
+    if (decisionResult.status === "rejected") throw decisionResult.reason;
+    if (executionsResult.status === "rejected") throw executionsResult.reason;
+    return { ...decisionResult.value, executions: executionsResult.value };
   }
 
   async function list(companyId: string, filter: { status?: string; bundleId?: string; targetIssueId?: string; originAgentId?: string; limit?: number } = {}) {
+    if (filter.limit !== undefined && filter.limit <= 0) return [];
     const conditions: SQL[] = [sql`d.company_id = ${companyId}`];
     if (filter.status) conditions.push(statusFilterSql(filter.status));
     if (filter.bundleId) conditions.push(sql`d.bundle_id = ${filter.bundleId}`);
@@ -334,14 +347,93 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
       )`);
     }
     const whereClause = sql.join(conditions, sql` AND `);
-    const limit = Math.min(filter.limit ?? 50, 100);
+    const limitSql = sqlPositiveIntLiteral(Math.min(filter.limit ?? 50, 100));
+    const includeOpenTargets = !filter.status || filter.status === "open";
+    const includeTerminalExecutions = !filter.status || filter.status !== "open";
+    const openStatusGuard = filter.status === "open" ? sql`` : sql`d.status = 'open' AND `;
+    const terminalStatusGuard = filter.status && filter.status !== "open" ? sql`` : sql`d.status <> 'open' AND `;
+    const issueTargetsSelect = includeOpenTargets
+      ? sql`issue_targets.rows AS "currentIssueTargets"`
+      : sql`'[]'::jsonb AS "currentIssueTargets"`;
+    const attentionTargetsSelect = includeOpenTargets
+      ? sql`attention_targets.rows AS "currentAttentionStates"`
+      : sql`'[]'::jsonb AS "currentAttentionStates"`;
+    const execRowsSelect = includeTerminalExecutions
+      ? sql`exec_rows.rows AS "terminalExecutions"`
+      : sql`'[]'::jsonb AS "terminalExecutions"`;
+    const openTargetsJoins = includeOpenTargets
+      ? sql`
+      LEFT JOIN LATERAL (
+        SELECT COALESCE(
+          jsonb_agg(
+            jsonb_build_object(
+              'id', i.id,
+              'updatedAt', i.updated_at
+            )
+          ),
+          '[]'::jsonb
+        ) AS rows
+        FROM decision_target_issues dti
+        INNER JOIN issues i
+          ON i.company_id = ${companyId}
+         AND i.id = dti.issue_id
+        WHERE ${openStatusGuard}dti.company_id = ${companyId}
+          AND dti.decision_id = d.id
+      ) issue_targets ON true
+      LEFT JOIN LATERAL (
+        SELECT COALESCE(
+          jsonb_agg(
+            jsonb_build_object(
+              'sourceKind', dr.source_kind,
+              'sourceId', dr.source_id,
+              'version', dr.version,
+              'sourceActivityAt', dr.source_activity_at,
+              'archivedAt', dr.archived_at
+            )
+          ),
+          '[]'::jsonb
+        ) AS rows
+        FROM jsonb_each(d.target_snapshots) AS snap(key, val)
+        INNER JOIN decision_retention dr
+          ON dr.company_id = ${companyId}
+         AND dr.source_kind = snap.val -> 'attentionArchive' ->> 'sourceKind'
+         AND dr.source_id = snap.val -> 'attentionArchive' ->> 'sourceId'
+        WHERE ${openStatusGuard}snap.key LIKE 'attention:%'
+          AND jsonb_typeof(snap.val -> 'attentionArchive') = 'object'
+      ) attention_targets ON true`
+      : sql``;
+    const execRowsJoin = includeTerminalExecutions
+      ? sql`
+      LEFT JOIN LATERAL (
+        SELECT COALESCE(
+          jsonb_agg(
+            jsonb_build_object(
+              'id', e.id,
+              'decisionId', e.decision_id,
+              'effectIndex', e.effect_index,
+              'effectType', e.effect_type,
+              'targetIssueId', e.target_issue_id,
+              'status', e.status,
+              'result', e.result,
+              'error', e.error,
+              'activityLogId', e.activity_log_id,
+              'executedAt', e.executed_at
+            )
+            ORDER BY e.effect_index ASC
+          ),
+          '[]'::jsonb
+        ) AS rows
+        FROM decision_effect_executions e
+        WHERE ${terminalStatusGuard}e.decision_id = d.id
+      ) exec_rows ON true`
+      : sql``;
     const rows = await db.execute<RawDecisionListRow>(sql`
       WITH matched_decisions AS (
         SELECT d.*
         FROM decisions d
         WHERE ${whereClause}
         ORDER BY d.created_at DESC
-        LIMIT ${limit}
+        LIMIT ${limitSql}
       )
       SELECT
         d.id AS "id",
@@ -369,73 +461,10 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
         d.metadata AS "metadata",
         d.created_at AS "createdAt",
         d.updated_at AS "updatedAt",
-        issue_targets.rows AS "currentIssueTargets",
-        attention_targets.rows AS "currentAttentionStates",
-        exec_rows.rows AS "terminalExecutions"
-      FROM matched_decisions d
-      LEFT JOIN LATERAL (
-        SELECT COALESCE(
-          jsonb_agg(
-            jsonb_build_object(
-              'id', i.id,
-              'updatedAt', i.updated_at
-            )
-          ),
-          '[]'::jsonb
-        ) AS rows
-        FROM decision_target_issues dti
-        INNER JOIN issues i
-          ON i.company_id = ${companyId}
-         AND i.id = dti.issue_id
-        WHERE d.status = 'open'
-          AND dti.company_id = ${companyId}
-          AND dti.decision_id = d.id
-      ) issue_targets ON true
-      LEFT JOIN LATERAL (
-        SELECT COALESCE(
-          jsonb_agg(
-            jsonb_build_object(
-              'sourceKind', dr.source_kind,
-              'sourceId', dr.source_id,
-              'version', dr.version,
-              'sourceActivityAt', dr.source_activity_at,
-              'archivedAt', dr.archived_at
-            )
-          ),
-          '[]'::jsonb
-        ) AS rows
-        FROM jsonb_each(d.target_snapshots) AS snap(key, val)
-        INNER JOIN decision_retention dr
-          ON dr.company_id = ${companyId}
-         AND dr.source_kind = snap.val -> 'attentionArchive' ->> 'sourceKind'
-         AND dr.source_id = snap.val -> 'attentionArchive' ->> 'sourceId'
-        WHERE d.status = 'open'
-          AND snap.key LIKE 'attention:%'
-          AND jsonb_typeof(snap.val -> 'attentionArchive') = 'object'
-      ) attention_targets ON true
-      LEFT JOIN LATERAL (
-        SELECT COALESCE(
-          jsonb_agg(
-            jsonb_build_object(
-              'id', e.id,
-              'decisionId', e.decision_id,
-              'effectIndex', e.effect_index,
-              'effectType', e.effect_type,
-              'targetIssueId', e.target_issue_id,
-              'status', e.status,
-              'result', e.result,
-              'error', e.error,
-              'activityLogId', e.activity_log_id,
-              'executedAt', e.executed_at
-            )
-            ORDER BY e.effect_index ASC
-          ),
-          '[]'::jsonb
-        ) AS rows
-        FROM decision_effect_executions e
-        WHERE d.status <> 'open'
-          AND e.decision_id = d.id
-      ) exec_rows ON true
+        ${issueTargetsSelect},
+        ${attentionTargetsSelect},
+        ${execRowsSelect}
+      FROM matched_decisions d${openTargetsJoins}${execRowsJoin}
       ORDER BY d.created_at DESC
     `);
     if (rows.length === 0) return [];
@@ -752,7 +781,7 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
       const current = await get(id);
       if (!current) return null;
       if (current.status !== "decided" || current.executionStatus !== "running") {
-        return { outcome: await outcome(id), resumed: false };
+        return { outcome: await outcome(id, current), resumed: false };
       }
       // Recovery derives authority from the current claim inside the shared flight.
       const actor = userActor ?? (current.decidedByUserId
