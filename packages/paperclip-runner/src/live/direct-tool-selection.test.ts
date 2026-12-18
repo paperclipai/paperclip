@@ -38,7 +38,7 @@ it.each([
 
 it("does no candidate work for deferred delivery, inherited-only, or exhausted budgets", async () => {
   const authorizedCandidates = vi.fn(() => []);
-  const input = { reserved, authorizedCandidates };
+  const input = { toolCatalog: undefined, reserved, authorizedCandidates };
   expect(await selectRunnerDirectTools({ ...input, toolCatalog: OPENCODE_TOOL_CATALOG })).toEqual([]);
   expect(await selectRunnerDirectTools({ ...input, toolCatalog: { maxOperations: reserved.length + lifecycle.length } })).toEqual([]);
   expect(await selectRunnerDirectTools({ ...input, reservedRunAttachBytes: runAttachToolCatalogByteLimit() })).toEqual([]);
@@ -51,7 +51,7 @@ it("matches run.attach UTF-8 bytes exactly with completion tool projection and c
   const candidates = [definition("emoji", "🙂".repeat(3000)), definition("smaller")];
   const reserve = runAttachToolCatalogByteLimit() - encoded([...reserved, ...candidates]);
   const select = (reservedRunAttachBytes: number) => selectRunnerDirectTools({
-    reserved, reservedRunAttachBytes, authorizedCandidates: () => candidates,
+    toolCatalog: undefined, reserved, reservedRunAttachBytes, authorizedCandidates: () => candidates,
   });
   const maxBytes = encoded([...reserved, ...candidates]);
   const selectByCapability = (maxBytes: number, reservedRunAttachBytes = 0) => selectRunnerDirectTools({
@@ -77,7 +77,7 @@ it("keeps higher priority tools despite an oversized entry or invalid schema in 
     definition("oversized", "oversized", { title: "a".repeat(500 * 1024) }),
     catalog[1]!,
   ];
-  expect(await selectRunnerDirectTools({ reserved, authorizedCandidates: () => candidates }))
+  expect(await selectRunnerDirectTools({ toolCatalog: undefined, reserved, authorizedCandidates: () => candidates }))
     .toEqual(catalog.slice(0, 2));
 });
 
@@ -89,7 +89,7 @@ it("rejects schemas at the extra depth introduced by the authorized tools envelo
   expect(runnerCodexDynamicToolsFit([...reserved, tooDeep])).toBe(false);
   const fits = definition("fits", "Fits", schema);
   expect(runnerCodexDynamicToolsFit([...reserved, fits])).toBe(true);
-  expect(await selectRunnerDirectTools({ reserved, authorizedCandidates: () => [tooDeep, fits] }))
+  expect(await selectRunnerDirectTools({ toolCatalog: undefined, reserved, authorizedCandidates: () => [tooDeep, fits] }))
     .toEqual([fits]);
 });
 
@@ -97,7 +97,7 @@ it("keeps a valid dense controller catalog past 10,000 nodes", async () => {
   const candidates = Array.from({ length: 110 }, (_, i) => definition(`dense_${i}`, "Dense", {
     type: "object", properties: { id: { type: "integer", enum: Array.from({ length: 100 }, (_, v) => v) } },
   }));
-  const selected = await selectRunnerDirectTools({ reserved, authorizedCandidates: () => candidates });
+  const selected = await selectRunnerDirectTools({ toolCatalog: undefined, reserved, authorizedCandidates: () => candidates });
   expect(selected).toHaveLength(candidates.length);
   expect(runnerCodexDynamicToolsFit([...reserved, ...selected])).toBe(true);
 });
@@ -112,7 +112,7 @@ it("bounds work on a long sequence of denied candidates and propagates authoriza
     }
     throw new Error("overread");
   };
-  const input = { reserved };
+  const input = { toolCatalog: undefined, reserved };
   expect(await selectRunnerDirectTools({ ...input, authorizedCandidates: candidates })).toEqual([]);
   expect(visited).toBeGreaterThan(0);
   await expect(selectRunnerDirectTools({ ...input, authorizedCandidates: () => { throw new Error("policy unavailable"); } }))

@@ -24,7 +24,8 @@ function usable(tool: Definition): tool is Definition & { inputSchema: Record<st
 }
 
 export async function selectRunnerDirectTools<T extends Definition>(input: {
-  toolCatalog?: NativeToolCatalog;
+  /** Pass the harness descriptor's capabilities.toolCatalog, including undefined for Runner defaults. */
+  toolCatalog: NativeToolCatalog | undefined;
   extraMcpServerCount?: number;
   reservedRunAttachBytes?: number;
   reserved: readonly Definition[];
