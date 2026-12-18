@@ -86,7 +86,7 @@ describe("runner tool query budget", () => {
     expect(result.skills.map((skill: { key: string }) => skill.key).sort()).toEqual(["fixture/bound-helper", "fixture/open-helper"]);
     // Visibility is checked before and after the read. Each check reads the
     // sources with their bound projects in one query.
-    expect(queries.filter(query => RUN_BIND.test(query))).toHaveLength(2);
+    expect(queries.filter(query => isAuthorityBind(query))).toHaveLength(2);
     expect(queries.filter(query => /^select .* from "company_skills"/s.test(query))).toHaveLength(2);
     expect(queries.filter(query => /^select .* from "company_skill_sources"/s.test(query))).toHaveLength(2);
     expect(queries.filter(query => /^select .* from "project_skill_sources" where/s.test(query))).toHaveLength(0);
@@ -106,7 +106,7 @@ describe("runner tool query budget", () => {
     expect(result).toMatchObject({ outcome: "completed", artifactId: f.artifactId });
     expect(phases).toEqual(["prepare", "commit"]);
     // Before the storage read, after it, and after each host command.
-    const binds = queries.flatMap((query, index) => RUN_BIND.test(query) ? [index] : []);
+    const binds = queries.flatMap((query, index) => isAuthorityBind(query) ? [index] : []);
     expect(binds).toHaveLength(4);
     // The check the installer reuses follows the "started" audit insert, so
     // no wait separates it from the installer's first host write.
