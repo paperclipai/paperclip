@@ -9,9 +9,11 @@ import {
   captureProductAnalyticsEvent,
   getFeatureFlag,
   getFeatureFlagPayload,
+  PRODUCT_ANALYTICS_CLIENT_EVENT,
   REFRESH_SESSION_REPLAY_EVENT,
   refreshSessionReplay,
   resetProductAnalyticsForTest,
+  resetProductAnalyticsIdentity,
   scrubCapturedEvent,
   setProductAnalyticsUser,
   startProductAnalytics,
@@ -360,5 +362,63 @@ describe("product analytics", () => {
     } finally {
       window.removeEventListener(REFRESH_SESSION_REPLAY_EVENT, onRefresh);
     }
+  });
+
+  it("bridges queued events, live events, feature flags, and identity reset to an external analytics plugin client", () => {
+    let onFlags: ((keys: string[], variants: Record<string, FeatureFlagValue>) => void) | null = null;
+    const unsubscribeFlags = vi.fn();
+    const externalCapture = vi.fn();
+    const externalReset = vi.fn();
+    const externalGetFlag = vi.fn((key: string) => (key === "plugin-exp" ? "variant-a" : undefined));
+    const externalGetPayload = vi.fn((key: string) => (key === "plugin-exp" ? { step: 2 } : undefined));
+
+    captureProductAnalyticsEvent("skills_surface.viewed", { tab: "installed" });
+    expect(externalCapture).not.toHaveBeenCalled();
+
+    window.dispatchEvent(
+      new CustomEvent(PRODUCT_ANALYTICS_CLIENT_EVENT, {
+        detail: {
+          userId: "paperclip-id:u1",
+          client: {
+            capture: externalCapture,
+            reset: externalReset,
+            getFeatureFlag: externalGetFlag,
+            getFeatureFlagPayload: externalGetPayload,
+            onFeatureFlags: (cb: (keys: string[], variants: Record<string, FeatureFlagValue>) => void) => {
+              onFlags = cb;
+              return unsubscribeFlags;
+            },
+          },
+        },
+      }),
+    );
+
+    expect(externalCapture).toHaveBeenCalledTimes(1);
+    expect(externalCapture).toHaveBeenCalledWith(
+      "skills_surface.viewed",
+      { tab: "installed" },
+      expect.objectContaining({ timestamp: expect.any(Date) }),
+    );
+
+    captureProductAnalyticsEvent("plugin_request_submitted", { source: "apps" });
+    expect(externalCapture).toHaveBeenCalledTimes(2);
+    expect(externalCapture).toHaveBeenLastCalledWith(
+      "plugin_request_submitted",
+      { source: "apps" },
+      expect.objectContaining({ timestamp: expect.any(Date) }),
+    );
+
+    expect(areFeatureFlagsLoaded()).toBe(false);
+    onFlags!(["plugin-exp"], { "plugin-exp": "variant-a" });
+    expect(areFeatureFlagsLoaded()).toBe(true);
+    expect(getFeatureFlag("plugin-exp", { sendEvent: false })).toBe("variant-a");
+    expect(getFeatureFlagPayload("plugin-exp")).toEqual({ step: 2 });
+
+    resetProductAnalyticsIdentity();
+    expect(externalReset).toHaveBeenCalledTimes(1);
+    expect(areFeatureFlagsLoaded()).toBe(false);
+
+    window.dispatchEvent(new CustomEvent(PRODUCT_ANALYTICS_CLIENT_EVENT, { detail: null }));
+    expect(unsubscribeFlags).toHaveBeenCalledTimes(1);
   });
 });

@@ -38,6 +38,8 @@ import {
 
 export { REFRESH_SESSION_REPLAY_EVENT };
 
+export const PRODUCT_ANALYTICS_CLIENT_EVENT = "paperclip:product-analytics-client";
+
 export type FeatureFlagValue = boolean | string;
 
 /** The posthog-js calls this module makes. */
@@ -108,6 +110,22 @@ export type ProductAnalyticsUser = {
   id: string;
   email: string | null;
   name: string | null;
+};
+
+export type ExternalProductAnalyticsClient = Pick<
+  ProductAnalyticsClient,
+  | "capture"
+  | "reset"
+  | "has_opted_out_capturing"
+  | "getFeatureFlag"
+  | "getFeatureFlagPayload"
+  | "onFeatureFlags"
+>;
+
+export type ExternalProductAnalyticsRegistration = {
+  client: ExternalProductAnalyticsClient;
+  userId?: string | null;
+  consentRequired?: boolean;
 };
 
 export type ProductAnalyticsOptions = {
@@ -282,7 +300,17 @@ type QueuedProductEvent = {
 
 const MAX_QUEUED_PRODUCT_EVENTS = 50;
 
+type ExternalState = {
+  client: ExternalProductAnalyticsClient;
+  userId: string | null;
+  consentRequired: boolean;
+  flagsLoaded: boolean;
+  flagsIdentityVersion: number;
+  unsubscribeFeatureFlags: (() => void) | null;
+};
+
 let state: State | null = null;
+let externalState: ExternalState | null = null;
 let wantedUser: ProductAnalyticsUser | null = null;
 let identifiedUserId: string | null = null;
 let preStartQueued: QueuedProductEvent[] = [];
@@ -360,15 +388,16 @@ export function hasCapturedProductEvent(onceKey: string) {
 function scopedCaptureAllowed() {
   const nav = navigator as Navigator & { globalPrivacyControl?: boolean };
   if (state?.optedOutAtLoad || nav.globalPrivacyControl || nav.doNotTrack === "1") return false;
+  const consentRequired = state?.config.consentRequired ?? externalState?.consentRequired ?? false;
   try {
     const choice = window.localStorage.getItem(DEVICE_STORAGE_KEYS.analyticsConsent);
-    return choice !== "denied" && (!state?.config.consentRequired || choice === "granted");
+    return choice !== "denied" && (!consentRequired || choice === "granted");
   } catch {
     return false;
   }
 }
 
-function sendProductEvent(client: ProductAnalyticsClient, queued: QueuedProductEvent) {
+function sendProductEvent(client: ExternalProductAnalyticsClient, queued: QueuedProductEvent) {
   const scope = queued.scope;
   if (scope) {
     if (scope.userId !== identifiedUserId || !scopedCaptureAllowed() || client.has_opted_out_capturing?.() || !client.capture) return;
@@ -386,6 +415,10 @@ export function captureProductAnalyticsEvent(event: string, properties: Record<s
   const queued = { scope, event, properties: { ...properties }, timestamp: new Date() };
   const current = state;
   if (!current) {
+    if (externalState) {
+      sendProductEvent(externalState.client, queued);
+      return;
+    }
     if (preStartQueued.length < MAX_QUEUED_PRODUCT_EVENTS) preStartQueued.push(queued);
     return;
   }
@@ -395,6 +428,69 @@ export function captureProductAnalyticsEvent(event: string, properties: Record<s
   }
   if (scope && current.queued.some(entry => entry.scope?.onceKey === scope.onceKey)) return;
   if (current.queued.length < MAX_QUEUED_PRODUCT_EVENTS) current.queued.push(queued);
+}
+
+function detachExternalProductAnalyticsClient(): void {
+  if (!externalState) return;
+  externalState.unsubscribeFeatureFlags?.();
+  externalState = null;
+  if (!state) {
+    identifiedUserId = null;
+    featureFlagIdentityVersion += 1;
+    notifyFeatureFlagListeners();
+  }
+}
+
+export function registerExternalProductAnalyticsClient(
+  registration: ExternalProductAnalyticsRegistration | null,
+): void {
+  if (!registration) {
+    detachExternalProductAnalyticsClient();
+    return;
+  }
+  externalState?.unsubscribeFeatureFlags?.();
+  const next: ExternalState = {
+    client: registration.client,
+    userId: registration.userId ?? null,
+    consentRequired: registration.consentRequired === true,
+    flagsLoaded: false,
+    flagsIdentityVersion: -1,
+    unsubscribeFeatureFlags: null,
+  };
+  externalState = next;
+  if (!state && next.userId) {
+    identifiedUserId = next.userId;
+    featureFlagIdentityVersion += 1;
+    notifyFeatureFlagListeners();
+  }
+  const unsubscribe = next.client.onFeatureFlags?.(() => {
+    if (externalState !== next) return;
+    next.flagsLoaded = true;
+    next.flagsIdentityVersion = featureFlagIdentityVersion;
+    notifyFeatureFlagListeners();
+  });
+  next.unsubscribeFeatureFlags = typeof unsubscribe === "function" ? unsubscribe : null;
+  if (!state && preStartQueued.length > 0) {
+    const queued = preStartQueued;
+    preStartQueued = [];
+    for (const event of queued) sendProductEvent(next.client, event);
+  }
+}
+
+function handleExternalProductAnalyticsClientEvent(rawEvent: Event): void {
+  const detail = (rawEvent as CustomEvent<ExternalProductAnalyticsRegistration | null | undefined>).detail;
+  if (detail === null) {
+    registerExternalProductAnalyticsClient(null);
+    return;
+  }
+  if (!detail || typeof detail !== "object" || !detail.client || typeof detail.client !== "object") {
+    return;
+  }
+  registerExternalProductAnalyticsClient(detail);
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener(PRODUCT_ANALYTICS_CLIENT_EVENT, handleExternalProductAnalyticsClientEvent);
 }
 
 function optIn(client: ProductAnalyticsClient, config: BrowserAnalyticsConfig) {
@@ -494,6 +590,16 @@ export function setProductAnalyticsUser(user: ProductAnalyticsUser | null): void
  */
 export function resetProductAnalyticsIdentity(): void {
   setProductAnalyticsUser(null);
+  if (externalState) {
+    try {
+      externalState.client.reset?.();
+    } catch {}
+    externalState.userId = null;
+    externalState.flagsLoaded = false;
+    identifiedUserId = null;
+    featureFlagIdentityVersion += 1;
+    notifyFeatureFlagListeners();
+  }
 }
 
 /**
@@ -507,10 +613,17 @@ export function cancelPendingProductAnalytics(): void {
   state = null;
 }
 
-function featureFlagsReadyClient(): ProductAnalyticsClient | null {
-  if (!state?.client || !state.flagsLoaded) return null;
-  if (state.client.has_opted_out_capturing?.()) return null;
-  return state.client;
+function activeFeatureFlagsState(): { client: ExternalProductAnalyticsClient; flagsLoaded: boolean; flagsIdentityVersion: number } | null {
+  if (state?.client) return { client: state.client, flagsLoaded: state.flagsLoaded, flagsIdentityVersion: state.flagsIdentityVersion };
+  if (externalState?.client) return externalState;
+  return null;
+}
+
+function featureFlagsReadyClient(): ExternalProductAnalyticsClient | null {
+  const active = activeFeatureFlagsState();
+  if (!active || !active.flagsLoaded) return null;
+  if (active.client.has_opted_out_capturing?.()) return null;
+  return active.client;
 }
 
 /**
@@ -556,9 +669,10 @@ export function getFeatureFlagsVersion(): number {
 }
 
 export function getFeatureFlagIdentityVersion(): number {
-  if (!featureFlagsReadyClient() || !state) return -1;
-  return state.flagsIdentityVersion === featureFlagIdentityVersion
-    ? state.flagsIdentityVersion
+  const active = activeFeatureFlagsState();
+  if (!active || !featureFlagsReadyClient()) return -1;
+  return active.flagsIdentityVersion === featureFlagIdentityVersion
+    ? active.flagsIdentityVersion
     : -1;
 }
 
@@ -575,6 +689,8 @@ export function resetProductAnalyticsForTest(): void {
   state?.unsubscribeFeatureFlags?.();
   state?.cancelSchedule?.();
   state = null;
+  externalState?.unsubscribeFeatureFlags?.();
+  externalState = null;
   wantedUser = null;
   identifiedUserId = null;
   preStartQueued = [];
