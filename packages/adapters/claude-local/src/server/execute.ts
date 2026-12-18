@@ -1187,6 +1187,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const parsedIsError = asBoolean(parsed.is_error, false);
       const parsedSubtype = asString(parsed.subtype, "").trim().toLowerCase();
       const parsedSucceeded = parsedSubtype === "success" && !parsedIsError;
+      // A successful result can still arrive while leftover background shells
+      // keep the process alive; the adapter then terminates them via
+      // terminalResultCleanup. That cleanup is a side effect of a completed
+      // run, not a failure: report success (exitCode 0, no signal) and record
+      // a warning so the server does not flatten the run to adapter_failed.
+      const completedButCleanedUp = parsedSucceeded && Boolean(proc.terminalResultCleanup);
       const failed = !parsedSucceeded && ((proc.exitCode ?? 0) !== 0 || parsedIsError);
       // Validate-before-persist guard: never persist a sessionId whose transcript
       // is known-poisoned. The Claude CLI keeps an on-disk JSONL keyed by the
@@ -1304,11 +1310,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ...(transientRetryNotBefore ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
         ...(providerQuota && transientRetryNotBefore ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
         ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
+        ...(completedButCleanedUp
+          ? { terminalResultCleanupWarning: "The CLI delivered a completed result before leftover background tasks required termination; recorded as succeeded." }
+          : {}),
       };
 
       return {
-        exitCode: proc.exitCode,
-        signal: proc.signal,
+        exitCode: completedButCleanedUp ? 0 : proc.exitCode,
+        signal: completedButCleanedUp ? null : proc.signal,
         timedOut: false,
         usageComplete: parsedStream.resultJson !== null || parsed.type === "result",
         errorMessage,
