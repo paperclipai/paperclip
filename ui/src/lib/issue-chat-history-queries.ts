@@ -6,6 +6,15 @@ import { issuesApi } from "@/api/issues";
 import { prefetchIssueIdBatches } from "@/hooks/useIssueIdBatches";
 import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { collectKnownBootstrapAliases, refKey } from "@/lib/issue-alias-cache";
+import {
+  awaitWithSignal,
+  captureQuerySessionOwner,
+  createAbortError,
+  findFreshAliasQueryData,
+  isAbortError,
+  isQueryOwnerCurrent,
+  queryOwnerScopeKey,
+} from "@/lib/in-flight-query";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "@/lib/issueChatBootstrapCache";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
@@ -25,72 +34,6 @@ function getInFlightRecentRunsMap(queryClient: QueryClient) {
     inFlightRecentRuns.set(queryClient, map);
   }
   return map;
-}
-
-function isAbortError(error: unknown): boolean {
-  return typeof error === "object" && error !== null && "name" in error && (error as { name?: unknown }).name === "AbortError";
-}
-
-function createAbortError(reason?: unknown): Error {
-  if (reason instanceof Error) return reason;
-  if (typeof DOMException !== "undefined") {
-    return new DOMException("The operation was aborted.", "AbortError");
-  }
-  const error = new Error("The operation was aborted.");
-  error.name = "AbortError";
-  return error;
-}
-
-function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(createAbortError(signal.reason));
-  return new Promise<T>((resolve, reject) => {
-    let settled = false;
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      reject(createAbortError(signal.reason));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener("abort", onAbort);
-        reject(error);
-      },
-    );
-  });
-}
-
-function findFreshAliasData<T>(
-  queryClient: QueryClient,
-  issueRef: string,
-  keyForRef: (ref: string) => readonly unknown[],
-  now: number,
-): T | undefined {
-  const targetKey = refKey(issueRef);
-  for (const alias of collectKnownBootstrapAliases(queryClient, issueRef, [])) {
-    if (refKey(alias) === targetKey) continue;
-    const aliasKey = keyForRef(alias);
-    const state = queryClient.getQueryState<T>(aliasKey);
-    if (
-      state !== undefined &&
-      state.data !== undefined &&
-      !state.isInvalidated &&
-      !isRestoredSavedRead(queryClient, aliasKey) &&
-      now - state.dataUpdatedAt < ISSUE_CHAT_BOOTSTRAP_FRESH_MS
-    ) {
-      return state.data;
-    }
-  }
-  return undefined;
 }
 
 export interface RecentIssueRunWindow {
@@ -192,10 +135,11 @@ export async function fetchRecentIssueActivity(
   const state = queryClient.getQueryState<ActivityEvent[]>(key);
   const cached = isRestoredSavedRead(queryClient, key) ? undefined : state?.data;
   if (!cached && !state?.isInvalidated) {
-    const freshAlias = findFreshAliasData<ActivityEvent[]>(
+    const freshAlias = findFreshAliasQueryData<ActivityEvent[]>(
       queryClient,
       issueRef,
       recentIssueActivityQueryKey,
+      ISSUE_CHAT_BOOTSTRAP_FRESH_MS,
       Date.now(),
     );
     if (freshAlias) return freshAlias;
@@ -223,20 +167,23 @@ export async function fetchRecentIssueRunWindow(
   issueRef: string,
   options: { conversationMode?: boolean; signal?: AbortSignal } = {},
 ): Promise<RecentIssueRunWindow> {
+  const owner = captureQuerySessionOwner(queryClient);
   const key = recentIssueRunWindowQueryKey(issueRef);
   const state = queryClient.getQueryState<RecentIssueRunWindow>(key);
   const previousWindow = isRestoredSavedRead(queryClient, key) ? undefined : state?.data;
   if (!previousWindow && !state?.isInvalidated) {
-    const freshAlias = findFreshAliasData<RecentIssueRunWindow>(
+    const freshAlias = findFreshAliasQueryData<RecentIssueRunWindow>(
       queryClient,
       issueRef,
       recentIssueRunWindowQueryKey,
+      ISSUE_CHAT_BOOTSTRAP_FRESH_MS,
       Date.now(),
     );
     if (freshAlias) return freshAlias;
   }
+  const scope = queryOwnerScopeKey(queryClient);
   const aliases = collectKnownBootstrapAliases(queryClient, issueRef, []);
-  const aliasKeys = [...new Set(aliases.map(refKey))];
+  const aliasKeys = [...new Set(aliases.map((alias) => `${scope}:${refKey(alias)}`))];
   const inFlightMap = getInFlightRecentRunsMap(queryClient);
   const requestOptions = options.signal ? { signal: options.signal } : undefined;
   let sharedRecent: RunForIssue[] | undefined;
@@ -280,6 +227,7 @@ export async function fetchRecentIssueRunWindow(
     }
     recent = await rawRequest;
   }
+  if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
   let previous = previousWindow?.runs ?? [];
   let previousOmitted = previousWindow?.omittedRecentRuns ?? [];
   const previousKnown = [...previous, ...previousOmitted];

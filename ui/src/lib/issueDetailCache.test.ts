@@ -626,5 +626,111 @@ describe("task navigation prefetch", () => {
         client.clear();
       }
     });
+
+    it("does not write detached hover prefetch results after sign-out or account switch", async () => {
+      vi.clearAllMocks();
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const issue = createIssue({ id: "issue-signout-1", identifier: "TSK-601" });
+      const recent = { comments: [], latestCommentId: null, oldestCommentId: null, hasMore: false };
+      client.setQueryData(queryKeys.auth.session, { user: { id: "user-a" } });
+      let resolveCore!: (value: Issue) => void;
+      let resolveComments!: (value: typeof recent) => void;
+      vi.mocked(issuesApi.getCore).mockImplementation(
+        () => new Promise((resolve) => {
+          resolveCore = resolve;
+        }),
+      );
+      vi.mocked(issuesApi.recentComments).mockImplementation(
+        () => new Promise((resolve) => {
+          resolveComments = resolve;
+        }),
+      );
+
+      try {
+        const prefetchPromise = prefetchIssueDetailForNavigation(client, issue.identifier!, {
+          issue: { ...issue, listProjection: "rows" } as Issue,
+          history: false,
+        });
+        await Promise.resolve();
+
+        client.setQueryData(queryKeys.auth.session, null);
+        resolveCore(issue);
+        resolveComments(recent);
+        await prefetchPromise;
+
+        expect(client.getQueryData([...queryKeys.issues.detail(issue.identifier!), "core"])).toBeUndefined();
+        expect(client.getQueryData([...queryKeys.issues.detail(issue.id), "core"])).toBeUndefined();
+        expect(client.getQueryData([...queryKeys.issues.comments(issue.identifier!), "recent"])).toBeUndefined();
+        expect(client.getQueryData([...queryKeys.issues.comments(issue.id), "recent"])).toBeUndefined();
+      } finally {
+        client.clear();
+      }
+    });
+
+    it("does not overwrite a newer optimistic core update with an older cached full detail snapshot", async () => {
+      vi.clearAllMocks();
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const now = Date.now();
+      const olderDetail = createIssue({ id: "issue-opt-1", identifier: "TSK-602", title: "Old title" });
+      const optimisticCore = createIssue({ id: "issue-opt-1", identifier: "TSK-602", title: "Optimistic title" });
+      const refreshedCore = createIssue({ id: "issue-opt-1", identifier: "TSK-602", title: "Server title" });
+      const detailKey = queryKeys.issues.detail(olderDetail.id);
+      const coreKey = [...queryKeys.issues.detail(olderDetail.id), "core"] as const;
+      client.setQueryData(detailKey, olderDetail, { updatedAt: now - 40_000 });
+      client.setQueryData(coreKey, optimisticCore, { updatedAt: now - 35_000 });
+      vi.mocked(issuesApi.getCore).mockResolvedValue(refreshedCore);
+
+      try {
+        const result = await client.fetchQuery(getIssueCoreQueryOptions(client, olderDetail.id));
+        expect(issuesApi.getCore).toHaveBeenCalledTimes(1);
+        expect(result).toEqual(refreshedCore);
+      } finally {
+        client.clear();
+      }
+    });
+
+    it("propagates non-abort errors and recovers on peer abort when joining in-flight detail", async () => {
+      vi.clearAllMocks();
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const issue = createIssue({ id: "issue-err-1", identifier: "TSK-603" });
+      let rejectDetail!: (reason: unknown) => void;
+      vi.mocked(issuesApi.get).mockImplementationOnce(
+        () => new Promise((_resolve, reject) => {
+          rejectDetail = reject;
+        }),
+      );
+
+      try {
+        const detailPromise = fetchIssueDetail(client, issue.id);
+        const corePromise = client.fetchQuery(getIssueCoreQueryOptions(client, issue.id));
+        const forbidden = new Error("Forbidden");
+        rejectDetail(forbidden);
+
+        await expect(detailPromise).rejects.toThrow("Forbidden");
+        await expect(corePromise).rejects.toThrow("Forbidden");
+        expect(issuesApi.getCore).not.toHaveBeenCalled();
+
+        const abortError = new DOMException("Aborted", "AbortError");
+        let rejectPeer!: (reason: unknown) => void;
+        vi.mocked(issuesApi.get).mockImplementationOnce(
+          () => new Promise((_resolve, reject) => {
+            rejectPeer = reject;
+          }),
+        );
+        vi.mocked(issuesApi.getCore).mockResolvedValueOnce(issue);
+
+        const peerController = new AbortController();
+        const peerDetail = fetchIssueDetail(client, issue.id, { signal: peerController.signal });
+        const joinedCore = client.fetchQuery(getIssueCoreQueryOptions(client, issue.id));
+        peerController.abort();
+        rejectPeer(abortError);
+
+        await expect(peerDetail).rejects.toMatchObject({ name: "AbortError" });
+        await expect(joinedCore).resolves.toEqual(issue);
+        expect(issuesApi.getCore).toHaveBeenCalledTimes(1);
+      } finally {
+        client.clear();
+      }
+    });
   });
 });

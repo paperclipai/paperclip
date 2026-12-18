@@ -3,8 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { activityApi, type RunForIssue } from "@/api/activity";
 import {
   buildRecentIssueRunWindow,
+  fetchRecentIssueActivity,
   fetchRecentIssueRunWindow,
   knownRecentIssueRuns,
+  recentIssueActivityQueryKey,
   recentIssueRunWindowQueryKey,
 } from "./issue-chat-history-queries";
 import { resetIssueChatBootstrapsForTest } from "./issue-chat-bootstrap";
@@ -253,5 +255,29 @@ describe("issue-chat-history-queries", () => {
     expect(coldWindow.runs.map((run) => run.runId)).toEqual(["run-4"]);
     expect(refreshedWindow.runs.map((run) => run.runId)).toEqual(["run-1", "run-4"]);
     expect(refreshedWindow.runs.find((run) => run.runId === "run-1")?.status).toBe("succeeded");
+  });
+
+  it("reuses a fresh recent-activity list across UUID and identifier aliases without refetching", async () => {
+    const issueId = "issue-activity-alias-1";
+    const identifier = "TSK-606";
+    queryClient.setQueryData([...queryKeys.issues.detail(issueId), "core"], {
+      id: issueId,
+      identifier,
+    });
+    const events = [{ id: "evt-1" }] as never;
+    vi.mocked(activityApi.recentForIssue).mockResolvedValueOnce(events);
+
+    await queryClient.fetchQuery({
+      queryKey: recentIssueActivityQueryKey(issueId),
+      queryFn: () => fetchRecentIssueActivity(queryClient, issueId),
+    });
+    expect(activityApi.recentForIssue).toHaveBeenCalledTimes(1);
+
+    const aliasEvents = await queryClient.fetchQuery({
+      queryKey: recentIssueActivityQueryKey(identifier),
+      queryFn: () => fetchRecentIssueActivity(queryClient, identifier),
+    });
+    expect(aliasEvents).toEqual(events);
+    expect(activityApi.recentForIssue).toHaveBeenCalledTimes(1);
   });
 });

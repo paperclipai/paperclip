@@ -97,7 +97,7 @@ describe("companyUserDirectoryQueryOptions", () => {
     expect(accessApi.listUserDirectory).toHaveBeenCalledTimes(1);
     expect(container.textContent).toBe("Alice");
     expect(companyUserDirectoryQueryOptions("company-1").staleTime).toBe(COMPANY_USER_DIRECTORY_STALE_TIME_MS);
-    expect(companyUserDirectoryQueryOptions("company-1").refetchOnWindowFocus).toBe(false);
+    expect(companyUserDirectoryQueryOptions("company-1").refetchOnWindowFocus).toBeUndefined();
   });
 
   it("does not fetch when companyId is absent or disabled and guards direct queryFn execution", async () => {

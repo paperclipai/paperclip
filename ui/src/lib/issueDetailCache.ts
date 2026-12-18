@@ -10,6 +10,15 @@ import {
 } from "./issue-chat-history-queries";
 import { readFromIssueChatBootstrap, startIssueChatBootstrap } from "./issue-chat-bootstrap";
 import { collectKnownBootstrapAliases, refKey } from "./issue-alias-cache";
+import {
+  awaitWithSignal,
+  captureQuerySessionOwner,
+  createAbortError,
+  findFreshAliasQueryData,
+  isAbortError,
+  isQueryOwnerCurrent,
+  queryOwnerScopeKey,
+} from "./in-flight-query";
 import { isRestoredSavedRead } from "./persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 import { getNextIssueCommentPageParam, ISSUE_COMMENT_PAGE_SIZE } from "@/lib/optimistic-issue-comments";
@@ -24,8 +33,12 @@ export const ISSUE_DETAIL_STALE_TIME_MS = 60_000;
  */
 export const ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS = 30_000;
 
-const inFlightIssueDetails = new WeakMap<QueryClient, Map<string, Promise<Issue>>>();
-const fetchedIssueDetailAt = new WeakMap<QueryClient, Map<string, number>>();
+interface InFlightIssueDetailEntry {
+  promise: Promise<Issue>;
+  startedAt: number;
+}
+
+const inFlightIssueDetails = new WeakMap<QueryClient, Map<string, InFlightIssueDetailEntry>>();
 
 function getInFlightIssueDetailMap(queryClient: QueryClient) {
   let map = inFlightIssueDetails.get(queryClient);
@@ -36,59 +49,8 @@ function getInFlightIssueDetailMap(queryClient: QueryClient) {
   return map;
 }
 
-function getFetchedIssueDetailAtMap(queryClient: QueryClient) {
-  let map = fetchedIssueDetailAt.get(queryClient);
-  if (!map) {
-    map = new Map();
-    fetchedIssueDetailAt.set(queryClient, map);
-  }
-  return map;
-}
-
 function createDetachedSignal(): AbortSignal {
   return new AbortController().signal;
-}
-
-function isAbortError(error: unknown): boolean {
-  return typeof error === "object" && error !== null && "name" in error && (error as { name?: unknown }).name === "AbortError";
-}
-
-function createAbortError(reason?: unknown): Error {
-  if (reason instanceof Error) return reason;
-  if (typeof DOMException !== "undefined") {
-    return new DOMException("The operation was aborted.", "AbortError");
-  }
-  const error = new Error("The operation was aborted.");
-  error.name = "AbortError";
-  return error;
-}
-
-function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(createAbortError(signal.reason));
-  return new Promise<T>((resolve, reject) => {
-    let settled = false;
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      reject(createAbortError(signal.reason));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener("abort", onAbort);
-        reject(error);
-      },
-    );
-  });
 }
 
 function isFreshCachedQuery(
@@ -107,31 +69,34 @@ function isFreshCachedQuery(
   );
 }
 
-function findInFlightIssueDetail(queryClient: QueryClient, issueRef: string): Promise<Issue> | undefined {
+function findInFlightIssueDetail(
+  queryClient: QueryClient,
+  issueRef: string,
+): InFlightIssueDetailEntry | undefined {
   const map = inFlightIssueDetails.get(queryClient);
   if (!map || map.size === 0) return undefined;
+  const scope = queryOwnerScopeKey(queryClient);
   const aliases = collectKnownBootstrapAliases(queryClient, issueRef, []);
   for (const alias of aliases) {
-    const existing = map.get(refKey(alias));
+    const existing = map.get(`${scope}:${refKey(alias)}`);
     if (existing) return existing;
   }
   return undefined;
 }
 
-function findFreshFetchedIssueDetail(
+function findFreshFullIssueDetail(
   queryClient: QueryClient,
   issueRef: string,
   coreKey: readonly unknown[],
   now: number,
-): Issue | undefined {
-  const fetchedAtMap = fetchedIssueDetailAt.get(queryClient);
-  if (!fetchedAtMap || fetchedAtMap.size === 0) return undefined;
+): { issue: Issue; updatedAt: number } | undefined {
   const coreState = queryClient.getQueryState<Issue>(coreKey);
-  const coreNeedsNewer = Boolean(coreState?.isInvalidated);
+  const coreHasLiveSnapshot =
+    coreState?.data !== undefined && !isRestoredSavedRead(queryClient, coreKey);
+  const coreUpdatedAt = coreHasLiveSnapshot ? coreState.dataUpdatedAt : 0;
+  const coreInvalidated = Boolean(coreState?.isInvalidated);
   const aliases = collectKnownBootstrapAliases(queryClient, issueRef, []);
   for (const alias of aliases) {
-    const fetchedAt = fetchedAtMap.get(refKey(alias));
-    if (fetchedAt === undefined || now - fetchedAt >= ISSUE_DETAIL_STALE_TIME_MS) continue;
     const detailKey = queryKeys.issues.detail(alias);
     const detailState = queryClient.getQueryState<Issue>(detailKey);
     if (
@@ -143,20 +108,9 @@ function findFreshFetchedIssueDetail(
     ) {
       continue;
     }
-    if (coreNeedsNewer && detailState.dataUpdatedAt <= (coreState?.dataUpdatedAt ?? 0)) continue;
-    return detailState.data;
-  }
-  return undefined;
-}
-
-function findFreshCoreAlias(queryClient: QueryClient, issueRef: string, now: number): Issue | undefined {
-  const targetRefKey = refKey(issueRef);
-  for (const alias of collectKnownBootstrapAliases(queryClient, issueRef, [])) {
-    if (refKey(alias) === targetRefKey) continue;
-    const aliasCoreKey = [...queryKeys.issues.detail(alias), "core"] as const;
-    if (isFreshCachedQuery(queryClient, aliasCoreKey, ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS, now)) {
-      return queryClient.getQueryData<Issue>(aliasCoreKey);
-    }
+    if (coreInvalidated && detailState.dataUpdatedAt <= coreUpdatedAt) continue;
+    if (coreHasLiveSnapshot && detailState.dataUpdatedAt < coreUpdatedAt) continue;
+    return { issue: detailState.data, updatedAt: detailState.dataUpdatedAt };
   }
   return undefined;
 }
@@ -327,25 +281,40 @@ export function getIssueCoreQueryOptions(queryClient: QueryClient, issueRef: str
     queryKey: [...queryKeys.issues.detail(issueRef), "core"] as const,
     queryFn: async ({ signal }: { signal: AbortSignal }) => {
       const requestedAt = Date.now();
+      const owner = captureQuerySessionOwner(queryClient);
       const key = [...queryKeys.issues.detail(issueRef), "core"];
-      const freshDetail = findFreshFetchedIssueDetail(queryClient, issueRef, key, requestedAt);
+      const freshDetail = findFreshFullIssueDetail(queryClient, issueRef, key, requestedAt);
       if (freshDetail) {
-        seedIssueDetailProjections(queryClient, freshDetail, issueRef, requestedAt);
-        return freshDetail;
-      }
-      const inFlightDetail = findInFlightIssueDetail(queryClient, issueRef);
-      if (inFlightDetail) {
-        try {
-          const detail = await awaitWithSignal(inFlightDetail, signal);
-          seedIssueDetailProjections(queryClient, detail, issueRef, requestedAt);
-          return detail;
-        } catch (error) {
-          if (signal.aborted) throw error;
-        }
+        seedIssueDetailProjections(queryClient, freshDetail.issue, issueRef, freshDetail.updatedAt);
+        return freshDetail.issue;
       }
       const coreState = queryClient.getQueryState<Issue>(key);
-      if (!coreState?.isInvalidated && (coreState?.data === undefined || isRestoredSavedRead(queryClient, key))) {
-        const freshAliasCore = findFreshCoreAlias(queryClient, issueRef, requestedAt);
+      const coreHasLiveSnapshot =
+        coreState?.data !== undefined && !isRestoredSavedRead(queryClient, key);
+      const coreUpdatedAt = coreHasLiveSnapshot ? coreState.dataUpdatedAt : 0;
+      const inFlightDetail = findInFlightIssueDetail(queryClient, issueRef);
+      if (
+        inFlightDetail &&
+        (!coreState?.isInvalidated || inFlightDetail.startedAt > coreUpdatedAt) &&
+        (!coreHasLiveSnapshot || inFlightDetail.startedAt >= coreUpdatedAt)
+      ) {
+        try {
+          const detail = await awaitWithSignal(inFlightDetail.promise, signal);
+          if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
+          seedIssueDetailProjections(queryClient, detail, issueRef, inFlightDetail.startedAt);
+          return detail;
+        } catch (error) {
+          if (signal.aborted || !isAbortError(error)) throw error;
+        }
+      }
+      if (!coreState?.isInvalidated && !coreHasLiveSnapshot) {
+        const freshAliasCore = findFreshAliasQueryData<Issue>(
+          queryClient,
+          issueRef,
+          (ref) => [...queryKeys.issues.detail(ref), "core"],
+          ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS,
+          requestedAt,
+        );
         if (freshAliasCore) {
           seedIssueDetailProjections(queryClient, freshAliasCore, issueRef, requestedAt);
           return freshAliasCore;
@@ -359,6 +328,7 @@ export function getIssueCoreQueryOptions(queryClient: QueryClient, issueRef: str
         (item) => item.issue,
         read,
       );
+      if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
       seedIssueDetailProjections(queryClient, issue, issueRef, requestedAt);
       return issue;
     },
@@ -370,32 +340,36 @@ export async function fetchIssueDetail(
   issueRef: string,
   options?: { signal?: AbortSignal },
 ): Promise<Issue> {
+  const owner = captureQuerySessionOwner(queryClient);
   const existing = findInFlightIssueDetail(queryClient, issueRef);
   if (existing) {
     try {
-      return await awaitWithSignal(existing, options?.signal);
+      const resolved = await awaitWithSignal(existing.promise, options?.signal);
+      if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
+      return resolved;
     } catch (error) {
       if (options?.signal?.aborted || !isAbortError(error)) throw error;
     }
   }
   const requestedAt = Date.now();
+  const scope = queryOwnerScopeKey(queryClient);
   const inFlightMap = getInFlightIssueDetailMap(queryClient);
-  const trackingKeys = [...new Set(collectKnownBootstrapAliases(queryClient, issueRef, []).map(refKey))];
+  const trackingKeys = [
+    ...new Set(collectKnownBootstrapAliases(queryClient, issueRef, []).map((alias) => `${scope}:${refKey(alias)}`)),
+  ];
   const request = (async () => {
     const issue = options ? await issuesApi.get(issueRef, options) : await issuesApi.get(issueRef);
-    const fetchedAtMap = getFetchedIssueDetailAtMap(queryClient);
-    for (const ref of collectIssueRefs(issueRef, issue)) {
-      fetchedAtMap.set(refKey(ref), requestedAt);
-    }
+    if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
     seedIssueDetailProjections(queryClient, issue, issueRef, requestedAt);
     return seedIssueDetailCache(queryClient, issue, { issueRef });
   })().finally(() => {
     for (const key of trackingKeys) {
-      if (inFlightMap.get(key) === request) inFlightMap.delete(key);
+      if (inFlightMap.get(key)?.promise === request) inFlightMap.delete(key);
     }
   });
+  const entry: InFlightIssueDetailEntry = { promise: request, startedAt: requestedAt };
   for (const key of trackingKeys) {
-    inFlightMap.set(key, request);
+    inFlightMap.set(key, entry);
   }
   return request;
 }
@@ -554,12 +528,17 @@ export function prefetchIssueDetailForNavigation(
       }
     }
   }
+  const prefetchOwner = captureQuerySessionOwner(queryClient);
   const coreOptions = getIssueCoreQueryOptions(queryClient, issueRef);
   const recentCommentsOptions = getIssueRecentCommentsQueryOptions(queryClient, issueRef);
   return Promise.all([
     queryClient.prefetchQuery({
       queryKey: coreOptions.queryKey,
-      queryFn: () => coreOptions.queryFn({ signal: createDetachedSignal() }),
+      queryFn: async () => {
+        const result = await coreOptions.queryFn({ signal: createDetachedSignal() });
+        if (!isQueryOwnerCurrent(queryClient, prefetchOwner)) throw createAbortError();
+        return result;
+      },
       staleTime: ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS,
     }),
     queryClient.prefetchQuery({
@@ -567,6 +546,7 @@ export function prefetchIssueDetailForNavigation(
       queryFn: async () => {
         const requestedAt = Date.now();
         const result = await recentCommentsOptions.queryFn({ signal: createDetachedSignal() });
+        if (!isQueryOwnerCurrent(queryClient, prefetchOwner)) throw createAbortError();
         if (options?.issue) {
           for (const alias of getIssueDetailCacheRefs(options.issue)) {
             if (refKey(alias) === refKey(issueRef)) continue;
@@ -583,7 +563,7 @@ export function prefetchIssueDetailForNavigation(
         return result;
       },
       staleTime: ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS,
-    }).then(() => history
+    }).then(() => history && isQueryOwnerCurrent(queryClient, prefetchOwner)
       ? prefetchIssueCommentInputFacts(queryClient, issueRef, ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS)
       : undefined),
     ...(bootstrap ? [bootstrap] : []),
