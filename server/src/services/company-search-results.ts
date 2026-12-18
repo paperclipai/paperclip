@@ -62,19 +62,25 @@ export function selectPrimarySnippets(row: IssueSearchRow, normalizedQuery: stri
       field: "comment",
       label: "Comment",
       text: row.commentSnippet,
+      preNormalized: row.commentSnippetPreNormalized === true,
       tokenCoverage: row.commentTokenCoverage,
     },
     {
       field: "document",
       label: row.documentTitle || "Document",
-      text: [row.documentTitle, row.documentSnippet].filter(Boolean).join(" "),
+      text: row.documentSnippetPreNormalized
+        ? row.documentSnippet
+        : [row.documentTitle, row.documentSnippet].filter(Boolean).join(" "),
+      preNormalized: row.documentSnippetPreNormalized === true,
       tokenCoverage: row.documentTokenCoverage,
     },
   ].filter((source) => matchedFields.has(source.field));
   const coverage = (source: { text: string | null; tokenCoverage?: number | null }) =>
     source.tokenCoverage ?? tokens.filter((term) => (source.text ?? "").toLowerCase().includes(term)).length;
   context.sort((left, right) => coverage(right) - coverage(left));
-  const contextSnippets = context.map((source) => createSnippet(source.field, source.label, source.text, terms));
+  const contextSnippets = context.map((source) =>
+    createSnippet(source.field, source.label, source.text, terms, { preNormalized: source.preNormalized }),
+  );
   if (directMatch) candidates.push(...contextSnippets);
   else candidates.unshift(...contextSnippets);
   if (!directMatch) candidates.push(description);

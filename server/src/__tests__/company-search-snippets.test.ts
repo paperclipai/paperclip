@@ -523,14 +523,15 @@ describeEmbeddedPostgres("enrichIssueSnippets optimization and parity", () => {
 
     expect(queries).toHaveLength(1);
     expect(enriched[0]!.documentSnippet).not.toBeNull();
-    expect(enriched[0]!.documentSnippet!.length).toBeLessThanOrEqual(4096);
+    expect(enriched[0]!.documentSnippet!.length).toBeLessThanOrEqual(400);
 
     const terms = matchTerms(parsedSearch.normalizedQuery, parsedSearch.tokens);
     const actualSnippet = createSnippet(
       "document",
       "Bracket Notes",
-      `Bracket Notes ${enriched[0]!.documentSnippet}`,
+      enriched[0]!.documentSnippet,
       terms,
+      { preNormalized: true },
     );
     const expectedSnippet = createSnippet(
       "document",
@@ -583,5 +584,94 @@ describeEmbeddedPostgres("enrichIssueSnippets optimization and parity", () => {
 
     expect(result.snippet).toBe(expectedSnippet?.text ?? null);
     expect(result.snippets[0]).toEqual(expectedSnippet);
+  });
+
+  it("preserves exact parity when raw offset ~3,072 lands between ] and (destination) of a Markdown link", async () => {
+    const company = await seedCompany();
+    const issueId = await seedIssue(company.id, company.issuePrefix, 11, "Split link boundary task");
+
+    const prefix = "Early split_link_token hit in opening sentence. ";
+    const padToBoundary = "x".repeat(3072 - prefix.length - "[label]".length);
+    const longDocBody = `${prefix}${padToBoundary}[label](https://example.com/destination-tail) ${"trailing text ".repeat(150)}`;
+    const docId = randomUUID();
+    await db.insert(documents).values({
+      id: docId,
+      companyId: company.id,
+      title: "Split Link Doc",
+      format: "markdown",
+      latestBody: longDocBody,
+      latestRevisionNumber: 1,
+    });
+    await db.insert(issueDocuments).values({
+      id: randomUUID(),
+      companyId: company.id,
+      issueId,
+      documentId: docId,
+      key: "split-link",
+    });
+
+    const queryText = "split_link_token";
+    const parsedSearch = parseTaskSearch(queryText);
+    const response = await svc.search(
+      company.id,
+      companySearchQuerySchema.parse({ q: queryText, scope: "all" }),
+    );
+    expect(response.results).toHaveLength(1);
+    const result = response.results[0]!;
+    const terms = matchTerms(parsedSearch.normalizedQuery, parsedSearch.tokens);
+    const expectedSnippet = createSnippet(
+      "document",
+      "Split Link Doc",
+      `Split Link Doc ${longDocBody}`,
+      terms,
+    );
+
+    expect(result.snippet).toBe(expectedSnippet?.text ?? null);
+    expect(result.snippets[0]).toEqual(expectedSnippet);
+  });
+
+  it("preserves exact parity when a >1,024-char single-backtick inline code span crosses the match prefix", async () => {
+    const company = await seedCompany();
+    const issueId = await seedIssue(company.id, company.issuePrefix, 12, "Long inline code span task");
+
+    const longInlineCode = `\`${"code_segment_".repeat(120)}inline_span_token_here\``;
+    const trailing = " trailing prose context ".repeat(180);
+    const longDocBody = `Opening intro sentence. ${longInlineCode} after inline code.${trailing}`;
+    const docId = randomUUID();
+    await db.insert(documents).values({
+      id: docId,
+      companyId: company.id,
+      title: "Inline Code Doc",
+      format: "markdown",
+      latestBody: longDocBody,
+      latestRevisionNumber: 1,
+    });
+    await db.insert(issueDocuments).values({
+      id: randomUUID(),
+      companyId: company.id,
+      issueId,
+      documentId: docId,
+      key: "inline-code",
+    });
+
+    const queryText = "inline_span_token_here";
+    const parsedSearch = parseTaskSearch(queryText);
+    const response = await svc.search(
+      company.id,
+      companySearchQuerySchema.parse({ q: queryText, scope: "all" }),
+    );
+    expect(response.results).toHaveLength(1);
+    const result = response.results[0]!;
+    const terms = matchTerms(parsedSearch.normalizedQuery, parsedSearch.tokens);
+    const expectedSnippet = createSnippet(
+      "document",
+      "Inline Code Doc",
+      `Inline Code Doc ${longDocBody}`,
+      terms,
+    );
+
+    expect(result.snippet).toBe(expectedSnippet?.text ?? null);
+    expect(result.snippets[0]).toEqual(expectedSnippet);
+    expect(result.snippet).not.toContain("`");
   });
 });
