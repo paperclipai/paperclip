@@ -2946,9 +2946,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
       .sort();
   }
 
-  // The route merges a partial adapterConfig/runtimeConfig into the stored one,
-  // so the patch holds every stored key. Report the keys whose values differ
-  // between the row before the update and the row the update returned.
   function summarizeAgentUpdateDetails(
     patch: Record<string, unknown>,
     before: { adapterConfig: unknown; runtimeConfig: unknown },
