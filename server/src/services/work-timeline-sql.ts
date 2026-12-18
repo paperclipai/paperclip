@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { union, unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
@@ -359,52 +359,46 @@ export async function loadDistinctRunCandidateIssueIds(
   return ids;
 }
 
-export function loadScopedStraddlingActivityPairs(
+const STRADDLING_RUNS_CTE = "straddling_runs";
+
+export async function loadScopedStraddlingActivityPairs(
   db: Db,
   companyId: string,
   readableIssueIds: string[],
   from: Date,
   to: Date,
-) {
+): Promise<Array<{ runId: string | null; issueId: string }>> {
   if (readableIssueIds.length === 0) {
-    return Promise.resolve([] as Array<{ runId: string | null; issueId: string }>);
+    return [];
   }
-  const selectArm = (createdAtCondition: SQL) =>
-    db
-      .select({
-        runId: activityLog.runId,
-        issueId: activityLog.entityId,
-      })
-      .from(activityLog)
-      .where(
-        and(
-          eq(activityLog.companyId, companyId),
-          eq(activityLog.entityType, "issue"),
-          sql`${activityLog.entityId} = any(${sql.param(readableIssueIds)}::text[])`,
-          isNotNull(activityLog.runId),
-          createdAtCondition,
-        ),
-      );
+  const [finishedRunArm, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(companyId, from, to);
+  const finishedOutsideWindow = finishedOutsideWindowCondition(from, to);
 
-  const outsidePairs = union(
-    selectArm(lt(activityLog.createdAt, from)),
-    selectArm(gt(activityLog.createdAt, to)),
-  ).as("outside_activity_pairs");
-
-  return db
+  const straddlingRunsSelect = unionAll(
+    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(finishedRunArm, finishedOutsideWindow)),
+    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(liveRunArm),
+    db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(otherUnfinishedRunArm),
+  );
+  const pairsQuery = db
     .select({
-      runId: outsidePairs.runId,
-      issueId: outsidePairs.issueId,
+      runId: activityLog.runId,
+      issueId: activityLog.entityId,
     })
-    .from(outsidePairs)
-    .innerJoin(
-      heartbeatRuns,
+    .from(activityLog)
+    .where(
       and(
-        eq(heartbeatRuns.id, outsidePairs.runId),
-        eq(heartbeatRuns.companyId, companyId),
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.entityType, "issue"),
+        sql`${activityLog.runId} = any(array(select "id" from ${sql.identifier(STRADDLING_RUNS_CTE)}))`,
+        sql`${activityLog.entityId} = any(${sql.param(readableIssueIds)}::text[])`,
       ),
     )
-    .where(runOverlapsWindow(from, to));
+    .groupBy(activityLog.runId, activityLog.entityId);
+
+  const rows = await db.execute<{ run_id: string | null; entity_id: string }>(
+    sql`with ${sql.identifier(STRADDLING_RUNS_CTE)} as materialized (${straddlingRunsSelect}) ${pairsQuery}`,
+  );
+  return rows.map((row) => ({ runId: row.run_id, issueId: row.entity_id }));
 }
 
 export function loadOverlappingRuns(db: Db, companyId: string, from: Date, to: Date, issueIds: string[]) {
@@ -801,7 +795,7 @@ export async function collectNonRunCandidateIssueIds(
     db
       .select({
         issueId: sql<string | null>`${issueThreadInteractions.issueId}::text`.as("issue_id"),
-        createdAt: issueThreadInteractions.createdAt,
+        createdAt: sql<Date>`max(${issueThreadInteractions.createdAt})`.as("created_at"),
       })
       .from(issueThreadInteractions)
       .where(
@@ -811,12 +805,13 @@ export async function collectNonRunCandidateIssueIds(
           lte(issueThreadInteractions.createdAt, to),
         ),
       )
-      .orderBy(desc(issueThreadInteractions.createdAt))
+      .groupBy(issueThreadInteractions.issueId)
+      .orderBy(desc(sql`max(${issueThreadInteractions.createdAt})`))
       .limit(maxSourceRowsLimit),
     db
       .select({
         issueId: sql<string | null>`${issueThreadInteractions.issueId}::text`.as("issue_id"),
-        createdAt: issueThreadInteractions.createdAt,
+        createdAt: sql<Date>`max(${issueThreadInteractions.createdAt})`.as("created_at"),
       })
       .from(issueThreadInteractions)
       .where(
@@ -826,7 +821,8 @@ export async function collectNonRunCandidateIssueIds(
           lte(issueThreadInteractions.resolvedAt, to),
         ),
       )
-      .orderBy(desc(issueThreadInteractions.createdAt))
+      .groupBy(issueThreadInteractions.issueId)
+      .orderBy(desc(sql`max(${issueThreadInteractions.createdAt})`))
       .limit(maxSourceRowsLimit),
   ).as("interaction_candidates");
 
@@ -834,7 +830,7 @@ export async function collectNonRunCandidateIssueIds(
     db
       .select({
         issueId: sql<string | null>`${issueApprovals.issueId}::text`.as("issue_id"),
-        createdAt: approvals.createdAt,
+        createdAt: sql<Date>`max(${approvals.createdAt})`.as("created_at"),
       })
       .from(issueApprovals)
       .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
@@ -846,12 +842,13 @@ export async function collectNonRunCandidateIssueIds(
           lte(approvals.createdAt, to),
         ),
       )
-      .orderBy(desc(approvals.createdAt))
+      .groupBy(issueApprovals.issueId)
+      .orderBy(desc(sql`max(${approvals.createdAt})`))
       .limit(maxSourceRowsLimit),
     db
       .select({
         issueId: sql<string | null>`${issueApprovals.issueId}::text`.as("issue_id"),
-        createdAt: approvals.createdAt,
+        createdAt: sql<Date>`max(${approvals.createdAt})`.as("created_at"),
       })
       .from(issueApprovals)
       .innerJoin(approvals, eq(issueApprovals.approvalId, approvals.id))
@@ -863,7 +860,8 @@ export async function collectNonRunCandidateIssueIds(
           lte(approvals.decidedAt, to),
         ),
       )
-      .orderBy(desc(approvals.createdAt))
+      .groupBy(issueApprovals.issueId)
+      .orderBy(desc(sql`max(${approvals.createdAt})`))
       .limit(maxSourceRowsLimit),
   ).as("approval_candidates");
 

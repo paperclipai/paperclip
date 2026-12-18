@@ -729,9 +729,9 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     );
     const straddlingActivityQuery = queries.find(
       (entry) =>
-        entry.query.includes('"activity_log"')
-        && entry.query.includes('"heartbeat_runs"')
-        && /inner join/i.test(entry.query),
+        entry.query.includes('"straddling_runs"')
+        && entry.query.includes('"activity_log"')
+        && entry.query.includes('"heartbeat_runs"'),
     );
     const activityRunsPkQuery = queries.find(
       (entry) =>
@@ -773,16 +773,18 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     // In-window activity_log lookup skips all 1,200 historical activity_log rows outside [from, to].
     expect((await measurePlan(activityPairsQuery!)).scannedRows).toBeLessThan(400);
     const straddlingPlan = await measurePlan(straddlingActivityQuery!);
-    expect(straddlingPlan.nodes).not.toEqual(
-      expect.arrayContaining([expect.objectContaining({ "Index Name": "heartbeat_runs_company_finished_idx" })]),
+    const straddlingActivityScannedRows = straddlingPlan.nodes
+      .filter((node) => node["Relation Name"] === "activity_log")
+      .reduce(
+        (sum, node) =>
+          sum + ((node["Actual Rows"] ?? 0) + (node["Rows Removed by Filter"] ?? 0)) * (node["Actual Loops"] ?? 1),
+        0,
+      );
+    expect(straddlingActivityScannedRows).toBeLessThan(100);
+    expect(straddlingPlan.scannedRows).toBeLessThan(600);
+    expect(straddlingPlan.nodes).toEqual(
+      expect.arrayContaining([expect.objectContaining({ "Index Name": "activity_log_run_id_idx" })]),
     );
-    expect(
-      straddlingPlan.nodes.some(
-        (node) =>
-          node["Index Name"] === "activity_log_company_entity_created_idx"
-          || node["Index Name"] === "activity_log_company_created_idx",
-      ),
-    ).toBe(true);
     // activityRunsPkQuery uses heartbeat_runs_pkey, skipping all 1,200 historical runs and all 250 other-issue runs.
     const pkPlan = await measurePlan(activityRunsPkQuery!);
     expect(pkPlan.scannedRows).toBeLessThan(100);

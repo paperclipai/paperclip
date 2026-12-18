@@ -721,22 +721,19 @@ describeEmbeddedPostgres("work timeline truncation discovery and straddling pari
 
     const straddlingJoinQuery = queries.find(
       (entry) =>
-        entry.query.includes('"activity_log"')
-        && entry.query.includes('"heartbeat_runs"')
-        && /inner join/i.test(entry.query),
+        entry.query.includes('"straddling_runs"')
+        && entry.query.includes('"activity_log"')
+        && entry.query.includes('"heartbeat_runs"'),
     );
     expect(straddlingJoinQuery).toBeDefined();
 
-    const fullWindowStraddlingScans = queries.filter(
+    const separateStraddlingRunIdQueries = queries.filter(
       (entry) =>
-        entry.query.includes('"heartbeat_runs"')
-        && !entry.query.includes('"activity_log"')
-        && !entry.query.includes("arm_index")
-        && !entry.query.includes("usage_json")
-        && !entry.query.includes("run_candidates")
-        && /union all/i.test(entry.query),
+        entry.query.includes('"activity_log"')
+        && !entry.query.includes('"heartbeat_runs"')
+        && /"activity_log"\."run_id"\s*=\s*any\(/i.test(entry.query),
     );
-    expect(fullWindowStraddlingScans).toHaveLength(0);
+    expect(separateStraddlingRunIdQueries).toHaveLength(0);
 
     const nonRunCandidateQuery = queries.find(
       (entry) => entry.query.includes('"interaction_candidates"') && entry.query.includes('"approval_candidates"'),
@@ -772,30 +769,132 @@ describeEmbeddedPostgres("work timeline truncation discovery and straddling pari
         { disableSeqScan: true },
       );
       const straddlingIndexes = new Set(straddlingPlan.map((node) => node.index).filter(Boolean));
-      expect(straddlingIndexes.has("activity_log_company_entity_created_idx")).toBe(true);
-      expect(straddlingIndexes.has("heartbeat_runs_company_finished_idx")).toBe(false);
+      expect(straddlingIndexes.has("activity_log_run_id_idx")).toBe(true);
       expect(straddlingPlan.some((node) => node.type === "Seq Scan")).toBe(false);
-
-      await planDb.$client.unsafe("SET enable_seqscan = off");
-      let explainActualStraddling: any[];
-      try {
-        explainActualStraddling = await planDb.$client.unsafe(
-          `explain (analyze, format json) ${straddlingJoinQuery!.query}`,
-          straddlingJoinQuery!.parameters as any[],
-        );
-      } finally {
-        await planDb.$client.unsafe("RESET enable_seqscan").catch(() => {});
-      }
-      const collectNodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(collectNodes)];
-      const actualStraddlingIndexes = new Set(
-        collectNodes(explainActualStraddling[0]!["QUERY PLAN"][0].Plan)
-          .map((node) => node["Index Name"])
-          .filter(Boolean),
-      );
-      expect(actualStraddlingIndexes.has("activity_log_company_entity_created_idx")).toBe(true);
-      expect(actualStraddlingIndexes.has("heartbeat_runs_pkey")).toBe(true);
     } finally {
       await planDb.$client.end();
     }
+  });
+
+  it("retains distinct issues under maxSourceRows when one issue has many interactions and approvals", async () => {
+    const { companyId, userId, agentId } = await seedBase("DIS");
+    const busyIssueId = randomUUID();
+    const olderInteractionIssueId = randomUUID();
+    const olderApprovalIssueId = randomUUID();
+
+    await db.insert(issues).values([
+      {
+        id: busyIssueId,
+        companyId,
+        title: "Busy issue with multiple rows",
+        status: "in_progress",
+        priority: "medium",
+        createdByUserId: userId,
+        assigneeAgentId: agentId,
+        createdAt: new Date("2026-01-10T00:00:00Z"),
+        updatedAt: new Date("2026-01-10T00:00:00Z"),
+      },
+      {
+        id: olderInteractionIssueId,
+        companyId,
+        title: "Older interaction issue",
+        status: "in_progress",
+        priority: "medium",
+        createdByUserId: userId,
+        assigneeAgentId: agentId,
+        createdAt: new Date("2026-01-11T00:00:00Z"),
+        updatedAt: new Date("2026-01-11T00:00:00Z"),
+      },
+      {
+        id: olderApprovalIssueId,
+        companyId,
+        title: "Older approval issue",
+        status: "in_progress",
+        priority: "medium",
+        createdByUserId: userId,
+        assigneeAgentId: agentId,
+        createdAt: new Date("2026-01-12T00:00:00Z"),
+        updatedAt: new Date("2026-01-12T00:00:00Z"),
+      },
+    ]);
+
+    await db.insert(issueThreadInteractions).values([
+      ...Array.from({ length: 4 }, (_, idx) => ({
+        companyId,
+        issueId: busyIssueId,
+        kind: "request_confirmation",
+        status: "resolved",
+        createdByAgentId: agentId,
+        resolvedByUserId: userId,
+        payload: { prompt: `Busy ${idx}` } as any,
+        createdAt: new Date(Date.parse("2026-03-04T12:00:00Z") + idx * 60_000),
+        resolvedAt: new Date(Date.parse("2026-03-04T13:00:00Z") + idx * 60_000),
+        updatedAt: new Date(Date.parse("2026-03-04T13:00:00Z") + idx * 60_000),
+      })),
+      {
+        companyId,
+        issueId: olderInteractionIssueId,
+        kind: "request_confirmation",
+        status: "resolved",
+        createdByAgentId: agentId,
+        resolvedByUserId: userId,
+        payload: { prompt: "Older interaction" } as any,
+        createdAt: new Date("2026-03-04T08:00:00Z"),
+        resolvedAt: new Date("2026-03-04T08:30:00Z"),
+        updatedAt: new Date("2026-03-04T08:30:00Z"),
+      },
+    ]);
+
+    const busyApprovalIds = Array.from({ length: 4 }, () => randomUUID());
+    const olderApprovalId = randomUUID();
+    await db.insert(approvals).values([
+      ...busyApprovalIds.map((id, idx) => ({
+        id,
+        companyId,
+        type: "hire_agent",
+        status: "approved",
+        requestedByAgentId: agentId,
+        decidedByUserId: userId,
+        payload: {},
+        createdAt: new Date(Date.parse("2026-03-04T14:00:00Z") + idx * 60_000),
+        decidedAt: new Date(Date.parse("2026-03-04T15:00:00Z") + idx * 60_000),
+        updatedAt: new Date(Date.parse("2026-03-04T15:00:00Z") + idx * 60_000),
+      })),
+      {
+        id: olderApprovalId,
+        companyId,
+        type: "hire_agent",
+        status: "approved",
+        requestedByAgentId: agentId,
+        decidedByUserId: userId,
+        payload: {},
+        createdAt: new Date("2026-03-04T09:00:00Z"),
+        decidedAt: new Date("2026-03-04T09:30:00Z"),
+        updatedAt: new Date("2026-03-04T09:30:00Z"),
+      },
+    ]);
+    await db.insert(issueApprovals).values([
+      ...busyApprovalIds.map((approvalId) => ({
+        companyId,
+        issueId: busyIssueId,
+        approvalId,
+        createdAt: new Date("2026-03-04T14:00:00Z"),
+      })),
+      {
+        companyId,
+        issueId: olderApprovalIssueId,
+        approvalId: olderApprovalId,
+        createdAt: new Date("2026-03-04T09:00:00Z"),
+      },
+    ]);
+
+    const result = await workTimelineService(db, { maxSourceRows: 2 }).getTimeline({
+      companyId,
+      from: new Date("2026-03-04T00:00:00Z"),
+      to: new Date("2026-03-05T00:00:00Z"),
+    });
+
+    const returnedIssueIds = new Set(result.events.map((event) => event.issueId));
+    expect(returnedIssueIds).toEqual(new Set([busyIssueId, olderInteractionIssueId, olderApprovalIssueId]));
   });
 });
