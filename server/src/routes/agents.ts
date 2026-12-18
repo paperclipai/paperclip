@@ -4854,22 +4854,37 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const binding = rollbackAiBinding.data;
       const rollbackUserId = responsibleUserForAiRequest(req);
       const pluginSvc = aiProviderPluginService(db, options.pluginWorkerManager);
-      const candidateConnectionIds = new Set<string>();
       if (binding.mode === "router") {
         const poolId = binding.connectionId;
-        const pool = (await aiConnectionRouterService(db).list(existing.companyId)).find(
+        const pool = (await aiConnectionRouterService(db, options.pluginWorkerManager).list(existing.companyId)).find(
           (entry) => entry.id === poolId,
         );
-        for (const member of pool?.members ?? []) {
-          if ("connectionId" in member.binding && member.binding.connectionId) {
-            candidateConnectionIds.add(member.binding.connectionId);
+        if (pool && pool.members.length > 0) {
+          let usableMemberCount = 0;
+          let lastPluginError: unknown = null;
+          for (const member of pool.members) {
+            const memberConnectionId = "connectionId" in member.binding ? member.binding.connectionId : undefined;
+            const pluginKey = memberConnectionId
+              ? await pluginSvc.readConnectionPluginKey(existing.companyId, memberConnectionId)
+              : null;
+            if (!pluginKey) {
+              usableMemberCount += 1;
+              continue;
+            }
+            try {
+              await pluginSvc.assertUserEligibleForPlugin(pluginKey, rollbackUserId);
+              usableMemberCount += 1;
+            } catch (error) {
+              if (!(error instanceof HttpError && [403, 422].includes(error.status))) throw error;
+              lastPluginError = error;
+            }
+          }
+          if (usableMemberCount === 0 && lastPluginError) {
+            throw lastPluginError;
           }
         }
       } else if ("connectionId" in binding && binding.connectionId) {
-        candidateConnectionIds.add(binding.connectionId);
-      }
-      for (const candidateConnectionId of candidateConnectionIds) {
-        const pluginKey = await pluginSvc.readConnectionPluginKey(existing.companyId, candidateConnectionId);
+        const pluginKey = await pluginSvc.readConnectionPluginKey(existing.companyId, binding.connectionId);
         if (pluginKey) {
           await pluginSvc.assertUserEligibleForPlugin(pluginKey, rollbackUserId);
         }
