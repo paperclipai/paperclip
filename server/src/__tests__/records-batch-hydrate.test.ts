@@ -275,4 +275,86 @@ describeEmbeddedPostgres("batchHydrateRecords multi-database query collapse", ()
       }),
     ]);
   });
+
+  it("caps peak in-flight DB queries at 4 when enriching paired relations pointing outside the batch", async () => {
+    const [externalPairedCol] = await db
+      .insert(recordColumns)
+      .values({
+        companyId,
+        databaseId: privateTargetDbId,
+        key: "backlinks_from_db0",
+        name: "Backlinks From DB 0",
+        kind: "relation",
+        isCanonicalEdgeOwner: false,
+        pairedColumnId: relColIds[0]!,
+        relationTargetDatabaseId: dbIds[0]!,
+        position: 0,
+      })
+      .returning();
+
+    await db
+      .update(recordColumns)
+      .set({ pairedColumnId: externalPairedCol!.id })
+      .where(
+        (await import("drizzle-orm")).eq(recordColumns.id, relColIds[0]!),
+      );
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let totalSelects = 0;
+    const instrumentedDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop !== "select") return Reflect.get(target, prop, receiver);
+        return (...args: Parameters<Db["select"]>) => {
+          const queryBuilder = target.select(...args);
+          const wrapThenable = <T extends object>(obj: T): T =>
+            new Proxy(obj, {
+              get(innerTarget, innerProp, innerReceiver) {
+                if (innerProp === "then") {
+                  return (onFulfilled?: (v: unknown) => unknown, onRejected?: (e: unknown) => unknown) => {
+                    inFlight += 1;
+                    totalSelects += 1;
+                    if (inFlight > maxInFlight) maxInFlight = inFlight;
+                    const run = (async () => {
+                      await new Promise((resolve) => setTimeout(resolve, 2));
+                      return await (innerTarget as unknown as PromiseLike<unknown>);
+                    })().finally(() => {
+                      inFlight -= 1;
+                    });
+                    return run.then(onFulfilled, onRejected);
+                  };
+                }
+                const value = Reflect.get(innerTarget, innerProp, innerReceiver);
+                if (typeof value === "function") {
+                  return (...fnArgs: unknown[]) => {
+                    const next = value.apply(innerTarget, fnArgs);
+                    return next && typeof next === "object" ? wrapThenable(next) : next;
+                  };
+                }
+                return value;
+              },
+            });
+          return wrapThenable(queryBuilder);
+        };
+      },
+    });
+
+    const batch = await batchHydrateRecords(
+      instrumentedDb,
+      companyId,
+      {
+        recordIds: recIds,
+        databaseIds: dbIds,
+        includeArchived: false,
+      },
+      ownerActor,
+    );
+
+    expect(totalSelects).toBeGreaterThan(4);
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+    const db0 = batch.databases.find((database) => database.id === dbIds[0])!;
+    const rel0 = db0.columns.find((col) => col.id === relColIds[0])!;
+    expect(rel0.relationTargetDatabasePath).toBe("private-vault");
+    expect(rel0.pairedColumnKey).toBe("backlinks_from_db0");
+  });
 });

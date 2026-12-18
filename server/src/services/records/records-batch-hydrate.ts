@@ -351,11 +351,10 @@ export async function batchHydrateRecords(
         })
       : Promise.resolve([]),
     rawColsByDbIdPromise.then(({ allActiveColRows }) =>
-      runBounded(() =>
-        enrichColumnRows(db, companyId, allActiveColRows, {
-          targetDbById: preloadedTargetDbById,
-        }),
-      ),
+      enrichColumnRows(db, companyId, allActiveColRows, {
+        targetDbById: preloadedTargetDbById,
+        scheduleQuery: runBounded,
+      }),
     ),
     rawColsByDbIdPromise.then(({ rawColsByDbId: colsByDbId }) =>
       loadBatchHydratedRelations({
