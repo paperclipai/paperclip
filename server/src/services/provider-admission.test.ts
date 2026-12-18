@@ -286,6 +286,17 @@ const support = await getEmbeddedPostgresTestSupport();
           .where(eq(providerAdmissionLanes.id, lane.id)),
       ).toEqual([{ nextAdmissibleAt: expect.any(Date) }]);
 
+      await db
+        .update(providerAdmissionLanes)
+        .set({ nextAdmissibleAt: new Date(now.getTime() - 1_000) })
+        .where(eq(providerAdmissionLanes.id, lane.id));
+      const newer = await createRun(companyId, agentId);
+      expect(await service.admitRun(newer, now)).toEqual({ outcome: "reserved" });
+      const [{ nextAdmissibleAt: newerDeadline }] = await db
+        .select({ nextAdmissibleAt: providerAdmissionLanes.nextAdmissibleAt })
+        .from(providerAdmissionLanes)
+        .where(eq(providerAdmissionLanes.id, lane.id));
+
       await service.releaseRun(provisional.id, now);
       expect(
         await db
@@ -295,6 +306,13 @@ const support = await getEmbeddedPostgresTestSupport();
           .from(providerAdmissionReservations)
           .where(eq(providerAdmissionReservations.runId, provisional.id)),
       ).toEqual([{ status: "released" }]);
+      expect(
+        await db
+          .select({ nextAdmissibleAt: providerAdmissionLanes.nextAdmissibleAt })
+          .from(providerAdmissionLanes)
+          .where(eq(providerAdmissionLanes.id, lane.id)),
+      ).toEqual([{ nextAdmissibleAt: newerDeadline }]);
+      await service.releaseRun(newer.id, now);
       expect(
         await db
           .select({ nextAdmissibleAt: providerAdmissionLanes.nextAdmissibleAt })
@@ -401,6 +419,42 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(await providerAdmissionService(db).admitRun(claudeRun, now)).toEqual({
         outcome: "unscoped",
       });
+    });
+
+    /** covers: AC-7 (spec: SOL-23440 design-note §1/§5) */
+    it("AC-7: gives an explicit binding priority over a matching selector deadline", async () => {
+      const { companyId, agentId, lane: selectorLane, now } = await seedLane({
+        selector: true,
+      });
+      await db.update(providerAdmissionLanes).set({ enabled: false });
+      await db
+        .update(providerAdmissionLanes)
+        .set({ enabled: true, nextAdmissibleAt: new Date(now.getTime() - 1_000) })
+        .where(eq(providerAdmissionLanes.id, selectorLane.id));
+      const boundDeadline = new Date(now.getTime() + 3_600_000);
+      const [boundLane] = await db
+        .insert(providerAdmissionLanes)
+        .values({
+          laneKey: `bound-${agentId}`,
+          enabled: true,
+          windowId: "weekly:bound",
+          providerUsedBasisPoints: 8_800,
+          observedAt: now,
+          resetAt: new Date(now.getTime() + 86_400_000),
+          nextAdmissibleAt: boundDeadline,
+        })
+        .returning();
+      await db.insert(providerAdmissionBindings).values({
+        agentId,
+        laneId: boundLane.id,
+      });
+      await createRun(companyId, agentId);
+
+      const service = providerAdmissionService(db);
+      expect(
+        await service.listDueAgentIds(now, { includeUnscheduled: false }),
+      ).toEqual([]);
+      expect(await service.nextQueuedAdmissionAt()).toBe(boundDeadline.getTime());
     });
   },
 );

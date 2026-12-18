@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -9,6 +9,10 @@ import {
   providerAdmissionReservations,
 } from "@paperclipai/db";
 import { maxConcurrentRunsSql } from "./heartbeat/timer-policy.js";
+import {
+  DELIVERY_QUEUES,
+  notifyDeliveryWork,
+} from "./delivery-work-notifications.js";
 
 const BASIS_POINTS_TOTAL = 10_000;
 
@@ -120,6 +124,7 @@ export function providerAdmissionService(db: Db) {
       !lane.nextAdmissibleAt ||
       lane.nextAdmissibleAt.getTime() > now.getTime()
     ) return;
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
     await tx
       .update(providerAdmissionLanes)
       .set({ nextAdmissibleAt: null, updatedAt: now })
@@ -270,6 +275,9 @@ export function providerAdmissionService(db: Db) {
         return { outcome: "deferred" as const, reason: "provider_reserve_reached", retryAt: null, laneKey: lane.laneKey };
       }
       if (lane.nextAdmissibleAt && lane.nextAdmissibleAt.getTime() > now.getTime()) {
+        // The run that exposed this already-durable deadline may arrive after
+        // the scheduler last observed an empty provider queue.
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
         return {
           outcome: "deferred" as const,
           reason: "provider_pacing",
@@ -288,6 +296,8 @@ export function providerAdmissionService(db: Db) {
         await clearLaneDeadline(tx, lane, now);
         return { outcome: "deferred" as const, reason: "provider_pacing_unavailable", retryAt: null, laneKey: lane.laneKey };
       }
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
+      const pacingDeadlineAt = new Date(now.getTime() + paceIntervalMs);
       await tx
         .insert(providerAdmissionReservations)
         .values({
@@ -317,7 +327,7 @@ export function providerAdmissionService(db: Db) {
         .set({
           // Always pace from the actual admission time. Idle time and restarts
           // cannot bank credit or create a catch-up burst.
-          nextAdmissibleAt: new Date(now.getTime() + paceIntervalMs),
+          nextAdmissibleAt: pacingDeadlineAt,
           updatedAt: now,
         })
         .where(eq(providerAdmissionLanes.id, lane.id));
@@ -353,13 +363,30 @@ export function providerAdmissionService(db: Db) {
         .set({ status: "released", releasedAt: now, updatedAt: now })
         .where(eq(providerAdmissionReservations.id, reservation.id));
       if (lane?.windowId === reservation.windowId) {
+        const newerReservation = await tx
+          .select({ id: providerAdmissionReservations.id })
+          .from(providerAdmissionReservations)
+          .where(
+            and(
+              eq(providerAdmissionReservations.laneId, reservation.laneId),
+              eq(providerAdmissionReservations.windowId, reservation.windowId),
+              ne(providerAdmissionReservations.runId, runId),
+              inArray(providerAdmissionReservations.status, ["reserved", "completed"]),
+              gte(providerAdmissionReservations.reservedAt, reservation.reservedAt),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows[0] ?? null);
         // Admission advances pacing before the queue claim. If that claim is
         // rejected, release both pieces of provisional state so another run
-        // can use the lane. A changed provider window owns its own deadline.
-        await tx
-          .update(providerAdmissionLanes)
-          .set({ nextAdmissibleAt: null, updatedAt: now })
-          .where(eq(providerAdmissionLanes.id, reservation.laneId));
+        // can use the lane. Never erase a deadline advanced by a newer start.
+        if (!newerReservation) {
+          await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
+          await tx
+            .update(providerAdmissionLanes)
+            .set({ nextAdmissibleAt: null, updatedAt: now })
+            .where(eq(providerAdmissionLanes.id, reservation.laneId));
+        }
       }
     });
   }
@@ -417,7 +444,9 @@ export function providerAdmissionService(db: Db) {
       .filter((agent) =>
         dueLanes.some(
           (lane) =>
-            lane.id === agent.bindingLaneId || matchesSelector(lane, agent),
+            agent.bindingLaneId
+              ? lane.id === agent.bindingLaneId
+              : matchesSelector(lane, agent),
         ),
       )
       .map((agent) => ({ agentId: agent.agentId }));
@@ -458,7 +487,9 @@ export function providerAdmissionService(db: Db) {
         queuedAgents.some(
           (agent) =>
             Number(agent.runningCount) < Number(agent.maxConcurrentRuns) &&
-            (lane.id === agent.bindingLaneId || matchesSelector(lane, agent)),
+            (agent.bindingLaneId
+              ? lane.id === agent.bindingLaneId
+              : matchesSelector(lane, agent)),
         )
       ) return lane.nextAdmissibleAt!.getTime();
     }
