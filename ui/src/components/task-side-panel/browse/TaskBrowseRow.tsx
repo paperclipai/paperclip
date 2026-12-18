@@ -10,7 +10,7 @@ import {
   withIssueDetailHeaderSeed,
 } from "@/lib/issueDetailBreadcrumb";
 import { Link } from "@/lib/router";
-import { carryTasksTabTo, taskPanelPathId, type TaskPanelBrowseTask } from "@/lib/task-panel-browse";
+import { taskPanelPathId, type TaskPanelBrowseTask } from "@/lib/task-panel-browse";
 import { taskStatusIconProps, taskStatusLabel } from "@/lib/task-status-presentation";
 import { timeAgo } from "@/lib/timeAgo";
 import { cn } from "@/lib/utils";
@@ -119,7 +119,6 @@ export function TaskBrowseRow({
           state={detailState}
           disableIssueQuicklook
           onClickCapture={() => rememberIssueDetailLocationState(pathId, detailState)}
-          onClick={() => carryTasksTabTo(pathId)}
           className={cn(
             "line-clamp-2 pr-8 text-pretty text-sm leading-5 text-inherit no-underline outline-none after:absolute after:inset-0 after:rounded-md focus-visible:after:ring-2 focus-visible:after:ring-ring",
             ANALYTICS_WORK_CONTENT_CLASS,

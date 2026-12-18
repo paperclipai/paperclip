@@ -8,8 +8,18 @@ import { api } from "@/api/client";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
-import { carryTasksTabTo, resetTaskPanelBrowseForTests } from "@/lib/task-panel-browse";
-import { readTaskSidePanelState, taskPanelPropertiesTab, writeTaskSidePanelState } from "@/lib/task-side-panel-state";
+import { resetTaskPanelBrowseForTests } from "@/lib/task-panel-browse";
+import {
+  carryTaskPanelStateTo,
+  readCarriedTaskPanelState,
+  readTaskSidePanelState,
+  resetCarriedTaskPanelStateForTests,
+  taskPanelAttachmentTab,
+  taskPanelPropertiesTab,
+  taskPanelSubtasksTab,
+  taskPanelTaskTab,
+  writeTaskSidePanelState,
+} from "@/lib/task-side-panel-state";
 import { TaskSidePanel, type TaskSidePanelProps } from "./TaskSidePanel";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -50,7 +60,7 @@ async function render(props: Partial<TaskSidePanelProps> = {}) {
       streamlinedTabs
       showSubtasksTab
       taskPeekEnabled
-      tasksTab={{ count: 0, browsable: true, content: <div data-testid="tasks-index"><PeekProbe /></div> }}
+      tasksTab={{ count: 0, browsable: true, content: <div data-testid="tasks-index"><PeekProbe /><a href="/issues/TASK-3" onClick={(event) => event.preventDefault()}>row</a></div> }}
       onUpdate={() => undefined}
       {...props}
     />
@@ -71,6 +81,7 @@ function seed(tabsToSeed = [taskPanelPropertiesTab()]) {
 beforeEach(() => {
   window.localStorage.clear();
   resetTaskPanelBrowseForTests();
+  resetCarriedTaskPanelStateForTests();
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   Element.prototype.scrollTo = () => undefined;
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -122,12 +133,33 @@ it("lets the panel's own task lists open a task beside them, once per task", asy
   expect(tabs()).toEqual(["Properties", "Tasks", "TASK-2*"]);
 });
 
-it("arrives on the Tasks tab when the task was opened from the panel's list", async () => {
-  seed();
-  carryTasksTabTo("TASK-1");
+it("hands its open tabs to a task opened on the page from inside the panel", async () => {
+  seed([taskPanelPropertiesTab(), taskPanelSubtasksTab(), taskPanelTaskTab("TASK-2", "Other task"), taskPanelAttachmentTab("file-1", "notes.txt")]);
   await render();
-  expect(tabs()).toEqual(["Properties", "Tasks*"]);
-  expect(container.querySelector("[data-testid=tasks-index]")).not.toBeNull();
+  await act(async () => [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => tab.textContent === "Tasks")!.click());
+  const row = container.querySelector<HTMLAnchorElement>('a[href="/issues/TASK-3"]')!;
+  const altClick = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, altKey: true });
+  await act(async () => { row.dispatchEvent(altClick); });
+  expect(readCarriedTaskPanelState({ id: "third", identifier: "TASK-3" })).toBeNull();
+  await act(async () => row.click());
+  expect(readCarriedTaskPanelState({ id: "third", identifier: "TASK-3" })).toMatchObject({
+    tabs: [{ id: "properties" }, { id: "subtasks" }, { id: "task:TASK-2" }],
+    activeTabId: "subtasks",
+  });
+  expect(readCarriedTaskPanelState({ id: "fourth", identifier: "TASK-4" })).toBeNull();
+});
+
+it("arrives with the tabs that were open, in place of the ones saved for the task", async () => {
+  seed();
+  carryTaskPanelStateTo("TASK-1", {
+    tabs: [taskPanelSubtasksTab(), taskPanelTaskTab("TASK-2", "Other task"), taskPanelTaskTab("TASK-1", "Task")],
+    activeTabId: "task:TASK-1",
+  }, { id: "source" });
+  await render();
+  expect(tabs()).toEqual(["Tasks*", "TASK-2"]);
+  expect(readTaskSidePanelState("account", "company", "task", false)?.state).toMatchObject({
+    tabs: [{ id: "subtasks" }, { id: "task:TASK-2" }], activeTabId: "subtasks",
+  });
 });
 
 it("keeps today's tabs when the Tasks tab does not browse and nothing was carried", async () => {

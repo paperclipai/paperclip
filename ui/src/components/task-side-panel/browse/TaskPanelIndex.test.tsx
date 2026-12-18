@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api } from "@/api/client";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { TaskPanelPeekContext, type TaskPanelPeek } from "@/context/TaskPanelPeekContext";
-import { isTasksTabCarriedTo, resetTaskPanelBrowseForTests } from "@/lib/task-panel-browse";
+import { resetTaskPanelBrowseForTests } from "@/lib/task-panel-browse";
 import { TaskPanelIndex } from "./TaskPanelIndex";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -133,12 +133,11 @@ it("opens a task in the side panel from its row, and never offers the task on th
   expect(container.querySelector('button[aria-label$="ACM-1 in the side panel"]')).toBeNull();
 });
 
-it("carries the Tasks tab to the task whose title is clicked", async () => {
+it("opens the task on the page from a row's title", async () => {
   await render();
   const title = [...container.querySelectorAll<HTMLAnchorElement>('ul[aria-label="Subtasks"] li a')][0]!;
   expect(title.getAttribute("href")).toBe("/issues/ACM-3");
   await act(async () => title.click());
-  expect(isTasksTabCarriedTo({ id: "acm-3", identifier: "ACM-3" })).toBe(true);
   expect(peek.open).not.toHaveBeenCalled();
 });
 

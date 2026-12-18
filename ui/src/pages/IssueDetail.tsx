@@ -47,7 +47,6 @@ import { trackRecentProject } from "@/lib/recent-projects";
 import { ExecutionBlockerNotice } from "../components/ExecutionBlockerNotice";
 import type { TaskComposerPause } from "../components/task-chat/TaskChatPausedTakeover";
 import { TaskPanelIndex } from "@/components/task-side-panel/browse/TaskPanelIndex";
-import { isTasksTabCarriedTo } from "@/lib/task-panel-browse";
 import { IssueCreatedFromNote } from "@/components/task-detail/IssueCreatedFromNote";
 import { EmailThreadProvider } from "../components/EmailMessageCard";
 import { TaskTranscriptAgents } from "../components/task-chat/TaskChatBubble";
@@ -4325,13 +4324,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     openTaskSidePanel();
     if (isMobile) setMobilePropsOpen(true);
   }, [issue?.id, openTaskSidePanel, isMobile]);
-  // A task opened from the panel's task list arrives with that list still in
-  // view. The coordinator workspace closes its panel on every navigation, so
-  // this runs as a passive effect, after that close.
-  useEffect(() => {
-    if (!streamlinedTaskDetailEnabled || isMobile || !issue?.id) return;
-    if (isTasksTabCarriedTo(issue)) openTaskSidePanel();
-  }, [issue?.id, location.pathname]);
   // Task links on the page offer the side panel as a second way in; the panel
   // owns which tasks it shows, so the page only asks.
   const pageTaskPeek = useMemo<TaskPanelPeek | null>(() => (

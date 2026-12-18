@@ -1,7 +1,13 @@
 // @vitest-environment jsdom
 
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  carryableTaskPanelState,
+  carryTaskPanelStateTo,
+  readCarriedTaskPanelState,
+  resetCarriedTaskPanelStateForTests,
+  taskPanelAttachmentTab,
+  taskPanelBrowserTab,
   readTaskSidePanelState,
   taskPanelDocumentTab,
   taskPanelPluginTab,
@@ -40,6 +46,41 @@ describe("task side-panel persistence", () => {
       tabs: [{ id: "task:PAP-12", payload: { kind: "task", taskRef: "PAP-12" } }], activeTabId: "task:PAP-12",
     });
     expect(readTaskSidePanelState("user-1", "company-1", "task-1", true)?.state.tabs).toHaveLength(1);
+  });
+  it("carries to another task only the tabs that mean something beside it", () => {
+    const plan = taskPanelDocumentTab("plan", "Plan");
+    const remote = taskPanelDocumentTab("spec", "Spec", undefined, "task-z");
+    const state = {
+      tabs: [
+        taskPanelPropertiesTab(), taskPanelSubtasksTab(), taskPanelTaskTab("PAP-12", "Ship it"), taskPanelSkillTab("skill-1", "Review"),
+        plan, remote, taskPanelFilesTab(), taskPanelAttachmentTab("file-1", "notes.txt"),
+        taskPanelBrowserTab("33333333-3333-4333-8333-333333333333"),
+      ],
+      activeTabId: plan.id,
+    };
+    const carried = carryableTaskPanelState(state, { id: "task-a" });
+    expect(carried.tabs.map((tab) => tab.id)).toEqual([
+      "properties", "subtasks", "task:PAP-12", "skill:skill-1", "document:task-a:plan", "document:task-z:spec",
+    ]);
+    expect(carried.activeTabId).toBe("document:task-a:plan");
+    expect(carried.tabs[4]?.payload).toEqual({ kind: "issue-document", documentKey: "plan", documentIssueId: "task-a" });
+    expect(carryableTaskPanelState({ ...state, activeTabId: "files" }, { id: "task-a" }).activeTabId).toBeNull();
+  });
+  it("hands carried tabs only to the task that was opened, briefly, and never the task's own tab", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-18T12:00:00Z"));
+    resetCarriedTaskPanelStateForTests();
+    carryTaskPanelStateTo("PAP-12", {
+      tabs: [taskPanelSubtasksTab(), taskPanelTaskTab("PAP-12", "Ship it"), taskPanelTaskTab("PAP-13", "Next")],
+      activeTabId: "task:PAP-12",
+    }, { id: "task-a" });
+    expect(readCarriedTaskPanelState({ id: "uuid-9", identifier: "PAP-9" })).toBeNull();
+    expect(readCarriedTaskPanelState({ id: "uuid-12", identifier: "PAP-12" })).toMatchObject({
+      tabs: [{ id: "subtasks" }, { id: "task:PAP-13" }], activeTabId: "subtasks",
+    });
+    vi.setSystemTime(new Date("2026-12-18T12:00:11Z"));
+    expect(readCarriedTaskPanelState({ id: "uuid-12", identifier: "PAP-12" })).toBeNull();
+    vi.useRealTimers();
   });
   it("round-trips a plugin panel identity", () => {
     const entityId = "33333333-3333-4333-8333-333333333333";

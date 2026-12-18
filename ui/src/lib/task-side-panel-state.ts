@@ -327,3 +327,64 @@ export function taskPanelBrowserTab(browserId: string): SidePanelTabRecord<TaskS
 export function taskPanelPluginTab(panel: { entityId: string; slot: { pluginKey: string; id: string; displayName: string } }): SidePanelTabRecord<TaskSidePanelTabPayload> {
   return { id: `plugin:${panel.slot.pluginKey}:${panel.slot.id}:${panel.entityId}`, type: "plugin-panel", label: panel.slot.displayName, closable: true, contentMode: "padded", payload: { kind: "plugin-panel", pluginKey: panel.slot.pluginKey, slotId: panel.slot.id, entityId: panel.entityId } };
 }
+
+type TaskPanelTabsState = SidePanelTabsState<TaskSidePanelTabPayload>;
+
+/**
+ * The tabs that still mean something beside another task. Views of "the task
+ * on the page" (Properties, Tasks, Artifacts) stay and follow the page; a task
+ * being read and a skill stay as they are; a document stays pinned to the task
+ * it belongs to. Tabs bound to the source task's runtime (its attachments,
+ * workspace files, browsers and plugin views) do not travel.
+ */
+export function carryableTaskPanelState(
+  state: TaskPanelTabsState,
+  source: { id: string },
+): TaskPanelTabsState {
+  const idMap = new Map<string, string>();
+  const tabs = state.tabs.flatMap((tab) => {
+    const { payload } = tab;
+    if (payload.kind === "properties" || payload.kind === "subtasks" || payload.kind === "artifacts"
+      || payload.kind === "task" || payload.kind === "skill") {
+      idMap.set(tab.id, tab.id);
+      return [tab];
+    }
+    if (payload.kind === "issue-document") {
+      const pinned = taskPanelDocumentTab(payload.documentKey, tab.label, payload.revisionId, payload.documentIssueId ?? source.id);
+      idMap.set(tab.id, pinned.id);
+      return [pinned];
+    }
+    return [];
+  });
+  return { tabs, activeTabId: (state.activeTabId && idMap.get(state.activeTabId)) ?? null };
+}
+
+const CARRY_WINDOW_MS = 10_000;
+let carriedTaskPanelState: { taskRef: string; state: TaskPanelTabsState; at: number } | null = null;
+
+/**
+ * Opening a task from the side panel navigates the page to it, and tab state
+ * is saved per task. The open tabs are handed to the destination so they are
+ * still there when the panel is next shown. The hand-off names its destination
+ * and lapses on its own, so no other task picks it up.
+ */
+export function carryTaskPanelStateTo(taskRef: string, state: TaskPanelTabsState, source: { id: string }): void {
+  carriedTaskPanelState = { taskRef, state: carryableTaskPanelState(state, source), at: Date.now() };
+}
+
+export function readCarriedTaskPanelState(task: { id: string; identifier?: string | null }): TaskPanelTabsState | null {
+  const carried = carriedTaskPanelState;
+  if (!carried || Date.now() - carried.at >= CARRY_WINDOW_MS) return null;
+  if (carried.taskRef !== task.id && carried.taskRef !== task.identifier) return null;
+  // A task is not read beside itself.
+  const tabs = carried.state.tabs.filter((tab) =>
+    !(tab.payload.kind === "task" && (tab.payload.taskRef === task.id || tab.payload.taskRef === task.identifier)));
+  const activeTabId = tabs.some((tab) => tab.id === carried.state.activeTabId)
+    ? carried.state.activeTabId
+    : tabs.find((tab) => tab.id === "subtasks")?.id ?? tabs[0]?.id ?? null;
+  return { tabs, activeTabId };
+}
+
+export function resetCarriedTaskPanelStateForTests(): void {
+  carriedTaskPanelState = null;
+}

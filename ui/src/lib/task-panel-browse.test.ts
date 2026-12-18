@@ -1,8 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  carryTasksTabTo,
   groupTasksByRecency,
-  isTasksTabCarriedTo,
   readTaskPanelBrowseState,
   resetTaskPanelBrowseForTests,
   searchPanelTasks,
@@ -92,17 +90,5 @@ describe("task panel browse", () => {
     writeTaskPanelBrowseState("company-a", { allOpen: true, query: "billing", statuses: ["todo"] });
     expect(readTaskPanelBrowseState("company-a")).toEqual({ allOpen: true, query: "billing", statuses: ["todo"] });
     expect(readTaskPanelBrowseState("company-b").allOpen).toBe(false);
-  });
-
-  it("carries the Tasks tab only to the task that was opened, and only briefly", () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-12-18T12:00:00Z"));
-    const destination = { id: "uuid-2", identifier: "ACM-2" };
-    expect(isTasksTabCarriedTo(destination)).toBe(false);
-    carryTasksTabTo("ACM-2");
-    expect(isTasksTabCarriedTo(destination)).toBe(true);
-    expect(isTasksTabCarriedTo({ id: "uuid-3", identifier: "ACM-3" })).toBe(false);
-    vi.setSystemTime(new Date("2026-12-18T12:00:11Z"));
-    expect(isTasksTabCarriedTo(destination)).toBe(false);
   });
 });

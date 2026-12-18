@@ -134,25 +134,6 @@ export function writeTaskPanelBrowseState(companyId: string, state: TaskPanelBro
   browseStates.set(companyId, state);
 }
 
-const CARRY_WINDOW_MS = 10_000;
-let carriedTasksTab: { taskRef: string; at: number } | null = null;
-
-/**
- * Opening a task from the panel's list navigates the page to it. That task's
- * panel then opens on its Tasks tab, so the list being browsed stays in view
- * instead of giving way to the task's own saved tabs. The carry names its
- * destination and lapses on its own, so no other task picks it up.
- */
-export function carryTasksTabTo(taskRef: string): void {
-  carriedTasksTab = { taskRef, at: Date.now() };
-}
-
-export function isTasksTabCarriedTo(task: { id: string; identifier?: string | null }): boolean {
-  if (!carriedTasksTab || Date.now() - carriedTasksTab.at >= CARRY_WINDOW_MS) return false;
-  return carriedTasksTab.taskRef === task.id || carriedTasksTab.taskRef === task.identifier;
-}
-
 export function resetTaskPanelBrowseForTests(): void {
   browseStates.clear();
-  carriedTasksTab = null;
 }

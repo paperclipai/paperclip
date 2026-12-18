@@ -14,7 +14,8 @@ import { TaskPanelTabIcon } from "./browse/TaskPanelTabIcon";
 import { TaskPanelPeekContext, type TaskPanelPeek, type TaskPanelPeekTarget } from "@/context/TaskPanelPeekContext";
 import { useTaskPanelAllTasks } from "@/hooks/useTaskPanelAllTasks";
 import { useTaskPanelPeople } from "@/hooks/useTaskPanelPeople";
-import { isTasksTabCarriedTo, taskPanelPathId } from "@/lib/task-panel-browse";
+import { taskPanelPathId } from "@/lib/task-panel-browse";
+import { parseIssuePathIdFromPath } from "@/lib/issue-reference";
 import { StatusIcon } from "@/components/StatusIcon";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { timeAgo } from "@/lib/timeAgo";
@@ -25,6 +26,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
@@ -92,6 +94,8 @@ import { documentDisplayTitle } from "@/lib/issue-artifacts";
 import { queryKeys } from "@/lib/queryKeys";
 import { useLocation, useNavigate } from "@/lib/router";
 import {
+  carryTaskPanelStateTo,
+  readCarriedTaskPanelState,
   readTaskSidePanelState,
   taskPanelBrowserTab,
   taskPanelPluginTab,
@@ -360,15 +364,19 @@ function TaskSidePanelForScope({
   const viewer = useTaskSidePanelFileRouting();
   const artifactUploads = useIssueArtifactUploads(issue);
   const { data: planDocument } = useIssuePlanDocument(issue.id);
-  const restoredRef = useRef(
-    readTaskSidePanelState(accountScope, issue.companyId, issue.id, fileTabsEnabled),
-  );
+  // A task opened from another task's side panel arrives with that panel's
+  // tabs, in place of the ones saved for it.
+  const carriedRef = useRef(taskPeekEnabled ? readCarriedTaskPanelState(issue) : null);
+  const restoredRef = useRef((() => {
+    const saved = readTaskSidePanelState(accountScope, issue.companyId, issue.id, fileTabsEnabled);
+    return carriedRef.current
+      ? { state: carriedRef.current, launcherOpen: false, userInteracted: true, autoPlanHandled: saved?.autoPlanHandled ?? false, updatedAt: Date.now() }
+      : saved;
+  })());
   const taskCount = tasksTab?.count ?? childIssues.length;
   const taskLabel = tasksTab ? "Tasks" : "Subtasks";
   const tasksBrowsable = showRelatedTasks && tasksTab?.browsable === true;
   const initialSubtasksAvailableRef = useRef(showRelatedTasks && (taskCount > 0 || tasksTab?.hasError === true));
-  // A task opened from the panel's task list keeps that list in view on arrival.
-  const tasksTabCarriedRef = useRef(tasksBrowsable && isTasksTabCarriedTo(issue));
   const subtasksDismissedRef = useRef(
     restoredRef.current?.userInteracted === true
       && restoredRef.current.state.tabs.length === 0,
@@ -403,14 +411,12 @@ function TaskSidePanelForScope({
       && tabs.length === 1 && tabs[0]!.id === "artifacts") {
       tabs = [taskPanelAgentTasksTab()];
     }
-    if (tasksTabCarriedRef.current) {
-      tabs = insertSubtasksAfterProperties(tabs);
-    } else if (!initialSubtasksAvailableRef.current) {
+    if (!initialSubtasksAvailableRef.current) {
       if (!tasksBrowsable) tabs = tabs.filter((tab) => tab.payload.kind !== "subtasks");
     } else if (!coordinatorWorkspaceEnabled && !subtasksDismissedRef.current) {
       tabs = insertSubtasksAfterProperties(tabs);
     }
-    const requestedActive = tasksTabCarriedRef.current ? "subtasks" : restored?.activeTabId ?? "properties";
+    const requestedActive = restored?.activeTabId ?? "properties";
     return {
       tabs,
       activeTabId: tabs.some((tab) => tab.id === requestedActive)
@@ -429,6 +435,10 @@ function TaskSidePanelForScope({
     });
   }, [accountScope, issue.companyId, issue.id, launcherOpen]);
   const controller = useSidePanelTabs<TaskSidePanelTabPayload>({ initialState, onStateChange: persist });
+  // Carried tabs become this task's saved tabs, so a reload keeps them too.
+  useEffect(() => {
+    if (carriedRef.current) persist(initialState);
+  }, []);
   const needsFullDocumentsFallback =
     issue.documentSummaries === undefined &&
     (visible || inline) &&
@@ -735,6 +745,17 @@ function TaskSidePanelForScope({
     if (tabId === controller.activeTabId && (tab?.payload.kind === "workspace-file" || tab?.payload.kind === "files-browser")) {
       viewer.close();
     }
+  }
+
+  // A plain click on a task link inside the panel navigates the page. Hand
+  // the open tabs to that task before it does.
+  function carryTabsToOpenedTask(event: ReactMouseEvent<HTMLElement>) {
+    if (!taskPeekEnabled || event.button !== 0 || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    const anchor = event.target instanceof Element ? event.target.closest("a[href]") : null;
+    if (!anchor || anchor.getAttribute("target") === "_blank") return;
+    const taskRef = parseIssuePathIdFromPath(anchor.getAttribute("href"));
+    if (!taskRef || taskRef === issue.id || taskRef === issue.identifier) return;
+    carryTaskPanelStateTo(taskRef, { tabs: controller.tabs, activeTabId: controller.activeTabId }, issue);
   }
 
   function openTaskInPanel(target: TaskPanelPeekTarget) {
@@ -1128,6 +1149,7 @@ function TaskSidePanelForScope({
         ref={bodyRef}
         data-side-panel-content-viewport="true"
         onScroll={handleScroll}
+        onClickCapture={carryTabsToOpenedTask}
         role={activeTab ? "tabpanel" : undefined}
         id={activeTab ? `side-panel-content-${activeTab.id}` : undefined}
         aria-labelledby={activeTab ? `side-panel-tab-${activeTab.id}` : undefined}
