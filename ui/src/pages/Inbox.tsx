@@ -27,6 +27,7 @@ import { agentsApi } from "../api/agents";
 import { heartbeatsApi } from "../api/heartbeats";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { companyAgentsQuery } from "../lib/company-agents-query";
+import { companyLabelsQuery } from "../lib/company-labels-query";
 import { companyProjectsQuery } from "../lib/company-projects-query";
 import {
   BLOCKED_GROUP_OPTIONS,
@@ -967,11 +968,8 @@ function StreamlinedInbox({
     enabled: !!selectedCompanyId,
   });
   const { data: labels } = useQuery({
-    queryKey: queryKeys.issues.labels(selectedCompanyId!),
-    queryFn: () => issuesApi.listLabels(selectedCompanyId!),
+    ...companyLabelsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
   });
   const isolatedWorkspacesEnabled = experimentalSettings?.enableIsolatedWorkspaces === true;
   const externalObjectsEnabled = experimentalSettings?.enableExternalObjects === true;
