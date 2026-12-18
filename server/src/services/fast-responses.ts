@@ -95,6 +95,7 @@ import {
   DELIVERY_QUEUES,
 } from "./delivery-work-notifications.js";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
+import { isCopiedFastResponse } from "./fast-response-guardrails.js";
 import {
   fastResponsePrompt,
   fastResponseReceipt,
@@ -1430,10 +1431,8 @@ export function fastResponseService(
     }
     const generatedText = outcome.text?.trim();
     // A receipt that consists entirely of a quoted literal can look like the agent's answer.
-    if (generatedText && [
-      `"${generatedText}"`, `“${generatedText}”`, `'${generatedText}'`, `‘${generatedText}’`, `\`${generatedText}\``,
-    ].some(literal => context.message.includes(literal))) {
-      outcome = { errorCode: "invalid_output", receipt: outcome.receipt };
+    if (generatedText && isCopiedFastResponse(context.message, generatedText)) {
+      outcome = { ...outcome, text: undefined, errorCode: "invalid_output" };
     }
 
     // Commit the visible receipt first: accounting settlement must not spend its display deadline.

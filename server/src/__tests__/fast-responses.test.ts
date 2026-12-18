@@ -34,6 +34,7 @@ import {
 } from "../services/fast-responses.js";
 import {
   fastResponseReceipt,
+  runFastResponseProvider,
   type FastResponseOutcome,
 } from "../services/fast-response-provider.js";
 import { FAST_RESPONSE_DEFAULT_MODEL } from "@paperclipai/shared";
@@ -796,6 +797,25 @@ describe("fast response accepted turns", () => {
         .where(eq(costEvents.companyId, f.companyId)),
     ).toHaveLength(0);
   });
+  it("publishes a local acknowledgement and releases the reservation without inference", async () => {
+    const f = await fixture();
+    await db.update(issueComments).set({ body: "Do you have access to our GitHub org?" })
+      .where(eq(issueComments.id, f.comment.id));
+    const fetch = vi.fn(async () => { throw new Error("unexpected inference"); });
+    const service = fastResponseService(db, {
+      provider: (input) => runFastResponseProvider(input, { fetch }),
+    });
+    const row = await f.enqueue();
+    await service.process(row);
+    expect(fetch).not.toHaveBeenCalled();
+    const [comment] = await db.select().from(issueComments).where(eq(issueComments.fastResponseRequestId, row.id));
+    expect(comment).toMatchObject({ origin: "fast_response", body: "I'll look into this and reply here." });
+    const [reservation] = await db.select().from(budgetReservations).where(eq(budgetReservations.fastResponseRequestId, row.id));
+    expect(reservation.state).toBe("released");
+    const [event] = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
+    expect(event).toMatchObject({ costCents: 0, inputTokens: 0, outputTokens: 0 });
+  });
+
   it("releases the reservation after a known provider rejection", async () => {
     const f = await fixture(),
       row = await f.enqueue();
