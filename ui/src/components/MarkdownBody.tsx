@@ -528,6 +528,10 @@ function isCompanyIssueRoute(href: string | undefined): boolean {
   return Boolean(match && match[1]!.toLowerCase() === match[2]!.toLowerCase());
 }
 
+function isCompanyPluginRoute(pathRest: string): boolean {
+  return /^\/plugins\/[^/?#]+/.test(pathRest);
+}
+
 function encodeWikiLinkTarget(target: string): string | null {
   const trimmed = target.trim();
   if (!trimmed || /^[a-z][a-z\d+.-]*:/i.test(trimmed) || trimmed.startsWith("//")) return null;
@@ -893,7 +897,9 @@ const MarkdownAnchor: NonNullable<Components["a"]> = ({
   const firstSegment = companyPath.split(/[/?#]/, 1)[0]?.toUpperCase() ?? "";
   const companyPathRest = companyPath.slice(firstSegment.length).split(/[?#]/, 1)[0] ?? "";
   const companyRoute = Boolean(
-    firstSegment && knownPrefixSet?.has(firstSegment) && isBoardPathWithoutPrefix(companyPathRest),
+    firstSegment
+      && knownPrefixSet?.has(firstSegment)
+      && (isBoardPathWithoutPrefix(companyPathRest) || isCompanyPluginRoute(companyPathRest)),
   );
   if (isLocalAbsoluteFilePath(href) && !companyRoute && !isCompanyIssueRoute(href)) {
     return (

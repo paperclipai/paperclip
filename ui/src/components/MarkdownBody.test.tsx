@@ -293,6 +293,14 @@ describe("MarkdownBody", () => {
     expect(html).toContain("<code>/usr/local/share/report.md</code>");
   });
 
+  it("keeps a company plugin route link clickable", () => {
+    mockUseOptionalCompany.mockReturnValue({ companies: [{ issuePrefix: "USR" }] });
+    const html = renderMarkdown("[Plugin](/usr/plugins/example)");
+
+    expect(html).toContain("<a ");
+    expect(html).toContain("plugins/example");
+  });
+
   it("uses the current company agent appearance for an old saved mention", () => {
     mockUseOptionalCompany.mockReturnValue({ companies: [{ issuePrefix: "PAP" }], selectedCompanyId: "company-1" });
     const client = new QueryClient();
