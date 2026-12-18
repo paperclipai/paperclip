@@ -2784,7 +2784,7 @@ export function createToolGatewayService(
   // the session object it produced, for seeding that operation's listing.
   const verifiedSessionRows = new WeakMap<ToolGatewaySession, Parameters<typeof seedToolAccessDecisionCache>[1]>();
   // The run's responsible user as that authentication read it.
-  const verifiedRunResponsibleUsers = new WeakMap<ToolGatewaySession, { runId: string; responsibleUserId: string }>();
+  const verifiedRunResponsibleUsers = new WeakMap<ToolGatewaySession, { runId: string; responsibleUserId: string; readAt: number }>();
 
   // One gateway operation writes several activity rows with the same actor,
   // run and issue. Resolve their responsible person once per session object;
@@ -2806,6 +2806,7 @@ export function createToolGatewayService(
     // operation's authentication already read that row.
     const verifiedRun = verifiedRunResponsibleUsers.get(session);
     const entry = { at: Date.now(), value: activity.actorType !== "user" && verifiedRun && activity.runId === verifiedRun.runId
+      && Date.now() - verifiedRun.readAt < SESSION_ACTIVITY_RESPONSIBLE_USER_TTL_MS
       ? Promise.resolve(verifiedRun.responsibleUserId)
       : resolveResponsibleUserIdForActivity(db, activity) };
     resolved.set(key, entry);
@@ -10888,7 +10889,7 @@ export function createToolGatewayService(
     const authenticated = await captureSessionIdentity(session);
     if (verifiedRows) verifiedSessionRows.set(authenticated, verifiedRows);
     if (verifiedRows?.run && verifiedRunResponsibleUserId?.trim()) {
-      verifiedRunResponsibleUsers.set(authenticated, { runId: verifiedRows.run.id, responsibleUserId: verifiedRunResponsibleUserId.trim() });
+      verifiedRunResponsibleUsers.set(authenticated, { runId: verifiedRows.run.id, responsibleUserId: verifiedRunResponsibleUserId.trim(), readAt: Date.now() });
     }
     return authenticated;
   }
