@@ -1816,6 +1816,41 @@ describe("edit file changes", () => {
     for (const event of [cmdStarted, cmdProgressed, mcpProgressed, cmdCompleted, fileCompleted, mcpCompleted, reasoningDelta, reasoningDone, commentary, finalAnswer, subagentCompleted]) {
       expect(validatePrpEvent(envelope(event!)).ok).toBe(true);
     }
+
+    // Follow-up sendInput on the completed child preserves role/model but clears prior result/progress
+    const [followupSent] = canonicalProviderEventsFromCodex("item/completed", {
+      threadId: "root-thread",
+      turnId: "turn-2",
+      item: {
+        type: "collabAgentToolCall",
+        id: "call_send_2",
+        tool: "sendInput",
+        status: "completed",
+        senderThreadId: "root-thread",
+        receiverThreadIds: [childThreadId],
+        agentsStates: {},
+      },
+    }, { codexSubagents });
+    expect(followupSent).toMatchObject({
+      eventType: "delegation.updated",
+      itemId: childThreadId,
+      payload: {
+        delegationId: childThreadId,
+        action: "message",
+        status: "running",
+        children: [{
+          childId: childThreadId,
+          role: "read_alpha",
+          model: "gpt-5.6-sol",
+          status: "running",
+          activitySummary: null,
+        }],
+      },
+    });
+    expect(
+      (followupSent!.payload.children as Array<Record<string, unknown>>)[0],
+    ).not.toHaveProperty("result");
+    expect(validatePrpEvent(envelope(followupSent!)).ok).toBe(true);
   });
 
   it("populates Codex collabAgentToolCall children keyed by childId and keeps running children running", () => {

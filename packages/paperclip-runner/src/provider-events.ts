@@ -17,6 +17,7 @@ export interface CodexSubagentMetadata {
   prompt: string | null;
   activitySummary: string | null;
   result: string | null;
+  lastChildTurnId: string | null;
   reasoningItemId: string | null;
   reasoningSummaryBuffer: string;
 }
@@ -1038,18 +1039,28 @@ function mergeCodexSubagentMetadata(
     prompt?: string | null;
     activitySummary?: string | null;
     result?: string | null;
+    childTurnId?: string | null;
+    resetTurnProgress?: boolean;
   },
 ): CodexSubagentMetadata {
   const existing = store?.get(childId);
+  const childTurnChanged = Boolean(
+    incoming.childTurnId &&
+      existing?.lastChildTurnId &&
+      existing.lastChildTurnId !== incoming.childTurnId,
+  );
+  const resetTurn = incoming.resetTurnProgress === true || childTurnChanged;
   const merged: CodexSubagentMetadata = {
     role: incoming.role || existing?.role || null,
     model: incoming.model || existing?.model || null,
     summary: incoming.summary || existing?.summary || null,
     prompt: incoming.prompt || existing?.prompt || null,
-    activitySummary: incoming.activitySummary || existing?.activitySummary || null,
-    result: incoming.result || existing?.result || null,
-    reasoningItemId: existing?.reasoningItemId ?? null,
-    reasoningSummaryBuffer: existing?.reasoningSummaryBuffer ?? "",
+    activitySummary:
+      incoming.activitySummary || (resetTurn ? null : existing?.activitySummary) || null,
+    result: incoming.result || (resetTurn ? null : existing?.result) || null,
+    lastChildTurnId: incoming.childTurnId || (incoming.resetTurnProgress ? null : existing?.lastChildTurnId) || null,
+    reasoningItemId: resetTurn ? null : (existing?.reasoningItemId ?? null),
+    reasoningSummaryBuffer: resetTurn ? "" : (existing?.reasoningSummaryBuffer ?? ""),
   };
   if (store && (existing !== undefined || store.size < MAX_CODEX_SUBAGENT_METADATA)) {
     store.set(childId, merged);
@@ -1074,6 +1085,8 @@ function codexDelegationChildPayload(
   status: "running" | "waiting" | "completed" | "failed" | "interrupted" | "closed",
   meta: CodexSubagentMetadata,
 ): Record<string, unknown> {
+  const includeResult =
+    meta.result && status !== "running" && status !== "waiting";
   return {
     childId,
     role: meta.role,
@@ -1082,7 +1095,7 @@ function codexDelegationChildPayload(
     summary: meta.summary,
     activitySummary: meta.activitySummary,
     ...(meta.prompt ? { prompt: meta.prompt } : {}),
-    ...(meta.result ? { result: meta.result } : {}),
+    ...(includeResult ? { result: meta.result } : {}),
   };
 }
 
@@ -1116,6 +1129,7 @@ function codexDelegationEvents(
           prompt: promptText,
           activitySummary,
           result: resultText,
+          resetTurnProgress: childStatus === "running" && !completed,
         })
       : null;
     // Codex emits both item/started and item/completed for each subAgentActivity
@@ -1209,6 +1223,9 @@ function codexDelegationEvents(
         text(state.activitySummary, text(state.message)).slice(0, 4000) || null,
       prompt: itemPrompt,
       result: text(state.result).slice(0, 4000) || null,
+      resetTurnProgress:
+        (action === "spawn" || action === "message" || action === "resume") &&
+        childStatus === "running",
     });
     const child = codexDelegationChildPayload(childId, childStatus, merged);
     return {
@@ -1239,6 +1256,7 @@ export function canonicalProviderEventsFromCodexDescendant(
   const childThreadId = text(params.threadId, text(record(params.thread).id));
   if (!childThreadId) return [];
   const delegationId = safeId(childThreadId, "codex-child");
+  const childTurnId = text(params.turnId, text(record(params.turn).id)) || null;
   const item = record(params.item);
   const type = text(item.type);
 
@@ -1268,6 +1286,7 @@ export function canonicalProviderEventsFromCodexDescendant(
     if (phase === "final_answer") {
       const merged = mergeCodexSubagentMetadata(context.codexSubagents, delegationId, {
         result: messageText,
+        childTurnId,
       });
       return [
         {
@@ -1286,6 +1305,7 @@ export function canonicalProviderEventsFromCodexDescendant(
     if (phase === "commentary" || phase === "") {
       const merged = mergeCodexSubagentMetadata(context.codexSubagents, delegationId, {
         activitySummary: messageText,
+        childTurnId,
       });
       return [
         {
@@ -1320,7 +1340,9 @@ export function canonicalProviderEventsFromCodexDescendant(
     const itemId = text(params.itemId) || null;
     let activitySummary: string;
     if (context.codexSubagents) {
-      const entry = mergeCodexSubagentMetadata(context.codexSubagents, delegationId, {});
+      const entry = mergeCodexSubagentMetadata(context.codexSubagents, delegationId, {
+        childTurnId,
+      });
       if (itemId !== null && entry.reasoningItemId !== itemId) {
         entry.reasoningItemId = itemId;
         entry.reasoningSummaryBuffer = "";
@@ -1333,6 +1355,7 @@ export function canonicalProviderEventsFromCodexDescendant(
     if (!activitySummary) return [];
     const merged = mergeCodexSubagentMetadata(context.codexSubagents, delegationId, {
       activitySummary,
+      childTurnId,
     });
     return [
       {
@@ -1362,6 +1385,7 @@ export function canonicalProviderEventsFromCodexDescendant(
     if (!summaryText) return [];
     const merged = mergeCodexSubagentMetadata(context.codexSubagents, delegationId, {
       activitySummary: summaryText,
+      childTurnId,
     });
     return [
       {
