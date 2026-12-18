@@ -10,7 +10,9 @@ import { and, eq, isNotNull } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { PAPERCLIP_FEEDBACK_SKILL_KEYS, PAPERCLIP_OPERATIONAL_SKILL_KEY } from "@paperclipai/adapter-utils/server-utils";
 import { companySkillService, ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
-import { publishSkillVersion } from "../services/native-runtime/runtime-context.js";
+import { writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
+import { withSkillVersionCacheLock } from "../services/skill-version-cache.js";
+import { materializeSelectedSkills, publishSkillVersion } from "../services/native-runtime/runtime-context.js";
 import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
 import { withSkillActor } from "../services/skill-access.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -226,6 +228,55 @@ describeDatabase("concurrent runtime skill preparation", () => {
       transaction.mockRestore();
     }
   }, 30_000);
+
+  it("reuses pinned bundles across readers while eviction holds the company lock and repairs lost content", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Pinned skill readers", issuePrefix: `PR${companyId.slice(0, 6)}` });
+    const service = companySkillService(db);
+    const skill = await service.createLocalSkill(companyId, { name: "Portable", markdown: "# Before" });
+    await service.updateFile(companyId, skill.id, "scripts/task.sh", "echo task", null, { executable: true });
+    const { versionId } = await service.updateFile(companyId, skill.id, "references/guide.md", "Guide");
+    const keys = new Set([skill.key]);
+    if (!versionId) throw new Error("Missing committed version");
+    const versionSelections = new Map([[skill.key, versionId]]);
+    const config = writePaperclipSkillSyncPreference({}, [{ key: skill.key, versionId }]);
+    const prepare = async () => {
+      const entries = await service.listRuntimeSkillEntries(companyId, { onlyKeys: keys, snapshotLatest: true,
+        versionSelections, publishVersion: publishSkillVersion });
+      const [result] = await materializeSelectedSkills(config, entries, true);
+      expect(result!.bundle.rootPath).toBe(entries[0]!.source);
+      return result!.bundle;
+    };
+    const [cold, concurrent] = await Promise.all([prepare(), prepare()]);
+    expect(cold).toEqual(concurrent);
+    expect((await fs.stat(path.join(cold.rootPath, "scripts/task.sh"))).mode & 0o777).toBe(0o555);
+    await service.updateFile(companyId, skill.id, "SKILL.md", "# After");
+    const held = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const holder = withSkillVersionCacheLock(db, companyId, async () => { held.resolve(); await release.promise; });
+    await held.promise;
+    const spies = [vi.spyOn(fs, "readdir"), vi.spyOn(fs, "open"), vi.spyOn(fs, "writeFile"), vi.spyOn(fs, "mkdir"), vi.spyOn(fs, "copyFile")];
+    let blocked = false;
+    const timeout = setTimeout(() => { blocked = true; release.resolve(); }, 3000);
+    try {
+      expect(await Promise.all([prepare(), prepare()])).toEqual([cold, cold]);
+      for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+      expect(blocked).toBe(false);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+      clearTimeout(timeout);
+      release.resolve();
+      await holder;
+    }
+    await removeRuntimeAssetTree(cold.rootPath);
+    expect(await prepare()).toEqual(cold);
+    expect(await fs.readFile(path.join(cold.rootPath, "SKILL.md"), "utf8")).toBe("# Before");
+    const guide = path.join(cold.rootPath, "references/guide.md");
+    await fs.chmod(guide, 0o644);
+    await fs.writeFile(guide, "Wrong");
+    expect(await prepare()).toEqual(cold);
+    expect(await fs.readFile(guide, "utf8")).toBe("Guide");
+  });
 
   it("materializes multiple versioned skills concurrently during runtime preparation", async () => {
     const companyId = randomUUID();

@@ -386,55 +386,6 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run!.id));
   });
 
-  it("reuses pinned bundles across readers while eviction holds the company lock and repairs lost content", async () => {
-    const companyId = await company();
-    const service = companySkillService(db);
-    const skill = await service.createLocalSkill(companyId, { name: "Portable", markdown: "# Before" });
-    await service.updateFile(companyId, skill.id, "scripts/task.sh", "echo task", null, { executable: true });
-    const { versionId } = await service.updateFile(companyId, skill.id, "references/guide.md", "Guide");
-    const keys = new Set([skill.key]);
-    if (!versionId) throw new Error("Missing committed version");
-    const versionSelections = new Map([[skill.key, versionId]]);
-    const config = writePaperclipSkillSyncPreference({}, [{ key: skill.key, versionId }]);
-    const prepare = async () => {
-      const entries = await service.listRuntimeSkillEntries(companyId, { onlyKeys: keys, snapshotLatest: true,
-        versionSelections, publishVersion: publishSkillVersion });
-      const [result] = await materializeSelectedSkills(config, entries, true);
-      expect(result!.bundle.rootPath).toBe(entries[0]!.source);
-      return result!.bundle;
-    };
-    const [cold, concurrent] = await Promise.all([prepare(), prepare()]);
-    expect(cold).toEqual(concurrent);
-    expect((await fs.stat(path.join(cold.rootPath, "scripts/task.sh"))).mode & 0o777).toBe(0o555);
-    await service.updateFile(companyId, skill.id, "SKILL.md", "# After");
-    const held = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    const holder = withSkillVersionCacheLock(db, companyId, async () => { held.resolve(); await release.promise; });
-    await held.promise;
-    const spies = [vi.spyOn(fs, "readdir"), vi.spyOn(fs, "open"), vi.spyOn(fs, "writeFile"), vi.spyOn(fs, "mkdir"), vi.spyOn(fs, "copyFile")];
-    // Release on failure too, so a regression cannot hang the suite.
-    let blocked = false;
-    const timeout = setTimeout(() => { blocked = true; release.resolve(); }, 3000);
-    try {
-      expect(await Promise.all([prepare(), prepare()])).toEqual([cold, cold]);
-      for (const spy of spies) expect(spy).not.toHaveBeenCalled();
-      expect(blocked).toBe(false);
-    } finally {
-      for (const spy of spies) spy.mockRestore();
-      clearTimeout(timeout);
-      release.resolve();
-      await holder;
-    }
-    await removeRuntimeAssetTree(cold.rootPath);
-    expect(await prepare()).toEqual(cold);
-    expect(await fs.readFile(path.join(cold.rootPath, "SKILL.md"), "utf8")).toBe("# Before");
-    const guide = path.join(cold.rootPath, "references/guide.md");
-    await fs.chmod(guide, 0o644);
-    await fs.writeFile(guide, "Wrong");
-    expect(await prepare()).toEqual(cold);
-    expect(await fs.readFile(guide, "utf8")).toBe("Guide");
-  });
-
   it("persists selection before delivery and rejects deleting a detached active run's pin", async () => {
     const companyId = await company();
     const service = companySkillService(db);
