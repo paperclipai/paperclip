@@ -189,7 +189,7 @@ export function CoordinatorNeedsYou() {
     [selectedCompanyId],
   );
   // Keyed by person and view; the For you key is the one the badge reads.
-  const { feed, latestCounts } = useCoordinatorAttentionCounts(selectedCompanyId, {
+  const { feed, mine, latestCounts } = useCoordinatorAttentionCounts(selectedCompanyId, {
     view: waitingOpen ? "waiting" : view,
     enabled: Boolean(selectedCompanyId),
     enableFeed: !historyOpen && (waitingOpen || !awaitingEveryone),
@@ -585,7 +585,7 @@ export function CoordinatorNeedsYou() {
     })}</nav>
     {activeFolder?.description && <p className="text-sm text-muted-foreground">{activeFolder.description}</p>}
   </div>;
-  const receipts = feed.data?.receipts ?? [];
+  const receipts = feed.data?.receipts ?? mine.data?.receipts ?? [];
   if (historyOpen) return <section className="coordinator-needs-you w-full space-y-6" aria-label="Decision history" data-coordinator-decision-history>
     <DecisionHistoryPanel companyId={selectedCompanyId} agents={agentQuery.data ?? []} userLabelMap={userLabelMap} onReadyChange={handleHistoryReadyChange} afterControls={<>
       {folders}

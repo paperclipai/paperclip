@@ -4,7 +4,8 @@ import { MemoryRouter, useNavigate } from "react-router-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AttentionFeed } from "@paperclipai/shared";
+import type { AttentionFeed, AttentionReceipt } from "@paperclipai/shared";
+import { coordinatorAttentionQueryKey, needsYouToolbarStorageKey, saveNeedsYouToolbar } from "@/lib/coordinator-attention";
 import { queryKeys } from "@/lib/queryKeys";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -336,5 +337,96 @@ describe("CoordinatorNeedsYou attention dedupe and cancellation", () => {
     });
     expect(mocks.attentionSummary).toHaveBeenCalledTimes(2);
     expect(mocks.attentionList).toHaveBeenCalledTimes(1);
+  });
+
+  it("refetches /attention/summary when invalidation arrives on History while an earlier mine feed is still in flight", async () => {
+    let resolveMine!: (value: AttentionFeed) => void;
+    mocks.attentionList.mockImplementationOnce(() => new Promise<AttentionFeed>((resolve) => {
+      resolveMine = resolve;
+    }));
+
+    let navigateTo!: ReturnType<typeof useNavigate>;
+    function DecisionsWithSidebar() {
+      navigateTo = useNavigate();
+      useCoordinatorAttentionCount("company-1", true);
+      return <CoordinatorNeedsYou />;
+    }
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <MemoryRouter initialEntries={["/decisions"]}>
+              <DecisionsWithSidebar />
+            </MemoryRouter>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+    expect(mocks.attentionList).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      navigateTo("/decisions?folder=history");
+    });
+    await flush();
+    expect(mocks.attentionSummary).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: queryKeys.attention("company-1") });
+    });
+    await flush();
+    expect(mocks.attentionSummary).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveMine(makeFeed("company-1", { deskBadgeCount: 2, waitingCount: 3 }));
+    });
+    await flush();
+    await flush();
+    expect(mocks.attentionSummary).toHaveBeenCalledTimes(1);
+    expect(mocks.attentionList).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders cached mine personal Updates on History when the saved view is all with zero extra mine fetches", async () => {
+    saveNeedsYouToolbar(needsYouToolbarStorageKey("company-1", "reviewer"), {
+      assignee: "all",
+      agentId: "",
+      project: null,
+      groupBy: "none",
+    });
+    const receipt = {
+      id: "receipt-1",
+      dismissalKey: "receipt:1",
+      kind: "reassigned",
+      title: "Rollout approved by teammate",
+      detail: "Ready for release",
+      occurredAt: "2026-12-04T14:55:00.000Z",
+      actorUserId: "teammate",
+      href: "/DEMO/issues/DEMO-1",
+      issueIdentifier: "DEMO-1",
+    } as unknown as AttentionReceipt;
+    client.setQueryData(
+      coordinatorAttentionQueryKey("company-1", "reviewer", "mine"),
+      makeFeed("company-1", { receipts: [receipt] }),
+    );
+    mocks.attentionList.mockResolvedValue(makeFeed("company-1", { receipts: undefined }));
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <MemoryRouter initialEntries={["/decisions?folder=history"]}>
+              <CoordinatorNeedsYou />
+            </MemoryRouter>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+    await flush();
+
+    expect(container.textContent).toContain("Updates");
+    expect(container.textContent).toContain("Rollout approved by teammate");
+    expect(mocks.attentionList).not.toHaveBeenCalled();
   });
 });

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { hashKey, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type {
   AttentionCloseMode,
   AttentionFeed,
@@ -160,14 +160,34 @@ export function useAttentionViewFeed(
   const queryClient = useQueryClient();
   const { userId } = useCoordinatorWorkspaceEnabled();
   const enabled = !!companyId && !!userId && (options.enabled ?? true);
+  const feedKey = coordinatorAttentionQueryKey(companyId ?? "", userId, view);
   const query = useQuery({
-    queryKey: coordinatorAttentionQueryKey(companyId ?? "", userId, view),
+    queryKey: feedKey,
     queryFn: async ({ signal }) => {
-      const feed = await attentionApi.list(companyId!, { all: true, view }, { signal });
-      if (companyId && userId) {
-        seedSummaryCacheFromFeed(queryClient, companyId, userId, feed, view);
+      let invalidatedWhileInFlight = false;
+      const summaryKey = companyId && userId ? coordinatorAttentionSummaryQueryKey(companyId, userId) : null;
+      const feedHash = hashKey(feedKey);
+      const summaryHash = summaryKey ? hashKey(summaryKey) : null;
+      const unsubscribe = summaryKey
+        ? queryClient.getQueryCache().subscribe((event) => {
+            if (event.type !== "updated" || event.action.type !== "invalidate") return;
+            if (event.query.queryHash === feedHash || event.query.queryHash === summaryHash) {
+              invalidatedWhileInFlight = true;
+            }
+          })
+        : undefined;
+      try {
+        const feed = await attentionApi.list(companyId!, { all: true, view }, { signal });
+        if (companyId && userId) {
+          seedSummaryCacheFromFeed(queryClient, companyId, userId, feed, view);
+          if (invalidatedWhileInFlight && summaryKey) {
+            void queryClient.invalidateQueries({ queryKey: summaryKey, exact: true, refetchType: "none" });
+          }
+        }
+        return feed;
+      } finally {
+        unsubscribe?.();
       }
-      return feed;
     },
     enabled,
     placeholderData: (previousData, previousQuery) => {
@@ -222,13 +242,15 @@ export function useCoordinatorAttentionCounts(
   const feed = useAttentionViewFeed(companyId, view, {
     enabled: Boolean(options.enableFeed),
   });
-  const feedFetching = feed.fetchStatus === "fetching";
+  const cachedMine = useAttentionViewFeed(companyId, "mine", { enabled: false });
+  const mine = view === "mine" ? feed : cachedMine;
+  const feedFetching = feed.fetchStatus === "fetching" || mine.fetchStatus === "fetching";
   const summary = useQuery(attentionSummaryQueryOptions(companyId, userId, {
     enabled: (options.enabled ?? true) && (options.enableSummaryFallback ?? true) && !feedFetching,
     refetchInterval: options.refetchInterval,
   }));
-  const latestCounts = selectLatestAttentionCounts([feed, summary]);
-  return { feed, summary, latestCounts, feedFetching };
+  const latestCounts = selectLatestAttentionCounts([feed, mine, summary]);
+  return { feed, mine, summary, latestCounts, feedFetching };
 }
 
 /**
