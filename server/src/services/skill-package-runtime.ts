@@ -16,6 +16,23 @@ const projections = new Map<string, { files: ProjectedFile[]; bytes: number }>()
 let projectionBytes = 0;
 const MAX_PROJECTION_BYTES = 16 * 1024 * 1024;
 const MAX_PROJECTIONS = 256;
+const MAX_POPULATE_IO_CONCURRENCY = 16;
+let activePopulateIo = 0;
+const waitingPopulateIo: Array<() => void> = [];
+async function withPopulateIoSlot<T>(action: () => Promise<T>): Promise<T> {
+  if (activePopulateIo >= MAX_POPULATE_IO_CONCURRENCY) {
+    await new Promise<void>(resolve => waitingPopulateIo.push(resolve));
+  } else {
+    activePopulateIo++;
+  }
+  try {
+    return await action();
+  } finally {
+    const next = waitingPopulateIo.shift();
+    if (next) next();
+    else activePopulateIo--;
+  }
+}
 const repositoryFiles = new WeakMap<SkillPackageManifest, ProjectedFile[]>();
 function originalFiles(version: StoredSkillVersion, manifest: SkillPackageManifest): ProjectedFile[] {
   if (version.repositorySnapshotId) {
@@ -120,13 +137,22 @@ export function skillPackageRuntime(db: Db) {
     });
     async function populate(staging: string) {
       async function write(root?: string) {
+        const parentDirs = new Set<string>();
         for (const file of files) {
-          const target = path.join(staging, file.path);
-          await fs.mkdir(path.dirname(target), { recursive: true });
-          if (file.generated) await fs.writeFile(target, file.generated);
-          else await fs.copyFile(path.join(root!, file.sourcePath!), target);
-          await fs.chmod(target, file.executable ? 0o555 : 0o444);
+          const dir = path.dirname(path.join(staging, file.path));
+          if (dir !== staging) parentDirs.add(dir);
         }
+        await Promise.all([...parentDirs].map(dir =>
+          withPopulateIoSlot(() => fs.mkdir(dir, { recursive: true })),
+        ));
+        await Promise.all(files.map(file =>
+          withPopulateIoSlot(async () => {
+            const target = path.join(staging, file.path);
+            if (file.generated) await fs.writeFile(target, file.generated);
+            else await fs.copyFile(path.join(root!, file.sourcePath!), target);
+            await fs.chmod(target, file.executable ? 0o555 : 0o444);
+          }),
+        ));
       }
       if (!packageId || files.every(file => file.generated)) return write();
       if (direct) return extractSkillPackageArchive(direct.archive, staging, direct.manifest);

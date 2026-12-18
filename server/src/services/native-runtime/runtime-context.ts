@@ -203,13 +203,13 @@ async function collectDirectoryFilesWithSnapshot(
 }
 
 async function makeDirectoriesReadOnly(directory: string): Promise<void> {
-  const entries = await fs.readdir(directory, { withFileTypes: true });
+  const entries = await withAssetIoSlot(() => fs.readdir(directory, { withFileTypes: true }));
   await Promise.all(
     entries
       .filter((entry) => entry.isDirectory())
       .map((entry) => makeDirectoriesReadOnly(path.join(directory, entry.name))),
   );
-  await fs.chmod(directory, 0o555);
+  await withAssetIoSlot(() => fs.chmod(directory, 0o555));
 }
 
 async function verifyMaterializedAsset(
@@ -309,7 +309,9 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection, ad
             const dir = path.dirname(path.join(stagingRoot, file.path));
             if (dir !== stagingRoot) parentDirs.add(dir);
           }
-          await Promise.all([...parentDirs].map((dir) => fs.mkdir(dir, { recursive: true, mode: 0o700 })));
+          await Promise.all([...parentDirs].map((dir) =>
+            withAssetIoSlot(() => fs.mkdir(dir, { recursive: true, mode: 0o700 })),
+          ));
           await Promise.all(files.map((file) =>
             withAssetIoSlot(async () => {
               const target = path.join(stagingRoot, file.path);
@@ -320,7 +322,9 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection, ad
         } else {
           await files.populate(stagingRoot);
           if (legacyModes) {
-            for (const file of manifestFiles) await fs.chmod(path.join(stagingRoot, file.path), file.mode);
+            await Promise.all(manifestFiles.map((file) =>
+              withAssetIoSlot(() => fs.chmod(path.join(stagingRoot, file.path), file.mode)),
+            ));
           }
         }
         let publishedRoot = false;

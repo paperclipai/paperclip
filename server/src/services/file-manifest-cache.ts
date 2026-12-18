@@ -61,7 +61,8 @@ export async function inspectFileManifest(directory: string, files: readonly Fil
             const before = await handle.stat({ bigint: true });
             if (before.ino !== stat.ino || before.ctimeNs !== stat.ctimeNs) return false;
             const hash = createHash("sha256");
-            for await (const chunk of handle.createReadStream({ autoClose: false })) hash.update(chunk);
+            if (before.size <= 256n * 1024n) hash.update(await handle.readFile());
+            else for await (const chunk of handle.createReadStream({ autoClose: false })) hash.update(chunk);
             if (hash.digest("hex") !== file.sha256) return false;
             const after = await handle.stat({ bigint: true });
             if (after.ctimeNs !== before.ctimeNs || after.mtimeNs !== before.mtimeNs) return false;

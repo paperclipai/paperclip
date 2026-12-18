@@ -42,7 +42,7 @@ import { context as otelContext, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { withRunExecutionTiming } from "../execution-preparation-timing.js";
-import { buildNativeRuntimeContext, resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
+import { buildNativeRuntimeContext, materializeAsset, resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
 
 const temporaryRoots: string[] = [];
 let previousPaperclipHome: string | undefined;
@@ -588,4 +588,50 @@ it("deduplicates concurrent cold skill materialization for the same source", asy
   const sourceOpens = openSpy.mock.calls.filter(([file]) => String(file).startsWith(source));
   expect(sourceOpens).toHaveLength(1);
   openSpy.mockRestore();
+});
+
+it("materializes multi-file assets concurrently with bounded concurrency, read-only modes, and cleans up staging on failure", async () => {
+  const files = Array.from({ length: 24 }, (_, i) => ({
+    path: i === 0 ? "SKILL.md" : `sub-${i % 3}/nested/file-${String(i).padStart(2, "0")}.txt`,
+    content: Buffer.from(`asset-body-${i}\n`, "utf8"),
+    mode: i % 4 === 1 ? 0o755 : 0o644,
+  }));
+
+  let inFlight = 0;
+  let peakInFlight = 0;
+  const realWriteFile = fs.writeFile.bind(fs);
+  const writeSpy = vi.spyOn(fs, "writeFile").mockImplementation(async (target, data, options) => {
+    const targetPath = String(target);
+    if (targetPath.includes(".staging")) {
+      inFlight++;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      try {
+        return await realWriteFile(target, data, options);
+      } finally {
+        inFlight--;
+      }
+    }
+    return realWriteFile(target, data, options);
+  });
+
+  const bundle = await materializeAsset(files);
+  writeSpy.mockRestore();
+
+  expect(peakInFlight).toBeGreaterThan(1);
+  expect(peakInFlight).toBeLessThanOrEqual(16);
+  expect(bundle.fileCount).toBe(24);
+  expect((await stat(bundle.rootPath)).mode & 0o777).toBe(0o555);
+  expect((await stat(path.join(bundle.rootPath, "sub-1/nested"))).mode & 0o777).toBe(0o555);
+  expect((await stat(path.join(bundle.rootPath, "SKILL.md"))).mode & 0o777).toBe(0o444);
+  expect((await stat(path.join(bundle.rootPath, "sub-1/nested/file-01.txt"))).mode & 0o777).toBe(0o555);
+
+  // Verify staging directory is cleaned up when a write fails.
+  const stagingParent = path.join(path.dirname(path.dirname(bundle.rootPath)), ".staging");
+  const failSpy = vi.spyOn(fs, "writeFile").mockRejectedValueOnce(new Error("simulated disk failure"));
+  await expect(
+    materializeAsset([{ path: "broken.txt", content: Buffer.from("boom"), mode: 0o644 }]),
+  ).rejects.toThrow("simulated disk failure");
+  failSpy.mockRestore();
+  expect(await readdir(stagingParent)).toEqual([]);
 });

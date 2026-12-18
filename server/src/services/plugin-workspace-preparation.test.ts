@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { invokeWorkspaceProvider } from "./plugin-workspace-preparation.js";
 import { workspaceProviderCallFailure } from "./workspace-provider-failure.js";
@@ -84,5 +84,104 @@ describe("invokeWorkspaceProvider polled prepare submit", () => {
 
     expect(fake.submits).toHaveLength(1);
     expect(workspaceProviderCallFailure(failure).kind).toBe("transport");
+  });
+});
+
+describe("invokeWorkspaceProvider poll pacing", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("avoids adding a full 1000ms idle gap after slow submit/poll RPCs", async () => {
+    vi.useFakeTimers();
+    const callStarts: number[] = [];
+    const deadline = new Date(Date.now() + 60_000).toISOString();
+    let callIndex = 0;
+
+    const fakeWorkers = {
+      getWorker: () => ({ supportedMethods: ["workspaceOperation", "workspacePrepare"] }),
+      call: async (_pluginId: string, _method: string, params: { phase: string }) => {
+        callStarts.push(Date.now());
+        const idx = callIndex++;
+        if (idx === 0) {
+          expect(params.phase).toBe("submit");
+          await new Promise((resolve) => setTimeout(resolve, 1_200));
+          return { kind: "pending", deadline };
+        }
+        if (idx === 1) {
+          expect(params.phase).toBe("poll");
+          await new Promise((resolve) => setTimeout(resolve, 1_200));
+          return { kind: "pending", deadline };
+        }
+        expect(params.phase).toBe("poll");
+        return prepared;
+      },
+    } as never;
+
+    const pending = invokeWorkspaceProvider(fakeWorkers, request);
+    await vi.runAllTimersAsync();
+    const result = await pending;
+
+    expect(result).toMatchObject({ kind: "prepared" });
+    expect(callStarts).toHaveLength(3);
+    // Each slow 1200ms RPC should only wait the small floor (~100ms), not another full 1000ms.
+    expect(callStarts[1]! - callStarts[0]!).toBeLessThan(1_500);
+    expect(callStarts[2]! - callStarts[1]!).toBeLessThan(1_500);
+  });
+
+  it("preserves the 1000ms minimum poll interval when RPCs return quickly", async () => {
+    vi.useFakeTimers();
+    const callStarts: number[] = [];
+    const deadline = new Date(Date.now() + 60_000).toISOString();
+    let callIndex = 0;
+
+    const fakeWorkers = {
+      getWorker: () => ({ supportedMethods: ["workspaceOperation", "workspacePrepare"] }),
+      call: async () => {
+        callStarts.push(Date.now());
+        const idx = callIndex++;
+        if (idx < 2) return { kind: "pending", deadline };
+        return prepared;
+      },
+    } as never;
+
+    const pending = invokeWorkspaceProvider(fakeWorkers, request);
+    await vi.runAllTimersAsync();
+    const result = await pending;
+
+    expect(result).toMatchObject({ kind: "prepared" });
+    expect(callStarts).toHaveLength(3);
+    expect(callStarts[1]! - callStarts[0]!).toBeGreaterThanOrEqual(1_000);
+    expect(callStarts[2]! - callStarts[1]!).toBeGreaterThanOrEqual(1_000);
+  });
+
+  it("keeps full 1000ms backoff after a retryable transport error during polling", async () => {
+    vi.useFakeTimers();
+    const callStarts: number[] = [];
+    const deadline = new Date(Date.now() + 60_000).toISOString();
+    let callIndex = 0;
+
+    const fakeWorkers = {
+      getWorker: () => ({ supportedMethods: ["workspaceOperation", "workspacePrepare"] }),
+      call: async () => {
+        callStarts.push(Date.now());
+        const idx = callIndex++;
+        if (idx === 0) return { kind: "pending", deadline };
+        if (idx === 1) {
+          await new Promise((resolve) => setTimeout(resolve, 1_200));
+          throw new Error("worker temporarily unreachable");
+        }
+        return prepared;
+      },
+    } as never;
+
+    const pending = invokeWorkspaceProvider(fakeWorkers, request);
+    await vi.runAllTimersAsync();
+    const result = await pending;
+
+    expect(result).toMatchObject({ kind: "prepared" });
+    expect(callStarts).toHaveLength(3);
+    // After the 1200ms transport error, backoff must still wait ~1000ms before retrying (>= 2200ms gap).
+    expect(callStarts[2]! - callStarts[1]!).toBeGreaterThanOrEqual(2_200);
   });
 });

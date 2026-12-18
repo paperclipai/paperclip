@@ -124,6 +124,7 @@ export async function extractSkillPackageArchive(filename: string | Buffer, dire
   const expanded = boundedHashStream(MAX_SKILL_PACKAGE_BYTES + MAX_SKILL_PACKAGE_FILES * 8192);
   const reading = pipeline(typeof filename === "string" ? createReadStream(filename) : Readable.from([filename]), createGunzip(), expanded.stream, archive, { signal });
   void reading.catch(() => {});
+  const createdDirs = new Set<string>([directory]);
   try {
     for await (const entry of archive) {
       signal?.throwIfAborted();
@@ -132,7 +133,11 @@ export async function extractSkillPackageArchive(filename: string | Buffer, dire
         || entry.header.mode !== (file.executable ? 0o555 : 0o444)) throw new Error("Unexpected skill package archive entry");
       expected.delete(entry.header.name);
       const target = path.join(directory, file.path);
-      await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+      const parentDir = path.dirname(target);
+      if (!createdDirs.has(parentDir)) {
+        await fs.mkdir(parentDir, { recursive: true, mode: 0o700 });
+        createdDirs.add(parentDir);
+      }
       const digest = boundedHashStream(file.size);
       const mode = file.executable ? 0o555 : 0o444;
       const output = await fs.open(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, mode);
