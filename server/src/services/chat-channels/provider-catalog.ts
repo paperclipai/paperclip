@@ -12,6 +12,7 @@ const PROVIDER_LABELS: Record<ChatProvider, string> = {
   discord: "Discord",
   "microsoft-teams": "Microsoft Teams",
   telegram: "Telegram",
+  zulip: "Zulip",
 };
 
 const CAPABILITIES: Record<ChatProvider, ChatAdapterCapabilities> = {
@@ -99,6 +100,21 @@ const CAPABILITIES: Record<ChatProvider, ChatAdapterCapabilities> = {
     files: true,
     cards: true,
     actions: true,
+    modals: false,
+    slashCommands: false,
+    ephemeralMessages: false,
+    proactiveDirectMessages: false,
+  },
+  zulip: {
+    threads: true,
+    directMessages: true,
+    nativeStreaming: false,
+    messageEdits: true,
+    messageDeletes: false,
+    reactions: true,
+    files: false,
+    cards: false,
+    actions: false,
     modals: false,
     slashCommands: false,
     ephemeralMessages: false,

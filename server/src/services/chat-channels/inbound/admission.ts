@@ -181,8 +181,13 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
           ? slackMessageMentionedBot(currentEndpoint, trigger, message)
           : null;
       const mentionRequired =
-        endpoint.provider === "slack" &&
-        !slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message);
+        (endpoint.provider === "slack" &&
+          !slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message)) ||
+        (endpoint.provider === "zulip" &&
+          currentEndpoint.requireAtMention &&
+          !thread.isDM &&
+          trigger !== "subscribed_message" &&
+          !addressed);
       const admittedTrigger =
         slackMentionedBot === false && normalized.trigger === "mention"
           ? "unaddressed_message"

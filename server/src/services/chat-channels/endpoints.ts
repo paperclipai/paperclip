@@ -177,6 +177,12 @@ function providerSetupState(
           : "https://t.me/BotFather",
         webhookUrl,
       } as const;
+    case "zulip":
+      return {
+        step,
+        testStartedAt: endpoint.setup.testStartedAt ?? null,
+        providerUrl: endpoint.providerAccountId ?? null,
+      } as const;
   }
 }
 
@@ -372,7 +378,7 @@ function providerSetupState(
         // destination toggle. Keep it closed until the operator explicitly
         // enables that surface, even when this process is running against a
         // database created before the column default was hardened.
-        requireAtMention: input.provider === "slack",
+        requireAtMention: input.provider === "slack" || input.provider === "zulip",
         allowGroupChats: !["microsoft-teams", "speko"].includes(input.provider),
         allowUnlinkedPeople: !["slack", "imessage-photon", "speko"].includes(input.provider),
         capabilities: CAPABILITIES[input.provider],
@@ -458,8 +464,8 @@ function providerSetupState(
         if (input.allowDirectMessages !== undefined)
           values.allowDirectMessages = input.allowDirectMessages;
         if (input.requireAtMention !== undefined) {
-          if (existing.endpoint.provider !== "slack")
-            throw unprocessable("Require at-mention only applies to Slack connections");
+          if (!["slack", "zulip"].includes(existing.endpoint.provider))
+            throw unprocessable("Require at-mention only applies to Slack and Zulip connections");
           values.requireAtMention = input.requireAtMention;
         }
         if (input.allowGroupChats && existing.endpoint.provider === "imessage-photon" && (!existing.endpoint.botExternalId || existing.endpoint.botExternalId.startsWith("photon-project:")))

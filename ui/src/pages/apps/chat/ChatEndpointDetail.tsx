@@ -92,6 +92,7 @@ const providerNames: Record<ChatProvider, string> = {
   "microsoft-teams": "Microsoft Teams",
   telegram: "Telegram",
   "imessage-photon": "iMessage Photon",
+  zulip: "Zulip",
 };
 
 const providerLifecycleGuidance: Record<
@@ -136,6 +137,12 @@ const providerLifecycleGuidance: Record<
       "Reconnect verifies this same BotFather bot and automatically refreshes its Paperclip webhook and command menu.",
     remove:
       "Paperclip archives the endpoint and queues durable removal of its Telegram webhook and command menu. After Telegram confirms that cleanup, Paperclip retires the saved token. The BotFather bot and its chat memberships remain until you remove them in Telegram.",
+  },
+  zulip: {
+    reconnect:
+      "Reconnect verifies this same Zulip bot and refreshes its subscribed stream list. Existing stream permissions and task history remain.",
+    remove:
+      "Paperclip archives the endpoint, stops its Zulip event queue receiver, and retires its saved API key. The bot account and streams remain in Zulip until you remove them there.",
   },
 };
 
@@ -642,7 +649,7 @@ function Settings({
               </details>
               </div>
             ))}
-            {endpoint.provider === "slack" && (
+            {(endpoint.provider === "slack" || endpoint.provider === "zulip") && (
               <p className="py-3 text-sm text-muted-foreground">
                 Invite {endpoint.assignedAgentName} to a channel to add it
               </p>
@@ -665,7 +672,7 @@ function Settings({
               updateEndpoint.mutate({ allowDirectMessages })
             }
           />
-          {endpoint.provider === "slack" && (
+          {(endpoint.provider === "slack" || endpoint.provider === "zulip") && (
             <SettingToggle
               label="Require at-mention in channels"
               detail="In channels, require an @mention to start a conversation with this bot. Replies in existing threads and direct messages do not require an @mention. Direct messages must be allowed above."
@@ -1514,7 +1521,7 @@ function Activity({
               {` ${providerNames[endpoint.provider]}`}. Existing Paperclip tasks
               remain available.{" "}
               {providerLifecycleGuidance[endpoint.provider].remove}
-              {endpoint.provider === "slack" && (
+              {(endpoint.provider === "slack" || endpoint.provider === "zulip") && (
                 <> <a
                   href={endpoint.setup?.slackRegistration?.managementUrl ?? "https://api.slack.com/apps"}
                   target="_blank"

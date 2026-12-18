@@ -629,7 +629,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
     ) {
       throw unprocessable("Unsupported chat endpoint setup action");
     }
-    if (!getWebhookPublicBaseUrl() && endpoint.provider !== "discord" && endpoint.provider !== "imessage-photon" && endpoint.provider !== "telegram" && !(endpoint.provider === "github" && endpoint.setup.github?.cloudRegistrationId)) {
+    if (!getWebhookPublicBaseUrl() && endpoint.provider !== "discord" && endpoint.provider !== "imessage-photon" && endpoint.provider !== "telegram" && endpoint.provider !== "zulip" && !(endpoint.provider === "github" && endpoint.setup.github?.cloudRegistrationId)) {
       throw unprocessable(
         `A public HTTPS Paperclip URL is required before connecting ${PROVIDER_LABELS[endpoint.provider]}`,
       );
@@ -1081,6 +1081,18 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         credentials: {
           botToken: credentials.botToken,
           secretToken: credentials.webhookSecret,
+        },
+      };
+    if (endpoint.provider === "zulip")
+      return {
+        provider: "zulip",
+        userName,
+        credentials: {
+          siteUrl: credentials.siteUrl,
+          botEmail: credentials.botEmail,
+          apiKey: credentials.apiKey,
+          botUserId: endpoint.botExternalId ?? "",
+          botFullName: endpoint.botDisplayName ?? userName,
         },
       };
     if (endpoint.provider === "discord")

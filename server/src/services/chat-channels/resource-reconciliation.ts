@@ -60,9 +60,10 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
         // Slack inventory contains only channels the bot has joined. Apply the
         // invitation default on insert; conflict updates preserve operator choices.
         enabled:
-          endpoint.provider === "slack" &&
-          item.type === "channel" &&
-          item.metadata?.creator !== endpoint.botExternalId,
+          (endpoint.provider === "slack" &&
+            item.type === "channel" &&
+            item.metadata?.creator !== endpoint.botExternalId) ||
+          (endpoint.provider === "zulip" && item.type === "channel"),
         metadata: item.metadata ?? {},
       })
       .onConflictDoUpdate({

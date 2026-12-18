@@ -2117,6 +2117,12 @@
       "provider": "Dreamdata",
       "catalogVisible": true,
       "localAsset": "/brands/apps/dreamdata.png"
+    },
+    {
+      "slug": "zulip",
+      "provider": "Zulip",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/zulip.svg"
     }
   ]
 }

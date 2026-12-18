@@ -785,7 +785,7 @@ type PaperclipWakeRecovery = {
 };
 
 export type PaperclipExternalChatProvider =
-  "slack" | "github" | "discord" | "microsoft-teams" | "telegram" | "imessage-photon" | "speko";
+  "slack" | "github" | "discord" | "microsoft-teams" | "telegram" | "imessage-photon" | "speko" | "zulip";
 
 type PaperclipWakeAddressedInteraction = {
   id: string;
@@ -1731,6 +1731,7 @@ const PAPERCLIP_EXTERNAL_CHAT_PROVIDERS =
     "telegram",
     "speko",
     "imessage-photon",
+    "zulip",
   ]);
 
 function normalizePaperclipExternalChatProvider(
