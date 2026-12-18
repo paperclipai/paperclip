@@ -152,6 +152,9 @@ export function classifyPluginTaskCredentialWritebackError(
           : "http_error";
       } else if (record.code === WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE) {
         errorKind = "lock_timeout";
+      } else if (typeof record.code === "string" && SAFE_FS_ERRNOS.has(record.code)) {
+        fsErrno = record.code;
+        errorKind = "fs_error";
       } else if (typeof record.code === "string" && PG_SQLSTATE_PATTERN.test(record.code)) {
         sqlState = record.code;
         errorKind = sqlState === "40P01"
@@ -168,9 +171,6 @@ export function classifyPluginTaskCredentialWritebackError(
       } else if (typeof record.errcode === "number" && Number.isInteger(record.errcode) && record.errcode >= 0) {
         sqliteErrcode = record.errcode;
         errorKind = "sqlite_error";
-      } else if (typeof record.code === "string" && SAFE_FS_ERRNOS.has(record.code)) {
-        fsErrno = record.code;
-        errorKind = "fs_error";
       }
     }
     current = record.cause;

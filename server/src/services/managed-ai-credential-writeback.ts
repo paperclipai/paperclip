@@ -279,9 +279,11 @@ export async function syncManagedAntigravityCredential(
   }
   const accountEmail = current.grant.providerTenant?.name;
   const refuse = async (reason: string) => {
-    await mutate(database => logActivity(database, { companyId, actorType: "system", actorId: "credential_refresh",
-      action: "ai_connection.credential_refresh_refused", entityType: "tool_connection", entityId: current.connection.id,
-      details: { provider: "google", grantId: current.grant.id, reason } }));
+    await mutate(database => withWritebackStage("activity_log", () =>
+      logActivity(database, { companyId, actorType: "system", actorId: "credential_refresh",
+        action: "ai_connection.credential_refresh_refused", entityType: "tool_connection", entityId: current.connection.id,
+        details: { provider: "google", grantId: current.grant.id, reason } }),
+    ), "activity_log");
     return "account_refused" as const;
   };
   if (!accountEmail) return refuse("This Google connection has no saved account to compare the refreshed sign-in with, so it was not saved. Reconnect the Google account.");
@@ -299,19 +301,17 @@ export async function syncManagedAntigravityCredential(
       const selected = await account(database);
       if (!selected || selected.grant.providerTenant?.name?.toLowerCase() !== accountEmail.toLowerCase()) return "binding_changed" as const;
       if (verified === selected.stored) return "unchanged" as const;
-      await secretService(database).rotate(binding.secretId, { value: verified, preserveAiSessionEpoch: true }, { userId: selected.grant.subjectUserId });
-      await logActivity(database, { companyId, actorType: "system", actorId: "credential_refresh",
-        action: "ai_connection.credential_refreshed", entityType: "tool_connection", entityId: selected.connection.id,
-        details: { provider: "google", grantId: selected.grant.id } });
+      await withWritebackStage("credential_rotate", () =>
+        secretService(database).rotate(binding.secretId, { value: verified, preserveAiSessionEpoch: true }, { userId: selected.grant.subjectUserId }),
+      );
+      await withWritebackStage("activity_log", () =>
+        logActivity(database, { companyId, actorType: "system", actorId: "credential_refresh",
+          action: "ai_connection.credential_refreshed", entityType: "tool_connection", entityId: selected.connection.id,
+          details: { provider: "google", grantId: selected.grant.id } }),
+      );
       return "rotated" as const;
-    });
-    for (let attempt = 0; ; attempt++) {
-      try {
-        return await writeBack();
-      } catch (error) {
-        if (attempt >= 2 || (error as NodeJS.ErrnoException)?.code !== WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE) throw error;
-      }
-    }
+    }, "credential_rotate");
+    return writeBack();
   };
   let settledOutcome: "rotated" | "unchanged" | "binding_changed" | "account_refused" | undefined;
   let accountMismatched = false;

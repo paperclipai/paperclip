@@ -10,7 +10,7 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
-import { registerPluginTaskCredentialHandoff, syncPluginTaskCredentialHandoff } from "../services/plugin-task-credential-writeback.js";
+import { classifyPluginTaskCredentialWritebackError, registerPluginTaskCredentialHandoff, syncPluginTaskCredentialHandoff } from "../services/plugin-task-credential-writeback.js";
 import { settleDispatchedEnvironmentTask } from "../services/environment-task-runtime.js";
 import { secretService } from "../services/secrets.js";
 import { retainGoogleCredentialCleanup } from "../services/retained-google-credential-cleanup.js";
@@ -400,4 +400,15 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
     expect(settled.metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "complete", outcome: "rotated" });
     expect(settled.metadata?.runnerTaskCleanupDiagnostic).toBeUndefined();
   });
+
+  it.each(["EPERM", "EROFS", "EBUSY", "ELOOP"] as const)(
+    "classifies 5-letter POSIX errno %s as fs_error rather than pg_error",
+    (errno) => {
+      const err = Object.assign(new Error(`fixture ${errno} on /tmp/fixture-original`), { code: errno });
+      expect(classifyPluginTaskCredentialWritebackError(err)).toEqual({
+        errorKind: "fs_error",
+        fsErrno: errno,
+      });
+    },
+  );
 });
