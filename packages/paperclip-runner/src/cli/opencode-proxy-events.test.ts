@@ -3,8 +3,10 @@ import { describe, expect, it, vi } from "vitest";
 import {
   boundedOpenCodeTerminalError,
   openCodeProxyAssistantText,
+  openCodeProxyDelegationNotification,
   openCodeProxyItemNotification,
   openCodeProxyTerminalNotification,
+  openCodeProxyToolNotification,
   shouldAnnounceOpenCodeProxyTurn,
   shouldForwardOpenCodeProxyItem,
 } from "./opencode-proxy-events.js";
@@ -182,5 +184,123 @@ describe("OpenCode runnerd proxy event boundary", () => {
     expect(Buffer.byteLength(JSON.stringify(error), "utf8")).toBeLessThan(
       64 * 1024,
     );
+  });
+
+  it("preserves parentItemId on child tool notifications and forwards OpenCode delegation lifecycle", () => {
+    expect(
+      openCodeProxyToolNotification({
+        eventType: "tool.execution.completed",
+        threadId: "ses_parent",
+        turnId: "turn-1",
+        payload: {
+          schema: "paperclip.tool.execution.v1",
+          executionId: "prt_child_read_1",
+          transport: "builtin",
+          name: "read",
+          namespace: null,
+          readOnly: true,
+          status: "completed",
+          durationMs: 12,
+          exitCode: null,
+          output: "secret=COBALT",
+          parentItemId: "prt_task_1",
+        },
+      }),
+    ).toEqual({
+      method: "item/completed",
+      params: {
+        threadId: "ses_parent",
+        turnId: "turn-1",
+        itemId: "prt_child_read_1",
+        item: {
+          id: "prt_child_read_1",
+          type: "builtinToolCall",
+          tool: "read",
+          server: null,
+          readOnlyHint: true,
+          status: "completed",
+          durationMs: 12,
+          exitCode: null,
+          parentItemId: "prt_task_1",
+          output: "secret=COBALT",
+        },
+      },
+    });
+
+    const basePayload = {
+      schema: "paperclip.delegation.v1",
+      delegationId: "prt_task_1",
+      action: "spawn",
+      status: "running",
+      children: [
+        {
+          childId: "prt_task_1",
+          role: "explore",
+          model: "opencode/big-pickle",
+          status: "running",
+          summary: "Read alpha.txt",
+          activitySummary: "Scanning alpha.txt",
+          prompt: "Inspect alpha.txt",
+          result: null,
+        },
+      ],
+    };
+    expect(
+      openCodeProxyDelegationNotification({
+        eventType: "delegation.started",
+        threadId: "ses_parent",
+        turnId: "turn-1",
+        payload: basePayload,
+      }),
+    ).toEqual({
+      method: "item/started",
+      params: {
+        threadId: "ses_parent",
+        turnId: "turn-1",
+        itemId: "prt_task_1",
+        item: {
+          id: "prt_task_1",
+          type: "subAgentActivity",
+          agentThreadId: "prt_task_1",
+          kind: "running",
+          agentPath: "explore",
+          model: "opencode/big-pickle",
+          summary: "Read alpha.txt",
+          activitySummary: "Scanning alpha.txt",
+          prompt: "Inspect alpha.txt",
+        },
+      },
+    });
+    expect(
+      openCodeProxyDelegationNotification({
+        eventType: "delegation.updated",
+        threadId: "ses_parent",
+        turnId: "turn-1",
+        payload: basePayload,
+      })?.method,
+    ).toBe("item/updated");
+    expect(
+      openCodeProxyDelegationNotification({
+        eventType: "delegation.completed",
+        threadId: "ses_parent",
+        turnId: "turn-1",
+        payload: {
+          ...basePayload,
+          status: "completed",
+          children: [{ ...basePayload.children[0], status: "completed", result: "Found COBALT" }],
+        },
+      }),
+    ).toMatchObject({
+      method: "item/completed",
+      params: {
+        item: {
+          id: "prt_task_1",
+          type: "subAgentActivity",
+          agentThreadId: "prt_task_1",
+          kind: "completed",
+          result: "Found COBALT",
+        },
+      },
+    });
   });
 });

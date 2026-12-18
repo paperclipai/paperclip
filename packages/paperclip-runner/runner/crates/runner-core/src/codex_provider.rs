@@ -226,7 +226,9 @@ fn remember_spawned_descendants(
     params: &Value,
 ) -> Result<(), &'static str> {
     let item = &params["item"];
-    if matches!(method, "item/started" | "item/completed") && item["type"] == "subAgentActivity" {
+    if matches!(method, "item/started" | "item/updated" | "item/completed")
+        && item["type"] == "subAgentActivity"
+    {
         if params["threadId"] != root {
             return Err("invalid_spawn_lineage");
         }

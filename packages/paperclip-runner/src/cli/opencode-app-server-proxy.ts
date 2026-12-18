@@ -17,6 +17,7 @@ import {
   sameOpenCodeProxyCompletionContract,
 } from "./opencode-proxy-task-envelope.js";
 import {
+  openCodeProxyDelegationNotification,
   openCodeProxyItemNotification,
   openCodeProxyToolNotification,
   openCodeProxyTerminalNotification,
@@ -219,9 +220,23 @@ function announceTurnStarted(opened: HarnessSession, turnId: string): void {
 async function pumpEvents(opened: HarnessSession): Promise<void> {
   for await (const event of opened.events()) {
     const payload = record(event.payload);
-    const toolActivity = openCodeProxyToolNotification({ eventType: event.eventType,
-      threadId: opened.ids().driverSessionId, turnId: event.turnId, payload });
-    if (toolActivity) {
+    const delegationActivity = openCodeProxyDelegationNotification({
+      eventType: event.eventType,
+      threadId: opened.ids().driverSessionId,
+      turnId: event.turnId,
+      payload,
+    });
+    const toolActivity = delegationActivity
+      ? null
+      : openCodeProxyToolNotification({
+          eventType: event.eventType,
+          threadId: opened.ids().driverSessionId,
+          turnId: event.turnId,
+          payload,
+        });
+    if (delegationActivity) {
+      send(delegationActivity);
+    } else if (toolActivity) {
       send(toolActivity);
     } else if (event.eventType === "turn.started") {
       if (typeof event.turnId === "string")
