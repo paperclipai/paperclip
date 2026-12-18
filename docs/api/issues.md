@@ -186,7 +186,7 @@ For `PATCH /api/issues/{issueId}`, `assigneeAgentId` may be either the agent UUI
 When an update changes the assignee away from an agent, the server stops that agent's active run on the task before it saves the change (`errorCode: issue_reassigned`). There are two exceptions. In both, the run that sends the request finishes its turn and is not stopped:
 
 - **Hand-off to a person.** The task's assigned agent, authenticated by its run token, sets `assigneeUserId` on its own task from its own running run (legacy or native).
-- **Hand-off to another agent.** The task's assigned agent, authenticated by its run token, sets a different `assigneeAgentId` on its own task from its own running legacy run. This also applies when an execution-policy review stage moves the task to an agent reviewer in the same update (for example `status: "in_review"`).
+- **Hand-off to another agent.** The task's assigned agent, authenticated by its run token, sets a different `assigneeAgentId` on its own task from its own running legacy run. This also applies when an execution-policy stage moves the task to another agent in the same update: the executor submits it to an agent reviewer (`status: "in_review"`), or an agent reviewer requests changes and the stage returns it to an agent executor.
 
 All other reassignments stop the active run first: a board user or a different agent reassigns the task, the caller uses an agent API key, the request comes from a different run, a native run hands off to another agent, or the agent clears the assignee.
 
