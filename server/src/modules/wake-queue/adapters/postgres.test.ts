@@ -1788,6 +1788,59 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     expect(runs.map((run) => run.id).sort()).toEqual([runId, runA, runB, runC].sort());
   });
 
+  it("queueImmediateRecoveryRun does not clobber an executionRunId already held by another run", async () => {
+    const companyId = await seedCompany();
+    const agentId = await seedAgent({ companyId });
+    const otherRunId = await seedRun({ companyId, agentId, contextSnapshot: {}, status: "queued" });
+    const finishingRunId = await seedRun({ companyId, agentId, contextSnapshot: { issueId: "issue-id" }, status: "failed" });
+    const issueId = await seedIssue({ companyId, assigneeAgentId: agentId, executionRunId: otherRunId, identifier: "T-1" });
+
+    const adapter = createPostgresWakeQueueAdapter(db, stubDeps);
+    const recoveryAgent = { id: agentId, companyId, name: "CodexCoder", invokable: true };
+    await adapter.withIssueExecutionLock({ companyId, runId: finishingRunId, now: new Date() }, async (locked, ports) => {
+      await ports.transaction.queueImmediateRecoveryRun({
+        companyId,
+        issue: locked.primaryIssue,
+        finishingRun: locked.run,
+        recoveryAgent,
+        reason: "issue_continuation_needed",
+        contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_continuation_needed", retryReason: "issue_continuation_needed", source: "issue.continuation_recovery", retryOfRunId: finishingRunId },
+        responsibleUserId: "responsible-user",
+        sessionBefore: null,
+        now: new Date(),
+      });
+      return { outcome: { kind: "released" as const }, postCommitEffects: [] };
+    });
+
+    const issueRow = (await db.select().from(issues).where(eq(issues.id, issueId)))[0];
+    expect(issueRow?.executionRunId).toBe(otherRunId);
+  });
+
+  it("queueReviewParticipantRecoveryRun does not clobber an executionRunId already held by another run", async () => {
+    const companyId = await seedCompany();
+    const agentId = await seedAgent({ companyId });
+    const otherRunId = await seedRun({ companyId, agentId, contextSnapshot: {}, status: "queued" });
+    const finishingRunId = await seedRun({ companyId, agentId, contextSnapshot: { issueId: "issue-id" }, status: "failed" });
+    const issueId = await seedIssue({ companyId, assigneeAgentId: agentId, executionRunId: otherRunId, identifier: "T-2" });
+
+    const adapter = createPostgresWakeQueueAdapter(db, stubDeps);
+    const recoveryAgent = { id: agentId, companyId, name: "CodexCoder", invokable: true };
+    await adapter.withIssueExecutionLock({ companyId, runId: finishingRunId, now: new Date() }, async (locked, ports) => {
+      await ports.transaction.queueReviewParticipantRecoveryRun({
+        companyId,
+        issue: locked.primaryIssue,
+        finishingRun: locked.run,
+        recoveryAgent,
+        sessionBefore: null,
+        now: new Date(),
+      });
+      return { outcome: { kind: "released" as const }, postCommitEffects: [] };
+    });
+
+    const issueRow = (await db.select().from(issues).where(eq(issues.id, issueId)))[0];
+    expect(issueRow?.executionRunId).toBe(otherRunId);
+  });
+
   it("locks the context issue and every sibling issue in id order, and two concurrent releases do not deadlock", async () => {
     const companyId = await seedCompany();
     const agentId = await seedAgent({ companyId });

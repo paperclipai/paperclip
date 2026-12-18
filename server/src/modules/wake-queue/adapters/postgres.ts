@@ -820,6 +820,13 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .set({ runId: queuedRun.id, updatedAt: now })
         .where(and(eq(agentWakeupRequests.id, wakeupRequest.id), eq(agentWakeupRequests.companyId, companyId)));
 
+      // Only claim the issue execution lock when it is currently free: a
+      // concurrent run (e.g. one between dispatch accounting and ownership
+      // phases) may still own it, and overwriting it here makes that run fail
+      // with issue_execution_lock_changed. A null executionRunId means the
+      // finishing run just released it (or it was never held), so the recovery
+      // run can safely take over. When it is held by another run, the recovery
+      // run is still queued but must claim the lock at its own claim time.
       await tx
         .update(issues)
         .set({
@@ -828,7 +835,11 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           executionLockedAt: now,
           updatedAt: now,
         })
-        .where(and(eq(issues.id, issue.id), eq(issues.companyId, companyId)));
+        .where(and(
+          eq(issues.id, issue.id),
+          eq(issues.companyId, companyId),
+          isNull(issues.executionRunId),
+        ));
 
       return toRunSummary(queuedRun);
     },
@@ -886,6 +897,13 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .set({ runId: queuedRun.id, updatedAt: now })
         .where(and(eq(agentWakeupRequests.id, wakeupRequest.id), eq(agentWakeupRequests.companyId, companyId)));
 
+      // Only claim the issue execution lock when it is currently free: a
+      // concurrent run (e.g. one between dispatch accounting and ownership
+      // phases) may still own it, and overwriting it here makes that run fail
+      // with issue_execution_lock_changed. A null executionRunId means the
+      // finishing run just released it (or it was never held), so the recovery
+      // run can safely take over. When it is held by another run, the recovery
+      // run is still queued but must claim the lock at its own claim time.
       await tx
         .update(issues)
         .set({
@@ -894,7 +912,11 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           executionLockedAt: now,
           updatedAt: now,
         })
-        .where(and(eq(issues.id, issue.id), eq(issues.companyId, companyId)));
+        .where(and(
+          eq(issues.id, issue.id),
+          eq(issues.companyId, companyId),
+          isNull(issues.executionRunId),
+        ));
 
       return toRunSummary(queuedRun);
     },
