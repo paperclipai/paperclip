@@ -410,6 +410,9 @@ export function useLiveRunTranscripts({
         }
   });
 
+  const streamHealthyRef = useRef(stream.healthy);
+  streamHealthyRef.current = stream.healthy;
+
   useEffect(() => {
     if (!visible || !enabled) return;
     const readableRuns = normalizedRuns.filter(canReadPersistedLog);
@@ -513,7 +516,7 @@ export function useLiveRunTranscripts({
           if (pendingRefresh.has(run.id)) {
             missingTerminalLogRunIdsRef.current.delete(run.id);
             void readRunLog(run);
-          } else if (failed && stream.healthy) {
+          } else if (failed && streamHealthyRef.current) {
             const timer = window.setTimeout(() => { retryTimers.delete(run.id); void readRunLog(run); }, LOG_POLL_INTERVAL_MS);
             retryTimers.set(run.id, timer);
           }
@@ -534,27 +537,41 @@ export function useLiveRunTranscripts({
       });
       void readRunLog(run);
     }
-    const activeRuns = readableRuns.filter((run) => run.status === "running");
-    // The realtime websocket is the primary live source when enabled, so the
-    // recurring poll only needs to run as a slow fallback rather than doubling
-    // the live update work every couple of seconds.
-    const effectivePollMs = enableRealtimeUpdates
-      ? Math.max(logPollIntervalMs, REALTIME_FALLBACK_POLL_INTERVAL_MS)
-      : logPollIntervalMs;
-    const interval = !stream.healthy && activeRuns.length > 0 && effectivePollMs > 0
-      ? window.setInterval(() => {
-          void Promise.all(activeRuns.map((run) => readRunLog(run)));
-        }, effectivePollMs)
-      : null;
 
     return () => {
       cancelled = true;
       refreshByRunRef.current.clear();
       controller.abort();
       for (const timer of retryTimers.values()) window.clearTimeout(timer);
-      if (interval !== null) window.clearInterval(interval);
     };
-  }, [visible, enableRealtimeUpdates, logPollIntervalMs, logReadLimitBytes, normalizedRuns, runIdsKey, retryGeneration, enabled, companyId, stream.healthy, stream.epoch]);
+  }, [visible, logReadLimitBytes, normalizedRuns, runIdsKey, retryGeneration, enabled, companyId]);
+
+  useEffect(() => {
+    if (!visible || !enabled || stream.healthy) return;
+    const activeRuns = normalizedRuns.filter((run) => run.status === "running");
+    const effectivePollMs = enableRealtimeUpdates
+      ? Math.max(logPollIntervalMs, REALTIME_FALLBACK_POLL_INTERVAL_MS)
+      : logPollIntervalMs;
+    if (activeRuns.length === 0 || effectivePollMs <= 0) return;
+    const interval = window.setInterval(() => {
+      for (const run of activeRuns) {
+        refreshByRunRef.current.get(run.id)?.();
+      }
+    }, effectivePollMs);
+    return () => window.clearInterval(interval);
+  }, [visible, enabled, stream.healthy, enableRealtimeUpdates, logPollIntervalMs, normalizedRuns]);
+
+  const previousStreamEpochRef = useRef(stream.epoch);
+  useEffect(() => {
+    const previousEpoch = previousStreamEpochRef.current;
+    previousStreamEpochRef.current = stream.epoch;
+    if (!visible || !enabled || previousEpoch === stream.epoch) return;
+    for (const run of normalizedRuns) {
+      if (run.status === "running") {
+        refreshByRunRef.current.get(run.id)?.();
+      }
+    }
+  }, [visible, enabled, stream.epoch, normalizedRuns]);
 
 
   const transcriptByRun = useMemo(() => {
