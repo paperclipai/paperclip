@@ -558,6 +558,7 @@ import {
   extractWakeCommentIds,
   deriveCommentId,
   isResolvedInteractionContinuationWakeContext,
+  isReturnedConfirmationContinuationWakeContext,
 } from "../modules/run-dispatch/index.js";
 import {
   createWakeQueue,
@@ -2512,8 +2513,12 @@ export function heartbeatService(
           // that has never started has nothing parked, so it may start here.
           const issueStatus = issueContext.status;
           checkedOutIssue = await timePreparation("issue_checkout", async () => {
-            const startsUnstartedTask = issueStatus === "todo" &&
-              await isUnstartedTaskQuestionAnswer(db, { companyId: agent.companyId, issueId, interactionId: context.interactionId });
+            // A confirmation accepted or rejected on a reviewed task returns
+            // the task to its creator as todo; it starts here too.
+            const returnsConfirmationToTodo = issueStatus === "todo" &&
+              isReturnedConfirmationContinuationWakeContext(context);
+            const startsUnstartedTask = returnsConfirmationToTodo || (issueStatus === "todo" &&
+              await isUnstartedTaskQuestionAnswer(db, { companyId: agent.companyId, issueId, interactionId: context.interactionId }));
             const blockedState = issueStatus === "blocked"
               ? await agentBlockingQuestionState(db, { companyId: agent.companyId, issueId, agentId: agent.id, context })
               : null;

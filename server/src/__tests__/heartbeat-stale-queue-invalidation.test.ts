@@ -2131,6 +2131,42 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     });
   });
 
+  it("starts a todo task that a confirmation resolution returned to its creator", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const issueId = randomUUID();
+    const interactionId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Plan accepted handoff",
+      status: "todo", priority: "medium", assigneeAgentId: agentId });
+    await db.insert(issueThreadInteractions).values({
+      id: interactionId, companyId, issueId, kind: "request_confirmation", status: "accepted",
+      continuationPolicy: "wake_assignee", payload: { version: 1, prompt: "Approve the plan?" },
+      result: { version: 1, outcome: "accepted" }, createdByAgentId: agentId, resolvedAt: new Date(),
+    });
+    let dispatchedIssue: { status: string; executionRunId: string | null } | null = null;
+    afterContinuationDispatchCheck = async ({ runId, issueId: checkedIssueId }) => {
+      if (checkedIssueId !== issueId || dispatchedIssue) return;
+      dispatchedIssue = await db
+        .select({ status: issues.status, executionRunId: issues.executionRunId })
+        .from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0] ?? null);
+      expect(runId).toBeTruthy();
+    };
+    const run = await heartbeat.wakeup(agentId, {
+      source: "automation", triggerDetail: "system", reason: "issue_commented",
+      payload: { issueId, interactionId, interactionKind: "request_confirmation",
+        interactionStatus: "accepted", mutation: "interaction" },
+      idempotencyKey: `interaction:${interactionId}:accepted`,
+      requestedByActorType: "user", requestedByActorId: "responsible-user",
+      contextSnapshot: { issueId, taskId: issueId, interactionId, interactionKind: "request_confirmation",
+        interactionStatus: "accepted", wakeReason: "issue_commented", source: "issue.interaction.accepted" },
+    });
+    expect(run?.id).toBeTruthy();
+    await vi.waitFor(async () => {
+      expect(countExecuteCallsForRun(run!.id)).toBe(1);
+    }, { timeout: 5_000 });
+    await heartbeat.waitForRunExecutionDrain(run!.id);
+    expect(dispatchedIssue).toMatchObject({ status: "in_progress", executionRunId: run!.id });
+  });
+
   async function seedAnsweredQuestion(input: {
     companyId: string;
     issueId: string;

@@ -85,6 +85,7 @@ import {
   deriveCommentId,
   isNonAssigneeWorkspaceBusyRetry,
   isResolvedInteractionContinuationWakeContext,
+  isReturnedConfirmationContinuationWakeContext,
 } from "../domain/wake-context.js";
 import type {
   CancelStaleQueuedRunInput,
@@ -768,6 +769,8 @@ export function createPostgresRunDispatchAdapter(
           agentId: input.agentId, context })),
       isUnstartedTaskQuestionAnswer: Boolean(isResolvedInteractionContinuation && issue?.status === "todo" &&
         await isUnstartedTaskQuestionAnswer(dbOrTx, { companyId: input.companyId, issueId, interactionId: context.interactionId })),
+      isReturnedConfirmationContinuation: Boolean(isResolvedInteractionContinuation &&
+        isReturnedConfirmationContinuationWakeContext(context)),
       isConnectionContinuation: (isResolvedInteractionContinuation && context.interactionKind === "connection_intent")
         || context.source === "connection_tools.refreshed",
       isInteractionWake,
