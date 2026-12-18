@@ -2515,11 +2515,15 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       if (requestedSort !== undefined && requestedSort !== "activity" && requestedSort !== "decide" && requestedSort !== "priority") {
         throw badRequest("sort must be 'activity', 'decide', or 'priority'");
       }
-      const prioritization = options.userId && (requestedSort === "priority" || options.view === "mine")
+      const prioritizationSvc = options.userId && (requestedSort === "priority" || options.view === "mine")
+        ? decisionPrioritizationService(db)
+        : null;
+      const attachedPrioritization = prioritizationSvc
         ? await timing.time("prioritization", () =>
-            decisionPrioritizationService(db).attachAndEnqueueForRead(companyId, options.userId!, visibleItems),
+            prioritizationSvc.attachCachedScoresForRead(companyId, options.userId!, visibleItems),
           )
         : undefined;
+      let prioritization = attachedPrioritization?.meta;
       const sort: AttentionSortMode = requestedSort
         ?? (options.view === "mine" && prioritization?.active ? "priority" : "activity");
       let effectiveLimit = ATTENTION_PAGE_DEFAULT_LIMIT;
@@ -2598,10 +2602,14 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         : sort === "priority"
           ? (left: AttentionItem, right: AttentionItem) => comparePriorityItems(left, right, now, compareAttentionItems)
           : compareAttentionItems;
-      const rankedItems = keepObligationsTogether(orderBlockedAttentionByWeight(
-        visibleItems.sort(selectedComparator),
-        selectedComparator,
-      ))
+      const sortedItems = visibleItems.sort(selectedComparator);
+      // In priority mode, blocker weight is already applied within each priority
+      // tier inside `comparePriorityItems` so an undated heavy blocker cannot
+      // displace a due-today/imminent Tier 0 guardrail.
+      const blockerOrdered = sort === "priority"
+        ? sortedItems
+        : orderBlockedAttentionByWeight(sortedItems, selectedComparator);
+      const rankedItems = keepObligationsTogether(blockerOrdered)
         .map((item, index) => ({ ...item, rank: index + 1 }));
       let items: AttentionItem[];
       let nextCursor: string | null;
@@ -2641,6 +2649,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           readMetadataAgentId,
           readMetadataRequesterUserId,
         });
+      }
+
+      if (prioritizationSvc && attachedPrioritization && options.userId && items.length > 0) {
+        prioritization = await timing.time("prioritization", () =>
+          prioritizationSvc.enqueueUnscoredForRead(companyId, options.userId!, items, attachedPrioritization),
+        );
       }
 
       setRootAttrs({

@@ -1,9 +1,15 @@
 import { and, desc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import {
+  agents,
+  approvals,
   companies,
   companyDecisionModels,
   companyFastResponses,
   companySecrets,
+  decisions,
+  issues,
+  issueThreadInteractions,
+  projects,
   userAttentionScores,
   userDecisionBehaviorEvents,
   userDecisionProfiles,
@@ -57,6 +63,19 @@ const IMMINENT_EXPIRY_MS = 4 * MS_PER_HOUR;
 const QUICK_UNBLOCK_THRESHOLD = 0.5;
 const SUMMARY_EXCERPT_LIMIT = 1_200;
 const TITLE_LIMIT = 200;
+const CONFIG_FAILED_ERROR_CODES = [
+  "disabled",
+  "not_configured",
+  "background_disabled",
+] as const;
+
+function blockedTaskWeight(item: AttentionItem): number | null {
+  return item.sourceKind === "blocker_attention" &&
+    item.detail?.kind === "blocker" &&
+    typeof item.detail.blockedTaskCount === "number"
+    ? item.detail.blockedTaskCount
+    : null;
+}
 
 const PRIORITY_QUESTIONS: DecisionRequest["questions"] = {
   priority_for_user: {
@@ -170,7 +189,17 @@ export function comparePriorityItems(
   const leftTier = tier0GuardrailRank(left, now);
   const rightTier = tier0GuardrailRank(right, now);
   if (leftTier !== rightTier) return leftTier - rightTier;
-  if (leftTier < 10 || leftTier === 99) return fallbackCompare(left, right);
+
+  const leftBlocked = blockedTaskWeight(left);
+  const rightBlocked = blockedTaskWeight(right);
+  const compareWithinBlockerTier = () => {
+    if (leftBlocked !== null && rightBlocked !== null && leftBlocked !== rightBlocked) {
+      return rightBlocked - leftBlocked;
+    }
+    return fallbackCompare(left, right);
+  };
+
+  if (leftTier < 10 || leftTier === 99) return compareWithinBlockerTier();
 
   const leftScore = left.priority ? left.priority.score : 1.5;
   const rightScore = right.priority ? right.priority.score : 1.5;
@@ -183,7 +212,7 @@ export function comparePriorityItems(
   if (Math.abs(quickDiff) > 0.2) return quickDiff;
 
   if (scoreDiff !== 0) return scoreDiff;
-  return fallbackCompare(left, right);
+  return compareWithinBlockerTier();
 }
 
 /**
@@ -298,6 +327,10 @@ function formatEventsForDistillationPrompt(
 
 export interface DecisionPrioritizationServiceOptions {
   decisionModel?: Pick<ReturnType<typeof decisionModelService>, "decide">;
+  aiConnections?: Pick<
+    ReturnType<typeof aiConnectionService>,
+    "selectDecision" | "selectFastResponse" | "credential"
+  >;
   textProvider?: typeof runTextGenerationProvider;
   now?: () => Date;
 }
@@ -307,6 +340,7 @@ export function decisionPrioritizationService(
   options: DecisionPrioritizationServiceOptions = {},
 ) {
   const decisionModels = options.decisionModel ?? decisionModelService(db);
+  const aiConnections = options.aiConnections ?? aiConnectionService(db);
   const textProvider = options.textProvider ?? runTextGenerationProvider;
   const nowFn = options.now ?? (() => new Date());
 
@@ -338,19 +372,42 @@ export function decisionPrioritizationService(
     };
   }
 
-  async function attachAndEnqueueForRead(
+  function isConfigFailedScore(row: typeof userAttentionScores.$inferSelect | undefined): boolean {
+    return Boolean(
+      row &&
+      row.status === "failed" &&
+      row.retryAfter === null &&
+      row.errorCode &&
+      (CONFIG_FAILED_ERROR_CODES as readonly string[]).includes(row.errorCode),
+    );
+  }
+
+  /**
+   * Pre-sort read step: checks activation, loads cached Jev scores and profile
+   * metadata, and attaches `item.priority` to `items` without writing any card
+   * snapshots yet (so snapshots can be captured after presentation enrichment).
+   */
+  async function attachCachedScoresForRead(
     companyId: string,
     userId: string,
     items: AttentionItem[],
-  ): Promise<AttentionPrioritizationMeta> {
+  ): Promise<{
+    meta: AttentionPrioritizationMeta;
+    needsEnqueueKeys: Set<string>;
+    rearmRowIdsByKey: Map<string, string>;
+  }> {
     const state = await status(companyId);
     if (!state.active) {
       return {
-        ...state,
-        profileSource: null,
-        profileUpdatedAt: null,
-        scoredCount: 0,
-        pendingCount: 0,
+        meta: {
+          ...state,
+          profileSource: null,
+          profileUpdatedAt: null,
+          scoredCount: 0,
+          pendingCount: 0,
+        },
+        needsEnqueueKeys: new Set(),
+        rearmRowIdsByKey: new Map(),
       };
     }
 
@@ -395,7 +452,8 @@ export function decisionPrioritizationService(
 
     let scoredCount = 0;
     let pendingCount = 0;
-    const toEnqueue: Array<typeof userAttentionScores.$inferInsert> = [];
+    const needsEnqueueKeys = new Set<string>();
+    const rearmRowIdsByKey = new Map<string, string>();
 
     for (const item of activeItems) {
       const fp = cardChangeFingerprint(item);
@@ -414,8 +472,78 @@ export function decisionPrioritizationService(
         scoredCount += 1;
       } else if (cached?.status === "pending") {
         pendingCount += 1;
-      } else if (!cached && toEnqueue.length < MAX_ENQUEUE_PER_READ) {
-        toEnqueue.push({
+      } else if (isConfigFailedScore(cached)) {
+        rearmRowIdsByKey.set(key, cached!.id);
+      } else if (!cached) {
+        needsEnqueueKeys.add(key);
+      }
+    }
+
+    return {
+      meta: {
+        ...state,
+        profileSource:
+          profile?.profileSource === "llm" || profile?.profileSource === "fallback"
+            ? profile.profileSource
+            : null,
+        profileUpdatedAt: profile?.distilledAt ? profile.distilledAt.toISOString() : null,
+        scoredCount,
+        pendingCount,
+      },
+      needsEnqueueKeys,
+      rearmRowIdsByKey,
+    };
+  }
+
+  /**
+   * Post-enrichment read step: captures complete card snapshots (with project,
+   * requester, interaction details, and blocked-task counts already hydrated)
+   * and enqueues unscored or previously config-failed cards inside one
+   * transaction, registering delivery notification before writing.
+   */
+  async function enqueueUnscoredForRead(
+    companyId: string,
+    userId: string,
+    hydratedItems: AttentionItem[],
+    attached: {
+      meta: AttentionPrioritizationMeta;
+      needsEnqueueKeys: Set<string>;
+      rearmRowIdsByKey: Map<string, string>;
+    },
+  ): Promise<AttentionPrioritizationMeta> {
+    if (!attached.meta.active) return attached.meta;
+    if (attached.needsEnqueueKeys.size === 0 && attached.rearmRowIdsByKey.size === 0) {
+      return attached.meta;
+    }
+
+    const toInsert: Array<typeof userAttentionScores.$inferInsert> = [];
+    const toRearm: Array<{
+      id: string;
+      cardSnapshot: Record<string, unknown>;
+      issueId: string | null;
+      projectId: string | null;
+    }> = [];
+    const seen = new Set<string>();
+
+    for (const item of hydratedItems) {
+      if (item.stale || item.shelf) continue;
+      const fp = cardChangeFingerprint(item);
+      const key = scoreKey(item.sourceKind, item.subject.id, fp);
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      if (toInsert.length + toRearm.length >= MAX_ENQUEUE_PER_READ) break;
+
+      const rearmId = attached.rearmRowIdsByKey.get(key);
+      if (rearmId) {
+        toRearm.push({
+          id: rearmId,
+          cardSnapshot: buildCardSnapshot(item),
+          issueId: item.relatedIssue?.id ?? (item.subject.kind === "issue" ? item.subject.id : null),
+          projectId: item.project?.id ?? null,
+        });
+      } else if (attached.needsEnqueueKeys.has(key)) {
+        toInsert.push({
           companyId,
           userId,
           sourceKind: item.sourceKind,
@@ -426,36 +554,94 @@ export function decisionPrioritizationService(
           issueId: item.relatedIssue?.id ?? (item.subject.kind === "issue" ? item.subject.id : null),
           projectId: item.project?.id ?? null,
         });
-        pendingCount += 1;
       }
     }
 
-    if (toEnqueue.length > 0) {
-      await db
-        .insert(userAttentionScores)
-        .values(toEnqueue)
-        .onConflictDoNothing({
-          target: [
-            userAttentionScores.companyId,
-            userAttentionScores.userId,
-            userAttentionScores.sourceKind,
-            userAttentionScores.sourceId,
-            userAttentionScores.changeFingerprint,
-          ],
-        });
-      await notifyDeliveryWork(db, DELIVERY_QUEUES.decisionPrioritization, companyId);
+    if (toInsert.length > 0 || toRearm.length > 0) {
+      const now = nowFn();
+      await db.transaction(async (tx) => {
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.decisionPrioritization, companyId);
+        if (toInsert.length > 0) {
+          await tx
+            .insert(userAttentionScores)
+            .values(toInsert)
+            .onConflictDoNothing({
+              target: [
+                userAttentionScores.companyId,
+                userAttentionScores.userId,
+                userAttentionScores.sourceKind,
+                userAttentionScores.sourceId,
+                userAttentionScores.changeFingerprint,
+              ],
+            });
+        }
+        for (const row of toRearm) {
+          await tx
+            .update(userAttentionScores)
+            .set({
+              status: "pending",
+              errorCode: null,
+              retryAfter: null,
+              cardSnapshot: row.cardSnapshot,
+              issueId: row.issueId,
+              projectId: row.projectId,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(userAttentionScores.id, row.id),
+                eq(userAttentionScores.status, "failed"),
+                isNull(userAttentionScores.retryAfter),
+              ),
+            );
+        }
+      });
     }
 
     return {
-      ...state,
-      profileSource:
-        profile?.profileSource === "llm" || profile?.profileSource === "fallback"
-          ? profile.profileSource
-          : null,
-      profileUpdatedAt: profile?.distilledAt ? profile.distilledAt.toISOString() : null,
-      scoredCount,
-      pendingCount,
+      ...attached.meta,
+      pendingCount: attached.meta.pendingCount + toInsert.length + toRearm.length,
     };
+  }
+
+  async function attachAndEnqueueForRead(
+    companyId: string,
+    userId: string,
+    items: AttentionItem[],
+  ): Promise<AttentionPrioritizationMeta> {
+    const attached = await attachCachedScoresForRead(companyId, userId, items);
+    return enqueueUnscoredForRead(companyId, userId, items, attached);
+  }
+
+  /**
+   * Re-arm scores that permanently failed while the Decision Model was disabled
+   * or unconfigured, once the company restores a usable Decision Model config.
+   */
+  async function rearmConfigFailedScores(companyId: string): Promise<number> {
+    const state = await status(companyId);
+    if (!state.active) return 0;
+    const now = nowFn();
+    return db.transaction(async (tx) => {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.decisionPrioritization, companyId);
+      const updated = await tx
+        .update(userAttentionScores)
+        .set({
+          status: "pending",
+          errorCode: null,
+          retryAfter: null,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(userAttentionScores.companyId, companyId),
+            eq(userAttentionScores.status, "failed"),
+            isNull(userAttentionScores.retryAfter),
+            inArray(userAttentionScores.errorCode, [...CONFIG_FAILED_ERROR_CODES]),
+          ),
+        )
+        .returning({ id: userAttentionScores.id });
+      return updated.length;
+    });
   }
 
   async function recordBehaviorEvent(input: {
@@ -474,21 +660,218 @@ export function decisionPrioritizationService(
     const state = await status(input.companyId);
     if (!state.experimentalEnabled) return;
 
-    await db.insert(userDecisionBehaviorEvents).values({
-      companyId: input.companyId,
-      userId: input.userId,
-      sourceKind: input.sourceKind,
-      sourceId: input.sourceId,
-      action: input.action,
-      cardType: input.cardType,
-      title: truncate(input.title, TITLE_LIMIT) ?? "(untitled)",
-      projectName: truncate(input.projectName, 120),
-      requesterLabel: truncate(input.requesterLabel, 120),
-      skippedAboveCount: Math.max(0, input.skippedAboveCount ?? 0),
-      latencySeconds: input.latencySeconds ?? null,
+    await db.transaction(async (tx) => {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.decisionProfileDistillation, input.companyId);
+      await tx.insert(userDecisionBehaviorEvents).values({
+        companyId: input.companyId,
+        userId: input.userId,
+        sourceKind: input.sourceKind,
+        sourceId: input.sourceId,
+        action: input.action,
+        cardType: input.cardType,
+        title: truncate(input.title, TITLE_LIMIT) ?? "(untitled)",
+        projectName: truncate(input.projectName, 120),
+        requesterLabel: truncate(input.requesterLabel, 120),
+        skippedAboveCount: Math.max(0, input.skippedAboveCount ?? 0),
+        latencySeconds: input.latencySeconds ?? null,
+      });
+    });
+  }
+
+  async function resolveCardMetadata(
+    companyId: string,
+    sourceKind: AttentionSourceKind | string,
+    sourceId: string,
+    fallbackTitle?: string | null,
+  ): Promise<{
+    cardType: string;
+    title: string;
+    projectName: string | null;
+    requesterLabel: string | null;
+  }> {
+    let title: string | null = null;
+    let projectId: string | null = null;
+    let requesterAgentId: string | null = null;
+    let subjectMetadata: Record<string, unknown> = {};
+
+    if (sourceKind === "issue_thread_interaction") {
+      const [row] = await db
+        .select({
+          kind: issueThreadInteractions.kind,
+          title: issueThreadInteractions.title,
+          payload: issueThreadInteractions.payload,
+          issueId: issueThreadInteractions.issueId,
+          createdByAgentId: issueThreadInteractions.createdByAgentId,
+        })
+        .from(issueThreadInteractions)
+        .where(
+          and(
+            eq(issueThreadInteractions.companyId, companyId),
+            eq(issueThreadInteractions.id, sourceId),
+          ),
+        )
+        .limit(1);
+      if (row) {
+        const payload = (row.payload ?? {}) as Record<string, unknown>;
+        const target =
+          payload.target && typeof payload.target === "object" && !Array.isArray(payload.target)
+            ? (payload.target as Record<string, unknown>)
+            : null;
+        subjectMetadata = {
+          kind: row.kind,
+          requestKind: typeof payload.requestKind === "string" ? payload.requestKind : null,
+          isPlanTarget: target?.key === "plan",
+        };
+        title = row.title;
+        requesterAgentId = row.createdByAgentId;
+        const [issue] = await db
+          .select({ title: issues.title, projectId: issues.projectId })
+          .from(issues)
+          .where(and(eq(issues.companyId, companyId), eq(issues.id, row.issueId)))
+          .limit(1);
+        if (issue) {
+          title = title?.trim() ? title : issue.title;
+          projectId = issue.projectId;
+        }
+      }
+    } else if (sourceKind === "approval") {
+      const [row] = await db
+        .select({
+          type: approvals.type,
+          payload: approvals.payload,
+          requestedByAgentId: approvals.requestedByAgentId,
+        })
+        .from(approvals)
+        .where(and(eq(approvals.companyId, companyId), eq(approvals.id, sourceId)))
+        .limit(1);
+      if (row) {
+        const payload = (row.payload ?? {}) as Record<string, unknown>;
+        title =
+          (typeof payload.title === "string" && payload.title) ||
+          (typeof payload.name === "string" && payload.name) ||
+          (typeof payload.description === "string" && payload.description) ||
+          row.type;
+        requesterAgentId = row.requestedByAgentId;
+      }
+    } else if (sourceKind === "decision") {
+      const [row] = await db
+        .select({
+          title: decisions.title,
+          originAgentId: decisions.originAgentId,
+          originIssueId: decisions.originIssueId,
+        })
+        .from(decisions)
+        .where(and(eq(decisions.companyId, companyId), eq(decisions.id, sourceId)))
+        .limit(1);
+      if (row) {
+        title = row.title;
+        requesterAgentId = row.originAgentId;
+        const [issue] = await db
+          .select({ projectId: issues.projectId })
+          .from(issues)
+          .where(and(eq(issues.companyId, companyId), eq(issues.id, row.originIssueId)))
+          .limit(1);
+        projectId = issue?.projectId ?? null;
+      }
+    } else {
+      const [issue] = await db
+        .select({
+          title: issues.title,
+          projectId: issues.projectId,
+          assigneeAgentId: issues.assigneeAgentId,
+        })
+        .from(issues)
+        .where(and(eq(issues.companyId, companyId), eq(issues.id, sourceId)))
+        .limit(1);
+      if (issue) {
+        title = issue.title;
+        projectId = issue.projectId;
+        requesterAgentId = issue.assigneeAgentId;
+      }
+    }
+
+    const [projectRow, agentRow] = await Promise.all([
+      projectId
+        ? db
+            .select({ name: projects.name })
+            .from(projects)
+            .where(and(eq(projects.companyId, companyId), eq(projects.id, projectId)))
+            .limit(1)
+            .then((rows) => rows[0] ?? null)
+        : Promise.resolve(null),
+      requesterAgentId
+        ? db
+            .select({ name: agents.name })
+            .from(agents)
+            .where(and(eq(agents.companyId, companyId), eq(agents.id, requesterAgentId)))
+            .limit(1)
+            .then((rows) => rows[0] ?? null)
+        : Promise.resolve(null),
+    ]);
+
+    const cardType = attentionCardType({
+      sourceKind: sourceKind as AttentionSourceKind,
+      subject: {
+        kind: "issue",
+        id: sourceId,
+        companyId,
+        title: title ?? fallbackTitle ?? sourceKind,
+        identifier: null,
+        status: null,
+        href: null,
+        metadata: subjectMetadata,
+      },
     });
 
-    await notifyDeliveryWork(db, DELIVERY_QUEUES.decisionProfileDistillation, input.companyId);
+    return {
+      cardType,
+      title: truncate(title ?? fallbackTitle ?? sourceKind, TITLE_LIMIT) ?? "(untitled)",
+      projectName: projectRow?.name ?? null,
+      requesterLabel: agentRow?.name ?? null,
+    };
+  }
+
+  /**
+   * Record a behavioral learning signal for a card by resolving its real
+   * title, semantic `attentionCardType()`, project, and requester from DB.
+   * No-ops before any lookup when `enableDecisionPrioritization` is disabled.
+   */
+  async function recordBehaviorForCard(input: {
+    companyId: string;
+    userId: string;
+    sourceKind: AttentionSourceKind | string;
+    sourceId: string;
+    action: DecisionBehaviorAction;
+    fallbackTitle?: string | null;
+    skippedAboveCount?: number;
+    latencySeconds?: number | null;
+  }): Promise<void> {
+    const state = await status(input.companyId);
+    if (!state.experimentalEnabled) return;
+
+    const meta = await resolveCardMetadata(
+      input.companyId,
+      input.sourceKind,
+      input.sourceId,
+      input.fallbackTitle,
+    );
+
+    await db.transaction(async (tx) => {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.decisionProfileDistillation, input.companyId);
+      await tx.insert(userDecisionBehaviorEvents).values({
+        companyId: input.companyId,
+        userId: input.userId,
+        sourceKind: input.sourceKind,
+        sourceId: input.sourceId,
+        action: input.action,
+        cardType: meta.cardType,
+        title: meta.title,
+        projectName: truncate(meta.projectName, 120),
+        requesterLabel: truncate(meta.requesterLabel, 120),
+        skippedAboveCount: Math.max(0, input.skippedAboveCount ?? 0),
+        latencySeconds: input.latencySeconds ?? null,
+      });
+    });
   }
 
   async function resetUserProfile(companyId: string, userId: string): Promise<void> {
@@ -723,11 +1106,13 @@ export function decisionPrioritizationService(
     let connectionId: string | null = null;
     let grantId: string | null = null;
     let model: string | null = null;
+    let useFastResponse = false;
 
     if (fastConfig?.enabled && fastConfig.connectionId && fastConfig.grantId && fastConfig.model) {
       connectionId = fastConfig.connectionId;
       grantId = fastConfig.grantId;
       model = fastConfig.model;
+      useFastResponse = true;
     } else if (
       dmConfig?.enabled &&
       dmConfig.allowBackground &&
@@ -746,14 +1131,17 @@ export function decisionPrioritizationService(
     let credential: string;
     let metadata: ReturnType<typeof aiConnectionMetadataSchema.parse>;
     try {
-      const selected = await aiConnectionService(db).selectDecision({
+      const selectInput = {
         companyId,
         connectionId,
         grantId,
-        userId,
+        userId: null,
         agentId: null,
         sponsoredBackground: true,
-      });
+      };
+      const selected = useFastResponse
+        ? await aiConnections.selectFastResponse(selectInput)
+        : await aiConnections.selectDecision(selectInput);
       const secretId = selected.grant.credentialSecretRefs.find(
         (ref) => ref.configPath === "ai.credential",
       )?.secretId;
@@ -764,7 +1152,7 @@ export function decisionPrioritizationService(
             .where(and(eq(companySecrets.companyId, companyId), eq(companySecrets.id, secretId)))
         : [];
       if (!snapshot || snapshot.status !== "active") return null;
-      credential = await aiConnectionService(db).credential(selected, 0, {
+      credential = await aiConnections.credential(selected, 0, {
         responsibleUserId: userId,
         actorType: "system",
         actorId: "paperclip-decision-profile",
@@ -826,8 +1214,8 @@ export function decisionPrioritizationService(
           {
             usageKind: "decision",
             responsibleUserId: userId,
-            provider: receipt.provider ?? metadata.provider,
-            biller: receipt.biller ?? metadata.provider,
+            provider: metadata.provider,
+            biller: metadata.provider,
             billingType: "metered_api",
             model,
             inputTokens: receipt.inputTokens ?? 0,
@@ -881,7 +1269,7 @@ export function decisionPrioritizationService(
     let nextWakeAt: Date | null = null;
 
     for (const pair of activePairs) {
-      if (signal?.aborted || distilled >= limit) break;
+      if (signal?.aborted) break;
 
       const [existing] = await db
         .select()
@@ -922,6 +1310,12 @@ export function decisionPrioritizationService(
           if (!nextWakeAt || dueAt < nextWakeAt) nextWakeAt = dueAt;
           continue;
         }
+      }
+
+      if (distilled >= limit) {
+        // At least one more user is due right now; schedule an immediate continuation pass.
+        nextWakeAt = nowFn();
+        break;
       }
 
       const events = await db
@@ -965,17 +1359,27 @@ export function decisionPrioritizationService(
             distilledAt: completedAt,
             updatedAt: completedAt,
           })
-          .where(eq(userDecisionProfiles.id, existing.id));
+          .where(
+            and(
+              eq(userDecisionProfiles.id, existing.id),
+              eq(userDecisionProfiles.profileVersion, existing.profileVersion),
+            ),
+          );
       } else {
-        await db.insert(userDecisionProfiles).values({
-          companyId: pair.companyId,
-          userId: pair.userId,
-          profileText,
-          profileSource,
-          profileVersion: 1,
-          sourceActionCount: newActions ?? 0,
-          distilledAt: completedAt,
-        });
+        await db
+          .insert(userDecisionProfiles)
+          .values({
+            companyId: pair.companyId,
+            userId: pair.userId,
+            profileText,
+            profileSource,
+            profileVersion: 1,
+            sourceActionCount: newActions ?? 0,
+            distilledAt: completedAt,
+          })
+          .onConflictDoNothing({
+            target: [userDecisionProfiles.companyId, userDecisionProfiles.userId],
+          });
       }
 
       distilled += 1;
@@ -986,8 +1390,12 @@ export function decisionPrioritizationService(
 
   return {
     status,
+    attachCachedScoresForRead,
+    enqueueUnscoredForRead,
     attachAndEnqueueForRead,
+    rearmConfigFailedScores,
     recordBehaviorEvent,
+    recordBehaviorForCard,
     resetUserProfile,
     processPendingScores,
     distillDueProfiles,

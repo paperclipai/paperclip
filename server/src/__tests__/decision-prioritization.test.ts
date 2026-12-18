@@ -130,6 +130,53 @@ describe("decision-prioritization", () => {
     ]);
   });
 
+  it("keeps blocker weight strictly within priority tiers so heavy undated blockers never beat due-today deadlines", () => {
+    const dueTodayLightBlocker = makeItem({
+      id: "due-light-blocker",
+      sourceKind: "blocker_attention",
+      decideBy: "today",
+      detail: { kind: "blocker", blockedTaskCount: 1, ownerName: null, reason: null },
+    });
+    const dueTodayHeavyBlocker = makeItem({
+      id: "due-heavy-blocker",
+      sourceKind: "blocker_attention",
+      decideBy: "today",
+      detail: { kind: "blocker", blockedTaskCount: 4, ownerName: null, reason: null },
+    });
+    const ordinaryHigh = makeItem({
+      id: "ordinary-high",
+      priority: { score: 2.9, quickUnblock: false, quickUnblockProb: 0.2, scoredAt: "2026-12-18T14:00:00.000Z", profileVersion: 1 },
+    });
+    const undatedHeavyBlocker = makeItem({
+      id: "undated-heavy-blocker",
+      sourceKind: "blocker_attention",
+      detail: { kind: "blocker", blockedTaskCount: 12, ownerName: null, reason: null },
+      priority: { score: 1.5, quickUnblock: false, quickUnblockProb: 0.1, scoredAt: "2026-12-18T14:00:00.000Z", profileVersion: 1 },
+    });
+    const undatedLightBlocker = makeItem({
+      id: "undated-light-blocker",
+      sourceKind: "blocker_attention",
+      detail: { kind: "blocker", blockedTaskCount: 2, ownerName: null, reason: null },
+      priority: { score: 1.5, quickUnblock: false, quickUnblockProb: 0.1, scoredAt: "2026-12-18T14:00:00.000Z", profileVersion: 1 },
+    });
+
+    const sorted = [
+      undatedLightBlocker,
+      undatedHeavyBlocker,
+      ordinaryHigh,
+      dueTodayLightBlocker,
+      dueTodayHeavyBlocker,
+    ].sort((a, b) => comparePriorityItems(a, b, now, fallbackCompare));
+
+    expect(sorted.map((item) => item.id)).toEqual([
+      "due-heavy-blocker",
+      "due-light-blocker",
+      "ordinary-high",
+      "undated-heavy-blocker",
+      "undated-light-blocker",
+    ]);
+  });
+
   it("changes card fingerprint when updatedAt or retentionVersion changes", () => {
     const base = makeItem({ retentionVersion: 1, updatedAt: "2026-12-18T12:00:00.000Z" });
     const updated = makeItem({ retentionVersion: 1, updatedAt: "2026-12-18T13:00:00.000Z" });

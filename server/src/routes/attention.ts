@@ -51,8 +51,8 @@ export function attentionRoutes(
   const router = Router();
   const svc = attentionService(db);
   const prioritization = decisionPrioritizationService(db);
-  const recordBehaviorSafe = (input: Parameters<typeof prioritization.recordBehaviorEvent>[0]) => {
-    void prioritization.recordBehaviorEvent(input).catch(() => {
+  const recordBehaviorSafe = (input: Parameters<typeof prioritization.recordBehaviorForCard>[0]) => {
+    void prioritization.recordBehaviorForCard(input).catch(() => {
       // Implicit learning signals must never break user decision actions.
     });
   };
@@ -278,8 +278,6 @@ export function attentionRoutes(
         sourceKind: claim.sourceKind,
         sourceId: claim.sourceId,
         action: "claimed",
-        cardType: claim.sourceKind,
-        title: `Claimed ${claim.sourceKind}`,
       });
     }
     res.json({
@@ -382,8 +380,7 @@ export function attentionRoutes(
           sourceKind,
           sourceId,
           action: body.mode === "archive" ? "archived" : "snoozed",
-          cardType: sourceKind,
-          title: reason ?? `${body.mode} ${sourceKind}`,
+          fallbackTitle: reason,
         });
       }
       const result: AttentionCloseResult = { sourceKind, sourceId, mode: body.mode, closedByUserId: userId, issueId, until };
@@ -444,8 +441,7 @@ export function attentionRoutes(
           sourceKind: transfer.sourceKind,
           sourceId: transfer.sourceId,
           action: "transferred",
-          cardType: transfer.sourceKind,
-          title: reason ?? `Transferred ${transfer.sourceKind}`,
+          fallbackTitle: reason,
         });
       }
       const result: AttentionTransferResult = {

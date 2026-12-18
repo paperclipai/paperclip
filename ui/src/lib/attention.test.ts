@@ -725,4 +725,81 @@ describe("personalized prioritization sort & shelves", () => {
       ["desk:prioritized", ["top", "second"]],
     ]);
   });
+
+  it("handles realistic large priority feeds (400 cards) deterministically across filtering, shelves, and grouping", () => {
+    const now = Date.parse("2026-07-09T12:00:00Z");
+    const projects = [
+      { id: "p1", name: "Core", color: "#3366ff", urlKey: "core", icon: null },
+      { id: "p2", name: "Billing", color: "#22aa66", urlKey: "billing", icon: null },
+      { id: "p3", name: "Marketing", color: "#dd7722", urlKey: "marketing", icon: null },
+      null,
+    ] as const;
+    const total = 400;
+    const largeFeed: AttentionItem[] = Array.from({ length: total }, (_, index) => {
+      // Supply cards out of rank order to prove priority sorting reorders cleanly.
+      const rank = total - index;
+      const project = projects[index % projects.length];
+      return buildItem({
+        id: `card-${rank}`,
+        rank,
+        decideBy: index % 25 === 0 ? "today" : null,
+        sourceKind: index % 3 === 0 ? "approval" : "decision",
+        project,
+        subject: {
+          kind: index % 3 === 0 ? "approval" : "decision",
+          id: `s-${rank}`,
+          companyId: "c1",
+          title: index % 4 === 0 ? `Billing check #${rank}` : `Routine review #${rank}`,
+          identifier: null,
+          status: null,
+          href: null,
+        },
+        activityAt: new Date(now - index * 60_000).toISOString(),
+        priority: {
+          score: (rank % 4),
+          quickUnblock: rank % 5 === 0,
+          quickUnblockProb: rank % 5 === 0 ? 0.9 : 0.1,
+          scoredAt: "2026-07-09T11:00:00Z",
+          profileVersion: 2,
+        },
+      });
+    });
+
+    const filtered = filterAttentionItems(largeFeed, defaultAttentionFilterState, "Billing");
+    expect(filtered.length).toBeGreaterThan(100);
+
+    // Ungrouped priority shelves: Decide now pinned first, then Prioritized in strictly ascending rank order.
+    const shelves = buildPriorityShelves(filtered, now);
+    expect(shelves.map((s) => s.key)).toEqual(["desk:decide-now", "desk:prioritized"]);
+    const decideNowIds = shelves[0]!.items.map((i) => i.id);
+    const prioritizedRanks = shelves[1]!.items.map((i) => i.rank);
+    expect(decideNowIds.length).toBeGreaterThan(0);
+    expect(shelves[0]!.items.every((i) => i.decideBy === "today")).toBe(true);
+    expect(prioritizedRanks).toEqual([...prioritizedRanks].sort((a, b) => a - b));
+
+    // Grouped by project with priority sort preserves rank order inside each project bucket.
+    const sorted = sortAttentionItems(filtered, "priority");
+    const grouped = groupAttentionItems(sorted, "project");
+    expect(grouped.reduce((sum, g) => sum + g.items.length, 0)).toBe(filtered.length);
+    for (const group of grouped) {
+      const ranks = group.items.map((i) => i.rank);
+      expect(ranks).toEqual([...ranks].sort((a, b) => a - b));
+    }
+
+    // Render-row budget caps DOM work deterministically even on large priority feeds.
+    const plan = planAttentionRenderRows({
+      groups: shelves,
+      collapsedGroupKeys: new Set(),
+      snoozedItems: [],
+      snoozedOpen: false,
+      dismissedItems: [],
+      dismissedOpen: false,
+      limit: 50,
+    });
+    const renderedCount =
+      (plan.groupRows.get("desk:decide-now")?.length ?? 0) +
+      (plan.groupRows.get("desk:prioritized")?.length ?? 0);
+    expect(renderedCount).toBe(50);
+    expect(plan.hasMoreRows).toBe(true);
+  });
 });

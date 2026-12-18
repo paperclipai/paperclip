@@ -1,6 +1,7 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
+import { useAttentionPrioritization } from "../hooks/useAttentionPrioritization";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
 import { usePageContentReady } from "../hooks/usePageContentReady";
 import { CoordinatorNeedsYou } from "../components/coordinator/CoordinatorNeedsYou";
@@ -34,7 +35,6 @@ import {
   isInlineResolvable,
   loadAttentionFilters,
   loadAttentionGroupBy,
-  loadStoredAttentionSortOrder,
   loadCollapsedAttentionGroupKeys,
   buildDeskShelves,
   buildPriorityShelves,
@@ -42,14 +42,12 @@ import {
   resolveAttentionDateRange,
   saveAttentionFilters,
   saveAttentionGroupBy,
-  saveAttentionSortOrder,
   saveCollapsedAttentionGroupKeys,
   sortAttentionItems,
   type AttentionDateRangeId,
   type AttentionFilterState,
   type AttentionGroup,
   type AttentionGroupBy,
-  type AttentionSortOrder,
 } from "../lib/attention";
 import { hasBlockingShortcutDialog, resolveAttentionQueueKeyAction } from "../lib/keyboardShortcuts";
 import { PageSkeleton } from "../components/PageSkeleton";
@@ -120,9 +118,7 @@ function ClassicWhatNeedsMe() {
   const [searchQuery, setSearchQuery] = useState("");
 
   // Toolbar preferences (persisted to localStorage, Inbox pattern).
-  const queryClient = useQueryClient();
   const [groupBy, setGroupBy] = useState<AttentionGroupBy>(() => loadAttentionGroupBy());
-  const [storedSortOrder, setStoredSortOrder] = useState<AttentionSortOrder | null>(() => loadStoredAttentionSortOrder());
   const [filters, setFilters] = useState<AttentionFilterState>(() => defaultAttentionFilterState);
   const [collapsedGroupKeys, setCollapsedGroupKeys] = useState<Set<string>>(() => new Set());
   // The Archived view's Snoozed group starts open (PAP-749 plan §3).
@@ -303,18 +299,16 @@ function ClassicWhatNeedsMe() {
 
   const filterOptions = useMemo(() => buildAttentionFilterOptions(deskItems), [deskItems]);
 
-  const prioritizationActive = Boolean(view === "mine" && feed?.prioritization?.active);
-  const sortOrder: AttentionSortOrder = storedSortOrder
-    ? (!prioritizationActive && storedSortOrder === "priority" ? "newest" : storedSortOrder)
-    : (prioritizationActive ? "priority" : "newest");
-
-  const resetPrioritizationMutation = useMutation({
-    mutationFn: () => attentionApi.resetPrioritization(selectedCompanyId!),
-    onSuccess: () => {
-      if (selectedCompanyId) {
-        void queryClient.invalidateQueries({ queryKey: queryKeys.attention(selectedCompanyId) });
-      }
-    },
+  const {
+    prioritizationActive,
+    sortOrder,
+    updateSortOrder,
+    resetPrioritization,
+    resettingPrioritization,
+  } = useAttentionPrioritization({
+    companyId: selectedCompanyId,
+    view,
+    meta: feed?.prioritization,
   });
 
   // Filter → sort → group, all client-side so switching re-buckets without a
@@ -469,10 +463,6 @@ function ClassicWhatNeedsMe() {
   const updateGroupBy = (next: AttentionGroupBy) => {
     setGroupBy(next);
     saveAttentionGroupBy(next);
-  };
-  const updateSortOrder = (next: AttentionSortOrder) => {
-    setStoredSortOrder(next);
-    saveAttentionSortOrder(next);
   };
   const updateFilters = (next: AttentionFilterState) => {
     setFilters(next);
@@ -660,8 +650,8 @@ function ClassicWhatNeedsMe() {
           sortOrder={sortOrder}
           onSortOrderChange={updateSortOrder}
           prioritizationActive={prioritizationActive}
-          onResetPrioritization={() => resetPrioritizationMutation.mutate()}
-          resettingPrioritization={resetPrioritizationMutation.isPending}
+          onResetPrioritization={resetPrioritization}
+          resettingPrioritization={resettingPrioritization}
         />
       </div>
 
