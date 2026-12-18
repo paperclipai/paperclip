@@ -4,7 +4,7 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { createHash } from "node:crypto";
 import { adoptAgentFiles, agentFileToken, isAgentFileSaveRecorded } from "./agent-file-store.js";
-import { readDurableAgentFileBytes, resolveDurableAgentFileEntry, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead } from "./agent-file-durability.js";
+import { createDurableGenerationCache, readDurableAgentFileBytes, resolveDurableAgentFileEntry, tagSnapshotDurableGeneration, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead } from "./agent-file-durability.js";
 import { invalidateAgentFileProjection, persistDurableAgentFiles } from "./agent-file-durability.js";
 import { and, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import {
@@ -88,78 +88,9 @@ function headOwner(target: InstructionTarget, entryFile: string) {
 }
 
 type SaveRecord = typeof activityLog.$inferSelect;
-type CachedSaveRecord = {
-  record: SaveRecord | undefined;
-  expiresAt: number;
-};
-const SAVE_RECORD_CACHE_MAX_ENTRIES = 512;
 const SAVE_RECORD_CACHE_TTL_MS = 300_000;
 const SAVE_RECORD_EMPTY_TTL_MS = 30_000;
-const saveRecordCaches = new WeakMap<Db, Map<string, CachedSaveRecord>>();
-
-function getSaveRecordCache(db: Db): Map<string, CachedSaveRecord> {
-  let cache = saveRecordCaches.get(db);
-  if (!cache) {
-    cache = new Map();
-    saveRecordCaches.set(db, cache);
-  }
-  return cache;
-}
-
-function saveRecordCacheKey(
-  companyId: string,
-  agentId: string,
-  generation: string,
-  entryFile: string,
-  contentHash: string,
-): string {
-  return `${companyId}\0${agentId}\0${generation}\0${entryFile}\0${contentHash}`;
-}
-
-function readCachedSaveRecord(
-  cache: Map<string, CachedSaveRecord>,
-  key: string,
-  now = Date.now(),
-): { hit: true; record: SaveRecord | undefined } | { hit: false } {
-  const entry = cache.get(key);
-  if (!entry) return { hit: false };
-  if (entry.expiresAt <= now) {
-    cache.delete(key);
-    return { hit: false };
-  }
-  cache.delete(key);
-  cache.set(key, entry);
-  return { hit: true, record: entry.record };
-}
-
-function writeCachedSaveRecord(
-  cache: Map<string, CachedSaveRecord>,
-  key: string,
-  record: SaveRecord | undefined,
-  now = Date.now(),
-): void {
-  const ttl = record ? SAVE_RECORD_CACHE_TTL_MS : SAVE_RECORD_EMPTY_TTL_MS;
-  if (cache.has(key)) {
-    cache.delete(key);
-  } else if (cache.size >= SAVE_RECORD_CACHE_MAX_ENTRIES) {
-    const oldestKey = cache.keys().next().value;
-    if (oldestKey !== undefined) cache.delete(oldestKey);
-  }
-  cache.set(key, { record, expiresAt: now + ttl });
-}
-
-function invalidateSaveRecordCache(
-  cache: Map<string, CachedSaveRecord>,
-  companyId: string,
-  agentId: string,
-): void {
-  const prefix = `${companyId}\0${agentId}\0`;
-  for (const key of cache.keys()) {
-    if (key.startsWith(prefix)) {
-      cache.delete(key);
-    }
-  }
-}
+const getSaveRecordCache = createDurableGenerationCache<SaveRecord | undefined>();
 
 export function agentInstructionRevisionService(db: Db) {
   db = fileStorageDb(db);
@@ -286,18 +217,15 @@ export function agentInstructionRevisionService(db: Db) {
       responsibleUserId: save.responsibleUserId, sourceRunId: save.runId, createdAt: save.createdAt };
   }
   async function findSaveRecord(tx: Pick<Db, "select">, target: InstructionTarget, entryFile: string, contentHash: string, generation?: string): Promise<SaveRecord | undefined> {
-    const cacheKey = generation
-      ? saveRecordCacheKey(target.companyId, target.agentId, generation, entryFile, contentHash)
-      : null;
-    if (cacheKey) {
-      const cached = readCachedSaveRecord(saveRecordCache, cacheKey);
-      if (cached.hit) return cached.record;
+    if (generation) {
+      const cached = saveRecordCache.get(target.companyId, target.agentId, generation, entryFile, contentHash);
+      if (cached.hit) return cached.value;
     }
     const [saved] = await tx.select().from(activityLog)
       .where(and(saveRecords(target, entryFile), eq(sql<string>`${activityLog.details}->>'contentHash'`, contentHash)))
       .orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
-    if (cacheKey) {
-      writeCachedSaveRecord(saveRecordCache, cacheKey, saved);
+    if (generation) {
+      saveRecordCache.set(target.companyId, target.agentId, generation, entryFile, contentHash, saved, saved ? SAVE_RECORD_CACHE_TTL_MS : SAVE_RECORD_EMPTY_TTL_MS);
     }
     return saved;
   }
@@ -352,7 +280,9 @@ export function agentInstructionRevisionService(db: Db) {
         const entryFile = instructionPath(deriveBundleState(agent).entryFile);
         const bytes = await readInstructionBytes(root, entryFile);
         if (bytes === null) return null;
-        return snapshot(await withSaveRecord(tx, currentRow(target, entryFile, bytes), headGeneration));
+        const result = snapshot(await withSaveRecord(tx, currentRow(target, entryFile, bytes), headGeneration));
+        if (headGeneration) tagSnapshotDurableGeneration(result, headGeneration);
+        return result;
       },
       () => withAgentFilesRestoredBeforeLock(() => db.transaction(async (tx) => {
         const lockedState = await lockTarget(tx, target, actor);
@@ -381,7 +311,9 @@ export function agentInstructionRevisionService(db: Db) {
             findSaveRecord(db, target, entryFile, entry.sha256, durableHead.generation),
           ]);
           const bytes = instructionBytes(raw);
-          return snapshot(applySaveRecord(currentRow(target, entryFile, bytes), saved));
+          const result = snapshot(applySaveRecord(currentRow(target, entryFile, bytes), saved));
+          tagSnapshotDurableGeneration(result, durableHead.generation);
+          return result;
         };
       },
       {
@@ -540,7 +472,7 @@ export function agentInstructionRevisionService(db: Db) {
       return { row, changed: true };
     });
     if (result.changed) {
-      invalidateSaveRecordCache(saveRecordCache, input.companyId, input.agentId);
+      saveRecordCache.invalidateAgent(input.companyId, input.agentId);
     }
     return { ...snapshot(result.row), changed: result.changed, materialization: "current" };
   }

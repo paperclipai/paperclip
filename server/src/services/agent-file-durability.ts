@@ -21,38 +21,68 @@ const EMPTY_SHA256 = createHash("sha256").update(Buffer.alloc(0)).digest("hex");
 const DURABLE_FILE_BYTES_CACHE_MAX_ENTRIES = 128;
 const DURABLE_FILE_BYTES_CACHE_MAX_TOTAL_BYTES = 8 * 1024 * 1024;
 const DURABLE_FILE_BYTES_CACHE_MAX_ENTRY_BYTES = 512 * 1024;
-const OBSERVED_GENERATION_CACHE_MAX_ENTRIES = 512;
 
 const durableFileBytesCache = new Map<string, Buffer>();
 let durableFileBytesCacheTotalBytes = 0;
-const observedDurableGenerations = new Map<string, string>();
 
-function observedGenerationKey(companyId: string, agentId: string): string {
-  return `${companyId}\0${agentId}`;
+export type DurableGenerationCache<V> = {
+  get(companyId: string, agentId: string, generation: string, relativePath: string, contentHash: string): { hit: true; value: V } | { hit: false };
+  set(companyId: string, agentId: string, generation: string, relativePath: string, contentHash: string, value: V, ttlMs: number): void;
+  invalidateAgent(companyId: string, agentId: string): void;
+};
+
+export function createDurableGenerationCache<V>(options?: { maxEntries?: number }): (db: Db) => DurableGenerationCache<V> {
+  const maxEntries = options?.maxEntries ?? 512;
+  const caches = new WeakMap<Db, Map<string, { value: V; expiresAt: number }>>();
+  const keyOf = (companyId: string, agentId: string, generation: string, relativePath: string, contentHash: string) =>
+    `${companyId}\0${agentId}\0${generation}\0${relativePath}\0${contentHash}`;
+  return (db: Db) => {
+    let cache = caches.get(db);
+    if (!cache) {
+      cache = new Map();
+      caches.set(db, cache);
+    }
+    return {
+      get(companyId, agentId, generation, relativePath, contentHash) {
+        const key = keyOf(companyId, agentId, generation, relativePath, contentHash);
+        const entry = cache.get(key);
+        if (!entry) return { hit: false };
+        if (entry.expiresAt <= Date.now()) {
+          cache.delete(key);
+          return { hit: false };
+        }
+        cache.delete(key);
+        cache.set(key, entry);
+        return { hit: true, value: entry.value };
+      },
+      set(companyId, agentId, generation, relativePath, contentHash, value, ttlMs) {
+        const key = keyOf(companyId, agentId, generation, relativePath, contentHash);
+        if (cache.has(key)) {
+          cache.delete(key);
+        } else if (cache.size >= maxEntries) {
+          const oldestKey = cache.keys().next().value;
+          if (oldestKey !== undefined) cache.delete(oldestKey);
+        }
+        cache.set(key, { value, expiresAt: Date.now() + ttlMs });
+      },
+      invalidateAgent(companyId, agentId) {
+        const prefix = `${companyId}\0${agentId}\0`;
+        for (const key of cache.keys()) {
+          if (key.startsWith(prefix)) cache.delete(key);
+        }
+      },
+    };
+  };
 }
 
-function recordObservedDurableGeneration(companyId: string, agentId: string, generation: string): void {
-  const key = observedGenerationKey(companyId, agentId);
-  if (observedDurableGenerations.has(key)) {
-    observedDurableGenerations.delete(key);
-  } else if (observedDurableGenerations.size >= OBSERVED_GENERATION_CACHE_MAX_ENTRIES) {
-    const oldestKey = observedDurableGenerations.keys().next().value;
-    if (oldestKey !== undefined) observedDurableGenerations.delete(oldestKey);
-  }
-  observedDurableGenerations.set(key, generation);
+const snapshotDurableGenerations = new WeakMap<object, string>();
+
+export function tagSnapshotDurableGeneration(snapshot: object, generation: string): void {
+  snapshotDurableGenerations.set(snapshot, generation);
 }
 
-function clearObservedDurableGeneration(companyId: string, agentId: string): void {
-  observedDurableGenerations.delete(observedGenerationKey(companyId, agentId));
-}
-
-export function getObservedDurableGeneration(companyId: string, agentId: string): string | undefined {
-  const key = observedGenerationKey(companyId, agentId);
-  const generation = observedDurableGenerations.get(key);
-  if (generation === undefined) return undefined;
-  observedDurableGenerations.delete(key);
-  observedDurableGenerations.set(key, generation);
-  return generation;
+export function getSnapshotDurableGeneration(snapshot: object): string | undefined {
+  return snapshotDurableGenerations.get(snapshot);
 }
 
 function durableFileBytesCacheKey(companyId: string, objectKey: string, sha256: string): string {
@@ -319,7 +349,6 @@ export async function withSharedAgentFileProjectionRead<T>(
     if (!freshRoot) return fallback();
     if (freshRoot === options.coldRoot || !(await hasLocalProjectionOnDisk(freshRoot))) {
       if (row.head) {
-        recordObservedDurableGeneration(row.agent.companyId, row.agent.id, row.head.generation);
         const finalize = await durableRead(db, row.agent, freshRoot, row.head);
         if (finalize !== null) return finalize();
       }
@@ -339,14 +368,12 @@ export async function withSharedAgentFileProjectionRead<T>(
       const localGeneration = options?.prefetchHeadForWarmRead ? null : await readLocalProjectionGeneration(root);
       if (localGeneration !== null) {
         const [headMeta] = await tx.select({ generation: agentFileRoots.generation }).from(agentFileRoots).where(where(current));
-        if (headMeta) recordObservedDurableGeneration(current.companyId, current.id, headMeta.generation);
         if (headMeta && headMeta.generation === localGeneration && await fs.stat(root).then((info) => info.isDirectory(), () => false)) {
           return { kind: "value", value: await read(tx, current, root, undefined, headMeta.generation) };
         }
         if (headMeta) {
           const [head] = await tx.select().from(agentFileRoots).where(where(current));
           if (head) {
-            recordObservedDurableGeneration(current.companyId, current.id, head.generation);
             const finalize = await durableRead(tx, current, root, head);
             if (finalize !== null) return { kind: "deferred", finalize };
           }
@@ -354,7 +381,6 @@ export async function withSharedAgentFileProjectionRead<T>(
         return { kind: "fallback" };
       }
       const [head] = await tx.select().from(agentFileRoots).where(where(current));
-      if (head) recordObservedDurableGeneration(current.companyId, current.id, head.generation);
       if (await isLocalProjectionCurrent(head, root)) {
         return { kind: "value", value: await read(tx, current, root, head, head?.generation) };
       }
@@ -653,7 +679,6 @@ export async function persistDurableAgentFiles(tx: Tx, owner: Owner, root: strin
     return;
   }
   const generation = randomUUID();
-  clearObservedDurableGeneration(owner.companyId, owner.id);
   if (!previous) {
     // This is a retry receipt for the one-time local import, not serving
     // authority. Once committed, Postgres and S3 suffice without this file.
