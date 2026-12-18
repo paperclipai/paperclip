@@ -60,11 +60,22 @@ describe("wakeConnectionIntentAfterResolution", () => {
   it("preserves the fresh-session fence for repaired provider authentication", async () => {
     const wakeup = vi.fn().mockResolvedValue(null);
     await wakeConnectionIntentAfterResolution({ wakeup } as Parameters<typeof wakeConnectionIntentAfterResolution>[0], {
+      loaded: { issue: { id: "issue-1", assigneeAgentId: "agent-1", status: "in_progress" }, interaction: { id: "interaction-1", payload: { purpose: "ai" }, sourceRunId: "run-1" } },
+      status: "accepted", actorId: "user-1", repairsProviderAuthentication: true,
+    });
+    expect(wakeup.mock.calls[0][1].contextSnapshot).toMatchObject({ forceFreshSession: true, repairSourceRunId: "run-1" });
+    expect(wakeup.mock.calls[0][1].contextSnapshot.refreshTools).toBeUndefined();
+    expect(wakeup.mock.calls[0][1].payload).toMatchObject({ repairsProviderAuthentication: true, repairSourceRunId: "run-1" });
+  });
+  it("stamps no repair evidence for an AI intent the caller did not verify as current", async () => {
+    const wakeup = vi.fn().mockResolvedValue(null);
+    await wakeConnectionIntentAfterResolution({ wakeup } as Parameters<typeof wakeConnectionIntentAfterResolution>[0], {
       loaded: { issue: { id: "issue-1", assigneeAgentId: "agent-1", status: "in_progress" }, interaction: { id: "interaction-1", payload: { purpose: "ai" } } },
       status: "accepted", actorId: "user-1",
     });
-    expect(wakeup.mock.calls[0][1].contextSnapshot).toMatchObject({ forceFreshSession: true });
-    expect(wakeup.mock.calls[0][1].contextSnapshot.refreshTools).toBeUndefined();
+    expect(wakeup.mock.calls[0][1].contextSnapshot.forceFreshSession).toBeUndefined();
+    expect(wakeup.mock.calls[0][1].contextSnapshot.refreshTools).toBe(true);
+    expect(wakeup.mock.calls[0][1].payload.repairsProviderAuthentication).toBeUndefined();
   });
   it("preserves resolved interaction evidence in the queued run snapshot", async () => {
     const wakeup = vi.fn().mockResolvedValue(null);
