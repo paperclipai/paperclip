@@ -4,9 +4,9 @@ import { selectOnboardingModel } from "../lib/onboarding-model-selection";
 import { useQueryView } from "@/components/QueryView";
 import type { AgentRunner, AgentRunnerChoice, AiConnectionBinding } from "@paperclipai/shared";
 import { needsClaudeSetupQualification, qualifyClaudeSetup } from "../lib/qualify-claude-setup";
-import { blocksAgentCreate, resolveOnboardingTestRunner, runOnboardingConnectionTest } from "../lib/onboarding-connection-test";
+import { blocksAgentCreate, resolveOnboardingRunner, resolveOnboardingUpdateRunner, runOnboardingConnectionTest } from "../lib/onboarding-connection-test";
 import { agentComputerAwaitsHire, agentComputerHostsLogin, useAgentComputerLogin } from "../lib/agent-computer-login";
-import { agentHarnessType, agentRunner, ANTIGRAVITY_GENERATED_MODEL_CATALOG, parseManagedAiHarnessChoiceId } from "@paperclipai/shared";
+import { agentHarnessType, ANTIGRAVITY_GENERATED_MODEL_CATALOG, parseManagedAiHarnessChoiceId } from "@paperclipai/shared";
 import { PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
 import { adaptersApi, type AdapterInfo } from "../api/adapters";
 import { healthApi } from "@/api/health";
@@ -1951,7 +1951,7 @@ function OnboardingWizardInner({
           }
           testedConfig = { ...testedConfig, model: resolvedAntigravityModel };
         }
-        const testRunner = resolveOnboardingTestRunner({
+        const testRunner = resolveOnboardingRunner({
           runner,
           existingAgent,
           adapterType,
@@ -2086,8 +2086,23 @@ function OnboardingWizardInner({
       const managedBinding = managedBindingForStep(incomingConnection);
       const existingAgent = createdAgentId ? await agentsApi.get(createdAgentId, createdCompanyId) : undefined;
       if (!isCurrent()) return;
-      const existingRunner = existingAgent && runner === "auto" && agentHarnessType(existingAgent.adapterType, existingAgent.adapterConfig) === adapterType
-        ? agentRunner(existingAgent.adapterType) : undefined;
+      const saveEnvironment =
+        (existingAgent?.defaultEnvironmentId
+          ? loginEnvironmentList.find((environment) => environment.id === existingAgent.defaultEnvironmentId)
+          : undefined) ?? resolvedLoginEnvironment;
+      const saveRunner = resolveOnboardingRunner({
+        runner,
+        existingAgent,
+        adapterType,
+        environmentDriver: saveEnvironment?.driver,
+      });
+      const existingRunner = saveRunner === "auto" ? undefined : saveRunner;
+      const updateRunner = resolveOnboardingUpdateRunner({
+        runner,
+        existingAgent,
+        adapterType,
+        environmentDriver: saveEnvironment?.driver,
+      });
       const baseAdapterConfig = buildAdapterConfig(existingRunner, existingAgent, managedBinding);
       let storedClaudeLogin: ClaudeOAuthTokenStatusResponse | null = null;
       if (
@@ -2149,7 +2164,7 @@ function OnboardingWizardInner({
         await agentsApi.update(createdAgentId, {
           adapterType: requestAdapterType,
           adapterConfig: hireAdapterConfig,
-          ...(["codex_local", "claude_local"].includes(adapterType) && (runner !== "auto" || existingRunner) ? { runner: existingRunner ?? runner } : {}),
+          ...(updateRunner ? { runner: updateRunner } : {}),
           runtimeConfig: buildSetupRuntimeConfig(existingAgent, managedBinding),
         }, createdCompanyId);
         if (!isCurrent()) return;

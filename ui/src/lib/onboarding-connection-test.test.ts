@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ONBOARDING_CONNECTION_TEST_TIMEOUT_MS,
-  resolveOnboardingTestRunner,
+  resolveOnboardingRunner,
+  resolveOnboardingUpdateRunner,
   runOnboardingConnectionTest,
 } from "./onboarding-connection-test";
 
-describe("resolveOnboardingTestRunner", () => {
-  it("omits legacy runner inheritance when testing a saved Claude agent on a plugin environment", () => {
-    expect(resolveOnboardingTestRunner({
+describe("resolveOnboardingRunner", () => {
+  it("omits legacy runner inheritance when testing or saving a saved Claude agent on a plugin environment", () => {
+    expect(resolveOnboardingRunner({
       runner: "auto",
       existingAgent: { adapterType: "claude_local", adapterConfig: {} },
       adapterType: "claude_local",
@@ -15,8 +16,17 @@ describe("resolveOnboardingTestRunner", () => {
     })).toBe("auto");
   });
 
+  it("omits legacy runner inheritance when testing or saving a saved Codex agent on a plugin environment", () => {
+    expect(resolveOnboardingRunner({
+      runner: "auto",
+      existingAgent: { adapterType: "codex_local", adapterConfig: {} },
+      adapterType: "codex_local",
+      environmentDriver: "plugin",
+    })).toBe("auto");
+  });
+
   it("preserves legacy runner inheritance for a saved Claude agent on sandbox/local environments", () => {
-    expect(resolveOnboardingTestRunner({
+    expect(resolveOnboardingRunner({
       runner: "auto",
       existingAgent: { adapterType: "claude_local", adapterConfig: {} },
       adapterType: "claude_local",
@@ -25,12 +35,41 @@ describe("resolveOnboardingTestRunner", () => {
   });
 
   it("preserves an explicit runner override regardless of environment driver", () => {
-    expect(resolveOnboardingTestRunner({
+    expect(resolveOnboardingRunner({
       runner: "legacy",
       existingAgent: { adapterType: "claude_local", adapterConfig: {} },
       adapterType: "claude_local",
       environmentDriver: "plugin",
     })).toBe("legacy");
+  });
+});
+
+describe("resolveOnboardingUpdateRunner", () => {
+  it("emits runner: auto instead of legacy when saving a saved Claude agent on a plugin environment", () => {
+    expect(resolveOnboardingUpdateRunner({
+      runner: "auto",
+      existingAgent: { adapterType: "claude_local", adapterConfig: {} },
+      adapterType: "claude_local",
+      environmentDriver: "plugin",
+    })).toBe("auto");
+  });
+
+  it("preserves runner: legacy when saving a saved Claude agent on a sandbox environment", () => {
+    expect(resolveOnboardingUpdateRunner({
+      runner: "auto",
+      existingAgent: { adapterType: "claude_local", adapterConfig: {} },
+      adapterType: "claude_local",
+      environmentDriver: "sandbox",
+    })).toBe("legacy");
+  });
+
+  it("omits runner when no saved legacy agent needs upgrading on auto", () => {
+    expect(resolveOnboardingUpdateRunner({
+      runner: "auto",
+      existingAgent: null,
+      adapterType: "claude_local",
+      environmentDriver: "plugin",
+    })).toBeUndefined();
   });
 });
 
