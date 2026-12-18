@@ -180,7 +180,7 @@ export async function fetchRecentIssueRunWindow(
     if (freshAlias) return freshAlias;
   }
   const requestOptions = options.signal ? { signal: options.signal } : undefined;
-  let recent: RunForIssue[] = await fetchWithAliasInFlightDedupe(
+  const recentAnswer: RunForIssue[] = await fetchWithAliasInFlightDedupe(
     queryClient,
     getInFlightRecentRunsMap(queryClient),
     issueRef,
@@ -201,6 +201,7 @@ export async function fetchRecentIssueRunWindow(
     { signal: options.signal, skipJoin: Boolean(state?.isInvalidated) },
   );
   if (!isQueryOwnerCurrent(queryClient, owner)) throw createAbortError();
+  let recent = recentAnswer;
   let previous = previousWindow?.runs ?? [];
   let previousOmitted = previousWindow?.omittedRecentRuns ?? [];
   const previousKnown = [...previous, ...previousOmitted];
@@ -225,7 +226,7 @@ export async function fetchRecentIssueRunWindow(
     previous,
     reconciledFullHistory ? false : previousWindow?.hasEarlierRuns === true,
     reconciledFullHistory ? null : previousWindow?.earlierRun,
-    !reconciledFullHistory,
+    recentAnswer,
     previousOmitted,
   );
 }
@@ -239,7 +240,7 @@ export function buildRecentIssueRunWindow(
   previous: RunForIssue[] = [],
   previouslyHadEarlierRuns = false,
   previousEarlierRun?: RecentIssueRunWindow["earlierRun"],
-  isAuthoritativeRecent = true,
+  recentAnswer: RunForIssue[] | null = recent,
   previousOmitted: readonly RunForIssue[] = [],
 ): RecentIssueRunWindow {
   // The second row refreshes a just-finished predecessor. Start with only
@@ -258,7 +259,7 @@ export function buildRecentIssueRunWindow(
   const omittedRecentRuns = [...omittedById.values()].slice(0, MAX_OMITTED_RECENT_RUNS);
   const window: RecentIssueRunWindow = {
     runs,
-    ...(isAuthoritativeRecent && recent.length <= 2 ? { recentRuns: recent } : {}),
+    ...(recentAnswer && recentAnswer.length <= 2 ? { recentRuns: recentAnswer } : {}),
     ...(omittedRecentRuns.length > 0 ? { omittedRecentRuns } : {}),
     // A first run is already visible. The disclosure needs evidence of an
     // omitted run, and must retain that evidence as later turns arrive.

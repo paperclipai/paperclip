@@ -201,7 +201,7 @@ it("uses the most recent raw window rather than accumulated activity", async () 
   const full = vi.spyOn(activityApi, "runsForIssue").mockResolvedValue([next, preceding]);
   try {
     const reconciled = await fetchRecentIssueRunWindow(client, scope.issueId);
-    expect(reconciled.recentRuns).toBeUndefined();
+    expect(reconciled.recentRuns).toEqual([next]);
     expect(reconciled.runs).toContainEqual(preceding);
     expect(recent).toHaveBeenCalledOnce();
     expect(full).toHaveBeenCalledOnce();
