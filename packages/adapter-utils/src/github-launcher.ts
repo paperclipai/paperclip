@@ -40,15 +40,19 @@ const originalPath = (process.env.PATH || '').split(path.delimiter).filter(p => 
 function isExecutable(p) {
   try { fs.accessSync(p, fs.constants.X_OK); return fs.statSync(p).isFile(); } catch { return false; }
 }
-const pathExecutable = originalPath.map(p => path.join(p, program)).find(isExecutable);
-const cltGit = '/Library/Developer/CommandLineTools/usr/bin/git';
-const executable = process.platform === 'darwin' && program === 'git'
-  && pathExecutable === '/usr/bin/git' && process.env.PAPERCLIP_RUNNER_MACOS_CLT_GIT === '1'
-  && isExecutable(cltGit) ? cltGit : pathExecutable;
-if (!['git', 'gh'].includes(program) || !executable) {
+function executableOnPath(name) {
+  return originalPath.map(directory => path.join(directory, name)).find(isExecutable);
+}
+const pathExecutable = executableOnPath(program);
+if (!['git', 'gh'].includes(program) || !pathExecutable) {
   process.stderr.write('Paperclip: requested GitHub command is not installed.\n');
   process.exit(127);
 }
+const cltGit = '/Library/Developer/CommandLineTools/usr/bin/git';
+const useCltGit = process.platform === 'darwin' && process.env.PAPERCLIP_RUNNER_MACOS_CLT_GIT === '1'
+  && (program === 'git' ? pathExecutable : executableOnPath('git')) === '/usr/bin/git'
+  && isExecutable(cltGit);
+const executable = useCltGit && program === 'git' ? cltGit : pathExecutable;
 const localGitCommands = new Set(['init', 'status', 'add', 'config', 'rev-parse', 'log', 'diff', 'diff-files', 'write-tree', 'show', 'branch', 'checkout', 'switch', 'restore', 'reset', 'rm', 'mv', 'worktree', 'grep', 'blame', 'describe', 'ls-files', 'ls-tree', 'cat-file', 'rev-list', 'merge-base', 'show-ref', 'for-each-ref', 'symbolic-ref', 'check-ignore', 'version', 'help']);
 const gitValueOptions = ['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix', '--attr-source'];
 const gitFlagOptions = ['-p', '-P', '--paginate', '--no-pager', '--bare', '--no-replace-objects', '--no-lazy-fetch', '--no-optional-locks', '--no-advice', '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs'];
@@ -295,7 +299,12 @@ ${options.brokerFile ? String.raw`
   // A local operation holds none, so only its askpass prompts may run the launcher again.
   env.PAPERCLIP_GITHUB_OPERATION_ACTIVE = localOperation ? 'local' : '1';
   // Its Git children use the real binary, so steering cannot split a gh operation.
-  env.PATH = (executable === cltGit ? [path.dirname(cltGit), ...originalPath] : originalPath).join(path.delimiter);
+  const childPath = [...originalPath];
+  if (useCltGit) {
+    const shimIndex = childPath.findIndex(directory => path.join(directory, 'git') === '/usr/bin/git');
+    childPath.splice(shimIndex, 0, path.dirname(cltGit));
+  }
+  env.PATH = childPath.join(path.delimiter);
   // Nested shell aliases must not reload the parent launcher profile and
   // recapture a newer identity. All ordinary descendants stay in this operation.
   env.ZDOTDIR = configDirectory;
