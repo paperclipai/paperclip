@@ -141,6 +141,25 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     await db.execute(sql`truncate table companies restart identity cascade`);
   });
 
+  it("rejects a direct timer wake while the agent already has a live run", async () => {
+    const [company] = await db.insert(companies).values({ name: "Timer busy", issuePrefix: "TB" }).returning();
+    const [agent] = await db.insert(agents).values({ companyId: company.id, name: "Busy timer agent", status: "idle",
+      adapterType: "process", runtimeConfig: { heartbeat: { enabled: true, intervalSec: 60 } } }).returning();
+    const [liveRun] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
+      status: "running", invocationSource: "assignment" }).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(agent);
+    const queue = createHeartbeatQueue(db, deps);
+    expect(await queue.enqueueWakeup(agent.id, { source: "timer", triggerDetail: "system", reason: "heartbeat_timer",
+      requestedByActorType: "system", requestedByActorId: "heartbeat_scheduler" })).toBeNull();
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agent.id))).toHaveLength(1);
+    const requests = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agent.id));
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ status: "skipped", reason: "heartbeat.timer.agent_busy",
+      payload: { heartbeatSkip: { runId: liveRun.id, status: "running" } } });
+    expect(deps.executeRun).not.toHaveBeenCalled();
+  });
+
   it.each([
     { provider: "codex" }, { provider: "acpx", acpxAgent: "antigravity" }, { provider: "muse" },
   ])("rejects direct taskless timer wakes for $provider before a run or request can be persisted", async adapterConfig => {

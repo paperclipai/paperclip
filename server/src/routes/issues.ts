@@ -1558,6 +1558,7 @@ const ISSUE_WAKE_DIAGNOSTIC_KNOWN_REASONS = new Set([
   "execution_reconciliation_required",
   "heartbeat.disabled",
   "heartbeat.timer.no_actionable_work",
+  "heartbeat.timer.agent_busy",
   "heartbeat.wakeOnDemand.disabled",
 ]);
 

@@ -510,6 +510,17 @@ describe.skipIf(!postgres.supported)("heartbeat scheduling database boundary", (
     expect(f.deps.enqueueWakeup).not.toHaveBeenCalled();
   });
 
+  it.each(["running", "queued", "scheduled_retry"] as const)("skips a due timer while the agent already has a %s run", async status => {
+    const f = await fixture("process");
+    enableTimer(f.deps);
+    await db.update(issues).set({ monitorNextCheckAt: null }).where(eq(issues.id, f.issue.id));
+    await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id, status,
+      invocationSource: "assignment" });
+    expect(await f.scheduler.tickTimers(now)).toEqual({ checked: 1, enqueued: 0, skipped: 1 });
+    expect(f.deps.claimDueTimerHeartbeat).not.toHaveBeenCalled();
+    expect(f.deps.enqueueWakeup).not.toHaveBeenCalled();
+  });
+
   it("enforces worktree cutoffs and agent invokability before timer claims", async () => {
     const f = await fixture("process");
     enableTimer(f.deps);

@@ -105,6 +105,7 @@ import {
 import { settleUnstartedNativeSessionResume } from "../native-runtime/native-failed-run-owner-release.js";
 import { runningProcesses } from "../../adapters/index.js";
 import { parseObject } from "../../adapters/utils.js";
+import { agentRunLimitReached } from "./run-slot-admission.js";
 import {
   isNativeRunnerOwnershipHeld,
   NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE,
@@ -1465,9 +1466,15 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           failureReason: interrupted.error ?? undefined,
         });
 
-        const retry = await enqueueProcessLossRetry(interrupted, agent, now);
+        const capacityBlocked = await agentRunLimitReached(db, {
+          companyId: interrupted.companyId,
+          agentId: interrupted.agentId,
+          excludeRunIds: [interrupted.id],
+        });
+        const retry = capacityBlocked ? null : await enqueueProcessLossRetry(interrupted, agent, now);
         if (!retry) {
-          await releaseIssueExecutionAndPromote(interrupted);
+          await releaseIssueExecutionAndPromote(interrupted,
+            capacityBlocked ? { suppressImmediateRecovery: true } : undefined);
         } else {
           retryRunIds.push(retry.id);
         }
@@ -3022,14 +3029,22 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       });
 
       let retriedRun: typeof heartbeatRuns.$inferSelect | null = null;
+      let capacityBlocked = false;
       const retryAgent = await getAgent(run.agentId);
       if (shouldRetry) {
         if (retryAgent) {
-          retriedRun = await enqueueProcessLossRetry(
-            finalizedRun,
-            retryAgent,
-            now,
-          );
+          capacityBlocked = await agentRunLimitReached(db, {
+            companyId: finalizedRun.companyId,
+            agentId: finalizedRun.agentId,
+            excludeRunIds: [finalizedRun.id],
+          });
+          if (!capacityBlocked) {
+            retriedRun = await enqueueProcessLossRetry(
+              finalizedRun,
+              retryAgent,
+              now,
+            );
+          }
         }
       } else if (retryAgent) {
         const scheduled =
@@ -3041,7 +3056,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       }
 
       if (!retriedRun) {
-        await releaseIssueExecutionAndPromote(finalizedRun);
+        await releaseIssueExecutionAndPromote(finalizedRun,
+          capacityBlocked ? { suppressImmediateRecovery: true } : undefined);
       }
 
       await appendRunEvent(finalizedRun, {

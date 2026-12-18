@@ -197,7 +197,7 @@ import { readContinuationAttempt } from "../recovery/index.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, allowsDependencyBlockedWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
-import { AgentRunSlotsFull, assertAgentRunSlotFree } from "./run-slot-admission.js";
+import { AgentRunSlotsFull, assertAgentRunSlotFree, findLiveAgentRun } from "./run-slot-admission.js";
 import {
   evaluateAgentInvokability,
   shouldCancelRunsForNonInvokableAgent,
@@ -3773,6 +3773,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (source === "timer" && !policy.enabled) {
       await writeSkippedRequest("heartbeat.disabled", {}, { enabled: false });
       return null;
+    }
+    if (source === "timer") {
+      const liveRun = await findLiveAgentRun(db, { companyId: agent.companyId, agentId });
+      if (liveRun) {
+        await writeSkippedHeartbeatRequest("heartbeat.timer.agent_busy", {
+          reason: "A run is already running or queued for this agent.",
+          runId: liveRun.id,
+          status: liveRun.status,
+        });
+        await markTimerHeartbeatChecked(agentId, source);
+        return null;
+      }
     }
     if (source !== "timer" && !policy.wakeOnDemand) {
       await writeSkippedRequest("heartbeat.wakeOnDemand.disabled", {}, { wakeOnDemand: false });

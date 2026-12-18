@@ -59,6 +59,7 @@ import { logger } from "../../middleware/logger.js";
 import { failRunnerGoalAction } from "../runner-goals.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
 import { supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
+import { findLiveAgentRun } from "./run-slot-admission.js";
 import type { Db } from "@paperclipai/db";
 import type { issueService } from "../issues.js";
 import type { createHeartbeatQueue } from "./queue.js";
@@ -1416,6 +1417,7 @@ export function createHeartbeatScheduling(
       const deadline = await nextTimerHeartbeatAt(agent, now);
       if (deadline === null || deadline > now.getTime()) continue;
       if (!canContinue()) break;
+      if (await findLiveAgentRun(db, { companyId: agent.companyId, agentId: agent.id })) { skipped++; continue; }
       const timerClaim = await claimDueTimerHeartbeat(agent, now, intervalSec);
       if (!timerClaim) continue;
       const run = await enqueueWakeup(agent.id, {
