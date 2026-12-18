@@ -19,6 +19,7 @@ import { budgetsApi } from "../api/budgets";
 import { heartbeatsApi } from "../api/heartbeats";
 import { runCancellationLabel } from "../lib/run-cancellation-label";
 import { stopFailedNativeRun } from "../lib/native-run-stop";
+import { agentRuntimeStateQueryOptions } from "../lib/agent-runtime-state-query";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { ApiError } from "../api/client";
 import { ChartCard, RunActivityChart, PriorityChart, IssueStatusChart, SuccessRateChart } from "../components/ActivityCharts";
@@ -407,11 +408,9 @@ export function AgentDetail() {
           ? "disable"
           : null;
 
-  const { data: runtimeState } = useQuery({
-    queryKey: queryKeys.agents.runtimeState(resolvedAgentId ?? routeAgentRef),
-    queryFn: () => agentsApi.runtimeState(resolvedAgentId!, resolvedCompanyId ?? undefined),
-    enabled: Boolean(resolvedAgentId) && needsDashboardData,
-  });
+  const { data: runtimeState } = useQuery(agentRuntimeStateQueryOptions({
+    agentId: resolvedAgentId, fallbackAgentRef: routeAgentRef, companyId: resolvedCompanyId, enabled: needsDashboardData,
+  }));
 
   const { data: heartbeats } = useQuery({
     queryKey: queryKeys.heartbeats(resolvedCompanyId!, agent?.id ?? undefined),

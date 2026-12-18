@@ -40,7 +40,7 @@ import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQ
 import {
   createChatBootstrapConcurrencyLimiter,
   readIssueChatBootstrapItems,
-  readRecentCommentWindowsForIssues,
+  readRecentCommentWindowsWithSidecarsForIssues,
 } from "../services/issue-chat-bootstrap.js";
 import { registerIssueDocumentBatchRoute } from "./issue-document-batch.js";
 import { pullRequestWorkProductsQueryError, pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
@@ -9087,58 +9087,23 @@ export function issueRoutes(
     const interactionsSvc = issueThreadInteractionService(db);
 
     const readBatchedCommentsAndFacts = async () => {
-      const commentWindowsByIssue = await readRecentCommentWindowsForIssues(db, companyId, readableIssues);
-
-      const swarmCandidateIssueIds: string[] = [];
-      const swarmCandidateActorIds = new Set<string>();
-      let minSwarmCandidateMs: number | null = null;
-      const redactionIssueIds: string[] = [];
-      const commentIdsByIssue = new Map<string, string[]>();
-      const minCreatedAtByIssue = new Map<string, Date>();
-      const inputFactsFloorSlackMs = 60_000;
-
-      for (const issue of readableIssues) {
-        const window = commentWindowsByIssue.get(issue.id)!;
-        if (window.comments.length > 0) {
-          redactionIssueIds.push(issue.id);
-          let minIssueCommentMs: number | null = null;
-          let issueHasSwarmCandidate = false;
-          for (const comment of window.comments) {
-            const commentMs = comment.createdAt instanceof Date
-              ? comment.createdAt.getTime()
-              : Date.parse(String(comment.createdAt));
-            if (Number.isFinite(commentMs)) {
-              minIssueCommentMs = minIssueCommentMs === null ? commentMs : Math.min(minIssueCommentMs, commentMs);
-            }
-            if (comment.authorUserId && !comment.authorAgentId) {
-              issueHasSwarmCandidate = true;
-              swarmCandidateActorIds.add(comment.authorUserId);
-              if (Number.isFinite(commentMs)) {
-                minSwarmCandidateMs = minSwarmCandidateMs === null ? commentMs : Math.min(minSwarmCandidateMs, commentMs);
-              }
-            }
-          }
-          if (issueHasSwarmCandidate) {
-            swarmCandidateIssueIds.push(issue.id);
-          }
-          if (minIssueCommentMs !== null) {
-            minCreatedAtByIssue.set(issue.id, new Date(minIssueCommentMs - inputFactsFloorSlackMs));
-          }
-        }
-        commentIdsByIssue.set(
-          issue.id,
-          window.comments.map((comment) => comment.id).sort(),
-        );
-      }
-
-      const [swarmMarkersByIssue, redactForIssueInBatch, inputFactsByIssue] = await Promise.all([
-        loadAntigravitySwarmCommentMarkersForIssues(db, companyId, swarmCandidateIssueIds, {
-          actorIds: [...swarmCandidateActorIds],
-          minCreatedAt: minSwarmCandidateMs !== null ? new Date(minSwarmCandidateMs - inputFactsFloorSlackMs) : null,
-        }),
-        runRedactions.prepareRedactorForIssues(companyId, redactionIssueIds),
-        activitySvc.inputFactsForIssues(companyId, commentIdsByIssue, { minCreatedAtByIssue }),
-      ]);
+      const {
+        commentWindowsByIssue,
+        swarmMarkers: swarmMarkersByIssue,
+        redactor: redactForIssueInBatch,
+        inputFacts: inputFactsByIssue,
+      } = await readRecentCommentWindowsWithSidecarsForIssues(db, companyId, readableIssues, {
+        loadSwarmMarkers: (inputs) =>
+          loadAntigravitySwarmCommentMarkersForIssues(db, companyId, inputs.swarmCandidateIssueIds, {
+            actorIds: inputs.swarmCandidateActorIds,
+            minCreatedAt: inputs.minSwarmCandidateCreatedAt,
+          }),
+        prepareRedactor: (inputs) => runRedactions.prepareRedactorForIssues(companyId, inputs.redactionIssueIds),
+        loadInputFacts: (inputs) =>
+          activitySvc.inputFactsForIssues(companyId, inputs.commentIdsByIssue, {
+            minCreatedAtByIssue: inputs.minCreatedAtByIssue,
+          }),
+      });
 
       const emptyMarkers: ReadonlySet<string> = new Set<string>();
       const recentCommentsByIssue = new Map<string, Awaited<ReturnType<typeof readRecentComments>>>();
