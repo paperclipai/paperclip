@@ -201,4 +201,45 @@ describeEmbeddedPostgres("assigned tool gateway hot path", () => {
       expect(listed.map((tool) => tool.name).sort()).toEqual(expected([...names]));
     }
   });
+
+  it("does not reread the context an assigned call or search already verified", async () => {
+    stubRemoteMcp();
+    const { fixture } = await readFixture(6, 1);
+    const auth = { gatewayPublicId: fixture.namedGateway.gatewayPublicId, bearerToken: fixture.token.token };
+    const recorder = recordingDb(db);
+    const gateway = createToolGatewayService(recorder.db);
+    const listed = await gateway.listToolsForNamedGateway(auth);
+    const target = listed.find((tool) => tool.catalogEntryId === fixture.entries[4]!.id)!;
+    const call = () => gateway.executeTool({ ...auth, sessionToken: auth.bearerToken, tool: target.name, parameters: { query: "x" } });
+    await call();
+    const count = (pattern: RegExp) => recorder.statements.filter((statement) => pattern.test(statement)).length;
+    const policyAgentRead = /^select "id" from "agents" where \("agents"\."id" = \$1 and "agents"\."company_id" = \$2\)/;
+    const policyIssueRead = /^select "company_id", "project_id" from "issues"/;
+    const activityCompanyRead = /^select "default_responsible_user_id" from "companies"/;
+    const identityRead = /^select "active_identity_context_id" from "heartbeat_runs"/;
+
+    recorder.statements.length = 0;
+    await call();
+    // The policy decision's context is reused by the invocation record and its
+    // audit, instead of three separate agent/run/issue/project reads.
+    expect(count(policyAgentRead)).toBe(1);
+    // Session authentication and the decision each verify the issue once.
+    expect(count(policyIssueRead)).toBe(2);
+    // Two activity rows of one operation resolve their responsible user once.
+    expect(count(activityCompanyRead)).toBe(1);
+    // Unconfigured prompt-injection prevention never needs the run's identity again.
+    expect(count(identityRead)).toBe(1);
+    expect(recorder.statements.length).toBeLessThanOrEqual(50);
+
+    recorder.statements.length = 0;
+    const candidates = listed.filter((tool) => tool.connectionId).slice(0, 3);
+    await gateway.listToolsForNamedGateway({
+      ...auth, candidateToolNames: candidates.map((tool) => tool.name), candidateConnectionIds: [fixture.connection.id],
+    });
+    // The listing's policy reuses the run, issue and project rows that
+    // authentication verified, and the agent row the listing checked.
+    expect(count(policyAgentRead)).toBe(0);
+    expect(count(policyIssueRead)).toBe(1);
+    expect(recorder.statements.length).toBeLessThanOrEqual(31);
+  });
 });

@@ -52,6 +52,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { recordingDb } from "./helpers/tool-gateway-listing-fixture.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -197,6 +198,21 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     }
     return false;
   }
+
+  it("authorizes a broad search's actor once instead of once per matched service", async () => {
+    const recorder = recordingDb(db);
+    const result = await connectionIntentService(recorder.db).search(claims, "google");
+    expect(result.results.length).toBeGreaterThan(10);
+    // Every returned catalog result still describes its management capability.
+    for (const item of result.results.filter((entry) => entry.source === "catalog")) {
+      for (const method of item.methods) expect(method).toHaveProperty("management.allowed");
+    }
+    const count = (pattern: RegExp) => recorder.statements.filter((statement) => pattern.test(statement)).length;
+    // Capturing the run identity locks the task row; one capture serves every probe.
+    expect(count(/from "issues" where .* for no key update/s)).toBe(1);
+    // Before probes shared their actor reads, this search issued 293 statements.
+    expect(recorder.statements.length).toBeLessThan(120);
+  });
 
   it("searches first-party definitions without leaking run identity", async () => {
     const result = await connectionIntentService(db).search(claims, "notion");
