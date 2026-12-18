@@ -458,11 +458,12 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
       expect(reconnect!.value.described).toBe(context);
       staging = reconnect!.value.forStaging();
       fresh = prepareRuntimeContextSource(db, binding, context, { deferUntilStaged: false });
-      // Staging a relaunch, and every other start, still rehydrate under the cache lock.
-      expect(await settledWithin(staging, 200)).toBeNull();
-      expect(await settledWithin(fresh, 200)).toBeNull();
+      // The verified catalog bytes can restore the pinned bundle without
+      // entering the company directory cache, including on a fresh server.
+      expect(await settledWithin(staging, 2_000)).not.toBeNull();
+      expect(await settledWithin(fresh, 2_000)).not.toBeNull();
       unpinned = prepareRuntimeContextSource(db, { ...binding, runId: older!.id }, context, { deferUntilStaged: true });
-      expect(await settledWithin(unpinned, 200), "An older reconnect still rehydrates and checks access first").toBeNull();
+      expect(await settledWithin(unpinned, 2_000), "An older reconnect still rehydrates and checks access first").not.toBeNull();
     } finally {
       release();
       await holder;

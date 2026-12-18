@@ -16,10 +16,20 @@ metadata and audit. A competing head returns `409`; it never overwrites another
 writer's files. Acknowledged saves survive cache loss. Studio submits the version it
 read and preserves unsaved text on a conflict.
 
-The server selects authorized versions in a batch. A pin follows its skill ID
-across renames. The native runtime builds the v1 asset digest from file paths,
-sizes, hashes and modes, including generated repository wrappers. It opens the
-package for file delivery only when the bundle needs publication or repair.
+The server selects authorized versions in a batch. For a Runner using its
+environment's installed company-wide skills, one statement reads the driver,
+company setting, bindings, current versions and package receipts. Project
+restrictions, missing installs and explicit assignments can require further
+queries. A pin follows its skill ID across renames.
+
+The native runtime builds the v1 asset digest from file paths, sizes, hashes
+and modes, including generated repository wrappers. The catalog Markdown can
+supply a complete package when its path, mode and bytes reproduce the saved
+content hash. On a cold read of a small whole package, the server can retrieve
+its archive and manifest concurrently, check both receipts and extract into
+the private runtime staging directory. This skips the intermediate package
+directory. Larger archives, remapped files and repository projections still
+use the package reader. The publisher verifies the final tree in all cases.
 Older inline versions use their saved file inventory. Linked local folders
 still require a change check before selecting the latest version.
 

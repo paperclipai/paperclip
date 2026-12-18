@@ -204,10 +204,11 @@ to unique managed `.trash-<UUID>` names. Deletion runs outside the preparation
 lock and resumes after a crash. Saved version and repository snapshot rows are
 retained, and normal runtime use restores missing caches without upstream access.
 
-Paperclip Runner preparation skips this lock when the effective selection has no
-skills or a saved selection is explicitly empty. It still records the empty
-version snapshot. Explicit skill references, selected versions, and the legacy
-operational skill keep their existing authorization and cache-lock requirements.
+Paperclip Runner records empty selections and resolves authorized versions
+without the company directory lock. Direct publication and reuse of native
+assets use per-digest protection. A shared package directory still needs the
+company lock when a projection reads from it. Directory adapters keep their
+lease while consuming the selected files.
 
 The sweep also handles orphan version directories after explicit skill deletion,
 preserving captured run pins until they settle. Only recognized staging/trash

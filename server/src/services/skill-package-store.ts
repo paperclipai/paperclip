@@ -24,7 +24,7 @@ export function skillPackageStorageEnabled() {
   return process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED !== "false";
 }
 
-const descriptorColumns = { id: snapshots.id, companyId: snapshots.companyId, contentHash: snapshots.contentHash,
+export const descriptorColumns = { id: snapshots.id, companyId: snapshots.companyId, contentHash: snapshots.contentHash,
   storage: snapshots.storage, upload: snapshots.upload, createdAt: snapshots.createdAt,
   restorable: sql<boolean>`${snapshots.restore} is not null`, restoreRetryAt: snapshots.restoreRetryAt };
 type Descriptor = Pick<typeof snapshots.$inferSelect, "id" | "companyId" | "contentHash" | "storage" | "upload" | "createdAt" | "restoreRetryAt"> & { restorable: boolean };
@@ -437,13 +437,21 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       eq(companySkillVersions.companyId, companyId), eq(companySkillVersions.companySkillId, skillId), eq(companySkillVersions.id, id)));
     return row ?? null;
   }
+  function remember(version: StoredSkillVersion, receipt: Descriptor | null) {
+    const context = readScope.getStore();
+    if (context?.db !== db) return;
+    context.versions.set(`${version.companyId}:${version.id}`, version);
+    if (receipt && (receipt.storage || receipt.restorable || !receipt.upload || receipt.upload.legacy)) {
+      context.descriptors.set(`${receipt.companyId}:${receipt.id}`, Promise.resolve(receipt));
+    }
+  }
   async function prefetch(companyId: string, versionIds: string[]) {
     const context = readScope.getStore();
     if (!versionIds.length) return [];
     const rows = await db.select(skillVersionMetadataColumns).from(companySkillVersions).where(and(
       eq(companySkillVersions.companyId, companyId), inArray(companySkillVersions.id, [...new Set(versionIds)])));
     if (context?.db !== db) return rows;
-    for (const row of rows) context.versions.set(`${companyId}:${row.id}`, row);
+    for (const row of rows) remember(row, null);
     const ids = [...new Set(rows.flatMap(row => [row.repositorySnapshotId, row.packageSnapshotId]).filter((id): id is string => Boolean(id)))];
     if (!ids.length) return rows;
     const packages = await db.select(descriptorColumns).from(snapshots).where(and(eq(snapshots.companyId, companyId), inArray(snapshots.id, ids)));
@@ -493,6 +501,12 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     // receipt instead of reporting a missing historical version.
     if (legacy.storage) { row.storage = legacy.storage; row.upload = legacy.upload; }
     return legacy.files;
+  }
+  function verifiedManifest(row: Descriptor, bytes: Buffer) {
+    const manifest = validateSkillPackageManifest(JSON.parse(bytes.toString("utf8")));
+    if (row.storage && (manifest.contentHash !== row.contentHash || manifest.files.length !== row.storage.fileCount
+      || manifest.totalBytes !== row.storage.totalBytes)) throw new Error("Skill package receipt does not match its manifest");
+    return manifest;
   }
   async function manifestFor(row: Descriptor, cancellation?: AbortSignal): Promise<SkillPackageManifest> {
     cancellation?.throwIfAborted();
@@ -548,9 +562,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       }
       signal.throwIfAborted();
       if (bytes.length > MAX_SKILL_MANIFEST_BYTES) throw new Error("Skill manifest exceeds its byte bound");
-      const manifest = validateSkillPackageManifest(JSON.parse(bytes.toString("utf8")));
-      if (row.storage && (manifest.contentHash !== row.contentHash || manifest.files.length !== row.storage.fileCount
-        || manifest.totalBytes !== row.storage.totalBytes)) throw new Error("Skill package receipt does not match its manifest");
+      const manifest = verifiedManifest(row, bytes);
       await ensureSkillCacheDirectory(paths.parent, true);
       const temp = `${paths.manifest}.${randomUUID()}`;
       try { await fs.writeFile(temp, bytes, { flag: "wx", mode: 0o600, signal }); signal.throwIfAborted(); await fs.rename(temp, paths.manifest); }
@@ -598,6 +610,39 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       }
     }
     if (!await verifySkillPackageDirectory(staging, manifest.files)) throw new Error("Restored skill package does not match its manifest");
+  }
+  // A small, complete package can go from storage straight to the runtime
+  // publisher. Read both objects concurrently, retaining only the
+  // manifest after publication. Never use this path for partial projections.
+  async function publication(version: StoredSkillVersion, row: Descriptor) {
+    const receipt = row.storage;
+    const paths = skillPackagePaths(row.companyId, row.id);
+    const key = `${paths.manifest}:${receipt?.manifestSha256 ?? row.contentHash}`;
+    const map = version.packageFileMap;
+    if (!receipt || receipt.totalBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES
+      || receipt.archiveBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES
+      || receipt.manifestBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES
+      || (map && (map.length !== receipt.fileCount || map.some(file => file.path !== file.sourcePath)))
+      || manifests.has(key)) return null;
+    // Keep installed packages usable offline. The normal reader checks the
+    // local manifest and supports recovery if the durable copy is unavailable.
+    if (await fs.lstat(paths.manifest).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    })) return null;
+    if (receipt.provider !== storage().provider) return null;
+    return sharedFlight(db, `publication:${key}`, undefined, async signal => {
+      const read = (object: string, length: number, hash: string) =>
+        withPackageIo(io => readBoundedObject(storage(), row.companyId, object, length, hash, io), signal, storageIo, PACKAGE_IO_DEADLINE_MS);
+      const [index, body] = await Promise.allSettled([
+        read(receipt.manifestKey, receipt.manifestBytes, receipt.manifestSha256),
+        read(receipt.archiveKey, receipt.archiveBytes, receipt.archiveSha256),
+      ]);
+      if (index.status === "rejected" || body.status === "rejected") return null;
+      const manifest = verifiedManifest(row, index.value);
+      rememberManifest(key, manifest, index.value.length);
+      return { manifest, archive: body.value };
+    });
   }
   function scheduleCacheTrim(companyId: string, directory: string) {
     let pending = pendingCacheTrims.get(cacheOwner);
@@ -1274,7 +1319,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     if (row?.packageSnapshotId) return versionInventory(row);
     return row?.files ?? [];
   }
-  return { descriptor, prepare, bindRestore, files, version, prefetch, versionFiles, versionInventory, readVersionFile, withPackage, withIsolatedPackage, verifyDurable,
+  return { descriptor, remember, publication, prepare, bindRestore, files, version, prefetch, versionFiles, versionInventory, readVersionFile, withPackage, withIsolatedPackage, verifyDurable,
     recoveryRecipe: async (companyId: string, id: string) => restoreRecipe(await descriptor(companyId, id)),
     manifest: async (companyId: string, id: string, cancellation?: AbortSignal) => manifestFor(await descriptor(companyId, id), cancellation) };
 }

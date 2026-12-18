@@ -278,12 +278,16 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection): P
     // The caller supplied the exact authoritative bytes for this digest. A missing
     // or damaged disposable copy can be rebuilt under the publication/GC lock.
     if (rootExists) await removeRuntimeAssetTree(rootPath);
-    await fs.rm(manifestPath, { force: true });
     let bundleSnapshot: TreeSnapshot | null = null;
     await measureRunPhase("runtime_context.asset_materialize", async () => {
       const stagingRoot = path.join(assetsRoot, ".staging", randomUUID());
-      await fs.mkdir(stagingRoot, { recursive: true, mode: 0o700 });
       try {
+        const setup = await Promise.allSettled([
+          fs.mkdir(stagingRoot, { recursive: true, mode: 0o700 }),
+          fs.mkdir(path.dirname(manifestPath), { recursive: true, mode: 0o700 }),
+          fs.rm(manifestPath, { force: true }),
+        ]);
+        for (const step of setup) if (step.status === "rejected") throw step.reason;
         if (Array.isArray(files)) {
           const parentDirs = new Set<string>();
           for (const file of files) {
@@ -301,7 +305,6 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection): P
         } else {
           await files.populate(stagingRoot);
         }
-        await fs.mkdir(path.dirname(rootPath), { recursive: true, mode: 0o700 });
         let publishedRoot = false;
         await fs.rename(stagingRoot, rootPath).then(() => {
           publishedRoot = true;
@@ -318,13 +321,20 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection): P
         // directory can fail with EACCES on macOS even when both parents are owned
         // and writable. Files are already immutable; directories become immutable
         // immediately after this process wins publication.
-        if (publishedRoot) await makeDirectoriesReadOnly(rootPath);
-        await fs.mkdir(path.dirname(manifestPath), { recursive: true, mode: 0o700 });
-        await fs.writeFile(manifestPath, manifestText, { flag: "wx", mode: 0o400 }).catch(async (error: NodeJS.ErrnoException) => {
-          if (error.code !== "EEXIST") throw error;
-          if (sha256(await measureRunPhase("runtime_context.asset_cache", () => fs.readFile(manifestPath, "utf8"))) !== manifestDigest) throw new Error(`runtime context manifest race mismatch: ${assetDigest}`);
-        });
-        bundleSnapshot = await measureRunPhase("runtime_context.asset_verify", () => verifyMaterializedAsset(rootPath, expectedManifest), { fileCount: manifestFiles.length, bytes: totalBytes });
+        const [tree, index] = await Promise.allSettled([
+          (async () => {
+            if (publishedRoot) await makeDirectoriesReadOnly(rootPath);
+            return measureRunPhase("runtime_context.asset_verify", () => verifyMaterializedAsset(rootPath, expectedManifest),
+              { fileCount: manifestFiles.length, bytes: totalBytes });
+          })(),
+          fs.writeFile(manifestPath, manifestText, { flag: "wx", mode: 0o400 }),
+        ]);
+        if (tree.status === "rejected") throw tree.reason;
+        if (index.status === "rejected" && (index.reason as NodeJS.ErrnoException).code !== "EEXIST") throw index.reason;
+        if (index.status === "rejected" && !await verifyAndCaptureManifestSignature(manifestPath, manifestDigest)) {
+          throw new Error(`runtime context manifest race mismatch: ${assetDigest}`);
+        }
+        bundleSnapshot = tree.value;
       } catch (error) {
         await fs.rm(stagingRoot, { recursive: true, force: true }).catch(() => undefined);
         throw error;
@@ -355,13 +365,13 @@ export async function materializeAsset(files: AssetFile[]): Promise<NativeRuntim
   return (await materializeAssetInternal(files)).bundle;
 }
 
-async function materializeSkillVersion(db: Db, version: StoredSkillVersion) {
-  const projection = await skillPackageRuntime(db).prepare(version);
+async function materializeSkillVersion(db: Db, version: StoredSkillVersion, markdown?: string) {
+  const projection = await skillPackageRuntime(db).prepare(version, markdown);
   return (await materializeAssetInternal(projection)).bundle;
 }
 
-export async function publishSkillVersion(db: Db, version: StoredSkillVersion): Promise<{ source: string }> {
-  return preparedSkillSource(await materializeSkillVersion(db, version));
+export async function publishSkillVersion(db: Db, version: StoredSkillVersion, markdown?: string): Promise<{ source: string }> {
+  return preparedSkillSource(await materializeSkillVersion(db, version, markdown));
 }
 
 async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFiles = false) {
@@ -479,12 +489,14 @@ export async function rehydratePinnedSkillAssets(
     const rows = await skillPackageStore(db).prefetch(binding.companyId, ids);
     const versions = new Map(rows.map(row => [row.id, row]));
     if (ids.some(id => !versions.has(id))) throw new Error("Pinned skill version is unavailable for recovery");
+    const markdown = new Map<string, string>();
     if (rows.length) {
       const owners = [...new Set(rows.map(row => row.companySkillId))];
-      const visible = await db.select({ id: companySkills.id }).from(companySkills).where(and(
+      const visible = await db.select({ id: companySkills.id, markdown: companySkills.markdown }).from(companySkills).where(and(
         eq(companySkills.companyId, binding.companyId), inArray(companySkills.id, owners),
         await skillAccessService(db, actor).condition(binding.companyId)));
       if (visible.length !== owners.length) throw new Error("Pinned skill is unavailable for recovery");
+      for (const skill of visible) markdown.set(skill.id, skill.markdown);
     }
     const skills = await Promise.all(context.skills.map(async skill => {
       if (!skill.versionId) {
@@ -496,7 +508,8 @@ export async function rehydratePinnedSkillAssets(
         || (pins as Record<string, unknown>)[skill.key] !== skill.versionId)) {
         throw new Error("Skill recovery differs from the admitted version selection");
       }
-      const bundle = await materializeSkillVersion(db, versions.get(skill.versionId)!);
+      const version = versions.get(skill.versionId)!;
+      const bundle = await materializeSkillVersion(db, version, markdown.get(version.companySkillId));
       if (bundle.digest !== skill.bundle.digest || bundle.manifestDigest !== skill.bundle.manifestDigest
         || bundle.fileCount !== skill.bundle.fileCount || bundle.totalBytes !== skill.bundle.totalBytes) {
         throw new Error("Recovered skill projection does not match its admitted digest");

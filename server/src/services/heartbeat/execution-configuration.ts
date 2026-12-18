@@ -546,9 +546,9 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   const reuseAdmittedSkills = input.task.adoptingLiveRunner === true && hasStoredVersions
     && persistedNativeExecutionInput != null && "runtimeContext" in persistedNativeExecutionInput;
   const prepareSkills = async () => {
-    const { config: effectiveResolvedConfig, skillKeys: environmentSkills, shadowedSkills } = hasStoredVersions
+    const { config: effectiveResolvedConfig, skillKeys: environmentSkills, shadowedSkills, environmentRows } = hasStoredVersions
       ? { config: baseSkillConfig, skillKeys: [] as string[], shadowedSkills: savedShadowedSkills }
-      : await environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, baseSkillConfig);
+      : await environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, baseSkillConfig, true, agent.adapterType === "paperclip_runner");
     resolvedShadowedSkills = shadowedSkills ?? [];
     skillDeliveryConfig = effectiveResolvedConfig;
     const runtimeSkillPreference = readPaperclipSkillSyncPreference(effectiveResolvedConfig);
@@ -561,6 +561,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         });
       if (!hasStoredVersions && pinnedSkillTest) versionSelections.set(pinnedSkillTest.key, pinnedSkillTest.versionId);
       return await withSkillActor(skillActor, () => companySkills.withRuntimeSkillEntries(agent.companyId, {
+        environmentRows,
         publishVersion: agent.adapterType === "paperclip_runner" ? publishSkillVersion : undefined,
         versionSelections, ...(reuseAdmittedSkills ? { admittedVersionsOnly: true } : { snapshotLatest: true }),
         ...(hasStoredVersions
@@ -652,7 +653,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
           return { kind: "cloud_trial" as const, runtime };
         })
       : Promise.resolve(null);
-  const mcpAppContextPreparation = typeof context.issueId === "string"
+  const prepareMcpAppContext = () => typeof context.issueId === "string"
     ? time("configuration_mcp_app_context", () => mcpAppViewsService(db).runContextForIssue(agent.companyId, context.issueId as string))
       .then(renderMcpAppRunContext)
       .catch((error) => {
@@ -667,15 +668,17 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       db,
       { companyId: agent.companyId, agentId: agent.id, runId: run.id },
       () => {
+        // Start the single skill selection before concurrent discovery can
+        // occupy the pool and force it to open a new database connection.
+        const skillsPreparation = (preconfiguredHome || storedVersionsInvalid ? Promise.resolve([])
+          : time(reuseAdmittedSkills ? "configuration_skills_adopted" : "configuration_skills", prepareSkills))
+          .finally(() => { skillsPrepareEndedAtMs = Date.now(); });
         const mcpSkillsPreparation = preconfiguredHome ? Promise.resolve(null)
           : time("configuration_mcp_skills", () => resolveMcpConnectionSkillsForRun(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id }))
             .catch((error) => {
               logger.warn({ err: error, runId: run.id }, "Skills from connected apps could not be prepared; the run continues without them");
               return null;
             });
-        const skillsPreparation = (preconfiguredHome || storedVersionsInvalid ? Promise.resolve([])
-          : time(reuseAdmittedSkills ? "configuration_skills_adopted" : "configuration_skills", prepareSkills))
-          .finally(() => { skillsPrepareEndedAtMs = Date.now(); });
         const assignmentsPreparation = preconfiguredHome ? Promise.resolve([]) : time("configuration_connector_assignments", () => resolveConnectorAssignments(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: typeof context.issueId === "string" ? context.issueId : undefined }));
         const agentIdentityPreparation = supportsManagedAgentIdentity(agent.adapterType, agent.adapterConfig, run.runtimeMode === "native" ? run.driverKind : undefined)
           ? time("configuration_agent_identity", () => agentIdentityService(db).ensureAgentIdentity(agent.companyId, agent.id))
@@ -687,7 +690,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
           assignmentsPreparation.then(() => time("configuration_connection_instructions", () => resolveAssignedConnectionInstructionsForRun(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id }))),
           agentIdentityPreparation,
           mcpSkillsPreparation,
-          mcpAppContextPreparation,
+          prepareMcpAppContext(),
         ]);
       },
     ),

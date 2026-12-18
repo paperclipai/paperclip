@@ -16,7 +16,9 @@ import { pluginAgentRuntimeState } from "../services/plugin-agent-runtime-state.
 import { companySkillService } from "../services/company-skills.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { withSkillActor } from "../services/skill-access.js";
-import { buildNativeRuntimeContext } from "../services/native-runtime/runtime-context.js";
+import { getStorageService } from "../storage/index.js";
+import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
+import { buildNativeRuntimeContext, publishSkillVersion } from "../services/native-runtime/runtime-context.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describeDatabase = support.supported ? describe : describe.skip;
@@ -92,6 +94,52 @@ describeDatabase("environment managed skills", () => {
     await db.update(companySkills).set({ markdown: "Agent customization" }).where(eq(companySkills.id, skill.id));
     await environmentSkillConfig(db, companyId, environment, config);
     expect((await db.select().from(companySkills).where(eq(companySkills.id, skill.id)))[0].markdown).toBe("Agent customization");
+  });
+  it("binds installed environment versions in one query and publishes from empty storage directories", async () => {
+    vi.stubEnv("PAPERCLIP_STORAGE_LOCAL_DIR", path.join(home, "durable"));
+    const extra = { skillKey: "handbook", displayName: "Handbook", markdown: "# A handbook" };
+    const updated = { ...manifest, skills: [...manifest.skills!, extra], environmentDrivers:
+      manifest.environmentDrivers!.map(driver => ({ ...driver, skillKeys: ["computer-use", extra.skillKey] })) };
+    await db.update(plugins).set({ manifestJson: updated }).where(eq(plugins.id, pluginId));
+    await environmentSkillConfig(db, companyId, environment, {});
+    const empty = path.join(home, randomUUID());
+    vi.stubEnv("PAPERCLIP_HOME", empty);
+    const reads = vi.spyOn(getStorageService(), "getObject");
+    const selects = vi.spyOn(db, "select");
+    const prepare = async () => {
+      const selection = await environmentSkillConfig(db, companyId, environment, {}, true, true);
+      return companySkillService(db).listRuntimeSkillEntries(companyId, {
+        selectionConfig: selection.config, environmentRows: selection.environmentRows,
+        snapshotLatest: true, publishVersion: publishSkillVersion,
+      });
+    };
+    try {
+      const entries = await prepare();
+      expect(selects).toHaveBeenCalledTimes(1);
+      expect(entries).toHaveLength(2);
+      expect(entries.every(entry => entry.sourceStatus === "available" && entry.versionId)).toBe(true);
+      expect(reads).toHaveBeenCalledTimes(2);
+      const desktop = entries.find(entry => entry.key.endsWith("/computer-use"))!;
+      expect(await fs.readFile(path.join(desktop.source, "references/linux.md"), "utf8")).toBe("Use the installed cua-driver.");
+      const handbook = entries.find(entry => entry.key.endsWith("/handbook"))!;
+      const original = await fs.readFile(path.join(handbook.source, "SKILL.md"), "utf8");
+      expect(original).toContain("# A handbook");
+      expect(await prepare()).toEqual(entries);
+      expect(reads).toHaveBeenCalledTimes(2);
+      // A mutable copy with the right length must never override pinned bytes.
+      await db.update(companySkills).set({ markdown: original.replace("handbook", "handboox") })
+        .where(and(eq(companySkills.companyId, companyId), eq(companySkills.key, handbook.key)));
+      await removeRuntimeAssetTree(handbook.source);
+      const repaired = (await prepare()).find(entry => entry.key === handbook.key)!;
+      expect(await fs.readFile(path.join(repaired.source, "SKILL.md"), "utf8")).toEqual(original);
+      expect(reads).toHaveBeenCalledTimes(4);
+      await db.update(plugins).set({ status: "disabled" }).where(eq(plugins.id, pluginId));
+      await expect(prepare()).rejects.toMatchObject({ status: 422 });
+    } finally {
+      selects.mockRestore();
+      reads.mockRestore();
+      await removeRuntimeAssetTree(empty);
+    }
   });
   it("installs and refreshes environment skills through lifecycle reconciliation before any run", async () => {
     const [env] = await db.insert(environments).values({ name: randomUUID(), ...environment }).returning();

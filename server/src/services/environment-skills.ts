@@ -1,8 +1,8 @@
-import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { companySkills, pluginCompanySettings, pluginManagedResources, plugins, type Db } from "@paperclipai/db";
+import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
+import { companySkillRepositorySnapshots, companySkillVersions, companySkills, pluginCompanySettings, pluginManagedResources, plugins, type Db } from "@paperclipai/db";
 import { readPaperclipSkillSyncPreference, resolvePaperclipDesiredSkillNames, writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { unprocessable } from "../errors.js";
-import { buildSkillRuntimeName, companySkillService } from "./company-skills.js";
+import { buildSkillRuntimeName, companySkillService, currentSkillPackage, currentSkillVersion, runtimeSkillColumns, type InstalledRuntimeSkill } from "./company-skills.js";
 import { environmentService } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { pluginManagedSkillService } from "./plugin-managed-skills.js";
@@ -23,33 +23,44 @@ export function importAgentEnvironmentSkillsInBackground(db: Db, agent: { id: st
 /** Environment capabilities join the normal authorized, versioned skill selection. */
 export async function environmentSkillConfig(db: Db, companyId: string,
   environment: { driver: string; config: Record<string, unknown> | null } | null | undefined,
-  config: Record<string, unknown>, installMissing = true): Promise<{ config: Record<string, unknown>; skillKeys: string[]; shadowedSkills?: Array<{ key: string; shadowedBy: string }> }> {
+  config: Record<string, unknown>, installMissing = true, forRuntime = false): Promise<{ environmentRows?: InstalledRuntimeSkill[]; config: Record<string, unknown>; skillKeys: string[]; shadowedSkills?: Array<{ key: string; shadowedBy: string }> }> {
   if (environment?.driver !== "plugin") return { config, skillKeys: [] };
   const { pluginKey, driverKey } = environment.config ?? {};
   if (typeof pluginKey !== "string" || typeof driverKey !== "string") return { config, skillKeys: [] };
-  const [plugin] = await db.select({ id: plugins.id, status: plugins.status, manifestJson: plugins.manifestJson,
-    enabled: pluginCompanySettings.enabled }).from(plugins)
+  // Bind the driver's declared keys to their tenant-owned versions in one
+  // snapshot. Only installation needs the full plugin manifest.
+  const driverKeys = sql<string[] | null>`(select driver->'skillKeys'
+    from jsonb_array_elements(${plugins.manifestJson}->'environmentDrivers') driver
+    where driver->>'driverKey' = ${driverKey} limit 1)`;
+  const rows = await db.select({
+    id: plugins.id, status: plugins.status, enabled: pluginCompanySettings.enabled,
+    managed: sql<boolean>`(${plugins.manifestJson}->'capabilities') ? 'skills.managed'`,
+    keys: driverKeys, resourceKey: pluginManagedResources.resourceKey, ...runtimeSkillColumns,
+  }).from(plugins)
     .leftJoin(pluginCompanySettings, and(eq(pluginCompanySettings.companyId, companyId), eq(pluginCompanySettings.pluginId, plugins.id)))
-    .where(eq(plugins.pluginKey, pluginKey));
-  const keys = plugin?.manifestJson.environmentDrivers?.find(driver => driver.driverKey === driverKey)?.skillKeys ?? [];
+    .leftJoin(pluginManagedResources, and(eq(pluginManagedResources.companyId, companyId), eq(pluginManagedResources.pluginId, plugins.id),
+      eq(pluginManagedResources.resourceKind, "skill"), sql`${driverKeys} ? ${pluginManagedResources.resourceKey}`))
+    .leftJoin(companySkills, and(eq(companySkills.companyId, companyId), eq(companySkills.id, pluginManagedResources.resourceId)))
+    .leftJoin(companySkillVersions, currentSkillVersion)
+    .leftJoin(companySkillRepositorySnapshots, currentSkillPackage)
+    .where(eq(plugins.pluginKey, pluginKey))
+    .orderBy(asc(companySkills.name), asc(companySkills.key));
+  const plugin = rows[0];
+  const keys = plugin?.keys ?? [];
   if (!plugin || !keys.length) return { config, skillKeys: [] };
-  if (plugin.status !== "ready" || plugin.enabled === false || !plugin.manifestJson.capabilities.includes("skills.managed")) {
+  if (plugin.status !== "ready" || plugin.enabled === false || !plugin.managed) {
     throw unprocessable("Environment skills require an enabled plugin with skills.managed capability");
   }
-  // Existing bindings need only a bounded metadata query, not a file-by-file drift scan.
-  const installed = await db.select({ resourceKey: pluginManagedResources.resourceKey, key: companySkills.key })
-    .from(pluginManagedResources).innerJoin(companySkills, and(
-      eq(companySkills.id, pluginManagedResources.resourceId), eq(companySkills.companyId, companyId)))
-    .where(and(eq(pluginManagedResources.companyId, companyId), eq(pluginManagedResources.pluginId, plugin.id),
-      eq(pluginManagedResources.resourceKind, "skill"), inArray(pluginManagedResources.resourceKey, keys)));
-  const selected = new Map(installed.map(skill => [skill.resourceKey, skill.key]));
+  const selected = new Map(rows.flatMap(row => row.resourceKey && row.skill ? [[row.resourceKey, row.skill.key] as const] : []));
   const missing = installMissing ? keys.filter(key => !selected.has(key)) : [];
+  const [source] = missing.length ? await db.select({ manifestJson: plugins.manifestJson }).from(plugins)
+    .where(and(eq(plugins.id, plugin.id), eq(plugins.status, "ready"))) : [];
   if (missing.length) await companySkillService(db).refreshInventory(companyId);
   for (const key of missing) {
     const result = await db.transaction(async tx => {
       // Serialize first installation across concurrent agents in this company.
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`environment-skill:${companyId}:${plugin.id}:${key}`}, 0))`);
-      return pluginManagedSkillService(tx as unknown as Db, { pluginId: plugin.id, pluginKey, manifest: plugin.manifestJson }).reconcile(key, companyId, { skipInventoryRefresh: true });
+      return pluginManagedSkillService(tx as unknown as Db, { pluginId: plugin.id, pluginKey, manifest: source?.manifestJson }).reconcile(key, companyId, { skipInventoryRefresh: true });
     });
     if (!result.skill) throw unprocessable("Environment skill is unavailable");
     selected.set(key, result.skill.key);
@@ -57,7 +68,12 @@ export async function environmentSkillConfig(db: Db, companyId: string,
   const preference = readPaperclipSkillSyncPreference(config);
   const explicit = new Set(preference.desiredSkillEntries.map(entry => entry.key));
   const skillKeys = keys.flatMap(key => selected.has(key) ? [selected.get(key)!] : []);
-  if (!explicit.size) return { config: writePaperclipSkillSyncPreference(config, skillKeys), skillKeys };
+  if (!explicit.size) {
+    const environmentRows = forRuntime && !missing.length
+      ? rows.flatMap(({ skill, version, receipt }) => skill && !skill.accessSourceId ? [{ skill, version, receipt }] : [])
+      : undefined;
+    return { config: writePaperclipSkillSyncPreference(config, skillKeys), skillKeys, ...(environmentRows ? { environmentRows } : {}) };
+  }
   const candidates = await db.select({ key: companySkills.key, slug: companySkills.slug, name: companySkills.name })
     .from(companySkills).where(and(eq(companySkills.companyId, companyId),
       or(inArray(sql<string>`lower(${companySkills.key})`, [...new Set([...explicit, ...skillKeys])].map(key => key.toLowerCase())),
