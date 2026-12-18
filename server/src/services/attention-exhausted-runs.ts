@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import { agents, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { providerWorkResumedSql, runTaskIdSql, usageLimitFailureSql } from "./attention-provider-limits.js";
 
 const UUID_PATTERN = "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$";
 
@@ -167,18 +168,22 @@ export function listAttentionExhaustedRuns(
     offset 0
   ) as "run_rows"`;
 
-  const runRowUsageLimit = sql`("run_rows"."error_code" in ('provider_limit_wait', 'native_provider_usage_limit')
-    or ("run_rows"."provider_failure" ->> 'category') in ('rate_limit', 'quota_exhausted'))`;
+  const runRowUsageLimit = usageLimitFailureSql({
+    errorCode: sql`"run_rows"."error_code"`,
+    providerFailureCategory: sql`"run_rows"."provider_failure" ->> 'category'`,
+  });
 
-  const runRowTaskId = sql`case
-    when "run_rows"."issue_id" is not null then "run_rows"."issue_id"::text
-    when "run_rows"."native_issue_id" is not null then "run_rows"."native_issue_id"::text
-    else coalesce("run_rows"."raw_context_snapshot"->>'issueId', "run_rows"."raw_context_snapshot"->>'taskId')
-  end`;
+  const runRowTaskId = runTaskIdSql({
+    issueId: sql`"run_rows"."issue_id"`,
+    nativeIssueId: sql`"run_rows"."native_issue_id"`,
+    contextSnapshot: sql`"run_rows"."raw_context_snapshot"`,
+  });
 
-  const runRowProviderResumed = sql<boolean>`exists(select 1 from heartbeat_runs later where later.company_id = "run_rows"."company_id"
-    and later.created_at > "run_rows"."created_at" and later.status in ('running','succeeded')
-    and coalesce(later.issue_id::text,later.native_issue_id::text,later.context_snapshot->>'issueId',later.context_snapshot->>'taskId') = ${runRowTaskId})`;
+  const runRowProviderResumed = providerWorkResumedSql({
+    companyId: sql`"run_rows"."company_id"`,
+    createdAt: sql`"run_rows"."created_at"`,
+    taskKey: runRowTaskId,
+  });
 
   return db
     .select({

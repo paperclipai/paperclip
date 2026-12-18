@@ -1,4 +1,4 @@
-import { and, eq, inArray, or, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { agentWakeupRequests, agents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import type { AttentionItem, AttentionProviderLimit, AttentionRunHistoryEntry } from "@paperclipai/shared";
 import { alias } from "drizzle-orm/pg-core";
@@ -6,11 +6,30 @@ import { createHash } from "node:crypto";
 import { sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
 import { attentionIssueCondition } from "./issue-visibility.js";
 
-const taskId = sql<string>`case
-  when ${heartbeatRuns.issueId} is not null then ${heartbeatRuns.issueId}::text
-  when ${heartbeatRuns.nativeIssueId} is not null then ${heartbeatRuns.nativeIssueId}::text
-  else coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId')
-end`;
+export function runTaskIdSql(cols: { issueId: SQLWrapper; nativeIssueId: SQLWrapper; contextSnapshot: SQLWrapper }) {
+  return sql<string>`case
+    when ${cols.issueId} is not null then ${cols.issueId}::text
+    when ${cols.nativeIssueId} is not null then ${cols.nativeIssueId}::text
+    else coalesce(${cols.contextSnapshot}->>'issueId', ${cols.contextSnapshot}->>'taskId')
+  end`;
+}
+
+export function usageLimitFailureSql(cols: { errorCode: SQLWrapper; providerFailureCategory: SQLWrapper }) {
+  return sql`(${cols.errorCode} in ('provider_limit_wait','native_provider_usage_limit')
+    or ${cols.providerFailureCategory} in ('rate_limit','quota_exhausted'))`;
+}
+
+export function providerWorkResumedSql(cols: { companyId: SQLWrapper; createdAt: SQLWrapper; taskKey: SQLWrapper }) {
+  return sql<boolean>`exists(select 1 from heartbeat_runs later where later.company_id = ${cols.companyId}
+    and later.created_at > ${cols.createdAt} and later.status in ('running','succeeded')
+    and coalesce(later.issue_id::text,later.native_issue_id::text,later.context_snapshot->>'issueId',later.context_snapshot->>'taskId') = ${cols.taskKey})`;
+}
+
+const taskId = runTaskIdSql({
+  issueId: heartbeatRuns.issueId,
+  nativeIssueId: heartbeatRuns.nativeIssueId,
+  contextSnapshot: heartbeatRuns.contextSnapshot,
+});
 const taskIdUuid = sql<string | null>`case
   when ${heartbeatRuns.issueId} is not null then ${heartbeatRuns.issueId}
   when ${heartbeatRuns.nativeIssueId} is not null then ${heartbeatRuns.nativeIssueId}
@@ -20,12 +39,16 @@ const account = sql<string | null>`coalesce(nullif(${heartbeatRuns.contextSnapsh
   nullif(${heartbeatRuns.contextSnapshot}#>>'{aiConnection,connectionId}', ''))`;
 
 /** A reset or queued retry does not establish recovery. Keep this probe aligned with the attention resumed index. */
-export const providerWorkResumed = sql<boolean>`exists(select 1 from heartbeat_runs later where later.company_id = ${heartbeatRuns.companyId}
-  and later.created_at > ${heartbeatRuns.createdAt} and later.status in ('running','succeeded')
-  and coalesce(later.issue_id::text,later.native_issue_id::text,later.context_snapshot->>'issueId',later.context_snapshot->>'taskId') = ${taskId})`;
+export const providerWorkResumed = providerWorkResumedSql({
+  companyId: heartbeatRuns.companyId,
+  createdAt: heartbeatRuns.createdAt,
+  taskKey: taskId,
+});
 
-export const usageLimitFailure = sql`(${heartbeatRuns.errorCode} in ('provider_limit_wait','native_provider_usage_limit')
-  or ${heartbeatRuns.resultJson}#>>'{providerFailure,category}' in ('rate_limit','quota_exhausted'))`;
+export const usageLimitFailure = usageLimitFailureSql({
+  errorCode: heartbeatRuns.errorCode,
+  providerFailureCategory: sql`${heartbeatRuns.resultJson}#>>'{providerFailure,category}'`,
+});
 
 export async function scheduledProviderWaits(db: Db, companyId: string) {
   const retry = alias(heartbeatRuns, "scheduled_provider_retry");
@@ -244,9 +267,11 @@ export function attentionRunHistoryQuery(db: Db, companyId: string, readConditio
       limit 1)`,
     recordedAt: sql<string>`to_char(${topRuns.runCreatedAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
     code: topRuns.code,
-    resumed: sql<boolean>`exists(select 1 from heartbeat_runs later where later.company_id = ${topRuns.runCompanyId}
-      and later.created_at > ${topRuns.runCreatedAt} and later.status in ('running','succeeded')
-      and coalesce(later.issue_id::text,later.native_issue_id::text,later.context_snapshot->>'issueId',later.context_snapshot->>'taskId') = ${topRuns.taskKey})`,
+    resumed: providerWorkResumedSql({
+      companyId: topRuns.runCompanyId,
+      createdAt: topRuns.runCreatedAt,
+      taskKey: topRuns.taskKey,
+    }),
   })
     .from(topRuns)
     .innerJoin(agents, and(eq(agents.id, topRuns.runAgentId), eq(agents.companyId, companyId)))

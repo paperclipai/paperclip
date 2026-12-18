@@ -1,6 +1,6 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { heartbeatRuns, issueRecoveryActions, issueThreadInteractions, type Db } from "@paperclipai/db";
-import { inUuidArray } from "../database-id-filter.js";
+import { inUuidArray, textAsUuid } from "../database-id-filter.js";
 
 export const HUMAN_RECOVERY_OWNER_TYPES = ["user", "board"] as const;
 const OPEN_RECOVERY_ATTENTION_STATUSES = ["active", "escalated"] as const;
@@ -210,10 +210,7 @@ async function listKeyedFailedRunsWithNewerRun(
       cross join lateral (
         select coalesce(legacy_latest.created_at, native_latest.created_at) as created_at
         from (
-          select case
-            when probe.issue_id ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' then probe.issue_id::uuid
-            else null::uuid
-          end as issue_uuid
+          select ${textAsUuid(sql`probe.issue_id`)} as issue_uuid
         ) parsed
         left join lateral (
           select ${heartbeatRuns.createdAt} as created_at
