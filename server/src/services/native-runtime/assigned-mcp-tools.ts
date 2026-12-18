@@ -347,15 +347,14 @@ export function toolReportedError(details: {
   toolCode?: string; retryable?: boolean; paperclipRefusal?: string; message?: string; errorCategory?: string; isRetryable?: boolean;
 }): ToolGatewayHttpError {
   const redactedMessage = details.message ? redactSensitiveText(details.message).trim() : "";
-  const reason = details.paperclipRefusal?.slice(0, PAPERCLIP_REFUSAL_MAX_CHARACTERS)
-    || (redactedMessage ? redactedMessage.slice(0, PAPERCLIP_REFUSAL_MAX_CHARACTERS) : "")
-    || "The connected tool reported an error.";
+  const reason = details.paperclipRefusal || redactedMessage || "The connected tool reported an error.";
   const metadata = [
     details.errorCategory && !reason.toLowerCase().includes("error_category") ? `error_category: ${details.errorCategory}` : "",
     details.isRetryable !== undefined && !reason.toLowerCase().includes("is_retryable") ? `is_retryable: ${details.isRetryable}` : "",
   ].filter(Boolean).join(", ");
+  const suffix = metadata ? ` (${metadata})` : "";
   const code = runnerToolCode(details.toolCode);
-  const body = `${reason}${metadata ? ` (${metadata})` : ""}`;
+  const body = `${reason.slice(0, Math.max(0, PAPERCLIP_REFUSAL_MAX_CHARACTERS - suffix.length))}${suffix}`;
   const errorDetails = {
     ...(details.retryable ? { retryable: true } : {}),
     ...(details.errorCategory ? { error_category: details.errorCategory } : {}),

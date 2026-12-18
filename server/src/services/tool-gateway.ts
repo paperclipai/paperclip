@@ -551,7 +551,8 @@ export function toolResultErrorDetails(result: Record<string, unknown>): {
   const object = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const data = object(result.data);
   const structured = object(result.structuredContent ?? data.structuredContent);
-  const sources = [result, structured, data, object(result.error), object(structured.error), object(data.error)];
+  const errorSources = [object(result.error), object(structured.error), object(data.error)];
+  const sources = [result, structured, data, ...errorSources];
   const content = Array.isArray(result.content) ? result.content : Array.isArray(data.content) ? data.content : [];
   const text = [
     ...(typeof result.content === "string" ? [result.content] : []),
@@ -560,7 +561,7 @@ export function toolResultErrorDetails(result: Record<string, unknown>): {
   ].join("\n");
   const firstLine = text.trim().split("\n")[0] ?? "";
   const prefixCode = PREFIX_TOOL_CODE.exec(firstLine)?.[1];
-  const toolCode = [result.code, structured.code, data.code].map(explicitToolCode).find(Boolean)
+  const toolCode = [result.code, structured.code, data.code, ...errorSources.map((source) => source.code)].map(explicitToolCode).find(Boolean)
     ?? explicitToolCode(PLUGIN_TOOL_CODE.exec(text)?.[1])
     ?? [...text.matchAll(JSON_TOOL_CODE)].map((match) => explicitToolCode(match[1])).find(Boolean)
     ?? (prefixCode && /[_.-]/.test(prefixCode) ? explicitToolCode(prefixCode) : undefined);
