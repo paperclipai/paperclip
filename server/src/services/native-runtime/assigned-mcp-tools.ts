@@ -118,6 +118,7 @@ const TOOL_CONNECTION_HEALTH_ONLY_COLUMNS = new Set([
   "healthMessage",
   "healthCheckedAt",
   "lastHealthAt",
+  "lastCatalogRefreshAt",
   "lastError",
   "lastUsedAt",
   "updatedAt",
