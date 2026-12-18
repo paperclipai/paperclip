@@ -86,6 +86,22 @@ describe("plugin RPC error classification and retryability", () => {
     expect(disposition.failureCode).toBe("plugin_task_operation_failed");
     expect(disposition.nextAttemptAt).toBeNull();
   });
+
+  it("does not classify workspace binding_mismatch as permanent plugin_task_operation_failed so fresh workspace recovery still runs", () => {
+    const error = Object.assign(
+      new Error("Saved workspace storage no longer matches this workspace; retrying the same workspace will not help"),
+      {
+        pluginTaskError: {
+          operation: "prepare",
+          rpcErrorCode: "worker_error",
+          workspaceFailureReason: "binding_mismatch",
+          retryable: true,
+        },
+      },
+    );
+
+    expect(nativeSessionFailureSourceCode(error)).not.toBe("plugin_task_operation_failed");
+  });
 });
 
 suite("plugin RPC recovery exponential backoff and bounded cap", () => {

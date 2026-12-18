@@ -81,7 +81,6 @@ const NON_RETRYABLE_WORKSPACE_FAILURE_REASONS: ReadonlySet<PluginWorkspaceOperat
   "configuration_unavailable",
   "credential_unavailable",
   "storage_grant_unavailable",
-  "binding_mismatch",
   "runtime_connection_invalid",
 ]);
 

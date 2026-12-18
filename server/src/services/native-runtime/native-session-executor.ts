@@ -10810,7 +10810,7 @@ function classifyNativeSessionFailure(
   const permanentWorkspaceCode = findPermanentWorkspaceProviderFailureCode(error);
   if (permanentWorkspaceCode) return permanentWorkspaceCode;
   const pluginTaskError = readPluginTaskError(error);
-  if (pluginTaskError) {
+  if (pluginTaskError && !pluginTaskError.workspaceFailureReason) {
     if (isNonRetryablePluginTaskError(pluginTaskError)) return PLUGIN_TASK_OPERATION_FAILED_CODE;
     if (pluginTaskError.rpcErrorCode) return PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE;
   }

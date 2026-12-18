@@ -67,6 +67,9 @@ export async function evaluatePluginRpcRecoveryBackoff(
   if (!sourceRun || !isPluginRpcFailedRun(sourceRun)) return { kind: "allow" };
 
   const sourcePluginTaskError = readRunPluginTaskError(sourceRun);
+  if (sourcePluginTaskError?.workspaceFailureReason === "binding_mismatch") {
+    return { kind: "allow" };
+  }
   if (
     sourceRun.errorCode === PLUGIN_TASK_OPERATION_FAILED_CODE ||
     isNonRetryablePluginTaskError(sourcePluginTaskError)
