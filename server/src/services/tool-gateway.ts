@@ -536,16 +536,22 @@ function explicitToolCode(code: unknown): string | undefined {
   return typeof code === "string" && code.length <= 91 && /^[a-z][a-z0-9_.-]*$/.test(code) && !/[_.-]$/.test(code) ? code : undefined;
 }
 
+function explicitErrorCategory(category: unknown): string | undefined {
+  return typeof category === "string" && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(category) ? category : undefined;
+}
+
 /**
  * A connected tool's own stable error code and retryability, normalized once for
  * every caller. Structured fields win; then the plugin marker, a JSON "code", and
  * a first-line prefix that contains a separator, so prose labels are never codes.
  */
-export function toolResultErrorDetails(result: Record<string, unknown>): { toolCode?: string; retryable?: true } {
+export function toolResultErrorDetails(result: Record<string, unknown>): {
+  toolCode?: string; retryable?: true; errorCategory?: string; isRetryable?: boolean;
+} {
   const object = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const data = object(result.data);
   const structured = object(result.structuredContent ?? data.structuredContent);
-  const sources = [result, structured, data];
+  const sources = [result, structured, data, object(result.error), object(structured.error), object(data.error)];
   const content = Array.isArray(result.content) ? result.content : Array.isArray(data.content) ? data.content : [];
   const text = [
     ...(typeof result.content === "string" ? [result.content] : []),
@@ -558,8 +564,26 @@ export function toolResultErrorDetails(result: Record<string, unknown>): { toolC
     ?? explicitToolCode(PLUGIN_TOOL_CODE.exec(text)?.[1])
     ?? [...text.matchAll(JSON_TOOL_CODE)].map((match) => explicitToolCode(match[1])).find(Boolean)
     ?? (prefixCode && /[_.-]/.test(prefixCode) ? explicitToolCode(prefixCode) : undefined);
-  const retryable = sources.some((source) => source.retryable === true || source.retryability === "later") || RETRYABLE_TOOL_TEXT.test(text);
-  return { ...(toolCode ? { toolCode } : {}), ...(retryable ? { retryable: true as const } : {}) };
+  const explicitRetryable = sources
+    .map((source) => typeof source.is_retryable === "boolean" ? source.is_retryable
+      : typeof source.isRetryable === "boolean" ? source.isRetryable : undefined)
+    .find((value) => value !== undefined)
+    ?? (/"is_retryable"\s*:\s*(true|false)/.exec(text)?.[1] === "true" ? true
+      : /"is_retryable"\s*:\s*(true|false)/.exec(text)?.[1] === "false" ? false : undefined);
+  const errorCategory = sources
+    .map((source) => explicitErrorCategory(source.error_category ?? source.errorCategory))
+    .find(Boolean)
+    ?? [...text.matchAll(/"error_category"\s*:\s*"([^"]+)"/g)]
+      .map((match) => explicitErrorCategory(match[1])).find(Boolean);
+  const retryable = explicitRetryable === true
+    || sources.some((source) => source.retryable === true || source.retryability === "later")
+    || RETRYABLE_TOOL_TEXT.test(text);
+  return {
+    ...(toolCode ? { toolCode } : {}),
+    ...(retryable ? { retryable: true as const } : {}),
+    ...(errorCategory ? { errorCategory } : {}),
+    ...(explicitRetryable !== undefined ? { isRetryable: explicitRetryable } : {}),
+  };
 }
 
 function failedCallEventError(error: unknown, reasonCode: string): { errorCode: string; errorMessage: string } {

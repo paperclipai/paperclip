@@ -155,6 +155,27 @@ describe("PaperclipRunnerToolAuthority assigned-tool gateway error boundary", ()
     }
   });
 
+  it("passes upstream tool error text and retry metadata through the authority boundary", async () => {
+    const upstream = "Image hash is not an active image in ad account. Use ads_get_ad_images and retry.";
+    const executeTool = vi.fn().mockRejectedValueOnce(new ToolGatewayHttpError(502, upstream, "tool_error", {
+      toolCode: "validation_error",
+      errorCategory: "VALIDATION",
+      isRetryable: false,
+    }));
+    const { authority, toolName, cleanup } = await buildAuthority(executeTool);
+    try {
+      await expect(
+        authority.execute({ tool: toolName, callId: "call-upstream", arguments: {} }),
+      ).rejects.toMatchObject({
+        status: 422,
+        reasonCode: "tool_error",
+        message: `validation_error: ${upstream} (error_category: VALIDATION, is_retryable: false)`,
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
   it("does not prefix 5xx ToolGatewayHttpError responses and preserves tool_error formatting", async () => {
     const serverError = new ToolGatewayHttpError(502, "Internal upstream failure", "upstream_failure");
     const toolError = new ToolGatewayHttpError(502, "Bad arg", "tool_error", {
