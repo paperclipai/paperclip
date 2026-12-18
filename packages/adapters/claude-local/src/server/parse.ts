@@ -394,6 +394,58 @@ export function isClaudeImageProcessingError(parsed: Record<string, unknown>): b
   );
 }
 
+// Text a provider error event carries. The CLI reports a provider refusal as a
+// synthetic assistant message (model "<synthetic>", or an `error` field such as
+// "rate_limit") or as an explicit error event. Ordinary assistant prose and tool
+// results are the agent's own work, never provider evidence.
+function claudeProviderErrorEventText(event: Record<string, unknown>): string[] {
+  const type = asString(event.type, "");
+  if (type === "error") {
+    const error = parseObject(event.error);
+    return [asString(event.message, ""), asString(error.message, ""), asString(event.error, "")].filter(Boolean);
+  }
+  if (type !== "assistant") return [];
+  const message = parseObject(event.message);
+  const synthetic = asString(message.model, "") === "<synthetic>";
+  const tagged = asString(event.error, "").trim().length > 0;
+  if (!synthetic && !tagged) return [];
+  const content = Array.isArray(message.content) ? message.content : [];
+  const texts: string[] = [];
+  for (const entry of content) {
+    const block = parseObject(entry);
+    if (asString(block.type, "") === "text") {
+      const text = asString(block.text, "");
+      if (text) texts.push(text);
+    }
+  }
+  return texts;
+}
+
+// The run's stdout reduced to what the CLI itself said about the provider:
+// plain (non-JSON) diagnostic lines and provider error events. Every other
+// stream-json record (tool calls, tool results, assistant prose, the user's
+// prompt) is the agent's transcript. A task whose tests, logs, or issue text
+// contain "usage limit reached" or "429" would otherwise be classified as a
+// provider failure and parked.
+function claudeProviderStdoutText(stdout: string): string[] {
+  const lines: string[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith("{")) {
+      const event = parseJson(line);
+      if (event) {
+        lines.push(...claudeProviderErrorEventText(event));
+        continue;
+      }
+      // A truncated record is still transcript, not a CLI diagnostic.
+      continue;
+    }
+    lines.push(line);
+  }
+  return lines;
+}
+
 function buildClaudeTransientHaystack(input: {
   parsed?: Record<string, unknown> | null;
   stdout?: string | null;
@@ -401,13 +453,17 @@ function buildClaudeTransientHaystack(input: {
   errorMessage?: string | null;
 }): string {
   const parsed = input.parsed ?? null;
-  const resultText = parsed ? asString(parsed.result, "") : "";
+  // The terminal result carries the provider's error for a failed run; a
+  // turn-budget stop's result is the model's last answer, not an error.
+  const resultText = parsed && !isClaudeMaxTurnsResult(parsed) ? asString(parsed.result, "") : "";
+  const parsedErrorField = parsed ? asString(parsed.error, "") : "";
   const parsedErrors = parsed ? extractClaudeErrorMessages(parsed) : [];
   return [
     input.errorMessage ?? "",
     resultText,
+    parsedErrorField,
     ...parsedErrors,
-    input.stdout ?? "",
+    ...claudeProviderStdoutText(input.stdout ?? ""),
     input.stderr ?? "",
   ]
     .join("\n")

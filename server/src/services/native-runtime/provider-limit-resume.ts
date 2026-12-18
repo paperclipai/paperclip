@@ -18,7 +18,7 @@ import { parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import { requestTaskRetry } from "../task-retry.js";
-import { resolveRateLimitDeadline } from "./provider-rate-limit-deadline.js";
+import { rateLimitDefaultCooldownMs, resolveRateLimitDeadline } from "./provider-rate-limit-deadline.js";
 import { boundNativeUsageLimitEvent } from "./native-provider-failure-evidence.js";
 
 /** The chat service's Retry callback, which a connected conversation's Retry needs. */
@@ -109,7 +109,7 @@ export async function readNativeUsageLimitReset(
   const reported = typed && Number.isFinite(typed.getTime()) ? typed : parseProviderQuotaClockReset(failure.message, observedAt);
   // An exhausted allowance without a reset still needs a person; a rate limit passes by itself.
   const rateLimit = failure.category === "rate_limit"
-    ? resolveRateLimitDeadline(reported, observedAt, PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS) : null;
+    ? resolveRateLimitDeadline(reported, observedAt, rateLimitDefaultCooldownMs(failure.message, PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS)) : null;
   const estimated = rateLimit?.estimated ?? false;
   const resetAt = rateLimit?.resetAt ?? reported;
   if (!resetAt || resetAt.getTime() <= observedAt.getTime()) return null;

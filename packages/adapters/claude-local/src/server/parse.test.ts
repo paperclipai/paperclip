@@ -503,6 +503,78 @@ describe("extractClaudeRetryNotBefore", () => {
   });
 });
 
+describe("provider error evidence boundary", () => {
+  // A run whose own tests and greps print provider-limit phrases was
+  // parked as provider_quota for an hour. Only the CLI's own provider error
+  // (terminal result, synthetic error event, plain diagnostics, stderr) counts.
+  const toolTranscript = [
+    JSON.stringify({ type: "system", subtype: "init", session_id: "s", model: "claude-sonnet" }),
+    JSON.stringify({
+      type: "assistant",
+      message: { id: "m1", content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "pnpm test" } }] },
+    }),
+    JSON.stringify({
+      type: "user",
+      message: {
+        content: [{
+          type: "tool_result",
+          tool_use_id: "t1",
+          content: "✓ Claude usage limit reached · resets 5pm (UTC) parks the run\n✓ HTTP 429 Too Many Requests retries",
+        }],
+      },
+    }),
+    JSON.stringify({
+      type: "assistant",
+      message: { id: "m2", content: [{ type: "text", text: "Tests cover the 'weekly limit reached' and rate_limit_error cases." }] },
+    }),
+  ].join("\n");
+
+  it("ignores quota and rate-limit words in tool results and assistant prose", () => {
+    const input = {
+      parsed: { type: "result", subtype: "error_during_execution", is_error: true },
+      stdout: toolTranscript,
+      stderr: "",
+      errorMessage: "Claude run failed: subtype=error_during_execution",
+    };
+    expect(isClaudeProviderQuotaError(input)).toBe(false);
+    expect(isClaudeTransientUpstreamError(input)).toBe(false);
+    expect(extractClaudeRetryNotBefore(input, new Date("2026-12-18T12:00:00.000Z"))).toBeNull();
+  });
+
+  it("ignores transcript words when the CLI died without a result event", () => {
+    const input = { parsed: null, stdout: toolTranscript, stderr: "", errorMessage: "Claude exited with code 1" };
+    expect(isClaudeProviderQuotaError(input)).toBe(false);
+    expect(isClaudeTransientUpstreamError(input)).toBe(false);
+  });
+
+  it("still reads a synthetic provider error event in stdout", () => {
+    const stdout = [
+      toolTranscript,
+      JSON.stringify({
+        type: "assistant",
+        error: "rate_limit",
+        message: { id: "m3", model: "<synthetic>", content: [{ type: "text", text: "Claude AI usage limit reached · resets 5pm (UTC)" }] },
+      }),
+    ].join("\n");
+    const input = { parsed: null, stdout, stderr: "", errorMessage: "Claude exited with code 1" };
+    expect(isClaudeProviderQuotaError(input)).toBe(true);
+    expect(extractClaudeRetryNotBefore(input, new Date("2026-12-18T12:00:00.000Z"))?.toISOString()).toBe(
+      "2026-12-18T17:00:00.000Z",
+    );
+  });
+
+  it("still reads plain CLI diagnostics and stderr", () => {
+    expect(isClaudeProviderQuotaError({ parsed: null, stdout: "Claude usage limit reached.\n", stderr: "" })).toBe(true);
+    expect(isClaudeTransientUpstreamError({ parsed: null, stdout: toolTranscript, stderr: "API Error: 529 Overloaded" })).toBe(true);
+  });
+
+  it("does not treat a max-turns answer that mentions a limit as quota", () => {
+    expect(isClaudeProviderQuotaError({
+      parsed: { subtype: "error_max_turns", is_error: true, result: "Next: handle 'usage limit reached'." },
+    })).toBe(false);
+  });
+});
+
 describe("claudeModelUsageTotals", () => {
   it("sums per-model usage across models and counts cache writes as input", () => {
     const totals = claudeModelUsageTotals({
