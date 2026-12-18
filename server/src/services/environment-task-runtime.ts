@@ -9,8 +9,10 @@ import { pluginDriverSupportedAdapters } from "./plugin-environment-driver.js";
 import {
   canReadStoppedPluginTaskCredential,
   readPluginTaskCredentialHandoffFailureReason,
+  readPluginTaskCredentialWritebackDiagnostic,
   settlePluginTaskCredentialHandoff,
   type PluginTaskCredentialHandoffFailureReason,
+  type PluginTaskCredentialWritebackDiagnostic,
 } from "./plugin-task-credential-writeback.js";
 import { logger } from "../middleware/logger.js";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
@@ -89,6 +91,7 @@ export interface PluginTaskCleanupDiagnostic {
   terminationConfirmed: boolean;
   reason: PluginTaskCleanupFailureReason;
   pluginTaskError?: PluginTaskOperationErrorMetadata;
+  credentialWritebackDiagnostic?: PluginTaskCredentialWritebackDiagnostic;
   recordedAt: string;
 }
 
@@ -856,6 +859,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     // Worker errors and schema diagnostics can contain request credentials.
     const innerPluginTaskError = readPluginTaskError(error);
     const credentialHandoffReason = readPluginTaskCredentialHandoffFailureReason(error);
+    const credentialWritebackDiagnostic = readPluginTaskCredentialWritebackDiagnostic(error);
     const code = readEnvironmentTaskErrorCode(error);
     const rpcErrorCode = readPluginRpcErrorCodeName(error);
     const workspaceFailureReason = readWorkspaceOperationFailureReason(error);
@@ -878,6 +882,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
             : {}),
         pluginTaskError,
         ...(credentialHandoffReason ? { credentialHandoffReason } : {}),
+        ...(credentialWritebackDiagnostic ? { credentialWritebackDiagnostic } : {}),
       });
   }
 }
@@ -900,6 +905,7 @@ export async function settleDispatchedEnvironmentTask(db: Db, workers: PluginWor
   ): Promise<never> => {
     const pluginTaskError = readPluginTaskError(error);
     const credentialHandoffReason = readPluginTaskCredentialHandoffFailureReason(error);
+    const credentialWritebackDiagnostic = readPluginTaskCredentialWritebackDiagnostic(error);
     const reason: PluginTaskCleanupFailureReason =
       !stateInfo.terminationConfirmed
         ? (pluginTaskError ? "task_operation_unavailable" : "termination_unconfirmed")
@@ -910,6 +916,7 @@ export async function settleDispatchedEnvironmentTask(db: Db, workers: PluginWor
       terminationConfirmed: stateInfo.terminationConfirmed,
       reason,
       ...(pluginTaskError ? { pluginTaskError } : {}),
+      ...(credentialWritebackDiagnostic ? { credentialWritebackDiagnostic } : {}),
       recordedAt: new Date().toISOString(),
     };
     await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({ status: "pending_cleanup", cleanupStatus: "failed",

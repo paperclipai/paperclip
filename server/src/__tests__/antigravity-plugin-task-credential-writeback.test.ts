@@ -13,16 +13,20 @@ import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
 import { registerPluginTaskCredentialHandoff, syncPluginTaskCredentialHandoff } from "../services/plugin-task-credential-writeback.js";
 import { settleDispatchedEnvironmentTask } from "../services/environment-task-runtime.js";
 import { secretService } from "../services/secrets.js";
+import { retainGoogleCredentialCleanup } from "../services/retained-google-credential-cleanup.js";
+import { unprocessable } from "../errors.js";
 import { preparePluginRunnerCredentials } from "../services/native-runtime/plugin-runner-credentials.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
 vi.mock("../services/subscription-refresh.js", () => ({ refreshSubscriptionConnection: async () => {} }));
-const secretRead = vi.hoisted(() => ({ fail: false }));
+const secretRead = vi.hoisted(() => ({ fail: false, nextError: undefined as (() => Error | undefined) | undefined }));
 vi.mock("../services/ai-connections.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../services/ai-connections.js")>();
   return { ...actual, aiConnectionService: (database: Parameters<typeof actual.aiConnectionService>[0]) => {
     const service = actual.aiConnectionService(database);
     return { ...service, credential: (async (...args: Parameters<typeof service.credential>) => {
+      const custom = secretRead.nextError?.();
+      if (custom) throw custom;
       if (secretRead.fail) throw new Error("fixture secret store unavailable");
       return service.credential(...args);
     }) as typeof service.credential };
@@ -55,7 +59,7 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
     database = await startEmbeddedPostgresTestDatabase("antigravity-plugin-task-"); db = createDb(database.connectionString);
   }, 90_000);
   afterAll(async () => { await database?.cleanup(); vi.unstubAllEnvs(); if (home) await rm(home, { recursive: true, force: true }); });
-  afterEach(() => { vi.unstubAllGlobals(); secretRead.fail = false; Object.assign(google, { email: "alice@example.test", rotate: undefined, fail: false, calls: 0 }); });
+  afterEach(() => { vi.unstubAllGlobals(); secretRead.fail = false; secretRead.nextError = undefined; Object.assign(google, { email: "alice@example.test", rotate: undefined, fail: false, calls: 0 }); });
 
   async function fixture(saved = signIn("fixture-original", { project_id: "fixture-project" }), authFile = false) {
     stubGoogle();
@@ -318,5 +322,82 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
     const recovered = await f.lease();
     expect(recovered.metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "complete", outcome: "rotated" });
     expect(recovered.metadata?.runnerTaskCleanupDiagnostic).toBeUndefined();
+  });
+
+  it("records a redacted writeback stage and error kind without leaking secrets when account read fails", async () => {
+    const f = await fixture(undefined, true);
+    secretRead.nextError = () => unprocessable("Secret fixture-original busy", { code: "ai_connection_busy" });
+    const failed = await f.settle().catch((error: Error) => error);
+    expect(failed).toBeInstanceOf(Error);
+    expect(leaked(String(failed))).toEqual([]);
+    const pending = await f.lease();
+    expect(pending.metadata?.runnerTaskCleanupDiagnostic).toMatchObject({
+      stage: "complete",
+      terminationConfirmed: true,
+      reason: "credential_writeback_failed",
+      pluginTaskError: { operation: "complete" },
+      credentialWritebackDiagnostic: {
+        stage: "account_read",
+        errorKind: "http_error",
+        httpStatus: 422,
+        httpErrorCode: "ai_connection_busy",
+      },
+    });
+    expect(leaked(JSON.stringify(pending.metadata))).toEqual([]);
+  });
+
+  it("records retained_cleanup_pending when a prior local Google cleanup is still pending, then recovers once retired", async () => {
+    const f = await fixture(undefined, true);
+    f.exportCredential({ type: "auth-file", provider: "antigravity", content: signIn("fixture-refreshed", { project_id: "fixture-project" }) });
+    let resolveRetired!: () => void;
+    const retired = new Promise<void>(resolve => { resolveRetired = resolve; });
+    retainGoogleCredentialCleanup({
+      scope: { companyId: f.companyId, accountKey: f.managed.credentialWriteback!.grantId },
+      retired,
+      cleanup: async () => {},
+    });
+    try {
+      const failed = await f.settle().catch((error: Error) => error);
+      expect(failed).toBeInstanceOf(Error);
+      const pending = await f.lease();
+      expect(pending.metadata?.runnerTaskCleanupDiagnostic).toMatchObject({
+        stage: "complete",
+        terminationConfirmed: true,
+        reason: "credential_writeback_failed",
+        credentialWritebackDiagnostic: {
+          stage: "retained_cleanup",
+          errorKind: "retained_cleanup_pending",
+          httpStatus: 422,
+          httpErrorCode: "ai_credential_cleanup_pending",
+        },
+      });
+      resolveRetired();
+      await new Promise(resolve => setTimeout(resolve, 10));
+      expect(await f.settle()).toBe("completed");
+      const recovered = await f.lease();
+      expect(recovered.metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "complete", outcome: "rotated" });
+      expect(recovered.metadata?.runnerTaskCleanupDiagnostic).toBeUndefined();
+    } finally {
+      resolveRetired();
+    }
+  });
+
+  it("retries transient Postgres deadlock errors during seeded Google credential writeback instead of stranding the lease", async () => {
+    const f = await fixture(undefined, true);
+    f.exportCredential({ type: "auth-file", provider: "antigravity", content: signIn("fixture-refreshed", { project_id: "fixture-project" }) });
+    let attempts = 0;
+    secretRead.nextError = () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return new Error("Failed query", { cause: Object.assign(new Error("deadlock detected"), { code: "40P01" }) });
+      }
+      return undefined;
+    };
+    expect(await f.settle()).toBe("completed");
+    expect(attempts).toBeGreaterThanOrEqual(2);
+    expect(await f.credential()).toBe(signIn("fixture-refreshed", { project_id: "fixture-project" }));
+    const settled = await f.lease();
+    expect(settled.metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "complete", outcome: "rotated" });
+    expect(settled.metadata?.runnerTaskCleanupDiagnostic).toBeUndefined();
   });
 });

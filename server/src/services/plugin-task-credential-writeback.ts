@@ -2,6 +2,8 @@ import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, type Db } from "@paperclipai/db";
 import { ENVIRONMENT_TASK_AUTH_FILE_PROVIDERS, z, type PluginEnvironmentTaskAuthFileProvider, type PluginEnvironmentTaskCredential } from "@paperclipai/plugin-sdk";
 import { isDeepStrictEqual } from "node:util";
+import { WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE } from "@paperclipai/adapter-utils/workspace-restore-merge";
+import { HttpError } from "../errors.js";
 import { managedAiCredentialWritebackBindingSchema, syncManagedAiCredentials, syncManagedAntigravityCredential, type ManagedAiCredentialWritebackBinding } from "./managed-ai-credential-writeback.js";
 
 const handoffSchema = z.object({
@@ -32,14 +34,217 @@ const PLUGIN_TASK_CREDENTIAL_HANDOFF_FAILURE_REASON_SET: ReadonlySet<string> = n
   PLUGIN_TASK_CREDENTIAL_HANDOFF_FAILURE_REASONS,
 );
 
+export const PLUGIN_TASK_CREDENTIAL_WRITEBACK_STAGES = [
+  "retained_cleanup",
+  "mutation_lock",
+  "account_read",
+  "credential_export",
+  "credential_rotate",
+  "handoff_advance",
+  "activity_log",
+  "handoff_settle",
+] as const;
+
+export type PluginTaskCredentialWritebackStage =
+  (typeof PLUGIN_TASK_CREDENTIAL_WRITEBACK_STAGES)[number];
+
+const PLUGIN_TASK_CREDENTIAL_WRITEBACK_STAGE_SET: ReadonlySet<string> = new Set(
+  PLUGIN_TASK_CREDENTIAL_WRITEBACK_STAGES,
+);
+
+export const PLUGIN_TASK_CREDENTIAL_WRITEBACK_ERROR_KINDS = [
+  "retained_cleanup_pending",
+  "lock_timeout",
+  "pg_deadlock",
+  "pg_lock_timeout",
+  "pg_serialization_failure",
+  "pg_query_canceled",
+  "pg_connection_error",
+  "pg_error",
+  "http_error",
+  "sqlite_error",
+  "fs_error",
+  "unknown",
+] as const;
+
+export type PluginTaskCredentialWritebackErrorKind =
+  (typeof PLUGIN_TASK_CREDENTIAL_WRITEBACK_ERROR_KINDS)[number];
+
+const PLUGIN_TASK_CREDENTIAL_WRITEBACK_ERROR_KIND_SET: ReadonlySet<string> = new Set(
+  PLUGIN_TASK_CREDENTIAL_WRITEBACK_ERROR_KINDS,
+);
+
+const SAFE_HTTP_ERROR_CODES: ReadonlySet<string> = new Set([
+  "ai_credential_cleanup_pending",
+  "ai_connection_busy",
+  "ai_connection_credential_missing",
+  "incompatible_connection",
+  "secret_inactive",
+  "secret_deleted",
+  "binding_missing",
+  "binding_not_allowed",
+  "version_missing",
+  "version_inactive",
+  "secret_system_only",
+  "secret_scope_invalid",
+  "secret_connection_oauth",
+]);
+
+const SAFE_FS_ERRNOS: ReadonlySet<string> = new Set([
+  "ENOENT",
+  "EACCES",
+  "EPERM",
+  "EEXIST",
+  "ENOSPC",
+  "EROFS",
+  "EBUSY",
+  "EMFILE",
+  "ENFILE",
+  "ENOTDIR",
+  "EISDIR",
+  "ELOOP",
+]);
+
+const PG_SQLSTATE_PATTERN = /^[0-9A-Z]{5}$/;
+
+export interface PluginTaskCredentialWritebackDiagnostic {
+  stage?: PluginTaskCredentialWritebackStage;
+  errorKind: PluginTaskCredentialWritebackErrorKind;
+  sqlState?: string;
+  httpStatus?: number;
+  httpErrorCode?: string;
+  fsErrno?: string;
+  sqliteErrcode?: number;
+}
+
+/** Classifies an arbitrary writeback error into closed-enum, secret-free metadata only. */
+export function classifyPluginTaskCredentialWritebackError(
+  error: unknown,
+): PluginTaskCredentialWritebackDiagnostic {
+  let stage: PluginTaskCredentialWritebackStage | undefined;
+  let errorKind: PluginTaskCredentialWritebackErrorKind | undefined;
+  let sqlState: string | undefined;
+  let httpStatus: number | undefined;
+  let httpErrorCode: string | undefined;
+  let fsErrno: string | undefined;
+  let sqliteErrcode: number | undefined;
+
+  for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
+    if (typeof current !== "object") break;
+    const record = current as Record<string, unknown>;
+    if (!stage && typeof record.credentialWritebackStage === "string" &&
+        PLUGIN_TASK_CREDENTIAL_WRITEBACK_STAGE_SET.has(record.credentialWritebackStage)) {
+      stage = record.credentialWritebackStage as PluginTaskCredentialWritebackStage;
+    }
+    if (!errorKind) {
+      if (current instanceof HttpError) {
+        if (Number.isInteger(current.status) && current.status >= 400 && current.status <= 599) {
+          httpStatus = current.status;
+        }
+        const detailCode = typeof current.details === "object" && current.details !== null
+          ? (current.details as { code?: unknown }).code
+          : undefined;
+        if (typeof detailCode === "string" && SAFE_HTTP_ERROR_CODES.has(detailCode)) {
+          httpErrorCode = detailCode;
+        }
+        errorKind = httpErrorCode === "ai_credential_cleanup_pending"
+          ? "retained_cleanup_pending"
+          : "http_error";
+      } else if (record.code === WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE) {
+        errorKind = "lock_timeout";
+      } else if (typeof record.code === "string" && PG_SQLSTATE_PATTERN.test(record.code)) {
+        sqlState = record.code;
+        errorKind = sqlState === "40P01"
+          ? "pg_deadlock"
+          : sqlState === "55P03"
+            ? "pg_lock_timeout"
+            : sqlState === "40001"
+              ? "pg_serialization_failure"
+              : sqlState === "57014"
+                ? "pg_query_canceled"
+                : sqlState.startsWith("08") || sqlState.startsWith("57P")
+                  ? "pg_connection_error"
+                  : "pg_error";
+      } else if (typeof record.errcode === "number" && Number.isInteger(record.errcode) && record.errcode >= 0) {
+        sqliteErrcode = record.errcode;
+        errorKind = "sqlite_error";
+      } else if (typeof record.code === "string" && SAFE_FS_ERRNOS.has(record.code)) {
+        fsErrno = record.code;
+        errorKind = "fs_error";
+      }
+    }
+    current = record.cause;
+  }
+
+  return {
+    ...(stage ? { stage } : {}),
+    errorKind: errorKind ?? "unknown",
+    ...(sqlState ? { sqlState } : {}),
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
+    ...(httpErrorCode ? { httpErrorCode } : {}),
+    ...(fsErrno ? { fsErrno } : {}),
+    ...(sqliteErrcode !== undefined ? { sqliteErrcode } : {}),
+  };
+}
+
+/** Reads only a validated, closed-enum writeback diagnostic; never forwards raw error text. */
+export function readPluginTaskCredentialWritebackDiagnostic(
+  error: unknown,
+): PluginTaskCredentialWritebackDiagnostic | null {
+  for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
+    const raw = typeof current === "object"
+      ? (current as { credentialWritebackDiagnostic?: unknown }).credentialWritebackDiagnostic
+      : undefined;
+    if (raw && typeof raw === "object") {
+      const record = raw as Record<string, unknown>;
+      if (typeof record.errorKind === "string" && PLUGIN_TASK_CREDENTIAL_WRITEBACK_ERROR_KIND_SET.has(record.errorKind)) {
+        const stage = typeof record.stage === "string" && PLUGIN_TASK_CREDENTIAL_WRITEBACK_STAGE_SET.has(record.stage)
+          ? (record.stage as PluginTaskCredentialWritebackStage)
+          : undefined;
+        const sqlState = typeof record.sqlState === "string" && PG_SQLSTATE_PATTERN.test(record.sqlState)
+          ? record.sqlState
+          : undefined;
+        const httpStatus = typeof record.httpStatus === "number" && Number.isInteger(record.httpStatus) &&
+            record.httpStatus >= 400 && record.httpStatus <= 599
+          ? record.httpStatus
+          : undefined;
+        const httpErrorCode = typeof record.httpErrorCode === "string" && SAFE_HTTP_ERROR_CODES.has(record.httpErrorCode)
+          ? record.httpErrorCode
+          : undefined;
+        const fsErrno = typeof record.fsErrno === "string" && SAFE_FS_ERRNOS.has(record.fsErrno)
+          ? record.fsErrno
+          : undefined;
+        const sqliteErrcode = typeof record.sqliteErrcode === "number" && Number.isInteger(record.sqliteErrcode) && record.sqliteErrcode >= 0
+          ? record.sqliteErrcode
+          : undefined;
+        return {
+          ...(stage ? { stage } : {}),
+          errorKind: record.errorKind as PluginTaskCredentialWritebackErrorKind,
+          ...(sqlState ? { sqlState } : {}),
+          ...(httpStatus !== undefined ? { httpStatus } : {}),
+          ...(httpErrorCode ? { httpErrorCode } : {}),
+          ...(fsErrno ? { fsErrno } : {}),
+          ...(sqliteErrcode !== undefined ? { sqliteErrcode } : {}),
+        };
+      }
+    }
+    current = typeof current === "object" ? (current as { cause?: unknown }).cause : undefined;
+  }
+  return null;
+}
+
 function credentialHandoffError(
   message: string,
   reason: PluginTaskCredentialHandoffFailureReason,
   cause?: unknown,
+  credentialWritebackDiagnostic?: PluginTaskCredentialWritebackDiagnostic,
 ): Error {
   return Object.assign(
     cause === undefined ? new Error(message) : new Error(message, { cause }),
-    { credentialHandoffReason: reason },
+    {
+      credentialHandoffReason: reason,
+      ...(credentialWritebackDiagnostic ? { credentialWritebackDiagnostic } : {}),
+    },
   );
 }
 
@@ -209,7 +414,12 @@ export async function settlePluginTaskCredentialHandoff(
       : "not_dispatched";
   } catch (error) {
     if (readPluginTaskCredentialHandoffFailureReason(error)) throw error;
-    throw credentialHandoffError("Plugin task credential writeback failed", "credential_writeback_failed", error);
+    throw credentialHandoffError(
+      "Plugin task credential writeback failed",
+      "credential_writeback_failed",
+      error,
+      classifyPluginTaskCredentialWritebackError(error),
+    );
   }
   const settled = { ...handoff, state: "complete" as const, outcome };
   const completed = await db.update(environmentLeases).set({
