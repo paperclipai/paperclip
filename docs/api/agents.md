@@ -280,7 +280,7 @@ GET /api/companies/{companyId}/adapters/{adapterType}/models
 
 Returns selectable models for an adapter type.
 
-- For `codex_local`, models are merged with OpenAI discovery when available.
+- For `codex_local`, the list is Paperclip's curated Codex models plus the Codex CLI's own catalog: the entries with `visibility: "list"` in `models_cache.json`. Paperclip reads that file from the server's `CODEX_HOME` (default `~/.codex`) and from this company's Paperclip-managed Codex homes, and uses the most recently fetched catalog. It does not use OpenAI API model discovery. The result is cached for 60 seconds; add `?refresh=1` to read the catalog again.
 - For `opencode_local`, models are discovered from `opencode models` and returned in `provider/model` format.
 - `opencode_local` does not return static fallback models; if discovery is unavailable, this list can be empty.
 

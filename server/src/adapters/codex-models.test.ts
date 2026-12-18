@@ -295,4 +295,39 @@ describe("codex model discovery via the CLI models cache", () => {
     expect((await listCodexCliModels({ companyId: "company-1", forceRefresh: true })).map((m) => m.id))
       .toContain("gpt-appeared");
   });
+
+  it("reads at most eight catalog files, newest first", async () => {
+    const openSpy = vi.spyOn(fs.promises, "open");
+    for (let i = 1; i <= 12; i += 1) {
+      const home = managedHome("companies", "company-1", "codex-home", "skill-runtimes", `agent-${i}`, "digest");
+      writeCache(home, {
+        fetched_at: new Date(Date.UTC(2026, 0, i)).toISOString(),
+        models: [cacheEntry({ slug: `gpt-run-${i}` })],
+      });
+      const mtime = new Date(Date.UTC(2026, 0, i));
+      fs.utimesSync(path.join(home, "models_cache.json"), mtime, mtime);
+    }
+
+    const ids = (await listCodexCliModels({ companyId: "company-1" })).map((m) => m.id);
+    expect(ids).toContain("gpt-run-12");
+    expect(ids).not.toContain("gpt-run-11");
+    expect(openSpy.mock.calls.length).toBeLessThanOrEqual(8);
+    openSpy.mockRestore();
+  });
+
+  it("shares one lookup between concurrent requests", async () => {
+    writeCache(managedHome("companies", "company-1", "codex-home"), {
+      models: [cacheEntry({ slug: "gpt-shared-lookup" })],
+    });
+    const openSpy = vi.spyOn(fs.promises, "open");
+
+    const [first, second] = await Promise.all([
+      listCodexCliModels({ companyId: "company-1" }),
+      listCodexCliModels({ companyId: "company-1" }),
+    ]);
+    expect(first.map((m) => m.id)).toContain("gpt-shared-lookup");
+    expect(second).toEqual(first);
+    expect(openSpy).toHaveBeenCalledTimes(1);
+    openSpy.mockRestore();
+  });
 });
