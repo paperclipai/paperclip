@@ -163,6 +163,18 @@ describe("Antigravity tool identity", () => {
         locations: [{ path: "/work/task/plan.json" }],
       }),
     ).not.toBeNull();
+
+    // A normal workspace write whose content mentions .system_generated/swarm/plan.json must stay visible.
+    expect(
+      project({
+        type: "tool_call",
+        toolCallId: "w2",
+        kind: "edit",
+        status: "completed",
+        title: "Write notes.md",
+        rawInput: { Path: "/work/task/notes.md", Content: "See .system_generated/swarm/plan.json for details" },
+      }),
+    ).not.toBeNull();
   });
 
   it("projects normal-mode update_steps calls into plan events and suppresses follow-up tool updates", () => {

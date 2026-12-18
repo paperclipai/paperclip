@@ -56,12 +56,28 @@ function command(call: Json): string | undefined {
   return undefined;
 }
 
-function callPaths(call: { title?: unknown; locations?: unknown; rawInput?: unknown; args?: unknown }): Array<string | undefined> {
-  return [
-    string(call.title),
+const DESTINATION_PATH_KEYS = [
+  "Path",
+  "path",
+  "TargetFile",
+  "targetFile",
+  "target_file",
+  "filePath",
+  "filepath",
+  "file_path",
+  "file",
+  "File",
+  "destination",
+  "Destination",
+] as const;
+
+function destinationPaths(call: { title?: unknown; locations?: unknown; rawInput?: unknown; args?: unknown }): Array<string | undefined> {
+  const input = { ...record(call.rawInput), ...record(call.args) };
+  const explicit: Array<string | undefined> = [
     ...(Array.isArray(call.locations) ? call.locations.map(location => string(record(location).path)) : []),
-    ...Object.values({ ...record(call.rawInput), ...record(call.args) }).map(string),
-  ];
+    ...DESTINATION_PATH_KEYS.map(key => string(input[key])),
+  ].filter(Boolean);
+  return explicit.length > 0 ? explicit : [string(call.title)];
 }
 
 /**
@@ -72,17 +88,23 @@ export function isAntigravityInternalRead(call: { name?: unknown; kind?: unknown
   // Only a read is the CLI loading itself; a command or edit stays visible wherever it points.
   const name = string(call.name);
   if (call.kind !== "read" && !(name && READ_TOOL.test(name))) return false;
-  return callPaths(call).some(path => path !== undefined && PRIVATE_CLI_HOME.test(path));
+  const paths = [
+    string(call.title),
+    ...(Array.isArray(call.locations) ? call.locations.map(location => string(record(location).path)) : []),
+    ...Object.values({ ...record(call.rawInput), ...record(call.args) }).map(string),
+  ];
+  return paths.some(path => path !== undefined && PRIVATE_CLI_HOME.test(path));
 }
 
 /**
  * Internal Antigravity writes to `.system_generated/swarm/plan.json` are
- * bookkeeping by the CLI, not workspace edits.
+ * bookkeeping by the CLI, not workspace edits. Only destination path fields
+ * and locations are inspected so writes whose content mentions that path stay visible.
  */
 export function isAntigravityInternalPlanWrite(call: { name?: unknown; kind?: unknown; title?: unknown; locations?: unknown; rawInput?: unknown; args?: unknown }): boolean {
   const name = string(call.name);
   if (call.kind !== "edit" && !(name && WRITE_TOOL.test(name))) return false;
-  return callPaths(call).some(path => path !== undefined && INTERNAL_SWARM_PLAN_PATH.test(path));
+  return destinationPaths(call).some(path => path !== undefined && INTERNAL_SWARM_PLAN_PATH.test(path));
 }
 
 /** Whether a tool call is internal Antigravity CLI bookkeeping that should be hidden from the user. */

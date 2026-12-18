@@ -66,10 +66,16 @@ export function createAntigravityToolEventProjection(): <T extends { type: strin
       if (id && hidden.size < 1_024) hidden.add(id);
       return null;
     }
-    if (isAntigravityUpdateStepsCall(value) || (id && planCalls.has(id))) {
-      if (id && planCalls.size < 1_024) planCalls.add(id);
+    if (id && planCalls.has(id)) {
       const planEvent = antigravityPlanEventFromUpdateSteps(value);
       return planEvent ? (planEvent as unknown as T) : null;
+    }
+    if (isAntigravityUpdateStepsCall(value)) {
+      const planEvent = antigravityPlanEventFromUpdateSteps(value);
+      if (planEvent) {
+        if (id && planCalls.size < 1_024) planCalls.add(id);
+        return planEvent as unknown as T;
+      }
     }
     if (text(record(value.paperclipToolDetail).toolName)) return event;
     const detail = antigravityToolDetail(value);
