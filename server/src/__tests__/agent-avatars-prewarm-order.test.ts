@@ -1,36 +1,43 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import sharp from "sharp";
-import {
-  AGENT_PALETTE_IDS,
-  appearanceForPalette,
-  type AgentAvatarSize,
-  type AgentAvatarView,
-} from "@paperclipai/shared";
+import { AGENT_PALETTE_IDS, appearanceForPalette, type AgentAvatarSize, type AgentAvatarView, type AgentPaletteId } from "@paperclipai/shared";
 import {
   createAgentAvatarService,
   DEFAULT_AGENT_AVATAR_PREWARM_TARGETS,
   defaultPrewarmConcurrency,
   type AgentAvatarRequest,
 } from "../services/agent-avatars.js";
+import { DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY, type AgentAvatarRenderOptions } from "../services/agent-avatar-pool.js";
 import { startTaskDrain, stopTaskDrain } from "../services/task-admission.js";
+
+const poolOverride = vi.hoisted(() => ({ factory: null as null | ((...args: unknown[]) => unknown) }));
+
+vi.mock("../services/agent-avatar-pool.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/agent-avatar-pool.js")>();
+  return {
+    ...actual,
+    createAgentAvatarPool: (...args: Parameters<typeof actual.createAgentAvatarPool>) =>
+      poolOverride.factory
+        ? (poolOverride.factory(...args) as ReturnType<typeof actual.createAgentAvatarPool>)
+        : actual.createAgentAvatarPool(...args),
+  };
+});
 
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
+  poolOverride.factory = null;
   stopTaskDrain();
   await Promise.all(cleanups.splice(0).map((fn) => fn()));
 });
 
 async function makeSyntheticPng(pixelSize: number): Promise<Buffer> {
   return await sharp({
-    create: {
-      width: pixelSize,
-      height: pixelSize,
-      channels: 4,
-      background: { r: 64, g: 140, b: 255, alpha: 1 },
-    },
-  })
-    .png({ compressionLevel: 2, adaptiveFiltering: false })
-    .toBuffer();
+    create: { width: pixelSize, height: pixelSize, channels: 4, background: { r: 64, g: 140, b: 255, alpha: 1 } },
+  }).png({ compressionLevel: 2, adaptiveFiltering: false }).toBuffer();
+}
+
+function makeReq(palette: AgentPaletteId = AGENT_PALETTE_IDS[0], overrides: Partial<AgentAvatarRequest> = {}): AgentAvatarRequest {
+  return { appearance: appearanceForPalette(palette), size: 24, scale: 2, pose: "rest", muted: false, ...overrides };
 }
 
 describe("agent avatar prewarm ordering and bounded pipelining", () => {
@@ -50,9 +57,7 @@ describe("agent avatar prewarm ordering and bounded pipelining", () => {
     const render = vi.fn(async (req: AgentAvatarRequest) => {
       const view: AgentAvatarView = req.view ?? "front";
       const prev = seenTargets[seenTargets.length - 1];
-      if (!prev || prev.size !== req.size || prev.view !== view) {
-        seenTargets.push({ size: req.size, view });
-      }
+      if (!prev || prev.size !== req.size || prev.view !== view) seenTargets.push({ size: req.size, view });
       const px = req.size * req.scale;
       let buf = pngByPx.get(px);
       if (!buf) {
@@ -66,14 +71,9 @@ describe("agent avatar prewarm ordering and bounded pipelining", () => {
     cleanups.push(() => service.close());
 
     const paletteCount = AGENT_PALETTE_IDS.length + 1;
-    const warmed = await service.prewarmCommonRest();
-    expect(warmed).toBe(paletteCount * DEFAULT_AGENT_AVATAR_PREWARM_TARGETS.length);
+    expect(await service.prewarmCommonRest()).toBe(paletteCount * DEFAULT_AGENT_AVATAR_PREWARM_TARGETS.length);
     expect(seenTargets).toEqual(DEFAULT_AGENT_AVATAR_PREWARM_TARGETS);
-
-    const firstPortrait128Index = render.mock.calls.findIndex(
-      ([req]) => req.view === "portrait" && req.size === 128,
-    );
-    expect(firstPortrait128Index).toBe(paletteCount * 2);
+    expect(render.mock.calls.findIndex(([req]) => req.view === "portrait" && req.size === 128)).toBe(paletteCount * 2);
   });
 
   it("reserves at least one pool slot for foreground renders and pipelines across bounded concurrency", async () => {
@@ -102,10 +102,7 @@ describe("agent avatar prewarm ordering and bounded pipelining", () => {
       }
     });
 
-    const service = createAgentAvatarService(null, render, {
-      prewarmSizes: [24],
-      prewarmConcurrency: 2,
-    });
+    const service = createAgentAvatarService(null, render, { prewarmSizes: [24], prewarmConcurrency: 2 });
     cleanups.push(() => service.close());
 
     const prewarmPromise = service.prewarmCommonRest();
@@ -114,18 +111,86 @@ describe("agent avatar prewarm ordering and bounded pipelining", () => {
     expect(active).toBe(2);
 
     gates.splice(0).forEach((release) => release());
-    const warmed = await prewarmPromise;
-    expect(warmed).toBe(AGENT_PALETTE_IDS.length + 1);
+    expect(await prewarmPromise).toBe(AGENT_PALETTE_IDS.length + 1);
     expect(peak).toBe(2);
+  });
+
+  it("clamps pool prewarmConcurrency to poolPrewarmCap so foreground renders start while background renders are blocked", async () => {
+    const samplePng = await makeSyntheticPng(64);
+    const maxSlots = DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY;
+    const expectedCap = Math.max(1, maxSlots - 1);
+    let activeSlots = 0;
+    let activeLow = 0;
+    let peakLow = 0;
+    let foregroundStartedWithActiveLow = -1;
+    const lowGates: Array<() => void> = [];
+    const waitQueue: Array<() => void> = [];
+
+    poolOverride.factory = () => ({
+      render(_req: AgentAvatarRequest, opts?: AgentAvatarRenderOptions): Promise<Buffer> {
+        const priority = opts?.priority ?? "high";
+        return new Promise<Buffer>((resolve) => {
+          const start = () => {
+            activeSlots++;
+            if (priority === "low") {
+              activeLow++;
+              peakLow = Math.max(peakLow, activeLow);
+              lowGates.push(() => {
+                activeLow--;
+                activeSlots--;
+                resolve(samplePng);
+                waitQueue.shift()?.();
+              });
+            } else {
+              foregroundStartedWithActiveLow = activeLow;
+              activeSlots--;
+              resolve(samplePng);
+              waitQueue.shift()?.();
+            }
+          };
+          if (activeSlots < maxSlots) start();
+          else waitQueue.push(start);
+        });
+      },
+      promote: () => false,
+      prewarm: () => false,
+      close: async () => { lowGates.splice(0).forEach((release) => release()); },
+      dispose: async () => {},
+      workerCount: 0,
+      idleCount: 0,
+    });
+
+    const service = createAgentAvatarService(null, undefined, {
+      prewarmSizes: [24],
+      prewarmConcurrency: maxSlots + 4,
+    });
+    cleanups.push(() => service.close());
+
+    const prewarmPromise = service.prewarmCommonRest();
+    await vi.waitFor(() => expect(lowGates).toHaveLength(expectedCap));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(lowGates).toHaveLength(expectedCap);
+    expect(peakLow).toBe(expectedCap);
+    expect(activeSlots).toBe(expectedCap);
+
+    const foreground = await service.get(
+      makeReq("coral-current", { size: 64, scale: 1, pose: "working", view: "front" }),
+      "foreground-browser",
+    );
+    expect(foregroundStartedWithActiveLow).toBe(expectedCap);
+    expect(lowGates).toHaveLength(expectedCap);
+    expect(await sharp(foreground.bytes).metadata()).toMatchObject({ width: 64, height: 64, format: "png" });
+
+    startTaskDrain({ purpose: "idle" });
+    lowGates.splice(0).forEach((release) => release());
+    expect(await prewarmPromise).toBe(expectedCap);
   });
 
   it("enforces prewarmBudgetBytes strictly without overshooting under concurrent prewarm", async () => {
     const samplePng = await makeSyntheticPng(48);
     const gates: Array<() => void> = [];
     const renderOne = vi.fn(async () => {
-      if (gates.length < 2) {
-        await new Promise<void>((resolve) => gates.push(resolve));
-      }
+      if (gates.length < 2) await new Promise<void>((resolve) => gates.push(resolve));
       return samplePng;
     });
 
@@ -143,22 +208,9 @@ describe("agent avatar prewarm ordering and bounded pipelining", () => {
     expect(await pOne).toBe(1);
     expect(renderOne).toHaveBeenCalledTimes(2);
 
-    await fitOneService.get({
-      appearance: appearanceForPalette(AGENT_PALETTE_IDS[0]),
-      size: 24,
-      scale: 2,
-      pose: "rest",
-      muted: false,
-    });
+    await fitOneService.get(makeReq(AGENT_PALETTE_IDS[0]));
     expect(renderOne).toHaveBeenCalledTimes(2);
-
-    await fitOneService.get({
-      appearance: appearanceForPalette(AGENT_PALETTE_IDS[1]),
-      size: 24,
-      scale: 2,
-      pose: "rest",
-      muted: false,
-    });
+    await fitOneService.get(makeReq(AGENT_PALETTE_IDS[1]));
     expect(renderOne).toHaveBeenCalledTimes(3);
 
     const renderThree = vi.fn(async () => samplePng);
@@ -168,7 +220,6 @@ describe("agent avatar prewarm ordering and bounded pipelining", () => {
       prewarmConcurrency: 2,
     });
     cleanups.push(() => fitThreeService.close());
-
     expect(await fitThreeService.prewarmCommonRest()).toBe(3);
   });
 
@@ -180,52 +231,15 @@ describe("agent avatar prewarm ordering and bounded pipelining", () => {
       return samplePng;
     });
 
-    const service = createAgentAvatarService(null, render, {
-      prewarmSizes: [24],
-      prewarmConcurrency: 2,
-    });
+    const service = createAgentAvatarService(null, render, { prewarmSizes: [24], prewarmConcurrency: 2 });
     cleanups.push(() => service.close());
 
     const prewarmPromise = service.prewarmCommonRest();
     await vi.waitFor(() => expect(gates).toHaveLength(2));
-
     startTaskDrain({ purpose: "idle" });
     gates.splice(0).forEach((release) => release());
 
     expect(await prewarmPromise).toBe(2);
     expect(render).toHaveBeenCalledTimes(2);
   });
-
-  it("serves foreground high-priority renders ahead of pipelined background prewarm on the worker pool", async () => {
-    const service = createAgentAvatarService(null, undefined, {
-      prewarmWorker: true,
-      prewarmSizes: [24, 32],
-      prewarmPortraitSizes: [128],
-    });
-    cleanups.push(() => service.close());
-
-    let prewarmFinished = false;
-    const prewarmPromise = service.prewarmCommonRest().then((count) => {
-      prewarmFinished = true;
-      return count;
-    });
-
-    const foreground = await service.get(
-      {
-        appearance: appearanceForPalette("coral-current"),
-        size: 64,
-        scale: 1,
-        pose: "working",
-        muted: false,
-        view: "front",
-      },
-      "foreground-browser",
-    );
-
-    expect(await sharp(foreground.bytes).metadata()).toMatchObject({ width: 64, height: 64, format: "png" });
-    expect(prewarmFinished).toBe(false);
-
-    const warmed = await prewarmPromise;
-    expect(warmed).toBe((AGENT_PALETTE_IDS.length + 1) * 3);
-  }, 20_000);
 });
