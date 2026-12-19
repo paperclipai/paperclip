@@ -531,6 +531,61 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         env: {},
       });
     });
+    it.each([
+      ["the same account", "A", true, true],
+      ["a different account", "B", true, true],
+      ["missing account metadata", null, true, true],
+      ["a revoked grant on an active connection", "B", true, false],
+      ["an active grant on an archived connection", "B", false, true],
+    ] as const)(
+      "ignores a retired dedicated grant with %s when one live grant remains",
+      async (_label, retiredUserId, revokeGrant, archiveConnection) => {
+        const input = await seed();
+        const live = await grant(input, "A", true);
+        const retired = await grant(input, retiredUserId ?? "B", true);
+        if (retiredUserId === null)
+          await db
+            .update(connectionGrants)
+            .set({ providerTenant: null })
+            .where(eq(connectionGrants.id, retired.id));
+        if (revokeGrant)
+          await db
+            .update(connectionGrants)
+            .set({ status: "revoked" })
+            .where(eq(connectionGrants.id, retired.id));
+        if (archiveConnection)
+          await db
+            .update(toolConnections)
+            .set({ enabled: false, status: "archived" })
+            .where(eq(toolConnections.id, retired.connectionId));
+        expect(
+          await resolveManagedGitHubIdentitySelection(db, input.companyId, {
+            agentId: input.agentId,
+            responsibleUserId: "A",
+          }),
+        ).toMatchObject({
+          configured: true,
+          identitySource: "dedicated",
+          grant: { id: live.id },
+        });
+      },
+    );
+    it("still rejects two live dedicated grants for different accounts", async () => {
+      const input = await seed();
+      await grant(input, "A", true);
+      await grant(input, "B", true);
+      const selection = await resolveManagedGitHubIdentitySelection(
+        db,
+        input.companyId,
+        { agentId: input.agentId, responsibleUserId: "A" },
+      );
+      expect(selection).toMatchObject({
+        configured: true,
+        identitySource: "dedicated",
+        error: "More than one managed GitHub identity matches this run",
+      });
+      expect(selection.grant).toBeUndefined();
+    });
     it("honors dedicated overrides and never substitutes personal credentials when revoked or disabled", async () => {
       const input = await seed();
       await grant(input, "A");
