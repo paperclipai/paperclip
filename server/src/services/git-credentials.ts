@@ -456,8 +456,20 @@ export async function resolveManagedGitHubIdentitySelection(
         return grants.filter((grant) => grant.kind === "user" && delegatedIds.has(grant.id));
       })
     : [];
-  const candidates = dedicated.length > 0 ? dedicated : personal.length > 0 ? personal : delegated;
+  const tierCandidates = dedicated.length > 0 ? dedicated : personal.length > 0 ? personal : delegated;
   const identitySource = dedicated.length > 0 ? "dedicated" as const : "personal" as const;
+  // A revoked grant, or a grant on a disabled or archived connection, is
+  // retired. It must not make the one current grant look ambiguous, even
+  // when its provider account differs or its metadata is missing. Expired
+  // and reauthorization grants stay in the comparison so same-binding
+  // recovery keeps its current behavior. When every candidate is retired,
+  // keep them all so the existing unavailable errors still apply.
+  const currentCandidates = tierCandidates.filter((candidate) => {
+    const connection = githubConnections.find((row) => row.id === candidate.connectionId);
+    return candidate.status !== "revoked" && connection !== undefined && connection.enabled
+      && connection.status !== "disabled" && connection.status !== "archived";
+  });
+  const candidates = currentCandidates.length > 0 ? currentCandidates : tierCandidates;
   // Reconnecting can create another connection/grant for the same GitHub
   // account. Ambiguity is about provider identities, not the number of rows.
   // Only trust GitHub's stable account ID; equal logins or missing metadata
