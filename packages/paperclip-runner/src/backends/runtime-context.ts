@@ -5,6 +5,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { CODEX_SKILLLESS_BASE_INSTRUCTIONS } from "../contracts/codex.js";
 import { antigravitySwarmHandInInstructions, isAntigravitySwarmRoute } from "../drivers/acpx/antigravity-swarm-route.js";
 import { NATIVE_EXECUTION_INPUT_SCHEMA, NATIVE_EXECUTION_INPUT_SCHEMA_V6, NATIVE_EXECUTION_INPUT_SCHEMA_V7, NATIVE_EXECUTION_INPUT_SCHEMA_V8, NATIVE_EXECUTION_INPUT_SCHEMA_V9, NATIVE_EXECUTION_INPUT_SCHEMA_V10, type NativeExecutionInput } from "../contracts/native-execution.js";
+import { NativeProviderStateIncompatibleError } from "../contracts/native-session-backend.js";
 import {
   type NativeRuntimeContextSnapshot,
   type NativeSkillInput,
@@ -76,7 +77,7 @@ export function nativeSystemInstructions(input: NativeExecutionInput): string {
       if (recovered !== null) {
         entry = recovered;
       } else {
-        throw new Error(
+        throw new NativeProviderStateIncompatibleError(
           `native_runtime_context_instructions_missing: ${(error as Error).message}`,
           { cause: error },
         );

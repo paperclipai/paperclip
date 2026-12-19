@@ -10,7 +10,9 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import * as storageModule from "../storage/index.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
-import { materializeAsset, prepareRuntimeContextSource, rehydratePinnedInstructionAsset, rehydratePinnedSkillAssets } from "../services/native-runtime/runtime-context.js";
+import { buildNativeRuntimeContext, materializeAsset, prepareRuntimeContextSource, rehydratePinnedInstructionAsset, rehydratePinnedSkillAssets } from "../services/native-runtime/runtime-context.js";
+import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
+import { agentInstructionsService, resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { canonicalNativeRuntimeContextDigest, parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
 import { preserveRuntimeSkillAssets, hasLocalRuntimeSkillObligations, migrateRuntimeSkillAssets, stageNativeRuntimeSkillAssets } from "../services/native-runtime/runtime-skill-preservation.js";
@@ -418,6 +420,77 @@ describe("admitted unversioned runtime skill preservation", () => {
     const staged = await prepared.forStaging();
     expect(staged.instructions.bundle).toEqual(bundle);
     expect(await fs.readFile(path.join(bundle.rootPath, "AGENTS.md"), "utf8")).toBe("# Staged instruction bundle\n");
+  });
+
+  it("rehydrates an admitted multi-file durable bundle after a real save replaces agentFileRoots and container restarts", async () => {
+    const previousDurable = process.env.PAPERCLIP_DURABLE_AGENT_FILES;
+    process.env.PAPERCLIP_DURABLE_AGENT_FILES = "true";
+    try {
+      const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
+      await db.insert(companies).values({ id: companyId, name: "Durable save rehydration", issuePrefix: `S${companyId.slice(0, 6)}` });
+      await db.insert(agents).values({
+        id: agentId,
+        companyId,
+        name: "DurableSavedAgent",
+        adapterConfig: { instructionsBundleMode: "managed", instructionsEntryFile: "AGENTS.md" },
+      });
+      await db.insert(agentFileRoots).values({
+        companyId,
+        agentId,
+        generation: randomUUID(),
+        entries: [],
+      });
+      const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+      const boardActor = { type: "board" as const, userId: "local-board", source: "local_implicit" as const, isInstanceAdmin: true };
+      const revisionsSvc = agentInstructionRevisionService(db);
+      const instructionsSvc = agentInstructionsService(db);
+
+      const initialCommit = await revisionsSvc.commit({
+        companyId,
+        agentId,
+        entryFile: "AGENTS.md",
+        content: "# Admitted durable v1\n",
+        baseRevisionId: null,
+        source: "board",
+      }, boardActor);
+      await instructionsSvc.writeFile(agent!, "references/guide.md", "Durable sibling guide.\n");
+
+      const admittedContext = await buildNativeRuntimeContext({
+        db,
+        agent: agent!,
+        runId,
+        runtimeConfig: {},
+        runtimeSkillEntries: [],
+        appTools: "disabled",
+      });
+      expect(admittedContext.instructions.bundle.fileCount).toBe(2);
+
+      // Edit AGENTS.md through the real save service (replaces agentFileRoots head without inserting legacy revisions).
+      await revisionsSvc.commit({
+        companyId,
+        agentId,
+        entryFile: "AGENTS.md",
+        content: "# Edited via real save service v2\n",
+        baseRevisionId: initialCommit.revision.id,
+        source: "board",
+      }, boardActor);
+      expect(await db.select().from(agentInstructionRevisions).where(eq(agentInstructionRevisions.agentId, agentId))).toHaveLength(0);
+
+      // Simulate an ephemeral container restart: wipe runtime-context-assets AND the local managed projection.
+      await removeRuntimeAssetTree(path.dirname(path.dirname(admittedContext.instructions.bundle.rootPath)));
+      await fs.rm(resolveManagedInstructionsRoot(agent!), { recursive: true, force: true });
+      await expect(fs.lstat(admittedContext.instructions.bundle.rootPath)).rejects.toMatchObject({ code: "ENOENT" });
+
+      const rehydrated = await rehydratePinnedInstructionAsset(db, { companyId, agentId }, admittedContext);
+      expect(rehydrated.instructions.bundle).toEqual(admittedContext.instructions.bundle);
+      expect(await fs.readFile(path.join(admittedContext.instructions.bundle.rootPath, "AGENTS.md"), "utf8"))
+        .toBe("# Admitted durable v1\n");
+      expect(await fs.readFile(path.join(admittedContext.instructions.bundle.rootPath, "references", "guide.md"), "utf8"))
+        .toBe("Durable sibling guide.\n");
+    } finally {
+      if (previousDurable === undefined) delete process.env.PAPERCLIP_DURABLE_AGENT_FILES;
+      else process.env.PAPERCLIP_DURABLE_AGENT_FILES = previousDurable;
+    }
   });
 
   it("fast-paths warm stageNativeRuntimeSkillAssets via verified metadata and invalidates on durability or content change", async () => {

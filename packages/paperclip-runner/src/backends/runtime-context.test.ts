@@ -19,6 +19,7 @@ import {
   buildNativeModelEnvelope,
   type NativeExecutionInput,
 } from "../contracts/native-execution.js";
+import { NativeProviderStateIncompatibleError } from "../contracts/native-session-backend.js";
 import {
   nativeRunAttachReservedBytes,
   nativeSystemInstructions,
@@ -492,10 +493,16 @@ describe("native runtime context files", () => {
       nativeSystemInstructions(makeFallbackInput({ fileCount: 2 })),
     ).toThrow(/native_runtime_context_instructions_missing/);
 
-    // No working copy throws a structured missing-instructions error.
-    expect(() =>
-      nativeSystemInstructions(makeFallbackInput({ workingCopy: undefined })),
-    ).toThrow(/native_runtime_context_instructions_missing/);
+    // No working copy throws a permanent NativeProviderStateIncompatibleError with a structured reason.
+    let missingError: unknown;
+    try {
+      nativeSystemInstructions(makeFallbackInput({ workingCopy: undefined }));
+    } catch (error) {
+      missingError = error;
+    }
+    expect(missingError).toBeInstanceOf(NativeProviderStateIncompatibleError);
+    expect((missingError as NativeProviderStateIncompatibleError).code).toBe("native_provider_state_incompatible");
+    expect((missingError as Error).message).toMatch(/native_runtime_context_instructions_missing/);
 
     // Symlink escape inside workingCopy is refused.
     writeFileSync(join(temporaryRoot, "secret.md"), content);
