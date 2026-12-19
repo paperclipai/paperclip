@@ -8,7 +8,7 @@ import { once } from "node:events";
 import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import type { Db } from "@paperclipai/db";
 import { activityLog, agents, applyPendingMigrations, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environments, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
-import { eq, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { classifyEnvironmentCapabilities, environmentRuntimeService } from "../environment-runtime.js";
@@ -421,6 +421,39 @@ describePostgres("heartbeat recovery module ownership", () => {
     } finally {
       await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.id));
       await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    }
+  });
+
+  it("keeps a lost run from scheduling a recovery retry while the agent is at its run limit", async () => {
+    const run = await seedLostLegacyRun({
+      contextSnapshot: { issueId: randomUUID(), wakeReason: "issue_assigned" },
+      runnerProfileJson: { adapterDispatch: { adapterType: "claude_local" } },
+      adapterConfig: {},
+      controllerLeaseExpiresAt: new Date(0),
+    });
+    const [agent] = await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } })
+      .where(eq(agents.id, run.agentId)).returning();
+    const [other] = await db.insert(heartbeatRuns).values({ companyId: run.companyId, agentId: run.agentId,
+      status: "running", invocationSource: "assignment" }).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(agent);
+    deps.setRunStatusFromLive.mockImplementation(async (id, status, fromStatuses, patch) => {
+      const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id));
+      if (!current || !fromStatuses.includes(current.status)) return { updated: false, run: current ?? null };
+      const [updated] = await db.update(heartbeatRuns).set({ ...patch, status }).where(eq(heartbeatRuns.id, id)).returning();
+      return { updated: true, run: updated };
+    });
+    try {
+      expect(await createHeartbeatRecovery(db, deps).recoverActiveExecutions({ companyId: run.companyId, runId: run.id },
+        { staleThresholdMs: 0 })).toEqual([run.id]);
+      expect(deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+      expect(deps.releaseIssueExecutionAndPromote).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ id: run.id }), { suppressImmediateRecovery: true });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, run.agentId))).toHaveLength(2);
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, other.id)))[0]).toMatchObject({ status: "running" });
+    } finally {
+      await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.id));
+      await db.delete(heartbeatRuns).where(inArray(heartbeatRuns.id, [run.id, other.id]));
     }
   });
 

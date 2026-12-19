@@ -78,6 +78,7 @@ import {
 import { readNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
+import { agentRunLimitReached } from "../heartbeat/run-slot-admission.js";
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -205,6 +206,8 @@ export async function claimNativeSessionResumptions(input: {
 
       const agent = await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run, coordinator });
       if (!agent) return false;
+      if (await agentRunLimitReached(tx as unknown as Db, { companyId: row.run.companyId,
+        agentId: row.run.agentId, excludeRunIds: [row.run.id], heldBehindIssueIds: [issue.id] })) return false;
 
       const profile = row.run.runnerProfileJson ?? {};
       const persistedInput = profile.nativeExecutionInput;

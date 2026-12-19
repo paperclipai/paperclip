@@ -141,6 +141,25 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     await db.execute(sql`truncate table companies restart identity cascade`);
   });
 
+  it("rejects a direct timer wake while the agent already has a live run", async () => {
+    const [company] = await db.insert(companies).values({ name: "Timer busy", issuePrefix: "TB" }).returning();
+    const [agent] = await db.insert(agents).values({ companyId: company.id, name: "Busy timer agent", status: "idle",
+      adapterType: "process", runtimeConfig: { heartbeat: { enabled: true, intervalSec: 60 } } }).returning();
+    const [liveRun] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
+      status: "running", invocationSource: "assignment" }).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(agent);
+    const queue = createHeartbeatQueue(db, deps);
+    expect(await queue.enqueueWakeup(agent.id, { source: "timer", triggerDetail: "system", reason: "heartbeat_timer",
+      requestedByActorType: "system", requestedByActorId: "heartbeat_scheduler" })).toBeNull();
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agent.id))).toHaveLength(1);
+    const requests = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agent.id));
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ status: "skipped", reason: "heartbeat.timer.agent_busy",
+      payload: { heartbeatSkip: { runId: liveRun.id, status: "running" } } });
+    expect(deps.executeRun).not.toHaveBeenCalled();
+  });
+
   it.each([
     { provider: "codex" }, { provider: "acpx", acpxAgent: "antigravity" }, { provider: "muse" },
   ])("rejects direct taskless timer wakes for $provider before a run or request can be persisted", async adapterConfig => {
@@ -1498,6 +1517,8 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
 
   it.each(["running", "failed"])("resumes the %s native owner before promoting its queued waiter", async status => {
     const { run, issue, agent, company } = await fixture(status);
+    const [limitedAgent] = await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } })
+      .where(eq(agents.id, agent.id)).returning();
     await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issue.id, runnerProfileJson: {
       nativeExecutionInput: { binding: { runId: run.id } },
       sessionCheckpoint: { providerSessionId: "original-session" },
@@ -1508,7 +1529,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       status: "queued", invocationSource: "assignment", responsibleUserId: "queue-test-user", contextSnapshot: { issueId: issue.id },
     }).returning();
     const deps = callbacks(db);
-    deps.getAgent.mockResolvedValue(agent);
+    deps.getAgent.mockResolvedValue(limitedAgent);
     deps.instanceSettings.getExperimental.mockResolvedValue({ enableNativeRunner: true } as Awaited<ReturnType<HeartbeatQueueDependencies["instanceSettings"]["getExperimental"]>>);
     const queue = createHeartbeatQueue(db, deps);
     expect(await queue.claimQueuedRun(waiter)).toBeNull();
@@ -1521,6 +1542,28 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issue.id));
     expect(await queue.claimQueuedRun(waiter)).toMatchObject({ id: waiter.id, status: "running" });
     expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0].executionRunId).toBe(waiter.id);
+  });
+
+  it("keeps a native owner behind another task's run at the concurrency limit", async () => {
+    const { run, issue, agent, company } = await fixture("running");
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } })
+      .where(eq(agents.id, agent.id));
+    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issue.id, runnerProfileJson: {
+      nativeExecutionInput: { binding: { runId: run.id } },
+      sessionCheckpoint: { providerSessionId: "original-session" },
+    } }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId: company.id,
+      issueId: issue.id, phase: "retryable_failure", attempt: 1 });
+    const [otherIssue] = await db.insert(issues).values({ companyId: company.id, title: "Other task",
+      status: "todo", assigneeAgentId: agent.id }).returning();
+    const [otherRun] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
+      status: "queued", invocationSource: "assignment", contextSnapshot: { issueId: otherIssue.id } }).returning();
+    expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "owner", runIds: [run.id],
+      deferIneligible: false })).toEqual([]);
+    await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, otherRun.id));
+    const claims = await claimNativeSessionResumptions({ db, runnerInstanceId: "owner", runIds: [run.id],
+      deferIneligible: false });
+    expect(claims.map(claim => claim.runId)).toEqual([run.id]);
   });
 
   it.each(["direct", "batch"] as const)("keeps fresh work queued across a held external connection on the %s path", async path => {
