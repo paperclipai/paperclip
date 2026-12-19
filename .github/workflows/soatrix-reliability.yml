@@ -9,11 +9,15 @@ concurrency:
   # Do not cancel a running qualification in favor of a newer push.
   group: soatrix-regression-${{ github.ref }}
   cancel-in-progress: false
+# The release-critical checks run as three parallel jobs on fresh runners so
+# the master release pipeline is not serialized behind one long job. The
+# deploy job in soatrix-paired-images.yml requires every job here to pass.
 jobs:
-  regression:
+  server:
+    name: server
     if: github.repository == 'Soatrix/paperclip' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     services:
       postgres:
         image: postgres:18
@@ -56,9 +60,8 @@ jobs:
       - name: Verify qualification report gate
         id: qualification_gate
         run: node --test .github/scripts/soatrix-vitest-qualification.test.mjs
-      # The independent release-critical checks use the same prepared checkout.
-      # A failed test must fail the job, but must not hide other failures.
-      # Only failed setup/report-gate prerequisites or cancellation stop them.
+      # Independent release-critical checks share this prepared checkout.
+      # A failed test fails the job without hiding the other results.
       - name: Server regression tests (disposable PostgreSQL 18)
         if: ${{ !cancelled() && steps.qualification_setup.outcome == 'success' && steps.qualification_gate.outcome == 'success' }}
         working-directory: server
@@ -123,6 +126,58 @@ jobs:
           filter='revalidates admitted automatic Retry at provider handoff'
           pnpm exec vitest run --maxWorkers=1 --retry=0 --reporter=default --reporter=json --outputFile="$RUNNER_TEMP/automatic-retry-handoff.json" src/modules/run-dispatch/adapters/postgres.test.ts -t "$filter"
           node "$GITHUB_WORKSPACE/.github/scripts/soatrix-vitest-report.mjs" "$RUNNER_TEMP/automatic-retry-handoff.json" "$filter" 6 src/modules/run-dispatch/adapters/postgres.test.ts
+      - name: Record validation scope
+        run: |
+          echo "### Soatrix targeted regression checks (server)" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Source: `%s`\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          echo "This run is not a production qualification or release approval." >> "$GITHUB_STEP_SUMMARY"
+  runner-db:
+    name: runner-db
+    if: github.repository == 'Soatrix/paperclip' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: paperclip_test
+          POSTGRES_PASSWORD: disposable_ci_only
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U paperclip_test -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      PAPERCLIP_TEST_POSTGRES_ADMIN_URL: postgresql://paperclip_test:disposable_ci_only@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify exact checkout identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf 'Qualification checkout: %s\n' "$GITHUB_SHA"
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86
+        with:
+          version: 9.15.4
+          run_install: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install dependencies and prepare shared packages
+        id: qualification_setup
+        uses: ./.github/actions/setup-ci-dependencies
+        with:
+          save-cache: 'false'
+      - name: Verify qualification report gate
+        id: qualification_gate
+        run: node --test .github/scripts/soatrix-vitest-qualification.test.mjs
       - name: Compile real Runner and synthetic provider binaries
         if: ${{ !cancelled() && steps.qualification_setup.outcome == 'success' && steps.qualification_gate.outcome == 'success' }}
         id: runner_build
@@ -157,10 +212,71 @@ jobs:
           )
           pnpm exec vitest run --maxWorkers=1 --retry=0 --reporter=default --reporter=json --outputFile="$RUNNER_TEMP/ownership-documents.json" "${suites[@]}"
           node "$GITHUB_WORKSPACE/.github/scripts/soatrix-vitest-report.mjs" "$RUNNER_TEMP/ownership-documents.json" - 1 "${suites[@]}"
-      # Once Runner compilation and typechecking have passed, these independent
-      # suites must report their own results even if a preceding suite failed.
-      # Do not use continue-on-error: any failure still fails the job and blocks
-      # exact-SHA paired-image publication. Cancellation still stops the work.
+      - name: Record validation scope
+        run: |
+          echo "### Soatrix targeted regression checks (runner-db)" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Source: `%s`\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          echo "This run is not a production qualification or release approval." >> "$GITHUB_STEP_SUMMARY"
+  runner-native:
+    name: runner-native
+    if: github.repository == 'Soatrix/paperclip' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: paperclip_test
+          POSTGRES_PASSWORD: disposable_ci_only
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U paperclip_test -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      PAPERCLIP_TEST_POSTGRES_ADMIN_URL: postgresql://paperclip_test:disposable_ci_only@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify exact checkout identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf 'Qualification checkout: %s\n' "$GITHUB_SHA"
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86
+        with:
+          version: 9.15.4
+          run_install: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install dependencies and prepare shared packages
+        id: qualification_setup
+        uses: ./.github/actions/setup-ci-dependencies
+        with:
+          save-cache: 'false'
+      - name: Verify qualification report gate
+        id: qualification_gate
+        run: node --test .github/scripts/soatrix-vitest-qualification.test.mjs
+      - name: Compile real Runner and synthetic provider binaries
+        if: ${{ !cancelled() && steps.qualification_setup.outcome == 'success' && steps.qualification_gate.outcome == 'success' }}
+        id: runner_build
+        working-directory: packages/paperclip-runner
+        run: pnpm run build:rust
+      - name: Typecheck Runner
+        if: ${{ !cancelled() && steps.runner_build.outcome == 'success' }}
+        id: runner_typecheck
+        working-directory: packages/paperclip-runner
+        run: pnpm run typecheck:typescript
+      # Once the Runner compiles and typechecks, these independent suites
+      # report their own results even if a preceding one failed. Any failure
+      # still fails the job and blocks deployment.
       - name: Provider rate-limit and durable ACPX dispatch qualification
         if: ${{ !cancelled() && steps.runner_build.outcome == 'success' && steps.runner_typecheck.outcome == 'success' }}
         working-directory: packages/paperclip-runner
@@ -269,6 +385,6 @@ jobs:
           done
       - name: Record validation scope
         run: |
-          echo "### Soatrix targeted regression checks" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Soatrix targeted regression checks (runner-native)" >> "$GITHUB_STEP_SUMMARY"
           printf 'Source: `%s`\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
           echo "This run is not a production qualification or release approval." >> "$GITHUB_STEP_SUMMARY"

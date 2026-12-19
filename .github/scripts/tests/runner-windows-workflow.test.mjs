@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
-const workflow = readFileSync(new URL("../../workflows/runner-windows.yml", import.meta.url), "utf8");
+const workflow = readFileSync(new URL("../../retired-workflows/runner-windows.yml", import.meta.url), "utf8");
 
 function pathFilter(event) {
   const block = workflow.split(`\n  ${event}:\n`)[1]?.split(/\n  \S/)[0];

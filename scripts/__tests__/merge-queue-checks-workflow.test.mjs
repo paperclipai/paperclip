@@ -8,6 +8,8 @@ import { workflowJobBlocks } from "../application-node-policy.mjs";
 
 const directory = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", ".github", "workflows");
 const load = name => readFileSync(path.join(directory, name), "utf8");
+// Soatrix retires the merge-queue maintenance and release parity workflows too.
+const loadRetired = name => readFileSync(path.join(directory, "..", "retired-workflows", name), "utf8");
 // Soatrix retires the upstream merge queue: the snapshot is kept for contract
 // tests and future reconciliation (see .github/retired-workflows/README.md).
 const workflow = readFileSync(path.join(directory, "..", "retired-workflows", "merge-queue-checks.yml"), "utf8");
@@ -74,7 +76,7 @@ test("pr-trusted isolates parallel speculative merge groups and guards PR/queue 
 });
 
 test("queue maintenance executes only protected master code with separate status-write permission", () => {
-  const maintenance = load("merge-queue-maintenance.yml");
+  const maintenance = loadRetired("merge-queue-maintenance.yml");
   assert.match(maintenance, /actions: write/);
   assert.match(maintenance, /checks: write/);
   assert.match(maintenance, /types: \[requested, completed\]/);
@@ -88,7 +90,7 @@ test("queue maintenance executes only protected master code with separate status
 });
 
 test("release parity qualification validates candidate runtime, routing, planning, and merge-queue contracts on hosted runners", () => {
-  const qualification = load("ci-release-qualification.yml");
+  const qualification = loadRetired("ci-release-qualification.yml");
   assert.ok(qualification.includes("permissions:\n  contents: read\n  actions: read\n"));
   assert.doesNotMatch(qualification, /secrets:|environment:|id-token:|runs-on\/fleet=/);
   assert.ok(qualification.includes("      - .github/workflows/merge-queue-checks.yml"));

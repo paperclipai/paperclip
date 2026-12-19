@@ -24,9 +24,16 @@ remove its entries here in the same commit and say why in the PR.
    chat-provenance rule in one file, which caused most of its CI failures.
 3. Never delete a test to make CI pass. When an upstream test reads a workflow
    that the fork retired, point it at `.github/retired-workflows/` instead.
+   When upstream edits a retired workflow, git reports a modify/delete
+   conflict. Resolve it by applying the edit to the copy in
+   `.github/retired-workflows/` and keeping the file deleted from
+   `.github/workflows/`. Never restore a retired workflow, and never add a
+   macOS, Windows or arm64 job: production is linux/amd64.
+   `.github/scripts/tests/soatrix-retired-workflows.test.mjs` fails the
+   `ci / policy` job if either happens.
 4. When an upstream test contradicts a deliberate fork behavior, change only
    the assertion that differs and mark it with a `Soatrix` comment.
-5. Run `node --test .github/scripts/tests/soatrix-fork-inventory.test.mjs`.
+5. Run `node --test .github/scripts/tests/soatrix-fork-inventory.test.mjs .github/scripts/tests/soatrix-retired-workflows.test.mjs`.
 
 ## Fork behaviors by area
 
@@ -120,8 +127,12 @@ remove its entries here in the same commit and say why in the PR.
 ### Known divergences kept on purpose
 - `headless-e2e-sdk-cli.test.ts`: the fork's split of the CLI scenario is kept;
   upstream made an equivalent split.
-- `scripts/application-node-policy.mjs` omits the retired `docker.yml` and
-  `docker-merge-group.yml`.
+- `scripts/application-node-policy.mjs` omits the retired `docker.yml`,
+  `docker-merge-group.yml` and `macos-runner-runtime.yml`.
+- CI runs on Linux only: macOS, Windows and arm64 checks plus upstream-only
+  merge-queue, benchmark, lockfile-bot and agent-image workflows are retired
+  (see `.github/retired-workflows/README.md`). `runner-image.yml` builds only
+  linux/amd64 on pull requests.
 
 ## Guarded test files
 
@@ -134,6 +145,7 @@ remove its entries here in the same commit and say why in the PR.
 .github/scripts/tests/docker-pid1-prewarm.test.mjs
 .github/scripts/tests/lockfile-refresh-workflows.test.mjs
 .github/scripts/tests/lockfile-trust.test.mjs
+.github/scripts/tests/soatrix-retired-workflows.test.mjs
 .github/scripts/tests/notify-pr-merge-review.test.mjs
 .github/scripts/tests/post-merge-runner-routing.test.mjs
 .github/scripts/tests/runner-loss-rerun.test.mjs
@@ -234,6 +246,8 @@ tests/runner-e2e/workflow-target.test.ts
 Each line is `path :: test name` for a test that the fork added.
 
 ```text
+.github/scripts/tests/soatrix-retired-workflows.test.mjs :: no retired workflow is active again
+.github/scripts/tests/soatrix-retired-workflows.test.mjs :: active workflows run only on Linux x64 in this fork
 .github/scripts/soatrix-vitest-qualification.test.mjs :: requires each named suite, with passing tests
 .github/scripts/soatrix-vitest-qualification.test.mjs :: checks filtered tests without treating intentional exclusions as failures
 .github/scripts/tests/lockfile-trust.test.mjs :: pr command admits the exact lock content of a merged upstream commit

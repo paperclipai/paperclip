@@ -67,6 +67,10 @@ export function createLocalDiskStorageProvider(baseDir: string): StorageProvider
       const contentLength = input.range
         ? input.range.end - input.range.start + 1
         : stat.size;
+      // A stream created with an already-aborted signal emits 'error' on the
+      // next tick, before the caller's await resumes and attaches a listener.
+      // That unhandled error crashes the process, so reject here instead.
+      input.signal?.throwIfAborted();
       return {
         stream: createReadStream(filePath, { ...streamOptions, signal: input.signal }),
         contentLength,

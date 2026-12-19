@@ -7,7 +7,7 @@ import YAML from "yaml";
 const read = path => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 
 test("the macOS producer builds the pinned executable on its native target and tests the real server", () => {
-  const workflow = YAML.parse(read(".github/workflows/macos-runner-runtime.yml"));
+  const workflow = YAML.parse(read(".github/retired-workflows/macos-runner-runtime.yml"));
   assert.equal(workflow.jobs.build["runs-on"], "macos-15");
   assert.deepEqual(workflow.permissions, { contents: "read", actions: "read" });
   const steps = workflow.jobs.build.steps;

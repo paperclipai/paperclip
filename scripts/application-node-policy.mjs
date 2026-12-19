@@ -1,7 +1,6 @@
 export const applicationNodeWorkflows = [
   ".github/workflows/pr-trusted.yml",
   ".github/workflows/release-verify.yml",
-  ".github/workflows/macos-runner-runtime.yml",
 ];
 
 export function workflowJobBlocks(source) {
@@ -45,8 +44,7 @@ export function applicationNodePolicy({ version, dockerfile, workflows }) {
         if (fields !== Number(version !== undefined) + Number(pin !== undefined)) {
           failures.push(`${file}: ${job} has an ambiguous Node version setting`);
         }
-        const toolchain = (file === ".github/workflows/release-verify.yml" && job === "runner_binaries")
-          || (file === ".github/workflows/macos-runner-runtime.yml" && job === "build");
+        const toolchain = file === ".github/workflows/release-verify.yml" && job === "runner_binaries";
         if (toolchain) {
           if (version !== "24.21.0" || pin !== undefined) {
             failures.push(`${file}: ${job} must preserve its Node 24.21.0 artifact toolchain`);

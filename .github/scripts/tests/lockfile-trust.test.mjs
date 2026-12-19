@@ -363,7 +363,7 @@ test('workflows run the trust policy from trusted code and pass the verified has
   assert.match(pr, /PAPERCLIP_CI_PR_AUTHOR: \$\{\{ github\.event\.pull_request\.user\.login \}\}/);
   assert.doesNotMatch(pr, /github\.head_ref != 'chore\/refresh-lockfile'/);
 
-  const refresh = readFileSync('.github/workflows/refresh-lockfile.yml', 'utf8');
+  const refresh = readFileSync('.github/retired-workflows/refresh-lockfile.yml', 'utf8');
   assert.match(refresh, /node \.github\/scripts\/lockfile-trust\.mjs merged/);
   assert.match(refresh, /--refresh --trusted-lock-sha256 "\$TRUSTED_LOCK_SHA256"/);
   assert.ok(refresh.indexOf('lockfile-trust.mjs merged') < refresh.indexOf('--trusted-lock-sha256'));

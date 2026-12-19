@@ -198,7 +198,7 @@ test('cache restores are exact and only a frozen canonical master push can publi
 
 
 test('paired test timings remain available when lifecycle hooks disable materialized caching', () => {
-  const workflow = readFileSync(new URL('../../workflows/ci-work-benchmark.yml', import.meta.url), 'utf8');
+  const workflow = readFileSync(new URL('../../retired-workflows/ci-work-benchmark.yml', import.meta.url), 'utf8');
   const step = name => workflow.split(`      - name: ${name}\n`)[1].split('      - name:')[0];
   for (const name of ['Save PR-scoped qualification dependencies', 'Save PR-scoped qualification builds',
     'Remove materialized outputs before restore', 'Qualify a real warm restore',

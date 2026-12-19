@@ -22,6 +22,7 @@ Read the doc that matches your change before you start:
 | Schema, migrations, DB clients | `doc/DATABASE.md` |
 | An Apps catalog connection | `doc/connections/CONNECTOR-PLAYBOOK.md` (the canonical connection authoring runbook) |
 | Anything under `ui/` | `DESIGN.md` |
+| An upstream merge, or anything under `.github/` (Soatrix fork) | `doc/SOATRIX-FORK-INVENTORY.md`. Retired workflows stay in `.github/retired-workflows/`; never restore them to `.github/workflows/` |
 
 ### Scoped repository rules
 
