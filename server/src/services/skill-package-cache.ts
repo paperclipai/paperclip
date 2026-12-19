@@ -2,7 +2,25 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { and, eq, inArray } from "drizzle-orm";
 import { companySkillRepositorySnapshots as snapshots, type Db } from "@paperclipai/db";
-import { ensureSkillCacheDirectory } from "./skill-version-cache.js";
+import { withDirectoryPublicationLock } from "@paperclipai/adapter-utils/workspace-restore-merge";
+import { resolvePaperclipInstanceRoot } from "../home-paths.js";
+
+/** Never traverse a symlink below the configured instance root. */
+export async function ensureSkillCacheDirectory(directory: string, create = false) {
+  const root = path.resolve(resolvePaperclipInstanceRoot());
+  const relative = path.relative(root, directory);
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("Skill cache escaped instance root");
+  if (create) await fs.mkdir(root, { recursive: true });
+  let cursor = root;
+  for (const part of relative.split(path.sep)) {
+    cursor = path.join(cursor, part);
+    if (create) await fs.mkdir(cursor).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") throw error;
+    });
+    const stat = await fs.lstat(cursor);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Unsafe skill cache directory");
+  }
+}
 
 const MAX_BYTES = 512 * 1024 * 1024;
 const MAX_PACKAGES = 64;
@@ -26,11 +44,11 @@ export async function withActiveSkillPackage<T>(directory: string, action: () =>
   }
 }
 
-/** Called only after a cold fill, under the company cache lock. Never on a warm
- * check. Version projections and run pins have their own existing retention. */
+/** Trim disposable package directories only after a cold fill. Verify durable
+ * bytes before acquiring the candidate's publication lock. */
 export async function trimSkillPackageCache(db: Db, companyId: string, directory: string,
   verifyDurable: (id: string, signal: AbortSignal) => Promise<boolean>,
-  removeVerified: (action: () => Promise<void>) => Promise<void> = action => action(), cancellation?: AbortSignal) {
+  cancellation?: AbortSignal) {
   cancellation?.throwIfAborted();
   const parent = path.dirname(directory);
   await ensureSkillCacheDirectory(parent);
@@ -78,7 +96,7 @@ export async function trimSkillPackageCache(db: Db, companyId: string, directory
     // excess until the next cold fill can confirm a durable copy independently.
     if (byId.has(entry.id) && !await verifyDurable(entry.id, signal)) break;
     let removed = false;
-    await removeVerified(async () => {
+    await withDirectoryPublicationLock(entry.location, async () => {
       if (activePackages.has(entry.location) || (used.get(entry.location) ?? entry.lastUsed) > entry.lastUsed) return;
       await fs.rm(entry.location, { recursive: true, force: true });
       await fs.rm(path.join(parent, `${entry.id}.json`), { force: true });

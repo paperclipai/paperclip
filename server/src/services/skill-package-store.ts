@@ -1,6 +1,7 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { recoverSkillPackage, skillPackageRecoveryReader } from "./skill-package-recovery.js";
-import { isSkillPackageActive, touchSkillPackage, trimSkillPackageCache, withActiveSkillPackage } from "./skill-package-cache.js";
+import { withDirectoryPublicationLock } from "@paperclipai/adapter-utils/workspace-restore-merge";
+import { ensureSkillCacheDirectory, isSkillPackageActive, touchSkillPackage, trimSkillPackageCache, withActiveSkillPackage } from "./skill-package-cache.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { constants, createReadStream, createWriteStream, promises as fs } from "node:fs";
@@ -19,7 +20,6 @@ import { currentControllerBootId, currentControllerProcessStamp, readCurrentCont
 import { effectiveControllerLeaseRenewMs, effectiveControllerLeaseTtlMs, proveControllerInstance } from "./controller-instance-lease.js";
 import { proveOwnerGone } from "./owner-proof.js";
 import { assertSkillSnapshotPath, skillFileBytes } from "./skill-snapshot.js";
-import { deferAfterSkillVersionCacheLock, ensureSkillCacheDirectory, hasSkillVersionCacheLock, publishSkillDirectoryAtomically, SkillCacheBusy, withSkillVersionCacheLock } from "./skill-version-cache.js";
 import { assertSkillPackageFileSize, boundedHashStream, extractSkillPackageArchive, MAX_SKILL_MANIFEST_BYTES, MAX_SKILL_PACKAGE_BYTES, packageSha256,
   skillPackageManifest, skillPackageManifestBytes, validateSkillPackageManifest, verifySkillPackageDirectory, relocateSkillPackageVerification, writeSkillPackageArchive,
   type SkillPackageManifest } from "./skill-package-files.js";
@@ -444,8 +444,8 @@ async function readBoundedObject(storage: StorageService, companyId: string, key
 
 /** Owns immutable package storage. Authorization belongs to the referencing
  * skill/source, and must be checked even when package bytes are already cached.
- * Transaction readers supply their originating DB as cacheOwner for dedicated
- * cache locks; metadata queries remain on the caller's transaction. */
+ * Transaction readers supply their originating DB for shared I/O. Metadata
+ * queries remain on the caller's transaction. */
 export function skillPackageStore(
   db: Db,
   suppliedStorage?: StorageService,
@@ -777,18 +777,12 @@ export function skillPackageStore(
         await withCacheTrimSlot(
           state.controller.signal,
           signal => withDedicatedDbConnection(cacheOwner, async database => {
-            // Verify possible eviction candidates outside both the preparation lock
-            // and the storage slot used for this fill; take the lock only to remove.
             const reader = skillPackageStore(database, activeStorage, cacheOwner);
             await trimSkillPackageCache(
               database,
               companyId,
               targetDirectory,
               (candidateId, verifySignal) => reader.verifyDurable(companyId, candidateId, verifySignal).catch(() => false),
-              async remove => {
-                try { await withSkillVersionCacheLock(cacheOwner, companyId, remove, true, "exclusive"); }
-                catch (error) { if (!(error instanceof SkillCacheBusy)) throw error; }
-              },
               signal,
             );
           }),
@@ -802,8 +796,20 @@ export function skillPackageStore(
     activeCacheTrims.add(state);
     pending.set(trimKey, state);
   }
-  // Archive reads and verification own private scratch space outside the warm
-  // preparation lock. Administrative reads briefly try that lock to publish.
+  // Only a verified staging tree may replace a damaged package. Readers of a
+  // full tree and eviction share this directory lock. Single-file readers verify
+  // the opened descriptor and recover independently on a miss.
+  async function publishPackage(staging: string, directory: string, manifest: SkillPackageManifest) {
+    return withDirectoryPublicationLock(directory, async () => {
+      if (await verifySkillPackageDirectory(directory, manifest.files)) return false;
+      await fs.rm(directory, { recursive: true, force: true });
+      await fs.rename(staging, directory);
+      relocateSkillPackageVerification(staging, directory, manifest.files);
+      touchSkillPackage(directory);
+      return true;
+    });
+  }
+
   async function withIsolatedPackage<T>(companyId: string, id: string,
     consume: (root: string, manifest: SkillPackageManifest, signal: AbortSignal) => Promise<T>, allowRecovery = true, cancellation?: AbortSignal, cacheRead = false) {
     cancellation?.throwIfAborted();
@@ -830,27 +836,10 @@ export function skillPackageStore(
         await restoreInto(row, manifest, staging, archive, signal, allowRecovery, database);
         const result = await consume(staging, manifest, signal);
         if (cacheRead) {
-          // Network, extraction, hashing and response reads all happen before
-          // this short publication lock. Busy preparation keeps its priority.
-          const paths = skillPackagePaths(companyId, id);
-          const previous = await fs.mkdtemp(path.join(parent, ".verify-"));
-          try {
-            await withSkillVersionCacheLock(cacheOwner, companyId, async () => {
-              if (isSkillPackageActive(paths.directory) || flights.get(db)?.has(`files:${paths.directory}`)) return;
-              const didPublish = await publishSkillDirectoryAtomically(
-                cacheOwner,
-                staging,
-                paths.directory,
-                () => verifySkillPackageDirectory(paths.directory, manifest.files),
-              );
-              if (didPublish) {
-                relocateSkillPackageVerification(staging, paths.directory, manifest.files);
-                touchSkillPackage(paths.directory);
-                published = true;
-              }
-            }, true, "shared");
-          } catch (error) { if (!(error instanceof SkillCacheBusy)) throw error; }
-          finally { await fs.rm(previous, { recursive: true, force: true }); }
+          const { directory } = skillPackagePaths(companyId, id);
+          if (!isSkillPackageActive(directory) && !flights.get(db)?.has(`files:${directory}`)) {
+            published = await publishPackage(staging, directory, manifest);
+          }
           if (!published && onPublishSkipped) {
             await onPublishSkipped(staging, signal);
           }
@@ -877,10 +866,7 @@ export function skillPackageStore(
         const archivePath = `${staging}.tar.gz`;
         try {
           await restoreInto(row, manifest, staging, archivePath, signal);
-          // Atomic publication under shared locks: never unlink a valid peer copy
-          // out from under concurrent readers.
-          const published = await publishSkillDirectoryAtomically(cacheOwner, staging, paths.directory, () => verifySkillPackageDirectory(paths.directory, manifest.files));
-          if (published) relocateSkillPackageVerification(staging, paths.directory, manifest.files);
+          const published = await publishPackage(staging, paths.directory, manifest);
           return { directory: paths.directory, created: published };
         } finally { await fs.rm(staging, { recursive: true, force: true }); await fs.rm(archivePath, { force: true }); }
       }, undefined, storageIo, PACKAGE_IO_DEADLINE_MS);
@@ -903,34 +889,22 @@ export function skillPackageStore(
   async function withPackage<T>(companyId: string, id: string, consume: (root: string, manifest: SkillPackageManifest) => Promise<T>) {
     const row = await descriptor(companyId, id);
     const manifest = await manifestFor(row);
-    return withSkillVersionCacheLock(db, companyId, async () => {
-      const restored = await materialize(row, manifest);
-      return withActiveSkillPackage(restored.directory, async () => {
-        touchSkillPackage(restored.directory);
-        if (restored.created) {
-          // Run package-cache trimming after the outermost shared lock releases
-          // so the try-only exclusive removal can actually acquire the lock
-          // when no other readers are active.
-          const runTrim = () => withDedicatedDbConnection(cacheOwner, async database => {
-            const reader = skillPackageStore(database, storage(), cacheOwner);
-            await trimSkillPackageCache(
-              database,
-              companyId,
-              restored.directory,
-              (candidateId, signal) => reader.verifyDurable(companyId, candidateId, signal).catch(() => false),
-              async remove => {
-                try { await withSkillVersionCacheLock(cacheOwner, companyId, remove, true, "exclusive"); }
-                catch (error) { if (!(error instanceof SkillCacheBusy)) throw error; }
-              },
-            );
-          }, { admitWithoutWaiting: true });
-          if (!deferAfterSkillVersionCacheLock(db, companyId, runTrim)) {
-            await runTrim();
-          }
-        }
-        return consume(restored.directory, manifest);
-      });
-    }, false, "shared");
+    const { directory } = skillPackagePaths(companyId, id);
+    return withActiveSkillPackage(directory, async () => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const restored = await materialize(row, manifest);
+        if (restored.created) scheduleCacheTrim(companyId, directory);
+        // A different process may have evicted the cache between the fill
+        // and this reader. Never expose a missing or unverified directory.
+        const result = await withDirectoryPublicationLock(directory, async () => {
+          if (!await verifySkillPackageDirectory(directory, manifest.files)) return null;
+          touchSkillPackage(directory);
+          return { value: await consume(directory, manifest) };
+        });
+        if (result) return result.value;
+      }
+      throw new Error("Skill package changed during preparation");
+    });
   }
   async function files(companyId: string, id: string, isolated = false): Promise<CompanySkillVersionFileInventoryEntry[]> {
     return (isolated ? withIsolatedPackage : withPackage)(companyId, id, async (root, manifest) => {
@@ -1457,7 +1431,7 @@ export function skillPackageStore(
       }
       return result;
     };
-    // Verify bytes as they are read, without holding the warm preparation lock.
+    // Verify bytes as they are read.
     // A descriptor survives eviction; a missing/racing file falls back to storage.
     const root = skillPackagePaths(version.companyId, id).directory;
     const result = await withPackageIo(signal => read(root, signal).catch(() => null), cancellation, inventoryIo, PACKAGE_IO_DEADLINE_MS);
@@ -1525,16 +1499,12 @@ export function skillPackageStore(
       }
       return result;
     };
-    // Immutable cache files can be read without the preparation lock. An open
-    // descriptor survives eviction; missing/racing files fall back to storage.
+    // An open descriptor survives eviction. Missing files fall back to storage.
     const directory = skillPackagePaths(version.companyId, id).directory;
     const cached = await withPackageIo(signal => read(directory, signal).catch(() => null), undefined, inventoryIo, PACKAGE_IO_DEADLINE_MS);
     if (cached) {
       touchSkillPackage(directory);
       return rememberIfImmutable(cached);
-    }
-    if (hasSkillVersionCacheLock(db, version.companyId)) {
-      return rememberIfImmutable(await withPackage(version.companyId, id, (root) => read(root, new AbortController().signal)));
     }
     return rememberIfImmutable(await flight(db, `file-read:${version.companyId}:${version.id}:${relativePath}:${allowRecovery}`,
       () => readFromPackageOrFallback(row, manifest, allowRecovery, undefined, read)));

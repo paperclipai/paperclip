@@ -1,11 +1,12 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, or, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { withDirectoryPublicationLock } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
-import { ensureSkillCacheDirectory, skillRunNeedsFilesSql } from "../skill-version-cache.js";
+import { ensureSkillCacheDirectory } from "../skill-package-cache.js";
+import { skillRunNeedsFilesSql } from "../skill-version-pins.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 
@@ -66,11 +67,21 @@ async function useLocked<T>(target: ReturnType<typeof runtimeAssetPaths>, consum
 
 async function protectedAssets(db: Db): Promise<Set<string> | null> {
   const rows = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    mode: heartbeatRuns.runtimeMode, directoryPins: sql<unknown>`${heartbeatRuns.contextSnapshot}->'skillAssetDigests'`,
     input: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput'` }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.runtimeMode, "native"), skillRunNeedsFilesSql())).limit(1001);
+    .where(and(or(eq(heartbeatRuns.runtimeMode, "native"),
+      sql`${heartbeatRuns.contextSnapshot} ? 'skillAssetDigests'`), skillRunNeedsFilesSql())).limit(1001);
   if (rows.length > 1000) return null;
   const pins = new Set<string>();
   for (const row of rows) {
+    if (row.directoryPins != null) {
+      if (!Array.isArray(row.directoryPins)) return null;
+      for (const digest of row.directoryPins) {
+        if (typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)) return null;
+        pins.add(digest);
+      }
+    }
+    if (row.mode !== "native") continue;
     try {
       const input = parseNativeExecutionInput(row.input);
       if (input.binding.runId !== row.id || input.binding.companyId !== row.companyId || input.binding.agentId !== row.agentId) return null;

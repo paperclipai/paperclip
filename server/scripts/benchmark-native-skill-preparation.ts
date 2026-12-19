@@ -53,7 +53,7 @@ const sourceRevision = execFileSync("git", ["rev-parse", "HEAD"], {
 }).trim();
 const sourceHash = createHash("sha256");
 for (const file of [import.meta.url, new URL("../src/services/company-skills.ts", import.meta.url),
-  new URL("../src/services/skill-version-cache.ts", import.meta.url), new URL("../src/services/execution-preparation-timing.ts", import.meta.url),
+  new URL("../src/services/skill-version-pins.ts", import.meta.url), new URL("../src/services/execution-preparation-timing.ts", import.meta.url),
   ...["skill-package-store", "skill-package-runtime", "skill-package-files", "skill-package-cache", "file-manifest-cache",
     "skill-package-recovery", "skill-package-work", "native-runtime/runtime-context", "native-runtime/skill-asset-cache", "native-runtime/runtime-asset-retention"].map(name => new URL(`../src/services/${name}.ts`, import.meta.url))]) {
   sourceHash.update(await fs.readFile(new URL(file)));
