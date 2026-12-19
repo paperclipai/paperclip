@@ -10,7 +10,9 @@ import {
 } from "../services/activity-log.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import {
-  getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase,
+  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 
 const companyId = "00000000-0000-4000-8000-000000000011";
@@ -154,7 +156,7 @@ describeEmbeddedPostgres("activity-log parallel preparation inside db.transactio
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-activity-write-perf-");
     db = createDb(tempDb.connectionString);
-  }, 20_000);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterAll(async () => {
     await tempDb?.cleanup();
