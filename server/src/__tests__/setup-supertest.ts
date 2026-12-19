@@ -32,6 +32,11 @@ if (!process.env.PAPERCLIP_MANAGED_RUNTIME_HTTPS) {
   process.env.PAPERCLIP_MANAGED_RUNTIME_HTTPS = "off";
 }
 
+// Fixture MCP tools (mcp-remote-fixture, mcp-stdio-fixture) are hidden from
+// production agents; the gateway tests opt in explicitly (NODE_ENV=test would
+// also enable them).
+process.env.PAPERCLIP_ENABLE_TOOL_FIXTURES = "true";
+
 beforeEach(async () => {
   const { invalidateInstanceSettingsCache } = await import("../services/instance-settings-cache.js");
   invalidateInstanceSettingsCache();

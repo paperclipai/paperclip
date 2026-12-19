@@ -1389,6 +1389,34 @@ function buildHumanizedActionPreview(input: {
   return [trustLine, ...fieldLines].join(" · ");
 }
 
+/**
+ * Test-fixture MCP tool sets (`mcp-remote-fixture`, `mcp-stdio-fixture`)
+ * exercise gateway plumbing in CI. They are not production tools: agents only
+ * see them when explicitly enabled via PAPERCLIP_ENABLE_TOOL_FIXTURES=true
+ * (NODE_ENV=test also enables them, so the vitest suites keep working).
+ * Production leaves both unset, and a disabled fixture resolves like any
+ * other unknown tool.
+ */
+function toolFixturesEnabled(): boolean {
+  return (
+    process.env.PAPERCLIP_ENABLE_TOOL_FIXTURES === "true" ||
+    process.env.NODE_ENV === "test"
+  );
+}
+
+const FIXTURE_TOOL_NAME_PREFIXES = ["mcp-remote-fixture:", "mcp-stdio-fixture:"];
+
+function isBuiltinFixtureTool(tool: { name: string }): boolean {
+  return FIXTURE_TOOL_NAME_PREFIXES.some((prefix) => tool.name.startsWith(prefix));
+}
+
+/** Built-in tools visible to agents: fixtures only when explicitly enabled. */
+function visibleBuiltinTools(): ToolGatewayDescriptor[] {
+  return toolFixturesEnabled()
+    ? BUILTIN_TOOLS
+    : BUILTIN_TOOLS.filter((tool) => !isBuiltinFixtureTool(tool));
+}
+
 const BUILTIN_TOOLS: ToolGatewayDescriptor[] = [
   {
     name: "mcp-remote-fixture:echo",
@@ -2114,7 +2142,7 @@ export function createToolGatewayService(
   }
 
   function allTools(): ToolGatewayDescriptor[] {
-    return [...BUILTIN_TOOLS, ...pluginTools()];
+    return [...visibleBuiltinTools(), ...pluginTools()];
   }
 
   /**
@@ -2170,9 +2198,10 @@ export function createToolGatewayService(
     const scope = matchingToolDiscoveryScope(db, { companyId, agentId, runId });
     return cachedInToolDiscoveryScope(scope, scope?.toolsForAgent ?? null, `${companyId}\0${agentId ?? ""}`, async () => {
       const plugin = pluginTools();
-      if (plugin.length === 0) return [...BUILTIN_TOOLS];
+      const builtin = visibleBuiltinTools();
+      if (plugin.length === 0) return [...builtin];
       const allowed = await legacyPluginToolKeys(companyId, agentId);
-      return [...BUILTIN_TOOLS, ...plugin.filter((tool) => allowed.has(legacyToolPluginKey(tool) ?? ""))];
+      return [...builtin, ...plugin.filter((tool) => allowed.has(legacyToolPluginKey(tool) ?? ""))];
     });
   }
 

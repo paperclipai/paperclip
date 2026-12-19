@@ -93,6 +93,13 @@ remove its entries here in the same commit and say why in the PR.
 - Personal MCP OAuth: explicit renewable consent and offline scope (`fe52a91e9`,
   `49859ee53`, `abadc90a6`). Tests: `public-mcp.test.ts`, `discovery.test.ts`.
 
+### Tool gateway
+- Test-fixture MCP tools (`mcp-remote-fixture`, `mcp-stdio-fixture`) are hidden
+  from agents unless explicitly enabled with `PAPERCLIP_ENABLE_TOOL_FIXTURES=true`
+  (or `NODE_ENV=test`); production agents never see them, and a disabled fixture
+  resolves like any other unknown tool (`e892a8a8f4`). Tests:
+  `server/src/__tests__/tool-gateway.test.ts`.
+
 ### Import, export and skills
 - Re-importing a company updates routines from the earlier import instead of
   duplicating them (`66eceff1e`). Tests: `company-import-routines-update.test.ts`.
@@ -336,4 +343,5 @@ server/src/services/native-runtime/runner-bridge-tools.test.ts :: lets write_tas
 server/src/services/native-runtime/status-arbiter.test.ts :: respects Stop, newer ownership and workspace failure over an uncertain provider terminal
 server/src/services/native-runtime/status-arbiter.test.ts :: preserves the existing automatic retry when there is no Stop
 server/src/services/native-runtime/status-arbiter.test.ts :: does not discard completed work or skip workspace repair when Stop was recorded
+server/src/__tests__/tool-gateway.test.ts :: hides fixture tools from agents unless explicitly enabled
 ```
