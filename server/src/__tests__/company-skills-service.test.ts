@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { promises as fs } from "node:fs";
+import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import {
@@ -26,7 +27,6 @@ import { withSkillActor } from "../services/skill-access.js";
 import { companyService } from "../services/companies.js";
 import * as projectFiles from "../services/project-skill-files.js";
 import { companySkillService } from "../services/company-skills.ts";
-import { removeRuntimeSkillCache } from "../services/runtime-skill-cache.js";
 import { recordStorageFailure } from "../storage/failure-diagnostics.js";
 import { folderService } from "../services/folders.js";
 
@@ -71,9 +71,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
   }, process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL ? 90_000 : 20_000);
 
   afterEach(async () => {
-    for (const skill of await db.select().from(companySkills)) {
-      await removeRuntimeSkillCache(path.join(paperclipHome!, "instances", "default", "skills", skill.companyId), skill.id);
-    }
+    vi.unstubAllEnvs();
     await db.delete(agents);
     await db.delete(companySkills);
     await db.delete(projectWorkspaces);
@@ -93,6 +91,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     if (oldPaperclipInstanceId === undefined) delete process.env.PAPERCLIP_INSTANCE_ID;
     else process.env.PAPERCLIP_INSTANCE_ID = oldPaperclipInstanceId;
     if (paperclipHome) {
+      await removeRuntimeAssetTree(path.join(paperclipHome, "instances", "default", "runtime-context-assets"));
       await fs.rm(paperclipHome, { recursive: true, force: true });
     }
     await tempDb?.cleanup();
@@ -142,7 +141,13 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       expect(new Set(sources.map((entry) => entry.source)).size).toBe(1);
       expect(upstream).not.toHaveBeenCalled();
       const other = (await svc.listRuntimeSkillEntries(second.companyId)).find((entry) => entry.key === second.key)!;
-      expect(other.source).not.toBe(sources[0].source);
+      expect(other.source).toBe(sources[0].source);
+      expect(other.versionId).not.toBe(sources[0].versionId);
+      expect((await fs.stat(other.source)).mode & 0o222).toBe(0);
+      expect((await fs.stat(path.join(other.source, "references/0.md"))).mode & 0o222).toBe(0);
+      expect(await svc.listRuntimeSkillEntries(second.companyId, {
+        onlyKeys: new Set([second.key]), versionSelections: new Map([[second.key, sources[0].versionId!]]),
+      })).toEqual([]);
       expect(upstream).not.toHaveBeenCalled();
     } finally { vi.unstubAllGlobals(); }
   });
@@ -179,10 +184,11 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       expect(await fs.readFile(path.join(old.source, "reference.md"), "utf8")).toBe("old supporting file");
       const lockFailure = vi.spyOn(fs, "link").mockRejectedValueOnce(new Error("Publication lock unavailable"));
       try {
-        await expect(svc.deleteSkill(companyId, skill.id)).rejects.toThrow("Publication lock unavailable");
-        expect(await svc.getById(companyId, skill.id)).not.toBeNull();
+        await svc.deleteSkill(companyId, skill.id);
+        expect(lockFailure).not.toHaveBeenCalled();
+        expect(await svc.getById(companyId, skill.id)).toBeNull();
+        expect(await fs.readFile(path.join(next.source, "reference.md"), "utf8")).toBe("new supporting file");
       } finally { lockFailure.mockRestore(); }
-      await svc.deleteSkill(companyId, skill.id);
       expect(await db.select().from(companySkillVersions).where(eq(companySkillVersions.companySkillId, skill.id))).toEqual([]);
     } finally { vi.unstubAllGlobals(); }
   });
@@ -3844,7 +3850,8 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(renamed.skill.currentVersionId).not.toBe(before!.versionId);
   });
 
-  it("listReadOnlyRuntimeSkillEntries never deletes missing local_path skills or cached files and matches listRuntimeSkillEntries", async () => {
+  it.each(["true", "false"])("lists installed skills without deleting or creating files (package storage %s)", async enabled => {
+    vi.stubEnv("PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED", enabled);
     const companyId = randomUUID();
     await seedCompany(companyId);
 

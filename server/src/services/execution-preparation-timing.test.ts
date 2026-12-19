@@ -47,7 +47,7 @@ it.each([undefined, "", "  "])("does not consult tracing for endpoint %s", async
     await expect(withRunWorkspaceFinalizationTiming("run", () => 42)).resolves.toBe(42);
     await expect(withRunResponsePresentationTiming("run", () => 42)).resolves.toBe(42);
     for (const phase of ["execution.usage_startup", "execution.mcp_handoff", "execution.dispatch_admission", "execution.budget_reservation",
-      "skills.rows", "skills.version.read", "skills.cache.acquire", "skills.version.materialize", "skills.consume",
+      "skills.rows", "skills.version.materialize", "skills.consume",
       "workspace_sync.seed_read_copy", "workspace_sync.seed_read_hash", "workspace_sync.seed_read_touch"] as const) {
       const result = {};
       const work = vi.fn(() => {

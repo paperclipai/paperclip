@@ -1,12 +1,12 @@
 import { createServer } from "node:http";
 import { createS3StorageProvider } from "../storage/s3-provider.js";
 import { skillInstallationMaintenance } from "../services/skill-installation-maintenance.js";
-import { withSkillVersionCacheLock } from "../services/skill-version-cache.js";
+import { holdLegacySkillLock } from "./helpers/legacy-skill-lock.js";
 import { skillPackageStore } from "../services/skill-package-store.js";
 import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
 import { eq } from "drizzle-orm";
 import { writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
-import { materializeAsset, materializeSelectedSkills, publishSkillVersion, prepareRuntimeContextSource, rehydratePinnedSkillAssets } from "../services/native-runtime/runtime-context.js";
+import { describeSkillVersion, materializeAsset, materializeSelectedSkills, publishSkillVersion, prepareRuntimeContextSource, rehydratePinnedSkillAssets } from "../services/native-runtime/runtime-context.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -313,7 +313,7 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
       { executable: true, expectedVersionId: skill.currentVersionId });
     const binary = await a.updateFile(companyId, skill.id, "data.bin", "AP8H", null,
       { encoding: "base64", expectedVersionId: saved.versionId });
-    await fs.rm(home, { recursive: true, force: true });
+    await removeRuntimeAssetTree(home);
     process.env.PAPERCLIP_HOME = path.join(root, "server-b");
     const b = companySkillService(db);
     expect((await b.list(companyId)).some(item => item.id === skill.id)).toBe(true);
@@ -323,7 +323,7 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     expect(runtime).toMatchObject({ versionId: updated.versionId, sourceStatus: "available" });
     expect((await fs.stat(path.join(runtime!.source, "scripts/run.sh"))).mode & 0o111).not.toBe(0);
     expect(await fs.readFile(path.join(runtime!.source, "data.bin"))).toEqual(Buffer.from([0, 255, 7]));
-    await fs.rm(process.env.PAPERCLIP_HOME, { recursive: true, force: true });
+    await removeRuntimeAssetTree(process.env.PAPERCLIP_HOME);
     process.env.PAPERCLIP_HOME = path.join(root, "server-c");
     expect(await companySkillService(db).readFile(companyId, skill.id, "SKILL.md"))
       .toMatchObject({ content: "# Saved on B\n", versionId: updated.versionId });
@@ -445,8 +445,9 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
       selectVersions: async selected => {
         expect(selected).toEqual([expect.objectContaining({ skillId: skill.id, versionId: skill.currentVersionId })]);
         expect(selected[0]).not.toHaveProperty("source");
-        await expect(fs.stat(path.join(process.env.PAPERCLIP_HOME!, "instances/default/skills", companyId,
-          "__versions__", skill.id, skill.currentVersionId!))).rejects.toMatchObject({ code: "ENOENT" });
+        const version = await skillPackageStore(db).version(companyId, skill.id, skill.currentVersionId!);
+        const bundle = await describeSkillVersion(db, version!);
+        await expect(fs.stat(bundle.rootPath)).rejects.toMatchObject({ code: "ENOENT" });
         await db.update(heartbeatRuns).set({ contextSnapshot: { skillVersions: { [skill.key]: skill.currentVersionId }, skillSelectionSnapshot: true } })
           .where(eq(heartbeatRuns.id, run!.id));
         persisted = true;
@@ -492,7 +493,7 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     let acquired!: () => void;
     const ready = new Promise<void>(resolve => { acquired = resolve; });
     const barrier = new Promise<void>(resolve => { release = resolve; });
-    const holder = withSkillVersionCacheLock(db, companyId, async () => { acquired(); await barrier; });
+    const holder = holdLegacySkillLock(db, companyId, async () => { acquired(); await barrier; });
     await ready;
     const settledWithin = async <T>(work: Promise<T>, ms: number) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -655,11 +656,8 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     const conversion = skillInstallationMaintenance(db, storage).installations({ id: skill.id, apply: true });
     try {
       await uploading;
-      // This uses the real nonblocking PostgreSQL owner, not a timing assertion.
-      await withSkillVersionCacheLock(db, companyId, async () => {
-        await db.update(heartbeatRuns).set({ status: "running", contextSnapshot: { skillVersions: { [skill.key]: version.id } } })
-          .where(eq(heartbeatRuns.id, run.id));
-      }, true);
+      await db.update(heartbeatRuns).set({ status: "running", contextSnapshot: { skillVersions: { [skill.key]: version.id } } })
+        .where(eq(heartbeatRuns.id, run.id));
     } finally { release(); await conversion; upload.mockRestore(); }
     expect((await conversion).results).toEqual([expect.objectContaining({ status: "converted" })]);
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0])

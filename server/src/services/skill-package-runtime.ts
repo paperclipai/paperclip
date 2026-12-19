@@ -4,10 +4,9 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { Db } from "@paperclipai/db";
 import { skillPackageStore, type StoredSkillVersion } from "./skill-package-store.js";
-import { extractSkillPackageArchive, assertSkillPackageFileSize, packageSha256, skillPackageManifest, verifySkillPackageDirectory, relocateSkillPackageVerification, type SkillPackageFile, type SkillPackageManifest } from "./skill-package-files.js";
+import { extractSkillPackageArchive, assertSkillPackageFileSize, packageSha256, skillPackageManifest, verifySkillPackageDirectory, type SkillPackageFile, type SkillPackageManifest } from "./skill-package-files.js";
 import { REPOSITORY_CONTENT_DIR, repositoryPolicyPath, repositorySkillWrapper } from "./skill-repository-package.js";
 import { assertSkillSnapshotPath, skillFileBytes } from "./skill-snapshot.js";
-import { ensureSkillCacheDirectory, publishSkillDirectoryAtomically } from "./skill-version-cache.js";
 
 type ProjectedFile = SkillPackageFile & { sourcePath?: string; generated?: Buffer };
 // The v1 runtime digest covers both the shared tree and the entrypoint files.
@@ -25,7 +24,7 @@ export function repositoryRuntimeFiles(manifest: SkillPackageManifest, skillPath
   return files;
 }
 
-function mappedFiles(version: StoredSkillVersion, manifest: SkillPackageManifest): ProjectedFile[] {
+export function mappedFiles(version: StoredSkillVersion, manifest: SkillPackageManifest): ProjectedFile[] {
   if (!version.packageFileMap) return manifest.files.map(file => ({ ...file, sourcePath: file.path }));
   const byPath = new Map(manifest.files.map(file => [file.path, file]));
   return version.packageFileMap.map(mapping => {
@@ -112,7 +111,7 @@ export function skillPackageRuntime(db: Db) {
       if (!inline.some(file => file.path === "SKILL.md")) throw unprocessable("Skill version has no SKILL.md snapshot.");
       return skillPackageManifest(inline).files.map((file, i) => ({ ...file, generated: skillFileBytes(inline[i]!) }));
     });
-    async function populate(staging: string, directoryAdapter = false) {
+    async function populate(staging: string) {
       async function write(files: ProjectedFile[], root?: string) {
         const parentDirs = new Set<string>();
         for (const file of files) {
@@ -134,7 +133,7 @@ export function skillPackageRuntime(db: Db) {
       const index = manifest;
       // Generating a missing legacy wrapper already opened the whole
       // package. Reuse that verified tree instead of downloading it again.
-      if (!directoryAdapter && (!version.repositorySnapshotId || version.repositoryWrapper != null)) {
+      if (!version.repositorySnapshotId || version.repositoryWrapper != null) {
         // Each input is extracted once at its projected destination. An
         // additional alias (e.g. the adjacent policy) is copied locally.
         const destinations = new Map<string, string>();
@@ -161,28 +160,13 @@ export function skillPackageRuntime(db: Db) {
         }
       }
       await store.withPackage(version.companyId, packageId, root => write(projected, root));
-      if (!directoryAdapter && !await verifySkillPackageDirectory(staging, projected)) {
+      if (!await verifySkillPackageDirectory(staging, projected)) {
         throw new Error("Restored skill package does not match its manifest");
       }
     }
     return { files: projected, populate };
   }
 
-  async function materialize(version: StoredSkillVersion, directory: string) {
-    const { files, populate } = await prepare(version);
-    const parent = path.dirname(directory);
-    await ensureSkillCacheDirectory(parent, true);
-    if (await measureRunPhase("skills.version.verify", () => verifySkillPackageDirectory(directory, files), { fileCount: files.length })) return directory;
-    const staging = await fs.mkdtemp(path.join(parent, `.${version.id}-`));
-    try {
-      await populate(staging, true);
-      if (!await verifySkillPackageDirectory(staging, files)) throw new Error("Prepared skill version failed integrity verification");
-      if (await publishSkillDirectoryAtomically(db, staging, directory, () => verifySkillPackageDirectory(directory, files))) {
-        relocateSkillPackageVerification(staging, directory, files);
-      }
-      return directory;
-    } finally { await fs.rm(staging, { recursive: true, force: true }); }
-  }
   async function readFile(version: StoredSkillVersion, relative: string, maxBytes?: number) {
     if (!version.repositorySnapshotId) return store.readVersionFile(version, relative, true, maxBytes);
     if (!version.repositorySkillPath) throw new Error("Repository skill entrypoint is missing");
@@ -198,5 +182,5 @@ export function skillPackageRuntime(db: Db) {
       packageFileMap: null }, sourcePath, true, maxBytes);
     return file ? { ...file, path: relative } : null;
   }
-  return { inventory, prepare, materialize, readFile };
+  return { inventory, prepare, readFile };
 }

@@ -23,6 +23,7 @@ import { assertCompanyAiBillingPolicyAllowsConnection } from "../ai-billing-poli
 import { getDefaultCloudTrialInferenceController } from "../cloud-trial-inference.js";
 import { isAgentUsingCloudTrialInference } from "@paperclipai/shared";
 import { managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
+import { preparedSkillBundle } from "../native-runtime/skill-asset-cache.js";
 import type { companySkillService } from "../company-skills.js";
 import { connectionIntentService } from "../connection-intents.js";
 import {
@@ -602,6 +603,12 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
           return availableKeys;
         },
       }, async entries => {
+        // Native execution inputs already pin their bundles. A directory adapter
+        // can keep using its source past the asset lease, including after restart.
+        if (agent.adapterType !== "paperclip_runner" && entries.length) {
+          const digests = entries.flatMap(entry => preparedSkillBundle(entry)?.digest ?? []);
+          if (digests.length) pendingSkillSnapshotPatch = { ...pendingSkillSnapshotPatch, skillAssetDigests: digests };
+        }
         for (const key of [...runScopedMentionedSkillKeys.filter(key => !shadowedSkills?.some(skill => skill.key === key)), ...(hasStoredVersions ? [] : environmentSkills)]) {
           const entry = entries.find(candidate => candidate.key === key);
           if (!entry || entry.sourceStatus === "missing") {

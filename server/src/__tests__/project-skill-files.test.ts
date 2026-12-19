@@ -148,6 +148,17 @@ describe.skipIf(!support.supported)("project skill files", () => {
     expect(checked).toEqual([]);
   });
 
+  it("does not turn another company's installation into a workspace skill", async () => {
+    const { source } = await runSkill();
+    const [other] = await db.update(projectWorkspaces).set({ cwd: source })
+      .where(eq(projectWorkspaces.cwd, otherWorkspace)).returning();
+    const scan = await companySkillService(db).scanProjectWorkspaces(other!.companyId, { mode: "import" });
+    expect(scan.candidates).toMatchObject([{ status: "skipped" }]);
+    expect(scan.imported).toEqual([]);
+    expect(scan.updated).toEqual([]);
+    expect(await fs.readFile(path.join(source, "SKILL.md"), "utf8")).toBe(publishedFiles["SKILL.md"]);
+  });
+
   const replace = async (target: string, link: string) => {
     await fs.rm(target, { recursive: true, force: true });
     await fs.symlink(link, target);
@@ -269,7 +280,8 @@ describe.skipIf(!support.supported)("project skill files", () => {
     ["the skill list of an agent", { materializeMissing: false }],
     ["a change of the skills of an agent", {}],
   ])("gives %s a copy without links, never the project folder", async (_place, { stored, ...options }: Record<string, unknown>) => {
-    const image = Buffer.from([0, 255, 1, 254]);
+    // Give each case a cold digest even when another company already mounted a copy.
+    const image = Buffer.concat([Buffer.from([0, 255, 1, 254]), Buffer.from(companyId)]);
     await fs.mkdir(path.join(workspace, "scripts"), { recursive: true });
     await fs.writeFile(path.join(workspace, "SKILL.md"), "---\nname: Top\n---\ninside top\n");
     await fs.writeFile(path.join(workspace, "scripts/run.sh"), "echo\n", { mode: 0o755 });
@@ -301,7 +313,12 @@ describe.skipIf(!support.supported)("project skill files", () => {
     const [[again], [same]] = await Promise.all([read(), read()]);
     expect(entry).toMatchObject({ sourceStatus: "available" });
     expect([again!.source, same!.source]).toEqual([entry!.source, entry!.source]);
-    const source = await fs.realpath(entry!.source);
+    // Reattachment uses admission metadata alone. A fresh directory consumer
+    // of the same selection gets the installed files.
+    if ("admittedVersionsOnly" in options) expect(entry!.source).toBe("");
+    const [mounted] = await service.listRuntimeSkillEntries(companyId, { onlyKeys, snapshotLatest: true });
+    expect(mounted!.versionId).toBe(entry!.versionId);
+    const source = await fs.realpath(mounted!.source);
     expect(source.startsWith(await fs.realpath(workspace))).toBe(false);
     const files = (await fs.readdir(source, { recursive: true })).sort();
     expect(files).toEqual(["SKILL.md", "scripts", "scripts/image.png", "scripts/run.sh"]);
