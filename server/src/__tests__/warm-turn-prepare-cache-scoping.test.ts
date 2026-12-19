@@ -986,5 +986,101 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
       "chatEndpointsRev",
       "toolConnectionsRev",
     ]);
+
+    const [installedChannelConn] = await db.insert(toolConnections).values({
+      companyId: f.companyId,
+      applicationId: channelApp!.id,
+      name: "Other Bot Channel Installed For Agent",
+      uid: `other-installed-ch-${randomUUID().slice(0, 8)}`,
+      connectionPurpose: "channel",
+      transport: "chat_sdk",
+      status: "active",
+      enabled: true,
+      healthStatus: "healthy",
+      config: { provider: "discord" },
+      transportConfig: { provider: "discord" },
+    }).returning();
+    await db.insert(chatEndpoints).values({
+      companyId: f.companyId,
+      connectionId: installedChannelConn!.id,
+      provider: "discord",
+      publicId: `ep-${randomUUID().slice(0, 8)}`,
+      status: "active",
+      assignedAgentId: otherAgentId,
+    });
+    await db.insert(toolConnectionInstalls).values({
+      companyId: f.companyId,
+      connectionId: installedChannelConn!.id,
+      targetType: "agent",
+      targetId: f.agentId,
+    });
+
+    const installCache = new WarmTurnPrepareCache();
+    connectorSpy.mockClear();
+    expect((await harness.runPrepare(f, installCache)).prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    connectorSpy.mockClear();
+    const beforeInstalledChannelChange = await readFp();
+    await db.update(toolConnections).set({
+      agentInstructions: { text: "Updated installed channel instructions" } as never,
+      updatedAt: new Date(Date.now() + 13_000),
+    }).where(eq(toolConnections.id, installedChannelConn!.id));
+    expect(diffFingerprints(beforeInstalledChannelChange, await readFp())).toEqual(["toolConnectionsRev"]);
+    expect((await harness.runPrepare(f, installCache)).prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+
+    const [profileChannelConn] = await db.insert(toolConnections).values({
+      companyId: f.companyId,
+      applicationId: channelApp!.id,
+      name: "Other Bot Channel Bound By Profile",
+      uid: `other-profile-ch-${randomUUID().slice(0, 8)}`,
+      connectionPurpose: "channel",
+      transport: "chat_sdk",
+      status: "active",
+      enabled: true,
+      healthStatus: "healthy",
+      config: { provider: "discord" },
+      transportConfig: { provider: "discord" },
+    }).returning();
+    await db.insert(chatEndpoints).values({
+      companyId: f.companyId,
+      connectionId: profileChannelConn!.id,
+      provider: "discord",
+      publicId: `ep-${randomUUID().slice(0, 8)}`,
+      status: "active",
+      assignedAgentId: otherAgentId,
+    });
+    const [agentProfile] = await db.insert(toolProfiles).values({
+      companyId: f.companyId,
+      name: "Agent Bound Channel Profile",
+      profileKey: `agent-ch-prof-${randomUUID().slice(0, 8)}`,
+    }).returning();
+    await db.insert(toolProfileBindings).values({
+      companyId: f.companyId,
+      profileId: agentProfile!.id,
+      targetType: "agent",
+      targetId: f.agentId,
+    });
+    await db.insert(toolProfileEntries).values({
+      companyId: f.companyId,
+      profileId: agentProfile!.id,
+      selectorType: "connection",
+      connectionId: profileChannelConn!.id,
+    });
+
+    const profileCache = new WarmTurnPrepareCache();
+    connectorSpy.mockClear();
+    expect((await harness.runPrepare(f, profileCache)).prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    connectorSpy.mockClear();
+    const beforeProfileChannelChange = await readFp();
+    await db.update(toolConnections).set({
+      status: "disabled",
+      enabled: false,
+      updatedAt: new Date(Date.now() + 14_000),
+    }).where(eq(toolConnections.id, profileChannelConn!.id));
+    expect(diffFingerprints(beforeProfileChannelChange, await readFp())).toEqual(["toolConnectionsRev"]);
+    expect((await harness.runPrepare(f, profileCache)).prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
   });
 });
