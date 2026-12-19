@@ -53,7 +53,7 @@ function uncaughtCollector() {
   };
 }
 
-describe("child stdin writes survive an early child exit", () => {
+describe.skipIf(process.platform === "win32")("child stdin writes survive an early child exit", () => {
   const savedPath = process.env.PATH;
   let binDir: string;
 
@@ -81,7 +81,7 @@ describe("child stdin writes survive an early child exit", () => {
   });
 });
 
-describe("POST /api/board/chat/stream when the CLI closes stdin", () => {
+describe.skipIf(process.platform === "win32")("POST /api/board/chat/stream when the CLI closes stdin", () => {
   const savedPath = process.env.PATH;
   let binDir: string;
 
@@ -122,7 +122,7 @@ describe("POST /api/board/chat/stream when the CLI closes stdin", () => {
   }, 30_000);
 });
 
-describe("workspace archive capture when git update-ref closes stdin", () => {
+describe.skipIf(process.platform === "win32")("workspace archive capture when git update-ref closes stdin", () => {
   const savedPath = process.env.PATH;
   const execute = promisify(execFile);
   const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull,
