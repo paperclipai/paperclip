@@ -13859,6 +13859,7 @@ async function executePaperclipNativeSessionAttempt(
   let firstAgentEventRecorded = false;
   let firstTokenRecorded = false;
   const observeDeliverableText = createNativeDeliverableTextObservation();
+  let providerUsageLimitObserved = false;
   // Antigravity runs on a Gemini API key exactly when one is bound; otherwise
   // on a Google sign-in (the same rule its credential preparation applies).
   const providerFailureObservation = createNativeProviderFailureObservation(input.execution.provider,
@@ -14080,6 +14081,7 @@ async function executePaperclipNativeSessionAttempt(
         }
         await liveQuestions.observe(event);
         await projectSessionGoalEvent(event);
+        providerUsageLimitObserved ||= nativeProviderUsageLimitFromEvent(event);
         providerFailureObservation.observe(event);
         const eventAtMs = Date.parse(event.emittedAt);
         const milestoneAtMs = Number.isFinite(eventAtMs)
@@ -14327,6 +14329,7 @@ async function executePaperclipNativeSessionAttempt(
         await observeAccountingEvent(event);
         await liveQuestions.observe(event);
         await projectSessionGoalEvent(event);
+        providerUsageLimitObserved ||= nativeProviderUsageLimitFromEvent(event);
         providerFailureObservation.observe(event);
         const questionFallback = await materializeRuntimeQuestionFallback({
           db: input.db,
