@@ -4,9 +4,9 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { Db } from "@paperclipai/db";
 import { skillPackageStore, type StoredSkillVersion } from "./skill-package-store.js";
-import { extractSkillPackageArchive, assertSkillPackageFileSize, packageSha256, skillPackageManifest, verifySkillPackageDirectory, type SkillPackageFile, type SkillPackageManifest } from "./skill-package-files.js";
+import { mappedSkillPackageFiles, extractSkillPackageArchive, assertSkillPackageFileSize, packageSha256, skillPackageManifest, verifySkillPackageDirectory, type SkillPackageFile, type SkillPackageManifest } from "./skill-package-files.js";
 import { REPOSITORY_CONTENT_DIR, repositoryPolicyPath, repositorySkillWrapper } from "./skill-repository-package.js";
-import { assertSkillSnapshotPath, skillFileBytes } from "./skill-snapshot.js";
+import { skillFileBytes } from "./skill-snapshot.js";
 
 type ProjectedFile = SkillPackageFile & { sourcePath?: string; generated?: Buffer };
 // The v1 runtime digest covers both the shared tree and the entrypoint files.
@@ -24,17 +24,6 @@ export function repositoryRuntimeFiles(manifest: SkillPackageManifest, skillPath
   return files;
 }
 
-export function mappedFiles(version: StoredSkillVersion, manifest: SkillPackageManifest): ProjectedFile[] {
-  if (!version.packageFileMap) return manifest.files.map(file => ({ ...file, sourcePath: file.path }));
-  const byPath = new Map(manifest.files.map(file => [file.path, file]));
-  return version.packageFileMap.map(mapping => {
-    assertSkillSnapshotPath(mapping.path);
-    assertSkillSnapshotPath(mapping.sourcePath);
-    const file = byPath.get(mapping.sourcePath);
-    if (!file) throw new Error("Skill version references a missing package file");
-    return { ...file, ...mapping, encoding: mapping.encoding ?? file.encoding };
-  });
-}
 const POPULATE_CONCURRENCY = 24;
 
 async function runBoundedPool<T>(
@@ -71,7 +60,7 @@ export function skillPackageRuntime(db: Db) {
     const id = version.repositorySnapshotId ?? version.packageSnapshotId;
     if (!id) throw new Error("Skill version has no package");
     const manifest = await store.manifest(version.companyId, id);
-    if (!version.repositorySnapshotId) return mappedFiles(version, manifest).map(({ path, kind }) => ({ path, kind }));
+    if (!version.repositorySnapshotId) return mappedSkillPackageFiles(manifest, version.packageFileMap).map(({ path, kind }) => ({ path, kind }));
     if (!version.repositorySkillPath) throw new Error("Repository skill entrypoint is missing");
     const files = manifest.files.map(file => ({ path: `${REPOSITORY_CONTENT_DIR}/${file.path}`, kind: file.kind }));
     files.unshift({ path: "SKILL.md", kind: "skill" });
@@ -105,7 +94,7 @@ export function skillPackageRuntime(db: Db) {
         const single = installing && await store.installationFile(version);
         if (single) return [single];
         manifest = await store.manifest(version.companyId, packageId);
-        return mappedFiles(version, manifest);
+        return mappedSkillPackageFiles(manifest, version.packageFileMap);
       }
       const inline = await store.versionFiles(version);
       if (!inline.some(file => file.path === "SKILL.md")) throw unprocessable("Skill version has no SKILL.md snapshot.");

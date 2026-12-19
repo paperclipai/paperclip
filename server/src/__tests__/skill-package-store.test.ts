@@ -1441,18 +1441,19 @@ describe.skipIf(!support.supported)("external skill packages", () => {
   });
 
   it("batches historical receipts without reloading selected versions", async () => {
-    const { companyId, skills, id, service } = await fixture();
+    const { companyId, skills, id, service, store } = await fixture();
+    const other = await store.prepare(companyId, files.map((file, i) => i ? file : { ...file, content: "# Updated" }));
     const companySkillId = skills[0]!.skill.id;
-    await db.insert(companySkillVersions).values([2, 3].map(revisionNumber => ({
-      companyId, companySkillId, revisionNumber, packageSnapshotId: id, packageFileMap: null, fileInventory: [],
+    await db.insert(companySkillVersions).values([2, 3, 4].map(revisionNumber => ({
+      companyId, companySkillId, revisionNumber, packageSnapshotId: revisionNumber === 4 ? other : id, packageFileMap: null, fileInventory: [],
     })));
     const debug = db.$client.options.debug;
     const queries: string[] = [];
     db.$client.options.debug = (_connection, query) => { queries.push(query); };
     try {
       const history = await service.listVersions(companyId, companySkillId);
-      expect(history.map(row => row.revisionNumber)).toEqual([3, 2, 1]);
-      for (const row of history.slice(0, 2)) {
+      expect(history.map(row => row.revisionNumber)).toEqual([4, 3, 2, 1]);
+      for (const row of history.slice(0, 3)) {
         expect(row.fileInventory).toEqual(expect.arrayContaining(files.map(({ path, kind }) => ({ path, kind }))));
       }
       expect(queries.filter(q => q.includes('from "company_skill_versions"'))).toHaveLength(1);

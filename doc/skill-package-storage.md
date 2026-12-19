@@ -227,6 +227,11 @@ pending delete/existence requests; incomplete cleanup retains the receipt for re
 
 ## Execution and cache behavior
 
+If an installation disappears during its access lease, concurrent requests in
+one server share the same per-digest publication used on a cold start. Each
+waiter rechecks its own required files. A failed publisher can be retried.
+Separate processes still coordinate publication and cleanup on disk.
+
 - New packages store one gzip tar archive and one manifest per company/content hash.
   The manifest contains paths, kinds, encodings, executable flags, byte sizes and
   SHA-256 values. PostgreSQL stores keys, hashes, sizes and ownership metadata.
@@ -435,9 +440,16 @@ claim a clean full-suite result, deployed Railway measurements, or a live agent 
 
 Version lists, current-version summaries, and test-run detail return file names/kinds
 without bodies. Diff and restore fetch only the selected version through its existing
-single-version endpoint. Archive reads for those operations and retention checks use
-isolated scratch directories, so storage latency does not hold the company preparation
-lock. Support inspection reads the requested stored version without Git recovery.
+single-version endpoint. History uses the package IDs from the selected versions
+to fetch receipts in one batch. Versions with a file map already have an index.
+Support inspection reads the requested stored version without Git recovery.
+
+Pinned versions can outlive an upgrade. Keep the inline reader until all retained
+versions have packages. A file map can expose a subset under different names.
+History, installation and recovery use the same mapping when reading those files.
+The package manifest supplies the byte counts, hashes and executable modes.
+Repository versions still need their entrypoint wrapper. Runners that lack archive
+support and mappings that expose only part of an archive use directory delivery.
 
 Package preparation renews a 24-hour publication grace. Publication and retirement
 lock the same package row and recheck its receipt/current references before commit;
