@@ -4,6 +4,7 @@ import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHos
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
 import { issueDisplayStatusSql } from "./issue-display-status.js";
+import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
@@ -95,6 +96,7 @@ import { loadRunBoundIssue } from "./issue-creation-source.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
 import type { ExecutionProjection } from "@paperclipai/shared";
 import type { IssueParentAdjustment } from "@paperclipai/shared";
+import type { IssueUnblockDescriptor } from "@paperclipai/shared";
 import {
   confirmPlacement,
   planIssueParentChange,
@@ -348,6 +350,7 @@ import {
   type ActivityPublication,
 } from "./activity-log.js";
 import { buildIssueChanges } from "./issue-change-receipt.js";
+import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
 import { ensurePersonalPrivateProject } from "./projects.js";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
 import {
@@ -4204,11 +4207,13 @@ type IssueBlockerAttentionQueryRow = IssueBlockerAttentionNode & {
 };
 type IssueBlockerAttentionActivePathRow = {
   issueId: string | null;
+  agentId: string;
 };
 type IssueBlockerAttentionAgentRow = {
   id: string;
   companyId: string;
   status: string;
+  runtimeConfig: Record<string, unknown>;
 };
 
 export type PreloadedBlockerAttentionFacts = {
@@ -4220,6 +4225,7 @@ export type PreloadedBlockerAttentionFacts = {
   }[];
   activeWakes?: readonly {
     companyId: string;
+    agentId: string;
     status: string;
     runId: string | null;
     payloadIssueId?: string | null;
@@ -4230,6 +4236,8 @@ export type PreloadedBlockerAttentionFacts = {
     issueId: string;
     status: string;
     continuationPolicy?: string;
+    /** Result of `activeIssueInteractionCondition()`; historical or deferred rows are `false`. */
+    active?: boolean;
   }[];
   pendingOrRevisionApprovals?: readonly {
     companyId: string;
@@ -4780,21 +4788,12 @@ async function readIssueBlockerAttentionBatch(
 
   let graphRoots = admittedRoots;
   if (!options?.preloaded && admittedRoots.length > 0) {
-    const probeById = await probeBlockedRootsFastPath(dbOrTx, companyId, admittedRoots);
+    const probeById = await probeBlockedRootsFastPath(dbOrTx, companyId, admittedRoots, BLOCKER_ATTENTION_INVOKABLE_AGENT_STATUSES);
     const remainingGraphRoots: IssueBlockerAttentionInputNode[] = [];
     for (const root of admittedRoots) {
       const probe = probeById.get(root.id);
-      if (probe && !probe.has_blocker_edge) {
-        attentionMap.set(
-          root.id,
-          probe.has_active_work
-            ? createIssueBlockerAttention({ state: "covered", blockingTreeLive: true })
-            : createIssueBlockerAttention({
-                state: "needs_attention",
-                reason: "attention_required",
-                terminalBlockerIssueId: root.id,
-              }),
-        );
+      if (probe && !probe.has_blocker_edge && probe.has_active_work) {
+        attentionMap.set(root.id, createIssueBlockerAttention({ state: "covered", blockingTreeLive: true }));
         continue;
       }
       remainingGraphRoots.push(root);
@@ -5039,14 +5038,22 @@ async function readIssueBlockerAttentionBatch(
     if (node.executionRunId)
       issueIdByExecutionRunId.set(node.executionRunId, node.id);
   }
-  for (const node of observedNodes.values()) {
+  // `classifyPath` and `pathHasLiveWork` only inspect downstream blocker/child
+  // nodes (`observedNodes`). A root with no open blocker is judged by its own
+  // waiting path, so its wait/recovery/agent evidence is read too. Roots that
+  // still have an open blocker add no queries.
+  const ownPathNodes = new Map(observedNodes);
+  for (const root of roots) {
+    const node = evidenceNodes.get(root.id);
+    if (!node || deferredRootIds.has(root.id)) continue;
+    const hasOpenBlocker = (edgesByIssueId.get(root.id) ?? [])
+      .some((edge) => nodesById.get(edge.blockerIssueId)?.status !== "done");
+    if (!hasOpenBlocker) ownPathNodes.set(root.id, node);
+  }
+  for (const node of ownPathNodes.values()) {
     if (node.assigneeAgentId) agentIds.add(node.assigneeAgentId);
   }
-
-  // `classifyPath` and `pathHasLiveWork` only inspect downstream blocker/child
-  // nodes (`observedNodes`). When `edgeCount === 0` (`observedNodes.size === 0`),
-  // roots only check `activeIssueIds`, so all wait/recovery/agent queries skip.
-  const explicitWaitCandidateIds = [...observedNodes.values()]
+  const explicitWaitCandidateIds = [...ownPathNodes.values()]
     .filter((node) => node.status !== "done")
     .map((node) => node.id);
   const explicitWaitingIssueIds = new Set<string>();
@@ -5111,7 +5118,7 @@ async function readIssueBlockerAttentionBatch(
             if (row.runId !== null && !preloadedLiveRunIdSet.has(row.runId)) return [];
             const payloadIssueId = row.payloadIssueId ?? null;
             if (!payloadIssueId || !nodeIdSet.has(payloadIssueId)) return [];
-            return [{ issueId: payloadIssueId }];
+            return [{ issueId: payloadIssueId, agentId: row.agentId }];
           }),
         )
       : (async () => {
@@ -5123,6 +5130,7 @@ async function readIssueBlockerAttentionBatch(
                   issueId: sql<
                     string | null
                   >`${agentWakeupRequests.payload} ->> 'issueId'`,
+                  agentId: agentWakeupRequests.agentId,
                 })
                 .from(agentWakeupRequests)
                 .leftJoin(
@@ -5157,6 +5165,7 @@ async function readIssueBlockerAttentionBatch(
               (row) =>
                 row.companyId === companyId &&
                 row.status === "pending" &&
+                row.active !== false &&
                 explicitWaitCandidateIdSet.has(row.issueId),
             )
             .map((row) => ({
@@ -5181,6 +5190,7 @@ async function readIssueBlockerAttentionBatch(
                   and(
                     eq(issueThreadInteractions.companyId, companyId),
                     sql`${issueThreadInteractions.status} = 'pending'`,
+                    activeIssueInteractionCondition(),
                     inArray(issueThreadInteractions.issueId, chunk),
                   ),
                 )),
@@ -5308,7 +5318,7 @@ async function readIssueBlockerAttentionBatch(
           for (const chunk of chunkList([...agentIds], ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
             out.push(
               ...(await dbOrTx
-                .select({ id: agents.id, companyId: agents.companyId, status: agents.status })
+                .select({ id: agents.id, companyId: agents.companyId, status: agents.status, runtimeConfig: agents.runtimeConfig })
                 .from(agents)
                 .where(and(eq(agents.companyId, companyId), inArray(agents.id, chunk)))),
             );
@@ -5321,8 +5331,39 @@ async function readIssueBlockerAttentionBatch(
     const issueId = issueIdByExecutionRunId.get(row.id);
     if (issueId) activeIssueIds.add(issueId);
   }
+  const pendingWorkTargets: Array<{ issueId: string; agentId: string }> = [];
+  const pendingWorkAgentIds = new Set<string>();
   for (const row of activeWakeRows) {
-    if (row.issueId) activeIssueIds.add(row.issueId);
+    if (!row.issueId) continue;
+    pendingWorkTargets.push({ issueId: row.issueId, agentId: row.agentId });
+    pendingWorkAgentIds.add(row.agentId);
+  }
+
+  // A wake run for a node may be queued behind the agent's other work before
+  // it becomes the node's executionRunId (for example the wake that follows a
+  // child's completion). Count a not-yet-started run for the node's current
+  // assignee. A running run the node no longer owns stays stale.
+  const runProvenanceIssueId = sql<string>`coalesce(
+    ${heartbeatRuns.nativeIssueId}::text,
+    nullif(${heartbeatRuns.contextSnapshot}->>'issueId', ''),
+    nullif(${heartbeatRuns.contextSnapshot}->>'taskId', ''),
+    nullif(${heartbeatRuns.contextSnapshot}->>'taskKey', '')
+  )`;
+  const openAssignedNodes = [...ownPathNodes.values()].filter((node) => node.status !== "done" && node.assigneeAgentId);
+  for (const chunk of chunkList(openAssignedNodes.map((node) => node.id), ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+    const runRows: Array<{ agentId: string; issueId: string | null; provenanceIssueId: string | null }> = await dbOrTx
+      .select({ agentId: heartbeatRuns.agentId, issueId: heartbeatRuns.issueId, provenanceIssueId: runProvenanceIssueId })
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.status, "queued"),
+        or(inArray(heartbeatRuns.issueId, chunk), inArray(runProvenanceIssueId, chunk)),
+      ));
+    for (const row of runRows) {
+      for (const id of new Set([row.issueId, row.provenanceIssueId])) {
+        if (id && evidenceNodes.get(id)?.assigneeAgentId === row.agentId) pendingWorkTargets.push({ issueId: id, agentId: row.agentId });
+      }
+    }
   }
   for (const row of explicitInteractionRows) {
     const interactionHost = evidenceNodes.get(row.issueId);
@@ -5433,7 +5474,59 @@ async function readIssueBlockerAttentionBatch(
     }
   }
 
+  // A blocked issue whose unblockDescriptor names an agent owner, and whose
+  // owner was woken with the unblock action for this blocked transition
+  // (blockedOwnerNotifiedAt, see routable-blocked.ts), has been routed to that
+  // agent. Treat it as a waiting path while the owner can still be invoked, so
+  // the board is not asked to act on work an agent has taken responsibility
+  // for. Without delivery evidence the owner may never have been told, so the
+  // issue keeps surfacing.
+  const agentUnblockOwnerByIssueId = new Map<string, string>();
+  for (const chunk of chunkList(explicitWaitCandidateIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+    const descriptorRows: Array<{ id: string; unblockDescriptor: IssueUnblockDescriptor | null }> = await dbOrTx
+      .select({ id: issues.id, unblockDescriptor: issues.unblockDescriptor })
+      .from(issues)
+      .where(and(
+        eq(issues.companyId, companyId),
+        inArray(issues.id, chunk),
+        eq(issues.status, "blocked"),
+        isNotNull(issues.unblockDescriptor),
+        isNotNull(issues.blockedOwnerNotifiedAt),
+      ));
+    for (const row of descriptorRows) {
+      const owner = row.unblockDescriptor?.owner;
+      if (!owner || typeof owner !== "object" || !("agentId" in owner) || typeof owner.agentId !== "string") continue;
+      agentUnblockOwnerByIssueId.set(row.id, owner.agentId);
+    }
+  }
+
+  // Wake targets and unblock owners need not be assignees in the tree; load
+  // the ones the assignee read above did not cover.
+  const unloadedAgentIds = [...new Set([...pendingWorkAgentIds, ...agentUnblockOwnerByIssueId.values()])]
+    .filter((id) => !agentIds.has(id));
+  if (preloaded?.agents !== undefined) {
+    const unloadedAgentIdSet = new Set(unloadedAgentIds);
+    agentRows.push(...preloaded.agents.filter(
+      (row) => row.companyId === companyId && unloadedAgentIdSet.has(row.id),
+    ));
+  } else {
+    for (const chunk of chunkList(unloadedAgentIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+      agentRows.push(...await dbOrTx.select({ id: agents.id, companyId: agents.companyId, status: agents.status, runtimeConfig: agents.runtimeConfig })
+        .from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, chunk))));
+    }
+  }
   const agentsById = new Map(agentRows.map((agent) => [agent.id, agent]));
+  const agentCanRun = (agentId: string) => {
+    const agent = agentsById.get(agentId);
+    return agent?.companyId === companyId && BLOCKER_ATTENTION_INVOKABLE_AGENT_STATUSES.has(agent.status);
+  };
+  for (const target of pendingWorkTargets) {
+    if (agentCanRun(target.agentId)) activeIssueIds.add(target.issueId);
+  }
+  for (const [issueId, ownerAgentId] of agentUnblockOwnerByIssueId) {
+    const owner = agentsById.get(ownerAgentId);
+    if (agentCanRun(ownerAgentId) && owner && isHeartbeatWakeOnDemandEnabled(owner)) explicitWaitingIssueIds.add(issueId);
+  }
 
   type PathClassification = {
     covered: boolean;
@@ -5653,31 +5746,33 @@ async function readIssueBlockerAttentionBatch(
     return null;
   };
 
-  for (const root of roots) {
-    if (attentionMap.has(root.id)) continue;
-    const traversal = traversals.get(root.id)!;
-    const topLevelEdges = (edgesByIssueId.get(root.id) ?? []).filter((edge) => {
+  const unresolvedTopLevelEdges = (rootId: string) =>
+    (edgesByIssueId.get(rootId) ?? []).filter((edge) => {
       const blocker = nodesById.get(edge.blockerIssueId);
       return (
         blocker?.status !== "done" ||
         pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       );
     });
+  for (const root of roots) {
+    if (attentionMap.has(root.id)) continue;
+    const traversal = traversals.get(root.id)!;
+    const topLevelEdges = unresolvedTopLevelEdges(root.id);
     if (topLevelEdges.length === 0) {
-      if (activeIssueIds.has(root.id)) {
-        attentionMap.set(
-          root.id,
-          createIssueBlockerAttention({ state: "covered", blockingTreeLive: true }),
-        );
-        continue;
-      }
+      // With no open blocker the issue's own waiting path decides, with the
+      // same evidence the blocker walk uses: a pending interaction or
+      // approval, a healthy recovery, a routed agent unblock owner, a live
+      // execution run, a queued run for its assignee, or a pending wake.
+      const rootHasWaitingPath = explicitWaitingIssueIds.has(root.id) || activeIssueIds.has(root.id);
       attentionMap.set(
         root.id,
-        createIssueBlockerAttention({
-          state: "needs_attention",
-          reason: "attention_required",
-          terminalBlockerIssueId: root.id,
-        }),
+        rootHasWaitingPath
+          ? createIssueBlockerAttention({ state: "covered", reason: null, blockingTreeLive: true })
+          : createIssueBlockerAttention({
+            state: "needs_attention",
+            reason: "attention_required",
+            terminalBlockerIssueId: root.id,
+          }),
       );
       continue;
     }
@@ -12896,6 +12991,14 @@ export function issueService(db: Db) {
       ) {
         patch.unblockDescriptor = null;
         patch.blockedTransitionAt = null;
+        patch.blockedOwnerNotifiedAt = null;
+      } else if (
+        existing.status === "blocked" &&
+        issueData.unblockDescriptor !== undefined &&
+        !isDeepStrictEqual(issueData.unblockDescriptor?.owner ?? null, existing.unblockDescriptor?.owner ?? null)
+      ) {
+        // The new owner was not woken for this blocked transition. Clear the
+        // delivery evidence so blocker attention keeps surfacing the issue.
         patch.blockedOwnerNotifiedAt = null;
       }
       if (issueData.requestDepth !== undefined) {
