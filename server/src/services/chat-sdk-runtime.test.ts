@@ -34,6 +34,16 @@ vi.mock("@chat-adapter/discord", () => ({
         captures.discordRootThreads.push({ channelId, content, messageId });
         return { id: messageId, name: content };
       },
+      buildMessagePayload() {
+        return {
+          componentCount: 1,
+          embedCount: 1,
+          payload: {
+            embeds: [{ title: "Question", description: "Choose one" }],
+            components: [{ type: 1, components: [] }],
+          },
+        };
+      },
       async startGatewayListener(
         options: { waitUntil?: (task: Promise<unknown>) => void },
         durationMs: number,
@@ -475,6 +485,19 @@ describe("Chat SDK endpoint runtime", () => {
     expect(captures.discordConfigs[0]?.onGatewayEvent).toEqual(
       expect.any(Function),
     );
+    const discordPayload = (
+      runtime.getProviderAdapter() as unknown as {
+        buildMessagePayload(message: unknown): {
+          embedCount: number;
+          payload: Record<string, unknown>;
+        };
+      }
+    ).buildMessagePayload({ card: { title: "Question" } });
+    expect(discordPayload).toMatchObject({
+      embedCount: 0,
+      payload: { content: "**Question**\n\nChoose one" },
+    });
+    expect(discordPayload.payload.embeds).toBeUndefined();
     expect(
       runtime.acceptsProviderScope({ guild_id: "1457808928258658549" }),
     ).toBe(true);

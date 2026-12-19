@@ -4,6 +4,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { classifyChatPublicationError } from "./chat-publication-errors.js";
+import { applyDiscordCardContentFallback } from "./chat-channels/discord/messages.js";
 
 type GatewayHandler = (...args: unknown[]) => Promise<void> | void;
 
@@ -138,6 +139,81 @@ describe("Paperclip Discord adapter patch", () => {
     expect(
       buildMessagePayload(terminalCard, { clearContentForCard: true }).payload,
     ).toMatchObject({ components: [] });
+  });
+
+  it("renders Discord card embeds into truncated content so text remains visible when embeds are hidden", () => {
+    const { adapter } = harness();
+    applyDiscordCardContentFallback(adapter);
+    const buildMessagePayload = (
+      adapter as unknown as {
+        buildMessagePayload(
+          message: unknown,
+          options?: { clearContentForCard?: boolean },
+        ): { componentCount: number; embedCount: number; payload: Record<string, unknown> };
+      }
+    ).buildMessagePayload.bind(adapter);
+
+    const questionCard = {
+      card: {
+        type: "card",
+        title: "Which priority should we use for <@123456789012345678>?",
+        subtitle: "Select one option below.",
+        children: [
+          { type: "text", content: "This blocks the release." },
+          {
+            type: "fields",
+            children: [{ type: "field", label: "Issue", value: "PAP-42" }],
+          },
+          {
+            type: "actions",
+            children: [
+              { type: "button", id: "opt-high", label: "High", value: "i-1", style: "primary" },
+            ],
+          },
+        ],
+      },
+    };
+
+    const created = buildMessagePayload(questionCard);
+    expect(created.embedCount).toBe(0);
+    expect(created.componentCount).toBe(1);
+    expect(created.payload.embeds).toBeUndefined();
+    expect(created.payload.allowed_mentions).toEqual({ parse: [] });
+    expect(created.payload.content).toBe(
+      "**Which priority should we use for <@123456789012345678>?**\n\nSelect one option below.\n\nThis blocks the release.\n\n**Issue**: PAP-42",
+    );
+    expect(created.payload.components).toHaveLength(1);
+
+    const edited = buildMessagePayload(
+      { card: { type: "card", title: "Answered: High", children: [] } },
+      { clearContentForCard: true },
+    );
+    expect(edited.embedCount).toBe(0);
+    expect(edited.payload).toMatchObject({
+      allowed_mentions: { parse: [] },
+      content: "**Answered: High**",
+      embeds: [],
+      components: [],
+    });
+
+    const longCard = {
+      card: {
+        type: "card",
+        title: "Long question",
+        children: [{ type: "text", content: "x".repeat(2500) }],
+      },
+    };
+    const truncated = buildMessagePayload(longCard);
+    expect(typeof truncated.payload.content).toBe("string");
+    expect((truncated.payload.content as string).length).toBe(2000);
+    expect((truncated.payload.content as string).endsWith("...")).toBe(true);
+    expect(truncated.payload.embeds).toBeUndefined();
+
+    expect(buildMessagePayload("Plain reply")).toEqual({
+      componentCount: 0,
+      embedCount: 0,
+      payload: { content: "Plain reply" },
+    });
   });
 
   it("names root-mention threads from the request without the bot mention", () => {
