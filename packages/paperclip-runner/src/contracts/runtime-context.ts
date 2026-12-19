@@ -235,5 +235,14 @@ export function explicitTaskSkillNames(description: string | null, assignedNames
     description.matchAll(/(?:^|[\s(`])[$/]([a-zA-Z0-9_-]+)(?=$|[\s)`,.;:!?])/g),
     (match) => match[1],
   ));
-  return [...new Set(assignedNames)].filter((name) => names.has(name));
+  const assigned = [...new Set(assignedNames)];
+  const shortName = (name: string) => name.replace(/--[0-9a-f]{10}$/, "");
+  const selected = new Set<string>();
+  for (const token of names) {
+    const exact = assigned.find((name) => name === token);
+    if (exact) { selected.add(exact); continue; }
+    const shortMatches = assigned.filter((name) => shortName(name) === token);
+    if (shortMatches.length === 1) selected.add(shortMatches[0]!);
+  }
+  return assigned.filter((name) => selected.has(name));
 }
