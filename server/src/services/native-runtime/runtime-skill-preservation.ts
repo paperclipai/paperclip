@@ -174,7 +174,7 @@ async function captureSkills(
         cacheMap.delete(cacheKey);
       }
     }
-    const captured = await withRuntimeAssetUse(skill.bundle.digest, () => readSource(skill.bundle), true);
+    const captured = await withRuntimeAssetUse(skill.bundle.digest, () => readSource(skill.bundle), "exclusive");
     const packageSnapshotId = await store.prepare(companyId, captured.files, true, signal);
     if (!await store.verifyDurable(companyId, packageSnapshotId, signal)) throw new Error("runtime_skill_package_not_durable");
     const packageContentHash = skillSnapshotHash(captured.files);

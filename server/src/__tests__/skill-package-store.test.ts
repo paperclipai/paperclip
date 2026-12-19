@@ -112,7 +112,7 @@ describe.skipIf(!support.supported)("external skill packages", () => {
       skills.push({ skill: toSkill(skill!), version: version! });
     }
     const service = companySkillService(db);
-    const resolve = () => service.listRuntimeSkillEntries(companyId, { onlyKeys: new Set(skills.map(({ skill }) => skill.key)), snapshotLatest: true });
+    const resolve = () => service.listRuntimeSkillEntries(companyId, { onlyKeys: new Set(skills.map(({ skill }) => skill.key)) });
     return { companyId, id, store, skills, service, resolve };
   }
 
@@ -156,8 +156,8 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     await fs.writeFile(path.join(directory, "support.txt"), "changed outside Paperclip");
     const probes = [vi.spyOn(fs, "readFile"), vi.spyOn(fs, "readdir"), vi.spyOn(fs, "stat"), vi.spyOn(fs, "lstat"), vi.spyOn(fs, "realpath")];
     const selection = { onlyKeys: new Set([skill!.key]) };
-    for (const snapshotLatest of [true, false]) {
-      const [runtime] = await service.listRuntimeSkillEntries(companyId, { ...selection, snapshotLatest });
+    for (const options of [selection, { ...selection, versionSelections: new Map([[skill!.key, version.id]]) }]) {
+      const [runtime] = await service.listRuntimeSkillEntries(companyId, options);
       expect(runtime).toMatchObject({ versionId: version.id, sourceStatus: "available" });
       expect(await fs.readFile(path.join(runtime!.source, "support.txt"), "utf8")).toBe("unchanged support");
       expect((await fs.stat(path.join(runtime!.source, "scripts/run.sh"))).mode & 0o111).toBeTruthy();
@@ -1438,6 +1438,27 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     const [saved] = await db.select().from(companySkillVersions).where(and(eq(companySkillVersions.id, version!.id), eq(companySkillVersions.companyId, companyId)));
     expect(saved).toMatchObject({ id: version!.id, revisionNumber: 7, fileInventory: [], repositorySnapshotId: snapshot!.id, packageSnapshotId: snapshot!.id });
     expect(await skillPackageStore(db, storage).versionFiles(saved!)).toEqual([original]);
+  });
+
+  it("batches historical receipts without reloading selected versions", async () => {
+    const { companyId, skills, id, service, store } = await fixture();
+    const other = await store.prepare(companyId, files.map((file, i) => i ? file : { ...file, content: "# Updated" }));
+    const companySkillId = skills[0]!.skill.id;
+    await db.insert(companySkillVersions).values([2, 3, 4].map(revisionNumber => ({
+      companyId, companySkillId, revisionNumber, packageSnapshotId: revisionNumber === 4 ? other : id, packageFileMap: null, fileInventory: [],
+    })));
+    const debug = db.$client.options.debug;
+    const queries: string[] = [];
+    db.$client.options.debug = (_connection, query) => { queries.push(query); };
+    try {
+      const history = await service.listVersions(companyId, companySkillId);
+      expect(history.map(row => row.revisionNumber)).toEqual([4, 3, 2, 1]);
+      for (const row of history.slice(0, 3)) {
+        expect(row.fileInventory).toEqual(expect.arrayContaining(files.map(({ path, kind }) => ({ path, kind }))));
+      }
+      expect(queries.filter(q => q.includes('from "company_skill_versions"'))).toHaveLength(1);
+      expect(queries.filter(q => q.includes('from "company_skill_repository_snapshots"'))).toHaveLength(1);
+    } finally { db.$client.options.debug = debug; }
   });
 
   it("backfills a cleared version's metadata index without changing its identity or bytes", async () => {

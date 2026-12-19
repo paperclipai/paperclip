@@ -22,7 +22,7 @@ import { proveOwnerGone } from "./owner-proof.js";
 import { assertSkillSnapshotPath, skillFileBytes } from "./skill-snapshot.js";
 import { assertSkillPackageFileSize, boundedHashStream, extractSkillPackageArchive, MAX_SKILL_MANIFEST_BYTES, MAX_SKILL_PACKAGE_BYTES, packageSha256,
   skillPackageManifest, skillPackageManifestBytes, validateSkillPackageManifest, verifySkillPackageDirectory, relocateSkillPackageVerification, writeSkillPackageArchive,
-  type SkillPackageManifest } from "./skill-package-files.js";
+  mappedSkillPackageFiles, type SkillPackageManifest } from "./skill-package-files.js";
 
 /** External storage is the default; false is an explicit rolling-upgrade escape hatch. */
 export function skillPackageStorageEnabled() {
@@ -461,10 +461,13 @@ export function skillPackageStore(
 ) {
   const storage = () => suppliedStorage ?? getStorageService();
   const scope = (companyId: string, id: string) => and(eq(snapshots.companyId, companyId), eq(snapshots.id, id));
+  function readableReceipt(row: Descriptor) {
+    return row.storage || row.restorable || !row.upload || row.upload.legacy;
+  }
   async function descriptor(companyId: string, id: string): Promise<Descriptor> {
     const load = async () => {
       const [row] = await db.select(descriptorColumns).from(snapshots).where(scope(companyId, id));
-      if (!row || (!row.storage && !row.restorable && row.upload && !row.upload.legacy)) throw notFound("Installed skill package is unavailable");
+      if (!row || !readableReceipt(row)) throw notFound("Installed skill package is unavailable");
       return row;
     };
     const context = readScope.getStore();
@@ -485,24 +488,17 @@ export function skillPackageStore(
     const context = readScope.getStore();
     if (context?.db !== db) return;
     context.versions.set(`${version.companyId}:${version.id}`, version);
-    if (receipt && (receipt.storage || receipt.restorable || !receipt.upload || receipt.upload.legacy)) {
+    if (receipt && readableReceipt(receipt)) {
       context.descriptors.set(`${receipt.companyId}:${receipt.id}`, Promise.resolve(receipt));
     }
   }
-  async function prefetch(companyId: string, versionIds: string[]) {
+  async function prefetchReceipts(companyId: string, ids: string[]) {
     const context = readScope.getStore();
-    if (!versionIds.length) return [];
-    const rows = await db.select(skillVersionMetadataColumns).from(companySkillVersions).where(and(
-      eq(companySkillVersions.companyId, companyId), inArray(companySkillVersions.id, [...new Set(versionIds)])));
-    if (context?.db !== db) return rows;
-    for (const row of rows) remember(row, null);
-    const ids = [...new Set(rows.flatMap(row => [row.repositorySnapshotId, row.packageSnapshotId]).filter((id): id is string => Boolean(id)))];
-    if (!ids.length) return rows;
+    if (context?.db !== db || !ids.length) return;
     const packages = await db.select(descriptorColumns).from(snapshots).where(and(eq(snapshots.companyId, companyId), inArray(snapshots.id, ids)));
-    for (const row of packages) if (row.storage || row.restorable || !row.upload || row.upload.legacy) {
+    for (const row of packages) if (readableReceipt(row)) {
       context.descriptors.set(`${companyId}:${row.id}`, Promise.resolve(row));
     }
-    return rows;
   }
   async function restoreRecipe(row: Descriptor, database = db) {
     const [saved] = await database.select({ restore: snapshots.restore }).from(snapshots).where(scope(row.companyId, row.id));
@@ -1420,18 +1416,14 @@ export function skillPackageStore(
     const id = version.packageSnapshotId;
     const row = await descriptor(version.companyId, id);
     const manifest = await manifestFor(row, cancellation);
+    const projected = mappedSkillPackageFiles(manifest, version.packageFileMap);
     const read = async (root: string, signal: AbortSignal) => {
-      const byPath = new Map(manifest.files.map(file => [file.path, file]));
       const result: CompanySkillVersionFileInventoryEntry[] = [];
-      for (const mapping of version.packageFileMap ?? manifest.files.map(file => ({ ...file, sourcePath: file.path }))) {
-        assertSkillSnapshotPath(mapping.path);
-        assertSkillSnapshotPath(mapping.sourcePath);
-        const file = byPath.get(mapping.sourcePath);
-        if (!file) throw new Error("Skill version references a missing package file");
-        const encoding = mapping.encoding ?? file.encoding;
-        result.push({ path: mapping.path, kind: mapping.kind,
-          content: (await readPackageFile(root, file, signal)).toString(encoding),
-          ...(encoding === "base64" ? { encoding } : {}), ...(file.executable ? { executable: true } : {}) });
+      for (const file of projected) {
+        const { path, kind, sourcePath, encoding, executable } = file;
+        const bytes = await readPackageFile(root, { ...file, path: sourcePath }, signal);
+        result.push({ path, kind, content: bytes.toString(encoding),
+          ...(encoding === "base64" ? { encoding } : {}), ...(executable ? { executable } : {}) });
       }
       return result;
     };
@@ -1525,7 +1517,7 @@ export function skillPackageStore(
     if (row?.packageSnapshotId) return versionInventory(row);
     return row?.files ?? [];
   }
-  return { descriptor, remember, withArchive, installationFile, prepare, preparePackage, bindRestore, files, version, prefetch, versionFiles, versionInventory, readVersionFile, withPackage, withIsolatedPackage, verifyDurable,
+  return { descriptor, remember, withArchive, installationFile, prepare, preparePackage, bindRestore, files, version, prefetchReceipts, versionFiles, versionInventory, readVersionFile, withPackage, withIsolatedPackage, verifyDurable,
     recoveryRecipe: async (companyId: string, id: string) => restoreRecipe(await descriptor(companyId, id)),
     manifest: async (companyId: string, id: string, cancellation?: AbortSignal) => manifestFor(await descriptor(companyId, id), cancellation) };
 }

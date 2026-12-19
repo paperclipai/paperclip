@@ -78,7 +78,7 @@ describe.skipIf(!support.supported)('skill source persistence', () => {
     await expect(sync.refreshSource(id, created.source.id, setup)).rejects.toThrow(/access revoked/);
     const skill = repaired.imported[0]!;
     const skills = companySkillService(db);
-    expect((await skills.listRuntimeSkillEntries(id, { onlyKeys: new Set([skill.key]), snapshotLatest: true })))
+    expect((await skills.listRuntimeSkillEntries(id, { onlyKeys: new Set([skill.key]) })))
       .toMatchObject([{ key: skill.key, versionId: skill.currentVersionId }]);
     expect((await skills.readFile(id, skill.id, 'SKILL.md'))?.content).toEqual(md('one'));
     await expect(skills.installUpdate(id, skill.id)).rejects.toThrow(/repository source/);

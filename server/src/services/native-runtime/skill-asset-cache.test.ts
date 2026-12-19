@@ -3,8 +3,9 @@ import { chmod, mkdir, mkdtemp, readdir, rm, symlink, utimes, writeFile } from "
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as locks from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { materializeAsset, materializeSelectedSkills } from "./runtime-context.js";
-import { runtimeAssetPaths, runtimeAssetRetention, withRuntimeAssetUse } from "./runtime-asset-retention.js";
+import { removeRuntimeAssetTree, runtimeAssetPaths, runtimeAssetRetention, withRuntimeAssetUse } from "./runtime-asset-retention.js";
 import { cachedSkillAsset, forgetPublishedAsset, installedSkillAvailable, verifyCachedPublishedAsset } from "./skill-asset-cache.js";
 
 const temporaryRoots: string[] = [];
@@ -79,6 +80,25 @@ describe("skill-asset-cache", () => {
     expect(stat.mock.calls.filter(([file]) => String(file).startsWith(root + path.sep))).toHaveLength(0);
   });
 
+  it("shares one publication lock when concurrent readers lose a leased installation", async () => {
+    const files = [{ path: "SKILL.md", content: Buffer.from("recover"), mode: 0o444 }];
+    const bundle = await materializeAsset(files, "skill");
+    await removeRuntimeAssetTree(bundle.rootPath);
+    const publish = vi.spyOn(locks, "withDirectoryPublicationLock");
+    const copies = await Promise.all(Array.from({ length: 8 }, () => materializeAsset(files, "skill")));
+    expect(copies).toEqual(Array(8).fill(bundle));
+    expect(await fs.readFile(path.join(bundle.rootPath, "SKILL.md"), "utf8")).toBe("recover");
+    expect(publish).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets a waiter publish after the first publisher fails", async () => {
+    const digest = "a".repeat(64);
+    const failed = withRuntimeAssetUse(digest, async () => { throw new Error("interrupted"); });
+    const retry = withRuntimeAssetUse(digest, async locked => locked);
+    await expect(failed).rejects.toThrow("interrupted");
+    await expect(retry).resolves.toBe(true);
+  });
+
   it("sweeps abandoned staging under its publication lock and protects active installations", async () => {
     const bundle = await materializeAsset([{ path: "SKILL.md", content: Buffer.from("kept"), mode: 0o444 }], "skill");
     const target = runtimeAssetPaths(bundle.digest);
@@ -104,6 +124,7 @@ describe("skill-asset-cache", () => {
     await fs.rename(bundle.rootPath, outside);
     await symlink(outside, bundle.rootPath);
     expect(await installedSkillAvailable(bundle)).toBe(false);
+    await expect(removeRuntimeAssetTree(bundle.rootPath)).rejects.toThrow("Unsafe runtime asset directory");
     await expect(materializeAsset([file], "skill")).rejects.toThrow("not a plain directory");
     expect(await fs.readFile(path.join(outside, file.path), "utf8")).toBe("skill");
   });

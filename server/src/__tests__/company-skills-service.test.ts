@@ -216,7 +216,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       expect((await svc.list(companyId)).find(row => row.id === skill.id)).toBeDefined();
       expect((await svc.detail(companyId, skill.id))?.currentVersionId).toBe(skill.currentVersionId);
       expect((await svc.readFile(companyId, skill.id, "SKILL.md"))?.content).not.toContain("New local instructions");
-      const [entry] = await svc.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]), snapshotLatest: true });
+      const [entry] = await svc.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]) });
       expect(entry?.versionId).toBe(skill.currentVersionId);
       expect(await read(path.join(entry!.source, "SKILL.md"), "utf8")).not.toContain("New local instructions");
       const unavailable = new Error("Package temporarily unavailable");
@@ -862,7 +862,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       await expect(svc.syncBundledSkills(destination.id)).rejects.toThrow("Company not found");
       return destination.id;
     });
-    const first = await svc.listRuntimeSkillEntries(id, { onlyKeys: new Set([key]), snapshotLatest: true });
+    const first = await svc.listRuntimeSkillEntries(id, { onlyKeys: new Set([key]) });
     expect(first).toHaveLength(1);
     const installed = (await svc.getByKey(id, key))!;
     const retired = (await db.select().from(companySkills).where(eq(companySkills.companyId, id)))
@@ -873,7 +873,7 @@ describeEmbeddedPostgres("companySkillService.list", () => {
       .where(eq(companySkills.id, installed.id));
     await svc.syncBundledSkills(id);
     expect((await svc.getByKey(id, key))?.metadata?.snapshotHash).toBe(installed.metadata?.snapshotHash);
-    const selection = { onlyKeys: new Set([retiredKey]), snapshotLatest: true };
+    const selection = { onlyKeys: new Set([retiredKey]) };
     expect(await svc.listRuntimeSkillEntries(id, selection)).toEqual([]);
     expect(await svc.listRuntimeSkillEntries(id, {
       ...selection, versionSelections: new Map([[retiredKey, retired.currentVersionId]]),
@@ -3841,9 +3841,9 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     const companyId = randomUUID();
     await seedCompany(companyId);
     const skill = await svc.createLocalSkill(companyId, { name: "Runtime Skill", slug: "runtime-skill" });
-    const [before] = await svc.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]), snapshotLatest: true });
+    const [before] = await svc.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]) });
     const renamed = await svc.renameSkill(companyId, skill.id, { name: "Renamed Skill", slug: "runtime-renamed" });
-    const [pinned] = await svc.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]), snapshotLatest: true,
+    const [pinned] = await svc.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([skill.key]),
       versionSelections: new Map([[skill.key, before!.versionId!]]) });
     expect(pinned).toMatchObject({ key: skill.key, versionId: before!.versionId, runtimeName: before!.runtimeName });
     expect(await fs.readFile(path.join(pinned!.source, "SKILL.md"), "utf8")).toBe(skill.markdown);

@@ -74,7 +74,7 @@ describeDatabase("runtime skill observability", () => {
       revisionNumber: 1, repositorySnapshotId: snapshot!.id, repositorySkillPath: files[0]!.path }).returning();
     await db.update(companySkills).set({ currentVersionId: version!.id }).where(eq(companySkills.id, skillId));
     const service = companySkillService(db);
-    const options = { onlyKeys: new Set([key]), versionSelections: new Map([[key, version!.id]]), snapshotLatest: true };
+    const options = { onlyKeys: new Set([key]), versionSelections: new Map([[key, version!.id]]) };
     return { companyId, service, options };
   }
 

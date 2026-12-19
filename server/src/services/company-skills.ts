@@ -430,7 +430,6 @@ type RuntimeSkillEntryOptions = {
   selectionConfig?: Record<string, unknown>;
   includeLegacy?: boolean;
   onlyKeys?: Set<string>;
-  snapshotLatest?: boolean;
   /**
    * Resolve exact saved versions for a turn whose Runner already holds their
    * files. Access and version existence are still checked. The returned
@@ -2380,18 +2379,6 @@ async function resolveRequestedSkillEntriesOrThrow(
   return { resolved: Array.from(resolved.values()), unresolved };
 }
 
-function resolveDesiredSkillKeys(
-  skills: SkillReferenceTarget[],
-  config: Record<string, unknown>,
-) {
-  const preference = readPaperclipSkillSyncPreference(config);
-  return Array.from(new Set(
-    preference.desiredSkills
-      .map((reference) => resolveSkillReference(skills, reference).skill?.key ?? normalizeSkillKey(reference))
-      .filter((value): value is string => Boolean(value)),
-  ));
-}
-
 function resolveDesiredSkillEntries(
   skills: SkillReferenceTarget[],
   config: Record<string, unknown>,
@@ -3738,22 +3725,12 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
 
   async function versionSummaryFromRow(
     row: StoredSkillVersion,
-    inlineFileInventory?: Array<{ path: string; kind: CompanySkillVersionFileInventoryEntry["kind"] }> | null,
+    inlineFileInventory: Array<{ path: string; kind: CompanySkillVersionFileInventoryEntry["kind"] }> | null,
   ): Promise<CompanySkillVersionSummary> {
-    if (!row.packageSnapshotId && inlineFileInventory !== undefined) {
-      return { ...toCompanySkillVersion(row), fileInventory: inlineFileInventory ?? [] };
-    }
-    if (row.packageSnapshotId && row.packageFileMap) {
-      return {
-        ...toCompanySkillVersion(row),
-        fileInventory: row.packageFileMap.map(({ path, kind }) => ({ path, kind })),
-      };
-    }
-    return { ...toCompanySkillVersion(row), fileInventory: await packageReader.versionInventory(row) };
+    const fileInventory = row.packageSnapshotId ? await packageReader.versionInventory(row) : inlineFileInventory ?? [];
+    return { ...toCompanySkillVersion(row), fileInventory };
   }
-  async function versionSummary(row: StoredSkillVersion): Promise<CompanySkillVersionSummary> {
-    return versionSummaryFromRow(row);
-  }
+
   async function readVersionSummaryWithRow(
     companyId: string,
     skillId: string,
@@ -4022,20 +3999,17 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     ]);
     if (!exists) throw notFound("Skill not found");
     if (rows.length === 0) return [];
-    const packageVersionIdsToPrefetch = rows
-      .filter((row) => Boolean(row.packageSnapshotId) && !row.packageFileMap)
-      .map((row) => row.id);
+    const packageIds = new Set(rows.flatMap(row =>
+      row.packageSnapshotId && !row.packageFileMap ? [row.packageSnapshotId] : []));
     const summarizeRow = async (selected: (typeof rows)[number]): Promise<CompanySkillVersionSummary> => {
       const { inlineFileInventory, ...row } = selected;
       return versionSummaryFromRow(row, inlineFileInventory);
     };
-    if (packageVersionIdsToPrefetch.length === 0) {
+    if (packageIds.size === 0) {
       return Promise.all(rows.map(summarizeRow));
     }
     return withSkillPackageReadScope(db, async () => {
-      if (packageVersionIdsToPrefetch.length >= 2) {
-        await packageReader.prefetch(companyId, packageVersionIdsToPrefetch);
-      }
+      if (packageIds.size > 1) await packageReader.prefetchReceipts(companyId, [...packageIds]);
       return mapWithConcurrency(rows, LIST_VERSIONS_SUMMARY_CONCURRENCY, summarizeRow);
     });
   }
@@ -6089,7 +6063,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       : "This installation has no committed version. Complete legacy conversion before execution." };
     if (options.admittedVersionsOnly) return { status: "available", source: "" };
     try {
-      if (options.materializeMissing === false && !options.snapshotLatest) {
+      if (options.materializeMissing === false) {
         const { cachedSkillSource } = await import("./native-runtime/runtime-context.js");
         const source = await cachedSkillSource(packageDb, version, receipt);
         if (source) {
@@ -6132,14 +6106,13 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const selected = await measureRunPhase("skills.rows", () => selectRuntimeSkills(companyId, options));
     const admitted = await options.selectVersions?.(selected.map(item => item.selection));
     const rows = admitted ? selected.filter(item => admitted.has(item.selection.key)) : selected;
-    const deliver = async () => {
+    if (!rows.length) return consume([]);
+    return withSkillPackageReadScope(db, async () => {
       for (const { version, receipt } of rows) if (version) packageReader.remember(version, receipt);
       const entries = await Promise.all(rows.map(async row =>
         runtimeEntry(row.selection, await consumeRuntimeSkill(row, options))));
       return measureRunPhase("skills.consume", () => consume(entries));
-    };
-    if (!rows.length) return consume([]);
-    return withSkillPackageReadScope(db, deliver);
+    });
   }
 
   async function importPackageFiles(
