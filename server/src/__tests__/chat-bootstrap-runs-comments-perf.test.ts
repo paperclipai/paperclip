@@ -86,6 +86,35 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
   async function explainJson(query: string, parameters: unknown[], mode: "auto" | "force_generic_plan") {
     return await db.$client.begin(async (tx) => {
       await tx.unsafe(`SET LOCAL plan_cache_mode = ${mode}`);
+      if (mode === "force_generic_plan") {
+        const stmtName = `plan_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+        try {
+          await tx.unsafe(`PREPARE ${stmtName} AS ${query}`);
+          const [meta] = await tx`
+            select parameter_types::text[] as parameter_types
+            from pg_prepared_statements
+            where name = ${stmtName}
+          `;
+          const paramTypes = (meta?.parameter_types as string[] | undefined) ?? [];
+          const argsSql = parameters
+            .map((val, idx) => {
+              const typ = paramTypes[idx] ?? "text";
+              if (val === null || val === undefined) return `NULL::${typ}`;
+              if (val instanceof Date) return `'${val.toISOString()}'::${typ}`;
+              if (Array.isArray(val)) {
+                return `ARRAY[${val.map((v) => `'${String(v).replace(/'/g, "''")}'`).join(",")}]::${typ}`;
+              }
+              return `'${String(val).replace(/'/g, "''")}'::${typ}`;
+            })
+            .join(", ");
+          const execSql = parameters.length > 0 ? `EXECUTE ${stmtName}(${argsSql})` : `EXECUTE ${stmtName}`;
+          const rows = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${execSql}`);
+          const planArray = Object.values(rows[0] as Record<string, unknown>)[0] as Array<{ Plan: ExplainPlanNode }>;
+          return planArray[0]!.Plan;
+        } finally {
+          await tx.unsafe(`DEALLOCATE ${stmtName}`).catch(() => {});
+        }
+      }
       const rows = await tx.unsafe(
         `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`,
         parameters as never[],
@@ -353,4 +382,163 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
       ).toBe(false);
     }
   }, 30_000);
+
+  it("uses partial secret-redaction indexes under force_generic_plan with zero TOAST reads on 500 TOASTed runs + 5000 noise runs", async () => {
+    const indexRows = await db.execute<{
+      relname: string;
+      indisvalid: boolean;
+      indisready: boolean;
+    }>(sql`
+      select c.relname, i.indisvalid, i.indisready
+      from pg_index i
+      join pg_class c on c.oid = i.indexrelid
+      join pg_namespace n on n.oid = c.relnamespace
+      where n.nspname = 'public'
+        and c.relname in (
+          'heartbeat_runs_company_ctx_issue_secret_redactions_idx',
+          'heartbeat_runs_company_legacy_issue_secret_redactions_idx'
+        )
+      order by c.relname
+    `);
+    expect(indexRows).toEqual([
+      {
+        relname: "heartbeat_runs_company_ctx_issue_secret_redactions_idx",
+        indisvalid: true,
+        indisready: true,
+      },
+      {
+        relname: "heartbeat_runs_company_legacy_issue_secret_redactions_idx",
+        indisvalid: true,
+        indisready: true,
+      },
+    ]);
+
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "PartialIdxCo", issuePrefix: "PID" });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "PartialIdxAgent",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const [convIssue, legacyIssue, noiseIssue] = await db.insert(issues).values([
+      { companyId, title: "Heavy TOAST conversation issue", status: "in_progress" },
+      { companyId, title: "Legacy TOAST conversation issue", status: "in_progress" },
+      { companyId, title: "Noise issue", status: "in_progress" },
+    ]).returning();
+
+    const toastBlob = makeIncompressibleBlob(20);
+
+    await db.execute(sql`
+      insert into heartbeat_runs (company_id, agent_id, issue_id, status, created_at, context_snapshot)
+      select ${companyId}::uuid, ${agentId}::uuid, ${noiseIssue!.id}::uuid, 'succeeded',
+        '2026-01-01T00:00:00Z'::timestamptz + n * interval '1 second',
+        jsonb_build_object('issueId', ${noiseIssue!.id}::text)
+      from generate_series(1, 5000) n
+    `);
+
+    await db.execute(sql`
+      insert into heartbeat_runs (company_id, agent_id, issue_id, status, created_at, context_snapshot)
+      select ${companyId}::uuid, ${agentId}::uuid, ${convIssue!.id}::uuid, 'succeeded',
+        '2026-02-01T00:00:00Z'::timestamptz + n * interval '1 minute',
+        case
+          when n <= 250 then jsonb_build_object('issueId', ${convIssue!.id}::text, 'prompt', ${toastBlob} || n::text)
+          else jsonb_build_object('paperclipIssue', jsonb_build_object('id', ${legacyIssue!.id}::text), 'prompt', ${toastBlob} || n::text)
+        end
+      from generate_series(1, 500) n
+    `);
+
+    await db.execute(sql`analyze heartbeat_runs`);
+
+    async function expectPartialRedactionIndexes(query: string, parameters: unknown[]) {
+      for (const mode of ["auto", "force_generic_plan"] as const) {
+        const plan = await explainJson(query, parameters, mode);
+        const nodes = collectPlanNodes(plan);
+        const usedIndexes = new Set(
+          nodes
+            .filter((node) => node["Node Type"] === "Index Scan" || node["Node Type"] === "Bitmap Index Scan")
+            .map((node) => node["Index Name"]),
+        );
+        expect(
+          usedIndexes.has("heartbeat_runs_company_ctx_issue_secret_redactions_idx"),
+          `expected ctx partial index under ${mode}, saw: ${[...usedIndexes].join(", ")}`,
+        ).toBe(true);
+        expect(
+          usedIndexes.has("heartbeat_runs_company_legacy_issue_secret_redactions_idx"),
+          `expected legacy partial index under ${mode}, saw: ${[...usedIndexes].join(", ")}`,
+        ).toBe(true);
+        expect(
+          nodes.some((node) => node["Node Type"] === "Seq Scan" && node["Relation Name"] === "heartbeat_runs"),
+          `unexpected Seq Scan on heartbeat_runs under ${mode}`,
+        ).toBe(false);
+        const totalBuffers = (plan["Shared Hit Blocks"] ?? 0) + (plan["Shared Read Blocks"] ?? 0);
+        expect(
+          totalBuffers,
+          `expected tiny buffer count (0 TOAST detoasts) under ${mode}, got ${totalBuffers}`,
+        ).toBeLessThan(50);
+      }
+    }
+
+    const registry = createRunSecretRedactionRegistry(db);
+    queries.length = 0;
+    capture = true;
+    await registry.prepareRedactorForIssues(companyId, [convIssue!.id, legacyIssue!.id]);
+    capture = false;
+
+    expect(queries).toHaveLength(1);
+    await expectPartialRedactionIndexes(queries[0]!.query, queries[0]!.parameters);
+
+    // Verify valuesForIssue (single-issue path) also uses both partial indexes under force_generic_plan.
+    queries.length = 0;
+    capture = true;
+    await registry.redactionValuesForIssue(companyId, convIssue!.id);
+    capture = false;
+    expect(queries).toHaveLength(1);
+    await expectPartialRedactionIndexes(queries[0]!.query, queries[0]!.parameters);
+
+    // Verify redaction parity when a matching secret run is added on each branch.
+    const provider = getSecretProvider("local_encrypted");
+    const ctxSecret = "sk-partial-ctx-secret-111";
+    const legacySecret = "sk-partial-legacy-secret-222";
+    const [preparedCtx, preparedLegacy] = await Promise.all([
+      provider.createSecret({ value: ctxSecret }),
+      provider.createSecret({ value: legacySecret }),
+    ]);
+    await db.insert(heartbeatRuns).values([
+      {
+        companyId,
+        agentId,
+        issueId: convIssue!.id,
+        status: "succeeded",
+        contextSnapshot: {
+          issueId: convIssue!.id,
+          paperclipSecretRedactions: [{ fingerprintSha256: "fp-ctx", material: preparedCtx.material }],
+        },
+      },
+      {
+        companyId,
+        agentId,
+        issueId: legacyIssue!.id,
+        status: "succeeded",
+        contextSnapshot: {
+          paperclipIssue: { id: legacyIssue!.id },
+          paperclipSecretRedactions: [{ fingerprintSha256: "fp-leg", material: preparedLegacy.material }],
+        },
+      },
+    ]);
+
+    const redact = await registry.prepareRedactorForIssues(companyId, [convIssue!.id, legacyIssue!.id]);
+    expect(redact(convIssue!.id, { text: `${ctxSecret} / ${legacySecret}` })).toEqual({
+      text: `${REDACTED_EVENT_VALUE} / ${legacySecret}`,
+    });
+    expect(redact(legacyIssue!.id, { text: `${ctxSecret} / ${legacySecret}` })).toEqual({
+      text: `${ctxSecret} / ${REDACTED_EVENT_VALUE}`,
+    });
+  }, 60_000);
 });
