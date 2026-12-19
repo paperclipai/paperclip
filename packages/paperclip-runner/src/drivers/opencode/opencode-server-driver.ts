@@ -234,6 +234,8 @@ export interface OpenCodeServerDriverOptions {
   runtimeContext?: NativeRuntimeContextSnapshot | null;
   environment?: NodeJS.ProcessEnv;
   dynamicTools?: readonly Readonly<Record<string, unknown>>[];
+  /** False when `dynamicTools` is the complete catalog and a missing completion tool must not be added. Defaults to true. */
+  addCompletionTools?: boolean;
   dynamicToolHandler?: DynamicToolHandler;
   /** Internal native proxy capability: semantic calls have durable PRP ownership. */
   durableToolRequests?: boolean;
@@ -513,6 +515,8 @@ export class OpenCodeServerDriver implements HarnessDriver {
               objective: "Complete the supplied task.",
             }),
           conversationMode: this.#options.conversationMode,
+          completionTools: [PRP_COMPLETION_TOOL_NAME, PRP_BLOCK_TOOL_NAME].filter(name =>
+            (this.#options.addCompletionTools ?? true) || this.#options.dynamicTools?.some(tool => tool.name === name)),
           systemInstructions:
             this.#options.systemInstructions ??
             CODEX_SKILLLESS_BASE_INSTRUCTIONS,
@@ -557,6 +561,7 @@ class OpenCodeHarnessSession implements HarnessSession {
   readonly #runnerInstanceId: string;
   readonly #model: string;
   #taskEnvelope: CodexTaskEnvelope;
+  readonly #completionTools: readonly string[];
   readonly #systemInstructions: string;
   readonly #dynamicToolHandler?: DynamicToolHandler;
   readonly #completionFeedback?: OpenCodeCompletionFeedback;
@@ -638,6 +643,26 @@ class OpenCodeHarnessSession implements HarnessSession {
   #pendingToolCalls = 0;
   readonly #runningNativeToolParts = new Set<string>();
   readonly #recordedWorkspaceToolParts = new Set<string>();
+  /** Known descendant sessions spawned by this session (`childSessionId -> parentSessionId`). */
+  readonly #childSessionParents = new Map<string, string>();
+  /** Parent delegation `itemId` (`task` tool part id) and owning turn correlated to each child session. */
+  readonly #childSessionParentItemIds = new Map<
+    string,
+    { parentItemId: string; turnId: string }
+  >();
+  /** Child tool parts buffered briefly while waiting for the parent `task` part's `metadata.sessionId`. */
+  readonly #pendingChildToolParts = new Map<
+    string,
+    Array<{ part: Record<string, unknown>; turnId: string }>
+  >();
+  /** Maps child-session message ids to their `childSessionId` so frames without `sessionID` stay isolated. */
+  readonly #childMessageSessions = new Map<string, string>();
+  /** Owning turn id recorded when each child message is first observed so late frames stay bound to their original turn. */
+  readonly #childMessageTurnIds = new Map<string, string>();
+  /** Active parent `task` delegation item ids not yet correlated to a child session. */
+  readonly #uncorrelatedActiveTaskPartIds = new Set<string>();
+  /** Last emitted normalized `delegation.updated` payload fingerprint per `${turnId}:${delegationId}`. */
+  readonly #lastDelegationUpdatedFingerprints = new Map<string, string>();
   #abort = new AbortController();
 
   constructor(input: {
@@ -652,6 +677,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     model: string;
     conversationMode?: "task" | "prepared";
     taskEnvelope: CodexTaskEnvelope;
+    completionTools: readonly string[];
     systemInstructions: string;
     dynamicToolHandler?: DynamicToolHandler;
     completionFeedback?: OpenCodeCompletionFeedback;
@@ -679,6 +705,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#model = input.model;
     this.#conversationMode = input.conversationMode ?? "task";
     this.#taskEnvelope = input.taskEnvelope;
+    this.#completionTools = input.completionTools;
     this.#systemInstructions = input.systemInstructions;
     this.#dynamicToolHandler = input.dynamicToolHandler;
     this.#completionFeedback = input.completionFeedback;
@@ -781,6 +808,10 @@ class OpenCodeHarnessSession implements HarnessSession {
     // against `#activeTurnId` directly, so a frame for the just-finished turn
     // stays blocked even after this new run attaches (see `#emit`).
     this.#terminalTurns.clear();
+    this.#childSessionParentItemIds.clear();
+    this.#pendingChildToolParts.clear();
+    this.#uncorrelatedActiveTaskPartIds.clear();
+    this.#lastDelegationUpdatedFingerprints.clear();
     this.#sendFullContext = false;
     this.#emit("run.attached", { runId: input.runId, sameSession: true });
   }
@@ -1003,9 +1034,14 @@ class OpenCodeHarnessSession implements HarnessSession {
         : this.#lastControlTokenReplySourceSeq > this.#turnStartSourceSeq
           ? "Your previous response contained raw model control tokens instead of an answer, so it was discarded."
           : "Your response ended without a user-visible final answer or an accepted completion report.";
-    const prompt = attempt === 1
-      ? `${opening} Continue this same request from the work already done. Give the user a concise final answer and submit paperclip_finish (or paperclip_block when blocked) with the current completion contract. Do not repeat completed actions.`
-      : "Your last response was empty again. Start this response with a short plain-text final answer for the user that says what you did and what, if anything, is left. After that text, submit paperclip_finish (or paperclip_block when blocked) with the current completion contract. Do not repeat completed actions.";
+    // Never ask for a completion call that this session does not offer.
+    const [call, blockedCall] = this.#completionTools;
+    const submit = `submit ${call}${blockedCall ? ` (or ${blockedCall} when blocked)` : ""} with the current completion contract`;
+    const prompt = !call
+      ? `${opening} Answer this same request again in plain text only. Do not repeat completed actions.`
+      : attempt === 1
+      ? `${opening} Continue this same request from the work already done. Give the user a concise final answer and ${submit}. Do not repeat completed actions.`
+      : `Your last response was empty again. Start this response with a short plain-text final answer for the user that says what you did and what, if anything, is left. After that text, ${submit}. Do not repeat completed actions.`;
     void this.#submitPrompt(prompt, "disabled")
       .catch(() => this.#failEmptyResponse(turnId, "OpenCode could not request a final response after an empty completion."));
   }
@@ -1375,7 +1411,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     const turnId = this.#activeTurnId;
     if (turnId === null)
       throw new Error("OpenCode tool call is not bound to an active turn");
-    this.#emit(
+    const toolStartedAt = this.#emit(
       "item.started",
       {
         kind: "dynamicToolCall",
@@ -1514,7 +1550,7 @@ class OpenCodeHarnessSession implements HarnessSession {
           },
         },
         { turnId, itemId: call.callId },
-        stopped ? { toolStop: { source: "dispatch", receipt: stopped.receipt } } : undefined,
+        stopped ? { toolStop: { source: "dispatch", receipt: stopped.receipt } } : { toolStartedAt },
       );
       return response;
     } catch (error) {
@@ -1566,7 +1602,12 @@ class OpenCodeHarnessSession implements HarnessSession {
     for (const entry of pending) {
       const question = record(entry);
       const sessionId = text(question.sessionID, text(question.sessionId));
-      if (sessionId && sessionId !== this.#providerSessionId) continue;
+      if (
+        sessionId &&
+        sessionId !== this.#providerSessionId &&
+        !this.#isKnownChildSession(sessionId)
+      )
+        continue;
       this.#acceptQuestion(question);
     }
   }
@@ -1933,13 +1974,70 @@ class OpenCodeHarnessSession implements HarnessSession {
       this.#seenProviderEvents.delete(
         this.#seenProviderEvents.values().next().value!,
       );
-    const sessionId = text(
+    if (type === "session.created" || type === "session.updated") {
+      const info = record(properties.info);
+      const createdSessionId = text(info.id);
+      const parentSessionId = text(info.parentID, text(info.parentId));
+      if (createdSessionId && parentSessionId) {
+        this.#registerChildSession(createdSessionId, parentSessionId);
+      }
+      return;
+    }
+    const infoProp = record(properties.info);
+    const partProp = record(properties.part);
+    const permissionProp = record(properties.permission);
+    const requestProp = record(properties.request);
+    let sessionId = text(
       properties.sessionID,
-      text(record(properties.info).sessionID),
+      text(
+        properties.sessionId,
+        text(
+          infoProp.sessionID,
+          text(
+            infoProp.sessionId,
+            text(
+              partProp.sessionID,
+              text(
+                partProp.sessionId,
+                text(
+                  permissionProp.sessionID,
+                  text(
+                    permissionProp.sessionId,
+                    text(requestProp.sessionID, text(requestProp.sessionId)),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
-    if (sessionId && sessionId !== this.#providerSessionId) return;
+    if (
+      !sessionId &&
+      (type === "message.part.updated" || type === "message.part.delta")
+    ) {
+      const partMessageId = text(
+        partProp.messageID,
+        text(partProp.messageId, text(properties.messageID, text(properties.messageId))),
+      );
+      if (partMessageId) {
+        sessionId = this.#childMessageSessions.get(partMessageId) ?? "";
+      }
+    }
+    const isChildSession = Boolean(
+      sessionId &&
+        sessionId !== this.#providerSessionId &&
+        this.#isKnownChildSession(sessionId),
+    );
+    if (sessionId && sessionId !== this.#providerSessionId && !isChildSession)
+      return;
     const turnId = this.#activeTurnId;
-    if (this.#emptyResponseRecovery?.responseStarted && type === "session.status" && text(record(properties.status).type) === "busy")
+    if (
+      !isChildSession &&
+      this.#emptyResponseRecovery?.responseStarted &&
+      type === "session.status" &&
+      text(record(properties.status).type) === "busy"
+    )
       this.#clearEmptyResponseAckTimer();
     if (type === "question.asked" && turnId) {
       this.#acceptQuestion(properties);
@@ -2024,6 +2122,20 @@ class OpenCodeHarnessSession implements HarnessSession {
       return;
     }
     if (type === "message.part.updated" || type === "message.part.delta") {
+      if (isChildSession) {
+        if (type === "message.part.delta") return;
+        const part = record(properties.part);
+        const childMessageId = text(part.messageID, text(part.messageId));
+        const childTurnId =
+          (childMessageId ? this.#childMessageTurnIds.get(childMessageId) : undefined) ??
+          turnId;
+        if (!childTurnId) return;
+        if (childMessageId && !this.#childMessageTurnIds.has(childMessageId)) {
+          this.#recordChildMessageOwnership(childMessageId, sessionId, childTurnId);
+        }
+        this.#emitChildToolPart(part, sessionId, childTurnId);
+        return;
+      }
       let part = record(properties.part);
       if (type === "message.part.delta") {
         const previous = this.#streamingParts.get(text(properties.partID));
@@ -2070,6 +2182,18 @@ class OpenCodeHarnessSession implements HarnessSession {
         text(info.messageID, text(info.messageId)),
       );
       const role = text(info.role);
+      if (isChildSession) {
+        const childTurnId =
+          (messageId ? this.#childMessageTurnIds.get(messageId) : undefined) ??
+          turnId;
+        if (messageId) {
+          this.#recordChildMessageOwnership(messageId, sessionId, childTurnId);
+        }
+        if (role === "assistant" && childTurnId) {
+          this.#recordAssistantUsage(info, messageId, childTurnId);
+        }
+        return;
+      }
       const recovery = this.#emptyResponseRecovery;
       if (recovery?.turnId === turnId && role === "assistant" && messageId && !recovery.priorMessages.has(messageId)) {
         const toolCalls = ["tool-calls", "tool_calls"].includes(text(info.finish));
@@ -2101,37 +2225,12 @@ class OpenCodeHarnessSession implements HarnessSession {
           for (const part of pending)
             this.#emitAssistantPart(part, owningTurnId);
       }
-      const tokens = record(info.tokens);
-      if (
-        role === "assistant" &&
-        (Object.keys(tokens).length > 0 || typeof info.cost === "number")
-      ) {
-        const measuredUsage = bounded({
-          ...tokens,
-          costUsd: info.cost ?? null,
-          model: this.#model,
-          provider: this.#model.split("/", 1)[0],
-          driverVersion: this.#runtime.version,
-        });
-        const usageFingerprint = canonicalJson(measuredUsage);
-        this.#usage = this.#upstreamServed ? { ...measuredUsage, ...this.#upstreamServed } : measuredUsage;
-        const hasMeaningfulUsage =
-          hasPositiveNumber(tokens) ||
-          (typeof info.cost === "number" && info.cost > 0);
-        if (
-          hasMeaningfulUsage &&
-          this.#messageUsageFingerprints.get(messageId) !== usageFingerprint
-        ) {
-          this.#messageUsageFingerprints.set(messageId, usageFingerprint);
-          this.#emit(
-            "item.completed",
-            { kind: "usage", usage: this.#usage, usageMessageId: messageId },
-            { turnId: owningTurnId, itemId: `${owningTurnId}:usage` },
-          );
-        }
+      if (role === "assistant") {
+        this.#recordAssistantUsage(info, messageId, owningTurnId);
       }
       return;
     }
+    if (isChildSession) return;
     if (
       (type === "session.idle" ||
         (type === "session.status" &&
@@ -2231,6 +2330,250 @@ class OpenCodeHarnessSession implements HarnessSession {
     }
   }
 
+  #isKnownChildSession(sessionId: string): boolean {
+    return Boolean(sessionId) && this.#childSessionParents.has(sessionId);
+  }
+
+  #registerChildSession(
+    childSessionId: string,
+    parentSessionId: string,
+  ): void {
+    if (
+      !childSessionId ||
+      !parentSessionId ||
+      childSessionId === this.#providerSessionId ||
+      childSessionId === parentSessionId
+    ) {
+      return;
+    }
+    if (
+      parentSessionId !== this.#providerSessionId &&
+      !this.#childSessionParents.has(parentSessionId)
+    ) {
+      return;
+    }
+    if (
+      !this.#childSessionParents.has(childSessionId) &&
+      this.#childSessionParents.size >= 512
+    ) {
+      const oldest = this.#childSessionParents.keys().next().value;
+      if (oldest) {
+        this.#childSessionParents.delete(oldest);
+        this.#childSessionParentItemIds.delete(oldest);
+        this.#pendingChildToolParts.delete(oldest);
+      }
+    }
+    if (!this.#childSessionParents.has(childSessionId)) {
+      this.#childSessionParents.set(childSessionId, parentSessionId);
+    }
+  }
+
+  #resolveParentItemIdForChildSession(
+    sessionId: string,
+    turnId: string,
+  ): string | null {
+    let current: string | undefined = sessionId;
+    const visited = new Set<string>();
+    while (current && !visited.has(current)) {
+      visited.add(current);
+      const binding = this.#childSessionParentItemIds.get(current);
+      if (binding && binding.turnId === turnId) return binding.parentItemId;
+      current = this.#childSessionParents.get(current);
+    }
+    return null;
+  }
+
+  #recordChildMessageOwnership(
+    messageId: string,
+    childSessionId: string,
+    turnId: string | null,
+  ): void {
+    if (!this.#childMessageSessions.has(messageId) && this.#childMessageSessions.size >= 4_096) {
+      const oldest = this.#childMessageSessions.keys().next().value;
+      if (oldest) {
+        this.#childMessageSessions.delete(oldest);
+        this.#childMessageTurnIds.delete(oldest);
+      }
+    }
+    this.#childMessageSessions.set(messageId, childSessionId);
+    if (turnId && !this.#childMessageTurnIds.has(messageId)) {
+      this.#childMessageTurnIds.set(messageId, turnId);
+    }
+  }
+
+  #correlateChildSession(
+    childSessionId: string,
+    parentItemId: string,
+    turnId: string,
+  ): void {
+    if (!this.#childSessionParents.has(childSessionId)) {
+      this.#registerChildSession(childSessionId, this.#providerSessionId);
+    }
+    // Always rebind session correlation to the claiming turn so a resumed child
+    // session emits its new tools on the active turn, while `#childMessageTurnIds`
+    // keeps already-seen messages tied to their original turn.
+    this.#childSessionParentItemIds.set(childSessionId, {
+      parentItemId,
+      turnId,
+    });
+    this.#uncorrelatedActiveTaskPartIds.delete(parentItemId);
+    for (const [bufferedSessionId, bufferedParts] of [
+      ...this.#pendingChildToolParts.entries(),
+    ]) {
+      const remaining: Array<{ part: Record<string, unknown>; turnId: string }> =
+        [];
+      for (const entry of bufferedParts) {
+        const resolvedParentItemId = this.#resolveParentItemIdForChildSession(
+          bufferedSessionId,
+          entry.turnId,
+        );
+        if (resolvedParentItemId) {
+          this.#emitCorrelatedChildToolPart(
+            entry.part,
+            resolvedParentItemId,
+            entry.turnId,
+          );
+        } else {
+          remaining.push(entry);
+        }
+      }
+      if (remaining.length === 0) {
+        this.#pendingChildToolParts.delete(bufferedSessionId);
+      } else {
+        this.#pendingChildToolParts.set(bufferedSessionId, remaining);
+      }
+    }
+  }
+
+  #extractChildSessionIdFromTaskPart(part: Record<string, unknown>): string {
+    const state = record(part.state);
+    const metadata = record(state.metadata);
+    const fromMetadata = text(
+      metadata.sessionId,
+      text(
+        metadata.sessionID,
+        text(metadata.childSessionId, text(metadata.childSessionID)),
+      ),
+    ).trim();
+    if (fromMetadata && fromMetadata !== this.#providerSessionId) {
+      return fromMetadata;
+    }
+    const rawOutput =
+      typeof state.output === "string"
+        ? state.output
+        : typeof part.output === "string"
+          ? part.output
+          : "";
+    const match = /<task\b[^>]*\bid="([^"]+)"/i.exec(rawOutput);
+    const fromOutput = match?.[1]?.trim() ?? "";
+    return fromOutput && fromOutput !== this.#providerSessionId
+      ? fromOutput
+      : "";
+  }
+
+  #emitChildToolPart(
+    part: Record<string, unknown>,
+    childSessionId: string,
+    turnId: string,
+  ): void {
+    const partType = text(part.type).toLowerCase();
+    if (!["tool", "tool-call", "tool_call", "bash", "command"].includes(partType)) {
+      return;
+    }
+    const toolName = canonicalOpenCodeDisplayToolName(
+      text(part.tool, text(part.name, partType)),
+      text(part.callID, text(part.callId)),
+    );
+    if (
+      ["tool", "tool-call", "tool_call"].includes(partType) &&
+      toolName.toLowerCase() === "task"
+    ) {
+      const nestedChildSessionId = this.#extractChildSessionIdFromTaskPart(part);
+      if (nestedChildSessionId) {
+        this.#registerChildSession(nestedChildSessionId, childSessionId);
+      }
+      return;
+    }
+    const parentItemId = this.#resolveParentItemIdForChildSession(
+      childSessionId,
+      turnId,
+    );
+    if (!parentItemId) {
+      const pending = this.#pendingChildToolParts.get(childSessionId) ?? [];
+      if (pending.length < 200) {
+        pending.push({ part, turnId });
+        this.#pendingChildToolParts.set(childSessionId, pending);
+      }
+      return;
+    }
+    this.#emitCorrelatedChildToolPart(part, parentItemId, turnId);
+  }
+
+  #emitCorrelatedChildToolPart(
+    part: Record<string, unknown>,
+    parentItemId: string,
+    turnId: string,
+  ): void {
+    for (const canonical of canonicalProviderEventsFromOpenCodePart(part, {
+      parentItemId,
+    })) {
+      if (!canonical.eventType.startsWith("tool.execution.")) continue;
+      this.#emit(canonical.eventType, canonical.payload, {
+        turnId,
+        itemId: canonical.itemId,
+      });
+    }
+  }
+
+  #recordAssistantUsage(
+    info: Record<string, unknown>,
+    messageId: string,
+    owningTurnId: string,
+  ): void {
+    const tokens = record(info.tokens);
+    if (Object.keys(tokens).length === 0 && typeof info.cost !== "number") {
+      return;
+    }
+    const reportedModelId = text(info.modelID, text(info.modelId)).trim();
+    const reportedProviderId = text(
+      info.providerID,
+      text(info.providerId),
+    ).trim();
+    const resolvedModel = reportedModelId
+      ? reportedProviderId && !reportedModelId.startsWith(`${reportedProviderId}/`)
+        ? `${reportedProviderId}/${reportedModelId}`
+        : reportedModelId
+      : this.#model;
+    const resolvedProvider = reportedProviderId || resolvedModel.split("/", 1)[0];
+    const measuredUsage = bounded({
+      ...tokens,
+      costUsd: info.cost ?? null,
+      model: resolvedModel,
+      provider: resolvedProvider,
+      driverVersion: this.#runtime.version,
+    });
+    const usageFingerprint = canonicalJson(measuredUsage);
+    const usage =
+      this.#upstreamServed && resolvedModel === this.#model
+        ? { ...measuredUsage, ...this.#upstreamServed }
+        : measuredUsage;
+    this.#usage = usage;
+    const hasMeaningfulUsage =
+      hasPositiveNumber(tokens) ||
+      (typeof info.cost === "number" && info.cost > 0);
+    if (
+      hasMeaningfulUsage &&
+      this.#messageUsageFingerprints.get(messageId) !== usageFingerprint
+    ) {
+      this.#messageUsageFingerprints.set(messageId, usageFingerprint);
+      this.#emit(
+        "item.completed",
+        { kind: "usage", usage, usageMessageId: messageId },
+        { turnId: owningTurnId, itemId: `${owningTurnId}:usage` },
+      );
+    }
+  }
+
   #emitAssistantPart(part: Record<string, unknown>, turnId: string): void {
     const partId = text(part.id, `${turnId}:part`);
     const partType = text(part.type, "unknown");
@@ -2262,6 +2605,46 @@ class OpenCodeHarnessSession implements HarnessSession {
     }
     const receipt = record(record(part.state).metadata)[OPEN_CODE_STOP_RECEIPT];
     for (const canonical of canonicalProviderEventsFromOpenCodePart(part)) {
+      const isDelegation =
+        canonical.eventType === "delegation.started" ||
+        canonical.eventType === "delegation.updated" ||
+        canonical.eventType === "delegation.completed";
+      if (isDelegation) {
+        const childSessionId = this.#extractChildSessionIdFromTaskPart(part);
+        if (childSessionId) {
+          this.#correlateChildSession(childSessionId, canonical.itemId, turnId);
+        } else if (canonical.eventType !== "delegation.completed") {
+          this.#uncorrelatedActiveTaskPartIds.add(canonical.itemId);
+        } else {
+          if (
+            this.#uncorrelatedActiveTaskPartIds.size === 1 &&
+            this.#uncorrelatedActiveTaskPartIds.has(canonical.itemId) &&
+            this.#pendingChildToolParts.size === 1
+          ) {
+            const pendingChildId = this.#pendingChildToolParts.keys().next().value;
+            if (pendingChildId) {
+              this.#correlateChildSession(pendingChildId, canonical.itemId, turnId);
+            }
+          }
+          this.#uncorrelatedActiveTaskPartIds.delete(canonical.itemId);
+        }
+        const delegationKey = `${turnId}:${canonical.itemId}`;
+        if (canonical.eventType === "delegation.updated") {
+          const fingerprint = canonicalJson(canonical.payload);
+          if (
+            this.#lastDelegationUpdatedFingerprints.get(delegationKey) ===
+            fingerprint
+          ) {
+            continue;
+          }
+          this.#lastDelegationUpdatedFingerprints.set(
+            delegationKey,
+            fingerprint,
+          );
+        } else if (canonical.eventType === "delegation.completed") {
+          this.#lastDelegationUpdatedFingerprints.delete(delegationKey);
+        }
+      }
       this.#emit(canonical.eventType, canonical.payload, {
         turnId,
         itemId: canonical.itemId,
@@ -2582,8 +2965,8 @@ class OpenCodeHarnessSession implements HarnessSession {
     eventType: PrpEvent["eventType"],
     payload: Record<string, unknown>,
     refs: { turnId?: string; itemId?: string } = {},
-    options?: { bypassTerminalTurnGate?: boolean; toolStop?: OpenCodeToolStop },
-  ): void {
+    options?: { bypassTerminalTurnGate?: boolean; toolStop?: OpenCodeToolStop; toolStartedAt?: string },
+  ): string | undefined {
     if (
       !options?.bypassTerminalTurnGate &&
       eventType !== "harness.diagnostic" &&
@@ -2644,9 +3027,10 @@ class OpenCodeHarnessSession implements HarnessSession {
     if (this.#activeTraceFrameId !== null) {
       this.#activeTraceEmittedEventIds.push(event.sourceEventId);
     }
-    this.#companyObservability?.observe(event, options?.toolStop);
+    this.#companyObservability?.observe(event, options?.toolStop, options?.toolStartedAt);
     this.#transcript.push(structuredClone(event));
     this.#events.push(event);
+    return event.emittedAt;
   }
 }
 
@@ -2699,6 +3083,7 @@ async function startRuntime(input: {
   }
   const bridge = await startOpenCodeMcpBridge({
     tools: input.options.dynamicTools,
+    addCompletionTools: input.options.addCompletionTools,
     handler: input.dispatch,
     onRejectedCall: input.onRejectedCall,
     onDiagnostic: input.options.onDiagnostic,

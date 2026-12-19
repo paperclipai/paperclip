@@ -10,6 +10,7 @@
 // attempt ceiling. A real check failure still fails closed: it is never
 // retried here.
 import { classifyJob, createGithubClient } from "../.github/scripts/runner-loss-rerun.mjs";
+import { listAttemptJobs } from "./github-actions-reader.mjs";
 
 const repository = "paperclipai/paperclip";
 const workflowPath = ".github/workflows/cloud-readiness.yml";
@@ -29,14 +30,14 @@ function trusted(run, sha, runId) {
 }
 
 async function attemptJobs(api, runId, attempt) {
-  const jobs = [];
-  for (let page = 1; page <= 10; page += 1) {
-    const batch = await api(`/repos/${repository}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100&page=${page}`);
-    if (!Array.isArray(batch.jobs)) throw new Error("Cloud readiness job listing is malformed.");
-    jobs.push(...batch.jobs);
-    if (batch.jobs.length < 100) return jobs;
-  }
-  throw new Error("Cloud readiness job listing is incomplete.");
+  return listAttemptJobs({
+    api,
+    repository,
+    runId,
+    attempt,
+    malformedMessage: "Cloud readiness job listing is malformed.",
+    incompleteMessage: "Cloud readiness job listing is incomplete.",
+  });
 }
 
 /** Which failed jobs lost their runner. `lost` is true only when at least one

@@ -1,5 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { types as utilTypes } from "node:util";
 import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
+import {
+  cacheInvalidationBus,
+  installDrizzleTableSettlementHooks,
+  publishCacheInvalidation,
+} from "./cache-invalidation-bus.js";
+import {
+  getUserSecretDefinitionCoverageSummary,
+  listUserSecretDefinitionsWithCoverage,
+} from "./user-secret-coverage.js";
 import { and, desc, eq, inArray, isNull, like, ne, notInArray, notLike, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -71,6 +81,7 @@ import type {
   SecretProviderWriteContext,
 } from "../secrets/types.js";
 import { isSecretProviderClientError } from "../secrets/types.js";
+import { isRemoteSecretProviderOutageCause, markRemoteSecretProviderOutage } from "../secrets/remote-provider-outage.js";
 import { authorizationDeniedDetails, authorizationService } from "./authorization.js";
 import { findActiveServerAdapter } from "../adapters/index.js";
 import {
@@ -403,7 +414,8 @@ function remoteProviderHttpError(error: unknown, context: {
       },
       "remote secret provider request failed",
     );
-    return new HttpError(error.status, error.message, safeRemoteProviderErrorDetails(error, context));
+    const httpError = new HttpError(error.status, error.message, safeRemoteProviderErrorDetails(error, context));
+    return isRemoteSecretProviderOutageCause(error) ? markRemoteSecretProviderOutage(httpError) : httpError;
   }
   if (error instanceof HttpError) return error;
   logger.warn(
@@ -1055,8 +1067,142 @@ export type RemoveSecretOptions = {
   protectConnectionSignIn?: boolean;
 };
 
+const RUNTIME_TARGETS_CHANGED = new Error("Secret runtime targets changed during removal");
+const SECRET_READ_CACHE_TTL_MS = 15_000;
+const MAX_SECRET_VERSION_CACHE_ENTRIES = 512;
+const MAX_SECRET_BINDING_CACHE_ENTRIES = 1024;
+const SECRET_READ_CACHE_MUTATION_TABLES = new Set<unknown>([
+  companySecrets,
+  companySecretVersions,
+  companySecretBindings,
+  companySecretProviderConfigs,
+]);
+
+type CachedSecretVersionEntry = {
+  companyId: string;
+  secret: typeof companySecrets.$inferSelect;
+  version: typeof companySecretVersions.$inferSelect | null;
+  expiresAtMs: number;
+  peerEpoch: number;
+};
+
+type CachedSecretBindingEntry = {
+  companyId: string;
+  binding: typeof companySecretBindings.$inferSelect;
+  expiresAtMs: number;
+  peerEpoch: number;
+};
+
+type SecretReadCacheState = {
+  version: number;
+  secretVersions: Map<string, CachedSecretVersionEntry>;
+  bindings: Map<string, CachedSecretBindingEntry>;
+};
+
+let globalSecretReadCachePeerEpoch = 0;
+const secretReadCaches = new WeakMap<object, SecretReadCacheState>();
+const hookedSecretReadCacheDbs = new WeakSet<object>();
+
+cacheInvalidationBus.subscribe(
+  "company_secrets",
+  () => {
+    globalSecretReadCachePeerEpoch += 1;
+  },
+  { includeLocal: false },
+);
+
+function isCacheableDrizzleDbHandle(db: unknown): boolean {
+  if (!db || typeof db !== "object" || utilTypes.isProxy(db)) return false;
+  try {
+    if (!Object.isExtensible(db)) return false;
+    if (typeof (db as { rollback?: unknown }).rollback === "function") return false;
+    if (!Object.prototype.hasOwnProperty.call(db, "$client")) return false;
+    const candidate = db as Record<string, unknown>;
+    for (const method of ["insert", "update", "delete", "transaction"] as const) {
+      const fn = candidate[method];
+      if (typeof fn !== "function" || "mock" in fn) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function invalidateSecretReadCacheState(cache: SecretReadCacheState, companyId?: string): void {
+  cache.version += 1;
+  if (!companyId) {
+    cache.secretVersions.clear();
+    cache.bindings.clear();
+    return;
+  }
+  for (const [key, entry] of cache.secretVersions) {
+    if (entry.companyId === companyId) cache.secretVersions.delete(key);
+  }
+  for (const [key, entry] of cache.bindings) {
+    if (entry.companyId === companyId) cache.bindings.delete(key);
+  }
+}
+
+function getSecretReadCache(db: Db | DbTransaction): SecretReadCacheState | null {
+  if (!isCacheableDrizzleDbHandle(db)) {
+    return null;
+  }
+  let cache = secretReadCaches.get(db);
+  if (!cache) {
+    cache = {
+      version: 0,
+      secretVersions: new Map(),
+      bindings: new Map(),
+    };
+    secretReadCaches.set(db, cache);
+    const cacheRef = cache;
+    installDrizzleTableSettlementHooks(db, {
+      watchedTables: SECRET_READ_CACHE_MUTATION_TABLES,
+      hookedDbs: hookedSecretReadCacheDbs,
+      onSettled: (hint) => {
+        invalidateSecretReadCacheState(cacheRef, hint.companyId);
+        publishCacheInvalidation({
+          scope: "company_secrets",
+          ...(hint.companyId ? { companyId: hint.companyId } : {}),
+          ...(hint.reason ? { reason: hint.reason } : {}),
+        });
+      },
+    });
+  }
+  return cache;
+}
+
+function setBoundedLruEntry<V>(map: Map<string, V>, key: string, value: V, maxEntries: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, value);
+}
+
+const secretServiceCache = new WeakMap<object, ReturnType<typeof createSecretService>>();
+
 export function secretService(db: Db | DbTransaction) {
+  if (db && typeof db === "object") {
+    const cached = secretServiceCache.get(db);
+    if (cached) return cached;
+    const created = createSecretService(db);
+    secretServiceCache.set(db, created);
+    return created;
+  }
+  return createSecretService(db);
+}
+
+function createSecretService(db: Db | DbTransaction) {
   const authorization = authorizationService(db);
+  // Install Drizzle write hooks eagerly for real non-Proxy Db handles so a
+  // fresh replica publishes peer invalidations even if its first secret
+  // operation is a write (e.g. updateProviderConfig / disableProviderConfig)
+  // before any secret read. Proxy/mock/transactional handles return null
+  // without accessing any properties.
+  const readCache = getSecretReadCache(db);
 
   type NormalizeEnvOptions = {
     strictMode?: boolean;
@@ -1161,6 +1307,25 @@ export function secretService(db: Db | DbTransaction) {
     version: number | "latest",
     source: Pick<Db | DbTransaction, "select"> = db,
   ) {
+    const useCache = source === db && readCache !== null;
+    const cacheKey = useCache ? `${secretId.toLowerCase()}\0${version === "latest" ? "latest" : String(version)}` : "";
+    const now = useCache ? Date.now() : 0;
+    if (useCache) {
+      const cached = readCache.secretVersions.get(cacheKey);
+      if (cached) {
+        if (cached.expiresAtMs > now && cached.peerEpoch === globalSecretReadCachePeerEpoch) {
+          readCache.secretVersions.delete(cacheKey);
+          readCache.secretVersions.set(cacheKey, cached);
+          return {
+            secret: { ...cached.secret },
+            version: cached.version ? { ...cached.version } : null,
+          };
+        }
+        readCache.secretVersions.delete(cacheKey);
+      }
+    }
+    const cacheVersion = useCache ? readCache.version : 0;
+    const peerEpoch = useCache ? globalSecretReadCachePeerEpoch : 0;
     const versionCondition = version === "latest"
       ? eq(companySecretVersions.version, companySecrets.latestVersion)
       : eq(companySecretVersions.version, version);
@@ -1172,6 +1337,27 @@ export function secretService(db: Db | DbTransaction) {
         and(eq(companySecretVersions.secretId, companySecrets.id), versionCondition),
       )
       .where(eq(companySecrets.id, secretId));
+    if (
+      useCache &&
+      row &&
+      row.secret.status === "active" &&
+      (!row.version || (row.version.status !== "disabled" && row.version.status !== "destroyed" && !row.version.revokedAt)) &&
+      readCache.version === cacheVersion &&
+      globalSecretReadCachePeerEpoch === peerEpoch
+    ) {
+      setBoundedLruEntry(
+        readCache.secretVersions,
+        cacheKey,
+        {
+          companyId: row.secret.companyId,
+          secret: { ...row.secret },
+          version: row.version ? { ...row.version } : null,
+          expiresAtMs: Date.now() + SECRET_READ_CACHE_TTL_MS,
+          peerEpoch,
+        },
+        MAX_SECRET_VERSION_CACHE_ENTRIES,
+      );
+    }
     return row ?? null;
   }
 
@@ -1250,7 +1436,24 @@ export function secretService(db: Db | DbTransaction) {
     consumerId: string;
     configPath: string;
   }) {
-    return db
+    const useCache = readCache !== null;
+    const cacheKey = useCache
+      ? `${input.companyId}\0${input.secretId.toLowerCase()}\0${input.consumerType}\0${input.consumerId}\0${input.configPath}`
+      : "";
+    if (useCache) {
+      const cached = readCache.bindings.get(cacheKey);
+      if (cached) {
+        if (cached.expiresAtMs > Date.now() && cached.peerEpoch === globalSecretReadCachePeerEpoch) {
+          readCache.bindings.delete(cacheKey);
+          readCache.bindings.set(cacheKey, cached);
+          return { ...cached.binding };
+        }
+        readCache.bindings.delete(cacheKey);
+      }
+    }
+    const cacheVersion = useCache ? readCache.version : 0;
+    const peerEpoch = useCache ? globalSecretReadCachePeerEpoch : 0;
+    const binding = await db
       .select()
       .from(companySecretBindings)
       .where(
@@ -1263,6 +1466,25 @@ export function secretService(db: Db | DbTransaction) {
         ),
       )
       .then((rows) => rows[0] ?? null);
+    if (
+      useCache &&
+      binding &&
+      readCache.version === cacheVersion &&
+      globalSecretReadCachePeerEpoch === peerEpoch
+    ) {
+      setBoundedLruEntry(
+        readCache.bindings,
+        cacheKey,
+        {
+          companyId: binding.companyId,
+          binding: { ...binding },
+          expiresAtMs: Date.now() + SECRET_READ_CACHE_TTL_MS,
+          peerEpoch,
+        },
+        MAX_SECRET_BINDING_CACHE_ENTRIES,
+      );
+    }
+    return binding;
   }
 
   type SecretAccessEventInsert = typeof secretAccessEvents.$inferInsert;
@@ -1627,19 +1849,6 @@ export function secretService(db: Db | DbTransaction) {
         guidance: guidance.length > 0 ? guidance : undefined,
       },
     };
-  }
-
-  /** Newest successful resolution per secret, read backwards on (secret_id, created_at). */
-  async function lastSuccessfulResolutions(secretIds: string[]): Promise<Map<string, Date>> {
-    if (secretIds.length === 0) return new Map();
-    const rows = await db.execute<{ secret_id: string; used_at: string | Date | null }>(sql`
-      select ids.secret_id, (
-        select e.created_at from ${secretAccessEvents} e
-        where e.secret_id = ids.secret_id and e.outcome = 'success'
-        order by e.created_at desc limit 1
-      ) as used_at
-      from unnest(array[${sql.join(secretIds.map((id) => sql`${id}`), sql`, `)}]::uuid[]) as ids(secret_id)`);
-    return new Map(rows.flatMap((row) => row.used_at ? [[row.secret_id, new Date(row.used_at)] as const] : []));
   }
 
   async function resolveSecretValueInternal(
@@ -3807,8 +4016,6 @@ export function secretService(db: Db | DbTransaction) {
     return { ...claimed.secret, removedRuntimeBindings: claimed.removedRuntimeBindings };
   }
 
-  const runtimeTargetsChanged = new Error("Secret runtime targets changed during removal");
-
   async function withSecretRemovalRetry<T>(apply: () => Promise<T>): Promise<T> {
     for (let attempt = 0; ; attempt++) {
       try {
@@ -3816,7 +4023,7 @@ export function secretService(db: Db | DbTransaction) {
       } catch (error) {
         const failure = error as { code?: string; cause?: { code?: string } };
         const code = failure?.cause?.code ?? failure?.code;
-        if (error !== runtimeTargetsChanged && code !== "55P03" && code !== "40P01") throw error;
+        if (error !== RUNTIME_TARGETS_CHANGED && code !== "55P03" && code !== "40P01") throw error;
         if (attempt >= 2) throw conflict("Secret changed during removal. Retry removal.", { retryable: true });
       }
     }
@@ -3846,7 +4053,7 @@ export function secretService(db: Db | DbTransaction) {
       const bindings = scope === "company" ? await listSecretRuntimeBindings(tx, companyId, secretId) : [];
       if (bindings.length) {
         if (!options.authorizeRuntimeRemoval) return null;
-        if (bindings.some((binding) => !knownTargets.has(secretRuntimeTargetKey(binding)))) throw runtimeTargetsChanged;
+        if (bindings.some((binding) => !knownTargets.has(secretRuntimeTargetKey(binding)))) throw RUNTIME_TARGETS_CHANGED;
         await options.authorizeRuntimeRemoval(tx, bindings.map(({ id: _id, ...binding }) => binding));
       }
       const removedRuntimeBindings = await removeSecretRuntimeBindings(tx, companyId, secretId, bindings);
@@ -4834,9 +5041,17 @@ export function secretService(db: Db | DbTransaction) {
     },
 
     list: async (companyId: string) => {
-      const [secrets, referenceCounts] = await Promise.all([
+      const [secretRows, referenceCounts] = await Promise.all([
         db
-          .select()
+          .select({
+            secret: companySecrets,
+            lastSuccessfulResolutionAt: sql<Date | string | null>`(
+              select e.created_at from ${secretAccessEvents} e
+              where e.secret_id = ${companySecrets}."id" and e.outcome = 'success'
+              order by e.created_at desc
+              limit 1
+            )`,
+          })
           .from(companySecrets)
           .where(and(
             eq(companySecrets.companyId, companyId),
@@ -4855,13 +5070,32 @@ export function secretService(db: Db | DbTransaction) {
           .groupBy(companySecretBindings.secretId),
       ]);
       const countsBySecretId = new Map(referenceCounts.map((row) => [row.secretId, row.count]));
-      const lastUsedBySecretId = await lastSuccessfulResolutions(secrets.map((secret) => secret.id));
-      return secrets.map((secret) => ({
+      return secretRows.map(({ secret, lastSuccessfulResolutionAt }) => ({
         ...secret,
-        lastResolvedAt: latestDate(secret.lastResolvedAt, lastUsedBySecretId.get(secret.id) ?? null),
+        lastResolvedAt: latestDate(
+          secret.lastResolvedAt,
+          lastSuccessfulResolutionAt ? new Date(lastSuccessfulResolutionAt) : null,
+        ),
         referenceCount: countsBySecretId.get(secret.id) ?? 0,
       }));
     },
+
+    listCatalog: async (companyId: string) =>
+      db
+        .select({
+          id: companySecrets.id,
+          name: companySecrets.name,
+          key: companySecrets.key,
+          status: companySecrets.status,
+        })
+        .from(companySecrets)
+        .where(and(
+          eq(companySecrets.companyId, companyId),
+          eq(companySecrets.scope, "company"),
+          isNull(companySecrets.systemPurpose),
+          ne(companySecrets.status, "deleted"),
+        ))
+        .orderBy(desc(companySecrets.createdAt)),
 
     listBindings: (companyId: string, secretId?: string) =>
       db
@@ -4896,12 +5130,14 @@ export function secretService(db: Db | DbTransaction) {
         .where(and(eq(secretAccessEvents.companyId, companyId), eq(secretAccessEvents.secretId, secretId)))
         .orderBy(desc(secretAccessEvents.createdAt)),
 
-    listUserSecretDefinitions: (companyId: string) =>
-      db
-        .select()
-        .from(userSecretDefinitions)
-        .where(and(eq(userSecretDefinitions.companyId, companyId), ne(userSecretDefinitions.status, "deleted")))
-        .orderBy(desc(userSecretDefinitions.createdAt)),
+    listUserSecretDefinitions: (companyId: string, options?: { includeCoverage?: boolean }) =>
+      options?.includeCoverage
+        ? listUserSecretDefinitionsWithCoverage(db, companyId)
+        : db
+            .select()
+            .from(userSecretDefinitions)
+            .where(and(eq(userSecretDefinitions.companyId, companyId), ne(userSecretDefinitions.status, "deleted")))
+            .orderBy(desc(userSecretDefinitions.createdAt)),
 
     getUserSecretDefinitionById: (companyId: string, definitionId: string) =>
       getUserSecretDefinitionById(companyId, definitionId),
@@ -5024,55 +5260,26 @@ export function secretService(db: Db | DbTransaction) {
 
     getUserSecretDefinitionCoverage: async (companyId: string, definitionId: string) => {
       await resolveUserSecretDefinition(companyId, { definitionId });
-      const [members, values] = await Promise.all([
+      return getUserSecretDefinitionCoverageSummary(db, companyId, definitionId);
+    },
+
+    listCurrentUserSecretValues: async (companyId: string, ownerUserId: string) => {
+      const [definitions, values] = await Promise.all([
         db
-          .select({ principalId: companyMemberships.principalId })
-          .from(companyMemberships)
-          .where(and(
-            eq(companyMemberships.companyId, companyId),
-            eq(companyMemberships.principalType, "user"),
-            eq(companyMemberships.status, "active"),
-          )),
+          .select()
+          .from(userSecretDefinitions)
+          .where(and(eq(userSecretDefinitions.companyId, companyId), ne(userSecretDefinitions.status, "deleted")))
+          .orderBy(desc(userSecretDefinitions.createdAt)),
         db
-          .select({ status: companySecrets.status, ownerUserId: companySecrets.ownerUserId })
+          .select()
           .from(companySecrets)
           .where(and(
             eq(companySecrets.companyId, companyId),
             eq(companySecrets.scope, "user"),
-            eq(companySecrets.userSecretDefinitionId, definitionId),
+            eq(companySecrets.ownerUserId, ownerUserId),
             ne(companySecrets.status, "deleted"),
           )),
       ]);
-      const memberIds = new Set(members.map((member) => member.principalId));
-      const configuredCount = values.filter((value) =>
-        value.status === "active" && value.ownerUserId && memberIds.has(value.ownerUserId)
-      ).length;
-      const inactiveCount = values.filter((value) =>
-        value.status !== "active" && value.ownerUserId && memberIds.has(value.ownerUserId)
-      ).length;
-      return {
-        definitionId,
-        configuredCount,
-        inactiveCount,
-        missingCount: Math.max(0, memberIds.size - configuredCount - inactiveCount),
-      };
-    },
-
-    listCurrentUserSecretValues: async (companyId: string, ownerUserId: string) => {
-      const definitions = await db
-        .select()
-        .from(userSecretDefinitions)
-        .where(and(eq(userSecretDefinitions.companyId, companyId), ne(userSecretDefinitions.status, "deleted")))
-        .orderBy(desc(userSecretDefinitions.createdAt));
-      const values = await db
-        .select()
-        .from(companySecrets)
-        .where(and(
-          eq(companySecrets.companyId, companyId),
-          eq(companySecrets.scope, "user"),
-          eq(companySecrets.ownerUserId, ownerUserId),
-          ne(companySecrets.status, "deleted"),
-        ));
       const valuesByDefinitionId = new Map(values.map((value) => [value.userSecretDefinitionId, value]));
       return definitions.map((definition) => ({
         definition,

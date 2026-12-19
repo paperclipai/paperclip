@@ -13,6 +13,8 @@ export function registerScheduledWork(
     nextIssueMonitorAt: () => Promise<number | null>;
     tickRoutines: (signal: AbortSignal) => Promise<unknown>;
     nextRoutineRunAt: () => Promise<number | null>;
+    tickCoordinationDeadlines?: (signal: AbortSignal) => Promise<unknown>;
+    nextCoordinationDeadlineAt?: () => Promise<number | null>;
     canRun: () => boolean;
   },
 ) {
@@ -22,6 +24,15 @@ export function registerScheduledWork(
     canRun: options.canRun,
     retryMs: options.retryMs,
   });
+  const coordination =
+    options.tickCoordinationDeadlines && options.nextCoordinationDeadlineAt
+      ? registerDeadlineWork(coordinator, DELIVERY_QUEUES.coordinationDeadlines, {
+          run: options.tickCoordinationDeadlines,
+          next: options.nextCoordinationDeadlineAt,
+          canRun: options.canRun,
+          retryMs: options.retryMs,
+        })
+      : null;
   const monitors = registerDeadlineWork(coordinator, DELIVERY_QUEUES.issueMonitors, {
     run: options.tickIssueMonitors,
     next: options.nextIssueMonitorAt,
@@ -37,5 +48,5 @@ export function registerScheduledWork(
     notificationCoalesceMs: options.retryMs,
     minimumSpacingMs: options.retryMs,
   });
-  return { routines, monitors, timers };
+  return { routines, monitors, timers, coordination };
 }

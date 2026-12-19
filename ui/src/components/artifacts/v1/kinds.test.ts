@@ -92,6 +92,8 @@ describe("subjectFromCompanyArtifact", () => {
   it("gives pictures and video their content path as the picture", () => {
     const subject = subjectFromCompanyArtifact({ ...base, mediaKind: "image", contentType: "image/png", contentPath: "/api/files/contact-sheet.png" });
     expect(subject).toMatchObject({ kind: "image", thumbnailUrl: "/api/files/contact-sheet.png", filename: "contact-sheet.png" });
+    const attachmentImg = subjectFromCompanyArtifact({ ...base, mediaKind: "image", contentType: "image/png", contentPath: "/api/attachments/att-42/content" });
+    expect(attachmentImg).toMatchObject({ kind: "image", thumbnailUrl: "/api/attachments/att-42/content" });
     const video = subjectFromCompanyArtifact({ ...base, mediaKind: "video", contentType: "video/webm", contentPath: "/api/files/reel.webm" });
     expect(video).toMatchObject({ kind: "video", videoUrl: "/api/files/reel.webm", thumbnailUrl: null });
   });

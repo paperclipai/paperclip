@@ -31,6 +31,8 @@ import {
 } from "./experimental-api-paths.js";
 import { registerRecordOpenApiRoutes } from "./openapi-records.js";
 import { Router } from "express";
+import type { DeploymentMode } from "@paperclipai/shared";
+import { unauthorized } from "../errors.js";
 import { subscriptionPriceSchema, mergeSubscriptionsSchema, CLOUD_TRIAL_INFERENCE_STATUSES, cloudTrialTelemetryEventSchema, migrateCloudTrialAgentsSchema, onboardingTelemetryEventSchema } from "@paperclipai/shared";
 import { z } from "zod";
 import { getHiddenSettings } from "../services/settings-visibility.js";
@@ -201,6 +203,7 @@ import {
   // Announcements
   announcementIdSchema,
   announcementSchema,
+  currentAnnouncementQuerySchema,
   dismissAnnouncementSchema,
   // Execution workspaces
   reconcileExecutionWorkspaceBranchSchema,
@@ -259,6 +262,7 @@ import {
   respondIssueThreadInteractionSchema,
   skipIssueThreadInteractionSchema,
   submitIssueThreadInteractionVerdictsSchema,
+  submitIssueThreadInteractionDecisionSchema,
   withdrawIssueThreadInteractionSchema,
   // Auth / profile
   updateCurrentUserProfileSchema,
@@ -325,6 +329,7 @@ import {
   updateToolApplicationSchema,
   createToolConnectionSchema,
   createConnectionGrantDelegationSchema,
+  createConnectionInstallationSchema,
   connectionTokenRequestSchema,
   startConnectionAuthorizationSchema,
   createToolStdioCommandTemplateSchema,
@@ -1443,7 +1448,6 @@ const PUBLIC_OPERATIONS = new Set([
   "HEAD /api/liveness",
   "GET /api/ready",
   "HEAD /api/ready",
-  "GET /api/openapi.json",
   "GET /api/board-claim/{token}",
   "POST /api/cli-auth/challenges",
   "GET /api/cli-auth/challenges/{id}",
@@ -1490,6 +1494,7 @@ const browserUseOperations = [
 // MCP Apps views in the task chat. Board only; reads follow task read access.
 const mcpAppsOperations = [
   ["get", "/api/issues/{issueId}/mcp-app-views", "List a task's MCP Apps views", undefined],
+  ["get", "/api/issues/{issueId}/plugin-chat-embeds", "List a task's plugin chat embeds", undefined],
   ["get", "/api/issues/{issueId}/tool-call-progress", "Read the latest progress of a task's running app tool calls", undefined],
   ["get", "/api/issues/{issueId}/mcp-app-views/{viewId}", "Read an MCP Apps view with its document", undefined],
   ["post", "/api/issues/{issueId}/mcp-app-views/{viewId}/tool-calls", "Call a tool from an MCP Apps view", mcpAppToolCallSchema],
@@ -1564,6 +1569,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "PUT /api/companies/{companyId}/observability",
   "DELETE /api/companies/{companyId}/observability",
   "POST /api/companies/{companyId}/observability/test",
+  "GET /api/companies/{companyId}/telemetry/tool-timings",
   ...browserUseOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpAppsOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpSkillsBoardOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
@@ -2114,22 +2120,28 @@ registry.registerPath({
           )
           .optional(),
         serverInfo: healthServerInfoSchema.optional(),
+        processRole: z.enum(["all", "web", "worker"]).optional(),
+        bootId: z.string().optional(),
+        pid: z.number().int().optional(),
       }),
     ),
     // The database-unreachable body still carries version and commit so
     // deployment tooling can verify the running build during an outage;
-    // serverInfo rides only on full-details (board/agent) responses.
+    // serverInfo and process identity ride only on full-details (board/agent) responses.
     503: {
       description: "Service unavailable",
       content: {
         "application/json": {
           schema: z.object({
             status: z.literal("unhealthy"),
-            version: z.string(),
-            serverVersion: z.string(),
+            version: z.string().optional(),
+            serverVersion: z.string().optional(),
             commit: z.string().nullable(),
             error: z.literal("database_unreachable"),
             serverInfo: healthServerInfoSchema.optional(),
+            processRole: z.enum(["all", "web", "worker"]).optional(),
+            bootId: z.string().optional(),
+            pid: z.number().int().optional(),
           }),
         },
       },
@@ -2164,7 +2176,7 @@ registry.registerPath({
   path: "/api/openapi.json",
   tags: ["health"],
   summary: "Get the generated OpenAPI document",
-  responses: { 200: r.ok() },
+  responses: { 200: r.ok(), 401: r.unauthorized },
 });
 
 // ─── Companies ───────────────────────────────────────────────────────────────
@@ -4127,6 +4139,31 @@ registry.registerPath({
       publicKeyPem: z.string(),
       createdAt: z.string().datetime(),
     }).nullable()),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/agents/{id}/activity-summary",
+  tags: ["agents"],
+  summary: "Get bounded visible activity count for an agent since a timestamp",
+  request: {
+    params: z.object({ id: z.string() }),
+    query: z.object({
+      since: z.string().datetime({ offset: true }),
+      cap: z.coerce.number().int().min(1).max(500).optional(),
+      companyId: z.string().uuid().optional(),
+    }),
+  },
+  responses: {
+    200: r.ok(z.object({
+      count: z.number().int().min(0),
+      capped: z.boolean(),
+    })),
+    400: r.badRequest,
     401: r.unauthorized,
     403: r.forbidden,
     404: r.notFound,
@@ -7806,9 +7843,11 @@ registry.registerPath({
   path: "/api/announcements/current",
   tags: ["announcements"],
   summary: "Get the current user's eligible announcement",
-  description: "Returns null for dismissed, disabled, unavailable, expired or incompatible content. Dismissals follow the user across companies within this instance; no-login installations use local-board.",
+  description: "Returns null for dismissed, disabled, unavailable, expired, incompatible or ineligible content. Apps promotions require a company where the caller has created a real task. Dismissals follow the user across companies within this instance; no-login installations use local-board.",
+  request: { query: currentAnnouncementQuerySchema },
   responses: {
     200: { ...r.ok(announcementSchema.nullable()), headers: announcementResponseHeaders },
+    400: r.badRequest,
     401: r.unauthorized,
     403: r.forbidden,
     500: r.serverError,
@@ -9311,6 +9350,24 @@ registry.registerPath({
     200: r.ok(),
     400: r.badRequest,
     401: r.unauthorized,
+    404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/issues/{id}/interactions/{interactionId}/decision",
+  tags: ["issues"],
+  summary: "Submit a structured decision from an interactive decision view interaction",
+  request: {
+    params: z.object({ id: z.string(), interactionId: z.string() }),
+    body: jsonBody(submitIssueThreadInteractionDecisionSchema),
+  },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
     404: r.notFound,
   },
 });
@@ -12798,6 +12855,21 @@ registerCurrentRoute({
   responses: { 200: r.ok(observabilitySettingsEnvelopeSchema), 401: r.unauthorized, 403: r.forbidden },
 });
 registerCurrentRoute({
+  method: "get", path: "/api/companies/{companyId}/telemetry/tool-timings", tags: ["telemetry"],
+  summary: "Report native tool execution timing per operation from the company's run log",
+  description: "Board only. Aggregates `tool.execute` run performance spans recorded in the last `sinceHours` hours (default 24, at most 336). "
+    + "Operations use Paperclip's closed tool vocabulary; app and assigned MCP tools appear as `connector_tool` or `assigned_mcp_tool`. Sorted by total time.",
+  query: z.object({ sinceHours: z.coerce.number().positive().max(336).optional() }),
+  responses: { 200: r.ok(z.object({
+    companyId: z.string().uuid(), sinceHours: z.number(), since: z.string().datetime(), generatedAt: z.string().datetime(),
+    totals: z.object({ calls: z.number().int(), failed: z.number().int(), totalMs: z.number() }).strict(),
+    operations: z.array(z.object({
+      operation: z.string(), calls: z.number().int(), failed: z.number().int(), errorRate: z.number(),
+      p50Ms: z.number(), p95Ms: z.number(), avgMs: z.number(), minMs: z.number(), maxMs: z.number(), totalMs: z.number(),
+    }).strict()),
+  }).strict()), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+registerCurrentRoute({
   method: "get", path: "/api/companies/{companyId}/observability/status", tags: ["agent-observability"],
   summary: "Read whether the company's agent trace export (observability to an OTLP collector or Braintrust) is configured and enabled",
   description: "Readable by the company's agents and members. Reports whether company agent trace export to an OpenTelemetry (OTLP) collector or Braintrust is configured, enabled, has saved credentials, and the result of its latest delivery test. It never returns the destination or any credential. "
@@ -13129,6 +13201,7 @@ registerCurrentRoute({
   path: "/api/tool-connections/{connectionId}/grants/installations",
   tags: ["tool-access"],
   summary: "Add an installation grant to a tool connection",
+  body: createConnectionInstallationSchema,
   responses: {
     201: r.ok(),
     400: r.badRequest,
@@ -14664,9 +14737,18 @@ export function buildOpenApiDocument(): any {
 
 export const buildOpenApiSpec = buildOpenApiDocument;
 
-export function openApiRoutes() {
+export function openApiRoutes(
+  opts: { deploymentMode?: DeploymentMode } = {},
+) {
   const router = Router();
-  router.get("/openapi.json", (_req, res) => {
+  const deploymentMode = opts.deploymentMode ?? "local_trusted";
+  router.get("/openapi.json", (req, res) => {
+    if (
+      deploymentMode === "authenticated" &&
+      (!req.actor || req.actor.type === "none")
+    ) {
+      throw unauthorized();
+    }
     res.json(buildOpenApiDocument());
   });
   return router;

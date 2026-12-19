@@ -1,4 +1,5 @@
 import { registerPhotonRemovalOwner, createPhotonRemovalDelegate } from "./chat-channels/imessage-photon/company-retirement.js";
+import { preparedStatement } from "./prepared-statements.js";
 import { createPhotonConnectorAccess, createPhotonExternalRuntimeOwner, stagePhotonExternalConfiguration } from "./chat-channels/imessage-photon/external-runtime.js";
 import { retrySlackFormAcknowledgement } from "./chat-channels/slack/form-retry.js";
 import { emitChatChannelMessageAfterCommit } from "./chat-channels/telemetry.js";
@@ -243,7 +244,7 @@ import { projectSafeChatPublication } from "./chat-publication-projection.js";
 import {
   githubAttachmentLimitOmissions,
 } from "./chat-github-attachments.js";
-import { getExternalChannelBindingSummary } from "./chat-channel-binding.js";
+import { getExternalChannelBindingSummary, getExternalChannelBindingWithEndpointAuth } from "./chat-channel-binding.js";
 
 
 
@@ -537,6 +538,35 @@ export function matchesExpectedRuntimeContext(
   return true;
 }
 
+const endpointRecordStatement = preparedStatement((db) =>
+  db
+    .select({
+      endpoint: chatEndpoints,
+      assignedAgentName: agents.name,
+      connectionName: toolConnections.name,
+      connectionHealthStatus: toolConnections.healthStatus,
+      applicationId: toolConnections.applicationId,
+      credentialSecretRefs: toolConnections.credentialSecretRefs,
+    })
+    .from(chatEndpoints)
+    .innerJoin(
+      agents,
+      and(
+        eq(agents.id, chatEndpoints.assignedAgentId),
+        eq(agents.companyId, chatEndpoints.companyId),
+      ),
+    )
+    .innerJoin(
+      toolConnections,
+      and(
+        eq(toolConnections.id, chatEndpoints.connectionId),
+        eq(toolConnections.companyId, chatEndpoints.companyId),
+      ),
+    )
+    .where(eq(chatEndpoints.id, sql.placeholder("endpointId")))
+    .prepare("chat_endpoint_record_by_id"),
+);
+
 export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const runtime = options.runtime ?? createChatRuntime();
   const githubManualMessages = new WeakMap<object, { policy: GitHubReviewPolicy; revision: number; event: "mention" | "comment" }>();
@@ -729,31 +759,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   }
 
   async function endpointRecord(endpointId: string) {
-    return db
-      .select({
-        endpoint: chatEndpoints,
-        assignedAgentName: agents.name,
-        connectionName: toolConnections.name,
-        connectionHealthStatus: toolConnections.healthStatus,
-        applicationId: toolConnections.applicationId,
-        credentialSecretRefs: toolConnections.credentialSecretRefs,
-      })
-      .from(chatEndpoints)
-      .innerJoin(
-        agents,
-        and(
-          eq(agents.id, chatEndpoints.assignedAgentId),
-          eq(agents.companyId, chatEndpoints.companyId),
-        ),
-      )
-      .innerJoin(
-        toolConnections,
-        and(
-          eq(toolConnections.id, chatEndpoints.connectionId),
-          eq(toolConnections.companyId, chatEndpoints.companyId),
-        ),
-      )
-      .where(eq(chatEndpoints.id, endpointId))
+    return endpointRecordStatement(db)
+      .execute({ endpointId })
       .then((rows) => rows[0] ?? null);
   }
 
@@ -828,17 +835,23 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     endpointId: string,
     context: LifecycleRuntimeFence,
     allowedStatuses: EndpointRow["status"][],
+    lockOptions?: { lockMode?: "share" | "no key update"; lockedEndpoint?: EndpointRow },
   ): Promise<EndpointRow | null> {
-    const endpoint = await tx
-      .select()
-      .from(chatEndpoints)
-      .where(eq(chatEndpoints.id, endpointId))
-      // Serialize endpoint mutations without taking the stronger row lock
-      // that conflicts with the Chat SDK state table's endpoint foreign-key
-      // check. FOR UPDATE can self-deadlock an SDK-state write performed by a
-      // provider callback on another pooled connection.
-      .for("no key update")
-      .then((rows) => rows[0] ?? null);
+    const endpoint =
+      lockOptions?.lockedEndpoint && lockOptions.lockedEndpoint.id === endpointId
+        ? lockOptions.lockedEndpoint
+        : await tx
+            .select()
+            .from(chatEndpoints)
+            .where(eq(chatEndpoints.id, endpointId))
+            // Serialize endpoint mutations without taking the stronger row lock
+            // that conflicts with the Chat SDK state table's endpoint foreign-key
+            // check. FOR UPDATE can self-deadlock an SDK-state write performed by a
+            // provider callback on another pooled connection. Read-only callback
+            // fences can pass lockMode: "share" so concurrent webhooks/wakeups on
+            // the same endpoint do not serialize behind each other.
+            .for(lockOptions?.lockMode ?? "no key update")
+            .then((rows) => rows[0] ?? null);
     if (
       !endpoint ||
       !allowedStatuses.includes(endpoint.status) ||
@@ -2608,15 +2621,25 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           })
           .where(eq(chatConversations.id, conversation!.id));
         await notifyChatConnectionHealth(taskTx, taskEndpoint);
+        const [currentConnection] = await taskTx
+          .select({
+            status: toolConnections.status,
+            enabled: toolConnections.enabled,
+            healthStatus: toolConnections.healthStatus,
+          })
+          .from(toolConnections)
+          .where(eq(toolConnections.id, taskEndpoint.connectionId))
+          .limit(1);
+        const connectionHealthNow = new Date();
         await taskTx
           .update(toolConnections)
           .set({
-            status: "active",
-            enabled: true,
-            healthStatus: "healthy",
+            ...(!currentConnection || currentConnection.status !== "active" ? { status: "active" } : {}),
+            ...(!currentConnection || currentConnection.enabled !== true ? { enabled: true } : {}),
+            ...(!currentConnection || currentConnection.healthStatus !== "healthy" ? { healthStatus: "healthy" } : {}),
             healthMessage: "Connected",
-            lastHealthAt: new Date(),
-            updatedAt: new Date(),
+            lastHealthAt: connectionHealthNow,
+            updatedAt: connectionHealthNow,
           })
           .where(eq(toolConnections.id, taskEndpoint.connectionId));
         if (endpoint.provider === "github") {
@@ -3695,17 +3718,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     return deadlines.length ? Math.min(...deadlines) : null;
   }
 
-  async function getIssueBinding(
-    issueId: string,
-  ): Promise<ExternalChannelBindingSummary | null> {
-    const companyId = await db
-      .select({ companyId: issues.companyId })
-      .from(issues)
-      .where(eq(issues.id, issueId))
-      .then((rows) => rows[0]?.companyId ?? null);
-    return companyId
-      ? getExternalChannelBindingSummary(db, companyId, issueId)
-      : null;
+  async function getIssueBinding(issueId: string): Promise<ExternalChannelBindingSummary | null> {
+    const companyId = await db.select({ companyId: issues.companyId }).from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]?.companyId ?? null);
+    return companyId ? getExternalChannelBindingSummary(db, companyId, issueId) : null;
   }
 
   const slackCloudEnrollment = createSlackCloudEnrollment(db, { resolveCredentials, runtimeGeneration,
@@ -3963,6 +3978,7 @@ return {
     processPendingSlackSessionStops,
     processPendingSlackSessionSyncs,
     getIssueBinding,
+    getIssueBindingWithEndpointAuth: (companyId: string, issueId: string) => getExternalChannelBindingWithEndpointAuth(db, companyId, issueId),
     shutdown: async () => {
       shuttingDown = true;
       unregisterPhotonRemoval();

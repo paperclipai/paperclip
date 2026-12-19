@@ -197,7 +197,7 @@ test("every pre-app context COPY in Dockerfile is covered by isCacheableInputPat
   };
 
   const productionStage = stageBody("production");
-  const appCopyIdx = productionStage.search(/^COPY --chown=node:node (--exclude=\S+ )+--from=build \/app \/app$/m);
+  const appCopyIdx = productionStage.search(/^COPY (--link )?--chown=\S+ (--exclude=\S+ )+--from=build \/app \/app$/m);
   assert.ok(appCopyIdx > 0, "production stage must copy app files from build");
   const preAppProduction = productionStage.slice(0, appCopyIdx);
 

@@ -8,14 +8,11 @@ import { seedReturningAnnouncementVisit } from "./helpers/announcement-visit";
  * cannot cover the onboarding questions or the account menu in the user's
  * first session. Placement (never covering the account menu once shown) is
  * covered by announcement-placement.spec.ts.
- *
- * The public feed is mocked so the spec does not depend on what the live feed
- * is publishing; the card mirrors the real 2026-09-14-connectors entry.
  */
 
 const PORT = Number(process.env.PAPERCLIP_E2E_PORT ?? 3199);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
-const ANNOUNCEMENT_ID = "2026-09-14-connectors";
+const ANNOUNCEMENT_ID = "2026-12-17-slack";
 const SETTLE_WAIT_MS = 4_500; // ANNOUNCEMENT_SETTLE_MS (3 s) plus slack.
 const ONE_PIXEL_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
@@ -41,15 +38,18 @@ async function createIssue(board: APIRequestContext, companyId: string, data: Re
   return res.json() as Promise<{ id: string; identifier: string; originKind: string | null }>;
 }
 
-async function mockAnnouncementFeed(page: Page) {
-  await page.route("**/api/announcements/current", (route) => route.fulfill({ json: {
-    id: ANNOUNCEMENT_ID,
-    eyebrow: "Introducing Connectors",
-    title: "Give your agents the access they need",
-    description: "Connect Gmail, GitHub, Notion, and more. Choose which agents get access, which accounts they use, and which actions they can take.",
-    image: { path: `assets/${"a".repeat(64)}.png`, alt: "Paperclip agents with their own sets of connected apps." },
-    primaryAction: { kind: "route", label: "Explore connectors", path: "/apps" },
-  } }));
+async function mockAnnouncementFeed(page: Page, eligibleCompanies: Set<string>) {
+  await page.route(url => url.pathname === "/api/announcements/current", (route) => {
+    const companyId = new URL(route.request().url()).searchParams.get("companyId");
+    return route.fulfill({ json: companyId && eligibleCompanies.has(companyId) ? {
+      id: ANNOUNCEMENT_ID,
+      eyebrow: "Introducing Slack",
+      title: "Chat with any agent in Slack",
+      description: "Mention your agents in Slack and follow the work in Paperclip.",
+      image: { path: `assets/${"a".repeat(64)}.png`, alt: "Two Paperclip agents chatting in Slack." },
+      primaryAction: { kind: "route", label: "Connect Slack", path: "/apps" },
+    } : null });
+  });
   await page.route(`**/api/announcements/${ANNOUNCEMENT_ID}/image`, (route) =>
     route.fulfill({ contentType: "image/png", body: ONE_PIXEL_PNG }));
   await page.route(`**/api/announcements/${ANNOUNCEMENT_ID}/dismiss`, (route) => route.fulfill({ status: 204 }));
@@ -73,10 +73,11 @@ test.describe("Announcement well (N-13)", () => {
 
   test.beforeEach(async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
-    await mockAnnouncementFeed(page);
   });
 
-  test("chat-first onboarding keeps Connectors hidden across a reload until an idle return", async ({ page }) => {
+  test("Slack stays hidden until both an idle return and real task creation", async ({ page }) => {
+    const eligible = new Set<string>();
+    await mockAnnouncementFeed(page, eligible);
     const company = await createCompany(board, "E2E-Chat-Onboarding");
     companyIds.push(company.id);
     const start = await board.post(`${BASE_URL}/api/companies/${company.id}/chats/${company.agentId}/onboarding`, { data: {} });
@@ -89,20 +90,40 @@ test.describe("Announcement well (N-13)", () => {
       await page.clock.fastForward(SETTLE_WAIT_MS);
       await expect(well).toHaveCount(0);
     }
+    await expect(page.getByRole("link", { name: "Connect apps", exact: true })).toHaveAttribute("href", /\/apps/);
     const now = await page.evaluate(() => Date.now());
     await page.clock.setSystemTime(now + 30 * 60_000);
+    const returned = page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.pathname === "/api/announcements/current" && url.searchParams.get("companyId") === company.id;
+    });
     await page.keyboard.press("Shift");
-    await expect(well.getByRole("link", { name: "Explore connectors" })).toBeVisible();
+    expect(await (await returned).json()).toBeNull();
+    await page.clock.fastForward(SETTLE_WAIT_MS);
+    await expect(well).toHaveCount(0);
+
+    await createIssue(board, company.id, { title: "Draft a launch email", status: "backlog" });
+    eligible.add(company.id);
+    await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === "/api/announcements/current"),
+      page.reload(),
+    ]);
+    await page.clock.fastForward(SETTLE_WAIT_MS);
+    await expect(well.getByRole("link", { name: "Connect Slack" })).toBeVisible();
   });
 
-  test("a brand-new company with its onboarding task open does not show the upsell", async ({ page }) => {
+  test("an open legacy onboarding task hides Slack even after real task creation", async ({ page }) => {
     await seedReturningAnnouncementVisit(page);
+    const eligible = new Set<string>();
+    await mockAnnouncementFeed(page, eligible);
     const company = await createCompany(board, "E2E-N13-Onboarding");
     companyIds.push(company.id);
     const firstTask = await createIssue(board, company.id, {
       title: "Plan our launch", status: "todo", onboardingFirstTask: true,
     });
     expect(firstTask.originKind).toBe("onboarding_first_task");
+    await createIssue(board, company.id, { title: "Draft a launch email", status: "backlog" });
+    eligible.add(company.id);
 
     await page.goto(`/${company.prefix}/issues/${firstTask.identifier}`);
     await expect(page.getByRole("button", { name: "Open account menu" })).toBeVisible();
@@ -117,6 +138,6 @@ test.describe("Announcement well (N-13)", () => {
     const finish = await board.patch(`${BASE_URL}/api/issues/${firstTask.id}`, { data: { status: "done" } });
     if (!finish.ok()) throw new Error(`PATCH issue → ${finish.status()}: ${await finish.text()}`);
     await expect(well).toBeVisible({ timeout: 20_000 });
-    await expect(well.getByRole("link", { name: "Explore connectors" })).toBeVisible();
+    await expect(well.getByRole("link", { name: "Connect Slack" })).toBeVisible();
   });
 });

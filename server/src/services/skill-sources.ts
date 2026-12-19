@@ -17,6 +17,7 @@ import { companySkillService, parseSkillImportSourceInput } from './company-skil
 import { scanGitHubSkillsWithPackageFallback as scanGitHubSkills, previewGitHubSkillFile, type GitHubRead, type ScannedSkillSource, type SkillScanOptions } from './github-skill-source.js';
 import { skillAccessService } from './skill-access.js';
 import { skillSnapshotHash } from './skill-snapshot.js';
+import { retryDeadlockVictim } from './transient-lock-contention.js';
 
 type PreparedPackages = Map<string, { id: string; restore: SkillPackageRestoreRecipe }>;
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
@@ -31,12 +32,30 @@ export type SkillSourceContext = {
   authorize: (action: 'skills.import' | 'skills.update' | 'skills.edit' | 'skills.remove' | 'skills.create', resource: { skillId?: string; skillKey?: string; sourceType: 'git'; sourceLocator: string }) => Promise<void>;
   audit: (tx: Tx, sourceId: string, action: string, details: Record<string, unknown>) => Promise<void>;
   publishCommittedActivity?: () => void;
+  /**
+   * Marks the activity queued so far and returns a function that drops any
+   * activity `audit` queued after the mark. A transaction that rolled back
+   * calls it, so its activity is never published.
+   */
+  checkpointActivity?: () => () => void;
 };
 const scope = (companyId: string, id: string) => and(eq(sources.companyId, companyId), eq(sources.id, id));
 
 export function skillSourceService(db: Db) {
   const skills = companySkillService(db);
   const packages = skillPackageStore(db);
+  // A source transaction writes many skill rows and records its audit last.
+  // The audit's foreign-key share lock on the actor's agent run waits for a
+  // run-side writer that holds that run and can then need one of those skill
+  // rows, so PostgreSQL may abort this transaction with 40P01. It rolled back
+  // entirely, so run it again from committed state without the lost activity.
+  function auditedTransaction<T>(context: SkillSourceContext, work: (tx: Tx) => Promise<T>) {
+    return retryDeadlockVictim(async () => {
+      const discardActivity = context.checkpointActivity?.();
+      try { return await db.transaction(work); }
+      catch (error) { discardActivity?.(); throw error; }
+    });
+  }
   async function preparePackages(companyId: string, scan: ScannedSkillSource, selected: string[], sourceId: string, signal?: AbortSignal): Promise<PreparedPackages> {
     const prepared: PreparedPackages = new Map();
     if (!skillPackageStorageEnabled()) return prepared;
@@ -241,7 +260,7 @@ export function skillSourceService(db: Db) {
     }
     const prepared = await preparePackages(companyId, scan, input.selectedPaths, id, context.signal);
     context.signal?.throwIfAborted();
-    const published = await db.transaction(async tx => {
+    const published = await auditedTransaction(context, async tx => {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillSourceSync);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillPackages);
       const [source] = await tx.insert(sources).values({ id, companyId, repositoryId: scan.repositoryId, repositoryUrl: scan.repositoryUrl, fullName: scan.fullName,
@@ -289,7 +308,7 @@ export function skillSourceService(db: Db) {
           sql`${entries.error} like 'This skill depends on files that its imported package cannot provide.%'`,
         )).limit(1);
         if (!legacyDependencyFailure && (head.sha === source.lastScanCommit || (treeSha && treeSha === source.lastScanTreeSha))) {
-          await db.transaction(async tx => {
+          await auditedTransaction(context, async tx => {
             if (!options.automatic) await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillSourceSync);
             const [locked] = await tx.select().from(sources).where(scope(companyId, id)).for('update');
             if (!locked || locked.leaseToken !== token || locked.revision !== source.revision) throw conflict('Source refresh changed. Try again.');
@@ -330,7 +349,7 @@ export function skillSourceService(db: Db) {
       await authorizeScan(source, scan, selectedPaths, context);
       const prepared = await preparePackages(companyId, scan, selectedPaths, id, options.signal ?? context.signal);
       (options.signal ?? context.signal)?.throwIfAborted();
-      const published = await db.transaction(async tx => {
+      const published = await auditedTransaction(context, async tx => {
         if (!options.automatic) await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillSourceSync);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillPackages);
         const [locked] = await tx.select().from(sources).where(scope(companyId, id)).for('update');

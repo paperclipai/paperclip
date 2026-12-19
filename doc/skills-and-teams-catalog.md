@@ -10,6 +10,19 @@ projections, audit and applicable receipt together. `skill-execution-content.ts`
 owns disposable filesystem bindings. Do not write managed installed directories
 or infer missing content from an absent cache. Keep linked-local behavior explicit.
 
+If a referenced skill cannot be prepared, the run records its key, selected
+version and preparation error in `resultJson.configurationIncomplete`. These
+diagnostics pass through run redaction. The task notice names the skill without
+copying raw preparation errors. Its recovery action uses the same next step.
+Recorded storage outages keep their storage failure identity during skill
+preparation and use the existing bounded storage retry policy.
+Unknown configuration failures direct the operator to run details. Secret-binding
+failures name the affected setting and its scope when those fields are available.
+Personal-secret repairs follow the binding's error code: the responsible user
+supplies a missing or inactive value under Secrets → My secrets, a task without
+a responsible user needs one, and definition or declaration failures retain
+their own repair guidance.
+
 The [conversion and qualification guide](skill-ephemeral-web-servers.md) documents
 bounded eligibility/verification commands and the one-time writer maintenance
 boundary. `managed-skill-content.test.ts` covers the focused domain behavior;
@@ -155,18 +168,15 @@ catalog change.
 
 ## Skill Version Snapshot Retention
 
-A run uses a skill version from a directory on disk:
-`<instance>/skills/<companyId>/__versions__/<skillId>/<versionId>/`. The server
-writes this directory from the stored files of the `company_skill_versions` row.
-The directory is a cache. When the server removes it and the row stays, the next
-run that selects the version writes it again.
+The native Runner uses [content-addressed runtime assets](skill-package-storage.md).
+Directory-based adapters and audits use a separate disposable directory at
+`<instance>/skills/<companyId>/__versions__/<skillId>/<versionId>/`. Both
+use the same file list, including references and executable scripts. If a
+directory disappears, the next reader can restore it from the stored version.
 
-Agent skill settings read version-cache locations without projecting repository
-snapshots, checking every cached file, or updating cache access records. An absent
-cache is reported as awaiting materialization on the next run. Run preparation
-still restores and validates the complete selected snapshot, including supporting
-files, before delivery. `snapshotLatest` retains this execution behavior even
-when upstream materialization is disabled.
+Agent settings inspect version-cache locations without projecting repository
+snapshots, checking all files or updating access records. An absent directory
+can remain absent through a native run.
 Skill-list and skill-sync responses report stored assignment pins in
 `desiredSkillEntries`. A resolved runtime `versionId` does not turn a selection
 that follows Latest into a pin when the UI saves another assignment.
@@ -188,16 +198,17 @@ and issue binding must match. Captured version IDs remain protected; unversioned
 skills use separate runtime asset bundles. Missing or invalid evidence still
 blocks cleanup. This fallback does not write pins or change recovery records.
 
-Preparation, durable run pins, audits, and eviction share a company-scoped
-PostgreSQL lock across processes. Eligible directories are atomically renamed
+Version-directory readers, package cache fills, audits and eviction share a
+company-scoped PostgreSQL lock across processes. Eligible directories are atomically renamed
 to unique managed `.trash-<UUID>` names. Deletion runs outside the preparation
 lock and resumes after a crash. Saved version and repository snapshot rows are
 retained, and normal runtime use restores missing caches without upstream access.
 
-Paperclip Runner preparation skips this lock when the effective selection has no
-skills or a saved selection is explicitly empty. It still records the empty
-version snapshot. Explicit skill references, selected versions, and the legacy
-operational skill keep their existing authorization and cache-lock requirements.
+Paperclip Runner records empty selections and resolves authorized versions
+without the company directory lock. Direct publication and reuse of native
+assets use per-digest protection. A shared package directory still needs the
+company lock when a projection reads from it. Directory adapters keep their
+lease while consuming the selected files.
 
 The sweep also handles orphan version directories after explicit skill deletion,
 preserving captured run pins until they settle. Only recognized staging/trash

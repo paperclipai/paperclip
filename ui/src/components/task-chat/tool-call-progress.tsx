@@ -138,7 +138,7 @@ export function ToolCallProgressProvider({ issueId, children }: { issueId: strin
   const store = useMemo(() => new ToolCallProgressStore(() => setWantedFor(issueId ?? null)), [issueId]);
   const saved = useQuery({
     queryKey: queryKeys.toolCallProgress(issueId ?? ""),
-    queryFn: () => mcpAppsApi.toolCallProgress(issueId!),
+    queryFn: ({ signal }) => mcpAppsApi.toolCallProgress(issueId!, { signal }),
     enabled: Boolean(issueId) && wantedFor === issueId,
     // Read again whenever a chat with a running call mounts; live events cover the rest.
     staleTime: 0,

@@ -247,4 +247,188 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills statements per re
       cwdSpy.mockRestore();
     }
   }, 60_000);
+
+  it("batches external local-path reconciliation without N+1 usage queries and skips reconcile on warm TTL reads until invalidated", async () => {
+    const statements = meter();
+    try {
+      const company = await seedCompanyWithBoardAccess(ctx.db, "Skills external local TTL");
+      const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+      const initialRes = await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
+      expect(String(initialRes.headers["server-timing"] ?? "")).toContain("paperclip_skills;dur=");
+      expect(String(initialRes.headers["server-timing"] ?? "")).toContain("skills_refresh;dur=");
+
+      const externalSkills = Array.from({ length: 20 }, (_, index) => {
+        const id = randomUUID();
+        const slug = `project-scan-skill-${String(index).padStart(2, "0")}`;
+        return {
+          id,
+          companyId: company.companyId,
+          key: `local/missing-${index}/${slug}`,
+          slug,
+          name: `Project Scan Skill ${String(index).padStart(2, "0")}`,
+          description: `Scanned workspace skill ${index}`,
+          markdown: `---\nname: ${slug}\n---\n\n# ${slug}\n`,
+          sourceType: "local_path" as const,
+          sourceLocator: `/nonexistent-paperclip-workspace-${company.companyId}/${slug}`,
+          trustLevel: "markdown_only" as const,
+          compatibility: "compatible" as const,
+          fileInventory: [{ path: "SKILL.md", kind: "skill" as const }],
+          metadata: { sourceKind: "project_scan" },
+        };
+      });
+      await ctx.db.insert(companySkills).values(externalSkills);
+      await ctx.db.insert(agents).values(Array.from({ length: 10 }, (_, index) => ({
+        companyId: company.companyId,
+        name: `Workspace Agent ${index}`,
+        adapterType: "process",
+        adapterConfig: {
+          paperclipSkillSync: {
+            desiredSkills: externalSkills.slice(index * 2, index * 2 + 2).map((skill) => skill.key),
+          },
+        },
+      })));
+
+      // Expire the initial 60s freshness window so the cold reconcile executes against the 20 external local-path skills.
+      const baseNow = Date.now();
+      const nowSpy = vi.spyOn(Date, "now").mockReturnValue(baseNow + 61_000);
+      try {
+        statements.startLog();
+        const coldRes = await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
+        const coldLog = statements.stopLog();
+
+        expect(coldRes.body.filter((item: { key: string }) => item.key.startsWith("local/missing-"))).toHaveLength(20);
+        expect(coldLog.filter((entry) => /\bcost_events\b/i.test(entry.sql))).toEqual([]);
+        expect(coldLog.filter((entry) => /\bfrom\s+"agents"\b/i.test(entry.sql)).length).toBeLessThanOrEqual(2);
+
+        const beforeWarm = statements.read();
+        statements.startLog();
+        const warmRes = await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
+        const warmLog = statements.stopLog();
+        const afterWarm = statements.read();
+
+        expect(afterWarm.transactions - beforeWarm.transactions).toBe(0);
+        expect(afterWarm.statements - beforeWarm.statements).toBeLessThanOrEqual(5);
+        expect(warmLog.filter((entry) => /file_inventory/i.test(entry.sql) && /company_skill_versions/i.test(entry.sql))).toEqual([]);
+        expect(String(warmRes.headers["server-timing"] ?? "")).toContain("skills_refresh;dur=0.0");
+
+        // Intermediate inventory checks (such as GET /skills/categories -> listFull -> ensureSkillInventoryCurrent)
+        // while the 60s window is still fresh must NOT slide/postpone the original 60s local-source scan deadline.
+        const deadlineMissingId = randomUUID();
+        await ctx.db.insert(companySkills).values({
+          id: deadlineMissingId,
+          companyId: company.companyId,
+          key: "local/missing-deadline/deadline-scan-skill",
+          slug: "deadline-scan-skill",
+          name: "Deadline Scan Skill",
+          markdown: "# Deadline\n",
+          sourceType: "local_path",
+          sourceLocator: `/nonexistent-paperclip-workspace-${company.companyId}/deadline-scan-skill`,
+          trustLevel: "markdown_only",
+          compatibility: "compatible",
+          fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+          metadata: { sourceKind: "project_scan" },
+        });
+        nowSpy.mockReturnValue(baseNow + 91_000); // 30s after coldRes (still inside the 60s window)
+        await request(app).get(`/api/companies/${company.companyId}/skills/categories`).expect(200);
+
+        nowSpy.mockReturnValue(baseNow + 122_000); // 61s after coldRes (past original 60s window, <60s after categories)
+        const afterOriginalDeadline = await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
+        expect(afterOriginalDeadline.body.some((item: { id: string }) => item.id === deadlineMissingId)).toBe(false);
+
+        // Mutating skills invalidates the freshness TTL immediately.
+        await request(app)
+          .post(`/api/companies/${company.companyId}/skills`)
+          .send({
+            name: "Invalidating Skill",
+            slug: "invalidating-skill",
+            markdown: "---\nname: invalidating-skill\n---\n\n# Invalidating Skill\n",
+          })
+          .expect(201);
+
+        const unusedMissingId = randomUUID();
+        await ctx.db.insert(companySkills).values({
+          id: unusedMissingId,
+          companyId: company.companyId,
+          key: `local/missing-unused/unused-scan-skill`,
+          slug: "unused-scan-skill",
+          name: "Unused Scan Skill",
+          markdown: "# Unused\n",
+          sourceType: "local_path",
+          sourceLocator: `/nonexistent-paperclip-workspace-${company.companyId}/unused-scan-skill`,
+          trustLevel: "markdown_only",
+          compatibility: "compatible",
+          fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+          metadata: { sourceKind: "project_scan" },
+        });
+
+        const afterMutationRes = await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
+        expect(afterMutationRes.body.some((item: { id: string }) => item.id === unusedMissingId)).toBe(false);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    } finally {
+      statements.uninstall();
+    }
+  }, 60_000);
+
+  it("overlaps warm release verification and unfiltered lastEditor queries into a single DB round-trip wave", async () => {
+    const statements = meter();
+    try {
+      const company = await seedCompanyWithBoardAccess(ctx.db, "Skills single wave");
+      const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+
+      const created = await request(app)
+        .post(`/api/companies/${company.companyId}/skills`)
+        .send({
+          name: "Overlap Check Skill",
+          slug: "overlap-check-skill",
+          markdown: "---\nname: Overlap Check Skill\n---\n\n# Overlap Check Skill\n",
+        })
+        .expect(201);
+      expect(created.body.id).toBeTruthy();
+
+      const warmBaseline = await request(app)
+        .get(`/api/companies/${company.companyId}/skills`)
+        .expect(200);
+      const warmLastEditorBaseline = await request(app)
+        .get(`/api/companies/${company.companyId}/skills`)
+        .query({ include: "lastEditor" })
+        .expect(200);
+      expect(
+        warmLastEditorBaseline.body.find((item: { id: string }) => item.id === created.body.id)?.lastEditor?.kind,
+      ).toBe("user");
+
+      const beforeDefault = statements.read();
+      const warmDefault = await request(app)
+        .get(`/api/companies/${company.companyId}/skills`)
+        .expect(200);
+      const afterDefault = statements.read();
+
+      expect(warmDefault.body).toEqual(warmBaseline.body);
+      expect(afterDefault.transactions - beforeDefault.transactions).toBe(0);
+      expect(afterDefault.waits - beforeDefault.waits).toBe(1);
+
+      const beforeLastEditor = statements.read();
+      const warmLastEditor = await request(app)
+        .get(`/api/companies/${company.companyId}/skills`)
+        .query({ include: "lastEditor" })
+        .expect(200);
+      const afterLastEditor = statements.read();
+
+      expect(warmLastEditor.body).toEqual(warmLastEditorBaseline.body);
+      expect(afterLastEditor.transactions - beforeLastEditor.transactions).toBe(0);
+      expect(afterLastEditor.waits - beforeLastEditor.waits).toBe(1);
+
+      const coreSkill = warmBaseline.body.find((item: { key: string }) => item.key === "paperclipai/paperclip/paperclip");
+      expect(coreSkill?.id).toBeTruthy();
+      await ctx.db.delete(companySkills).where(eq(companySkills.id, coreSkill.id));
+
+      const recovered = await request(app)
+        .get(`/api/companies/${company.companyId}/skills`)
+        .expect(200);
+      expect(recovered.body.some((item: { key: string }) => item.key === "paperclipai/paperclip/paperclip")).toBe(true);
+    } finally {
+      statements.uninstall();
+    }
+  }, 60_000);
 });

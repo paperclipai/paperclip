@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -6,6 +8,7 @@ import {
   agentTaskSessions,
   agents,
   companies,
+  companyMemberships,
   createDb,
   heartbeatRuns,
   issues,
@@ -15,6 +18,9 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "../__tests__/helpers/embedded-postgres.js";
+import { captureClientQueries } from "../__tests__/helpers/query-plan.js";
+import { errorHandler } from "../middleware/index.js";
+import { issueRoutes } from "../routes/issues.js";
 import {
   applyRunnerGoalPrpEvent,
   isRunnerGoalActionCompleted,
@@ -44,6 +50,7 @@ describeEmbeddedPostgres("runner goal service", () => {
     await db.delete(issues);
     await db.delete(heartbeatRuns);
     await db.delete(agents);
+    await db.delete(companyMemberships);
     await db.delete(companies);
   });
 
@@ -676,5 +683,156 @@ describeEmbeddedPostgres("runner goal service", () => {
         .select({ status: agentSessionGoalActions.status })
         .from(agentSessionGoalActions),
     ).resolves.toEqual([{ status: "pending" }]);
+  });
+
+  it("projects runner goals in 2 sequential DB round-trips (3 queries) without SELECT * on agent_task_sessions", async () => {
+    const binding = await seed();
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: binding.companyId,
+      agentId: binding.agentId,
+      nativeIssueId: binding.issueId,
+      status: "running",
+    });
+    const service = runnerGoalService(db, {
+      enqueueOfflineControl: async () => {},
+    });
+    await service.act(binding.companyId, binding.issueId, {
+      requestId: randomUUID(),
+      agentId: binding.agentId,
+      expectedRevision: 0,
+      action: "create",
+      objective: "Verify 2-round-trip projection parity",
+    });
+
+    const connStr = external ?? tempDb!.connectionString;
+    const planDb = createDb(connStr, { maxConnections: 1 });
+    try {
+      const planService = runnerGoalService(planDb);
+      const captured = await captureClientQueries(planDb, () =>
+        planService.projection(binding.companyId, binding.issueId),
+      );
+      expect(captured.result).toMatchObject({
+        issueId: binding.issueId,
+        agentId: binding.agentId,
+        adapterType: "paperclip_runner",
+        activeRunId: runId,
+        pendingAction: "starting",
+        revision: 1,
+      });
+      expect(captured.queries).toHaveLength(3);
+      expect(captured.queries[0]!.query).toContain('left join "agents"');
+      const sessionQuery = captured.queries.find((q) => q.query.includes('from "agent_task_sessions"'));
+      expect(sessionQuery).toBeDefined();
+      expect(sessionQuery!.query).toContain('from "agent_session_goal_actions"');
+      expect(sessionQuery!.query).not.toContain('"session_params_json"');
+
+      // Verify missing issue & missing requested agent parity
+      expect(await planService.projection(binding.companyId, randomUUID())).toBeNull();
+      const missingAgent = await planService.projection(binding.companyId, binding.issueId, randomUUID());
+      expect(missingAgent).toMatchObject({
+        issueId: binding.issueId,
+        agentId: null,
+        capability: { availability: "unsupported", reasonCode: "no_agent_selected" },
+      });
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("skips duplicate issue reads with knownIssue and serves GET /issues/:id/runner-goal without full issue or label queries", async () => {
+    const binding = await seed();
+    const [seededIssue] = await db.select({ identifier: issues.identifier }).from(issues).where(eq(issues.id, binding.issueId));
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: binding.companyId,
+      agentId: binding.agentId,
+      nativeIssueId: binding.issueId,
+      status: "running",
+    });
+    const service = runnerGoalService(db, { enqueueOfflineControl: async () => {} });
+    await service.act(binding.companyId, binding.issueId, {
+      requestId: randomUUID(),
+      agentId: binding.agentId,
+      expectedRevision: 0,
+      action: "create",
+      objective: "Verify single-round knownIssue projection",
+    });
+
+    const connStr = external ?? tempDb!.connectionString;
+    const planDb = createDb(connStr, { maxConnections: 1 });
+    try {
+      const planService = runnerGoalService(planDb);
+      const baseline = await planService.projection(binding.companyId, binding.issueId);
+      const fastAssigned = await captureClientQueries(planDb, () =>
+        planService.projection(binding.companyId, binding.issueId, null, {
+          knownIssue: { id: binding.issueId, companyId: binding.companyId, assigneeAgentId: binding.agentId },
+        }),
+      );
+      expect(fastAssigned.result).toEqual(baseline);
+      expect(fastAssigned.queries).toHaveLength(2);
+      expect(fastAssigned.queries.some((q) => q.query.includes('from "issues"'))).toBe(false);
+
+      const fastUnassigned = await captureClientQueries(planDb, () =>
+        planService.projection(binding.companyId, binding.issueId, null, {
+          knownIssue: { id: binding.issueId, companyId: binding.companyId, assigneeAgentId: null },
+        }),
+      );
+      expect(fastUnassigned.queries).toHaveLength(0);
+      expect(fastUnassigned.result).toMatchObject({
+        issueId: binding.issueId,
+        agentId: null,
+        capability: { availability: "unsupported", reasonCode: "no_agent_selected" },
+      });
+
+      await db.insert(companyMemberships).values({
+        companyId: binding.companyId,
+        principalType: "user",
+        principalId: "goal-viewer",
+        status: "active",
+        membershipRole: "operator",
+      });
+
+      const mountApp = (companyId: string, userId = "goal-viewer") => {
+        const testApp = express();
+        testApp.use(express.json());
+        testApp.use((req, _res, next) => {
+          (req as any).actor = {
+            type: "board",
+            source: "session",
+            userId,
+            companyIds: [companyId],
+            memberships: [{ companyId, status: "active", membershipRole: "operator" }],
+            isInstanceAdmin: false,
+          };
+          next();
+        });
+        testApp.use("/api", issueRoutes(planDb, {} as any, {}));
+        testApp.use(errorHandler);
+        return testApp;
+      };
+
+      const client = mountApp(binding.companyId);
+      const issueQueryCounts: number[] = [];
+      for (const ref of [binding.issueId, seededIssue!.identifier!]) {
+        const routeCaptured = await captureClientQueries(planDb, () =>
+          request(client).get(`/api/issues/${ref}/runner-goal`).expect(200),
+        );
+        expect(routeCaptured.result.body).toEqual(baseline);
+        const sqlText = routeCaptured.queries.map((q) => q.query).join("\n");
+        expect(sqlText).not.toContain('"issue_labels"');
+        expect(sqlText).not.toContain('"description"');
+        expect(sqlText).not.toContain('left join "agents"');
+        issueQueryCounts.push(routeCaptured.queries.filter((q) => q.query.includes('from "issues"')).length);
+      }
+      expect(issueQueryCounts[1]).toBe(issueQueryCounts[0]);
+      await request(client).get(`/api/issues/${randomUUID()}/runner-goal`).expect(404);
+      await request(mountApp(binding.companyId, "no-membership-user")).get(`/api/issues/${seededIssue!.identifier}/runner-goal`).expect(404);
+      await request(mountApp(randomUUID())).get(`/api/issues/${seededIssue!.identifier}/runner-goal`).expect(404);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
   });
 });

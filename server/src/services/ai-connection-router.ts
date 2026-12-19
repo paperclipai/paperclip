@@ -2,7 +2,7 @@ import type { ConnectionManagementContext } from "./connection-management.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { aiConnectionPools, aiConnectionRouterCursors, aiConnectionTaskPins, companySecrets, connectionGrants, instanceSettings, plugins, toolApplications, toolConnections, toolConnectionInstalls, type Db } from "@paperclipai/db";
-import { aiConnectionRouterAppDefinition, aiConnectionRouterSlug, aiConnectionPoolConfigSchema, isAiConnectionCompatible, type AiConnectionPool, type AiConnectionPoolMember, type AiConnectionRouterRequest, type AiConnectionRouterSelection, type AiConnectionPoolSaveInput, type AiConnectionUsage } from "@paperclipai/shared";
+import { aiConnectionRouterAppDefinition, aiConnectionRouterSlug, aiConnectionPoolConfigSchema, isAiConnectionCompatible, type AiConnectionPool, type AiConnectionPoolMember, type AiConnectionRouterRequest, type AiConnectionRouterSelection, type AiConnectionPoolSaveInput, type AiConnectionUsage, type AiManagedConnectionSummary } from "@paperclipai/shared";
 import { isCodexLocalKnownModel, codexLocalReasoningEffortsForModel } from "@paperclipai/adapter-codex-local";
 import { models as claudeModels, claudeLocalReasoningEffortsForModel } from "@paperclipai/adapter-claude-local";
 import { models as grokModels, grokLocalReasoningEffortsForModel } from "@paperclipai/adapter-grok-local";
@@ -92,9 +92,13 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
       .where(and(eq(aiConnectionPools.companyId, companyId), ne(toolConnections.status, "archived")));
     return rows.map(({ pool: row }): AiConnectionPool => ({ ...row.config, id: row.id, companyId, pluginKey: row.pluginKey, revision: row.revision }));
   }
-  async function selectable(companyId: string, userId: string) {
+  async function selectable(
+    companyId: string,
+    userId: string,
+    preloadedAccounts?: readonly Pick<AiManagedConnectionSummary, "id" | "grantId">[],
+  ) {
     if (!(await instanceSettingsService(db).getExperimental()).enableAiConnectionRouters) return [];
-    const accounts = await aiConnectionService(db).list(companyId, userId);
+    const accounts = preloadedAccounts ?? await aiConnectionService(db).list(companyId, userId);
     const result: AiConnectionPool[] = [];
     for (const pool of await list(companyId)) {
       if (!pool.enabled) continue;

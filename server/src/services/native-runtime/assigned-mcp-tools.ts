@@ -1,11 +1,60 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
-import type { Db } from "@paperclipai/db";
+import { performance } from "node:perf_hooks";
+import {
+  connectionGrantDelegations, connectionGrantMembers, connectionGrants, toolApplications, toolCatalogEntries,
+  toolConnectionInstalls, toolConnections, toolMcpGateways, toolMcpGatewayTokens, toolPolicies,
+  toolProfileBindings, toolProfileEntries, toolProfiles, type Db,
+} from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
-import { admitToolInputSchema, canonicalToolInputSchema, TOOL_INPUT_SCHEMA_MAX_BYTES } from "../../vendor/paperclip-runner/index.js";
+import { TOOL_INPUT_SCHEMA_MAX_BYTES } from "../../vendor/paperclip-runner/index.js";
+import {
+  admitAssignedToolSchemaSync,
+  ASSIGNED_RAW_SCHEMA_CACHE_BYTES,
+  ASSIGNED_RAW_SCHEMA_CACHE_ENTRIES,
+  ASSIGNED_SCHEMA_ADMISSION_CACHE_BYTES,
+  ASSIGNED_SCHEMA_ADMISSION_CACHE_ENTRIES,
+  ASSIGNED_SCHEMA_LISTING_BUDGET_BYTES,
+  assignedRawSchemaCacheStats,
+  assignedSchemaAdmissionCacheSize,
+  assignedSchemaCacheStats,
+  deepFreeze,
+  freezeRawAssignedSchemaSync,
+} from "./assigned-mcp-schema-cache.js";
+import { installDrizzleTableSettlementHooks } from "../cache-invalidation-bus.js";
+import { isIgnoringAssignedMcpBackgroundRefreshInvalidation } from "../assigned-mcp-invalidation-guard.js";
+import { measureRunPhase } from "../execution-preparation-timing.js";
 import { deduplicateToolDescriptors, ToolGatewayHttpError, toolResultErrorDetails, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
+import {
+  acquireDigestCatalogEntry,
+  acquireOrBuildAssignedCatalog,
+  ASSIGNED_CATALOG_CACHE_BYTES,
+  ASSIGNED_CATALOG_CACHE_ENTRIES,
+  ASSIGNED_CATALOG_MAX_SCOPE_IDS,
+  ASSIGNED_CATALOG_RETAIN_BYTES,
+  ASSIGNED_CATALOG_RETAIN_ENTRIES,
+  ASSIGNED_CATALOG_RETAIN_TTL_MS,
+  ASSIGNED_CATALOG_WARNING_CACHE_ENTRIES,
+  ASSIGNED_CATALOG_WARNING_DEDUP_MS,
+  assignedCatalogCacheStats,
+  assignedRetainedCatalogCacheStats,
+  collectedSessions,
+  countDigestCatalogEntriesForCompany,
+  currentAssignedCatalogGeneration,
+  evictDigestCatalogKey,
+  getAssignedCatalogLastInvalidation,
+  invalidateAssignedMcpToolsCache,
+  lookupDigestCatalogCandidate,
+  recordDigestCatalogIndex,
+  shouldLogCatalogWarning,
+  type AssignedCatalog,
+  type AssignedCatalogTool,
+  type AssignedMcpToolsCacheInvalidationScope,
+  type AssignedTool,
+  type ToolDefinition,
+} from "./assigned-mcp-catalog-cache.js";
 
 type WorkMode = "standard" | "planning" | "ask" | "skill_test";
-type ToolDefinition = Record<string, unknown>;
 
 const SEARCH_TOOL = "paperclip_search_assigned_tools";
 export const RUNNER_TOOL_DESCRIPTION_MAX_BYTES = 16 * 1024;
@@ -13,6 +62,8 @@ const CALL_TOOL = "paperclip_call_assigned_tool";
 // A single valid runner schema can be 512 KiB. Leave room for its description
 // while keeping the complete result below the 768 KiB provider-result bound.
 const SEARCH_PAGE_BYTES = 640 * 1024;
+/** Minimum number of matches reauthorized per search window. */
+const SEARCH_AUTHORIZATION_WINDOW = 20;
 const SCHEMA_CHUNK_CHARACTERS = 64 * 1024;
 const ON_DEMAND_TOOLS: ToolDefinition[] = [
   {
@@ -52,9 +103,110 @@ function object(value: unknown): Record<string, unknown> {
 // restrictions, OAuth refresh, and approval delivery. Never fall back to an
 // isolated gateway whose defaults differ from the running instance.
 const assignedMcpGateways = new WeakMap<Db, ToolGatewayService>();
+const hookedAssignedMcpDbs = new WeakSet<object>();
+const ASSIGNED_MCP_TOOL_MUTATION_TABLES: ReadonlySet<unknown> = new Set([
+  toolApplications, toolConnections, connectionGrants, connectionGrantMembers, connectionGrantDelegations,
+  toolConnectionInstalls, toolCatalogEntries, toolProfiles, toolProfileEntries, toolProfileBindings,
+  toolMcpGateways, toolMcpGatewayTokens, toolPolicies,
+]);
+const TIMESTAMP_ONLY_UPDATE_COLUMNS = new Set(["lastUsedAt", "updatedAt"]);
+// Connection health telemetry writes (when healthStatus itself does not change)
+// never alter tool definitions, grant authorization status, or policies.
+// `healthStatus` is intentionally excluded here because `connectedMcpConnectionFilter`
+// excludes unhealthy shared connections; transitions into/out of `"ok"` must invalidate.
+const TOOL_CONNECTION_HEALTH_ONLY_COLUMNS = new Set([
+  "healthMessage",
+  "healthCheckedAt",
+  "lastHealthAt",
+  "lastCatalogRefreshAt",
+  "lastError",
+  "lastUsedAt",
+  "updatedAt",
+]);
+// Background OAuth refresh leases and active-grant token rotations only touch
+// credential/metadata columns while leaving tool assignments and policies intact.
+const TOOL_CONNECTION_BACKGROUND_REFRESH_COLUMNS = new Set([
+  "config",
+  "transportConfig",
+  "credentialRefs",
+  "credentialSecretRefs",
+  "updatedAt",
+]);
+const CONNECTION_GRANT_BACKGROUND_REFRESH_COLUMNS = new Set([
+  "providerTenant",
+  "credentialSecretRefs",
+  "externalCredential",
+  "status",
+  "revokedAt",
+  "updatedAt",
+]);
+// Heartbeat-run cleanup revokes the finished run's ephemeral token in `finally`.
+// Scoped via AsyncLocalStorage so only `revokeHeartbeatRunGatewayTokens` skips
+// catalog invalidation (and cross-peer broadcasts), while admin/explicit token
+// revocations still invalidate and broadcast. Both `validateNamedGatewayToken`
+// and `executeTool` recheck `tool_mcp_gateway_tokens` live in Postgres regardless.
+const HEARTBEAT_RUN_TOKEN_REVOCATION_COLUMNS = new Set(["lastUsedAt", "updatedAt", "revokedAt"]);
+const ignoreHeartbeatRunTokenRevocation = new AsyncLocalStorage<boolean>();
+
+export function withIgnoredHeartbeatRunTokenRevocationInvalidation<T>(fn: () => Promise<T>): Promise<T> {
+  return ignoreHeartbeatRunTokenRevocation.run(true, fn);
+}
+
+function shouldIgnoreAssignedMcpMutation(input: { method: "insert" | "update" | "delete"; table: unknown; payload?: unknown }): boolean {
+  if (input.method === "insert" && (input.table === toolMcpGatewayTokens || input.table === toolMcpGateways)) return true;
+  if (
+    input.method === "insert" &&
+    input.table === toolProfileBindings &&
+    isIgnoringAssignedMcpBackgroundRefreshInvalidation() &&
+    input.payload &&
+    typeof input.payload === "object" &&
+    !Array.isArray(input.payload) &&
+    (input.payload as Record<string, unknown>).targetType === "gateway"
+  ) {
+    return true;
+  }
+  if (input.method === "delete" && input.table === toolMcpGatewayTokens && isIgnoringAssignedMcpBackgroundRefreshInvalidation()) {
+    return true;
+  }
+  if (input.method !== "update" || !input.payload || typeof input.payload !== "object" || Array.isArray(input.payload)) return false;
+  const payload = input.payload as Record<string, unknown>;
+  const keys = Object.keys(payload);
+  if (keys.length === 0) return false;
+  if (input.table === toolMcpGatewayTokens && ignoreHeartbeatRunTokenRevocation.getStore() === true) {
+    return keys.every((key) => HEARTBEAT_RUN_TOKEN_REVOCATION_COLUMNS.has(key));
+  }
+  if (input.table === toolConnections) {
+    if (keys.every((key) => TOOL_CONNECTION_HEALTH_ONLY_COLUMNS.has(key))) {
+      return true;
+    }
+    if (isIgnoringAssignedMcpBackgroundRefreshInvalidation()) {
+      return keys.every((key) => TOOL_CONNECTION_BACKGROUND_REFRESH_COLUMNS.has(key));
+    }
+  }
+  if (input.table === connectionGrants && isIgnoringAssignedMcpBackgroundRefreshInvalidation()) {
+    if (!keys.every((key) => CONNECTION_GRANT_BACKGROUND_REFRESH_COLUMNS.has(key))) {
+      return false;
+    }
+    // Fail closed if status is set to anything other than "active" or revokedAt is non-null.
+    if (Object.hasOwn(payload, "status") && payload.status !== "active") return false;
+    if (Object.hasOwn(payload, "revokedAt") && payload.revokedAt !== null) return false;
+    return true;
+  }
+  return keys.every((key) => TIMESTAMP_ONLY_UPDATE_COLUMNS.has(key));
+}
 
 export function registerAssignedMcpGateway(db: Db, gateway: ToolGatewayService): void {
   assignedMcpGateways.set(db, gateway);
+  installDrizzleTableSettlementHooks(db, {
+    watchedTables: ASSIGNED_MCP_TOOL_MUTATION_TABLES,
+    hookedDbs: hookedAssignedMcpDbs,
+    shouldIgnoreMutation: shouldIgnoreAssignedMcpMutation,
+    onSettled: (hint) =>
+      invalidateAssignedMcpToolsCache({
+        ...(hint.companyId ? { companyId: hint.companyId } : {}),
+        ...(hint.reason ? { reason: hint.reason } : {}),
+      }),
+  });
 }
 
 export function getAssignedMcpGateway(db: Db): ToolGatewayService {
@@ -136,255 +288,32 @@ function closestNames(reference: string, names: string[]): string {
   return closest.length > 0 ? ` Closest assigned names: ${closest.join(", ")}.` : "";
 }
 
-export const ASSIGNED_SCHEMA_LISTING_BUDGET_BYTES = 768 * 1024;
-export const ASSIGNED_SCHEMA_ADMISSION_CACHE_ENTRIES = 1024;
-export const ASSIGNED_SCHEMA_ADMISSION_CACHE_BYTES = 16 * 1024 * 1024;
-export const ASSIGNED_RAW_SCHEMA_CACHE_ENTRIES = 512;
-export const ASSIGNED_RAW_SCHEMA_CACHE_BYTES = 8 * 1024 * 1024;
+export {
+  ASSIGNED_CATALOG_CACHE_BYTES,
+  ASSIGNED_CATALOG_CACHE_ENTRIES,
+  ASSIGNED_CATALOG_MAX_SCOPE_IDS,
+  ASSIGNED_CATALOG_RETAIN_BYTES,
+  ASSIGNED_CATALOG_RETAIN_ENTRIES,
+  ASSIGNED_CATALOG_RETAIN_TTL_MS,
+  ASSIGNED_CATALOG_WARNING_CACHE_ENTRIES,
+  ASSIGNED_CATALOG_WARNING_DEDUP_MS,
+  ASSIGNED_RAW_SCHEMA_CACHE_BYTES,
+  ASSIGNED_RAW_SCHEMA_CACHE_ENTRIES,
+  ASSIGNED_SCHEMA_ADMISSION_CACHE_BYTES,
+  ASSIGNED_SCHEMA_ADMISSION_CACHE_ENTRIES,
+  ASSIGNED_SCHEMA_LISTING_BUDGET_BYTES,
+  assignedCatalogCacheStats,
+  assignedRawSchemaCacheStats,
+  assignedRetainedCatalogCacheStats,
+  assignedSchemaAdmissionCacheSize,
+  assignedSchemaCacheStats,
+  invalidateAssignedMcpToolsCache,
+  type AssignedMcpToolsCacheInvalidationScope,
+};
 
-type AssignedSchemaOutcome =
-  | { ok: true; schema?: Readonly<Record<string, unknown>>; bytes: number }
-  | { ok: false; reason: string; bytes: number };
-type AssignedSchemaAdmission = { ok: true; schema: Readonly<Record<string, unknown>> } | { ok: false; reason: string };
-type FrozenRawSchemaEntry = { schema: Readonly<Record<string, unknown>>; bytes: number };
+const ASSIGNED_SCHEMA_YIELD_INTERVAL_MS = 8;
 
-const assignedSchemaOutcomes = new Map<string, AssignedSchemaOutcome>();
-let assignedSchemaCacheBytes = 0;
-const frozenRawSchemas = new Map<string, FrozenRawSchemaEntry>();
-let frozenRawSchemaBytes = 0;
-
-export function assignedSchemaAdmissionCacheSize(): number {
-  return assignedSchemaOutcomes.size;
-}
-
-export function assignedSchemaCacheStats(): { entries: number; bytes: number } {
-  return { entries: assignedSchemaOutcomes.size, bytes: assignedSchemaCacheBytes };
-}
-
-export function assignedRawSchemaCacheStats(): { entries: number; bytes: number } {
-  return { entries: frozenRawSchemas.size, bytes: frozenRawSchemaBytes };
-}
-
-function storeAssignedSchemaOutcome(key: string, outcome: AssignedSchemaOutcome): void {
-  const existing = assignedSchemaOutcomes.get(key);
-  if (existing) {
-    assignedSchemaCacheBytes -= existing.bytes;
-    assignedSchemaOutcomes.delete(key);
-  }
-  assignedSchemaOutcomes.set(key, outcome);
-  assignedSchemaCacheBytes += outcome.bytes;
-  while (assignedSchemaOutcomes.size > ASSIGNED_SCHEMA_ADMISSION_CACHE_ENTRIES) {
-    const oldestKey = assignedSchemaOutcomes.keys().next().value!;
-    const oldest = assignedSchemaOutcomes.get(oldestKey);
-    assignedSchemaOutcomes.delete(oldestKey);
-    if (oldest) assignedSchemaCacheBytes -= oldest.bytes;
-  }
-  if (assignedSchemaCacheBytes > ASSIGNED_SCHEMA_ADMISSION_CACHE_BYTES) {
-    for (const entry of assignedSchemaOutcomes.values()) {
-      if (assignedSchemaCacheBytes <= ASSIGNED_SCHEMA_ADMISSION_CACHE_BYTES) break;
-      if (entry.ok && entry.schema !== undefined) {
-        entry.schema = undefined;
-        assignedSchemaCacheBytes -= entry.bytes;
-        entry.bytes = 0;
-      }
-    }
-  }
-}
-
-function cloneFrozenSchemaTopLevel(schema: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> {
-  return Object.freeze({ ...schema });
-}
-
-function freezeRawAssignedSchema(key: string, raw: Record<string, unknown>, bytes: number): Readonly<Record<string, unknown>> {
-  const cached = frozenRawSchemas.get(key);
-  if (cached) {
-    frozenRawSchemas.delete(key);
-    frozenRawSchemas.set(key, cached);
-    return cloneFrozenSchemaTopLevel(cached.schema);
-  }
-  const frozen = deepFreeze(structuredClone(raw));
-  if (bytes <= ASSIGNED_RAW_SCHEMA_CACHE_BYTES) {
-    frozenRawSchemas.set(key, { schema: frozen, bytes });
-    frozenRawSchemaBytes += bytes;
-    while (frozenRawSchemas.size > ASSIGNED_RAW_SCHEMA_CACHE_ENTRIES || frozenRawSchemaBytes > ASSIGNED_RAW_SCHEMA_CACHE_BYTES) {
-      const oldestKey = frozenRawSchemas.keys().next().value!;
-      const oldest = frozenRawSchemas.get(oldestKey);
-      frozenRawSchemas.delete(oldestKey);
-      if (oldest) frozenRawSchemaBytes -= oldest.bytes;
-    }
-    return cloneFrozenSchemaTopLevel(frozen);
-  }
-  return frozen;
-}
-
-async function admitAssignedToolSchema(key: string, schema: Record<string, unknown>, bytes: number): Promise<AssignedSchemaAdmission> {
-  let outcome = assignedSchemaOutcomes.get(key);
-  if (!outcome) {
-    await new Promise<void>(resolve => setImmediate(resolve));
-    outcome = assignedSchemaOutcomes.get(key);
-  }
-  if (!outcome) {
-    const admission = admitToolInputSchema(schema);
-    if (admission.ok) {
-      const canonical = admission.schema ?? canonicalToolInputSchema(schema)!.schema;
-      const frozen = deepFreeze(canonical);
-      const retainSchema = bytes <= ASSIGNED_SCHEMA_ADMISSION_CACHE_BYTES;
-      outcome = retainSchema ? { ok: true, schema: frozen, bytes } : { ok: true, bytes: 0 };
-      storeAssignedSchemaOutcome(key, outcome);
-      return { ok: true, schema: retainSchema ? cloneFrozenSchemaTopLevel(frozen) : frozen };
-    }
-    outcome = { ok: false, reason: admission.reason, bytes: 0 };
-    storeAssignedSchemaOutcome(key, outcome);
-    return outcome;
-  }
-  if (outcome.ok) {
-    if (outcome.schema) {
-      storeAssignedSchemaOutcome(key, outcome);
-      return { ok: true, schema: cloneFrozenSchemaTopLevel(outcome.schema) };
-    }
-    const frozen = deepFreeze(canonicalToolInputSchema(schema)!.schema);
-    const retainSchema = bytes <= ASSIGNED_SCHEMA_ADMISSION_CACHE_BYTES;
-    const updated: AssignedSchemaOutcome = retainSchema ? { ok: true, schema: frozen, bytes } : { ok: true, bytes: 0 };
-    storeAssignedSchemaOutcome(key, updated);
-    return { ok: true, schema: retainSchema ? cloneFrozenSchemaTopLevel(frozen) : frozen };
-  }
-  storeAssignedSchemaOutcome(key, outcome);
-  return outcome;
-}
-
-type AssignedTool = Readonly<{ name: string; displayName: string; description: string; risk: ToolGatewayDescriptor["risk"] }>;
-type AssignedCatalogTool = Readonly<{ tool: AssignedTool; schema: Readonly<Record<string, unknown>>; definition: Readonly<ToolDefinition> }>;
-type AssignedCatalog = Readonly<{
-  identity: string;
-  bytes: number;
-  tools: ReadonlyMap<string, AssignedCatalogTool>;
-  definitions: readonly Readonly<ToolDefinition>[];
-  readDefinitions: readonly Readonly<ToolDefinition>[];
-  unavailable: readonly Readonly<{ tool: string; reason: string }>[];
-  unchecked: readonly string[];
-  overlongStandard: readonly string[];
-  overlongRead: readonly string[];
-}>;
-type AssignedListingEntry = { name: string; tool: AssignedTool; raw: Record<string, unknown>; bytes: number; digest: string };
-type SharedCatalogEntry = { bytes: number; catalog: WeakRef<AssignedCatalog>; holders: number };
-type RetainedCatalogEntry = { bytes: number; catalog: AssignedCatalog; expiresAt: number; timer: ReturnType<typeof setTimeout> };
-
-export const ASSIGNED_CATALOG_CACHE_ENTRIES = 512;
-export const ASSIGNED_CATALOG_CACHE_BYTES = 256 * 1024 * 1024;
-export const ASSIGNED_CATALOG_RETAIN_ENTRIES = 64;
-export const ASSIGNED_CATALOG_RETAIN_BYTES = 32 * 1024 * 1024;
-export const ASSIGNED_CATALOG_RETAIN_TTL_MS = 60_000;
-export const ASSIGNED_CATALOG_WARNING_CACHE_ENTRIES = 512;
-export const ASSIGNED_CATALOG_WARNING_DEDUP_MS = 10 * 60_000;
-
-const sharedCatalogs = new Map<string, SharedCatalogEntry>();
-const retainedCatalogs = new Map<string, RetainedCatalogEntry>();
-const pendingCatalogs = new Map<string, Promise<AssignedCatalog>>();
-const loggedCatalogWarnings = new Map<string, number>();
-let sharedCatalogBytes = 0;
-let retainedCatalogBytes = 0;
-const collectedSessions = new FinalizationRegistry<() => void>(release => release());
-const collectedCatalogs = new FinalizationRegistry<{ key: string; catalog: WeakRef<AssignedCatalog> }>(({ key, catalog }) => {
-  if (sharedCatalogs.get(key)?.catalog === catalog) forgetSharedCatalog(key);
-});
-
-function forgetSharedCatalog(key: string): void {
-  const entry = sharedCatalogs.get(key);
-  if (!entry) return;
-  sharedCatalogs.delete(key);
-  sharedCatalogBytes -= entry.bytes;
-  const catalog = entry.catalog.deref();
-  if (catalog) collectedCatalogs.unregister(catalog);
-}
-
-function forgetRetainedCatalog(key: string): void {
-  const entry = retainedCatalogs.get(key);
-  if (!entry) return;
-  clearTimeout(entry.timer);
-  retainedCatalogs.delete(key);
-  retainedCatalogBytes -= entry.bytes;
-}
-
-function pruneRetainedCatalogs(now = Date.now()): void {
-  for (const [key, entry] of retainedCatalogs) {
-    if (entry.expiresAt <= now) forgetRetainedCatalog(key);
-  }
-}
-
-function takeRetainedCatalog(key: string, identity: string): AssignedCatalog | undefined {
-  pruneRetainedCatalogs(Date.now());
-  const entry = retainedCatalogs.get(key);
-  if (!entry || entry.catalog.identity !== identity) return undefined;
-  forgetRetainedCatalog(key);
-  return entry.catalog;
-}
-
-function retainAssignedCatalog(key: string, catalog: AssignedCatalog): void {
-  if (catalog.bytes > ASSIGNED_CATALOG_RETAIN_BYTES) return;
-  const now = Date.now();
-  pruneRetainedCatalogs(now);
-  forgetRetainedCatalog(key);
-  const timer = setTimeout(() => {
-    if (retainedCatalogs.get(key)?.timer === timer) forgetRetainedCatalog(key);
-  }, ASSIGNED_CATALOG_RETAIN_TTL_MS);
-  timer.unref?.();
-  retainedCatalogs.set(key, { bytes: catalog.bytes, catalog, expiresAt: now + ASSIGNED_CATALOG_RETAIN_TTL_MS, timer });
-  retainedCatalogBytes += catalog.bytes;
-  for (const oldest of retainedCatalogs.keys()) {
-    if (retainedCatalogs.size <= ASSIGNED_CATALOG_RETAIN_ENTRIES && retainedCatalogBytes <= ASSIGNED_CATALOG_RETAIN_BYTES) break;
-    forgetRetainedCatalog(oldest);
-  }
-}
-
-function shouldLogCatalogWarning(gatewayPublicId: string, catalogKey: string): boolean {
-  const now = Date.now();
-  const warningKey = JSON.stringify([gatewayPublicId, catalogKey]);
-  const previous = loggedCatalogWarnings.get(warningKey);
-  if (previous !== undefined && now >= previous && now - previous < ASSIGNED_CATALOG_WARNING_DEDUP_MS) {
-    loggedCatalogWarnings.delete(warningKey);
-    loggedCatalogWarnings.set(warningKey, previous);
-    return false;
-  }
-  loggedCatalogWarnings.delete(warningKey);
-  loggedCatalogWarnings.set(warningKey, now);
-  while (loggedCatalogWarnings.size > ASSIGNED_CATALOG_WARNING_CACHE_ENTRIES) {
-    loggedCatalogWarnings.delete(loggedCatalogWarnings.keys().next().value!);
-  }
-  return true;
-}
-
-export function assignedCatalogCacheStats(): { entries: number; bytes: number } {
-  return { entries: sharedCatalogs.size, bytes: sharedCatalogBytes };
-}
-
-export function assignedRetainedCatalogCacheStats(): { entries: number; bytes: number } {
-  return { entries: retainedCatalogs.size, bytes: retainedCatalogBytes };
-}
-
-function deepFreeze<T>(value: T): T {
-  if (!value || typeof value !== "object" || Object.isFrozen(value)) {
-    return value;
-  }
-  Object.freeze(value);
-  if (Array.isArray(value)) {
-    for (let index = 0; index < value.length; index += 1) {
-      const nested = value[index];
-      if (nested && typeof nested === "object" && !Object.isFrozen(nested)) {
-        deepFreeze(nested);
-      }
-    }
-    return value;
-  }
-  const record = value as Record<string, unknown>;
-  for (const key in record) {
-    if (!Object.hasOwn(record, key)) continue;
-    const nested = record[key];
-    if (nested && typeof nested === "object" && !Object.isFrozen(nested)) {
-      deepFreeze(nested);
-    }
-  }
-  return value;
-}
+type AssignedListingEntry = { name: string; tool: AssignedTool; raw: Record<string, unknown>; bytes: number; digest: string; serialized?: string };
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -441,141 +370,239 @@ export function formatAssignedToolGatewayError(error: unknown): unknown {
 }
 
 async function buildAssignedCatalog(identity: string, listing: readonly AssignedListingEntry[]): Promise<AssignedCatalog> {
-  const tools = new Map<string, AssignedCatalogTool>();
-  const definitions: Readonly<ToolDefinition>[] = [];
-  const readDefinitions: Readonly<ToolDefinition>[] = [];
-  const unavailable: Array<{ tool: string; reason: string }> = [];
-  const unchecked: string[] = [];
-  const overlongStandard: string[] = [];
-  const overlongRead: string[] = [];
-  let listingSchemaBytes = 0;
-  let bytes = identity.length;
-  for (const entry of listing) {
-    const compilable = entry.bytes <= TOOL_INPUT_SCHEMA_MAX_BYTES
-      && (listingSchemaBytes += entry.bytes) <= ASSIGNED_SCHEMA_LISTING_BUDGET_BYTES;
-    let schema: Readonly<Record<string, unknown>>;
-    if (compilable) {
-      const admission = await admitAssignedToolSchema(entry.digest, entry.raw, entry.bytes);
-      if (!admission.ok) {
-        unavailable.push({ tool: entry.tool.name, reason: admission.reason });
-        continue;
+  return measureRunPhase("assigned_mcp.admit_schemas", async () => {
+    const tools = new Map<string, AssignedCatalogTool>();
+    const definitions: Readonly<ToolDefinition>[] = [];
+    const readDefinitions: Readonly<ToolDefinition>[] = [];
+    const unavailable: Array<{ tool: string; reason: string }> = [];
+    const unchecked: string[] = [];
+    const overlongStandard: string[] = [];
+    const overlongRead: string[] = [];
+    let listingSchemaBytes = 0;
+    let bytes = identity.length;
+    let sliceStart = performance.now();
+    for (const entry of listing) {
+      const compilable = entry.bytes <= TOOL_INPUT_SCHEMA_MAX_BYTES
+        && (listingSchemaBytes += entry.bytes) <= ASSIGNED_SCHEMA_LISTING_BUDGET_BYTES;
+      let schema: Readonly<Record<string, unknown>>;
+      if (compilable) {
+        const { admission, cacheHit } = admitAssignedToolSchemaSync(entry.digest, entry.raw, entry.bytes);
+        if (!cacheHit && performance.now() - sliceStart >= ASSIGNED_SCHEMA_YIELD_INTERVAL_MS) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          sliceStart = performance.now();
+        }
+        if (!admission.ok) {
+          unavailable.push({ tool: entry.tool.name, reason: admission.reason });
+          continue;
+        }
+        schema = admission.schema;
+      } else {
+        const { schema: frozenRaw, cacheHit } = freezeRawAssignedSchemaSync(entry.digest, entry.raw, entry.bytes, entry.serialized);
+        if (!cacheHit && performance.now() - sliceStart >= ASSIGNED_SCHEMA_YIELD_INTERVAL_MS) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          sliceStart = performance.now();
+        }
+        schema = frozenRaw;
+        unchecked.push(entry.tool.name);
       }
-      schema = admission.schema;
-    } else {
-      schema = freezeRawAssignedSchema(entry.digest, entry.raw, entry.bytes);
-      unchecked.push(entry.tool.name);
+      const frozenTool = Object.freeze(entry.tool);
+      const description = `${frozenTool.displayName}: ${frozenTool.description}`;
+      const definition = Object.freeze({
+        name: entry.name, description, inputSchema: schema,
+      });
+      bytes += entry.bytes + description.length;
+      if (Buffer.byteLength(description, "utf8") > RUNNER_TOOL_DESCRIPTION_MAX_BYTES) {
+        overlongStandard.push(frozenTool.name);
+        if (frozenTool.risk === "read") overlongRead.push(frozenTool.name);
+      }
+      definitions.push(definition);
+      if (frozenTool.risk === "read") readDefinitions.push(definition);
+      tools.set(entry.name, Object.freeze({ tool: frozenTool, schema: definition.inputSchema, definition }));
     }
-    const frozenTool = Object.freeze(entry.tool);
-    const description = `${frozenTool.displayName}: ${frozenTool.description}`;
-    const definition = Object.freeze({
-      name: entry.name, description, inputSchema: schema,
+    return Object.freeze({
+      identity, bytes, tools,
+      definitions: Object.freeze(definitions),
+      readDefinitions: Object.freeze(readDefinitions),
+      unavailable: deepFreeze(unavailable),
+      unchecked: Object.freeze(unchecked),
+      overlongStandard: Object.freeze(overlongStandard),
+      overlongRead: Object.freeze(overlongRead),
     });
-    bytes += entry.bytes + description.length;
-    if (Buffer.byteLength(description, "utf8") > RUNNER_TOOL_DESCRIPTION_MAX_BYTES) {
-      overlongStandard.push(frozenTool.name);
-      if (frozenTool.risk === "read") overlongRead.push(frozenTool.name);
-    }
-    definitions.push(definition);
-    if (frozenTool.risk === "read") readDefinitions.push(definition);
-    tools.set(entry.name, Object.freeze({ tool: frozenTool, schema: definition.inputSchema, definition }));
-  }
-  return Object.freeze({
-    identity, bytes, tools,
-    definitions: Object.freeze(definitions),
-    readDefinitions: Object.freeze(readDefinitions),
-    unavailable: deepFreeze(unavailable),
-    unchecked: Object.freeze(unchecked),
-    overlongStandard: Object.freeze(overlongStandard),
-    overlongRead: Object.freeze(overlongRead),
   });
 }
 
-function sharedAssignedCatalog(key: string, identity: string): AssignedCatalog | undefined {
-  const entry = sharedCatalogs.get(key);
-  const catalog = entry?.catalog.deref();
-  if (!entry || catalog?.identity !== identity) return undefined;
-  sharedCatalogs.delete(key);
-  sharedCatalogs.set(key, entry);
-  return catalog;
-}
-
-function shareAssignedCatalog(key: string, catalog: AssignedCatalog): void {
-  if (retainedCatalogs.has(key)) forgetRetainedCatalog(key);
-  if (catalog.bytes > ASSIGNED_CATALOG_CACHE_BYTES) return;
-  forgetSharedCatalog(key);
-  const reference = new WeakRef(catalog);
-  sharedCatalogs.set(key, { bytes: catalog.bytes, catalog: reference, holders: 0 });
-  sharedCatalogBytes += catalog.bytes;
-  collectedCatalogs.unregister(catalog);
-  collectedCatalogs.register(catalog, { key, catalog: reference }, catalog);
-  for (const oldest of sharedCatalogs.keys()) {
-    if (sharedCatalogs.size <= ASSIGNED_CATALOG_CACHE_ENTRIES && sharedCatalogBytes <= ASSIGNED_CATALOG_CACHE_BYTES) break;
-    forgetSharedCatalog(oldest);
-  }
-}
-
-function createSessionRelease(key: string, holder: SharedCatalogEntry) {
-  let released = false;
-  return {
-    release: (retain: AssignedCatalog) => {
-      if (released) return;
-      released = true;
-      holder.holders -= 1;
-      if (holder.holders === 0 && sharedCatalogs.get(key) === holder) {
-        forgetSharedCatalog(key);
-        retainAssignedCatalog(key, retain);
+async function loadAssignedCatalog(input: {
+  gateway: ToolGatewayService;
+  gatewayPublicId: string;
+  bearerToken: string;
+  companyId?: string;
+  agentId?: string;
+  issueId?: string;
+  expectedAssignmentDigest?: string;
+  refreshTools?: boolean;
+}) {
+  const startGeneration = input.companyId ? currentAssignedCatalogGeneration(input.companyId) : 0;
+  // Synchronous pre-check so misses invoke listToolsForNamedGateway without an extra microtask yield.
+  const candidate = lookupDigestCatalogCandidate({
+    companyId: input.companyId,
+    gatewayPublicId: input.gatewayPublicId,
+    issueId: input.issueId,
+    expectedAssignmentDigest: input.expectedAssignmentDigest,
+    refreshTools: input.refreshTools,
+    hasTokenValidator: typeof input.gateway.validateNamedGatewayToken === "function",
+    startGeneration,
+  });
+  let missReason = candidate.hit ? "catalog_evicted_after_validate" : candidate.missReason;
+  const digestEntriesAtLookup =
+    !candidate.hit && candidate.missReason === "no_digest_entry"
+      ? countDigestCatalogEntriesForCompany(input.companyId)
+      : undefined;
+  if (candidate.hit) {
+    const valid = await input.gateway.validateNamedGatewayToken({
+      gatewayPublicId: input.gatewayPublicId,
+      bearerToken: input.bearerToken,
+      expectedAssignmentDigest: candidate.expectedDigest,
+    });
+    if (!valid) {
+      evictDigestCatalogKey(candidate.digestKey);
+      missReason = "token_digest_mismatch";
+    } else {
+      const acquired = acquireDigestCatalogEntry({
+        digestKey: candidate.digestKey,
+        entry: candidate.entry,
+        companyId: input.companyId!,
+        agentId: input.agentId,
+        gatewayPublicId: input.gatewayPublicId,
+        startGeneration,
+      });
+      if (acquired) {
+        return { ...acquired, generation: startGeneration, cacheMeta: { cacheHit: true as const } };
       }
-    },
-    drop: () => {
-      if (released) return;
-      released = true;
-      holder.holders -= 1;
-      if (holder.holders === 0 && sharedCatalogs.get(key) === holder) forgetSharedCatalog(key);
+      missReason = currentAssignedCatalogGeneration(input.companyId!) !== startGeneration
+        ? "generation_fenced"
+        : "catalog_evicted_after_validate";
+    }
+  }
+  const listed = await measureRunPhase("assigned_mcp.list_tools", () => input.gateway.listToolsForNamedGateway({
+    gatewayPublicId: input.gatewayPublicId,
+    bearerToken: input.bearerToken,
+  }));
+  const { listing, reviewPublicationTools } = await measureRunPhase("assigned_mcp.prepare_listing", async () => {
+    const entries: AssignedListingEntry[] = [];
+    const listedNames = new Map<string, string>();
+    const reviewTools = new Set<string>();
+    let sliceStart = performance.now();
+    for (const descriptor of deduplicateToolDescriptors(listed)) {
+      const name = assignedToolName(descriptor.name);
+      const previous = listedNames.get(name);
+      if (previous !== undefined) {
+        throw new ToolGatewayHttpError(409,
+          `Assigned MCP tool name collision for ${JSON.stringify([previous, descriptor.name])}.`,
+          "assigned_mcp_tool_name_collision");
+      }
+      listedNames.set(name, descriptor.name);
+      if (descriptor.providerType === "paperclip_github_chat" && descriptor.upstreamToolName === "submit_review") {
+        reviewTools.add(descriptor.name);
+      }
+      const hasParametersSchema = descriptor.parametersSchema != null;
+      const raw = (hasParametersSchema ? descriptor.parametersSchema : DEFAULT_EMPTY_SCHEMA) as Record<string, unknown>;
+      let bytes: number;
+      let digest: string;
+      let serialized: string | undefined;
+      if (!hasParametersSchema) {
+        bytes = DEFAULT_EMPTY_SCHEMA_BYTES;
+        digest = DEFAULT_EMPTY_SCHEMA_DIGEST;
+        serialized = DEFAULT_EMPTY_SCHEMA_JSON;
+      } else {
+        serialized = JSON.stringify(raw);
+        bytes = Buffer.byteLength(serialized, "utf8");
+        digest = sha256(serialized);
+      }
+      entries.push({
+        name, raw, bytes, digest, serialized,
+        tool: { name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk, connectionId: descriptor.connectionId ?? null },
+      });
+      if (performance.now() - sliceStart >= ASSIGNED_SCHEMA_YIELD_INTERVAL_MS) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        sliceStart = performance.now();
+      }
+    }
+    return { listing: entries, reviewPublicationTools: reviewTools };
+  });
+  // The connection id is part of the identity so a shared catalog never
+  // carries another listing's connection hints.
+  const identity = JSON.stringify([input.companyId ?? null, listing.map(entry =>
+    [entry.name, entry.tool.name, entry.tool.displayName, entry.tool.description, entry.tool.risk, entry.digest, entry.tool.connectionId ?? null])]);
+  const resolved = await measureRunPhase("assigned_mcp.resolve_catalog", () =>
+    acquireOrBuildAssignedCatalog(
+      {
+        companyId: input.companyId,
+        agentId: input.agentId,
+        gatewayPublicId: input.gatewayPublicId,
+        startGeneration,
+      },
+      identity,
+      () => buildAssignedCatalog(identity, listing),
+    ),
+  );
+  const expectedDigest = input.expectedAssignmentDigest?.trim();
+  const issueId = input.issueId?.trim();
+  if (
+    input.companyId &&
+    issueId &&
+    expectedDigest &&
+    resolved.key &&
+    currentAssignedCatalogGeneration(input.companyId) === startGeneration
+  ) {
+    recordDigestCatalogIndex({
+      companyId: input.companyId,
+      agentId: input.agentId,
+      gatewayPublicId: input.gatewayPublicId,
+      issueId,
+      expectedAssignmentDigest: expectedDigest,
+      catalogKey: resolved.key,
+      identity: resolved.catalog.identity,
+      reviewPublicationTools,
+      generation: startGeneration,
+    });
+  }
+  const lastInvalidation = getAssignedCatalogLastInvalidation(input.companyId);
+  return {
+    ...resolved,
+    generation: startGeneration,
+    reviewPublicationTools,
+    cacheMeta: {
+      cacheHit: false as const,
+      missReason,
+      ...(lastInvalidation
+        ? {
+            lastInvalidatedBy: `${lastInvalidation.source}:${lastInvalidation.reason}`,
+            lastInvalidatedAgoMs: Math.max(0, Date.now() - lastInvalidation.atMs),
+          }
+        : {}),
+      ...(digestEntriesAtLookup !== undefined ? { digestEntriesForCompany: digestEntriesAtLookup } : {}),
     },
   };
 }
 
-async function resolveAssignedCatalog(companyId: string | undefined, listing: readonly AssignedListingEntry[]) {
-  const identity = JSON.stringify([companyId ?? null, listing.map(entry =>
-    [entry.name, entry.tool.name, entry.tool.displayName, entry.tool.description, entry.tool.risk, entry.digest])]);
-  if (!companyId) {
-    return {
-      catalog: await buildAssignedCatalog(identity, listing),
-      key: undefined as string | undefined,
-      release: (_retain: AssignedCatalog) => {},
-      drop: () => {},
-    };
-  }
-  const key = sha256(identity);
-  let catalog = sharedAssignedCatalog(key, identity);
-  if (!catalog) {
-    const retained = takeRetainedCatalog(key, identity);
-    if (retained) {
-      catalog = retained;
-      shareAssignedCatalog(key, catalog);
-    }
-  }
-  const pending = catalog ? undefined : pendingCatalogs.get(key);
-  if (pending) {
-    const joined = await pending;
-    catalog = joined.identity === identity ? joined : undefined;
-  }
-  if (!catalog) {
-    const building = buildAssignedCatalog(identity, listing);
-    pendingCatalogs.set(key, building);
-    try {
-      catalog = await building;
-    } finally {
-      if (pendingCatalogs.get(key) === building) pendingCatalogs.delete(key);
-    }
-  }
-  if (sharedAssignedCatalog(key, identity) !== catalog) shareAssignedCatalog(key, catalog);
-  const holder = sharedCatalogs.get(key);
-  if (!holder || holder.catalog.deref() !== catalog) {
-    return { catalog, key, release: (_retain: AssignedCatalog) => {}, drop: () => {} };
-  }
-  holder.holders += 1;
-  return { catalog, key, ...createSessionRelease(key, holder) };
+export interface AssignedMcpTools {
+  readonly cacheMeta?: {
+    readonly cacheHit: boolean;
+    readonly missReason?: string;
+    readonly lastInvalidatedBy?: string;
+    readonly lastInvalidatedAgoMs?: number;
+    readonly digestEntriesForCompany?: number;
+  };
+  definitions(fits?: (definitions: ToolDefinition[]) => boolean): ToolDefinition[];
+  has(name: string): boolean;
+  isReadOnlyTool?(call: { tool: string; arguments: unknown }): boolean;
+  execute(call: { tool: string; arguments: unknown }, currentWorkMode?: WorkMode): Promise<unknown>;
+  rebindForRun?(next: {
+    gatewayPublicId: string;
+    bearerToken: string;
+    expectedAssignmentDigest: string;
+  }): Promise<AssignedMcpTools | null>;
+  close(): void;
 }
 
 /** Server-owned MCP bindings projected into the runner's existing tool channel. */
@@ -584,49 +611,20 @@ export async function createAssignedMcpTools(input: {
   gatewayPublicId: string;
   bearerToken: string;
   companyId?: string;
+  agentId?: string;
+  issueId?: string;
+  expectedAssignmentDigest?: string;
+  refreshTools?: boolean;
   workMode?: WorkMode;
   /** Bound provider grammar complexity independently of protocol byte capacity. */
   delivery?: "on_demand";
 }) {
-  const listed = await input.gateway.listToolsForNamedGateway({
-    gatewayPublicId: input.gatewayPublicId,
-    bearerToken: input.bearerToken,
-  });
-  const listing: AssignedListingEntry[] = [];
-  const listedNames = new Map<string, string>();
-  const reviewPublicationTools = new Set<string>();
-  for (const descriptor of deduplicateToolDescriptors(listed)) {
-    const name = assignedToolName(descriptor.name);
-    const previous = listedNames.get(name);
-    if (previous !== undefined) {
-      throw new ToolGatewayHttpError(409,
-        `Assigned MCP tool name collision for ${JSON.stringify([previous, descriptor.name])}.`,
-        "assigned_mcp_tool_name_collision");
-    }
-    listedNames.set(name, descriptor.name);
-    if (descriptor.providerType === "paperclip_github_chat" && descriptor.upstreamToolName === "submit_review") {
-      reviewPublicationTools.add(descriptor.name);
-    }
-    const hasParametersSchema = descriptor.parametersSchema != null;
-    const raw = (hasParametersSchema ? descriptor.parametersSchema : DEFAULT_EMPTY_SCHEMA) as Record<string, unknown>;
-    let bytes: number;
-    let digest: string;
-    if (!hasParametersSchema) {
-      bytes = DEFAULT_EMPTY_SCHEMA_BYTES;
-      digest = DEFAULT_EMPTY_SCHEMA_DIGEST;
-    } else {
-      const serialized = JSON.stringify(raw);
-      bytes = Buffer.byteLength(serialized, "utf8");
-      digest = sha256(serialized);
-    }
-    listing.push({
-      name, raw, bytes, digest,
-      tool: { name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk },
-    });
-  }
-  const { catalog, key: catalogKey, release, drop } = await resolveAssignedCatalog(input.companyId, listing);
+  const { catalog, key: catalogKey, release, drop, generation: catalogGeneration, reviewPublicationTools, cacheMeta } = await loadAssignedCatalog(input);
   const { tools, unavailable, unchecked } = catalog;
-  if ((unavailable.length > 0 || unchecked.length > 0) && shouldLogCatalogWarning(input.gatewayPublicId, catalogKey ?? sha256(catalog.identity))) {
+  if (
+    (unavailable.length > 0 || unchecked.length > 0) &&
+    shouldLogCatalogWarning(input.gatewayPublicId, catalogKey ?? sha256(catalog.identity), input.companyId, input.agentId)
+  ) {
     if (unavailable.length > 0) {
       logger.warn({ gatewayPublicId: input.gatewayPublicId, unavailable },
         "assigned MCP tools whose input schema the Runner cannot validate are not offered");
@@ -658,157 +656,229 @@ export async function createAssignedMcpTools(input: {
     return matches[0]?.[0];
   }
 
-  // Intersect fresh grants with this session's pinned catalog. Revocations
-  // take effect immediately; newly assigned tools require a new session.
-  async function authorizedTools(currentWorkMode?: WorkMode, candidateToolNames?: readonly string[]) {
-    const current = new Map(deduplicateToolDescriptors(await input.gateway.listToolsForNamedGateway({
-      gatewayPublicId: input.gatewayPublicId, bearerToken: input.bearerToken, candidateToolNames,
-    })).map(tool => [tool.name, tool]));
-    return [...tools].filter(([, { tool }]) => {
-      const fresh = current.get(tool.name);
-      return fresh && permits(tool) && permits(tool, currentWorkMode) &&
-        permits(fresh) && permits(fresh, currentWorkMode);
-    });
-  }
+  function buildBoundAssignedTools(bound: { gatewayPublicId: string; bearerToken: string; ownsCatalog: boolean }): AssignedMcpTools {
+    // Intersect fresh grants with this session's pinned catalog. Revocations
+    // take effect immediately; newly assigned tools require a new session.
+    async function authorizedTools(currentWorkMode?: WorkMode, candidates?: readonly AssignedTool[]) {
+      // Pinned connection ids let the gateway read only the candidates' own
+      // connections. Omit them unless every candidate has one.
+      const candidateConnectionIds = candidates && candidates.length > 0 && candidates.every(tool => tool.connectionId)
+        ? [...new Set(candidates.map(tool => tool.connectionId!))]
+        : undefined;
+      const current = new Map(deduplicateToolDescriptors(await input.gateway.listToolsForNamedGateway({
+        gatewayPublicId: bound.gatewayPublicId, bearerToken: bound.bearerToken,
+        candidateToolNames: candidates?.map(tool => tool.name), candidateConnectionIds,
+      })).map(tool => [tool.name, tool]));
+      return [...tools].filter(([, { tool }]) => {
+        const fresh = current.get(tool.name);
+        return fresh && permits(tool) && permits(tool, currentWorkMode) &&
+          permits(fresh) && permits(fresh, currentWorkMode);
+      });
+    }
 
-  async function search(argumentsValue: unknown, currentWorkMode?: WorkMode) {
-    const args = object(argumentsValue);
-    const offset = args.offset ?? 0;
-    const limit = args.limit ?? 5;
-    const schemaOffset = args.schemaOffset ?? 0;
-    const hasSchemaTool = typeof args.schemaTool === "string" && args.schemaTool.trim().length > 0;
-    if (typeof args.query !== "string" || args.query.length > 200 ||
-      typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 ||
-      typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 20 ||
-      (args.schemaTool !== undefined && typeof args.schemaTool !== "string") ||
-      typeof schemaOffset !== "number" || !Number.isSafeInteger(schemaOffset) || schemaOffset < 0) {
-      throw new Error("assigned_mcp_tool_invalid_arguments");
-    }
-    if (schemaOffset > 0 && !hasSchemaTool) {
-      throw new Error("assigned_mcp_tool_invalid_arguments: A positive schemaOffset requires an exact inputSchemaRef in schemaTool. Omit schemaTool and schemaOffset to search assigned tools.");
-    }
-    const terms = args.query.toLowerCase().trim().split(/\s+/).filter(Boolean);
-    if (hasSchemaTool) {
-      const authorized = await authorizedTools(currentWorkMode);
-      const reference = resolveAssignedName(args.schemaTool as string, "schemaTool");
-      const selected = authorized.find(([name]) => name === reference);
-      if (!selected) {
-        throw new Error(`assigned_mcp_tool_unknown: schemaTool must match an authorized inputSchemaRef.${closestNames(args.schemaTool as string, authorized.map(([name]) => name))} Omit schemaTool to search assigned tools, then use an exact inputSchemaRef from the results.`);
+    async function search(argumentsValue: unknown, currentWorkMode?: WorkMode) {
+      const args = object(argumentsValue);
+      const offset = args.offset ?? 0;
+      const limit = args.limit ?? 5;
+      const schemaOffset = args.schemaOffset ?? 0;
+      const hasSchemaTool = typeof args.schemaTool === "string" && args.schemaTool.trim().length > 0;
+      if (typeof args.query !== "string" || args.query.length > 200 ||
+        typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 ||
+        typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 20 ||
+        (args.schemaTool !== undefined && typeof args.schemaTool !== "string") ||
+        typeof schemaOffset !== "number" || !Number.isSafeInteger(schemaOffset) || schemaOffset < 0) {
+        throw new Error("assigned_mcp_tool_invalid_arguments");
       }
-      const schema = JSON.stringify(selected[1].schema);
-      const end = schemaOffset + schemaChunkCharacters;
-      return {
-        name: selected[0], schemaJson: schema.slice(schemaOffset, end),
-        nextSchemaOffset: end < schema.length ? end : null,
-      };
-    }
-    // Keep offsets anchored to the pinned catalog while fresh grants only
-    // decide which entries are returned from that stable sequence.
-    const matches = [...tools].filter(([, { tool }]) => permits(tool)).filter(([name, { tool }]) =>
-      terms.every(term => `${name} ${tool.displayName} ${tool.description}`.toLowerCase().includes(term)))
-      .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-    const candidates = matches.slice(offset).map(([, { tool }]) => tool.name);
-    const authorized = await authorizedTools(currentWorkMode, candidates);
-    const authorizedNames = new Set(authorized.map(([name]) => name));
-    const page: ToolDefinition[] = [];
-    let nextOffset = offset;
-    while (nextOffset < matches.length && page.length < limit) {
-      const [name, entry] = matches[nextOffset]!;
-      if (!authorizedNames.has(name)) {
-        nextOffset += 1;
-        continue;
+      if (schemaOffset > 0 && !hasSchemaTool) {
+        throw new Error("assigned_mcp_tool_invalid_arguments: A positive schemaOffset requires an exact inputSchemaRef in schemaTool. Omit schemaTool and schemaOffset to search assigned tools.");
       }
-      let next: ToolDefinition = structuredClone(entry.definition);
-      if (Buffer.byteLength(JSON.stringify([next]), "utf8") > searchPageBytes) {
-        // One large schema must not block browsing the tools after it. Expose
-        // a reference whose schema can be fetched in bounded, reauthorized
-        // chunks, without weakening the gateway's argument validation.
-        next = { name, description: String(next.description).slice(0, 2000), inputSchemaRef: name };
-      }
-      if (Buffer.byteLength(JSON.stringify([...page, next]), "utf8") > searchPageBytes) {
-        break;
-      }
-      page.push(next);
-      nextOffset += 1;
-    }
-    return { tools: page, nextOffset: nextOffset < matches.length ? nextOffset : null };
-  }
-
-  const assigned = {
-    definitions(fits?: (definitions: ToolDefinition[]) => boolean): ToolDefinition[] {
-      const direct = [...((input.workMode ?? "standard") === "standard" ? catalog.definitions : catalog.readDefinitions)] as ToolDefinition[];
-      if (input.delivery !== "on_demand" && unchecked.length === 0 && overlong.length === 0 && (!fits || fits(direct))) return direct;
-      const compact = structuredClone(ON_DEMAND_TOOLS);
-      if (fits && !fits(compact)) throw new Error("assigned_mcp_tool_catalog_capacity_exceeded");
-      return compact;
-    },
-    has(name: string): boolean {
-      return tools.has(name) || name === SEARCH_TOOL || name === CALL_TOOL;
-    },
-    async execute(call: { tool: string; arguments: unknown }, currentWorkMode?: WorkMode): Promise<unknown> {
-      if (call.tool === SEARCH_TOOL) return search(call.arguments, currentWorkMode);
-      let name = call.tool;
-      let parameters = call.arguments;
-      if (name === CALL_TOOL) {
-        const args = object(parameters);
-        if (typeof args.name !== "string") throw new Error("assigned_mcp_tool_invalid_arguments");
-        parameters = object(args.arguments);
-        const resolved = resolveAssignedName(args.name, "name");
-        if (!resolved) {
-          const authorized = await authorizedTools(currentWorkMode).then(entries => entries.map(([candidate]) => candidate), () => []);
-          throw new Error(`assigned_mcp_tool_unknown: name must be an exact name returned by paperclip_search_assigned_tools.${closestNames(args.name, authorized)} Search assigned tools again and use the returned name.`);
+      const terms = args.query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+      if (hasSchemaTool) {
+        const authorized = await authorizedTools(currentWorkMode);
+        const reference = resolveAssignedName(args.schemaTool as string, "schemaTool");
+        const selected = authorized.find(([name]) => name === reference);
+        if (!selected) {
+          throw new Error(`assigned_mcp_tool_unknown: schemaTool must match an authorized inputSchemaRef.${closestNames(args.schemaTool as string, authorized.map(([name]) => name))} Omit schemaTool to search assigned tools, then use an exact inputSchemaRef from the results.`);
         }
-        name = resolved;
+        const schema = JSON.stringify(selected[1].schema);
+        const end = schemaOffset + schemaChunkCharacters;
+        return {
+          name: selected[0], schemaJson: schema.slice(schemaOffset, end),
+          nextSchemaOffset: end < schema.length ? end : null,
+        };
       }
-      const descriptor = tools.get(name)?.tool;
-      if (!descriptor) throw new Error("assigned_mcp_tool_unknown");
-      if (!permits(descriptor) || !permits(descriptor, currentWorkMode)) throw new Error("paperclip_runner_tool_mode_denied");
-      // Reauthorize through the existing gateway on every call. Discovery is
-      // not a grant: revocation, policy, approval, and audit remain server-owned.
-      let result: Awaited<ReturnType<ToolGatewayService["executeTool"]>>;
-      try {
-        result = await input.gateway.executeTool({
-          gatewayPublicId: input.gatewayPublicId,
-          sessionToken: input.bearerToken,
-          tool: descriptor.name,
-          parameters,
-        });
-      } catch (error) {
-        if (error instanceof ToolGatewayHttpError && error.reasonCode === "tool_error") {
-          throw toolReportedError({
-            toolCode: typeof error.details.toolCode === "string" ? error.details.toolCode : undefined,
-            retryable: error.details.retryable === true,
-            paperclipRefusal: typeof error.details.paperclipRefusal === "string" ? error.details.paperclipRefusal : undefined,
+      // Keep offsets anchored to the pinned catalog while fresh grants only
+      // decide which entries are returned from that stable sequence.
+      const matches = [...tools].filter(([, { tool }]) => permits(tool)).filter(([name, { tool }]) =>
+        terms.every(term => `${name} ${tool.displayName} ${tool.description}`.toLowerCase().includes(term)))
+        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+      const page: ToolDefinition[] = [];
+      let nextOffset = offset;
+      // Authorize a bounded first window rather than every match after the
+      // offset: a broad query over a large catalog would otherwise reauthorize
+      // hundreds of tools to return one page. If revocations leave the page
+      // short, authorize the whole remainder at once, so a search makes at most
+      // two gateway listings. At least one listing runs, so a revoked token
+      // still fails the search.
+      const firstWindowSize = Math.max(SEARCH_AUTHORIZATION_WINDOW, limit * 2);
+      let pageClosed = false;
+      let firstWindow = true;
+      do {
+        const window = matches.slice(nextOffset, firstWindow ? nextOffset + firstWindowSize : matches.length);
+        firstWindow = false;
+        const authorized = await authorizedTools(currentWorkMode, window.map(([, { tool }]) => tool));
+        const authorizedNames = new Set(authorized.map(([name]) => name));
+        for (const [name, entry] of window) {
+          if (page.length >= limit) {
+            pageClosed = true;
+            break;
+          }
+          if (!authorizedNames.has(name)) {
+            nextOffset += 1;
+            continue;
+          }
+          let next: ToolDefinition = structuredClone(entry.definition);
+          if (Buffer.byteLength(JSON.stringify([next]), "utf8") > searchPageBytes) {
+            // One large schema must not block browsing the tools after it. Expose
+            // a reference whose schema can be fetched in bounded, reauthorized
+            // chunks, without weakening the gateway's argument validation.
+            next = { name, description: String(next.description).slice(0, 2000), inputSchemaRef: name };
+          }
+          if (Buffer.byteLength(JSON.stringify([...page, next]), "utf8") > searchPageBytes) {
+            pageClosed = true;
+            break;
+          }
+          page.push(next);
+          nextOffset += 1;
+        }
+      } while (!pageClosed && page.length < limit && nextOffset < matches.length);
+      return { tools: page, nextOffset: nextOffset < matches.length ? nextOffset : null };
+    }
+
+    const boundAssigned: AssignedMcpTools = {
+      cacheMeta: bound.ownsCatalog ? cacheMeta : { cacheHit: true },
+      definitions(fits?: (definitions: ToolDefinition[]) => boolean): ToolDefinition[] {
+        const direct = [...((input.workMode ?? "standard") === "standard" ? catalog.definitions : catalog.readDefinitions)] as ToolDefinition[];
+        if (input.delivery !== "on_demand" && unchecked.length === 0 && overlong.length === 0 && (!fits || fits(direct))) return direct;
+        const compact = structuredClone(ON_DEMAND_TOOLS);
+        if (fits && !fits(compact)) throw new Error("assigned_mcp_tool_catalog_capacity_exceeded");
+        return compact;
+      },
+      has(name: string): boolean {
+        return tools.has(name) || name === SEARCH_TOOL || name === CALL_TOOL;
+      },
+      isReadOnlyTool(call: { tool: string; arguments: unknown }): boolean {
+        if (call.tool === SEARCH_TOOL) return true;
+        if (call.tool === CALL_TOOL) {
+          if (!call.arguments || typeof call.arguments !== "object" || Array.isArray(call.arguments)) {
+            return false;
+          }
+          const rawName = (call.arguments as Record<string, unknown>).name;
+          if (typeof rawName !== "string" || !rawName.trim()) return false;
+          const resolved = resolveAssignedName(rawName, "name");
+          if (!resolved) return false;
+          return tools.get(resolved)?.tool.risk === "read";
+        }
+        return tools.get(call.tool)?.tool.risk === "read";
+      },
+      async execute(call: { tool: string; arguments: unknown }, currentWorkMode?: WorkMode): Promise<unknown> {
+        if (call.tool === SEARCH_TOOL) return search(call.arguments, currentWorkMode);
+        let name = call.tool;
+        let parameters = call.arguments;
+        if (name === CALL_TOOL) {
+          const args = object(parameters);
+          if (typeof args.name !== "string") throw new Error("assigned_mcp_tool_invalid_arguments");
+          parameters = object(args.arguments);
+          const resolved = resolveAssignedName(args.name, "name");
+          if (!resolved) {
+            const authorized = await authorizedTools(currentWorkMode).then(entries => entries.map(([candidate]) => candidate), () => []);
+            throw new Error(`assigned_mcp_tool_unknown: name must be an exact name returned by paperclip_search_assigned_tools.${closestNames(args.name, authorized)} Search assigned tools again and use the returned name.`);
+          }
+          name = resolved;
+        }
+        const descriptor = tools.get(name)?.tool;
+        if (!descriptor) throw new Error("assigned_mcp_tool_unknown");
+        if (!permits(descriptor) || !permits(descriptor, currentWorkMode)) throw new Error("paperclip_runner_tool_mode_denied");
+        // Reauthorize through the existing gateway on every call. Discovery is
+        // not a grant: revocation, policy, approval, and audit remain server-owned.
+        let result: Awaited<ReturnType<ToolGatewayService["executeTool"]>>;
+        try {
+          result = await input.gateway.executeTool({
+            gatewayPublicId: bound.gatewayPublicId,
+            sessionToken: bound.bearerToken,
+            tool: descriptor.name,
+            parameters,
           });
+        } catch (error) {
+          if (error instanceof ToolGatewayHttpError && error.reasonCode === "tool_error") {
+            throw toolReportedError({
+              toolCode: typeof error.details.toolCode === "string" ? error.details.toolCode : undefined,
+              retryable: error.details.retryable === true,
+              paperclipRefusal: typeof error.details.paperclipRefusal === "string" ? error.details.paperclipRefusal : undefined,
+            });
+          }
+          throw error;
         }
-        throw error;
-      }
-      if (result.status !== "completed" && result.status !== "replayed") {
-        throw new Error("assigned_mcp_tool_execution_incomplete");
-      }
-      // The gateway normally throws provider errors. Keep a malformed or older
-      // provider response from being reported as successful through PRP.
-      if (result.result && typeof result.result === "object" && "isError" in result.result && result.result.isError === true) {
-        throw toolReportedError(toolResultErrorDetails(result.result as Record<string, unknown>));
-      }
-      if (input.delivery === "on_demand" && result.result && typeof result.result === "object" && !Array.isArray(result.result)) {
-        const response = result.result as Record<string, unknown>;
-        const data = response.data as { status?: unknown; receipt?: unknown } | undefined;
-        if (reviewPublicationTools.has(descriptor.name) && data?.status === "processed" && data.receipt) {
-          return { ...response, paperclipRetainToolReceipt: true };
+        if (result.status !== "completed" && result.status !== "replayed") {
+          throw new Error("assigned_mcp_tool_execution_incomplete");
         }
-        if (Object.hasOwn(response, "paperclipRetainToolReceipt")) {
-          const { paperclipRetainToolReceipt: _reserved, ...unmarked } = response;
-          return unmarked;
+        // The gateway normally throws provider errors. Keep a malformed or older
+        // provider response from being reported as successful through PRP.
+        if (result.result && typeof result.result === "object" && "isError" in result.result && result.result.isError === true) {
+          throw toolReportedError(toolResultErrorDetails(result.result as Record<string, unknown>));
         }
-      }
-      return result.result;
-    },
-    close(): void {
-      collectedSessions.unregister(assigned);
-      release(catalog);
-    },
-  };
+        if (input.delivery === "on_demand" && result.result && typeof result.result === "object" && !Array.isArray(result.result)) {
+          const response = result.result as Record<string, unknown>;
+          const data = response.data as { status?: unknown; receipt?: unknown } | undefined;
+          if (reviewPublicationTools.has(descriptor.name) && data?.status === "processed" && data.receipt) {
+            return { ...response, paperclipRetainToolReceipt: true };
+          }
+          if (Object.hasOwn(response, "paperclipRetainToolReceipt")) {
+            const { paperclipRetainToolReceipt: _reserved, ...unmarked } = response;
+            return unmarked;
+          }
+        }
+        return result.result;
+      },
+      async rebindForRun(next: {
+        gatewayPublicId: string;
+        bearerToken: string;
+        expectedAssignmentDigest: string;
+      }): Promise<AssignedMcpTools | null> {
+        if (typeof input.gateway.validateNamedGatewayToken !== "function") return null;
+        if (!next.expectedAssignmentDigest?.trim()) return null;
+        if (input.companyId && currentAssignedCatalogGeneration(input.companyId) !== catalogGeneration) {
+          return null;
+        }
+        const valid = await input.gateway.validateNamedGatewayToken({
+          gatewayPublicId: next.gatewayPublicId,
+          bearerToken: next.bearerToken,
+          expectedAssignmentDigest: next.expectedAssignmentDigest,
+        });
+        if (!valid) return null;
+        if (input.companyId && currentAssignedCatalogGeneration(input.companyId) !== catalogGeneration) {
+          return null;
+        }
+        return buildBoundAssignedTools({
+          gatewayPublicId: next.gatewayPublicId,
+          bearerToken: next.bearerToken,
+          ownsCatalog: false,
+        });
+      },
+      close(): void {
+        if (!bound.ownsCatalog) return;
+        collectedSessions.unregister(boundAssigned);
+        release(catalog);
+      },
+    };
+    return boundAssigned;
+  }
+
+  const assigned = buildBoundAssignedTools({
+    gatewayPublicId: input.gatewayPublicId,
+    bearerToken: input.bearerToken,
+    ownsCatalog: true,
+  });
   collectedSessions.register(assigned, drop, assigned);
   return assigned;
 }

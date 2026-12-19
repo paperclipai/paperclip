@@ -389,6 +389,7 @@ type SettledProcessRelease = "released" | "pending" | "skipped";
 export type SettledProcessReleaseResult = { outcome: SettledProcessRelease; remoteStop: boolean };
 
 const providerEventTypes = () => sql.join(NATIVE_SESSION_PROVIDER_EVENT_TYPES.map(type => sql`${type}`), sql`, `);
+const settledRunStatusesSql = sql.join(SETTLED_RUN_STATUSES.map(status => sql.raw(`'${status.replaceAll("'", "''")}'`)), sql`, `);
 
 function settledNativeProcessReleaseCondition() {
   const processSpace = currentProcessSpaceHash();
@@ -396,7 +397,7 @@ function settledNativeProcessReleaseCondition() {
   const remoteLease = sql`exists (select 1 from environment_leases settled_lease where settled_lease.company_id = ${heartbeatRuns.companyId}
     and settled_lease.heartbeat_run_id = ${heartbeatRuns.id} and settled_lease.provider is distinct from 'local')`;
   const unrecordedSpace = or(isNull(heartbeatRuns.processHostHash), eq(heartbeatRuns.processHostHash, UNKNOWN_PROCESS_SPACE));
-  return and(eq(heartbeatRuns.runtimeMode, "native"), inArray(heartbeatRuns.status, SETTLED_RUN_STATUSES),
+  return and(sql`${heartbeatRuns.runtimeMode} = 'native'`, sql`${heartbeatRuns.status} in (${settledRunStatusesSql})`,
     isNotNull(heartbeatRuns.finishedAt),
     or(isNotNull(heartbeatRuns.processPid), isNotNull(heartbeatRuns.processGroupId), isNotNull(heartbeatRuns.processStartedAt)),
     or(ownSpace, eq(heartbeatRuns.processHostHash, "remote"), isNull(heartbeatRuns.processHostHash),

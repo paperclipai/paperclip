@@ -7,6 +7,8 @@ import { eq, sql } from "drizzle-orm";
 import {
   createDb,
   companies,
+  companyMemberships,
+  authUsers,
   agents,
   activityLog,
   costEvents,
@@ -15,14 +17,15 @@ import {
   issues,
   projects,
 } from "@paperclipai/db";
-import { costService } from "../services/costs.ts";
+import { costService, createCostEventInTransaction } from "../services/costs.ts";
 import { financeService } from "../services/finance.ts";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
-import { captureClientQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
+import { captureClientQueries, explainGenericPlan, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
+import { seedByProjectCompanyFixture } from "./helpers/costs-by-project-fixture.js";
 
 function makeDb(overrides: Record<string, unknown> = {}) {
   const selectChain = {
@@ -407,6 +410,36 @@ describe("cost routes", () => {
     // Policy mutation owns the atomic entity update and activity log.
     expect(mockLogActivity).not.toHaveBeenCalled();
   });
+
+  it("forwards optional scopeType and scopeId filters on budgets/overview and rejects malformed scope filters", async () => {
+    const app = createApp();
+    const agentScopeId = randomUUID();
+
+    const unscoped = await request(app).get("/api/companies/company-1/budgets/overview");
+    expect(unscoped.status).toBe(200);
+    expect(mockBudgetService.overview).toHaveBeenLastCalledWith("company-1", undefined);
+
+    const scoped = await request(app)
+      .get("/api/companies/company-1/budgets/overview")
+      .query({ scopeType: "agent", scopeId: agentScopeId });
+    expect(scoped.status).toBe(200);
+    expect(mockBudgetService.overview).toHaveBeenLastCalledWith("company-1", {
+      scopeType: "agent",
+      scopeId: agentScopeId,
+    });
+
+    for (const invalid of [
+      { scopeType: "agent" },
+      { scopeId: agentScopeId },
+      { scopeType: "invalid", scopeId: agentScopeId },
+      { scopeType: "agent", scopeId: "not-a-uuid" },
+    ]) {
+      const bad = await request(app)
+        .get("/api/companies/company-1/budgets/overview")
+        .query(invalid);
+      expect(bad.status).toBe(400);
+    }
+  });
 });
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -433,6 +466,8 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     await db.delete(issues);
     await db.delete(projects);
     await db.delete(agents);
+    await db.delete(companyMemberships);
+    await db.delete(authUsers);
     await db.delete(companies);
   });
 
@@ -779,8 +814,10 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       );
       expect(summary.pendingRunCount).toBe(1);
       expect(queries).toHaveLength(1);
+      expect(queries[0]!.query.toLowerCase()).not.toContain("cross join lateral");
       const planNodes = await explainGenericPlan(planDb, queries[0]!);
       expect(planNodes.some((node) => node.index === "heartbeat_runs_cost_data_quality_idx")).toBe(true);
+      expect(planNodes.some((node) => node.index === "companies_pkey")).toBe(true);
       expect(planNodes.some((node) => node.type === "Seq Scan" && node.relation === "heartbeat_runs")).toBe(false);
     } finally {
       await planDb.$client.end();
@@ -1240,14 +1277,6 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
     try {
       const allTime = { allTime: true as const };
-
-      const flattenRawPlan = (node: Record<string, unknown>, out: Record<string, unknown>[] = []) => {
-        out.push(node);
-        if (Array.isArray(node.Plans)) {
-          for (const child of node.Plans) flattenRawPlan(child as Record<string, unknown>, out);
-        }
-        return out;
-      };
 
       const byAgentCapture = await captureClientQueries(planDb, () => costService(planDb).byAgent(companyId, allTime));
       expect(byAgentCapture.result).toHaveLength(20);
@@ -1792,5 +1821,1079 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     expect(summary.estimatedDebitCents).toBe(2_000_000_000);
     expect(byKindRow?.debitCents).toBe(4_000_000_000);
     expect(byKindRow?.netCents).toBe(4_000_000_000);
+  });
+
+  it("computes multi-row finance byBiller and byKind breakdowns with exact decimals, tie-break ordering, provider_cost_report exclusion, and tx write invalidation", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Finance Breakdown Co",
+      issuePrefix: `F${companyId.replace(/-/g, "").slice(0, 5).toUpperCase()}`,
+      budgetMonthlyCents: 1000,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Finance Agent",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+
+    const occurredAt = new Date("2026-04-10T12:00:00.000Z");
+    await db.insert(financeEvents).values([
+      // openai USD: debit 500.25 (invoice) + debit 100.5 (overage, estimated) - credit 50.25 (refund) => net 550.5, 3 events, 3 kinds
+      { companyId, biller: "openai", eventKind: "invoice", amountCents: 500.25, currency: "USD", direction: "debit", estimated: false, occurredAt },
+      { companyId, biller: "openai", eventKind: "overage", amountCents: 100.5, currency: "USD", direction: "debit", estimated: true, occurredAt },
+      { companyId, biller: "openai", eventKind: "refund", amountCents: 50.25, currency: "USD", direction: "credit", estimated: false, occurredAt },
+      // anthropic USD & aws USD tie at net 200 to prove ASC tie-breaking on biller ('anthropic' before 'aws')
+      { companyId, biller: "aws", eventKind: "compute", amountCents: 200, currency: "USD", direction: "debit", estimated: false, occurredAt },
+      { companyId, biller: "anthropic", eventKind: "invoice", amountCents: 200, currency: "USD", direction: "debit", estimated: true, occurredAt },
+      // anthropic EUR: separate currency bucket (net 300)
+      { companyId, biller: "anthropic", eventKind: "compute", amountCents: 300, currency: "EUR", direction: "debit", estimated: false, occurredAt },
+      // provider_cost_report must be excluded from both byBiller and byKind
+      {
+        companyId,
+        biller: "openai",
+        eventKind: "invoice",
+        amountCents: 9999,
+        currency: "USD",
+        direction: "debit",
+        estimated: false,
+        metadataJson: { source: "provider_cost_report" },
+        occurredAt,
+      },
+    ]);
+
+    const range = {
+      from: new Date("2026-04-01T00:00:00.000Z"),
+      to: new Date("2026-04-15T23:59:59.999Z"),
+    };
+
+    const [byBiller, byKind] = await Promise.all([
+      finance.byBiller(companyId, range),
+      finance.byKind(companyId, range),
+    ]);
+
+    expect(byBiller).toEqual([
+      {
+        currency: "USD",
+        biller: "openai",
+        debitCents: 600.75,
+        debitCentsExact: "600.7500000",
+        creditCents: 50.25,
+        creditCentsExact: "50.2500000",
+        estimatedDebitCents: 100.5,
+        estimatedDebitCentsExact: "100.5000000",
+        eventCount: 3,
+        kindCount: 3,
+        netCents: 550.5,
+        netCentsExact: "550.5000000",
+      },
+      {
+        currency: "EUR",
+        biller: "anthropic",
+        debitCents: 300,
+        debitCentsExact: "300.0000000",
+        creditCents: 0,
+        creditCentsExact: "0",
+        estimatedDebitCents: 0,
+        estimatedDebitCentsExact: "0",
+        eventCount: 1,
+        kindCount: 1,
+        netCents: 300,
+        netCentsExact: "300.0000000",
+      },
+      {
+        currency: "USD",
+        biller: "anthropic",
+        debitCents: 200,
+        debitCentsExact: "200.0000000",
+        creditCents: 0,
+        creditCentsExact: "0",
+        estimatedDebitCents: 200,
+        estimatedDebitCentsExact: "200.0000000",
+        eventCount: 1,
+        kindCount: 1,
+        netCents: 200,
+        netCentsExact: "200.0000000",
+      },
+      {
+        currency: "USD",
+        biller: "aws",
+        debitCents: 200,
+        debitCentsExact: "200.0000000",
+        creditCents: 0,
+        creditCentsExact: "0",
+        estimatedDebitCents: 0,
+        estimatedDebitCentsExact: "0",
+        eventCount: 1,
+        kindCount: 1,
+        netCents: 200,
+        netCentsExact: "200.0000000",
+      },
+    ]);
+
+    expect(byKind).toEqual([
+      {
+        currency: "USD",
+        eventKind: "invoice",
+        debitCents: 700.25,
+        debitCentsExact: "700.2500000",
+        creditCents: 0,
+        creditCentsExact: "0",
+        estimatedDebitCents: 200,
+        estimatedDebitCentsExact: "200.0000000",
+        eventCount: 2,
+        billerCount: 2,
+        netCents: 700.25,
+        netCentsExact: "700.2500000",
+      },
+      {
+        currency: "EUR",
+        eventKind: "compute",
+        debitCents: 300,
+        debitCentsExact: "300.0000000",
+        creditCents: 0,
+        creditCentsExact: "0",
+        estimatedDebitCents: 0,
+        estimatedDebitCentsExact: "0",
+        eventCount: 1,
+        billerCount: 1,
+        netCents: 300,
+        netCentsExact: "300.0000000",
+      },
+      {
+        currency: "USD",
+        eventKind: "compute",
+        debitCents: 200,
+        debitCentsExact: "200.0000000",
+        creditCents: 0,
+        creditCentsExact: "0",
+        estimatedDebitCents: 0,
+        estimatedDebitCentsExact: "0",
+        eventCount: 1,
+        billerCount: 1,
+        netCents: 200,
+        netCentsExact: "200.0000000",
+      },
+      {
+        currency: "USD",
+        eventKind: "overage",
+        debitCents: 100.5,
+        debitCentsExact: "100.5000000",
+        creditCents: 0,
+        creditCentsExact: "0",
+        estimatedDebitCents: 100.5,
+        estimatedDebitCentsExact: "100.5000000",
+        eventCount: 1,
+        billerCount: 1,
+        netCents: 100.5,
+        netCentsExact: "100.5000000",
+      },
+      {
+        currency: "USD",
+        eventKind: "refund",
+        debitCents: 0,
+        debitCentsExact: "0",
+        creditCents: 50.25,
+        creditCentsExact: "50.2500000",
+        estimatedDebitCents: 0,
+        estimatedDebitCentsExact: "0",
+        eventCount: 1,
+        billerCount: 1,
+        netCents: -50.25,
+        netCentsExact: "-50.2500000",
+      },
+    ]);
+
+    // A summary read started after createCostEventInTransaction executes inside tx—but before tx commits—
+    // must never cause a post-commit summary read to observe pre-commit totals.
+    let notifyInserted!: () => void;
+    const insertedInTx = new Promise<void>((resolve) => {
+      notifyInserted = resolve;
+    });
+    let releaseCommit!: () => void;
+    const allowCommit = new Promise<void>((resolve) => {
+      releaseCommit = resolve;
+    });
+
+    const txPromise = db.transaction(async (tx) => {
+      await createCostEventInTransaction(tx as unknown as typeof db, companyId, {
+        agentId,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "reported",
+        model: "gpt-5",
+        inputTokens: 10,
+        cachedInputTokens: 0,
+        outputTokens: 5,
+        costCents: 42,
+        occurredAt,
+      });
+      notifyInserted();
+      await allowCommit;
+    });
+
+    await insertedInTx;
+    const beforeCommitResult = await costs.summary(companyId, range);
+    releaseCommit();
+    await txPromise;
+
+    const afterCommit = await costs.summary(companyId, range);
+    expect(beforeCommitResult.spendCents).toBe(0);
+    expect(afterCommit.spendCents).toBe(42);
+    expect(afterCommit.eventCount).toBe(1);
+  });
+
+  it("skips historical activity_log scans in byProject when window receipts are modern and resolves legacy fallback via run_id + issues_pkey", async () => {
+    const { companyId, agentId, projectA, projectB, issueA, issueB } = await seedByProjectCompanyFixture(db, {
+      label: "ByProject Plan",
+    });
+    const legacySingleProjectRunId = randomUUID();
+    const legacyMultiProjectRunId = randomUUID();
+    const modernNullProjectRunId = randomUUID();
+    const modernDirectProjectRunId = randomUUID();
+    await db.execute(sql`
+      insert into issues (company_id, project_id, title, issue_number, identifier)
+      select
+        ${companyId}::uuid,
+        ${projectA}::uuid,
+        'Filler issue ' || g::text,
+        g + 10,
+        'BPP-' || (g + 10)::text
+      from generate_series(1, 500) g
+    `);
+    await db.insert(heartbeatRuns).values([
+      { id: legacySingleProjectRunId, companyId, agentId, status: "succeeded" },
+      { id: legacyMultiProjectRunId, companyId, agentId, status: "succeeded" },
+      { id: modernNullProjectRunId, companyId, agentId, status: "succeeded" },
+      { id: modernDirectProjectRunId, companyId, agentId, status: "succeeded" },
+    ]);
+
+    // 4,000 historical issue activity rows (including non-UUID entity_ids) to penalize full activity_log scans
+    await db.execute(sql`
+      insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, run_id, created_at)
+      select
+        ${companyId}::uuid,
+        'agent',
+        ${agentId},
+        'issue.updated',
+        'issue',
+        case when g % 20 = 0 then 'non-uuid-legacy-ref-' || g::text else ${issueA}::text end,
+        case when g <= 3 then ${modernNullProjectRunId}::uuid else null end,
+        '2026-01-01T00:00:00.000Z'::timestamptz + (g || ' seconds')::interval
+      from generate_series(1, 4000) g
+    `);
+    await db.insert(activityLog).values([
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        action: "issue.checked_out",
+        entityType: "issue",
+        entityId: issueA,
+        runId: legacySingleProjectRunId,
+      },
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: "non-uuid-entity-id",
+        runId: legacySingleProjectRunId,
+      },
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        action: "issue.checked_out",
+        entityType: "issue",
+        entityId: issueA,
+        runId: legacyMultiProjectRunId,
+      },
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        action: "issue.checked_out",
+        entityType: "issue",
+        entityId: issueB,
+        runId: legacyMultiProjectRunId,
+      },
+    ]);
+
+    // Modern June window: 600 events, all with receipt_hash IS NOT NULL (0 legacy fallback needed)
+    await db.execute(sql`
+      insert into cost_events (
+        company_id, agent_id, project_id, heartbeat_run_id, receipt_hash,
+        provider, biller, billing_type, cost_status, model,
+        input_tokens, cached_input_tokens, output_tokens, cost_cents, occurred_at
+      )
+      select
+        ${companyId}::uuid,
+        ${agentId}::uuid,
+        case when g % 3 = 0 then null else ${projectA}::uuid end,
+        case when g % 3 = 0 then ${modernNullProjectRunId}::uuid else ${modernDirectProjectRunId}::uuid end,
+        'modern-hash-' || g::text,
+        'openai',
+        'openai',
+        'metered_api',
+        case when g % 5 = 0 then 'estimated' else 'reported' end,
+        'gpt-5',
+        100,
+        10,
+        20,
+        10,
+        '2026-06-10T00:00:00.000Z'::timestamptz + (g || ' minutes')::interval
+      from generate_series(1, 600) g
+    `);
+
+    // Legacy May window: events without receipt_hash & project_id requiring run_project_links fallback
+    await db.insert(costEvents).values([
+      {
+        companyId,
+        agentId,
+        projectId: null,
+        heartbeatRunId: legacySingleProjectRunId,
+        receiptHash: null,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "reported",
+        model: "gpt-5",
+        inputTokens: 100,
+        cachedInputTokens: 20,
+        outputTokens: 30,
+        costCents: 250,
+        occurredAt: new Date("2026-05-10T12:00:00.000Z"),
+      },
+      {
+        companyId,
+        agentId,
+        projectId: null,
+        heartbeatRunId: legacyMultiProjectRunId,
+        receiptHash: null,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "unpriced",
+        model: "gpt-5",
+        inputTokens: 50,
+        cachedInputTokens: 0,
+        outputTokens: 10,
+        costCents: 0,
+        occurredAt: new Date("2026-05-10T12:05:00.000Z"),
+      },
+      {
+        companyId,
+        agentId,
+        projectId: projectB,
+        heartbeatRunId: legacyMultiProjectRunId,
+        receiptHash: null,
+        provider: "anthropic",
+        biller: "anthropic",
+        billingType: "metered_api",
+        costStatus: "estimated",
+        model: "claude-sonnet-4",
+        inputTokens: 40,
+        cachedInputTokens: 5,
+        outputTokens: 15,
+        costCents: 75,
+        occurredAt: new Date("2026-05-10T12:10:00.000Z"),
+      },
+    ]);
+
+    await db.execute(sql`analyze projects, issues, activity_log, cost_events`);
+
+    const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    try {
+      const modernCapture = await captureClientQueries(planDb, () =>
+        costService(planDb).byProject(companyId, {
+          from: new Date("2026-06-01T00:00:00.000Z"),
+          to: new Date("2026-06-30T23:59:59.999Z"),
+        }),
+      );
+      expect(modernCapture.queries).toHaveLength(1);
+      expect(modernCapture.result).toEqual([
+        {
+          projectId: projectA,
+          projectName: "Alpha Project",
+          eventCount: 400,
+          estimatedEventCount: 80,
+          unpricedEventCount: 0,
+          costCents: 4000,
+          costCentsExact: "4000.0000000",
+          inputTokens: 40000,
+          cachedInputTokens: 4000,
+          outputTokens: 8000,
+        },
+        {
+          projectId: null,
+          projectName: null,
+          eventCount: 200,
+          estimatedEventCount: 40,
+          unpricedEventCount: 0,
+          costCents: 2000,
+          costCentsExact: "2000.0000000",
+          inputTokens: 20000,
+          cachedInputTokens: 2000,
+          outputTokens: 4000,
+        },
+      ]);
+
+      const modernTree = await explainGenericPlanTree(planDb, modernCapture.queries[0]!);
+      const modernNodes = flattenRawPlan(modernTree);
+      const activityNodes = modernNodes.filter((n) => n["Relation Name"] === "activity_log");
+      expect(activityNodes.every((n) => Number(n["Actual Loops"] ?? 0) === 0)).toBe(true);
+      const issueNodes = modernNodes.filter((n) => n["Relation Name"] === "issues");
+      expect(issueNodes.every((n) => Number(n["Actual Loops"] ?? 0) === 0)).toBe(true);
+
+      const legacyCapture = await captureClientQueries(planDb, () =>
+        costService(planDb).byProject(companyId, {
+          from: new Date("2026-05-01T00:00:00.000Z"),
+          to: new Date("2026-05-31T23:59:59.999Z"),
+        }),
+      );
+      expect(legacyCapture.queries).toHaveLength(1);
+      expect(legacyCapture.result).toEqual([
+        {
+          projectId: projectA,
+          projectName: "Alpha Project",
+          eventCount: 1,
+          estimatedEventCount: 0,
+          unpricedEventCount: 0,
+          costCents: 250,
+          costCentsExact: "250.0000000",
+          inputTokens: 80,
+          cachedInputTokens: 20,
+          outputTokens: 30,
+        },
+        {
+          projectId: projectB,
+          projectName: "Beta Project",
+          eventCount: 1,
+          estimatedEventCount: 1,
+          unpricedEventCount: 0,
+          costCents: 75,
+          costCentsExact: "75.0000000",
+          inputTokens: 40,
+          cachedInputTokens: 5,
+          outputTokens: 15,
+        },
+        {
+          projectId: null,
+          projectName: null,
+          eventCount: 1,
+          estimatedEventCount: 0,
+          unpricedEventCount: 1,
+          costCents: 0,
+          costCentsExact: "0.0000000",
+          inputTokens: 50,
+          cachedInputTokens: 0,
+          outputTokens: 10,
+        },
+      ]);
+
+      const legacyNodes = await explainGenericPlan(planDb, legacyCapture.queries[0]!);
+      expect(legacyNodes.some((n) => n.index === "activity_log_run_id_idx")).toBe(true);
+      expect(
+        legacyNodes.some((n) => n.index === "issues_pkey" || n.index === "issues_company_id_uq"),
+      ).toBe(true);
+      expect(legacyNodes.some((n) => n.type === "Seq Scan" && n.relation === "issues")).toBe(false);
+    } finally {
+      await planDb.$client.end();
+    }
+  });
+
+  it("computes byUser in a single MVCC CTE statement and pre-aggregates cost_events before probing the covering heartbeat_runs index", async () => {
+    const companyId = randomUUID();
+    const foreignCompanyId = randomUUID();
+    const agentId = randomUUID();
+    const foreignAgentId = randomUUID();
+    const now = new Date("2026-06-15T12:00:00.000Z");
+
+    await db.insert(companies).values([
+      {
+        id: companyId,
+        name: "ByUser Co",
+        issuePrefix: `U${companyId.replace(/-/g, "").slice(0, 5).toUpperCase()}`,
+        requireBoardApprovalForNewAgents: false,
+      },
+      {
+        id: foreignCompanyId,
+        name: "Foreign Co",
+        issuePrefix: `F${foreignCompanyId.replace(/-/g, "").slice(0, 5).toUpperCase()}`,
+        requireBoardApprovalForNewAgents: false,
+      },
+    ]);
+    await db.insert(authUsers).values([
+      { id: "alice", name: "Alice", email: "alice@example.com", image: "https://img/alice.png", createdAt: now, updatedAt: now },
+      { id: "bob", name: "Bob", email: "bob@example.com", image: null, createdAt: now, updatedAt: now },
+      { id: "carol", name: "Carol", email: "carol@example.com", image: "https://img/carol.png", createdAt: now, updatedAt: now },
+    ]);
+    await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: "alice", status: "active" },
+      { companyId, principalType: "user", principalId: "bob", status: "active" },
+      { companyId, principalType: "user", principalId: "carol", status: "suspended" },
+      { companyId, principalType: "user", principalId: "deleted-profile-user", status: "suspended" },
+      { companyId, principalType: "user", principalId: "local-board", status: "active" },
+    ]);
+    await db.insert(agents).values([
+      {
+        id: agentId,
+        companyId,
+        name: "User Attribution Agent",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+      {
+        id: foreignAgentId,
+        companyId: foreignCompanyId,
+        name: "Foreign Agent",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+    ]);
+
+    const aliceRun1 = randomUUID();
+    const aliceRun2 = randomUUID();
+    const carolRun = randomUUID();
+    const deletedUserRun = randomUUID();
+    const boardRun = randomUUID();
+
+    // Seed 2,500 historical runs so a full scan of heartbeat_runs would be expensive
+    await db.execute(sql`
+      insert into heartbeat_runs (company_id, agent_id, status, responsible_user_id, created_at, finished_at)
+      select
+        ${companyId}::uuid,
+        ${agentId}::uuid,
+        'succeeded',
+        'alice',
+        '2026-01-01T00:00:00.000Z'::timestamptz + (g || ' minutes')::interval,
+        '2026-01-01T00:01:00.000Z'::timestamptz + (g || ' minutes')::interval
+      from generate_series(1, 2500) g
+    `);
+    await db.insert(heartbeatRuns).values([
+      { id: aliceRun1, companyId, agentId, status: "succeeded", responsibleUserId: "alice" },
+      { id: aliceRun2, companyId, agentId, status: "succeeded", responsibleUserId: "alice" },
+      { id: carolRun, companyId, agentId, status: "succeeded", responsibleUserId: "carol" },
+      { id: deletedUserRun, companyId, agentId, status: "succeeded", responsibleUserId: "deleted-profile-user" },
+      { id: boardRun, companyId, agentId, status: "succeeded", responsibleUserId: "local-board" },
+    ]);
+
+    await db.insert(costEvents).values([
+      // Multiple agent events on aliceRun1 + decision event on aliceRun1 with alice + decision event on aliceRun1 with null user
+      {
+        companyId,
+        agentId,
+        usageKind: "agent",
+        heartbeatRunId: aliceRun1,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "reported",
+        model: "gpt-5",
+        inputTokens: 100,
+        cachedInputTokens: 10,
+        outputTokens: 20,
+        costCents: 40,
+        receiptHash: "h1",
+        occurredAt: now,
+      },
+      {
+        companyId,
+        agentId,
+        usageKind: "agent",
+        heartbeatRunId: aliceRun1,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "estimated",
+        model: "gpt-5",
+        inputTokens: 50,
+        cachedInputTokens: 5,
+        outputTokens: 10,
+        costCents: 60,
+        receiptHash: "h2",
+        occurredAt: now,
+      },
+      {
+        companyId,
+        agentId,
+        usageKind: "decision",
+        responsibleUserId: "alice",
+        heartbeatRunId: aliceRun1,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "reported",
+        model: "gpt-5",
+        inputTokens: 30,
+        cachedInputTokens: 0,
+        outputTokens: 5,
+        costCents: 10,
+        receiptHash: "h3",
+        occurredAt: now,
+      },
+      {
+        companyId,
+        agentId,
+        usageKind: "decision",
+        responsibleUserId: null,
+        heartbeatRunId: aliceRun1,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "reported",
+        model: "gpt-5",
+        inputTokens: 15,
+        cachedInputTokens: 0,
+        outputTokens: 5,
+        costCents: 5,
+        receiptHash: "h4",
+        occurredAt: now,
+      },
+      {
+        companyId,
+        agentId,
+        usageKind: "responsibility_summary",
+        responsibleUserId: "bob",
+        heartbeatRunId: aliceRun2,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "reported",
+        model: "gpt-5",
+        inputTokens: 20,
+        cachedInputTokens: 0,
+        outputTokens: 5,
+        costCents: 15,
+        receiptHash: "h5",
+        occurredAt: now,
+      },
+      {
+        companyId,
+        agentId,
+        usageKind: "agent",
+        heartbeatRunId: carolRun,
+        provider: "anthropic",
+        biller: "anthropic",
+        billingType: "metered_api",
+        costStatus: "unpriced",
+        model: "claude-sonnet-4",
+        inputTokens: 25,
+        cachedInputTokens: 0,
+        outputTokens: 5,
+        costCents: 20,
+        receiptHash: "h6",
+        occurredAt: now,
+      },
+      {
+        companyId,
+        agentId,
+        usageKind: "agent",
+        heartbeatRunId: deletedUserRun,
+        provider: "anthropic",
+        biller: "anthropic",
+        billingType: "metered_api",
+        costStatus: "reported",
+        model: "claude-sonnet-4",
+        inputTokens: 10,
+        cachedInputTokens: 0,
+        outputTokens: 2,
+        costCents: 8,
+        receiptHash: "h7",
+        occurredAt: now,
+      },
+      {
+        companyId,
+        agentId,
+        usageKind: "agent",
+        heartbeatRunId: boardRun,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "reported",
+        model: "gpt-5",
+        inputTokens: 12,
+        cachedInputTokens: 0,
+        outputTokens: 3,
+        costCents: 7,
+        receiptHash: "h8",
+        occurredAt: now,
+      },
+    ]);
+
+    await db.execute(sql`analyze companies, company_memberships, heartbeat_runs, cost_events`);
+
+    const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    try {
+      await expect(costService(planDb).byUser(randomUUID(), { allTime: true })).rejects.toThrow("Company not found");
+
+      const capture = await captureClientQueries(planDb, () =>
+        costService(planDb).byUser(companyId, {
+          from: new Date("2026-06-01T00:00:00.000Z"),
+          to: new Date("2026-06-30T23:59:59.999Z"),
+        }),
+      );
+      expect(capture.queries).toHaveLength(1);
+      expect(capture.result).toEqual({
+        activeUserCount: 2,
+        rows: [
+          {
+            userId: "alice",
+            userName: "Alice",
+            userImage: "https://img/alice.png",
+            eventCount: 4,
+            estimatedEventCount: 1,
+            unpricedEventCount: 0,
+            costCents: 125,
+            costCentsExact: "125.0000000",
+            inputTokens: 200,
+            cachedInputTokens: 15,
+            outputTokens: 40,
+            runCount: 2,
+          },
+          {
+            userId: "carol",
+            userName: "Carol",
+            userImage: "https://img/carol.png",
+            eventCount: 1,
+            estimatedEventCount: 0,
+            unpricedEventCount: 1,
+            costCents: 20,
+            costCentsExact: "20.0000000",
+            inputTokens: 25,
+            cachedInputTokens: 0,
+            outputTokens: 5,
+            runCount: 1,
+          },
+          {
+            userId: null,
+            userName: null,
+            userImage: null,
+            eventCount: 2,
+            estimatedEventCount: 0,
+            unpricedEventCount: 0,
+            costCents: 12,
+            costCentsExact: "12.0000000",
+            inputTokens: 27,
+            cachedInputTokens: 0,
+            outputTokens: 8,
+            runCount: 2,
+          },
+          {
+            userId: "deleted-profile-user",
+            userName: "Former user",
+            userImage: null,
+            eventCount: 1,
+            estimatedEventCount: 0,
+            unpricedEventCount: 0,
+            costCents: 8,
+            costCentsExact: "8.0000000",
+            inputTokens: 10,
+            cachedInputTokens: 0,
+            outputTokens: 2,
+            runCount: 1,
+          },
+          {
+            userId: "bob",
+            userName: "Bob",
+            userImage: null,
+            eventCount: 0,
+            estimatedEventCount: 0,
+            unpricedEventCount: 0,
+            costCents: 0,
+            costCentsExact: "0.0000000",
+            inputTokens: 0,
+            cachedInputTokens: 0,
+            outputTokens: 0,
+            runCount: 0,
+          },
+        ],
+      });
+
+      const planNodes = await explainGenericPlan(planDb, capture.queries[0]!);
+      expect(planNodes.some((n) => n.index === "heartbeat_runs_company_id_agent_responsible_user_idx")).toBe(true);
+      expect(planNodes.some((n) => n.type === "Seq Scan" && n.relation === "heartbeat_runs")).toBe(false);
+    } finally {
+      await planDb.$client.end();
+    }
+  });
+
+  it("joins heartbeat_runs without a lateral LIMIT 1 subquery on all-time byUser and preserves attribution parity", async () => {
+    const companyId = randomUUID();
+    const foreignCompanyId = randomUUID();
+    const agentId = randomUUID();
+    const otherAgentId = randomUUID();
+    const foreignAgentId = randomUUID();
+    const now = new Date("2026-06-15T12:00:00.000Z");
+
+    await db.insert(companies).values([
+      {
+        id: companyId,
+        name: "AllTime ByUser Co",
+        issuePrefix: `A${companyId.replace(/-/g, "").slice(0, 5).toUpperCase()}`,
+        requireBoardApprovalForNewAgents: false,
+      },
+      {
+        id: foreignCompanyId,
+        name: "AllTime Foreign Co",
+        issuePrefix: `X${foreignCompanyId.replace(/-/g, "").slice(0, 5).toUpperCase()}`,
+        requireBoardApprovalForNewAgents: false,
+      },
+    ]);
+    await db.insert(authUsers).values([
+      { id: "alltime-alice", name: "Alice", email: "alltime-alice@example.com", image: null, createdAt: now, updatedAt: now },
+      { id: "alltime-bob", name: "Bob", email: "alltime-bob@example.com", image: null, createdAt: now, updatedAt: now },
+    ]);
+    await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: "alltime-alice", status: "active" },
+      { companyId, principalType: "user", principalId: "alltime-bob", status: "active" },
+    ]);
+    await db.insert(agents).values([
+      {
+        id: agentId,
+        companyId,
+        name: "Primary Agent",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+      {
+        id: otherAgentId,
+        companyId,
+        name: "Secondary Agent",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+      {
+        id: foreignAgentId,
+        companyId: foreignCompanyId,
+        name: "Foreign Agent",
+        role: "engineer",
+        status: "active",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+    ]);
+
+    await db.execute(sql`
+      with seeded_runs as (
+        insert into heartbeat_runs (company_id, agent_id, status, responsible_user_id, created_at, finished_at)
+        select
+          ${companyId}::uuid,
+          ${agentId}::uuid,
+          'succeeded',
+          'alltime-alice',
+          '2026-01-01T00:00:00.000Z'::timestamptz + (g || ' minutes')::interval,
+          '2026-01-01T00:01:00.000Z'::timestamptz + (g || ' minutes')::interval
+        from generate_series(1, 1500) g
+        returning id, created_at
+      )
+      insert into cost_events (
+        company_id,
+        agent_id,
+        usage_kind,
+        heartbeat_run_id,
+        provider,
+        biller,
+        billing_type,
+        cost_status,
+        model,
+        input_tokens,
+        cached_input_tokens,
+        output_tokens,
+        cost_cents,
+        receipt_hash,
+        occurred_at
+      )
+      select
+        ${companyId}::uuid,
+        ${agentId}::uuid,
+        'agent',
+        r.id,
+        'openai',
+        'openai',
+        'metered_api',
+        'reported',
+        'gpt-5',
+        10,
+        0,
+        5,
+        1,
+        'bulk-' || r.id::text,
+        r.created_at
+      from seeded_runs r
+    `);
+
+    const aliceRun = randomUUID();
+    const foreignRun = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      { id: aliceRun, companyId, agentId, status: "succeeded", responsibleUserId: "alltime-alice" },
+      { id: foreignRun, companyId: foreignCompanyId, agentId: foreignAgentId, status: "succeeded", responsibleUserId: "alltime-bob" },
+    ]);
+
+    await db.insert(costEvents).values([
+      {
+        companyId,
+        agentId,
+        usageKind: "decision",
+        responsibleUserId: "alltime-bob",
+        heartbeatRunId: aliceRun,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "reported",
+        model: "gpt-5",
+        inputTokens: 100,
+        cachedInputTokens: 0,
+        outputTokens: 20,
+        costCents: 25,
+        receiptHash: "parity-decision",
+        occurredAt: now,
+      },
+      {
+        companyId,
+        agentId,
+        usageKind: "agent",
+        heartbeatRunId: null,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "reported",
+        model: "gpt-5",
+        inputTokens: 40,
+        cachedInputTokens: 0,
+        outputTokens: 10,
+        costCents: 11,
+        receiptHash: "parity-null-run",
+        occurredAt: now,
+      },
+      {
+        companyId,
+        agentId: otherAgentId,
+        usageKind: "agent",
+        heartbeatRunId: aliceRun,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "reported",
+        model: "gpt-5",
+        inputTokens: 30,
+        cachedInputTokens: 0,
+        outputTokens: 5,
+        costCents: 13,
+        receiptHash: "parity-wrong-agent",
+        occurredAt: now,
+      },
+      {
+        companyId,
+        agentId,
+        usageKind: "agent",
+        heartbeatRunId: foreignRun,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "reported",
+        model: "gpt-5",
+        inputTokens: 20,
+        cachedInputTokens: 0,
+        outputTokens: 5,
+        costCents: 17,
+        receiptHash: "parity-wrong-company",
+        occurredAt: now,
+      },
+    ]);
+
+    await db.execute(sql`analyze companies, company_memberships, heartbeat_runs, cost_events`);
+
+    const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    try {
+      const capture = await captureClientQueries(planDb, () =>
+        costService(planDb).byUser(companyId, { allTime: true }),
+      );
+      expect(capture.queries).toHaveLength(1);
+      expect(capture.result).toEqual({
+        activeUserCount: 2,
+        rows: [
+          {
+            userId: "alltime-alice",
+            userName: "Alice",
+            userImage: null,
+            eventCount: 1500,
+            estimatedEventCount: 0,
+            unpricedEventCount: 0,
+            costCents: 1500,
+            costCentsExact: "1500.0000000",
+            inputTokens: 15000,
+            cachedInputTokens: 0,
+            outputTokens: 7500,
+            runCount: 1500,
+          },
+          {
+            userId: null,
+            userName: null,
+            userImage: null,
+            eventCount: 3,
+            estimatedEventCount: 0,
+            unpricedEventCount: 0,
+            costCents: 41,
+            costCentsExact: "41.0000000",
+            inputTokens: 90,
+            cachedInputTokens: 0,
+            outputTokens: 20,
+            runCount: 0,
+          },
+          {
+            userId: "alltime-bob",
+            userName: "Bob",
+            userImage: null,
+            eventCount: 1,
+            estimatedEventCount: 0,
+            unpricedEventCount: 0,
+            costCents: 25,
+            costCentsExact: "25.0000000",
+            inputTokens: 100,
+            cachedInputTokens: 0,
+            outputTokens: 20,
+            runCount: 1,
+          },
+        ],
+      });
+
+      const planNodes = await explainGenericPlan(planDb, capture.queries[0]!);
+      expect(planNodes.some((n) => n.type === "Limit")).toBe(false);
+      expect(planNodes.some((n) => n.type === "Subquery Scan")).toBe(false);
+      expect(planNodes.some((n) => n.type === "Hash Join" || n.type === "Merge Join")).toBe(true);
+    } finally {
+      await planDb.$client.end();
+    }
   });
 });

@@ -404,6 +404,10 @@ export const chatConversations = pgTable(
       .on(table.companyId, table.issueId, table.endpointId, table.state)
       .where(sql`${table.state} IN ('active', 'waiting')`)
       .concurrently(),
+    index("chat_conversations_company_waiting_endpoint_issue_idx")
+      .on(table.companyId, table.endpointId, table.issueId)
+      .where(sql`${table.state} = 'waiting'`)
+      .concurrently(),
     uniqueIndex("chat_conversations_thread_uq").on(
       table.endpointId,
       table.externalConversationId,
@@ -709,6 +713,25 @@ export const chatActions = pgTable(
     index("chat_actions_company_issue_kind_idx")
       .on(table.companyId, sql`(${table.payload}->>'issueId')`, table.kind, table.status)
       .where(sql`${table.kind} IN ('inbound_wakeup', 'failed_run_retry')`)
+      .concurrently(),
+    // Global inbound wake-notice sweeps iterate settled inbound_wakeup actions
+    // in (created_at, id) keyset order without overlapping chat_actions_pending_work_idx.
+    index("chat_actions_wake_notice_created_idx")
+      .on(table.createdAt, table.id)
+      .where(sql`${table.kind} = 'inbound_wakeup' AND ${table.status} IN ('processed', 'failed')`)
+      .concurrently(),
+    // Board-reply receipt lookups and Slack publication authorization filter by
+    // company, kind = 'slack_board_message', and payload commentId.
+    index("chat_actions_slack_board_comment_idx")
+      .on(table.companyId, sql`(${table.payload}->>'commentId')`, table.createdAt)
+      .where(sql`${table.kind} = 'slack_board_message' AND (${table.payload}->>'commentId') IS NOT NULL`)
+      .concurrently(),
+    // Slack idle-incoming proof scans form lifecycle actions per endpoint in id order.
+    index("chat_actions_slack_form_endpoint_id_idx")
+      .on(table.endpointId, table.id)
+      .where(
+        sql`${table.kind} IN ('slack_form_owner', 'slack_form_grant', 'slack_form_session', 'question_form_open', 'question_form_submit')`,
+      )
       .concurrently(),
     index("chat_actions_github_stale_head_idx").on(table.companyId, table.endpointId,
       sql`(${table.payload}->'event'->>'deliveryId')`).where(sql`${table.kind} = 'github_review_check'

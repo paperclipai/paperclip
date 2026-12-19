@@ -6,6 +6,7 @@ import { createGrokPromptUsageCollector } from "./grok-usage.js";
 import { resolveGrokDisableWebSearch } from "./grok-web-search.js";
 import { resolveGrokEffort, createGrokEffortAdmission } from "./grok-effort.js";
 import { createGrokSessionOpenGuard } from "./grok-session-rules.js";
+import { createGrokSubagentProtocolGuard } from "./grok-subagent-protocol.js";
 import { resolveClaudeEffort, createClaudeEffortAdmission } from "./claude-effort.js";
 import { CLAUDE_ASYNC_TASKS_CAPABILITY } from "./claude-background-tasks.js";
 import { ClaudeProviderCycles } from "./claude-provider-turns.js";
@@ -314,8 +315,10 @@ export async function openQualifiedAcpxRuntime(
   // them, so goal controls and Pi steering stay available after a restore.
   // `null` means the latest initialize advertised no goal support.
   let initializedGoalCapability: AcpxRuntimeGoalCapability | null | undefined;
+  let connectOnOpenKey: string | null = null;
   const sessionStore: AcpSessionStore = {
     async load(sessionId) {
+      if (sessionId === connectOnOpenKey) return undefined;
       const record = await baseStore.load(sessionId);
       if (record !== undefined) {
         rememberHandshakeHandle(record);
@@ -338,6 +341,111 @@ export async function openQualifiedAcpxRuntime(
       await baseStore.save(withPersistedGoalCapability(record, initializedGoalCapability));
     },
   };
+  const bootStartedAtMs = performance.now();
+  let bootstrapActive = true;
+  const emitBootSpan = (name: string, startedAtMs: number) => {
+    options.onBootstrapSpan?.({
+      name,
+      startOffsetMs: Math.max(0, startedAtMs - bootStartedAtMs),
+      durationMs: Math.max(0, performance.now() - startedAtMs),
+    });
+  };
+  const bootRpcStartedAt = new Map<string | number, { name: string; startedAtMs: number }>();
+  const observeBootstrapSpans = (direction: "inbound" | "outbound", message: unknown): void => {
+    if (!bootstrapActive || !options.onBootstrapSpan) return;
+    const value = objectRecord(message);
+    const id = value.id;
+    if (typeof id !== "string" && typeof id !== "number") return;
+    if (direction === "outbound") {
+      if (bootRpcStartedAt.size >= 16) return;
+      if (value.method === "initialize") {
+        bootRpcStartedAt.set(id, { name: "acpx.initialize", startedAtMs: performance.now() });
+      } else if (value.method === "session/new" || value.method === "session/load" || value.method === "session/resume") {
+        bootRpcStartedAt.set(id, { name: "acpx.session_open", startedAtMs: performance.now() });
+      }
+      return;
+    }
+    if (value.method !== undefined) return;
+    const pending = bootRpcStartedAt.get(id);
+    if (!pending) return;
+    bootRpcStartedAt.delete(id);
+    emitBootSpan(pending.name, pending.startedAtMs);
+  };
+  const claudePlanModeTracker = options.profile.agent === "claude" && options.readOnly === true && !preconfigured
+    ? (() => {
+        let confirmedPlan = false;
+        const pending = new Map<string | number, "session" | "config">();
+        return {
+          connect() {
+            confirmedPlan = false;
+            pending.clear();
+          },
+          isConfirmedPlan() {
+            return confirmedPlan;
+          },
+          observe(direction: "inbound" | "outbound", message: unknown) {
+            const value = objectRecord(message);
+            const params = objectRecord(value.params);
+            if (direction === "outbound") {
+              const id = value.id;
+              if (typeof id !== "string" && typeof id !== "number") return;
+              if (value.method === "session/new" || value.method === "session/load" || value.method === "session/resume") {
+                confirmedPlan = false;
+                if (pending.size < 16) pending.set(id, "session");
+              } else if (value.method === "session/set_config_option") {
+                if (params.configId === "mode") confirmedPlan = false;
+                if (pending.size < 16) pending.set(id, "config");
+              } else if (value.method === "session/set_mode") {
+                confirmedPlan = false;
+                if (pending.size < 16) pending.set(id, "config");
+              }
+              return;
+            }
+            if (value.method === "session/update") {
+              const update = objectRecord(params.update);
+              if (update.sessionUpdate === "current_mode_update" && update.currentModeId !== "plan") {
+                confirmedPlan = false;
+              } else if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
+                const modeEntries = update.configOptions.filter(entry => objectRecord(entry).id === "mode");
+                if (modeEntries.length > 0 && (modeEntries.length !== 1 || objectRecord(modeEntries[0]).currentValue !== "plan")) {
+                  confirmedPlan = false;
+                }
+              }
+              return;
+            }
+            const id = value.id;
+            if (value.method !== undefined || (typeof id !== "string" && typeof id !== "number")) return;
+            const kind = pending.get(id);
+            if (!kind) return;
+            pending.delete(id);
+            if (value.error !== undefined) {
+              confirmedPlan = false;
+              return;
+            }
+            const result = objectRecord(value.result);
+            const modeEntries = Array.isArray(result.configOptions)
+              ? result.configOptions.filter(entry => objectRecord(entry).id === "mode")
+              : [];
+            if (modeEntries.length > 1) {
+              confirmedPlan = false;
+              return;
+            }
+            const hasConfigMode = modeEntries.length === 1;
+            const configMode = hasConfigMode ? objectRecord(modeEntries[0]).currentValue : undefined;
+            const reportedMode = objectRecord(result.modes).currentModeId;
+            const hasReportedMode = typeof reportedMode === "string" && reportedMode.length > 0;
+            if (kind === "session") {
+              confirmedPlan = (hasReportedMode || hasConfigMode)
+                && (!hasReportedMode || reportedMode === "plan")
+                && (!hasConfigMode || configMode === "plan");
+            } else if (hasReportedMode || hasConfigMode) {
+              confirmedPlan = (!hasReportedMode || reportedMode === "plan")
+                && (!hasConfigMode || configMode === "plan");
+            }
+          },
+        };
+      })()
+    : null;
   const initializeRequests = new Set<string | number>();
   const observeAgentInitialize = (direction: "inbound" | "outbound", message: unknown): void => {
     const value = objectRecord(message);
@@ -474,7 +582,8 @@ export async function openQualifiedAcpxRuntime(
     ...(options.profile.agent === "grok" ? { protocolGuardFactory: () => {
       const open = createGrokSessionOpenGuard({ rules: options.systemInstructions ?? "", model: options.profile.reportedModelId });
       const effort = effortAdmission?.createGuard();
-      return (direction: "inbound" | "outbound", message: unknown) => { open(direction, message); effort?.(direction, message); };
+      const subagents = createGrokSubagentProtocolGuard();
+      return (direction: "inbound" | "outbound", message: unknown) => { open(direction, message); effort?.(direction, message); subagents(direction, message); };
     } } : effortAdmission ? { protocolGuardFactory: () => effortAdmission.createGuard() } : {}),
     sessionStore,
     agentRegistry: createRegistry({
@@ -607,6 +716,8 @@ export async function openQualifiedAcpxRuntime(
       return { outcome: disposition };
     },
     onAcpMessage: (direction, message) => {
+      observeBootstrapSpans(direction, message);
+      claudePlanModeTracker?.observe(direction, message);
       providerCycles?.observe(direction, message);
       observeAgentInitialize(direction, message);
       copilotPolicy?.observe(direction, message);
@@ -646,6 +757,8 @@ export async function openQualifiedAcpxRuntime(
       // Each stdio connection starts with fresh Copilot admission state.
       copilotPolicy?.connect();
       modelGate.connect();
+      bootRpcStartedAt.clear();
+      claudePlanModeTracker?.connect();
       return children.add(
         options.command.spawn(input.args, { ...input.options, env: agentEnvironment() }, {
           credentialFenceFds,
@@ -675,10 +788,12 @@ export async function openQualifiedAcpxRuntime(
         if (saved.acpx?.reset_on_next_ensure === true) {
           throw new AcpxRecoveryIdentityMismatch("reset_on_next_ensure");
         }
+        if (connectsOnOpen(options.profile.agent, saved)) connectOnOpenKey = options.providerSessionKey;
       }
     })
-    .then(() =>
-      runtime.ensureSession({
+    .then(async () => {
+      const ensureStartedAtMs = performance.now();
+      const ensured = await runtime.ensureSession({
         sessionKey: options.providerSessionKey,
         ...(options.resumeIdentity ? { resumeSessionId: options.resumeIdentity.backendSessionId } : {}),
         agent: options.profile.agent,
@@ -699,34 +814,44 @@ export async function openQualifiedAcpxRuntime(
             ? { systemPrompt: { append: options.systemInstructions } }
             : {}),
         },
-      }),
-    );
+      });
+      emitBootSpan("acpx.ensure_session", ensureStartedAtMs);
+      return ensured;
+    });
+  const revealSavedRecord = () => { connectOnOpenKey = null; };
+  void ensuredSession.then(revealSavedRecord, revealSavedRecord);
   const handshake = (contextAdmission || modeBinding
     ? ensuredSession.then(async (ensuredHandle) => {
         handle = ensuredHandle;
         options.signal?.throwIfAborted();
-        if (contextAdmission) await admitAcpxSessionContext(contextAdmission, {
-          providerSpawned: commandLaunches.count > 0,
-          load: async () => {
-            // A fresh ACPX manager may reuse a saved record without spawning.
-            // Its supported exact-model control forces session/load and the
-            // current instruction acknowledgement before host admission.
-            if (!runtime.setConfigOption) {
-              throw new Error("Cold instruction admission requires exact model configuration");
-            }
-            await runtime.setConfigOption({
-              handle: ensuredHandle, key: "model", value: options.profile.reportedModelId,
-            });
-            // Match runtimePort.setModel: settle ownership of the temporary
-            // control connection before retiring its consumed command lease.
-            await children.verifyLifetimeOwnership();
-          },
-          refreshCommand: async () => {
-            options.signal?.throwIfAborted();
-            await commandLaunches.refreshConsumedCommand?.();
-          },
-        });
+        const configStartedAtMs = performance.now();
+        let ranConfigAdmission = false;
+        if (contextAdmission) {
+          ranConfigAdmission = true;
+          await admitAcpxSessionContext(contextAdmission, {
+            providerSpawned: commandLaunches.count > 0,
+            load: async () => {
+              // A fresh ACPX manager may reuse a saved record without spawning.
+              // Its supported exact-model control forces session/load and the
+              // current instruction acknowledgement before host admission.
+              if (!runtime.setConfigOption) {
+                throw new Error("Cold instruction admission requires exact model configuration");
+              }
+              await runtime.setConfigOption({
+                handle: ensuredHandle, key: "model", value: options.profile.reportedModelId,
+              });
+              // Match runtimePort.setModel: settle ownership of the temporary
+              // control connection before retiring its consumed command lease.
+              await children.verifyLifetimeOwnership();
+            },
+            refreshCommand: async () => {
+              options.signal?.throwIfAborted();
+              await commandLaunches.refreshConsumedCommand?.();
+            },
+          });
+        }
         if (modeBinding && !modeBinding.isReady()) {
+          ranConfigAdmission = true;
           if (!runtime.setConfigOption) throw new Error("Provider mode admission requires native mode configuration");
           await runtime.setConfigOption({ handle: ensuredHandle, key: modeBinding.configKey, value: modeBinding.selectedMode });
           contextAdmission?.assertReady();
@@ -735,23 +860,27 @@ export async function openQualifiedAcpxRuntime(
           options.signal?.throwIfAborted();
           await commandLaunches.refreshConsumedCommand?.();
         }
+        if (ranConfigAdmission) emitBootSpan("acpx.config_admission", configStartedAtMs);
         return ensuredHandle;
       }) : piThinking ? ensuredSession.then(async (ensuredHandle) => {
         handle = ensuredHandle;
         options.signal?.throwIfAborted();
         if (!piThinking.isReady()) {
+          const configStartedAtMs = performance.now();
           if (!runtime.setConfigOption) throw new Error("Pi thinking admission requires native configuration");
           await runtime.setConfigOption({ handle: ensuredHandle, key: "thought_level", value: selectedPiThinkingLevel! });
           piThinking.assertReady();
           await children.verifyLifetimeOwnership();
           options.signal?.throwIfAborted();
           await commandLaunches.refreshConsumedCommand?.();
+          emitBootSpan("acpx.config_admission", configStartedAtMs);
         }
         return ensuredHandle;
       }) : effortAdmission ? ensuredSession.then(async (ensuredHandle) => {
         handle = ensuredHandle;
         options.signal?.throwIfAborted();
         if (!effortAdmission.isReady()) {
+          const configStartedAtMs = performance.now();
           const spawnsBeforeControl = commandLaunches.count;
           if (selectedGrokEffort) {
             if (!runtime.requestExtension) throw new Error("Grok admission requires native session inspection");
@@ -769,6 +898,7 @@ export async function openQualifiedAcpxRuntime(
           if (commandLaunches.count > spawnsBeforeControl) {
             await commandLaunches.refreshConsumedCommand?.();
           }
+          emitBootSpan("acpx.config_admission", configStartedAtMs);
         }
         return ensuredHandle;
       }) : ensuredSession)
@@ -795,19 +925,25 @@ export async function openQualifiedAcpxRuntime(
     effortAdmission?.assertReady();
     // A read-only (Planning) Claude run uses Claude Code's native plan mode, so
     // the model proposes through ExitPlanMode instead of editing.
-    if (options.profile.agent === "claude" && options.readOnly === true && !preconfigured) {
+    if (options.profile.agent === "claude" && options.readOnly === true && !preconfigured && !claudePlanModeTracker?.isConfirmedPlan()) {
       if (!runtime.setConfigOption) throw new Error("Claude plan mode requires native mode configuration");
+      const planModeStartedAtMs = performance.now();
       const spawnsBeforeControl = commandLaunches.count;
       await runtime.setConfigOption({ handle, key: "mode", value: "plan" });
       if (commandLaunches.count > spawnsBeforeControl) await commandLaunches.refreshConsumedCommand?.();
+      emitBootSpan("acpx.plan_mode", planModeStartedAtMs);
     }
     // A provider can answer only after the verified sentinel is armed, but do
     // not admit the session until the owner has observed that exact handoff.
+    const ownershipStartedAtMs = performance.now();
     await children.verifyLifetimeOwnership();
+    emitBootSpan("acpx.lifetime_ownership", ownershipStartedAtMs);
     // The handshake or lifetime-ownership observation can settle in the same
     // turn as cancellation. Never admit that newly acquired authority.
     options.signal?.throwIfAborted();
+    bootstrapActive = false;
   } catch (error) {
+    bootstrapActive = false;
     const aborted = options.signal?.aborted === true;
     if (aborted || error instanceof AcpxSessionHandshakeTimeoutError) {
       lateCleanup = lateHandshakeCleanup(
@@ -1254,6 +1390,13 @@ function nonEmptyRuntimeIdentity(
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
+const CONNECT_ON_OPEN_AGENTS: ReadonlySet<string> = new Set(["claude"]);
+
+function connectsOnOpen(agent: string, record: AcpSessionRecord): boolean {
+  if (!CONNECT_ON_OPEN_AGENTS.has(agent)) return false;
+  return record.lastPromptAt !== undefined || record.acpx?.session_origin === "resume";
+}
+
 /**
  * A fresh open has no runner-recorded provider identity, so a saved record for
  * its session key was left by an earlier bootstrap of the same session that
@@ -1265,6 +1408,7 @@ function nonEmptyRuntimeIdentity(
 export async function resetAbandonedBootstrapRecord(store: AcpSessionStore, sessionKey: string): Promise<boolean> {
   const record = await store.load(sessionKey);
   if (!record || record.acpx?.reset_on_next_ensure === true) return false;
+  if (record.acpx?.session_origin === "resume") return false;
   // Only a record that provably holds no conversation qualifies.
   if (!Array.isArray(record.messages) || record.messages.length > 0 || record.lastSeq !== 0 ||
       record.lastPromptAt !== undefined) return false;

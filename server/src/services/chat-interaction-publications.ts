@@ -96,6 +96,10 @@ function terminalNativeInteractionCopy(
     }).join("\n\n");
     return { body, text: body };
   }
+  if (interaction.kind === "request_decision_view" && interaction.status === "answered") {
+    const body = interaction.result?.summary?.trim() || "Decision submitted in Paperclip.";
+    return { body, text: body };
+  }
   if (interaction.kind === "suggest_tasks" && (interaction.status === "accepted" || interaction.status === "rejected")) {
     const body = interaction.status === "rejected" ? "Dismissed — no tasks created." :
       (interaction.result?.createdTasks ?? []).map(task => {
@@ -436,11 +440,13 @@ export async function enqueueIssueInteractionChatPublications(
                 {
                   type: "link" as const,
                   label:
-                    interaction.kind === "request_item_verdicts"
-                      ? "Review decisions in Paperclip"
-                      : interaction.kind === "request_confirmation"
-                        ? "Review in Paperclip"
-                        : "Open in Paperclip",
+                    interaction.kind === "request_decision_view"
+                      ? "Open interactive review in Paperclip"
+                      : interaction.kind === "request_item_verdicts"
+                        ? "Review decisions in Paperclip"
+                        : interaction.kind === "request_confirmation"
+                          ? "Review in Paperclip"
+                          : "Open in Paperclip",
                   url: taskUrl,
                 },
               ]

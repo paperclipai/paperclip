@@ -73,9 +73,11 @@ const PLATFORM_FAILURE_CODES = new Set<string>([
   "native_execution_ownership_unverified",
   "lease_released_before_terminal",
   "plugin_worker_unavailable",
+  "plugin_runner_task_cleanup_pending",
   "workspace_storage_pending",
   "workspace_storage_incomplete",
   "workspace_runtime_updating",
+  "workspace_runtime_unavailable",
   "native_workspace_sync_out_retry_exhausted",
   "queued_run_claim_rejected",
 ]);
@@ -94,6 +96,9 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   github_auth_required: "missing_access",
   project_access_denied: "missing_access",
   permission_denied: "missing_access",
+  workspace_provider_failed: "missing_access",
+  plugin_workspace_owner_mismatch: "missing_access",
+  runner_remote_artifact_platform_mismatch: "missing_access",
   responsible_user_unauthorized: "missing_access",
   oauth_access_projection_disabled: "missing_access",
   acpx_auth_required: "missing_access",
@@ -125,6 +130,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   operator_cancelled: "task_changed",
   operator_interrupted: "task_changed",
   interrupted: "task_changed",
+  server_shutdown_interrupted: "task_changed",
   issue_cancelled: "task_changed",
   issue_paused: "task_changed",
   agent_paused: "task_changed",
@@ -138,6 +144,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   issue_not_found: "task_changed",
   issue_review_participant_changed: "task_changed",
   queued_comment_discarded: "task_changed",
+  task_workspace_binding_unavailable: "task_changed",
   invalid_output: "agent_error",
   invalid_response: "agent_error",
   tool_error: "agent_error",
@@ -167,10 +174,14 @@ const PROVIDER_CATEGORY_CODES = new Set(["adapter_failed", "provider_failed"]);
 export function agentRunFailureCause(input: {
   errorCode: string | null | undefined;
   providerFailureCategory: string | null | undefined;
+  gitAuthFailure?: boolean;
 }): AgentRunFailureCause {
   const code = input.errorCode ?? null;
   if (code && (code === "execution_reconciliation_required" || requiresExecutionReconciliation(code))) {
     return "waiting_for_person";
+  }
+  if (input.gitAuthFailure && code === "workspace_validation_failed") {
+    return "missing_access";
   }
   const providerCause = input.providerFailureCategory
     ? FAILURE_CAUSE_BY_PROVIDER_CATEGORY[input.providerFailureCategory]
@@ -190,9 +201,18 @@ function providerFailureCategory(resultJson: unknown): string | null {
   return typeof providerFailure.category === "string" ? providerFailure.category : null;
 }
 
+function gitAuthConnectionFailure(resultJson: unknown): boolean {
+  const connectionFailure = parseObject(parseObject(resultJson).connectionFailure);
+  return connectionFailure.provider === "git" && connectionFailure.reason === "authentication_failed";
+}
+
 function resolveFailureCause(run: TelemetryRun): AgentRunFailureCause | undefined {
   if (!FAILURE_STATES.has(run.status)) return undefined;
-  return agentRunFailureCause({ errorCode: run.errorCode, providerFailureCategory: providerFailureCategory(run.resultJson) });
+  return agentRunFailureCause({
+    errorCode: run.errorCode,
+    providerFailureCategory: providerFailureCategory(run.resultJson),
+    gitAuthFailure: gitAuthConnectionFailure(run.resultJson),
+  });
 }
 
 function readNonEmptyString(value: unknown): string | null {

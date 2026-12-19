@@ -46,6 +46,19 @@ import {
   removeHotRestartIntent,
   writeHotRestartIntent,
 } from "../services/hot-restart.js";
+import { currentControllerBootId } from "../services/controller-process-identity.js";
+import {
+  resolvePaperclipProcessRole,
+  type PaperclipProcessRole,
+} from "../services/plugin-worker-topology.js";
+
+function resolveHealthProcessRole(env: CloudInstanceEnv): PaperclipProcessRole {
+  try {
+    return resolvePaperclipProcessRole(env);
+  } catch {
+    return "all";
+  }
+}
 
 function shouldExposeFullHealthDetails(
   actorType: "none" | "board" | "agent" | null | undefined,
@@ -285,6 +298,14 @@ export function healthRoutes(
       ? { userId: requestedHandoffUserId, email: requestedHandoffUserEmail }
       : null;
 
+    const processIdentity = exposeFullDetails
+      ? {
+          processRole: resolveHealthProcessRole(runtimeEnv),
+          bootId: currentControllerBootId(),
+          pid: process.pid,
+        }
+      : {};
+
     if (!db) {
       res.json(
         exposeFullDetails
@@ -297,6 +318,7 @@ export function healthRoutes(
               ...(Object.keys(preferredOnboardingModels).length ? { onboardingModels: preferredOnboardingModels } : {}),
               ...(cloud ? { cloud } : {}),
               ...(hiddenSettings.length ? { hiddenSettings } : {}),
+              ...processIdentity,
               ...operatorSignIn,
             }
           : {
@@ -329,97 +351,128 @@ export function healthRoutes(
       return;
     }
 
+    const hasSelect = typeof (db as { select?: unknown }).select === "function";
+    const persistedDevServerStatus = readPersistedDevServerStatus();
+
+    const probePromise = measureCloudBootstrapPhase("health.database_probe", () => db.execute(sql`SELECT 1`));
+    const workspaceReadinessPromise = exposeWorkspaceReadiness
+      ? measureCloudBootstrapPhase("health.details", () => resolveWorkspaceReadiness({ db, handoffSubject })).catch((error) => {
+          logger.warn({ err: error }, "workspace readiness probe failed");
+          return null;
+        })
+      : Promise.resolve(null);
+
+    const bootstrapPromise: Promise<{ bootstrapStatus: "ready" | "bootstrap_pending"; bootstrapInviteActive: boolean }> =
+      opts.deploymentMode === "authenticated" && !isCloudManagedInstance(runtimeEnv) && hasSelect
+        ? (async () => {
+            const roleCount = await db
+              .select({ count: count() })
+              .from(instanceUserRoles)
+              .where(sql`${instanceUserRoles.role} = 'instance_admin'`)
+              .then((rows) => Number(rows[0]?.count ?? 0));
+            const status: "ready" | "bootstrap_pending" = roleCount > 0 ? "ready" : "bootstrap_pending";
+            if (status !== "bootstrap_pending") {
+              return { bootstrapStatus: status, bootstrapInviteActive: false };
+            }
+            const now = new Date();
+            const inviteCount = await db
+              .select({ count: count() })
+              .from(invites)
+              .where(
+                and(
+                  eq(invites.inviteType, "bootstrap_ceo"),
+                  isNull(invites.revokedAt),
+                  isNull(invites.acceptedAt),
+                  gt(invites.expiresAt, now),
+                ),
+              )
+              .then((rows) => Number(rows[0]?.count ?? 0));
+            return { bootstrapStatus: status, bootstrapInviteActive: inviteCount > 0 };
+          })()
+        : Promise.resolve({ bootstrapStatus: "ready" as const, bootstrapInviteActive: false });
+    bootstrapPromise.catch(() => {});
+
+    const devServerPromise: Promise<ReturnType<typeof toDevServerHealthStatus> | undefined> =
+      exposeDevServerDetails && persistedDevServerStatus && hasSelect
+        ? (async () => {
+            const instanceSettings = instanceSettingsService(db);
+            const [settledExperimental, settledActiveRuns] = await Promise.allSettled([
+              measureCloudBootstrapPhase("health.details", () => instanceSettings.getExperimental()),
+              db
+                .select({ count: count() })
+                .from(heartbeatRuns)
+                .where(inArray(heartbeatRuns.status, ["queued", "running"]))
+                .then((rows) => Number(rows[0]?.count ?? 0)),
+            ]);
+            if (settledExperimental.status === "rejected") throw settledExperimental.reason;
+            if (settledActiveRuns.status === "rejected") throw settledActiveRuns.reason;
+            return toDevServerHealthStatus(persistedDevServerStatus, {
+              autoRestartEnabled: settledExperimental.value.autoRestartDevServerWhenIdle ?? false,
+              activeRunCount: settledActiveRuns.value,
+            });
+          })()
+        : Promise.resolve(undefined);
+    devServerPromise.catch(() => {});
+
+    const databaseBackupPromise = opts.databaseBackupHealth
+      ? measureCloudBootstrapPhase("health.details", () => inspectDatabaseBackupHealth(opts.databaseBackupHealth!))
+      : Promise.resolve(undefined);
+    databaseBackupPromise.catch(() => {});
+
+    const nativeRecoveryPromise = exposeFullDetails
+      ? measureCloudBootstrapPhase("health.details", () => nativeRestartRecoverySummary(db)).catch((error) => {
+          logger.warn({ err: error }, "native recovery health summary failed");
+          return {};
+        })
+      : Promise.resolve(undefined);
+
     try {
-      await measureCloudBootstrapPhase("health.database_probe", () => db.execute(sql`SELECT 1`));
+      await probePromise;
     } catch (error) {
       logger.warn({ err: error }, "Health check database probe failed");
-      // Carry readiness on the unhealthy response too: the seed phase recorded on
-      // disk is exactly what tells an operator whether this is a half-finished
-      // restore or a database that died after being verified.
-      const workspace = exposeWorkspaceReadiness
-        ? await measureCloudBootstrapPhase("health.details", () => resolveWorkspaceReadiness({ db, handoffSubject })).catch(() => null)
-        : null;
+      const [, , settledWorkspace] = await Promise.allSettled([
+        bootstrapPromise,
+        devServerPromise,
+        workspaceReadinessPromise,
+        databaseBackupPromise,
+        nativeRecoveryPromise,
+      ]);
+      const workspace =
+        exposeWorkspaceReadiness && settledWorkspace.status === "fulfilled"
+          ? settledWorkspace.value
+          : null;
       res.status(503).json({
         status: "unhealthy",
-        version: serverVersion,
-        serverVersion,
+        ...(exposeFullDetails ? { version: serverVersion, serverVersion } : {}),
         commit,
         error: "database_unreachable",
         ...(exposeFullDetails ? { serverInfo } : {}),
         ...(workspace ? { workspace } : {}),
         ...(cloud ? { cloud } : {}),
+        ...processIdentity,
       });
       return;
     }
 
-    let bootstrapStatus: "ready" | "bootstrap_pending" = "ready";
-    let bootstrapInviteActive = false;
-    // Cloud-managed instances have no first-admin concept: the control
-    // plane owns identity and its trusted-header users are deliberately
-    // never instance_admin, so the role-count gate below would report
-    // bootstrap_pending forever and lock every managed tenant out at the
-    // claim screen. Self-hosted deployments (neither canonical managed signal)
-    // are unaffected.
-    if (opts.deploymentMode === "authenticated" && !isCloudManagedInstance(runtimeEnv)) {
-      const roleCount = await db
-        .select({ count: count() })
-        .from(instanceUserRoles)
-        .where(sql`${instanceUserRoles.role} = 'instance_admin'`)
-        .then((rows) => Number(rows[0]?.count ?? 0));
-      bootstrapStatus = roleCount > 0 ? "ready" : "bootstrap_pending";
-
-      if (bootstrapStatus === "bootstrap_pending") {
-        const now = new Date();
-        const inviteCount = await db
-          .select({ count: count() })
-          .from(invites)
-          .where(
-            and(
-              eq(invites.inviteType, "bootstrap_ceo"),
-              isNull(invites.revokedAt),
-              isNull(invites.acceptedAt),
-              gt(invites.expiresAt, now),
-            ),
-          )
-          .then((rows) => Number(rows[0]?.count ?? 0));
-        bootstrapInviteActive = inviteCount > 0;
-      }
-    }
-
-    const persistedDevServerStatus = readPersistedDevServerStatus();
-    let devServer: ReturnType<typeof toDevServerHealthStatus> | undefined;
-    if (exposeDevServerDetails && persistedDevServerStatus && typeof (db as { select?: unknown }).select === "function") {
-      const instanceSettings = instanceSettingsService(db);
-      const experimentalSettings = await measureCloudBootstrapPhase("health.details", () => instanceSettings.getExperimental());
-      const activeRunCount = await db
-        .select({ count: count() })
-        .from(heartbeatRuns)
-        .where(inArray(heartbeatRuns.status, ["queued", "running"]))
-        .then((rows) => Number(rows[0]?.count ?? 0));
-
-      devServer = toDevServerHealthStatus(persistedDevServerStatus, {
-        autoRestartEnabled: experimentalSettings.autoRestartDevServerWhenIdle ?? false,
-        activeRunCount,
-      });
-    }
-
-    const workspaceReadiness = exposeWorkspaceReadiness
-      ? await measureCloudBootstrapPhase("health.details", () => resolveWorkspaceReadiness({ db, handoffSubject })).catch((error) => {
-          logger.warn({ err: error }, "workspace readiness probe failed");
-          return null;
-        })
-      : null;
-
-    const databaseBackup = opts.databaseBackupHealth
-      ? await measureCloudBootstrapPhase("health.details", () => inspectDatabaseBackupHealth(opts.databaseBackupHealth!))
-      : undefined;
+    const [settledBootstrap, settledDevServer, settledWorkspace, settledDatabaseBackup, settledNativeRecovery] =
+      await Promise.allSettled([
+        bootstrapPromise,
+        devServerPromise,
+        workspaceReadinessPromise,
+        databaseBackupPromise,
+        nativeRecoveryPromise,
+      ]);
+    if (settledBootstrap.status === "rejected") throw settledBootstrap.reason;
+    if (settledDevServer.status === "rejected") throw settledDevServer.reason;
+    if (settledWorkspace.status === "rejected") throw settledWorkspace.reason;
+    if (settledDatabaseBackup.status === "rejected") throw settledDatabaseBackup.reason;
+    if (settledNativeRecovery.status === "rejected") throw settledNativeRecovery.reason;
+    const { bootstrapStatus, bootstrapInviteActive } = settledBootstrap.value;
+    const devServer = settledDevServer.value;
+    const workspaceReadiness = settledWorkspace.value;
+    const databaseBackup = settledDatabaseBackup.value;
+    const nativeRecovery = settledNativeRecovery.value;
     const warnings = databaseBackup?.warnings.length ? databaseBackup.warnings : undefined;
-    const nativeRecovery = exposeFullDetails
-      ? await measureCloudBootstrapPhase("health.details", () => nativeRestartRecoverySummary(db)).catch((error) => {
-          logger.warn({ err: error }, "native recovery health summary failed");
-          return {};
-        })
-      : undefined;
 
     markCloudBootstrapReady(healthStatus === "ok" && bootstrapStatus === "ready");
     if (!exposeFullDetails) {
@@ -473,6 +526,7 @@ export function healthRoutes(
       ...(workspaceReadiness ? { workspace: workspaceReadiness } : {}),
       ...(cloud ? { cloud } : {}),
       ...(hiddenSettings.length ? { hiddenSettings } : {}),
+      ...processIdentity,
       ...operatorSignIn,
     });
   }));
