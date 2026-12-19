@@ -2620,6 +2620,11 @@ export function createPluginWorkerHandle(
   async function openDuplexChannel(
     input: DuplexChannelOpenInput,
   ): Promise<DuplexChannelHostSession> {
+    if (retirementPending) {
+      throw new Error(
+        `Cannot open a duplex channel — worker for "${pluginId}" is retiring`,
+      );
+    }
     const hostRouteId = nextDuplexHostRouteId();
     let settleWait: (value: { exitCode: number | null; transportClosed?: boolean }) => void =
       () => {};
