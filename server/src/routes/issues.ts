@@ -20109,6 +20109,11 @@ export function issueRoutes(
             }
             await secretProposals.approve(issue.companyId, proposal.id, {
               resolvedByUserId,
+              // The card stages the binding and its dependent secret proposal as one
+              // cascade unit, so accepting it must approve both. Without this flag,
+              // any binding proposal whose secret proposal is still pending rejects
+              // with 409 ("retry with cascade=true") and the handoff always fails.
+              cascade: true,
               assertCanResolve: (lockedProposal, txDb) =>
                 assertCanResolveProposal({
                   db: txDb,
