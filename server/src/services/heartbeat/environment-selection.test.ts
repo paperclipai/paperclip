@@ -500,10 +500,6 @@ describe("selectHeartbeatEnvironment", () => {
     ["detaches", true],
     ["restores", false],
   ] as const)("authorizes only a bound workspace that remains bound after reopen %s it", async (_label, detach) => {
-    // Terminal cleanup archived the task's plugin workspace and removed its
-    // files. The next wake reopens it; the provider cannot restore it, so the
-    // reopen clears the task binding. The prefetched bound workspace is the same
-    // row and must not be checked against the cleared binding afterwards.
     const issueRow = { id: "issue-1", companyId: "company-1", projectId: "project-1" };
     const db = {
       select: () => ({
@@ -568,10 +564,8 @@ describe("selectHeartbeatEnvironment", () => {
           expect.objectContaining({ workspaceId: "ws-1" }));
         expect(result.existingExecutionWorkspace).toBeNull();
         expect(result.reusableExistingExecutionWorkspace).toBeNull();
-        // The task's saved source selection is validated for the replacement workspace.
         expect(validateStoredSelectionForRun).toHaveBeenCalledTimes(1);
       } else {
-        // A workspace that is still bound keeps its execution access check.
         expect(access).toHaveBeenCalledWith(expect.anything(), expect.anything(), "company-1",
           { issueId: "issue-1", workspaceId: "ws-1" });
         expect(result.reusableExistingExecutionWorkspace?.id).toBe("ws-1");

@@ -188,8 +188,6 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   let concurrentWorkspaceNote: string | null = null;
   const { run, agent } = input;
   const { issueRef, issueContext, issueId, context, executionProjectId, workspaceProjectContext, hasSelectedWorkspaceSource, responsibleUserId } = input.task;
-  // The caller loads this from the task binding before selection. A reopen
-  // below can detach that same workspace, so keep this copy in step with it.
   let boundSourceWorkspace = input.task.boundSourceWorkspace;
   let taskWorkspaceIntent = input.task.taskWorkspaceIntent;
   const {
