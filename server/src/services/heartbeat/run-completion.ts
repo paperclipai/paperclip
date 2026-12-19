@@ -190,7 +190,7 @@ function classifyPreExecutionNativePlatformErrorCode(
   }
   return null;
 }
-const OPTIONAL_FINALIZE_TIMEOUT_MS = 30_000;
+export const OPTIONAL_FINALIZE_TIMEOUT_MS = 30_000;
 
 /** Completion persists terminal outcomes; the executor retains dispatch and cleanup ownership. */
 export interface HeartbeatRunCompletionDependencies extends Pick<RunState,
@@ -604,7 +604,7 @@ export async function recordRunPresentationDecision(db: Db, input: {
   });
 }
 
-function withFinalizeTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
+export function withFinalizeTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
     work,
@@ -804,8 +804,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       compressed: boolean;
     } | null = null;
     if (handle) {
-      await output.settleDeferredLogRecovery?.();
       try {
+        await withFinalizeTimeout(
+          output.settleDeferredLogRecovery?.() ?? Promise.resolve(),
+          finalizeTimeoutMs,
+        );
         logSummary = await withFinalizeTimeout(
           measureRunPhase("completion.output", () => runLogStore.finalize(handle)),
           finalizeTimeoutMs,
@@ -1848,7 +1851,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     } | null = null;
     if (handle) {
       try {
-        await output.settleDeferredLogRecovery?.();
+        await withFinalizeTimeout(
+          output.settleDeferredLogRecovery?.() ?? Promise.resolve(),
+          finalizeTimeoutMs,
+        );
         logSummary = await withFinalizeTimeout(
           measureRunPhase("completion.output", () => runLogStore.finalize(handle)),
           finalizeTimeoutMs,
