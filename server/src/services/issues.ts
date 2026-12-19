@@ -14107,6 +14107,32 @@ export function issueService(db: Db) {
         });
       }
 
+      const loadOwnPendingStageIssue = () =>
+        db
+          .select()
+          .from(issues)
+          .where(
+            and(
+              eq(issues.id, id),
+              eq(issues.assigneeAgentId, agentId),
+              inArray(issues.status, expectedStatuses),
+              ne(issues.status, "in_progress"),
+              sql`${issues.executionState}->>'status' = 'pending'`,
+            ),
+          )
+          .then((rows) => rows[0] ?? null);
+      const notOwnPendingStage = or(
+        isNull(issues.assigneeAgentId),
+        ne(issues.assigneeAgentId, agentId),
+        eq(issues.status, "in_progress"),
+        sql`(${issues.executionState}->>'status') is distinct from 'pending'`,
+      );
+      const pendingStageIssue = await loadOwnPendingStageIssue();
+      if (pendingStageIssue) {
+        const [enriched] = await withIssueLabels(db, [pendingStageIssue]);
+        return enriched;
+      }
+
       const sameRunAssigneeCondition = checkoutRunId
         ? and(
             eq(issues.assigneeAgentId, agentId),
@@ -14196,6 +14222,7 @@ export function issueService(db: Db) {
               ) : undefined,
               or(isNull(issues.assigneeAgentId), sameRunAssigneeCondition),
               executionLockCondition,
+              notOwnPendingStage,
             ),
           )
           .returning()
@@ -14363,6 +14390,7 @@ export function issueService(db: Db) {
                     isNull(issues.assigneeAgentId),
                     eq(issues.assigneeAgentId, agentId),
                   ),
+                  notOwnPendingStage,
                 ),
               )
               .returning()
@@ -14388,6 +14416,12 @@ export function issueService(db: Db) {
           .then((rows) => rows[0] ?? null);
         if (!row) throw notFound("Issue not found");
         const [enriched] = await withIssueLabels(db, [row]);
+        return enriched;
+      }
+
+      const pendingStageAfterWrite = await loadOwnPendingStageIssue();
+      if (pendingStageAfterWrite) {
+        const [enriched] = await withIssueLabels(db, [pendingStageAfterWrite]);
         return enriched;
       }
 
