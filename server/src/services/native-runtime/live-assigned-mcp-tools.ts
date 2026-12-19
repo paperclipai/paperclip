@@ -101,11 +101,14 @@ export function createLiveAssignedMcpTools(input: {
   return {
     async prepareDirectTools(reserved) {
       if (deferred) return;
-      const nextReservedDigest = hashToolValue(reserved);
+      const normalizedReserved = directRefs.size > 0
+        ? reserved.filter(def => !(typeof def.name === "string" && directRefs.has(def.name)))
+        : reserved;
+      const nextReservedDigest = hashToolValue(normalizedReserved);
       if (selected && reservedDigest === nextReservedDigest) return;
-      reservedDefinitions = reserved;
+      reservedDefinitions = normalizedReserved;
       reservedDigest = nextReservedDigest;
-      selected = await catalog.select(budget, reserved);
+      selected = await catalog.select(budget, normalizedReserved);
       directRefs.clear();
       for (const [name, action] of selected.actions) directRefs.set(name, action.ref);
     },

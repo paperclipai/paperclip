@@ -11,6 +11,7 @@ import type { ToolGatewayService } from "../tool-gateway.js";
 import { LIVE_APP_CONTRACT } from "./app-tool-contract.js";
 import { createLiveAssignedMcpTools, warmAppCatalog } from "./live-assigned-mcp-tools.js";
 import * as liveApps from "./live-assigned-mcp-tools.js";
+import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { createRunnerdBackend } from "./native-session-executor.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
@@ -156,6 +157,93 @@ describe("warm_app_catalog single-run reuse and tool_authority overlap", () => {
     expect(await holder2.matches(previous, unusedNext)).toBe(false);
     holder2[Symbol.dispose]();
     expect(closeUnused).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves all selected direct app tools when PaperclipRunnerToolAuthority.prepareDirectTools runs on a reused warmAppCatalog handle", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const connectionId = randomUUID();
+    const entry1 = randomUUID();
+    const entry2 = randomUUID();
+    const readCandidatesSpy = vi.spyOn(directCandidates, "readDirectToolCandidates").mockResolvedValue([
+      { connectionId, catalogEntryId: entry1, toolName: "app__action_1" },
+      { connectionId, catalogEntryId: entry2, toolName: "app__action_2" },
+    ]);
+    let resolveCount = 0;
+    const gateway = {
+      createSession: vi.fn(async () => ({
+        id: `sess-${resolveCount}`,
+        token: `tok-${resolveCount}`,
+        expiresAt: new Date(Date.now() + 60_000),
+      })),
+      revokeSession: vi.fn(async () => undefined),
+      resolveRunTools: vi.fn(async () => {
+        resolveCount += 1;
+        return [
+          makeAction(1, connectionId, entry1),
+          makeAction(2, connectionId, entry2),
+        ];
+      }),
+    } as unknown as ToolGatewayService;
+
+    const makeTools = (runId: string) => createLiveAssignedMcpTools({
+      db: {} as Db,
+      binding: { companyId, agentId, issueId, runId },
+      gateway,
+      budget: {
+        toolCatalog: { maxOperations: 200 },
+        reservedRunAttachBytes: 0,
+      },
+    });
+    const makeAuthority = (runId: string, assignedMcpTools: ReturnType<typeof createLiveAssignedMcpTools>, responsibilitiesEnabled = false) =>
+      new PaperclipRunnerToolAuthority({} as Db, {
+        apiUrl: "http://127.0.0.1:3100",
+        companyId,
+        agentId,
+        issueId,
+        runId,
+        normalizedSessionId: "sess-norm-1",
+        assignedMcpTools,
+        responsibilitiesEnabled,
+      });
+
+    // Turn 1: cold preparation selects both direct app tools
+    const turn1Tools = makeTools(randomUUID());
+    const turn1Authority = makeAuthority("run-1", turn1Tools);
+    await turn1Authority.prepareDirectTools();
+    const turn1DirectNames = [...turn1Tools.directToolNames!];
+    expect(turn1DirectNames).toHaveLength(2);
+    expect(turn1Authority.definitions().map(d => d.name)).toEqual(expect.arrayContaining(turn1DirectNames));
+
+    // Turn 2: warm_app_catalog prepares turn2Tools, then hands off to Turn 2 PaperclipRunnerToolAuthority
+    readCandidatesSpy.mockClear();
+    (gateway.resolveRunTools as ReturnType<typeof vi.fn>).mockClear();
+    const turn2Tools = makeTools(randomUUID());
+    using holder = warmAppCatalog();
+    expect(await holder.matches(turn1Tools, turn2Tools)).toBe(true);
+    expect(readCandidatesSpy).toHaveBeenCalledTimes(1);
+    expect(gateway.resolveRunTools).toHaveBeenCalledTimes(1);
+
+    // Same first-party reserved set: 0ms short-circuit, all direct app tools preserved
+    const taken = holder.take()!;
+    const turn2Authority = makeAuthority("run-2", taken, false);
+    await turn2Authority.prepareDirectTools();
+    expect(readCandidatesSpy).toHaveBeenCalledTimes(1);
+    expect(gateway.resolveRunTools).toHaveBeenCalledTimes(1);
+    expect(taken.directToolNames).toEqual(turn1DirectNames);
+    expect(turn2Authority.definitions().map(d => d.name)).toEqual(expect.arrayContaining(turn1DirectNames));
+
+    // Changed first-party reserved set (wake comments added): re-packs in-memory without dropping any direct app tools
+    const turn2WakeAuthority = makeAuthority("run-2", taken, true);
+    await turn2WakeAuthority.prepareDirectTools();
+    expect(readCandidatesSpy).toHaveBeenCalledTimes(1);
+    expect(gateway.resolveRunTools).toHaveBeenCalledTimes(1);
+    expect(taken.directToolNames).toEqual(turn1DirectNames);
+    expect(turn2WakeAuthority.definitions().map(d => d.name)).toEqual(expect.arrayContaining(turn1DirectNames));
+
+    turn1Tools.close?.();
+    taken.close?.();
   });
 
   it("overlaps tool_authority prepareDirectTools with prepareRunnerEnvironment (github_access) and cleans up on env failure", async () => {
