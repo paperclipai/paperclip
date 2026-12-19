@@ -1,113 +1,169 @@
 // @vitest-environment jsdom
 
-import { flushSync } from "react-dom";
+import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { AGENT_ADAPTER_TYPES, getEnvironmentCapabilities } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CompanyEnvironments } from "./CompanyEnvironments";
+import type { CompanyStopStatus } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { CompanySettings } from "./CompanySettings";
+import { CompanyAccess } from "./CompanyAccess";
 
-const mockCompaniesApi = vi.hoisted(() => ({
-  update: vi.fn(),
+const stopStatusMock = vi.hoisted(() => vi.fn());
+const emergencyStopMock = vi.hoisted(() => vi.fn());
+const emergencyResumeMock = vi.hoisted(() => vi.fn());
+const listMembersMock = vi.hoisted(() => vi.fn());
+const listAgentsMock = vi.hoisted(() => vi.fn());
+const listJoinRequestsMock = vi.hoisted(() => vi.fn());
+const listInvitesMock = vi.hoisted(() => vi.fn());
+
+vi.mock("react-router-dom", () => ({
+  useNavigate: () => vi.fn(),
 }));
 
-const mockAccessApi = vi.hoisted(() => ({
-  createOpenClawInvitePrompt: vi.fn(),
-  getInviteOnboarding: vi.fn(),
+vi.mock("@/lib/router", () => ({
+  Link: ({ to, children }: { to: string; children: React.ReactNode }) => <a href={to}>{children}</a>,
+  Navigate: ({ to }: { to: string }) => <div data-testid="navigate">{to}</div>,
+  useSearchParams: () => [new URLSearchParams(), vi.fn()],
 }));
-
-const mockAssetsApi = vi.hoisted(() => ({
-  uploadCompanyLogo: vi.fn(),
-}));
-
-const mockEnvironmentsApi = vi.hoisted(() => ({
-  list: vi.fn(),
-  capabilities: vi.fn(),
-  create: vi.fn(),
-  update: vi.fn(),
-  probe: vi.fn(),
-  probeConfig: vi.fn(),
-  archive: vi.fn(),
-}));
-
-const mockInstanceSettingsApi = vi.hoisted(() => ({
-  get: vi.fn(),
-  getExperimental: vi.fn(),
-}));
-
-const mockSecretsApi = vi.hoisted(() => ({
-  list: vi.fn(),
-}));
-
-const mockPushToast = vi.hoisted(() => vi.fn());
-const mockSetBreadcrumbs = vi.hoisted(() => vi.fn());
-const mockSetSelectedCompanyId = vi.hoisted(() => vi.fn());
 
 vi.mock("../api/companies", () => ({
-  companiesApi: mockCompaniesApi,
+  companiesApi: {
+    stopStatus: (companyId: string) => stopStatusMock(companyId),
+    emergencyStop: (companyId: string, reason: string | null) => emergencyStopMock(companyId, reason),
+    emergencyResume: (companyId: string) => emergencyResumeMock(companyId),
+    update: vi.fn(),
+    archive: vi.fn(),
+  },
 }));
 
-vi.mock("../api/access", () => ({
-  accessApi: mockAccessApi,
+vi.mock("@/api/access", () => ({
+  accessApi: {
+    listMembers: (companyId: string) => listMembersMock(companyId),
+    listJoinRequests: (companyId: string, status: string) => listJoinRequestsMock(companyId, status),
+    listInvites: (companyId: string, options: unknown) => listInvitesMock(companyId, options),
+    updateMember: vi.fn(),
+    archiveMember: vi.fn(),
+    approveJoinRequest: vi.fn(),
+    rejectJoinRequest: vi.fn(),
+  },
 }));
 
-vi.mock("../api/assets", () => ({
-  assetsApi: mockAssetsApi,
+vi.mock("@/api/assets", () => ({
+  assetsApi: {
+    uploadCompanyLogo: vi.fn(),
+  },
 }));
 
-vi.mock("../api/environments", () => ({
-  environmentsApi: mockEnvironmentsApi,
+vi.mock("@/api/agents", () => ({
+  agentsApi: {
+    list: (companyId: string) => listAgentsMock(companyId),
+  },
 }));
 
-vi.mock("../api/instanceSettings", () => ({
-  instanceSettingsApi: mockInstanceSettingsApi,
+vi.mock("@/api/issues", () => ({
+  issuesApi: {
+    list: vi.fn().mockResolvedValue([]),
+  },
 }));
 
-vi.mock("../api/secrets", () => ({
-  secretsApi: mockSecretsApi,
+const mockCompany = vi.hoisted(() => ({
+  id: "company-1",
+  name: "Acme Co",
+  description: "",
+  status: "active",
+  issuePrefix: "ACM",
+  logoUrl: null,
+  requireBoardApprovalForNewAgents: false,
+  defaultDecisionOwnerUserId: null,
+  budgetOwnerUserId: null,
+  aiBillingPolicy: "allow_paid" as const,
+  interactionResolverGovernance: {},
 }));
+const mockCompanies = vi.hoisted(() => [mockCompany]);
+const mockSetSelectedCompanyId = vi.hoisted(() => vi.fn());
+const mockSetBreadcrumbs = vi.hoisted(() => vi.fn());
+const mockPushToast = vi.hoisted(() => vi.fn());
+const mockHiddenSettings = vi.hoisted(() => new Set<string>());
 
-vi.mock("../context/BreadcrumbContext", () => ({
-  useBreadcrumbs: () => ({
-    setBreadcrumbs: mockSetBreadcrumbs,
-  }),
-}));
-
-vi.mock("../context/ToastContext", () => ({
-  useToast: () => ({
-    pushToast: mockPushToast,
-  }),
-  useToastActions: () => ({ pushToast: mockPushToast }),
-  useOptionalToastActions: () => ({ pushToast: mockPushToast }),
-}));
-
-vi.mock("../context/CompanyContext", () => ({
+vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({
-    companies: [{ id: "company-1", name: "Paperclip", issuePrefix: "PAP" }],
-    selectedCompany: null,
+    companies: mockCompanies,
     selectedCompanyId: "company-1",
+    selectedCompany: mockCompany,
     setSelectedCompanyId: mockSetSelectedCompanyId,
   }),
 }));
 
+vi.mock("@/context/BreadcrumbContext", () => ({
+  useBreadcrumbs: () => ({ setBreadcrumbs: mockSetBreadcrumbs }),
+}));
+
+vi.mock("@/context/SidebarContext", () => ({
+  useSidebar: () => ({ isMobile: false }),
+}));
+
+vi.mock("@/context/ToastContext", () => ({
+  useOptionalToastActions: () => ({ pushToast: mockPushToast }),
+  useToast: () => ({ pushToast: mockPushToast }),
+}));
+
+vi.mock("@/hooks/useCloudInstance", () => ({
+  useCloudInstance: () => null,
+}));
+
+vi.mock("@/hooks/useHiddenSettings", () => ({
+  useHiddenSettings: () => ({ hidden: mockHiddenSettings }),
+}));
+
+vi.mock("@/hooks/useCompanyLifecycleAccess", () => ({
+  useCompanyLifecycleAccess: () => ({
+    isKnown: true,
+    accessFor: () => ({ canArchive: false }),
+  }),
+}));
+
+vi.mock("@/plugins/slots", () => ({
+  usePluginSlots: () => ({ slots: [], isLoading: false, errorMessage: null }),
+}));
+
+vi.mock("../components/observability/AgentObservabilitySettings", () => ({
+  AgentObservabilitySettingsSection: () => <div data-testid="observability-settings" />,
+}));
+
+vi.mock("./InstanceGeneralSettings", () => ({
+  InstanceGeneralSettings: () => <div data-testid="instance-general-settings" />,
+}));
+
+vi.mock("@/components/access/InvitesSection", () => ({
+  InvitesSection: () => <div data-testid="invites-section" />,
+}));
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-class ResizeObserverStub {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-}
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-(globalThis as any).ResizeObserver = (globalThis as any).ResizeObserver ?? ResizeObserverStub;
 
-async function act(callback: () => void | Promise<void>) {
-  let result: void | Promise<void> = undefined;
-  flushSync(() => {
-    result = callback();
-  });
-  await result;
+function makeStopStatus(overrides: Partial<CompanyStopStatus> = {}): CompanyStopStatus {
+  return {
+    companyId: "company-1",
+    companyStatus: "active",
+    emergencyStopped: false,
+    pauseReason: null,
+    stopReason: null,
+    stoppedAt: null,
+    admissionBlocked: false,
+    queuedRuns: 0,
+    scheduledRetryRuns: 0,
+    activeRuns: 0,
+    activeBrowserSessions: 0,
+    activeControllerLeases: 0,
+    liveProviderSandboxes: 0,
+    terminationReceipts: 0,
+    unconfirmedLeaseCount: 0,
+    unconfirmedLeases: [],
+    verifiedStopped: false,
+    checkedAt: new Date("2026-12-12T10:00:00Z"),
+    ...overrides,
+  };
 }
 
 async function flushReact() {
@@ -117,284 +173,185 @@ async function flushReact() {
   });
 }
 
-async function waitForAssertion(assertion: () => void) {
-  let lastError: unknown;
-  for (let i = 0; i < 20; i += 1) {
-    await flushReact();
-    try {
-      assertion();
-      return;
-    } catch (error) {
-      lastError = error;
-    }
-  }
-  throw lastError;
-}
-
-const ENVIRONMENTS_PATH = "/company/settings/instance/environments";
-
-function getEnvironmentFormPage(): HTMLElement | null {
-  return document.body.querySelector("[data-testid='environment-form-page']");
-}
-
-function findAction(root: ParentNode, label: string): HTMLElement | undefined {
-  return Array.from(root.querySelectorAll<HTMLElement>("button,a")).find((element) => element.textContent?.trim() === label);
-}
-
-function click(element: Element | null | undefined) {
-  element?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-}
-
-function renderCompanyEnvironments(queryClient: QueryClient, initialPath = ENVIRONMENTS_PATH) {
-  return (
-    <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={[initialPath]}>
-        <TooltipProvider>
-          <Routes>
-            <Route path={ENVIRONMENTS_PATH} element={<CompanyEnvironments />} />
-            <Route path={`${ENVIRONMENTS_PATH}/new`} element={<CompanyEnvironments mode="create" />} />
-            <Route path={`${ENVIRONMENTS_PATH}/:environmentId/edit`} element={<CompanyEnvironments mode="edit" />} />
-          </Routes>
-        </TooltipProvider>
-      </MemoryRouter>
-    </QueryClientProvider>
-  );
-}
-
-describe("CompanyEnvironments", () => {
+describe("CompanySettings and CompanyAccess query deduplication", () => {
   let container: HTMLDivElement;
 
   beforeEach(() => {
     container = document.createElement("div");
     document.body.appendChild(container);
+    stopStatusMock.mockReset();
+    emergencyStopMock.mockReset();
+    emergencyResumeMock.mockReset();
+    listMembersMock.mockReset();
+    listAgentsMock.mockReset();
+    listJoinRequestsMock.mockReset();
+    listInvitesMock.mockReset();
 
-    mockInstanceSettingsApi.getExperimental.mockResolvedValue({
-      enableEnvironments: true,
-    });
-    mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: null });
-    mockEnvironmentsApi.list.mockResolvedValue([]);
-    mockEnvironmentsApi.capabilities.mockResolvedValue(
-      getEnvironmentCapabilities(AGENT_ADAPTER_TYPES),
+    stopStatusMock.mockResolvedValue(makeStopStatus());
+    emergencyStopMock.mockResolvedValue(
+      makeStopStatus({
+        companyStatus: "paused",
+        emergencyStopped: true,
+        pauseReason: "emergency_stop",
+        admissionBlocked: true,
+        verifiedStopped: true,
+      }),
     );
-    mockSecretsApi.list.mockResolvedValue([]);
-    mockCompaniesApi.update.mockResolvedValue({
-      id: "company-1",
-      name: "Paperclip",
-      description: null,
-      logoUrl: null,
-      issuePrefix: "PAP",
+    listMembersMock.mockResolvedValue({
+      members: [
+        {
+          id: "member-1",
+          companyId: "company-1",
+          principalType: "user",
+          principalId: "user-1",
+          status: "active",
+          membershipRole: "owner",
+          user: { id: "user-1", name: "Alice", email: "alice@example.com", image: null },
+        },
+      ],
+      access: {
+        currentUserRole: "owner",
+        canManageMembers: true,
+        canInviteUsers: true,
+        canApproveJoinRequests: false,
+      },
     });
+    listAgentsMock.mockResolvedValue([]);
+    listJoinRequestsMock.mockResolvedValue([]);
+    listInvitesMock.mockResolvedValue({ invites: [], nextOffset: null });
   });
 
   afterEach(() => {
     container.remove();
-    document.body.innerHTML = "";
-    vi.clearAllMocks();
   });
 
-  it("hides sandbox creation when no run-capable sandbox provider plugins are installed", async () => {
-    const root = createRoot(container);
+  it("reuses cached stop-status and members across General -> Members -> General tab switches", async () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
+    const root = createRoot(container);
 
     await act(async () => {
-      root.render(renderCompanyEnvironments(queryClient));
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <CompanySettings />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
     });
     await flushReact();
-    await flushReact();
 
-    const optionLabels = Array.from(container.querySelectorAll("option")).map((option) => option.textContent?.trim());
-
-    expect(optionLabels).not.toContain("Sandbox");
-    expect(container.textContent).not.toContain("Fake sandbox");
-    expect(container.textContent).not.toContain("Fake is the deterministic test provider");
+    expect(stopStatusMock).toHaveBeenCalledTimes(1);
+    expect(listMembersMock).toHaveBeenCalledTimes(1);
 
     await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <CompanyAccess />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(listMembersMock).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <CompanySettings />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(stopStatusMock).toHaveBeenCalledTimes(1);
+    expect(listMembersMock).toHaveBeenCalledTimes(1);
+
+    act(() => {
       root.unmount();
     });
   });
 
-  it("omits the Local driver option and lists Sandbox before SSH", async () => {
-    const root = createRoot(container);
+  it("still refetches stop-status when actively draining or after an emergency stop mutation", async () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
-    mockEnvironmentsApi.capabilities.mockResolvedValue(
-      getEnvironmentCapabilities(AGENT_ADAPTER_TYPES, {
-        sandboxProviders: {
-          "secure-plugin": {
-            status: "supported",
-            supportsSavedProbe: true,
-            supportsUnsavedProbe: true,
-            supportsRunExecution: true,
-            supportsReusableLeases: true,
-            displayName: "Secure Sandbox",
-            configSchema: { type: "object", properties: {} },
-          },
-        },
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <CompanySettings />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    expect(stopStatusMock).toHaveBeenCalledTimes(1);
+
+    const stopButton = Array.from(container.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Emergency STOP"),
+    );
+    expect(stopButton).toBeTruthy();
+    await act(async () => {
+      stopButton!.click();
+    });
+
+    const confirmButton = Array.from(container.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Stop everything now"),
+    );
+    expect(confirmButton).toBeTruthy();
+    await act(async () => {
+      confirmButton!.click();
+    });
+    await flushReact();
+
+    expect(emergencyStopMock).toHaveBeenCalledTimes(1);
+    expect(stopStatusMock).toHaveBeenCalledTimes(2);
+
+    stopStatusMock.mockResolvedValue(
+      makeStopStatus({
+        companyStatus: "paused",
+        emergencyStopped: true,
+        pauseReason: "emergency_stop",
+        admissionBlocked: true,
+        activeRuns: 1,
+        verifiedStopped: false,
       }),
     );
-
-    await act(async () => {
-      root.render(renderCompanyEnvironments(queryClient));
-    });
+    await queryClient.invalidateQueries({ queryKey: ["companies", "company-1", "stop-status"] });
     await flushReact();
-    await flushReact();
-
-    const addEnvironmentButton = container.querySelector('[aria-label="Add environment"]');
-    expect(addEnvironmentButton).toBeTruthy();
+    const callsBeforeRemount = stopStatusMock.mock.calls.length;
 
     await act(async () => {
-      click(addEnvironmentButton);
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <CompanyAccess />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
     });
-
-    await waitForAssertion(() => expect(getEnvironmentFormPage()).toBeTruthy());
-    const dialog = getEnvironmentFormPage();
-
-    const driverSelect = Array.from(dialog?.querySelectorAll("select") ?? [])
-      .find((select) => Array.from(select.options).some((option) => option.value === "ssh")) as
-      | HTMLSelectElement
-      | undefined;
-    expect(driverSelect).toBeTruthy();
-
-    const driverOptionValues = Array.from(driverSelect!.options).map((option) => option.value);
-    expect(driverOptionValues).not.toContain("local");
-    expect(driverOptionValues).toEqual(["sandbox", "ssh"]);
-
     await act(async () => {
-      root.unmount();
-    });
-  });
-
-  it("shows the Local driver option when editing an existing local environment", async () => {
-    const root = createRoot(container);
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    mockEnvironmentsApi.list.mockResolvedValue([
-      {
-        id: "env-local",
-        companyId: "company-1",
-        name: "Local host",
-        description: null,
-        driver: "local",
-        status: "active",
-        config: {},
-        metadata: null,
-        createdAt: new Date("2026-04-25T00:00:00.000Z"),
-        updatedAt: new Date("2026-04-25T00:00:00.000Z"),
-      },
-    ]);
-
-    await act(async () => {
-      root.render(renderCompanyEnvironments(queryClient));
-    });
-    await flushReact();
-    await flushReact();
-
-    const editButton = findAction(container, "Edit");
-    expect(editButton).toBeTruthy();
-
-    await act(async () => {
-      click(editButton);
-    });
-
-    await waitForAssertion(() => expect(getEnvironmentFormPage()).toBeTruthy());
-    const dialog = getEnvironmentFormPage();
-
-    const driverSelect = Array.from(dialog?.querySelectorAll("select") ?? [])
-      .find((select) => Array.from(select.options).some((option) => option.value === "ssh")) as
-      | HTMLSelectElement
-      | undefined;
-    expect(driverSelect).toBeTruthy();
-
-    const driverOptionValues = Array.from(driverSelect!.options).map((option) => option.value);
-    expect(driverOptionValues).toContain("local");
-    expect(driverSelect!.value).toBe("local");
-
-    await act(async () => {
-      root.unmount();
-    });
-  });
-
-  it("preserves sandbox config when re-selecting the same provider while editing", async () => {
-    const root = createRoot(container);
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    mockEnvironmentsApi.list.mockResolvedValue([
-      {
-        id: "env-1",
-        companyId: "company-1",
-        name: "Secure Sandbox",
-        description: null,
-        driver: "sandbox",
-        status: "active",
-        config: {
-          provider: "secure-plugin",
-          template: "saved-template",
-        },
-        metadata: null,
-        createdAt: new Date("2026-04-25T00:00:00.000Z"),
-        updatedAt: new Date("2026-04-25T00:00:00.000Z"),
-      },
-    ]);
-    mockEnvironmentsApi.capabilities.mockResolvedValue(
-      getEnvironmentCapabilities(AGENT_ADAPTER_TYPES, {
-        sandboxProviders: {
-          "secure-plugin": {
-            status: "supported",
-            supportsSavedProbe: true,
-            supportsUnsavedProbe: true,
-            supportsRunExecution: true,
-            supportsReusableLeases: true,
-            displayName: "Secure Sandbox",
-            configSchema: {
-              type: "object",
-              properties: {
-                template: { type: "string", title: "Template" },
-              },
-            },
-          },
-        },
-      }),
-    );
-
-    await act(async () => {
-      root.render(renderCompanyEnvironments(queryClient));
-    });
-    await flushReact();
-    await flushReact();
-
-    expect(container.textContent).toContain("Secure Sandbox");
-
-    const editButton = findAction(container, "Edit");
-    expect(editButton).toBeTruthy();
-
-    await act(async () => {
-      click(editButton);
-    });
-
-    await waitForAssertion(() => expect(getEnvironmentFormPage()).toBeTruthy());
-    const dialog = getEnvironmentFormPage();
-
-    const providerSelect = Array.from(dialog?.querySelectorAll("select") ?? []).find((select) =>
-      Array.from(select.options).some((option) => option.value === "secure-plugin"),
-    ) as HTMLSelectElement | undefined;
-    expect(providerSelect).toBeTruthy();
-
-    await act(async () => {
-      providerSelect!.value = "secure-plugin";
-      providerSelect!.dispatchEvent(new Event("change", { bubbles: true }));
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <CompanySettings />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
     });
     await flushReact();
 
-    const templateInput = Array.from(dialog?.querySelectorAll("input") ?? [])
-      .find((input) => (input as HTMLInputElement).value === "saved-template") as HTMLInputElement | undefined;
-    expect(templateInput?.value).toBe("saved-template");
+    expect(stopStatusMock.mock.calls.length).toBeGreaterThan(callsBeforeRemount);
 
-    await act(async () => {
+    act(() => {
       root.unmount();
     });
   });

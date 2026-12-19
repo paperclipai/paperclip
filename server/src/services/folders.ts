@@ -13,6 +13,7 @@ import type {
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 
 const MAX_FOLDER_DEPTH = 4;
+const MAX_ANCESTOR_WALK_DEPTH = 64;
 const RESERVED_ROOT_SLUGS = new Set(["bundled", "my", "projects"]);
 const RESERVED_CHILD_ROOT_SYSTEM_KEYS = new Set(["my", "projects"]);
 
@@ -156,6 +157,36 @@ export function folderService(db: Db, mutationLockHeld = false) {
       .groupBy(companySkills.folderId);
   }
 
+  function descendantIdsFromViews(views: Folder[], folderId: string, includeSubtree: boolean): Set<string> {
+    const target = views.find((folder) => folder.id === folderId);
+    if (!target || target.kind !== "skill") throw notFound("Skill folder not found");
+    if (!includeSubtree) return new Set([folderId]);
+    const children = new Map<string, string[]>();
+    for (const folder of views) {
+      if (!folder.parentId) continue;
+      const list = children.get(folder.parentId);
+      if (list) list.push(folder.id);
+      else children.set(folder.parentId, [folder.id]);
+    }
+    const result = new Set([folderId]);
+    const queue = [folderId];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      for (const childId of children.get(current) ?? []) {
+        if (result.has(childId)) throw unprocessable("Folder hierarchy contains a cycle");
+        result.add(childId);
+        queue.push(childId);
+      }
+    }
+    return result;
+  }
+
+  async function listViews(companyId: string, kind: FolderKind): Promise<Folder[]> {
+    const folderRows = await getRows(companyId, kind);
+    const views = buildFolderViews(folderRows);
+    return folderRows.map((row) => views.get(row.id)!);
+  }
+
   async function list(companyId: string, kind: FolderKind): Promise<FolderListResult> {
     const [folderRows, countRows] = await Promise.all([
       getRows(companyId, kind),
@@ -180,19 +211,50 @@ export function folderService(db: Db, mutationLockHeld = false) {
   }
 
   async function isBundledFolder(companyId: string, folderId: string) {
-    let current = await getFolder(companyId, folderId);
-    const visited = new Set<string>();
-    while (current) {
-      if (current.systemKey === "bundled") return true;
-      if (!current.parentId || visited.has(current.id)) return false;
-      visited.add(current.id);
-      current = await getFolder(companyId, current.parentId);
-    }
-    return false;
+    const [row] = await db.execute<{ isBundled: boolean }>(sql`
+      with recursive ancestors(id, parent_id, system_key, visited, depth) as (
+        select
+          f.id,
+          f.parent_id,
+          f.system_key,
+          array[f.id] as visited,
+          1 as depth
+        from ${folders} f
+        where f.company_id = ${companyId}
+          and f.id = ${folderId}
+        union all
+        select
+          p.id,
+          p.parent_id,
+          p.system_key,
+          a.visited || p.id,
+          a.depth + 1
+        from ancestors a
+        join ${folders} p
+          on p.id = a.parent_id
+          and p.company_id = ${companyId}
+        where a.parent_id is not null
+          and a.system_key is distinct from 'bundled'
+          and a.depth < ${MAX_ANCESTOR_WALK_DEPTH}
+          and not (p.id = any(a.visited))
+      )
+      select exists (
+        select 1
+        from ancestors
+        where system_key = 'bundled'
+      ) as "isBundled"
+    `);
+    return Boolean(row?.isBundled);
+  }
+
+  async function isFolderInBundledTree(companyId: string, folder: Folder) {
+    if (folder.systemKey === "bundled") return true;
+    if (!folder.parentId) return false;
+    return isBundledFolder(companyId, folder.parentId);
   }
 
   async function assertMutableFolder(companyId: string, folder: Folder) {
-    if (folder.systemKey || await isBundledFolder(companyId, folder.id)) {
+    if (folder.systemKey || await isFolderInBundledTree(companyId, folder)) {
       throw forbidden("System-managed folders cannot be changed");
     }
   }
@@ -201,7 +263,7 @@ export function folderService(db: Db, mutationLockHeld = false) {
     if (!parentId) return null;
     const parent = await getFolder(companyId, parentId);
     if (!parent || parent.kind !== kind) throw notFound("Parent folder not found");
-    if (await isBundledFolder(companyId, parent.id)) throw forbidden("Bundled folders are read-only");
+    if (await isFolderInBundledTree(companyId, parent)) throw forbidden("Bundled folders are read-only");
     if (
       parent.kind === "skill"
       && parent.parentId === null
@@ -357,7 +419,7 @@ export function folderService(db: Db, mutationLockHeld = false) {
   async function validateSkillFolder(companyId: string, folderId: string, options?: { allowBundled?: boolean }) {
     const folder = await getFolder(companyId, folderId);
     if (!folder || folder.kind !== "skill") throw notFound("Skill folder not found");
-    if (!options?.allowBundled && await isBundledFolder(companyId, folder.id)) {
+    if (!options?.allowBundled && await isFolderInBundledTree(companyId, folder)) {
       throw forbidden("Bundled folders are read-only");
     }
     return folder;
@@ -368,7 +430,7 @@ export function folderService(db: Db, mutationLockHeld = false) {
       const target = await getFolder(companyId, input.folderId);
       if (!target) throw notFound("Folder not found");
       if (target.kind !== input.kind) throw unprocessable("Folder kind must match item kind");
-      if (await isBundledFolder(companyId, target.id)) throw forbidden("Bundled folders are read-only");
+      if (await isFolderInBundledTree(companyId, target)) throw forbidden("Bundled folders are read-only");
     }
     if (input.kind === "routine") {
       const row = await db
@@ -544,14 +606,23 @@ export function folderService(db: Db, mutationLockHeld = false) {
     throw conflict("Could not create project skill folder");
   }
 
+  async function findCurrentBundledCategory(companyId: string, systemKey: string, name: string) {
+    const rows = await getRows(companyId, "skill");
+    const existing = rows.find((row) => row.systemKey === systemKey);
+    if (!existing || existing.name !== name || !rows.some((row) => row.systemKey === "bundled")) return null;
+    return buildFolderViews(rows).get(existing.id) ?? null;
+  }
+
   async function ensureBundledCategory(companyId: string, category: string): Promise<Folder> {
-    if (!mutationLockHeld) {
-      return withCompanyFolderLock(companyId, (lockedDb) => folderService(lockedDb, true).ensureBundledCategory(companyId, category));
-    }
-    const root = await ensureContainer(companyId, "bundled", "Bundled");
     const name = normalizeName(category);
     const slug = normalizeFolderSlug(category);
     const systemKey = `bundled:${slug}`;
+    if (!mutationLockHeld) {
+      const current = await findCurrentBundledCategory(companyId, systemKey, name);
+      if (current) return current;
+      return withCompanyFolderLock(companyId, (lockedDb) => folderService(lockedDb, true).ensureBundledCategory(companyId, category));
+    }
+    const root = await ensureContainer(companyId, "bundled", "Bundled");
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const resolved = await uniqueSystemSlug(companyId, root.id, slug, systemKey, "bundled");
       if (resolved.id) {
@@ -576,16 +647,15 @@ export function folderService(db: Db, mutationLockHeld = false) {
     throw conflict("Could not create bundled skill folder");
   }
 
-  async function pruneEmptyBundledCategories(companyId: string, retainedCategories: string[]): Promise<void> {
-    if (!mutationLockHeld) {
-      return withCompanyFolderLock(companyId, (lockedDb) => folderService(lockedDb, true).pruneEmptyBundledCategories(companyId, retainedCategories));
-    }
-    const root = await findSystemFolder(companyId, "bundled");
-    if (!root) return;
-    const rows = await getRows(companyId, "skill");
+  async function emptyBundledCategoryIds(companyId: string, retainedCategories: string[], rows: FolderRow[]) {
+    const root = rows.find((row) => row.kind === "skill" && row.systemKey === "bundled");
+    if (!root) return [];
     const retainedSystemKeys = new Set(
       retainedCategories.map((category) => `bundled:${normalizeFolderSlug(category)}`),
     );
+    const candidates = rows.filter((row) => row.parentId === root.id && row.systemKey?.startsWith("bundled:")
+      && !retainedSystemKeys.has(row.systemKey));
+    if (candidates.length === 0) return [];
     const usedFolderIds = new Set(
       await db
         .select({ folderId: companySkills.folderId })
@@ -594,15 +664,23 @@ export function folderService(db: Db, mutationLockHeld = false) {
         .then((skills) => skills.flatMap((skill) => skill.folderId ? [skill.folderId] : [])),
     );
     const parentIds = new Set(rows.flatMap((row) => row.parentId ? [row.parentId] : []));
-    for (const row of rows) {
-      if (row.parentId !== root.id || !row.systemKey?.startsWith("bundled:")) continue;
-      if (retainedSystemKeys.has(row.systemKey) || usedFolderIds.has(row.id) || parentIds.has(row.id)) continue;
-      await db.delete(folders).where(and(eq(folders.companyId, companyId), eq(folders.id, row.id)));
+    return candidates.filter((row) => !usedFolderIds.has(row.id) && !parentIds.has(row.id)).map((row) => row.id);
+  }
+
+  async function pruneEmptyBundledCategories(companyId: string, retainedCategories: string[]): Promise<void> {
+    if (!mutationLockHeld) {
+      if ((await emptyBundledCategoryIds(companyId, retainedCategories, await getRows(companyId, "skill"))).length === 0) return;
+      return withCompanyFolderLock(companyId, (lockedDb) => folderService(lockedDb, true).pruneEmptyBundledCategories(companyId, retainedCategories));
+    }
+    for (const id of await emptyBundledCategoryIds(companyId, retainedCategories, await getRows(companyId, "skill"))) {
+      await db.delete(folders).where(and(eq(folders.companyId, companyId), eq(folders.id, id)));
     }
   }
 
   return {
     list,
+    listViews,
+    descendantIdsFromViews,
     create,
     update,
     moveFolder,

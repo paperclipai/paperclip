@@ -14,6 +14,7 @@ import {
   uuid,
 } from "drizzle-orm/pg-core";
 import type {
+  ChatExecutionDefaults,
   ChatAdapterCapabilities,
   ChatConcurrencyPolicy,
   ChatDeliveryState,
@@ -65,9 +66,11 @@ export const chatEndpoints = pgTable(
     botDisplayName: text("bot_display_name"),
     botAvatarUrl: text("bot_avatar_url"),
     communicationInstructions: text("communication_instructions").notNull().default(""),
+    executionDefaults: jsonb("execution_defaults").$type<ChatExecutionDefaults>(),
     allowDirectMessages: boolean("allow_direct_messages")
       .notNull()
       .default(true),
+    requireAtMention: boolean("require_at_mention").notNull().default(false),
     allowGroupChats: boolean("allow_group_chats").notNull().default(false),
     allowUnlinkedPeople: boolean("allow_unlinked_people")
       .notNull()
@@ -117,7 +120,7 @@ export const chatEndpoints = pgTable(
     check("chat_endpoints_email_policy_check", sql`${table.provider} <> 'agentmail' or (${table.publicationMode} = 'explicit' and ${table.externalExecutionPolicy} = 'agent')`),
     check(
       "chat_endpoints_provider_check",
-      sql`${table.provider} in ('slack', 'github', 'discord', 'microsoft-teams', 'telegram', 'agentmail', 'imessage-photon')`,
+      sql`${table.provider} in ('slack', 'github', 'discord', 'microsoft-teams', 'telegram', 'speko', 'agentmail', 'imessage-photon')`,
     ),
     check(
       "chat_endpoints_status_check",
@@ -219,6 +222,7 @@ export const chatEndpointResources = pgTable(
       .notNull()
       .default("available"),
     enabled: boolean("enabled").notNull().default(false),
+    executionDefaults: jsonb("execution_defaults").$type<ChatExecutionDefaults>(),
     metadata: jsonb("metadata")
       .$type<Record<string, unknown>>()
       .notNull()
@@ -282,7 +286,7 @@ export const chatExternalPrincipals = pgTable(
   (table) => [
     check(
       "chat_external_principals_provider_check",
-      sql`${table.provider} in ('slack', 'github', 'discord', 'microsoft-teams', 'telegram', 'agentmail', 'imessage-photon')`,
+      sql`${table.provider} in ('slack', 'github', 'discord', 'microsoft-teams', 'telegram', 'speko', 'agentmail', 'imessage-photon')`,
     ),
     check(
       "chat_external_principals_kind_check",
@@ -396,6 +400,14 @@ export const chatConversations = pgTable(
       sql`${table.state} in ('active', 'waiting', 'completed', 'unavailable', 'endpoint_removed')`,
     ),
     index("chat_conversations_issue_idx").on(table.companyId, table.issueId),
+    index("chat_conversations_company_active_issue_idx")
+      .on(table.companyId, table.issueId, table.endpointId, table.state)
+      .where(sql`${table.state} IN ('active', 'waiting')`)
+      .concurrently(),
+    index("chat_conversations_company_waiting_endpoint_issue_idx")
+      .on(table.companyId, table.endpointId, table.issueId)
+      .where(sql`${table.state} = 'waiting'`)
+      .concurrently(),
     uniqueIndex("chat_conversations_thread_uq").on(
       table.endpointId,
       table.externalConversationId,
@@ -474,6 +486,31 @@ export const chatDeliveries = pgTable(
       sql`${table.state} in ('received', 'filtered', 'processing', 'processed', 'retry', 'failed')`,
     ),
     index("chat_deliveries_work_idx").on(table.state, table.nextAttemptAt),
+    // Per-endpoint open delivery work (conversation queue, email worker, global open sweep).
+    index("chat_deliveries_open_endpoint_idx")
+      .on(
+        table.endpointId,
+        sql`(${table.normalizedEvent}->'conversation'->>'externalThreadId')`,
+        table.state,
+        table.nextAttemptAt,
+      )
+      .where(sql`${table.state} in ('received', 'retry', 'processing')`)
+      .concurrently(),
+    // Lifecycle edit/delete/restore lookups by endpoint and target provider event id.
+    index("chat_deliveries_lifecycle_target_idx")
+      .on(
+        table.endpointId,
+        sql`(${table.normalizedEvent}->'message'->>'targetProviderEventId')`,
+      )
+      .where(
+        sql`${table.eventKind} in ('message_updated', 'message_deleted', 'message_restored')`,
+      )
+      .concurrently(),
+    // Conversation-scoped delivery chronology lookups (run preparation, stop cutoffs, reviews).
+    index("chat_deliveries_company_conversation_created_idx")
+      .on(table.companyId, table.conversationId, table.createdAt, table.id)
+      .where(sql`${table.conversationId} is not null`)
+      .concurrently(),
     unique("chat_deliveries_company_id_uq").on(table.companyId, table.id),
     uniqueIndex("chat_deliveries_event_uq").on(
       table.endpointId,
@@ -483,6 +520,11 @@ export const chatDeliveries = pgTable(
       table.endpointId,
       table.deduplicationKey,
     ),
+    // Review checks find their delivery by the GitHub webhook delivery id.
+    index("chat_deliveries_github_automatic_delivery_idx")
+      .on(table.endpointId, sql`(${table.normalizedEvent}->'githubAutomatic'->'context'->>'deliveryId')`)
+      .where(sql`(${table.normalizedEvent}->'githubAutomatic'->'context'->>'deliveryId') is not null`)
+      .concurrently(),
     foreignKey({
       columns: [table.companyId, table.endpointId],
       foreignColumns: [chatEndpoints.companyId, chatEndpoints.id],
@@ -560,6 +602,20 @@ export const chatPublications = pgTable(
       name: "chat_publications_company_comment_fk",
     }),
     index("chat_publications_work_idx").on(table.state, table.nextAttemptAt),
+    index("chat_publications_company_conversation_created_idx")
+      .on(table.companyId, table.conversationId, table.createdAt)
+      .concurrently(),
+    index("chat_publications_company_conversation_open_idx")
+      .on(table.companyId, table.conversationId, table.createdAt)
+      .where(
+        sql`${table.state} IN ('pending', 'streaming', 'retry', 'delivery_unknown', 'failed', 'awaiting_consent')`,
+      )
+      .concurrently(),
+    index("chat_publications_company_issue_created_idx")
+      .on(table.companyId, table.issueId, table.createdAt)
+      .concurrently(),
+    index("chat_publications_comment_destination_idx").on(table.companyId, table.commentId, table.endpointId, table.conversationId)
+      .where(sql`${table.commentId} is not null`),
     uniqueIndex("chat_publications_idempotency_uq").on(
       table.companyId,
       table.idempotencyKey,
@@ -632,6 +688,23 @@ export const chatMessageLinks = pgTable(
       table.conversationId,
       table.providerMessageId,
     ),
+    // Source-comment and delivery lookups (GitHub review waits and checks).
+    // These also serve the comment and delivery `on delete set null` actions.
+    index("chat_message_links_company_comment_idx")
+      .on(table.companyId, table.commentId)
+      .where(sql`${table.commentId} is not null`)
+      .concurrently(),
+    index("chat_message_links_delivery_idx")
+      .on(table.deliveryId)
+      .where(sql`${table.deliveryId} is not null`)
+      .concurrently(),
+    index("chat_message_links_company_conversation_direction_idx")
+      .on(table.companyId, table.conversationId, table.direction, table.commentId)
+      .concurrently(),
+    index("chat_message_links_company_publication_idx")
+      .on(table.companyId, table.publicationId)
+      .where(sql`${table.publicationId} is not null`)
+      .concurrently(),
     foreignKey({
       columns: [table.companyId, table.conversationId],
       foreignColumns: [chatConversations.companyId, chatConversations.id],
@@ -669,10 +742,77 @@ export const chatActions = pgTable(
       .defaultNow(),
   },
   (table) => [
+    index("chat_actions_continuation_work_idx")
+      .on(table.companyId, table.id)
+      .where(sql`${table.kind} = 'interaction_wakeup' AND ${table.status} IN ('issued', 'processing')`),
+    index("chat_actions_inbound_wakeup_work_idx")
+      .on(table.deliveryId, table.companyId, table.endpointId)
+      .where(
+        sql`${table.kind} = 'inbound_wakeup' AND ${table.deliveryId} IS NOT NULL AND ${table.status} IN ('issued', 'processing')`,
+      )
+      .concurrently(),
+    index("chat_actions_confirmation_recovery_idx")
+      .on(table.companyId, table.id)
+      .where(sql`${table.kind} = 'confirmation_response' AND ${table.status} = 'processing'`),
     uniqueIndex("chat_actions_provider_action_uq").on(
       table.endpointId,
       table.providerActionId,
     ),
+    // Chat-admission checks read an issue's inbound input and its failed-run
+    // retries by company and payload issue id.
+    index("chat_actions_company_issue_kind_idx")
+      .on(table.companyId, sql`(${table.payload}->>'issueId')`, table.kind, table.status)
+      .where(sql`${table.kind} IN ('inbound_wakeup', 'failed_run_retry')`)
+      .concurrently(),
+    // Global inbound wake-notice sweeps iterate settled inbound_wakeup actions
+    // in (created_at, id) keyset order without overlapping chat_actions_pending_work_idx.
+    index("chat_actions_wake_notice_created_idx")
+      .on(table.createdAt, table.id)
+      .where(sql`${table.kind} = 'inbound_wakeup' AND ${table.status} IN ('processed', 'failed')`)
+      .concurrently(),
+    // Board-reply receipt lookups and Slack publication authorization filter by
+    // company, kind = 'slack_board_message', and payload commentId.
+    index("chat_actions_slack_board_comment_idx")
+      .on(table.companyId, sql`(${table.payload}->>'commentId')`, table.createdAt)
+      .where(sql`${table.kind} = 'slack_board_message' AND (${table.payload}->>'commentId') IS NOT NULL`)
+      .concurrently(),
+    // Slack idle-incoming proof scans form lifecycle actions per endpoint in id order.
+    index("chat_actions_slack_form_endpoint_id_idx")
+      .on(table.endpointId, table.id)
+      .where(
+        sql`${table.kind} IN ('slack_form_owner', 'slack_form_grant', 'slack_form_session', 'question_form_open', 'question_form_submit')`,
+      )
+      .concurrently(),
+    index("chat_actions_github_stale_head_idx").on(table.companyId, table.endpointId,
+      sql`(${table.payload}->'event'->>'deliveryId')`).where(sql`${table.kind} = 'github_review_check'
+        and ${table.status} = 'cancelled' and ${table.result}->>'code' = 'stale_head'`),
+    index("chat_actions_github_check_work_idx").on(table.id).where(sql`${table.kind} = 'github_review_check'
+      and (${table.status} = 'received' or (${table.status} = 'failed' and ${table.result}->>'retryable' = 'true'))`),
+    index("chat_actions_github_task_publications_idx")
+      .on(table.companyId, table.endpointId, sql`(${table.payload}->'session'->>'issueId')`, table.updatedAt)
+      .where(sql`${table.kind} = 'github_review_publication' and ${table.status} = 'processed'`)
+      .concurrently(),
+    index("chat_actions_github_run_publications_idx")
+      .on(
+        table.companyId,
+        table.endpointId,
+        sql`(${table.payload}->'session'->>'issueId')`,
+        sql`(${table.payload}->'session'->>'runId')`,
+      )
+      .where(sql`${table.kind} = 'github_review_publication'`)
+      .concurrently(),
+    index("chat_actions_pending_work_idx")
+      .on(table.kind, table.createdAt, table.id)
+      .where(
+        sql`${table.status} IN ('received', 'processing', 'queued', 'provider_confirmed', 'admitting', 'resolving', 'validating', 'dispatching') OR (${table.kind} = 'failed_run_retry' AND ${table.status} IN ('issued', 'processing')) OR (${table.status} = 'failed' AND ${table.result}->>'retryable' = 'true')`,
+      )
+      .concurrently(),
+    index("chat_actions_github_terminal_work_idx").on(table.id).where(sql`${table.kind} = 'github_response_comment'
+      and ${table.status} = 'processed' and ${table.deliveryId} is not null
+      and coalesce(${table.result}->>'final', 'false') <> 'true'`),
+    index("chat_actions_github_ack_work_idx").on(table.id).where(sql`${table.kind} = 'github_response_comment'
+      and ${table.deliveryId} is not null and coalesce(${table.result}->>'final', 'false') <> 'true'
+      and (${table.status} = 'received' or (${table.status} = 'failed' and ${table.result}->>'retryable' = 'true'))`),
     foreignKey({
       columns: [table.companyId, table.deliveryId],
       foreignColumns: [chatDeliveries.companyId, chatDeliveries.id],

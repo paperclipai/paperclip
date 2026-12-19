@@ -14,19 +14,25 @@ import {
   ConfigurationIncompleteFailure,
   createHeartbeatRunPreparation,
   resolveExecutionRunAdapterConfig,
+  readHeartbeatWakeComments,
 } from "./run-preparation.js";
 
 // Existing integration suites exercise the real database and dispatch path.
 // These results isolate the factory binding and preparation query order.
 function databaseWithResults(...results: unknown[][]) {
   const scopes: unknown[][] = [];
+  const joinScopes: unknown[][] = [];
+  const dialect = new PgDialect();
   const select = vi.fn(() => {
     const rows = results.shift() ?? [];
     const query = {
       from: () => query,
-      leftJoin: () => query,
+      leftJoin: (_table: unknown, condition: SQL) => {
+        joinScopes.push(dialect.sqlToQuery(condition).params);
+        return query;
+      },
       where: (condition: SQL) => {
-        scopes.push(new PgDialect().sqlToQuery(condition).params);
+        scopes.push(dialect.sqlToQuery(condition).params);
         return query;
       },
       orderBy: () => query,
@@ -35,7 +41,13 @@ function databaseWithResults(...results: unknown[][]) {
     };
     return query;
   });
-  return { db: { select } as unknown as Db, select, scopes };
+  return { db: { select } as unknown as Db, select, scopes, joinScopes };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(complete => { resolve = complete; });
+  return { promise, resolve };
 }
 
 const emptyRoutineContext = { routineId: null, env: null, responsibleUserId: null };
@@ -71,18 +83,23 @@ describe("heartbeat run preparation module", () => {
   });
 
   it("keeps the pinned routine environment and original run identity", async () => {
-    const database = databaseWithResults(
-      [{ routineRevisionId: "revision-one", responsibleUserId: "run-owner" }],
-      [{ snapshot: { version: 1, routine: { env: { PINNED_FLAG: "original" }, responsibleUserId: "snapshot-owner" } }, responsibleUserId: "revision-owner" }],
-    );
+    const database = databaseWithResults([{
+      routineId: "routine-one",
+      env: { PINNED_FLAG: "current" },
+      responsibleUserId: "routine-owner",
+      runId: "routine-run-one",
+      runResponsibleUserId: "run-owner",
+      revisionResponsibleUserId: "revision-owner",
+      snapshot: { version: 1, routine: { env: { PINNED_FLAG: "original" }, responsibleUserId: "snapshot-owner" } },
+    }]);
     const result = await createHeartbeatRunPreparation(database.db).getRoutineEnvForExecutionIssue(
       "company-one",
       { originKind: "routine_execution", originId: "routine-one", originRunId: "routine-run-one" },
     );
     expect(result).toEqual({ routineId: "routine-one", env: { PINNED_FLAG: "original" }, responsibleUserId: "run-owner" });
-    expect(database.scopes[0]).toEqual(expect.arrayContaining(["company-one", "routine-one", "routine-run-one"]));
-    expect(database.scopes[1]).toEqual(expect.arrayContaining(["company-one", "routine-one", "revision-one"]));
-    expect(database.select).toHaveBeenCalledTimes(2);
+    expect(database.scopes).toEqual([["company-one", "routine-one"]]);
+    expect(database.joinScopes).toEqual([["company-one", "routine-run-one"], ["company-one"]]);
+    expect(database.select).toHaveBeenCalledOnce();
   });
 
   it("uses the latest wake comment's author even when query rows arrive out of order", async () => {
@@ -118,6 +135,42 @@ describe("heartbeat run preparation module", () => {
     expect(database.scopes[0]).toContain("company-one");
     expect(database.scopes[1]).toEqual(expect.arrayContaining(["company-one", "user", "active", "owner"]));
     expect(database.select).toHaveBeenCalledTimes(2);
+  });
+
+  it("scopes one selected-comment snapshot for both wake consumers", async () => {
+    const database = databaseWithResults([{ id: "comment-one", body: "selected wake" }]);
+    expect(await readHeartbeatWakeComments(database.db, "company-one", "issue-one", ["comment-one"]))
+      .toEqual([{ id: "comment-one", body: "selected wake" }]);
+    expect(database.scopes[0]).toEqual(expect.arrayContaining(["company-one", "issue-one", "comment-one"]));
+    expect(await readHeartbeatWakeComments(database.db, "company-one", "issue-one", [])).toEqual([]);
+    expect(database.select).toHaveBeenCalledOnce();
+  });
+
+  it("settles independent binding checks before surfacing a failure or resolving values", async () => {
+    const projectCheck = deferred<[]>();
+    const firstFailure = new Error("agent binding check failed");
+    const secretsSvc = {
+      resolveAdapterConfigForRuntime: vi.fn(), resolveEnvBindings: vi.fn(),
+      collectMissingRuntimeBindings: vi.fn(async (_company, _env, context) => {
+        if (context.consumerType === "agent") throw firstFailure;
+        return context.consumerType === "project" ? projectCheck.promise : [];
+      }),
+      collectMissingAdapterConfigRuntimeBindings: vi.fn(async () => []),
+    };
+    let settled = false;
+    const opening = resolveExecutionRunAdapterConfig({
+      companyId: "company-one", agentId: "agent-one", projectId: "project-one",
+      environmentId: "environment-one", environmentEnv: { SHARED: "environment" },
+      executionRunConfig: { env: { SHARED: "agent" } }, projectEnv: { SHARED: "project" }, secretsSvc,
+    });
+    void opening.then(() => { settled = true; }, () => { settled = true; });
+    await vi.waitFor(() => expect(secretsSvc.collectMissingRuntimeBindings).toHaveBeenCalledTimes(3));
+    expect(secretsSvc.collectMissingAdapterConfigRuntimeBindings).toHaveBeenCalledOnce();
+    expect(settled).toBe(false);
+    expect(secretsSvc.resolveAdapterConfigForRuntime).not.toHaveBeenCalled();
+    expect(secretsSvc.resolveEnvBindings).not.toHaveBeenCalled();
+    projectCheck.resolve([]);
+    await expect(opening).rejects.toBe(firstFailure);
   });
 
   it("keeps missing scoped credentials as a pre-dispatch failure", async () => {

@@ -1,10 +1,9 @@
-import { createContext, useContext, useMemo, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { buildRoutineMentionHref, buildSkillMentionHref } from "@paperclipai/shared";
-import { companySkillsApi } from "../api/companySkills";
+import { companySkillsAutocompleteQueryOptions } from "../lib/companySkillsAutocompleteQuery";
 import { routinesApi } from "../api/routines";
 import { useCompany } from "./CompanyContext";
-import { queryKeys } from "../lib/queryKeys";
 
 export interface SkillCommandOption {
   id: string;
@@ -43,27 +42,67 @@ export type SlashCommandOption = SkillCommandOption | RoutineCommandOption | Act
 
 interface EditorAutocompleteContextValue {
   slashCommands: SlashCommandOption[];
+  /** Starts the skills and routines reads. Editors call it when they mount. */
+  requestSlashCommands: () => void;
 }
 
 const EditorAutocompleteContext = createContext<EditorAutocompleteContextValue>({
   slashCommands: [],
+  requestSlashCommands: () => {},
 });
 
+const AUTOCOMPLETE_STALE_TIME_MS = 5 * 60_000;
+
+/**
+ * Slash-command options for Markdown editors. Most pages have no editor, so
+ * the provider reads lightweight skill and routine autocomplete items only
+ * after the first editor mounts. Routines autocomplete uses an isolated query
+ * key prefix so background routine-run live invalidations (`["routines"]`) do
+ * not trigger redundant autocomplete refetches.
+ */
 export function EditorAutocompleteProvider({ children }: { children: ReactNode }) {
   const { selectedCompanyId } = useCompany();
+  const queryClient = useQueryClient();
+  const [requested, setRequested] = useState(false);
+  const requestedRef = useRef(false);
+  const requestSlashCommands = useCallback(() => {
+    if (!requestedRef.current) {
+      requestedRef.current = true;
+      setRequested(true);
+      return;
+    }
+    if (!selectedCompanyId) return;
+    const routinesQueryKey = ["editor-autocomplete", "routines", selectedCompanyId] as const;
+    const routinesQuery = queryClient.getQueryCache().find({
+      queryKey: routinesQueryKey,
+      exact: true,
+    });
+    if (
+      routinesQuery
+      && routinesQuery.state.dataUpdatedAt > 0
+      && routinesQuery.state.fetchStatus !== "fetching"
+      && routinesQuery.isStale()
+    ) {
+      void queryClient.refetchQueries({
+        queryKey: routinesQueryKey,
+        exact: true,
+        stale: true,
+      });
+    }
+  }, [queryClient, selectedCompanyId]);
+  const skillsAutocompleteQuery = companySkillsAutocompleteQueryOptions(selectedCompanyId);
   const { data: companySkills = [] } = useQuery({
-    queryKey: selectedCompanyId
-      ? queryKeys.companySkills.list(selectedCompanyId)
-      : ["company-skills", "__none__"],
-    queryFn: () => companySkillsApi.list(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
+    ...skillsAutocompleteQuery,
+    enabled: skillsAutocompleteQuery.enabled && requested,
   });
   const { data: routines = [] } = useQuery({
     queryKey: selectedCompanyId
-      ? queryKeys.routines.list(selectedCompanyId)
-      : ["routines", "__none__", "__all-projects__"],
-    queryFn: () => routinesApi.list(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
+      ? ["editor-autocomplete", "routines", selectedCompanyId]
+      : ["editor-autocomplete", "routines", "__none__"],
+    queryFn: () => routinesApi.listAutocomplete(selectedCompanyId!),
+    enabled: requested && Boolean(selectedCompanyId),
+    staleTime: AUTOCOMPLETE_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
 
   const value = useMemo<EditorAutocompleteContextValue>(() => ({
@@ -92,7 +131,8 @@ export function EditorAutocompleteProvider({ children }: { children: ReactNode }
           aliases: [`routine:${routine.title}`, routine.title, routine.id],
         })),
     ],
-  }), [companySkills, routines]);
+    requestSlashCommands,
+  }), [companySkills, requestSlashCommands, routines]);
 
   return (
     <EditorAutocompleteContext.Provider value={value}>
@@ -101,6 +141,12 @@ export function EditorAutocompleteProvider({ children }: { children: ReactNode }
   );
 }
 
+/** Returns the slash commands and starts their reads on first use. */
 export function useEditorAutocomplete() {
-  return useContext(EditorAutocompleteContext);
+  const value = useContext(EditorAutocompleteContext);
+  const { requestSlashCommands } = value;
+  useEffect(() => {
+    requestSlashCommands();
+  }, [requestSlashCommands]);
+  return value;
 }

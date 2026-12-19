@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { costEvents, agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
 import {
@@ -6,6 +6,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { boundHeartbeatRunEventPayloadForStorage, heartbeatService } from "../services/heartbeat.ts";
+import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -97,7 +98,7 @@ describeEmbeddedPostgres("heartbeat list", () => {
       if (originalDescriptor) {
         Object.defineProperty(heartbeatRuns, "processGroupId", originalDescriptor);
       } else {
-        delete (heartbeatRuns as Record<string, unknown>).processGroupId;
+        delete (heartbeatRuns as unknown as Record<string, unknown>).processGroupId;
       }
     }
   });
@@ -212,8 +213,14 @@ describeEmbeddedPostgres("heartbeat list", () => {
       responsibleUserId: "run-owner",
       error: "Failed after doing useful work",
       ...(summary ? {
-        usageJson: null,
-        resultJson: null,
+        usageJson: {
+          provider: "openai",
+          model: "gpt-5",
+          inputTokens: 123,
+        },
+        resultJson: {
+          summary: "large run summary",
+        },
         sessionIdBefore: null,
         sessionIdAfter: null,
         logStore: null,
@@ -227,6 +234,225 @@ describeEmbeddedPostgres("heartbeat list", () => {
         wakeReason: "issue_assigned",
       },
     });
+    if (summary) {
+      expect(runs[0]?.resultJson).not.toHaveProperty("stdout");
+    }
+  });
+
+  it("projects compact accounting, bounded result excerpt, and fold metadata on summary=true while omitting large blobs", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const longSummary = "S".repeat(300);
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "SummaryAgent",
+      role: "engineer",
+      status: "idle",
+      adapterType: "claude_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+
+    const [pricedRun, subRun, unavailableRun, fallbackResultRun] = await db.insert(heartbeatRuns).values([
+      {
+        companyId,
+        agentId,
+        status: "succeeded",
+        usageJson: {
+          inputTokens: 1200,
+          outputTokens: 350,
+          cachedInputTokens: 400,
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+          accountingReceiptId: "rcpt-123",
+          cacheAdjustedCostUsd: 0.0412,
+          costUsdExact: "0.04125",
+          costUsd: 0.05,
+          rawProviderBlob: randomBytes(16 * 1024).toString("hex"),
+        },
+        resultJson: {
+          summary: longSummary,
+          stdout: randomBytes(16 * 1024).toString("hex"),
+          costUsd: 0.09,
+          sourceResolvedWatchdogFold: {
+            sourceIssueId: issueId,
+            sourceIssueIdentifier: "ISS-1",
+            sourceIssueStatus: "done",
+            sameRunEvidenceKind: "issue_comment",
+            sameRunEvidenceId: "comment-1",
+            sameRunEvidenceAt: "2026-01-01T00:05:00Z",
+            silenceStartedAt: "2026-01-01T00:00:00Z",
+            silenceAgeMs: 300_000,
+            evaluationIssueId: "eval-issue-1",
+            evaluationIssueIdentifier: "ISS-2",
+            cleanup: {
+              attempted: true,
+              outcome: "terminated",
+              adapterType: "claude_local",
+              pid: 4242,
+              processGroupId: 4240,
+              error: null,
+            },
+          },
+        },
+      },
+      {
+        companyId,
+        agentId,
+        status: "succeeded",
+        usageJson: {
+          inputTokens: 800,
+          outputTokens: 200,
+          billingType: "subscription_included",
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+        },
+        resultJson: { costUsd: 0.09 },
+      },
+      {
+        companyId,
+        agentId,
+        status: "succeeded",
+        usageJson: null,
+        resultJson: {
+          providerAccounting: {
+            externallyBilled: true,
+            usage: null,
+            cost: null,
+          },
+        },
+      },
+      {
+        companyId,
+        agentId,
+        status: "succeeded",
+        usageJson: null,
+        resultJson: {
+          result: "Completed without summary field",
+        },
+      },
+    ]).returning();
+
+    const rows = await heartbeatService(db).list(companyId, agentId, 100, { summary: true });
+
+    const priced = rows.find((row) => row.id === pricedRun.id)!;
+    expect(priced.usageJson).toEqual({
+      inputTokens: 1200,
+      outputTokens: 350,
+      cachedInputTokens: 400,
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      accountingReceiptId: "rcpt-123",
+      cacheAdjustedCostUsd: 0.0412,
+      costUsdExact: "0.04125",
+      costUsd: 0.05,
+    });
+    expect(priced.usageJson).not.toHaveProperty("rawProviderBlob");
+    expect(priced.resultJson).toEqual({
+      summary: "S".repeat(120),
+      costUsd: 0.09,
+      sourceResolvedWatchdogFold: {
+        sourceIssueId: issueId,
+        sourceIssueIdentifier: "ISS-1",
+        sourceIssueStatus: "done",
+        sameRunEvidenceKind: "issue_comment",
+        sameRunEvidenceId: "comment-1",
+        sameRunEvidenceAt: "2026-01-01T00:05:00Z",
+        silenceStartedAt: "2026-01-01T00:00:00Z",
+        silenceAgeMs: 300_000,
+        evaluationIssueId: "eval-issue-1",
+        evaluationIssueIdentifier: "ISS-2",
+        cleanup: {
+          attempted: true,
+          outcome: "terminated",
+          adapterType: "claude_local",
+          pid: 4242,
+          processGroupId: 4240,
+        },
+      },
+    });
+    expect(priced.resultJson).not.toHaveProperty("stdout");
+
+    const sub = rows.find((row) => row.id === subRun.id)!;
+    expect(sub.usageJson).toMatchObject({ billingType: "subscription_included", inputTokens: 800, outputTokens: 200 });
+    expect(sub.resultJson).toEqual({ costUsd: 0.09 });
+
+    const unavailable = rows.find((row) => row.id === unavailableRun.id)!;
+    expect(unavailable.resultJson).toEqual({
+      providerAccounting: { externallyBilled: true, usage: null, cost: null },
+    });
+
+    const fallbackResult = rows.find((row) => row.id === fallbackResultRun.id)!;
+    expect(fallbackResult.resultJson).toEqual({ result: "Completed without summary field" });
+  });
+
+  it("redacts registered secrets of any length crossing the summary=true 120-character excerpt boundary before truncating", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const longSecret = `sk-boundary-secret-${"Z".repeat(5000)}`;
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "SecretAgent",
+      role: "engineer",
+      status: "idle",
+      adapterType: "claude_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+
+    const [run, oversizedSecretRun] = await db.insert(heartbeatRuns).values([
+      {
+        companyId,
+        agentId,
+        status: "succeeded",
+        resultJson: {
+          summary: `${"A".repeat(100)} ${longSecret} trailing text`,
+        },
+      },
+      {
+        companyId,
+        agentId,
+        status: "succeeded",
+        resultJson: {
+          summary: `${"B".repeat(9000)} ${longSecret}`,
+        },
+      },
+    ]).returning();
+    const redactions = createRunSecretRedactionRegistry(db);
+    await redactions.register(companyId, run.id, longSecret);
+    await redactions.register(companyId, oversizedSecretRun.id, longSecret);
+
+    const rows = await heartbeatService(db).list(companyId, agentId, 100, { summary: true });
+    const summaryRow = rows.find((row) => row.id === run.id)!;
+    const summaryText = String((summaryRow.resultJson as Record<string, unknown> | null)?.summary ?? "");
+    expect(summaryText.length).toBeLessThanOrEqual(120);
+    expect(summaryText).toContain("***REDACTED***");
+    expect(summaryText).not.toContain("sk-boundary-secret");
+    expect(JSON.stringify(summaryRow)).not.toContain("sk-boundary-secret");
+
+    // Oversized (>8192 char) secret-bearing previews are omitted in SQL instead of transferred or cut mid-secret
+    const oversizedRow = rows.find((row) => row.id === oversizedSecretRun.id)!;
+    expect(oversizedRow.resultJson).toBeNull();
+    expect(JSON.stringify(oversizedRow)).not.toContain("sk-boundary-secret");
   });
 
   it("bounds oversized legacy result json payloads on getRun", async () => {

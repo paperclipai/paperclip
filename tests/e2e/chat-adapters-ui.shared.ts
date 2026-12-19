@@ -31,6 +31,7 @@ export type ProviderCase = {
   provider: Provider;
   slug: string;
   name: string;
+  catalogName?: string;
   accountLabel: string;
   botLabel: string;
   botUsername: string;
@@ -40,14 +41,14 @@ export type ProviderCase = {
   externalUrl: string;
   setupHeading: RegExp;
   setupButton: string;
-  chatAndTool: boolean;
 };
 
 export const PROVIDERS: ProviderCase[] = [
   {
     provider: "slack",
-    slug: "slack",
+    slug: "slackbot",
     name: "Slack",
+    catalogName: "Slackbot",
     accountLabel: "Acme Workspace",
     botLabel: "Maya",
     botUsername: "maya-paperclip",
@@ -57,12 +58,12 @@ export const PROVIDERS: ProviderCase[] = [
     externalUrl: "https://app.slack.com/client/T-E2E/C-E2E/thread/C-E2E-1",
     setupHeading: /Create a Slack app/i,
     setupButton: "Connect Slack app",
-    chatAndTool: true,
   },
   {
     provider: "github",
     slug: "github-code-review-bot",
     name: "GitHub",
+    catalogName: "GitHub Code Review Bot",
     accountLabel: "paperclip-ai",
     botLabel: "Maya",
     // GitHub's API returns the actor login with this suffix, while people
@@ -74,7 +75,6 @@ export const PROVIDERS: ProviderCase[] = [
     externalUrl: "https://github.com/paperclip-ai/paperclip/issues/123",
     setupHeading: /Create or connect a GitHub App/i,
     setupButton: "Connect and verify",
-    chatAndTool: false,
   },
   {
     provider: "microsoft-teams",
@@ -89,7 +89,6 @@ export const PROVIDERS: ProviderCase[] = [
     externalUrl: "https://teams.microsoft.com/l/message/19:e2e@thread.tacv2/1",
     setupHeading: /Connect Maya to Microsoft Teams/i,
     setupButton: "Verify Microsoft credentials",
-    chatAndTool: false,
   },
   {
     provider: "discord",
@@ -105,7 +104,6 @@ export const PROVIDERS: ProviderCase[] = [
       "https://discord.com/channels/1457808928258658549/1457808933082108089",
     setupHeading: /Connect Maya to Discord/i,
     setupButton: "Connect Discord bot",
-    chatAndTool: false,
   },
   {
     provider: "telegram",
@@ -118,9 +116,8 @@ export const PROVIDERS: ProviderCase[] = [
     secondaryResourceLabel: "Maya group chat",
     resourceType: "direct_message",
     externalUrl: "https://t.me/maya_paperclip_bot",
-    setupHeading: /Create Maya in Telegram/i,
+    setupHeading: /Create a Telegram bot for Maya/i,
     setupButton: "Connect bot",
-    chatAndTool: false,
   },
 ];
 
@@ -281,9 +278,12 @@ export function endpointFixture(provider: ProviderCase, seed: Seed) {
       proactiveDirectMessages: false,
     },
     setup: {
-      slackSetupMethod: undefined as "automatic" | "manual" | "existing" | undefined,
+      slackSetupMethod: undefined as "managed" | "automatic" | "manual" | "existing" | undefined,
       slackRegistration: undefined as SlackRegistrationState | undefined,
       slackApp: undefined as SlackAppConfiguration | undefined,
+      slackAccount: undefined as Record<string, unknown> | undefined,
+      slackAvatar: undefined as Record<string, unknown> | undefined,
+      github: undefined as Record<string, unknown> | undefined,
       slackOAuthCallbackUri: "https://paperclip.example.test/api/chat-slack/oauth/callback",
       step: "provider_setup",
       authorizationUrl:
@@ -301,7 +301,7 @@ export function endpointFixture(provider: ProviderCase, seed: Seed) {
       messagingEndpoint: `https://paperclip.example.test/api/chat-webhooks/public-${provider.provider}/microsoft-teams`,
       command: provider.provider === "slack" ? "/maya-public" : undefined,
       testStartedAt: null as string | null,
-      webhookVerifiedAt: null,
+      webhookVerifiedAt: null as string | null,
       webhookSecretConfigured: false,
     },
     healthMessage: null,
@@ -352,10 +352,11 @@ export async function installChatControlPlaneMock(
     resourceCount = 2,
     photonShared = false,
     automaticSlack = false,
-  }: { enableChatConnectors: boolean; resourceCount?: number; photonShared?: boolean; automaticSlack?: boolean },
+    managedSlack = false,
+  }: { enableChatConnectors: boolean; resourceCount?: number; photonShared?: boolean; automaticSlack?: boolean; managedSlack?: boolean },
 ): Promise<ChatMock> {
   const endpoint = endpointFixture(provider, seed);
-  if (automaticSlack) endpoint.setup.slackSetupMethod = "automatic";
+  if (automaticSlack || managedSlack) endpoint.setup.slackSetupMethod = managedSlack ? "managed" : "automatic";
   let slackIdentityLinked = false;
   let githubAppConnected = false;
   let githubConfiguration = { revision: 0, configuration: {
@@ -445,6 +446,18 @@ export async function installChatControlPlaneMock(
     if (provider.provider === "github" && pathname.startsWith(`/api/chat-endpoints/${endpoint.id}/github/`)) {
       const operation = pathname.split("/github/")[1];
       const body = method === "GET" ? {} : bodyOf(route);
+      if (operation === "setup") {
+        if (!githubAppConnected) { await fulfill(route, { endpointId: endpoint.id, state: "create" }); return; }
+        if (!state.githubIdentityConfirmed) { await fulfill(route, { endpointId: endpoint.id, state: "identity", identityMethod: "existing_connection" }); return; }
+        githubConfiguration.configuration.toolsEnabled = true;
+        resource.enabled = true;
+        Object.assign(endpoint, { status: "active", botExternalId: "123456", resources: [resource], setup: { ...endpoint.setup, step: "complete" } });
+        await fulfill(route, { endpointId: endpoint.id, state: "connected", identityLinked: true, verification: { ready: true, checks: [] } }); return;
+      }
+      if (operation === "draft") {
+        Object.assign(endpoint.setup, { github: { ...endpoint.setup.github, appName: body.name, ownerType: body.ownerType, ownerLogin: body.ownerLogin } });
+        await fulfill(route, { saved: true }); return;
+      }
       if (operation === "configuration") {
         if (method === "PUT") { expect(body.expectedRevision).toBe(githubConfiguration.revision); githubConfiguration = { revision: githubConfiguration.revision + 1, configuration: body.configuration as typeof githubConfiguration.configuration }; }
         await fulfill(route, githubConfiguration); return;
@@ -458,9 +471,17 @@ export async function installChatControlPlaneMock(
         state.configuredCredentialKeys = Object.keys(body).sort();
         if (state.setupAttempts === 1) { await fulfill(route, { error: "GitHub rejected the supplied App credentials." }, 422); return; }
         githubAppConnected = true;
-        Object.assign(endpoint, { status: "attention", botUsername: "maya-paperclip[bot]" });
+        Object.assign(endpoint, { status: "attention", botExternalId: "123456", botUsername: "maya-paperclip[bot]", botLabel: "Maya" });
         Object.assign(endpoint.setup, { github: { stage: "install", appSlug: "maya-paperclip", installationUrl: "https://github.com/apps/maya-paperclip/installations/new", managementUrl: "https://github.com/settings/installations/2468" } });
         await fulfill(route, endpoint); return;
+      }
+      if (operation === "repositories") {
+        const url = new URL(request.url());
+        const offset = Number(url.searchParams.get("offset") ?? 0), limit = Number(url.searchParams.get("limit") ?? 20);
+        const search = (url.searchParams.get("search") ?? "").toLowerCase();
+        const found = resources.filter(row => (row.label ?? row.providerResourceId).toLowerCase().includes(search));
+        await fulfill(route, { items: found.slice(offset, offset + limit), nextOffset: offset + limit < found.length ? offset + limit : null,
+          totalCount: resources.length, enabledCount: resources.filter(row => row.enabled).length, availableCount: resources.length }); return;
       }
       if (operation === "repositories/refresh") { state.githubRepositoryRefreshes++; await fulfill(route, resources); return; }
       if (operation === "verify") {
@@ -489,6 +510,7 @@ export async function installChatControlPlaneMock(
           assignedAgentId: seed.agentId,
         });
         state.createdWithAgentId = String(body.assignedAgentId);
+        if (body.slackSetupMethod) endpoint.setup.slackSetupMethod = body.slackSetupMethod as "managed" | "automatic" | "manual" | "existing";
         if (provider.provider === "slack" && body.slackApp) {
           endpoint.setup.slackApp = body.slackApp as SlackAppConfiguration;
           endpoint.setup.command = endpoint.setup.slackApp.command;
@@ -515,7 +537,7 @@ export async function installChatControlPlaneMock(
       if (method === "PATCH") {
         const body = bodyOf(route);
         if (body.slackApp) endpoint.setup.slackApp = body.slackApp as SlackAppConfiguration;
-        if (body.slackSetupMethod) endpoint.setup.slackSetupMethod = body.slackSetupMethod as "automatic" | "manual" | "existing";
+        if (body.slackSetupMethod) endpoint.setup.slackSetupMethod = body.slackSetupMethod as "managed" | "automatic" | "manual" | "existing";
         if (typeof body.allowDirectMessages === "boolean")
           state.allowDirectMessages = body.allowDirectMessages;
         if (typeof body.allowGroupChats === "boolean")
@@ -541,6 +563,16 @@ export async function installChatControlPlaneMock(
       return;
     }
 
+    if (pathname === `/api/companies/${seed.companyId}/chat-slack/setup-options`) {
+      await fulfill(route, { managedAvailable: managedSlack, defaultMethod: managedSlack ? "managed" : "automatic", workspaces: managedSlack ? [{ grantId: "11111111-1111-4111-8111-111111111111", workspaceId: "TE2E", workspaceName: "Paperclip", userId: "UINSTALLER" }] : [] }); return;
+    }
+    if (pathname === `/api/chat-endpoints/${endpoint.id}/slack/managed/provision`) {
+      const body = bodyOf(route);
+      expect(body.grantId).toBe("11111111-1111-4111-8111-111111111111");
+      expect(body).not.toHaveProperty("credentials");
+      state.slackCreations++; state.slackInstallations++;
+      state.setSlackInstalled(); await fulfill(route, {}); return;
+    }
     if (pathname === `/api/chat-endpoints/${endpoint.id}/slack/registration`) {
       const body = bodyOf(route);
       expect(body.credentials).toEqual({ configurationToken: "fixture-config-token" });
@@ -683,7 +715,11 @@ export async function installChatControlPlaneMock(
       await fulfill(route, { messageReceivedAt: null });
       return;
     }
-    if (pathname === `/api/chat-endpoints/${endpoint.id}/principals/principal-slack-self/link-intent` && method === "POST") {
+    if (
+      (pathname === `/api/chat-endpoints/${endpoint.id}/principals/principal-slack-self/link-intent` ||
+        pathname === `/api/chat-endpoints/${endpoint.id}/principals/principal-telegram-self/link-intent`) &&
+      method === "POST"
+    ) {
       await fulfill(route, { confirmationUrl: `https://paperclip.example.test/${seed.prefix}/chat-identity/confirm?token=e2e-self` });
       return;
     }
@@ -725,9 +761,9 @@ export async function installChatControlPlaneMock(
     ) {
       await fulfill(route, {
         principals: [
-          ...(provider.provider === "slack" && (slackIdentityLinked || endpoint.setup.step === "test") ? [{
-            id: "link-slack-self", principalId: "principal-slack-self", externalLabel: "Test operator",
-            externalDetail: "operator@slack", lastConnectAt: new Date().toISOString(),
+          ...((provider.provider === "slack" || provider.provider === "telegram") && (slackIdentityLinked || endpoint.setup.step === "test") ? [{
+            id: `link-${provider.provider}-self`, principalId: `principal-${provider.provider}-self`, externalLabel: "Test operator",
+            externalDetail: `operator@${provider.provider}`, lastConnectAt: new Date().toISOString(),
             paperclipUserId: slackIdentityLinked ? "local-board" : null,
             status: slackIdentityLinked ? "linked" : "pending",
           }] : []),
@@ -984,7 +1020,9 @@ export async function fillProviderSetup(page: Page, provider: ProviderCase) {
     await page.getByLabel("Server ID").fill("1457808928258658549");
     await page.getByLabel("Bot token").fill("discord-e2e-redacted");
   } else {
-    await page.getByLabel("Bot token").fill("123456:e2e-redacted");
+    await page
+      .getByLabel("Bot token")
+      .fill("123456:AAH_e2e-redacted-token-0123456789abcdef");
   }
   await page.getByRole("button", { name: provider.setupButton }).click();
 }
@@ -1001,11 +1039,14 @@ export function expectedCredentialKeys(provider: Provider): string[] {
 export async function expectSetupRail(page: Page, newDraft = false) {
   const rail = page.getByRole("navigation", { name: "Connection setup progress" });
   await expect(rail).toBeVisible();
-  const labels = new URL(page.url()).searchParams.get("provider") === "slack"
+  const provider = new URL(page.url()).searchParams.get("provider");
+  const labels = provider === "slack"
     ? newDraft
       ? ["Choose agent", "App configuration access token", "Install Slack app", "Send a message"]
       : ["Choose agent", "Create Slack app", "Add credentials", "Verify Slack connection", "Connect your Slack account", "Try it"]
-    : ["Choose agent", "Connect provider", "Try it"];
+    : provider === "telegram"
+      ? ["Choose agent", "Create bot & connect", "Bot avatar", "Connect your Telegram account", "Try it"]
+      : ["Choose agent", "Connect provider", "Try it"];
   await expect(rail.getByRole("listitem")).toHaveCount(labels.length);
   for (const label of labels) {
     await expect(rail.getByText(label, { exact: true })).toBeVisible();
@@ -1180,16 +1221,12 @@ export async function expectMinimumProviderSetup(page: Page, provider: ProviderC
 
   await expect(page.getByText("/newbot", { exact: true })).toBeVisible();
   await expect(page.getByText(/username ending in/)).toBeVisible();
-  await expect(page.getByText(/\/task@bot_username/)).toBeVisible();
-  await expect(
-    page.getByText(/ordinary mentions are not delivered/),
-  ).toBeVisible();
   await expect(page.getByLabel("Bot token")).toHaveAttribute(
     "type",
     "password",
   );
   await expect(
-    page.getByRole("button", { name: "Open BotFather" }),
+    page.getByRole("link", { name: /Open @BotFather/ }),
   ).toBeVisible();
 }
 
@@ -1203,6 +1240,14 @@ export async function expectProviderTryInstructions(
     }
     await expect(page.getByRole("button", { name: "Copy message" })).toBeVisible();
     await expect(page.getByRole("link", { name: "Open Slack", exact: true })).toHaveCount(0);
+    return;
+  }
+  if (provider.provider === "telegram") {
+    const botLink = page.getByRole("link", { name: /Open @maya_paperclip_bot in Telegram/ });
+    await expect(botLink).toBeVisible();
+    await expect(botLink).toHaveAttribute("href", provider.externalUrl);
+    await expect(page.getByRole("button", { name: "Copy message" })).toBeVisible();
+    await expect(page.getByText(/\/task@maya_paperclip_bot/)).toBeVisible();
     return;
   }
   const expected =

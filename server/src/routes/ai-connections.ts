@@ -1,4 +1,9 @@
-import { supportsLocalAiLogin } from "../services/local-ai-login-policy.js";
+import { connectionManagementGuard, connectionRequestActor, connectionRequestContext, connectionRequestUserId, aiLoginUserAction, filterConnectionManagementRows } from "./connection-management-authz.js";
+import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
+import { connectionManagementService } from "../services/connection-management.js";
+import { validateAiApiKey } from "../services/ai-api-key-test.js";
+export { validateAiApiKey } from "../services/ai-api-key-test.js";
+import { supportsHostedGoogleAiLogin, supportsLocalAiLogin } from "../services/local-ai-login-policy.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
 import { z } from "zod";
 import { Router, type Request } from "express";
@@ -13,10 +18,12 @@ import {
 } from "@paperclipai/db";
 import {
   createAiConnectionSchema,
+  updateAiConnectionSettingsSchema,
   aiConnectionLoginIntentSchema,
   localAiConnectionSchema,
   localAiLoginStartSchema,
-  browserCodeSchema,
+  localAiLoginCodeSchema,
+  submitLocalAiLoginCodeSchema,
   isAiConnectionCompatible,
   type AiConnectionLoginIntent,
   type AiProvider,
@@ -24,13 +31,19 @@ import {
   type AiConnectionList,
   aiConnectionPoolConfigSchema,
 } from "@paperclipai/shared";
-import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
+import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { forbidden, notFound, unprocessable } from "../errors.js";
 import { accessService } from "../services/access.js";
 import { logActivity } from "../services/activity-log.js";
+import { logger } from "../middleware/logger.js";
+import { releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
+import { aiProviderPluginService } from "../services/ai-provider-plugin.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { assertCompanyAiBillingPolicyAllowsConnection } from "../services/ai-billing-policy.js";
 import { validate } from "../middleware/validate.js";
+import { probeCopilotConnection } from "../services/copilot-connection-probe.js";
+import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
 /** Agent API calls inherit authenticated run identity, never the agent's own ID. */
 export function responsibleUserForAiRequest(req: Request): string | null {
@@ -40,11 +53,11 @@ export function responsibleUserForAiRequest(req: Request): string | null {
 }
 
 export async function canManageAiConnections(db: Db, req: Request, companyId: string): Promise<boolean> {
-  const membership = req.actor.memberships?.find((m) => m.companyId === companyId && m.status === "active");
-  if (membership?.membershipRole === "viewer") return false;
-  return req.actor.source === "local_implicit" || Boolean(req.actor.isInstanceAdmin)
-    || membership?.membershipRole === "owner" || membership?.membershipRole === "admin"
-    || await accessService(db).hasPermission(companyId, "user", getActorInfo(req).actorId, "tools:manage_connections");
+  const memberships = req.actor.type === "agent" ? req.actor.onBehalfOfMemberships : req.actor.memberships;
+  if (memberships?.some(m => m.companyId === companyId && m.status === "active" && m.membershipRole === "viewer")) return false;
+  return (await connectionManagementService(db).capability(req.actor, "connections:configure", {
+    type: "connection_management", companyId, purpose: "ai", operation: "manage",
+  }, { mutation: false, readContext: connectionRequestContext(req) })).allowed;
 }
 
 export async function assertAiConnectionCreateAccess(
@@ -56,10 +69,11 @@ export async function assertAiConnectionCreateAccess(
     "ownership" | "allAgents" | "agentIds" | "connectionId"
   >,
 ) {
-  assertBoard(req);
+  assertBoardOrAgent(req);
   assertCompanyAccess(req, companyId);
   const actor = getActorInfo(req);
-  const userId = actor.actorId;
+  const userId = responsibleUserForAiRequest(req);
+  if (!userId) throw forbidden("A responsible user is required");
   if (input.connectionId) {
     const [grant] = await db
       .select({
@@ -84,7 +98,7 @@ export async function assertAiConnectionCreateAccess(
         "Only the account owner can reconnect this AI connection",
       );
   }
-  const membership = req.actor.memberships?.find(
+  const membership = (req.actor.type === "agent" ? req.actor.onBehalfOfMemberships : req.actor.memberships)?.find(
     (m) => m.companyId === companyId && m.status === "active",
   );
   const manager = await canManageAiConnections(db, req, companyId);
@@ -101,7 +115,7 @@ export async function assertAiConnectionCreateAccess(
       if (
         !(
           await accessService(db).decide({
-            actor: { type: "board", userId },
+            actor: req.actor,
             action: "agent_config:update",
             resource: { type: "agent", companyId, agentId: id },
           })
@@ -115,174 +129,220 @@ export async function assertAiConnectionCreateAccess(
   return userId;
 }
 
-/** Creating an agent may install a shared connection only with the existing
- * connection-configure authority. An agent actor cannot grant itself access. */
+/** Installation is a connection/profile change, bounded by the creator's existing authority. */
 export async function canInstallSharedAiConnectionForNewAgent(
   db: Db, req: Request, companyId: string, binding: AiConnectionBinding,
 ): Promise<boolean> {
-  if (req.actor.type !== "board" || binding.mode !== "shared") return false;
+  if (binding.mode !== "shared" || (req.actor.type === "agent" && (!req.actor.agentId || !req.actor.companyId))) return false;
   assertCompanyAccess(req, companyId);
-  const member = req.actor.memberships?.find(m => m.companyId === companyId && m.status === "active");
-  if (member?.membershipRole === "viewer") return false;
-  const userId = getActorInfo(req).actorId;
-  const [connection] = await db.select({ creator: toolConnections.createdByUserId })
-    .from(toolConnections).where(and(eq(toolConnections.companyId, companyId),
-      eq(toolConnections.id, binding.connectionId), eq(toolConnections.connectionPurpose, "ai")));
-  if (!connection) return false;
-  return req.actor.source === "local_implicit" || req.actor.isInstanceAdmin === true ||
-    connection.creator === userId || await accessService(db).hasPermission(companyId, "user", userId, "tools:manage_connections");
-}
-
-/** Fixed provider endpoints; credentials are never sent to a caller-supplied URL or through a redirect. */
-export async function validateAiApiKey(
-  provider: AiProvider,
-  key: string,
-  request: typeof fetch = fetch,
-) {
-  const endpoints = {
-    anthropic: "https://api.anthropic.com/v1/models?limit=1",
-    openai: "https://api.openai.com/v1/models",
-    openrouter: "https://openrouter.ai/api/v1/key",
-    xai: "https://api.x.ai/v1/models",
-    google: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
-  };
-  let response: Response;
-  try {
-    response = await request(endpoints[provider], {
-      redirect: "error",
-      signal: AbortSignal.timeout(15000),
-      headers:
-        provider === "google" ? { "x-goog-api-key": key } : provider === "anthropic"
-          ? { "x-api-key": key, "anthropic-version": "2023-06-01" }
-          : { Authorization: `Bearer ${key}` },
-    });
-  } catch {
-    throw unprocessable("Could not verify the account. Try again.", { code: "ai_connection_verification_failed" });
+  if (req.actor.type === "board") {
+    const member = req.actor.memberships?.find(m => m.companyId === companyId && m.status === "active");
+    if (member?.membershipRole === "viewer") return false;
+    const userId = getActorInfo(req).actorId;
+    const [connection] = await db.select({ creator: toolConnections.createdByUserId }).from(toolConnections).where(and(
+      eq(toolConnections.companyId, companyId), eq(toolConnections.id, binding.connectionId), eq(toolConnections.connectionPurpose, "ai"),
+    ));
+    return Boolean(connection && (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin || connection.creator === userId ||
+      await accessService(db).hasPermission(companyId, "user", userId, "tools:manage_connections")));
   }
-  await response.body?.cancel();
-  if (!response.ok)
-    throw unprocessable(
-      response.status === 401 || response.status === 403
-        ? "The provider rejected this API key."
-        : "The provider could not verify this account. Try again.",
-      { code: response.status === 401 || response.status === 403 ? "ai_connection_api_key_rejected" : "ai_connection_verification_failed" },
-    );
+  const resource = { type: "connection_management" as const, companyId, connectionId: binding.connectionId,
+    purpose: "ai" as const, operation: "ai_binding.install" };
+  const management = connectionManagementService(db);
+  return (await management.capability(req.actor, "connections:configure", resource)).allowed &&
+    (await management.capability(req.actor, "connections:profiles", resource)).allowed;
 }
 
-export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLocalAiLogin>[0] = {}) {
-  function assertLocalLoginAvailable() {
-    if (!supportsLocalAiLogin(options)) throw unprocessable("Server-host subscription sign-in is unavailable on this hosted instance. Choose a supported sign-in environment or use an API key.");
+
+export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLocalAiLogin>[0] & { pluginWorkerManager?: PluginWorkerManager } = {}) {
+  const localLoginAvailable = () => supportsLocalAiLogin(options);
+  const hostedGoogleLoginAvailable = () => supportsHostedGoogleAiLogin(options);
+  function assertLocalLoginAvailable(provider?: AiConnectionLoginIntent["provider"]) {
+    if (provider === "google" ? (hostedGoogleLoginAvailable() || localLoginAvailable()) : localLoginAvailable()) return;
+    throw unprocessable("Server-host subscription sign-in is unavailable on this hosted instance. Choose a supported sign-in environment or use an API key.");
   }
   const router = Router();
+  const managementGuard = connectionManagementGuard(db, "ai");
   const service = aiConnectionService(db);
   const localLogin = localAiLoginService(db);
   const pools = aiConnectionRouterService(db);
-  router.get("/companies/:companyId/ai-connection-pools", async (req, res) => {
+  const pluginProviders = aiProviderPluginService(db, options.pluginWorkerManager);
+  router.get("/companies/:companyId/ai-connection-pools", managementGuard("connections:read", "GET /companies/:companyId/ai-connection-pools", { personal: true }), async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertBoard(req); assertCompanyAccess(req, companyId);
+    assertBoardOrAgent(req); assertCompanyAccess(req, companyId);
     if (!(await canManageAiConnections(db, req, companyId))) throw forbidden("Manage connections permission is required");
     res.setHeader("Cache-Control", "no-store");
-    res.json(await pools.list(companyId));
+    res.json(await filterConnectionManagementRows(db, req, "connections:read", await pools.list(companyId), pool => ({ connectionId: pool.id })));
   });
-  router.get("/companies/:companyId/ai-connection-pools/:poolId/inspection", async (req, res) => {
+  router.get("/companies/:companyId/ai-connection-pools/:poolId/inspection", managementGuard("connections:read", "GET /companies/:companyId/ai-connection-pools/:poolId/inspection", { personal: true }), async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertBoard(req); assertCompanyAccess(req, companyId);
+    assertBoardOrAgent(req); assertCompanyAccess(req, companyId);
     if (!(await canManageAiConnections(db, req, companyId))) throw forbidden("Manage connections permission is required");
     res.setHeader("Cache-Control", "no-store");
-    res.json(await pools.inspect(companyId, z.string().uuid().parse(req.params.poolId), getActorInfo(req).actorId));
+    res.json(await pools.inspect(companyId, z.string().uuid().parse(req.params.poolId), responsibleUserForAiRequest(req)!));
   });
-  router.post("/companies/:companyId/ai-connection-pools", async (req, res) => {
+  router.post("/companies/:companyId/ai-connection-pools", managementGuard("connections:configure", "POST /companies/:companyId/ai-connection-pools", { personal: true }), async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertBoard(req); assertCompanyAccess(req, companyId);
+    assertBoardOrAgent(req); assertCompanyAccess(req, companyId);
     if (!(await canManageAiConnections(db, req, companyId))) throw forbidden("Manage connections permission is required");
     const body = z.object({ pluginKey: z.string().min(1).max(160), id: z.string().uuid().optional(), expectedRevision: z.number().int().positive().optional(), config: aiConnectionPoolConfigSchema }).strict().parse(req.body);
-    res.json(await pools.save(body.pluginKey, { ...body, companyId }, getActorInfo(req).actorId));
+    res.json(await pools.save(body.pluginKey, { ...body, companyId }, responsibleUserForAiRequest(req)!, connectionRequestContext(req)));
   });
-  router.delete("/companies/:companyId/ai-connection-pools/:poolId", async (req, res) => {
+  router.delete("/companies/:companyId/ai-connection-pools/:poolId", managementGuard("connections:configure", "DELETE /companies/:companyId/ai-connection-pools/:poolId", { personal: true }), async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertBoard(req); assertCompanyAccess(req, companyId);
+    assertBoardOrAgent(req); assertCompanyAccess(req, companyId);
     if (!(await canManageAiConnections(db, req, companyId))) throw forbidden("Manage connections permission is required");
     const poolId = z.string().uuid().parse(req.params.poolId);
     const { expectedRevision } = z.object({ expectedRevision: z.number().int().positive() }).strict().parse(req.body);
-    res.json(await pools.remove(companyId, poolId, expectedRevision, getActorInfo(req).actorId));
+    res.json(await pools.remove(companyId, poolId, expectedRevision, responsibleUserForAiRequest(req)!, connectionRequestContext(req)));
   });
-  function assertLocalOperator(req: Request) {
-    assertBoard(req);
-    assertCompanyAccess(req, req.params.companyId as string);
-    if (req.actor.source !== "local_implicit")
-      throw forbidden("Only the local operator can connect this machine's CLI account.");
-  }
-  router.post("/companies/:companyId/ai-connections/local/attempts", validate(localAiLoginStartSchema), async (req, res) => {
+  router.post("/companies/:companyId/ai-connections/local/attempts", managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/local/attempts", { personal: true }), validate(localAiLoginStartSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     const { restart, ...intent } = localAiLoginStartSchema.parse(req.body);
-    assertLocalLoginAvailable();
+    assertLocalLoginAvailable(intent.provider);
     const userId = await assertAiConnectionCreateAccess(db, req, companyId, intent);
     res.setHeader("Cache-Control", "no-store");
-    res.status(201).json(await localLogin.start(companyId, userId, intent, restart));
+    const attempt = await localLogin.start(companyId, userId, intent, restart, connectionRequestContext(req));
+    res.status(201).json({ ...attempt, ...await aiLoginUserAction(db, req, companyId, attempt.sessionId) });
   });
-  router.post("/companies/:companyId/ai-connections/local/check", validate(localAiConnectionSchema), async (req, res) => {
+  router.post("/companies/:companyId/ai-connections/local/check", managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/local/check", { personal: true }), validate(localAiConnectionSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     const { localSessionId, ...intent } = localAiConnectionSchema.parse(req.body);
-    assertLocalLoginAvailable();
+    assertLocalLoginAvailable(intent.provider);
     const userId = await assertAiConnectionCreateAccess(db, req, companyId, intent);
     res.setHeader("Cache-Control", "no-store");
     res.json(await localLogin.check(companyId, userId, intent, localSessionId));
   });
-  router.delete("/companies/:companyId/ai-connections/local/attempts/:sessionId", async (req, res) => {
-    assertBoard(req);
+  router.delete("/companies/:companyId/ai-connections/local/attempts/:sessionId", managementGuard("connections:configure", "DELETE /companies/:companyId/ai-connections/local/attempts/:sessionId", { personal: true }), async (req, res) => {
+    assertBoardOrAgent(req);
     assertCompanyAccess(req, req.params.companyId as string);
     const id = z.string().uuid().parse(req.params.sessionId);
-    await localLogin.cancel(req.params.companyId as string, getActorInfo(req).actorId, id);
+    await localLogin.cancel(req.params.companyId as string, responsibleUserForAiRequest(req)!, id, connectionRequestContext(req));
     res.json({ ok: true });
   });
-  router.post("/companies/:companyId/ai-connections/local/attempts/:sessionId/code", validate(z.object({ browserCode: browserCodeSchema })), async (req, res) => {
+  router.post("/companies/:companyId/ai-connections/local/attempts/:sessionId/code", validate(submitLocalAiLoginCodeSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertLocalLoginAvailable();
-    assertBoard(req);
-    assertCompanyAccess(req, companyId);
-    const id = z.string().uuid().parse(req.params.sessionId);
-    await localLogin.submitCode(companyId, getActorInfo(req).actorId, id, browserCodeSchema.parse(req.body.browserCode));
     res.setHeader("Cache-Control", "no-store");
-    res.json({ ok: true });
-  });
-  router.get("/companies/:companyId/ai-connections", async (req, res) => {
-    const companyId = req.params.companyId as string;
     assertBoard(req);
     assertCompanyAccess(req, companyId);
-    const currentUserId = getActorInfo(req).actorId;
+    if (!localLoginAvailable() && !hostedGoogleLoginAvailable()) {
+      throw unprocessable("Server-host subscription sign-in is unavailable on this hosted instance. Choose a supported sign-in environment or use an API key.");
+    }
+    const id = z.string().uuid().parse(req.params.sessionId);
+    await localLogin.submitCode(companyId, getActorInfo(req).actorId, id, localAiLoginCodeSchema.parse(req.body.browserCode), {
+      allowLocalProviders: localLoginAvailable(),
+      allowHostedGoogle: hostedGoogleLoginAvailable(),
+    });
+    res.json({ ok: true });
+  });
+  router.get("/companies/:companyId/ai-connections", managementGuard("connections:read", "GET /companies/:companyId/ai-connections", { personal: true }), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertBoardOrAgent(req);
+    assertCompanyAccess(req, companyId);
+    const currentUserId = responsibleUserForAiRequest(req)!;
     res.setHeader("Cache-Control", "no-store");
     const agentId = req.query.agentId;
     if (agentId !== undefined && !z.string().uuid().safeParse(agentId).success)
       throw unprocessable("Invalid agent ID");
+    const viewer = (req.actor.type === "agent" ? req.actor.onBehalfOfMemberships : req.actor.memberships)
+      ?.some(m => m.companyId === companyId && m.membershipRole === "viewer");
+    const management = connectionManagementService(db);
+    const context = connectionRequestContext(req);
+    const [accounts, selectablePools, personalDefaultCapability, listedPluginProviders, canManageConnections] = await withFreshAuthorizationReads(async () => {
+      const rawAccountsPromise = service.list(
+        companyId, currentUserId, agentId as string | undefined,
+      );
+      const canManagePromise = canManageAiConnections(db, req, companyId);
+      const personalDefaultPromise = req.actor.type === "board"
+        ? viewer
+          ? Promise.resolve(false)
+          : canManagePromise.then((canManage) =>
+              canManage
+                ? true
+                : management.capability(req.actor, "connections:configure", {
+                    type: "connection_management", companyId, purpose: "ai", selfServiceUserId: currentUserId,
+                    operation: "PUT /companies/:companyId/ai-connections/default", readOnly: false,
+                  }, { mutation: false, readContext: context }).then(decision => decision.allowed),
+            )
+        : Promise.resolve(undefined);
+      return Promise.all([
+        rawAccountsPromise.then(rawAccounts =>
+          filterConnectionManagementRows(db, req, "connections:read", rawAccounts, account => ({ connectionId: account.id })),
+        ),
+        pools.selectable(companyId, currentUserId, rawAccountsPromise)
+          .then(rows => filterConnectionManagementRows(db, req, "connections:read", rows, pool => ({ connectionId: pool.id }))),
+        personalDefaultPromise,
+        pluginProviders.listProviders({
+          companyId,
+          userId: currentUserId,
+          agentId: agentId as string | undefined,
+        }).then(async (providers) => {
+          const withManaged = providers.filter((provider) => Boolean(provider.managedConnection));
+          if (withManaged.length === 0) return providers;
+          const allowedManaged = await filterConnectionManagementRows(
+            db,
+            req,
+            "connections:read",
+            withManaged,
+            (provider) => ({ connectionId: provider.managedConnection!.connectionId }),
+          );
+          const allowedPluginKeys = new Set(allowedManaged.map((provider) => provider.pluginKey));
+          return providers.map((provider) =>
+            provider.managedConnection && !allowedPluginKeys.has(provider.pluginKey)
+              ? { ...provider, managedConnection: undefined }
+              : provider,
+          );
+        }),
+        canManagePromise,
+      ]);
+    });
+    const connections = accounts.map(account => ({
+      ...account,
+      ...(personalDefaultCapability === undefined ? {} : {
+        canSetDefault: personalDefaultCapability && account.ownership === "personal" && account.ownerUserId === currentUserId && !account.routing,
+      }),
+    }));
     res.json({
       currentUserId,
-      pools: await pools.selectable(companyId, currentUserId),
-      canManageConnections: await canManageAiConnections(db, req, companyId),
-      connections: await service.list(
-        companyId,
-        currentUserId,
-        agentId as string | undefined,
-      ),
+      pools: selectablePools,
+      pluginProviders: listedPluginProviders,
+      canManageConnections,
+      connections,
     } satisfies AiConnectionList);
   });
   router.get(
-    "/companies/:companyId/ai-connections/:connectionId/usage",
+    "/companies/:companyId/ai-connections/:connectionId/usage", managementGuard("connections:read", "GET /companies/:companyId/ai-connections/:connectionId/usage", { personal: true }),
     async (req, res) => {
       const companyId = req.params.companyId as string;
-      assertBoard(req);
+      assertBoardOrAgent(req);
       assertCompanyAccess(req, companyId);
       const connectionId = z.string().uuid().safeParse(req.params.connectionId);
       const grantId = z.string().uuid().optional().safeParse(req.query.grantId);
       if (!connectionId.success || !grantId.success) throw unprocessable("Invalid connection or grant ID");
       res.setHeader("Cache-Control", "no-store");
-      res.json(await service.probeUsage(companyId, getActorInfo(req).actorId, connectionId.data, grantId.data));
+      res.json(await service.probeUsage(companyId, responsibleUserForAiRequest(req)!, connectionId.data, grantId.data));
     },
   );
   router.get(
-    "/companies/:companyId/ai-connections/:connectionId/active-runs",
+    "/companies/:companyId/ai-connections/:connectionId/identity", managementGuard("connections:read", "GET /companies/:companyId/ai-connections/:connectionId/identity", { personal: true }),
     async (req, res) => {
       const companyId = req.params.companyId as string;
-      assertBoard(req);
+      assertBoardOrAgent(req);
+      assertCompanyAccess(req, companyId);
+      const connectionId = z.string().uuid().safeParse(req.params.connectionId);
+      const grantId = z.string().uuid().optional().safeParse(req.query.grantId);
+      if (!connectionId.success || !grantId.success) throw unprocessable("Invalid connection or grant ID");
+      res.setHeader("Cache-Control", "no-store");
+      const actor = getActorInfo(req);
+      res.json(await service.accountIdentity(companyId, responsibleUserForAiRequest(req)!, connectionId.data, grantId.data, {
+        actorType: actor.actorType, actorId: actor.actorId, heartbeatRunId: actor.runId,
+      }));
+    },
+  );
+  router.get(
+    "/companies/:companyId/ai-connections/:connectionId/active-runs", managementGuard("connections:read", "GET /companies/:companyId/ai-connections/:connectionId/active-runs", { personal: true }),
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      assertBoardOrAgent(req);
       assertCompanyAccess(req, companyId);
       if (!z.string().uuid().safeParse(req.params.connectionId).success)
         throw unprocessable("Invalid connection ID");
@@ -296,7 +356,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
             eq(toolConnections.connectionPurpose, "ai"),
           ),
         );
-      if (!connection || !(await service.list(companyId, getActorInfo(req).actorId)).some(account => account.id === connection.id))
+      if (!connection || !(await service.list(companyId, responsibleUserForAiRequest(req)!)).some(account => account.id === connection.id))
         throw notFound("AI connection not found");
       res.setHeader("Cache-Control", "no-store");
       res.json(
@@ -320,7 +380,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     },
   );
   router.post(
-    "/companies/:companyId/ai-connections",
+    "/companies/:companyId/ai-connections", managementGuard("connections:configure", "POST /companies/:companyId/ai-connections", { personal: true }),
     validate(createAiConnectionSchema),
     async (req, res) => {
       const companyId = req.params.companyId as string;
@@ -335,67 +395,153 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
         throw unprocessable(
           "Use the existing provider sign-in flow to connect a subscription",
         );
+      await assertCompanyAiBillingPolicyAllowsConnection(db, companyId, {
+        method: input.method,
+        provider: input.provider,
+        routing: input.routing,
+      });
       const attemptStartedAt = new Date();
-      // Custom destinations are exercised in the selected execution environment,
-      // never fetched by the control plane (including localhost/private URLs).
-      if (!input.routing || input.routing.kind === "openrouter") await validateAiApiKey(input.provider, input.apiKey!);
+      let effectiveInput = input;
+      if (input.routing?.kind === "plugin") {
+        const resolved = await pluginProviders.resolveProviderForCreate(input.routing.pluginKey!);
+        if (input.routing.protocol !== resolved.descriptor.protocol) {
+          throw unprocessable(`The ${resolved.descriptor.name} provider requires the ${resolved.descriptor.protocol} protocol.`);
+        }
+        effectiveInput = {
+          ...input,
+          routing: {
+            kind: "plugin",
+            pluginKey: resolved.plugin.pluginKey,
+            protocol: resolved.descriptor.protocol,
+            auth: "bearer",
+            ...(resolved.descriptor.harnesses ? { harnesses: resolved.descriptor.harnesses } : {}),
+            models: resolved.catalog.models.map((model) => ({ id: model.id, label: model.label })),
+          },
+        };
+      } else if (input.provider === "github") {
+        if (!input.apiKey?.startsWith("github_pat_")) throw unprocessable("Use a personal fine-grained token with Copilot Requests permission.", { code: "COPILOT_AUTH_REQUIRED" });
+        await probeCopilotConnection(db, companyId, input.apiKey, input.environmentId, undefined, { pluginWorkerManager: options.pluginWorkerManager });
+      } else if (input.routing?.kind === "boundless") {
+        await validateAiApiKey("boundless", input.apiKey!, undefined, { region: input.routing.region });
+      } else if (!input.routing || input.routing.kind === "openrouter") await validateAiApiKey(input.provider, input.apiKey!);
       const result = await service.save(
         companyId,
         userId,
-        input,
-        input.apiKey ?? "",
+        effectiveInput,
+        effectiveInput.apiKey ?? "",
         undefined,
         attemptStartedAt,
+        connectionRequestContext(req),
       );
       res.status(201).json(result);
     },
   );
   router.post(
-    "/companies/:companyId/ai-connections/local",
+    "/companies/:companyId/ai-connections/local", managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/local", { personal: true }),
     validate(localAiConnectionSchema),
     async (req, res) => {
       const companyId = req.params.companyId as string;
       const { localSessionId, ...input } = localAiConnectionSchema.parse(req.body);
-      assertLocalLoginAvailable();
+      assertLocalLoginAvailable(input.provider);
       const userId = await assertAiConnectionCreateAccess(db, req, companyId, input);
+      res.setHeader("Cache-Control", "no-store");
       if (!localSessionId) throw unprocessable(input.provider === "xai"
         ? "Start local sign-in for this connection before connecting."
         : "Start browser sign-in for this connection before connecting.");
-      res.status(201).json(await localLogin.complete(companyId, userId, localSessionId, input));
+      res.status(201).json(await localLogin.complete(companyId, userId, localSessionId, input, connectionRequestContext(req)));
     },
   );
   router.put(
-    "/companies/:companyId/ai-connections/default",
+    "/companies/:companyId/ai-connections/default", managementGuard("connections:configure", "PUT /companies/:companyId/ai-connections/default", { personal: true }),
     async (req, res) => {
       const companyId = req.params.companyId as string;
-      assertBoard(req);
+      assertBoardOrAgent(req);
       assertCompanyAccess(req, companyId);
-      const userId = getActorInfo(req).actorId;
+      const userId = responsibleUserForAiRequest(req)!;
       if (
-        req.actor.memberships?.some(
+        (req.actor.type === "agent" ? req.actor.onBehalfOfMemberships : req.actor.memberships)?.some(
           (m) => m.companyId === companyId && m.membershipRole === "viewer",
         )
       )
         throw forbidden("Viewers cannot change defaults");
       if (!z.string().uuid().safeParse(req.body.grantId).success)
         throw unprocessable("Choose a personal connection");
-      await service.setDefault(companyId, userId, req.body.grantId);
+      const { previousGrantId } = await service.setDefault(companyId, userId, req.body.grantId);
       await logActivity(db, {
         companyId,
-        actorType: "user",
-        actorId: userId,
+        ...connectionRequestActor(req),
         action: "ai_connection.default_changed",
         entityType: "connection_grant",
         entityId: req.body.grantId,
       });
+      if (previousGrantId && previousGrantId !== req.body.grantId) {
+        // Work held for a limit on the previous default rechecks against the
+        // new one. A failed release leaves the saved recheck, never the default.
+        await releaseProviderLimitWaits(db, {
+          companyId, reason: "ai_connection_changed", grantIds: [previousGrantId],
+          actor: { actorType: "user", actorId: userId },
+        }).catch((err: unknown) => logger.warn({ err, companyId }, "failed to release usage waits after a default change"));
+      }
       res.json({ ok: true });
     },
   );
-  router.get(
-    "/companies/:companyId/ai-connections/login/:sessionId",
+  router.patch(
+    "/companies/:companyId/ai-connections/:connectionId/settings",
+    managementGuard("connections:configure", "PATCH /companies/:companyId/ai-connections/:connectionId/settings", { personal: true }),
+    validate(updateAiConnectionSettingsSchema),
     async (req, res) => {
       const companyId = req.params.companyId as string;
-      assertBoard(req);
+      const connectionId = req.params.connectionId as string;
+      assertBoardOrAgent(req);
+      assertCompanyAccess(req, companyId);
+      const userId = responsibleUserForAiRequest(req);
+      if (!userId) throw forbidden("A responsible user is required");
+      if (
+        (req.actor.type === "agent" ? req.actor.onBehalfOfMemberships : req.actor.memberships)?.some(
+          (m) => m.companyId === companyId && m.membershipRole === "viewer",
+        )
+      ) {
+        throw forbidden("Viewers cannot update connection settings");
+      }
+      const input = updateAiConnectionSettingsSchema.parse(req.body);
+      const canManageShared = await canManageAiConnections(db, req, companyId);
+      const updated = await service.updateSettings(companyId, userId, connectionId, input, { canManageShared });
+      await logActivity(db, {
+        companyId,
+        ...connectionRequestActor(req),
+        action: "ai_connection.settings_updated",
+        entityType: "tool_connection",
+        entityId: connectionId,
+        details: { usePaidCredits: updated.usePaidCredits },
+      });
+      if (updated.usePaidCredits && updated.grantIds.length > 0) {
+        await releaseProviderLimitWaits(db, {
+          companyId,
+          reason: "ai_connection_changed",
+          grantIds: updated.grantIds,
+          actor: { actorType: "user", actorId: userId },
+        }).catch((err: unknown) => logger.warn({ err, companyId, connectionId }, "failed to release usage waits after enabling paid credits"));
+      }
+      res.json({ ok: true, usePaidCredits: updated.usePaidCredits });
+    },
+  );
+  router.get("/companies/:companyId/ai-connections/login/:sessionId/setup", managementGuard("connections:read", "GET /companies/:companyId/ai-connections/login/:sessionId/setup", { personal: true }), async (req, res) => {
+    const [session] = await db.select().from(adapterAuthSessions).where(and(
+      eq(adapterAuthSessions.companyId, req.params.companyId as string),
+      eq(adapterAuthSessions.publicSessionId, req.params.sessionId as string),
+      eq(adapterAuthSessions.startedByUserId, responsibleUserForAiRequest(req)!),
+    ));
+    if (!session?.aiConnection || !session.expiresAt || session.expiresAt.getTime() <= Date.now() ||
+        ["cancelled", "failed", "timed_out"].includes(session.status)) throw notFound("Saved sign-in is no longer available");
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ sessionId: session.publicSessionId, intent: session.aiConnection, environmentId: session.environmentId,
+      status: session.status, connectionId: session.connectionId, grantId: session.connectionGrantId });
+  });
+  router.get(
+    "/companies/:companyId/ai-connections/login/:sessionId", managementGuard("connections:read", "GET /companies/:companyId/ai-connections/login/:sessionId", { personal: true }),
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      assertBoardOrAgent(req);
       assertCompanyAccess(req, companyId);
       const [session] = await db
         .select({
@@ -406,7 +552,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
         .where(
           and(
             eq(adapterAuthSessions.companyId, companyId),
-            eq(adapterAuthSessions.startedByUserId, getActorInfo(req).actorId),
+            eq(adapterAuthSessions.startedByUserId, responsibleUserForAiRequest(req)!),
             eq(
               adapterAuthSessions.publicSessionId,
               req.params.sessionId as string,

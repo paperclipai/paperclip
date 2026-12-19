@@ -1,22 +1,28 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { Bot, Check, Filter, HardDrive, Search, User, X } from "lucide-react";
+import { Bot, Check, Filter, Search, User, X } from "lucide-react";
+import { resolveAsanaLabelSwatch } from "@paperclipai/shared";
 import { PriorityIcon } from "./PriorityIcon";
 import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
 import { StatusIcon } from "./StatusIcon";
 import {
   defaultIssueFilterState,
+  displayLabelForCatalogFilterOption,
   externalObjectFilterLabel,
   externalObjectFilterOrder,
+  filterTokenForCatalogLabel,
   issueFilterArraysEqual,
   issueFilterLabel,
   issuePriorityOrder,
   issueQuickFilterPresets,
   issueStatusOrder,
+  issueUpdatedWithinOptions,
+  issueUpdatedWithinPatch,
   searchIssueFilterOptions,
   toggleIssueFilterValue,
   type IssueFilterState,
@@ -26,6 +32,9 @@ import { externalObjectStatusIcon } from "../lib/status-colors";
 import { formatAssigneeUserLabel } from "../lib/assignees";
 import type { InboxApprovalFilter, InboxCategoryFilter } from "../lib/inbox";
 import { cn } from "../lib/utils";
+import { IssueFilterPanel } from "./IssueFilterPanel";
+import { IssueUpdatedRangeInputs } from "./IssueUpdatedRangeInputs";
+import { FlyoutAppearanceProvider } from "./ui/flyout";
 
 type AgentOption = {
   id: string;
@@ -41,11 +50,6 @@ type LabelOption = {
   id: string;
   name: string;
   color: string;
-};
-
-type WorkspaceOption = {
-  id: string;
-  name: string;
 };
 
 type CreatorOption = {
@@ -74,9 +78,8 @@ const INBOX_CATEGORY_OPTIONS: ReadonlyArray<[InboxCategoryFilter, string]> = [
 ];
 
 const INBOX_APPROVAL_STATUS_OPTIONS: ReadonlyArray<[InboxApprovalFilter, string]> = [
-  ["all", "All approval statuses"],
   ["actionable", "Needs action"],
-  ["resolved", "Resolved"],
+  ["resolved", "Resolved (history)"],
 ];
 
 const SEARCHABLE_FILTER_THRESHOLD = 6;
@@ -113,10 +116,11 @@ export function IssueFiltersPopover({
   labels,
   currentUserId,
   enableExternalObjectFilters = true,
-  enableRoutineVisibilityFilter = false,
+  enableLiveRunsFilter = true,
+  enableAgentCreatedVisibilityFilter = false,
+  enableRoutineTasksFilter = false,
   buttonVariant = "ghost",
   iconOnly = false,
-  workspaces,
   creators,
   presentation = "legacy",
   inboxScopeFilters,
@@ -129,20 +133,21 @@ export function IssueFiltersPopover({
   labels?: LabelOption[];
   currentUserId?: string | null;
   enableExternalObjectFilters?: boolean;
-  enableRoutineVisibilityFilter?: boolean;
+  enableLiveRunsFilter?: boolean;
+  enableAgentCreatedVisibilityFilter?: boolean;
+  enableRoutineTasksFilter?: boolean;
   buttonVariant?: "ghost" | "outline";
   iconOnly?: boolean;
-  workspaces?: WorkspaceOption[];
   creators?: CreatorOption[];
-  presentation?: "legacy" | "streamlined";
+  presentation?: "legacy" | "streamlined" | "refreshed";
   inboxScopeFilters?: InboxScopeFilters;
 }) {
   const streamlined = presentation === "streamlined";
+  const refreshed = presentation === "refreshed";
   const [creatorSearch, setCreatorSearch] = useState("");
   const [assigneeSearch, setAssigneeSearch] = useState("");
   const [projectSearch, setProjectSearch] = useState("");
   const [labelSearch, setLabelSearch] = useState("");
-  const [workspaceSearch, setWorkspaceSearch] = useState("");
   const visibleAgents = useMemo(
     () => searchIssueFilterOptions(agents, assigneeSearch, (option) => option.name),
     [agents, assigneeSearch],
@@ -152,12 +157,11 @@ export function IssueFiltersPopover({
     [projects, projectSearch],
   );
   const visibleLabels = useMemo(
-    () => searchIssueFilterOptions(labels, labelSearch, (option) => option.name),
+    () =>
+      searchIssueFilterOptions(labels, labelSearch, (option) =>
+        displayLabelForCatalogFilterOption(option),
+      ),
     [labels, labelSearch],
-  );
-  const visibleWorkspaces = useMemo(
-    () => searchIssueFilterOptions(workspaces, workspaceSearch, (option) => option.name),
-    [workspaces, workspaceSearch],
   );
   const creatorOptions = creators ?? [];
   const creatorOptionById = useMemo(
@@ -193,14 +197,17 @@ export function IssueFiltersPopover({
     inboxScopeFilters?.onClear();
   };
 
-  return (
+  const popover = (
     <Popover>
       <PopoverTrigger asChild>
-        <Button variant={buttonVariant} size={iconOnly ? "icon" : "sm"} className={`text-xs ${iconOnly ? "relative h-8 w-8 shrink-0" : ""} ${activeFilterCount > 0 ? "text-blue-600 dark:text-blue-400" : ""}`} title={iconOnly ? (activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter") : undefined}>
+        <Button
+          data-active={uiRefresh && activeFilterCount > 0 || undefined}
+          variant={buttonVariant}
+          size={iconOnly ? "icon" : "sm"} className={`text-xs ${iconOnly ? "relative h-8 w-8 shrink-0" : ""} ${activeFilterCount > 0 ? uiStyle("text-blue-600 dark:text-blue-400", "text-info") : ""}`} title={iconOnly ? (activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter") : undefined}>
           <Filter className={iconOnly ? "h-3.5 w-3.5" : "h-3.5 w-3.5 sm:h-3 sm:w-3 sm:mr-1"} />
           {!iconOnly && <span className="hidden sm:inline">{activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter"}</span>}
-          {!iconOnly && activeFilterCount > 0 ? <span className="ml-0.5 text-(length:--text-nano) font-medium sm:hidden">{activeFilterCount}</span> : null}
-          {iconOnly && activeFilterCount > 0 ? <span className="absolute -right-1 -top-1 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white">{activeFilterCount}</span> : null}
+          {!iconOnly && activeFilterCount > 0 ? <span className="ml-0.5 text-(length:--text-nano) font-medium sm:hidden">{uiRefresh ? <span className="count-badge count-filter count-compact">{activeFilterCount}</span> : activeFilterCount}</span> : null}
+          {iconOnly && activeFilterCount > 0 ? <span className={`absolute -right-1 -top-1 ${uiStyle("flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white", "count-badge count-compact count-filter")}`}>{activeFilterCount}</span> : null}
           {!iconOnly && activeFilterCount > 0 ? (
             <X
               className="ml-1 hidden h-3 w-3 sm:block"
@@ -213,12 +220,14 @@ export function IssueFiltersPopover({
         </Button>
       </PopoverTrigger>
       <PopoverContent
+        collisionPadding={8}
+        aria-label="Filters"
         align="end"
-        className={streamlined
+        className={refreshed ? "task-filters-popover" : streamlined
           ? "w-(--sz-calc-10) max-h-(--sz-calc-9) overflow-y-auto overscroll-contain p-0"
           : "w-(--sz-calc-10) p-0"}
       >
-        <div className="space-y-3 p-3">
+        {refreshed ? <IssueFilterPanel enableLiveRunsFilter={enableLiveRunsFilter} enableAgentCreatedVisibilityFilter={enableAgentCreatedVisibilityFilter} enableRoutineTasksFilter={enableRoutineTasksFilter} state={state} onChange={onChange} activeFilterCount={activeFilterCount} agents={agents} projects={projects} labels={labels} creators={creators} currentUserId={currentUserId} onClear={clearFilters} /> : <div className="space-y-3 p-3">
           <div className="flex items-center justify-between">
             <span className="text-sm font-medium">Filters</span>
             {activeFilterCount > 0 ? (
@@ -315,6 +324,31 @@ export function IssueFiltersPopover({
                 );
               })}
             </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <span className="text-xs text-muted-foreground">Updated</span>
+            <div className="flex flex-wrap gap-1.5" data-filter-options="updated">
+              {issueUpdatedWithinOptions.map((option) => {
+                const isActive = (state.updatedWithin ?? null) === option.value;
+                return (
+                  <button
+                    key={option.label}
+                    type="button"
+                    aria-pressed={isActive}
+                    className={`rounded-full border px-2.5 py-1 text-xs transition-colors ${
+                      isActive
+                        ? "border-primary bg-primary text-primary-foreground"
+                        : "border-border text-muted-foreground hover:border-foreground/30 hover:text-foreground"
+                    }`}
+                    onClick={() => onChange(issueUpdatedWithinPatch(isActive ? null : option.value))}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
+            {state.updatedWithin === "custom" ? <IssueUpdatedRangeInputs state={state} onChange={onChange} /> : null}
           </div>
 
           <div className="border-t border-border" />
@@ -476,37 +510,26 @@ export function IssueFiltersPopover({
                     <FilterOptionSearch value={labelSearch} onChange={setLabelSearch} label="Labels" />
                   ) : null}
                   <div data-filter-options="labels" className={streamlined ? "space-y-0.5" : "max-h-32 space-y-0.5 overflow-y-auto"}>
-                    {(streamlined ? visibleLabels : labels).map((label) => (
-                      <label key={label.id} className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1 hover:bg-accent/50">
-                        <Checkbox
-                          checked={state.labels.includes(label.id)}
-                          onCheckedChange={() => onChange({ labels: toggleIssueFilterValue(state.labels, label.id) })}
-                        />
-                        <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: label.color }} />
-                        <span className="text-sm">{label.name}</span>
-                      </label>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
-
-              {workspaces && workspaces.length > 0 ? (
-                <div className="space-y-1">
-                  <span className="text-xs text-muted-foreground">Workspace</span>
-                  {streamlined && workspaces.length > SEARCHABLE_FILTER_THRESHOLD ? (
-                    <FilterOptionSearch value={workspaceSearch} onChange={setWorkspaceSearch} label="Workspaces" />
-                  ) : null}
-                  <div data-filter-options="workspaces" className={streamlined ? "space-y-0.5" : "max-h-32 space-y-0.5 overflow-y-auto"}>
-                    {(streamlined ? visibleWorkspaces : workspaces).map((workspace) => (
-                      <label key={workspace.id} className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1 hover:bg-accent/50">
-                        <Checkbox
-                          checked={state.workspaces.includes(workspace.id)}
-                          onCheckedChange={() => onChange({ workspaces: toggleIssueFilterValue(state.workspaces, workspace.id) })}
-                        />
-                        <HardDrive className="h-3.5 w-3.5 text-muted-foreground" />
-                        <span className="text-sm">{workspace.name}</span>
-                      </label>
-                    ))}
+                    {(streamlined ? visibleLabels : labels).map((label) => {
+                      const token = filterTokenForCatalogLabel(label);
+                      const swatch = resolveAsanaLabelSwatch(label.color);
+                      return (
+                        <label key={label.id} className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1 hover:bg-accent/50">
+                          <Checkbox
+                            checked={state.labels.includes(token)}
+                            onCheckedChange={() => onChange({ labels: toggleIssueFilterValue(state.labels, token) })}
+                          />
+                          <span
+                            data-label-swatch={swatch?.id}
+                            className={cn(
+                              "h-2.5 w-2.5 shrink-0 rounded-sm",
+                              swatch ? "unified-label-dot" : "border border-border bg-muted",
+                            )}
+                          />
+                          <span className="text-sm">{displayLabelForCatalogFilterOption(label)}</span>
+                        </label>
+                      );
+                    })}
                   </div>
                 </div>
               ) : null}
@@ -520,6 +543,7 @@ export function IssueFiltersPopover({
                         : value === "waiting" ? "waiting"
                         : value === "running" ? "running"
                         : value === "auth_required" ? "auth_required"
+                        : value === "rate_limited" ? "rate_limited"
                         : value === "unreachable" ? "unreachable"
                         : value === "stale" ? "unknown"
                         : "closed";
@@ -544,29 +568,37 @@ export function IssueFiltersPopover({
                 </div>
               ) : null}
 
-              <div className="space-y-1">
+              {enableLiveRunsFilter || enableAgentCreatedVisibilityFilter || enableRoutineTasksFilter ? <div className="space-y-1" data-filter-options="visibility">
                 <span className="text-xs text-muted-foreground">Visibility</span>
-                <label className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1 hover:bg-accent/50">
+                {enableLiveRunsFilter ? <label className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1 hover:bg-accent/50">
                   <Checkbox
                     checked={state.liveOnly}
                     onCheckedChange={(checked) => onChange({ liveOnly: checked === true })}
                   />
                   <span className="text-sm">Live runs only</span>
-                </label>
-                {enableRoutineVisibilityFilter ? (
+                </label> : null}
+                {enableAgentCreatedVisibilityFilter ? (
                   <label className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1 hover:bg-accent/50">
                     <Checkbox
-                      checked={state.hideRoutineExecutions}
-                      onCheckedChange={(checked) => onChange({ hideRoutineExecutions: checked === true })}
+                      checked={state.showAgentCreatedTasks}
+                      onCheckedChange={(checked) => onChange({ showAgentCreatedTasks: checked === true })}
                     />
-                    <span className="text-sm">Hide routine runs</span>
+                    <span className="text-sm">Show agent-created tasks</span>
                   </label>
                 ) : null}
-              </div>
+                {enableRoutineTasksFilter ? <label className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1 hover:bg-accent/50">
+                  <Checkbox
+                    checked={state.routineTasksOnly === true}
+                    onCheckedChange={(checked) => onChange({ routineTasksOnly: checked === true })}
+                  />
+                  <span className="text-sm">Routine tasks</span>
+                </label> : null}
+              </div> : null}
             </div>
           </div>
-        </div>
+        </div>}
       </PopoverContent>
     </Popover>
   );
+  return refreshed ? <FlyoutAppearanceProvider>{popover}</FlyoutAppearanceProvider> : popover;
 }

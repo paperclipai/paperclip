@@ -1,3 +1,10 @@
+import { uiStyle } from "@/lib/ui-refresh";
+import { useMutation } from "@tanstack/react-query";
+import { issuesApi } from "../api/issues";
+import { describeError } from "../api/errors";
+import { Checkbox } from "./ui/checkbox";
+import { NativeSelect } from "./ui/select";
+import type { Issue } from "@paperclipai/shared";
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
 import { requiresExecutionReconciliation } from "@paperclipai/shared";
@@ -34,6 +41,7 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { agentUrl } from "@/lib/utils";
 import { cn } from "@/lib/utils";
+import { ProviderLimitMessage } from "./ProviderLimitMessage";
 import { Badge } from "@/components/ui/badge";
 import {
   deriveRecoveryDisplayState,
@@ -45,6 +53,7 @@ import {
   readRecoveryRetryLineage,
   type RecoveryRetryLineage,
 } from "@/lib/recovery-lineage";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 export type RecoveryCardCardState = RecoveryDisplayState;
 export const deriveRecoveryCardState = deriveRecoveryDisplayState;
@@ -173,22 +182,22 @@ const STATE_TONE: Record<RecoveryCardCardState, {
   needed: {
     label: "RECOVERY NEEDED",
     containerClass:
-      "border-amber-300/70 bg-amber-50/85 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100",
-    iconWrapClass: "bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200",
-    iconClass: "text-amber-700 dark:text-amber-300",
-    labelClass: "text-amber-900 dark:text-amber-200",
+      uiStyle("border-amber-300/70 bg-amber-50/85 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100", "border-warning/50 bg-warning-surface text-warning"),
+    iconWrapClass: uiStyle("bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200", "bg-warning-surface text-warning"),
+    iconClass: uiStyle("text-amber-700 dark:text-amber-300", "text-warning"),
+    labelClass: uiStyle("text-amber-900 dark:text-amber-200", "text-warning"),
     Icon: TriangleAlert,
-    divider: "border-amber-300/60 dark:border-amber-500/30",
+    divider: uiStyle("border-amber-300/60 dark:border-amber-500/30", "border-warning/30"),
   },
   in_progress: {
     label: "RECOVERY IN PROGRESS",
     containerClass:
-      "border-sky-300/70 bg-sky-50/80 text-sky-950 dark:border-sky-500/40 dark:bg-sky-500/10 dark:text-sky-100",
-    iconWrapClass: "bg-sky-100 text-sky-800 dark:bg-sky-500/20 dark:text-sky-200",
-    iconClass: "text-sky-700 dark:text-sky-300",
-    labelClass: "text-sky-900 dark:text-sky-200",
+      uiStyle("border-sky-300/70 bg-sky-50/80 text-sky-950 dark:border-sky-500/40 dark:bg-sky-500/10 dark:text-sky-100", "border-info/50 bg-info-surface text-info"),
+    iconWrapClass: uiStyle("bg-sky-100 text-sky-800 dark:bg-sky-500/20 dark:text-sky-200", "bg-info-surface text-info"),
+    iconClass: uiStyle("text-sky-700 dark:text-sky-300", "text-info"),
+    labelClass: uiStyle("text-sky-900 dark:text-sky-200", "text-info"),
     Icon: RefreshCw,
-    divider: "border-sky-300/60 dark:border-sky-500/30",
+    divider: uiStyle("border-sky-300/60 dark:border-sky-500/30", "border-info/30"),
   },
   observe_only: {
     label: "OBSERVING ACTIVE RUN",
@@ -203,22 +212,22 @@ const STATE_TONE: Record<RecoveryCardCardState, {
   escalated: {
     label: "RECOVERY ESCALATED",
     containerClass:
-      "border-red-400/60 bg-red-50/85 text-red-950 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-100",
-    iconWrapClass: "bg-red-100 text-red-800 dark:bg-red-500/20 dark:text-red-200",
-    iconClass: "text-red-700 dark:text-red-300",
-    labelClass: "text-red-900 dark:text-red-200",
+      uiStyle("border-red-400/60 bg-red-50/85 text-red-950 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-100", "border-destructive/30 bg-danger-surface text-destructive"),
+    iconWrapClass: uiStyle("bg-red-100 text-red-800 dark:bg-red-500/20 dark:text-red-200", "bg-danger-surface text-destructive"),
+    iconClass: uiStyle("text-red-700 dark:text-red-300", "text-destructive"),
+    labelClass: uiStyle("text-red-900 dark:text-red-200", "text-destructive"),
     Icon: OctagonAlert,
-    divider: "border-red-400/50 dark:border-red-500/30",
+    divider: uiStyle("border-red-400/50 dark:border-red-500/30", "border-destructive/30"),
   },
   resolved: {
     label: "RECOVERY RESOLVED",
     containerClass:
-      "border-emerald-300/70 bg-emerald-50/80 text-emerald-950 dark:border-emerald-500/40 dark:bg-emerald-500/10 dark:text-emerald-100",
-    iconWrapClass: "bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-200",
-    iconClass: "text-emerald-700 dark:text-emerald-300",
-    labelClass: "text-emerald-900 dark:text-emerald-200",
+      uiStyle("border-emerald-300/70 bg-emerald-50/80 text-emerald-950 dark:border-emerald-500/40 dark:bg-emerald-500/10 dark:text-emerald-100", "border-success/50 bg-success-surface text-success"),
+    iconWrapClass: uiStyle("bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-200", "bg-success-surface text-success"),
+    iconClass: uiStyle("text-emerald-700 dark:text-emerald-300", "text-success"),
+    labelClass: uiStyle("text-emerald-900 dark:text-emerald-200", "text-success"),
     Icon: Sparkles,
-    divider: "border-emerald-300/60 dark:border-emerald-500/30",
+    divider: uiStyle("border-emerald-300/60 dark:border-emerald-500/30", "border-success/30"),
   },
 };
 
@@ -398,11 +407,11 @@ const ANCESTRY_BADGE: Record<
 > = {
   ancestor: {
     label: "Forward-only",
-    className: "border-emerald-400/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+    className: uiStyle("border-emerald-400/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300", "border-success/30 bg-success-surface text-success"),
   },
   diverged: {
     label: "Diverged",
-    className: "border-red-400/50 bg-red-500/10 text-red-700 dark:text-red-300",
+    className: uiStyle("border-red-400/50 bg-red-500/10 text-red-700 dark:text-red-300", "border-destructive/30 bg-danger-surface text-destructive"),
   },
   unknown: {
     label: "Ancestry unknown",
@@ -488,7 +497,7 @@ function DivergenceDiagnosis({
       {divergence.contention ? (
         <p
           data-testid="recovery-contention-notice"
-          className="flex items-start gap-1.5 rounded-md border border-amber-400/40 bg-amber-500/5 px-2.5 py-1.5 text-xs leading-5 text-amber-900 dark:text-amber-200"
+          className={`flex items-start gap-1.5 rounded-md border ${uiStyle("border-amber-400/40 bg-amber-500/5 px-2.5 py-1.5 text-xs leading-5 text-amber-900 dark:text-amber-200", "border-warning/30 bg-warning-surface px-2.5 py-1.5 text-xs leading-5 text-warning")}`}
         >
           <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
           <span>
@@ -541,7 +550,7 @@ function BreakGlassOverride({
           variant="outline"
           disabled={pending}
           data-testid="recovery-action-breakglass-trigger"
-          className="border-red-400/60 text-red-700 hover:bg-red-500/10 dark:border-red-500/40 dark:text-red-300"
+          className={uiStyle("border-red-400/60 text-red-700 hover:bg-red-500/10 dark:border-red-500/40 dark:text-red-300", "border-destructive/30 text-destructive hover:bg-destructive/15")}
         >
           <OctagonAlert className="h-3.5 w-3.5" aria-hidden />
           I&apos;ve verified this — reconcile anyway
@@ -556,7 +565,7 @@ function BreakGlassOverride({
         <div className="space-y-1">
           <div
             id="recovery-breakglass-title"
-            className="flex items-center gap-1.5 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-red-700 dark:text-red-300"
+            className={`flex items-center gap-1.5 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) ${uiStyle("text-red-700 dark:text-red-300", "text-destructive")}`}
           >
             <OctagonAlert className="h-3.5 w-3.5" aria-hidden />
             Break-glass reconciliation
@@ -570,7 +579,7 @@ function BreakGlassOverride({
         </div>
         <dl
           data-testid="recovery-breakglass-restated-divergence"
-          className="space-y-1.5 rounded-md border border-red-400/40 bg-red-500/5 px-2.5 py-2 text-(length:--text-micro)"
+          className={`space-y-1.5 rounded-md border ${uiStyle("border-red-400/40 bg-red-500/5", "border-destructive/30 bg-danger-surface")} px-2.5 py-2 text-(length:--text-micro)`}
         >
           <div className="flex items-center justify-between gap-2">
             <dt className="shrink-0 text-muted-foreground">Recorded · expected</dt>
@@ -593,7 +602,7 @@ function BreakGlassOverride({
         </dl>
         <div className="space-y-1">
           <Label htmlFor="recovery-breakglass-reason" className="text-(length:--text-micro) text-muted-foreground">
-            Reason <span className="text-red-600 dark:text-red-400">(required — recorded in the audit log)</span>
+            Reason <span className={uiStyle("text-red-600 dark:text-red-400", "text-destructive")}>(required — recorded in the audit log)</span>
           </Label>
           <Textarea
             id="recovery-breakglass-reason"
@@ -657,7 +666,7 @@ function RepairWorkspace({
       variant="outline"
       disabled={pending || disabled}
       data-testid="recovery-action-repair-trigger"
-      className="border-sky-400/50 text-sky-700 hover:bg-sky-500/10 dark:border-sky-500/40 dark:text-sky-300"
+      className={uiStyle("border-sky-400/50 text-sky-700 hover:bg-sky-500/10 dark:border-sky-500/40 dark:text-sky-300", "border-info/30 text-info hover:bg-selected")}
     >
       {pending ? (
         <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
@@ -693,7 +702,7 @@ function RepairWorkspace({
         <div className="space-y-1">
           <div
             id="recovery-repair-title"
-            className="flex items-center gap-1.5 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-sky-700 dark:text-sky-300"
+            className={`flex items-center gap-1.5 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) ${uiStyle("text-sky-700 dark:text-sky-300", "text-info")}`}
           >
             <Wrench className="h-3.5 w-3.5" aria-hidden />
             Repair workspace
@@ -706,7 +715,7 @@ function RepairWorkspace({
         </div>
         <dl
           data-testid="recovery-repair-restated"
-          className="space-y-1.5 rounded-md border border-sky-400/30 bg-sky-500/5 px-2.5 py-2 text-(length:--text-micro)"
+          className={`space-y-1.5 rounded-md border ${uiStyle("border-sky-400/30 bg-sky-500/5", "border-info/30 bg-info-surface")} px-2.5 py-2 text-(length:--text-micro)`}
         >
           <div className="flex items-center justify-between gap-2">
             <dt className="shrink-0 text-muted-foreground">Dirty changes</dt>
@@ -765,10 +774,10 @@ function readWakePolicySummary(action: IssueRecoveryAction): string | null {
   if (type === "bounded_owner_disposition_repair") {
     return "Paperclip is retrying the original owner";
   }
-  if (type === "bounded_recovery_owner") return "A recovery owner is repairing the next step";
-  if (type === "board_escalation") return "Board decision required";
+  if (type === "bounded_recovery_owner") return "An agent is choosing the next step";
+  if (type === "board_escalation") return "Waiting for you";
   if (type === "manual") return "Manual follow-up needed";
-  if (type === "manual_repair_required") return "Repair needed before retry";
+  if (type === "manual_repair_required") return "Needs a fix before Retry";
   if (type === "monitor") {
     const interval = readEvidenceString(policy.intervalLabel);
     return interval ? `Check scheduled · ${interval}` : "Check scheduled";
@@ -923,7 +932,7 @@ function lineageHeadline(lineage: RecoveryRetryLineage): string {
   if (lineage.lane === "recovery_owner") {
     return "The original owner could not record a next step within its retry budget. A recovery owner is now repairing the path only — the task itself still belongs to its original owner.";
   }
-  return "Automatic recovery is exhausted, so the board must choose the next step. The task itself still belongs to its original owner.";
+  return "Automatic recovery is exhausted, so a user needs to choose the next step. The task itself still belongs to its original owner.";
 }
 
 /** Spent/remaining attempts as pips. The readable count lives beside it in text. */
@@ -1067,6 +1076,7 @@ export function IssueRecoveryActionCard({
   } satisfies Record<RecoveryCardCardState, string>)[cardState];
 
   const visibleResolveOptions = RESOLVE_OPTIONS.filter((option) => {
+    if (action.cause === "native_workspace_finalization_owner_unverified") return false;
     if (isNativeWorkspaceExportRepairCause(action.cause) && ["todo", "done", "in_review"].includes(option.outcome)) return false;
     if (option.outcome === "todo" && requiresExecutionReconciliation(action.cause)) return false;
     if (option.boardOnly && !canFalsePositive) return false;
@@ -1160,7 +1170,7 @@ export function IssueRecoveryActionCard({
               </>
             ) : null}
           </div>
-          <p className="mt-1 text-sm leading-6">{headline}</p>
+          <p className={cn("mt-1 text-sm leading-6", ANALYTICS_MASK_CLASS)}>{headline}</p>
         </div>
       </header>
       {variant === "compact" ? null : (
@@ -1199,7 +1209,7 @@ export function IssueRecoveryActionCard({
                   </>
                 ) : action.ownerType === "board" ? (
                   <>
-                    <span className="font-medium">Board</span>
+                    <span className="font-medium">User input</span>
                     <span className="text-muted-foreground">decides the next step only</span>
                   </>
                 ) : action.ownerType === "user" && action.ownerUserId ? (
@@ -1271,7 +1281,7 @@ export function IssueRecoveryActionCard({
                 <AgentLink agentId={action.ownerAgentId} agentMap={agentMap} />
               </>
             ) : action.ownerType === "board" ? (
-              <span className="font-medium">Board</span>
+              <span className="font-medium">User input</span>
             ) : action.ownerType === "user" && action.ownerUserId ? (
               <span className="font-medium">user {action.ownerUserId.slice(0, 6)}</span>
             ) : action.ownerType === "system" ? (
@@ -1299,18 +1309,18 @@ export function IssueRecoveryActionCard({
         <MetadataRow label="Evidence">
           {evidenceSummary ? (
             evidenceSummary.isCode ? (
-              <span className="break-words font-mono text-(length:--text-micro) text-foreground/80">
+              <span className={cn("break-words font-mono text-(length:--text-micro) text-foreground/80", ANALYTICS_MASK_CLASS)}>
                 {evidenceSummary.text}
               </span>
             ) : (
-              <span className="text-xs leading-5 text-foreground/80">{evidenceSummary.text}</span>
+              <span className={cn("text-xs leading-5 text-foreground/80", ANALYTICS_MASK_CLASS)}>{evidenceSummary.text}</span>
             )
           ) : (
             <MissingValue />
           )}
         </MetadataRow>
         <MetadataRow label="Next action">
-          {action.nextAction ? <span>{action.nextAction}</span> : <MissingValue />}
+          {action.nextAction ? <span><ProviderLimitMessage>{action.nextAction}</ProviderLimitMessage></span> : <MissingValue />}
         </MetadataRow>
         <MetadataRow label="Follow-up">
           <span className="inline-flex flex-wrap items-center gap-1.5">
@@ -1374,7 +1384,7 @@ export function IssueRecoveryActionCard({
                       )}
                     >
                       <span className="font-medium leading-5">{option.label}</span>
-                      <span className="text-(length:--text-micro) leading-4 text-muted-foreground">{option.description}</span>
+                      <span className={cn("text-(length:--text-micro) leading-4 text-muted-foreground", ANALYTICS_MASK_CLASS)}>{option.description}</span>
                     </button>
                   ))}
                 </div>
@@ -1509,3 +1519,55 @@ export function IssueRecoveryActionCard({
 export type { IssueRecoveryActionStatus };
 
 export default IssueRecoveryActionCard;
+
+/** Separate original-host confirmations: the opaque authority is supplied by
+ * the server snapshot, never entered or edited by the operator. */
+export function NativeControllerContainmentRecovery({ issue, canManage, onRecorded }: {
+  issue: Pick<Issue, "id" | "status" | "activeRecoveryAction">; canManage: boolean; onRecorded: () => void;
+}) {
+  const action = issue.activeRecoveryAction;
+  const [controllerStopped, setControllerStopped] = useState(false);
+  const [providerStopped, setProviderStopped] = useState(false);
+  const [outcome, setOutcome] = useState<"" | "completed" | "not_performed" | "mixed">("");
+  const [evidence, setEvidence] = useState("");
+  const authority = action?.evidence?.controllerAuthority;
+  const digest = authority && typeof authority === "object" && !Array.isArray(authority)
+    ? (authority as Record<string, unknown>).digest : undefined;
+  const runId = action?.evidence?.runId;
+  const submit = useMutation({ mutationFn: async () => {
+    if (!action || typeof runId !== "string" || typeof digest !== "string" || !outcome
+      || !controllerStopped || !providerStopped) throw new Error("Confirm both original-host stops and review the action outcomes.");
+    return issuesApi.resolveRecoveryAction(issue.id, { actionId: action.id, outcome: "restored", sourceIssueStatus: issue.status,
+      executionReconciliation: { runId, controllerStopped: true, providerStopped: true,
+        controllerAuthorityDigest: digest, actionOutcome: outcome, outcomeEvidence: evidence.trim() } });
+  }, onSuccess: onRecorded });
+  if (!action || action.kind !== "active_run_watchdog" || action.ownerType !== "board"
+    || action.cause !== "native_restart_recovery_blocked" || action.evidence?.reason !== "controller_process_space_unverified"
+    || !["active", "escalated"].includes(action.status) || typeof digest !== "string") return null;
+  return <section aria-label="Original controller recovery">
+    <h3>Verify the original execution stopped</h3>
+    <p>Paperclip cannot compare process IDs across hosts or kernel sessions. Stop both the controller and provider on the original host before recording evidence. The saved lease must also expire and environment/workspace cleanup must finish. Recording containment does not retry the task.</p>
+    {canManage ? <>
+      <Label><Checkbox checked={controllerStopped} onCheckedChange={value => setControllerStopped(value === true)} /> I verified the original controller stopped on its original host.</Label>
+      <Label><Checkbox checked={providerStopped} onCheckedChange={value => setProviderStopped(value === true)} /> I verified the original provider and its tools stopped on their original host.</Label>
+      <Label>Reviewed external action outcomes
+        <NativeSelect value={outcome} onChange={event => {
+          const value = event.target.value;
+          if (value === "completed" || value === "not_performed" || value === "mixed" || value === "") setOutcome(value);
+        }}>
+          <option value="">Select only after reviewing the effects</option>
+          <option value="completed">All completed</option>
+          <option value="not_performed">None performed</option>
+          <option value="mixed">Some completed and some not performed</option>
+        </NativeSelect>
+      </Label>
+      <Label>Original-host containment evidence and actions that must not be repeated
+        <Textarea maxLength={12000} value={evidence} onChange={event => setEvidence(event.target.value)} />
+      </Label>
+      <p>If any action outcome is still unknown, keep this hold. After evidence and cleanup settle, use the task’s ordinary Retry action separately.</p>
+      <Button disabled={submit.isPending || !controllerStopped || !providerStopped || !outcome || evidence.trim().length < 20}
+        onClick={() => submit.mutate()}>{submit.isPending ? "Recording…" : "Record containment"}</Button>
+      {submit.error && <p role="alert">{describeError(submit.error).body}</p>}
+    </> : <p>A company owner, company administrator, or instance administrator must review this original-host execution.</p>}
+  </section>;
+}

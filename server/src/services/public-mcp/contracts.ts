@@ -24,8 +24,8 @@ export const boundedLimit = z.number().int().min(1).max(100).default(30);
 export const object = (v: unknown): Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
 export const pick = (v: unknown, keys: string[]) => Object.fromEntries(keys.filter((k) => k in object(v)).map((k) => [k, object(v)[k]]));
 export const rows = (v: unknown) => Array.isArray(v) ? v : [];
-export const taskFields = ["id", "companyId", "identifier", "title", "description", "status", "priority", "assigneeAgentId", "assigneeUserId", "projectId", "parentId", "blockedByIssueIds", "unblockDescriptor", "executionState", "createdAt", "updatedAt", "completedAt"];
-export const commentFields = ["id", "issueId", "body", "authorUserId", "authorAgentId", "createdAt"];
+export const taskFields = ["id", "companyId", "identifier", "title", "description", "status", "priority", "assigneeAgentId", "assigneeUserId", "projectId", "channelId", "channelPath", "kvLabels", "resultSchemaRef", "schemaBlocks", "parentId", "blockedByIssueIds", "unblockDescriptor", "executionState", "createdAt", "updatedAt", "completedAt"];
+export const commentFields = ["id", "issueId", "body", "authorUserId", "authorAgentId", "actorProfile", "kvLabels", "schemaBlocks", "createdAt"];
 export const documentFields = ["id", "issueId", "key", "title", "format", "body", "latestRevisionId", "latestRevisionNumber", "updatedAt"];
 export const pathId = (id: unknown) => encodeURIComponent(String(id));
 export const stable = (v: unknown): string => JSON.stringify(v, (_k, value) => {
@@ -39,4 +39,3 @@ export type Capability = {
   name: string; description: string; schema: z.ZodObject; write?: boolean; configure?: boolean; destructive?: boolean; ephemeral?: boolean;
   run: (p: McpPrincipal, args: Record<string, unknown>, api: ApiDispatch, origin: string, transfers?: PublicMcpTransfers) => Promise<Record<string, unknown>>;
 };
-

@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   type AnyPgColumn,
   index,
@@ -17,7 +18,7 @@ export const executionWorkspaces = pgTable(
   {
     id: uuid("id").primaryKey().defaultRandom(),
     companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
-    projectId: uuid("project_id").notNull().references(() => projects.id, { onDelete: "cascade" }),
+    projectId: uuid("project_id").references(() => projects.id, { onDelete: "restrict" }),
     projectWorkspaceId: uuid("project_workspace_id").references(() => projectWorkspaces.id, { onDelete: "set null" }),
     sourceIssueId: uuid("source_issue_id").references((): AnyPgColumn => issues.id, { onDelete: "set null" }),
     mode: text("mode").notNull(),
@@ -64,5 +65,23 @@ export const executionWorkspaces = pgTable(
       table.companyId,
       table.branchName,
     ),
+    abandonedEpochsIdx: index("execution_workspaces_abandoned_epochs_idx")
+      .on(table.companyId, table.id)
+      .where(sql`${table.metadata} ? 'remoteWorkspaceAbandonedEpochs'`)
+      .concurrently(),
+    remoteDirtyIdIdx: index("execution_workspaces_remote_dirty_id_idx")
+      .on(table.id)
+      .where(sql`(${table.metadata}->'remoteWorkspace'->>'dirty') = 'true'`)
+      .concurrently(),
+    gitCacheExpirationPendingIdIdx: index("execution_workspaces_git_cache_expiration_pending_id_idx")
+      .on(table.id)
+      .where(
+        sql`${table.metadata} ? 'gitCacheExpiration' AND coalesce(${table.metadata}->'gitCacheExpiration'->>'completed', 'false') <> 'true'`,
+      )
+      .concurrently(),
+    companyRemoteLeaseIdx: index("execution_workspaces_company_remote_lease_idx")
+      .on(table.companyId, sql`((${table.metadata}->'remoteWorkspace'->'location'->>'leaseId'))`)
+      .where(sql`(${table.metadata}->'remoteWorkspace'->'location'->>'leaseId') IS NOT NULL`)
+      .concurrently(),
   }),
 );

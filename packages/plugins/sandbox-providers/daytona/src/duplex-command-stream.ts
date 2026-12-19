@@ -110,6 +110,20 @@ export interface DaytonaDuplexChannelOptions {
   onWriteError?: (reason: DaytonaDuplexWriteErrorReason) => void;
 }
 
+export const DUPLEX_CHANNEL_CLOSE_KILL_TIMEOUT_MS = 5_000;
+
+async function settleWithin(action: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      action.catch(() => undefined),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // The terminal size for the duplex channel PTY. The channel carries bytes, not a
 // visible UI, so a fixed standard size is enough. A fixed size keeps the launch
 // deterministic.
@@ -178,7 +192,8 @@ export async function openDaytonaDuplexChannelSession(
   options?: DaytonaDuplexChannelOptions,
 ): Promise<DuplexChannelSession> {
   let listener: ((chunk: Uint8Array) => void) | null = null;
-  let buffered: Buffer = Buffer.alloc(0);
+  let bufferedChunks: Buffer[] = [];
+  let bufferedBytes = 0;
 
   const diagnosticsPath =
     options?.diagnosticsPath ?? `/tmp/paperclip-duplex-${randomUUID()}.log`;
@@ -189,12 +204,13 @@ export async function openDaytonaDuplexChannelSession(
     cols: DUPLEX_CHANNEL_PTY_COLS,
     rows: DUPLEX_CHANNEL_PTY_ROWS,
     onData: (data: Uint8Array): void => {
-      // Forward the raw bytes unchanged; the frame codec owns the
-      // newline-delimited JSON parsing and any multi-byte character
-      // reassembly on the read side.
       if (data.byteLength === 0) return;
       if (listener) listener(data);
-      else buffered = buffered.length === 0 ? Buffer.from(data) : Buffer.concat([buffered, data]);
+      else {
+        const copy = Buffer.from(data);
+        bufferedChunks.push(copy);
+        bufferedBytes += copy.length;
+      }
     },
   });
 
@@ -232,9 +248,12 @@ export async function openDaytonaDuplexChannelSession(
   return {
     onData(next: (chunk: Uint8Array) => void): void {
       listener = next;
-      if (buffered.length > 0) {
-        const pending = buffered;
-        buffered = Buffer.alloc(0);
+      if (bufferedChunks.length > 0) {
+        const pending = bufferedChunks.length === 1
+          ? bufferedChunks[0]
+          : Buffer.concat(bufferedChunks, bufferedBytes);
+        bufferedChunks = [];
+        bufferedBytes = 0;
         next(pending);
       }
     },
@@ -279,7 +298,7 @@ export async function openDaytonaDuplexChannelSession(
       // Stop the child and release the socket. `kill` ends the gateway and `wait`
       // resolves with the exit; `disconnect` releases the PTY socket. Both are
       // safe to call more than one time, so close stays idempotent.
-      await handle.kill().catch(() => undefined);
+      await settleWithin(handle.kill(), DUPLEX_CHANNEL_CLOSE_KILL_TIMEOUT_MS);
       await handle.disconnect().catch(() => undefined);
     },
   };

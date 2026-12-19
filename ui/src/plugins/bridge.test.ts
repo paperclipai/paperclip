@@ -286,6 +286,18 @@ describe("plugin SDK markdown component bridge", () => {
     expect(registry.ManagedRoutinesList).toBeTypeOf("function");
   });
 
+  it("does not leak unmasked customer text while MarkdownBlock is still loading", () => {
+    initPluginBridge(React, ReactDOM);
+
+    const html = renderToStaticMarkup(
+      React.createElement(SdkMarkdownBlock, {
+        content: "Confidential customer wiki body",
+      }),
+    );
+
+    expect(html).not.toContain("Confidential customer wiki body");
+  });
+
   it("renders plugin-provided markdown components when registered by the host", () => {
     globalThis.__paperclipPluginBridge__ = {
       react: React,

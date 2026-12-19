@@ -1,5 +1,10 @@
+import { getWorkspaceAction } from "./get-workspace.js";
+import { listWorkspacesAction } from "./list-workspaces.js";
+import { selectWorkspaceAction } from "./select-workspace.js";
+import { prepareRepositoryAction } from "./prepare-repository.js";
 import { setTaskMonitorAction } from "./set-task-monitor.js";
 import { setTaskTitleAction } from "./set-task-title.js";
+import { sendChatMessageAction } from "./send-chat-message.js";
 import { submitComplaintAction, submitSuggestionAction } from "./submit-agent-commentary.js";
 import { readAgentInstructionsAction } from "./read-agent-instructions.js";
 import { updateAgentInstructionsAction } from "./update-agent-instructions.js";
@@ -10,6 +15,19 @@ import { createSkillAction } from "./create-skill.js";
 import { updateSkillAction } from "./update-skill.js";
 import { createProjectAction } from "./create-project.js";
 import { listProjectRepositoriesAction } from "./list-project-repositories.js";
+import { updateRoutineAction } from "./update-routine.js";
+import { updateSkillDetailsAction } from "./update-skill-details.js";
+import {
+  createAreaAction, createCoordinatedTasksAction, createResponsibilityAction, deleteAreaAction, deleteResponsibilityAction,
+  fileUnderResponsibilityAction, findResponsibilitiesForAction, getResponsibilityAction, inspectWorkFrontierAction,
+  listResponsibilitiesAction, removeFromResponsibilityAction, setRecordRequirementsAction,
+  updateAreaAction, updateResponsibilityAction, upsertRequirementAction,
+} from "./responsibilities.js";
+import {
+  attachRecordFileAction, createRecordDatabaseAction, getRecordAction, getRecordDatabaseAction,
+  listRecordDatabasesAction, queryRecordsAction, updateRecordAction,
+  updateRecordDatabaseAction, upsertRecordAction,
+} from "./records.js";
 import { searchApiAction } from "./search-api.js";
 import { callApiAction } from "./call-api.js";
 import { administerCompanyAction } from "./administer-company.js";
@@ -32,7 +50,6 @@ import { inspectOperationResultAction } from "./inspect-operation-result.js";
 import { listAgentsAction } from "./list-agents.js";
 import { hireAgentAction } from "./hire-agent.js";
 import { listApprovalsAction } from "./list-approvals.js";
-import { listCasesAction } from "./list-cases.js";
 import { listCompanySkillsAction } from "./list-company-skills.js";
 import { listDocumentRevisionsAction } from "./list-document-revisions.js";
 import { listDocumentsAction } from "./list-documents.js";
@@ -52,12 +69,17 @@ import { scheduleWakeAction } from "./schedule-wake.js";
 import { searchTasksAction } from "./search-tasks.js";
 import { setDependenciesAction } from "./set-dependencies.js";
 import { syncCompanySkillsAction } from "./sync-company-skills.js";
-import { upsertCaseAction } from "./upsert-case.js";
 import { writeDocumentAction } from "./write-document.js";
 import { deepFreezeProtocolAction } from "./freeze.js";
 
 export const PAPERCLIP_PROTOCOL_ACTIONS = deepFreezeProtocolAction([
+  getWorkspaceAction,
+  listWorkspacesAction,
+  selectWorkspaceAction,
+  prepareRepositoryAction,
+
   setTaskTitleAction,
+  sendChatMessageAction,
   setTaskMonitorAction,
   submitComplaintAction,
   submitSuggestionAction,
@@ -70,6 +92,32 @@ export const PAPERCLIP_PROTOCOL_ACTIONS = deepFreezeProtocolAction([
   updateSkillAction,
   createProjectAction,
   listProjectRepositoriesAction,
+  listResponsibilitiesAction,
+  getResponsibilityAction,
+  findResponsibilitiesForAction,
+  createAreaAction,
+  updateAreaAction,
+  deleteAreaAction,
+  createResponsibilityAction,
+  updateResponsibilityAction,
+  deleteResponsibilityAction,
+  fileUnderResponsibilityAction,
+  removeFromResponsibilityAction,
+  updateRoutineAction,
+  updateSkillDetailsAction,
+  listRecordDatabasesAction,
+  getRecordDatabaseAction,
+  createRecordDatabaseAction,
+  updateRecordDatabaseAction,
+  queryRecordsAction,
+  getRecordAction,
+  upsertRecordAction,
+  updateRecordAction,
+  attachRecordFileAction,
+  upsertRequirementAction,
+  setRecordRequirementsAction,
+  inspectWorkFrontierAction,
+  createCoordinatedTasksAction,
   searchApiAction,
   callApiAction,
   administerCompanyAction,
@@ -92,7 +140,6 @@ export const PAPERCLIP_PROTOCOL_ACTIONS = deepFreezeProtocolAction([
   listAgentsAction,
   hireAgentAction,
   listApprovalsAction,
-  listCasesAction,
   listCompanySkillsAction,
   listDocumentRevisionsAction,
   listDocumentsAction,
@@ -113,7 +160,6 @@ export const PAPERCLIP_PROTOCOL_ACTIONS = deepFreezeProtocolAction([
   setDependenciesAction,
   reassignTaskAction,
   syncCompanySkillsAction,
-  upsertCaseAction,
   writeDocumentAction,
 ] as const);
 

@@ -1967,6 +1967,60 @@ describe("createHttp2BridgeServer + createSandboxHttp2BridgeGateway", () => {
     }
   });
 
+  it("relays diagnostic reads and controller denials without admitting execution writes", async () => {
+    const seen: Http2BridgeForwardRequest[] = [];
+    const { gateway, handle } = createTestPair({
+      routes: HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST,
+      forwardRequest: async (request) => {
+        seen.push(request);
+        return {
+          status: request.pathname.includes("other-company") ? 403 : 200,
+          headers: { "content-type": "application/json" },
+          body: Buffer.from(JSON.stringify({ path: request.pathname })),
+        };
+      },
+    });
+    const query = "?limit=25&summary=true";
+    try {
+      for (const requestPath of [
+        "/api/companies/co-1/heartbeat-runs",
+        "/api/companies/co-1/live-runs",
+        "/api/heartbeat-runs/run-1",
+        "/api/heartbeat-runs/run-1/events",
+        "/api/heartbeat-runs/run-1/log",
+        "/api/heartbeat-runs/run-1/workspace-operations",
+        "/api/heartbeat-runs/run-1/issues",
+        "/api/issues/issue-1/runs",
+        "/api/issues/issue-1/recovery-actions",
+        "/api/companies/other-company/heartbeat-runs",
+      ]) {
+        const response = await gateway.forwardRequest({
+          method: "GET", path: requestPath, query, headers: {},
+          body: Buffer.alloc(0), receivedToken: BRIDGE_TOKEN,
+        });
+        expect(response.status, requestPath).toBe(requestPath.includes("other-company") ? 403 : 200);
+        expect(JSON.parse(response.body.toString("utf8"))).toEqual({ path: requestPath });
+        expect(seen.at(-1)).toMatchObject({ method: "GET", pathname: requestPath, query });
+        expect(seen.at(-1)?.headers.authorization).toBeUndefined();
+      }
+      const forwardedCount = seen.length;
+      for (const requestPath of [
+        "/api/heartbeat-runs/run-1/cancel",
+        "/api/issues/issue-1/recovery-actions/resolve",
+      ]) {
+        const response = await gateway.forwardRequest({
+          method: "POST", path: requestPath, query: "", headers: {},
+          body: Buffer.from("{}"), receivedToken: BRIDGE_TOKEN,
+        });
+        expect(response.status).toBe(403);
+      }
+      expect(seen).toHaveLength(forwardedCount);
+    } finally {
+      await gateway.close();
+      await handle.close();
+    }
+  });
+
   it("test_a_maximum_size_multipart_attachment_upload_fits_through_the_bridge", async () => {
     // A file at the exact attachment content ceiling (10 MiB — the same
     // figure `MAX_ATTACHMENT_BYTES` in `server/src/attachment-types.ts`
@@ -2270,5 +2324,79 @@ describe("createHttp2BridgeServer + createSandboxHttp2BridgeGateway", () => {
     // empty. A timer the full drain above did not clear would fire here.
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(duplex.destroyed).toBe(false);
+  });
+
+  it("test_a_session_write_while_the_channel_close_is_pending_does_not_crash_the_host", async () => {
+    const uncaught: unknown[] = [];
+    const onUncaught = (error: unknown) => uncaught.push(error);
+    process.on("uncaughtException", onUncaught);
+    const [serverSide, clientSide] = duplexPair();
+    let sandboxExited = false;
+    let dataListener: ((chunk: Uint8Array) => void) | undefined;
+    let exitListener: ((exit: { exitCode: number | null }) => void) | undefined;
+    let closeCalls = 0;
+    let releaseClose: () => void = () => undefined;
+    serverSide.on("data", (chunk: Buffer) => {
+      if (!sandboxExited) dataListener?.(chunk);
+    });
+    const channel: CommandManagedDuplexChannel = {
+      write: (data) => {
+        if (!sandboxExited) serverSide.write(Buffer.from(data));
+      },
+      onData: (listener) => {
+        dataListener = listener;
+      },
+      onExit: (listener) => {
+        exitListener = listener;
+      },
+      stop: () => undefined,
+      close: () => {
+        closeCalls += 1;
+        return new Promise<void>((resolve) => {
+          releaseClose = resolve;
+        });
+      },
+    };
+    const handle = createHttp2BridgeServer({
+      bridgeToken: BRIDGE_TOKEN,
+      pingIntervalMs: 20,
+      forwardRequest: async () => ({ status: 200, headers: {}, body: Buffer.alloc(0) }),
+    });
+    const boundDuplex = handle.bindChannel(channel);
+    const rawClient = connectRawClient(clientSide);
+    rawClient.on("error", () => undefined);
+    try {
+      await new Promise<void>((resolve) => rawClient.once("connect", () => resolve()));
+      sandboxExited = true;
+      exitListener?.({ exitCode: 0 });
+      await new Promise((resolve) => setTimeout(resolve, 200));
+
+      expect(uncaught).toEqual([]);
+      expect(closeCalls).toBe(1);
+      expect(boundDuplex.writableFinished).toBe(true);
+    } finally {
+      releaseClose();
+      process.off("uncaughtException", onUncaught);
+      rawClient.destroy();
+      await handle.close();
+    }
+  });
+
+  it("wrapDuplexChannelAsNodeDuplex reports a channel close that fails after the writable side finishes", async () => {
+    const channel: CommandManagedDuplexChannel = {
+      write: () => undefined,
+      onData: () => undefined,
+      onExit: () => undefined,
+      stop: () => undefined,
+      close: async () => {
+        throw new Error("provider close failed");
+      },
+    };
+    const duplex = wrapDuplexChannelAsNodeDuplex(channel);
+    const failed = new Promise<Error>((resolve) => duplex.once("error", resolve));
+    duplex.end();
+
+    await expect(failed).resolves.toMatchObject({ message: "provider close failed" });
+    expect(duplex.writableFinished).toBe(true);
   });
 });

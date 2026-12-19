@@ -1,55 +1,25 @@
 import { createHash } from "node:crypto";
-import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
+import { eq } from "drizzle-orm";
+import { issues, type Db } from "@paperclipai/db";
+import {
+  isUuidLike,
+  normalizeIssueIdentifier,
+  type IssueComment,
+  type IssueQueuedCommentQueue,
+} from "@paperclipai/shared";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 
-const QUEUE_CONTEXT_KEY = "_paperclipWakeContext";
-const QUEUE_IDS_KEY = "wakeCommentIds";
+export {
+  queuedCommentIdsFromRunContext,
+  queuedCommentIdsFromWakePayload,
+  withQueuedCommentIdsInRunContext,
+  withQueuedCommentIdsInWakePayload,
+} from "../lib/queued-comment-context.js";
 
 function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown>
     : {};
-}
-
-function uniqueIds(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  const seen = new Set<string>();
-  return value.flatMap((candidate) => {
-    if (typeof candidate !== "string" || !candidate || seen.has(candidate)) return [];
-    seen.add(candidate);
-    return [candidate];
-  });
-}
-
-export function queuedCommentIdsFromWakePayload(payloadValue: unknown): string[] {
-  const payload = record(payloadValue);
-  const context = record(payload[QUEUE_CONTEXT_KEY]);
-  return uniqueIds(context[QUEUE_IDS_KEY]);
-}
-
-export function queuedCommentIdsFromRunContext(contextValue: unknown): string[] {
-  return uniqueIds(record(contextValue)[QUEUE_IDS_KEY]);
-}
-
-export function withQueuedCommentIdsInWakePayload(
-  payloadValue: unknown,
-  ids: string[],
-): Record<string, unknown> {
-  const payload = { ...record(payloadValue) };
-  const context = { ...record(payload[QUEUE_CONTEXT_KEY]) };
-  if (ids.length > 0) {
-    const latestId = ids[ids.length - 1]!;
-    context[QUEUE_IDS_KEY] = ids;
-    context.wakeCommentId = latestId;
-    context.commentId = latestId;
-    payload.commentId = latestId;
-  } else {
-    delete context[QUEUE_IDS_KEY];
-    delete context.wakeCommentId;
-    delete context.commentId;
-    delete payload.commentId;
-  }
-  payload[QUEUE_CONTEXT_KEY] = context;
-  return payload;
 }
 
 /**
@@ -71,34 +41,6 @@ export function queuedCommentQueueRevision(input: {
     }))
     .digest("hex")
     .slice(0, 32);
-}
-
-export function withQueuedCommentIdsInRunContext(
-  contextValue: unknown,
-  ids: string[],
-): Record<string, unknown> {
-  const context = { ...record(contextValue) };
-  if (ids.length > 0) {
-    const latestId = ids[ids.length - 1]!;
-    context[QUEUE_IDS_KEY] = ids;
-    context.wakeCommentId = latestId;
-    context.commentId = latestId;
-  } else {
-    delete context[QUEUE_IDS_KEY];
-    delete context.wakeCommentId;
-    delete context.commentId;
-  }
-
-  // These projections are generated immediately before dispatch. Any queue
-  // mutation must force them to be rebuilt from the canonical comment ids.
-  delete context.paperclipWake;
-  delete context.paperclipWakeComment;
-  delete context.paperclipTaskMarkdown;
-  delete context.paperclipTaskMarkdownCompact;
-  delete context.paperclipTaskMarkdownAssignment;
-  delete context.paperclipTaskMarkdownAssignmentCompact;
-  delete context.paperclipTurnContext;
-  return context;
 }
 
 export type QueuedCommentQueueProtocol = "paperclip_runner_v1" | "legacy";
@@ -166,6 +108,7 @@ type QueuedCommentQueueEntryFacts = {
   id: string;
   updatedAt: Date;
   authorUserId: string | null;
+  authorAgentId: string | null;
 };
 
 /**
@@ -202,7 +145,50 @@ export function buildQueuedCommentQueueSnapshot<TComment extends QueuedCommentQu
       comment: comment as unknown as IssueComment,
       position,
       canEdit: facts.actorType === "user" && comment.authorUserId === facts.actorId,
-      canDiscard: facts.actorType === "user" && comment.authorUserId === facts.actorId,
+      canDiscard: facts.actorType === "user" &&
+        (comment.authorUserId === facts.actorId || Boolean(comment.authorAgentId)),
     })),
   };
+}
+
+const queuedCommentsIssueContextColumns = {
+  id: issues.id,
+  companyId: issues.companyId,
+  identifier: issues.identifier,
+  projectId: issues.projectId,
+  parentId: issues.parentId,
+  assigneeAgentId: issues.assigneeAgentId,
+  assigneeUserId: issues.assigneeUserId,
+  status: issues.status,
+  originKind: issues.originKind,
+  originId: issues.originId,
+  responsibleUserId: issues.responsibleUserId,
+  executionWorkspaceId: issues.executionWorkspaceId,
+  conversationAgentId: issues.conversationAgentId,
+  executionRunId: issues.executionRunId,
+};
+
+/** Narrow issue projection for GET /issues/:id/queued-comments (auth + active-run + queue/hold checks). */
+export async function readQueuedCommentsIssueContext(db: Db, raw: string) {
+  const id = raw.trim();
+  const identifier = normalizeIssueIdentifier(id);
+  if (identifier) {
+    return retryIdempotentDatabaseOperation(() =>
+      db
+        .select(queuedCommentsIssueContextColumns)
+        .from(issues)
+        .where(eq(issues.identifier, identifier.toUpperCase()))
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
+    );
+  }
+  if (!isUuidLike(id)) return null;
+  return retryIdempotentDatabaseOperation(() =>
+    db
+      .select(queuedCommentsIssueContextColumns)
+      .from(issues)
+      .where(eq(issues.id, id))
+      .limit(1)
+      .then((rows) => rows[0] ?? null),
+  );
 }

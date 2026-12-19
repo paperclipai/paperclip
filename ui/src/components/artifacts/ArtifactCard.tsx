@@ -1,8 +1,11 @@
-import { type SyntheticEvent, useEffect, useRef, useState } from "react";
+import { type Ref, type SyntheticEvent, useEffect, useRef, useState } from "react";
 import { Download, ExternalLink, Paperclip, Play } from "lucide-react";
 import type { CompanyArtifact } from "@/api/artifacts";
 import { Link } from "@/lib/router";
 import { cn, formatDate } from "@/lib/utils";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { useNearViewport } from "./v1/ArtifactPrint";
+import { withArtifactThumbnailSize } from "./thumbnail-url";
 
 interface ArtifactCardProps {
   artifact: CompanyArtifact;
@@ -13,9 +16,9 @@ interface ArtifactCardProps {
  * aspect ratio is what keeps image / video / text / placeholder cards from
  * shifting layout as previews load (or fail to load).
  */
-function PreviewFrame({ children, className }: { children: React.ReactNode; className?: string }) {
+function PreviewFrame({ children, className, frameRef }: { children: React.ReactNode; className?: string; frameRef?: Ref<HTMLDivElement> }) {
   return (
-    <div className={cn("relative aspect-video w-full overflow-hidden bg-accent/20", className)}>
+    <div ref={frameRef} className={cn("relative aspect-video w-full overflow-hidden bg-accent/20", className)}>
       {children}
     </div>
   );
@@ -24,7 +27,7 @@ function PreviewFrame({ children, className }: { children: React.ReactNode; clas
 function PlaceholderPreview({ label }: { label?: string }) {
   return (
     <PreviewFrame className="flex items-center justify-center">
-      <div className="flex flex-col items-center gap-1.5 text-muted-foreground/50">
+      <div className="flex flex-col items-center gap-1.5 text-muted-foreground">
         <Paperclip className="h-7 w-7" aria-hidden="true" />
         {label ? <span className="text-(length:--text-micro) font-medium uppercase tracking-wide">{label}</span> : null}
       </div>
@@ -42,9 +45,10 @@ function ImagePreview({ artifact }: { artifact: PreviewArtifact }) {
   return (
     <PreviewFrame>
       <img
-        src={artifact.contentPath}
+        src={withArtifactThumbnailSize(artifact.contentPath, 512) ?? artifact.contentPath}
         alt={artifact.title}
         loading="lazy"
+        decoding="async"
         className="h-full w-full object-cover"
         onError={() => setErrored(true)}
       />
@@ -57,6 +61,8 @@ function VideoPreview({ artifact }: { artifact: PreviewArtifact }) {
   const [frameReady, setFrameReady] = useState(false);
   const thumbnailSeekRequested = useRef(false);
   const frameReadyFallbackTimer = useRef<number | null>(null);
+  const canLoadVideo = !errored && Boolean(artifact.contentPath);
+  const [frameRef, videoNear] = useNearViewport<HTMLDivElement>(canLoadVideo);
   useEffect(() => {
     return () => {
       if (frameReadyFallbackTimer.current !== null) {
@@ -64,7 +70,7 @@ function VideoPreview({ artifact }: { artifact: PreviewArtifact }) {
       }
     };
   }, []);
-  if (errored || !artifact.contentPath) {
+  if (!canLoadVideo || !artifact.contentPath) {
     return (
       <PreviewFrame className="flex items-center justify-center bg-black/80">
         <div className="flex h-11 w-11 items-center justify-center rounded-full bg-white/15">
@@ -111,18 +117,18 @@ function VideoPreview({ artifact }: { artifact: PreviewArtifact }) {
   };
 
   return (
-    <PreviewFrame className="bg-black">
+    <PreviewFrame frameRef={frameRef} className="bg-black">
       <video
-        src={artifact.contentPath}
-        preload="metadata"
+        src={videoNear ? artifact.contentPath : undefined}
+        preload="none"
         muted
         playsInline
         data-frame-ready={frameReady ? "true" : "false"}
         className={cn("h-full w-full object-contain transition-opacity", frameReady ? "opacity-100" : "opacity-0")}
-        onLoadedMetadata={loadThumbnailFrame}
-        onLoadedData={handleLoadedData}
-        onSeeked={markFrameReady}
-        onError={() => setErrored(true)}
+        onLoadedMetadata={videoNear ? loadThumbnailFrame : undefined}
+        onLoadedData={videoNear ? handleLoadedData : undefined}
+        onSeeked={videoNear ? markFrameReady : undefined}
+        onError={videoNear ? () => setErrored(true) : undefined}
       />
       <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
         <div className="flex h-11 w-11 items-center justify-center rounded-full bg-black/55">
@@ -141,7 +147,11 @@ function TextPreview({ artifact }: { artifact: PreviewArtifact }) {
   return (
     <PreviewFrame className="bg-card">
       <div className="absolute inset-0 overflow-hidden p-3">
-        <p className="max-h-full overflow-hidden whitespace-pre-wrap break-words text-base leading-6 text-muted-foreground/75">
+        {/* Always masked in session replay, even for a company whose work
+            content shows: the server strips hyphens and underscores from this
+            text and cuts it at 280 characters (`normalizePreviewText`), so a
+            credential in it no longer matches any format the redaction knows. */}
+        <p className={cn("max-h-full overflow-hidden whitespace-pre-wrap break-words text-base leading-6 text-muted-foreground/75", ANALYTICS_MASK_CLASS)}>
           {preview}
         </p>
       </div>

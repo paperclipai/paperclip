@@ -1,15 +1,19 @@
-import { isPaperclipExternalChatContractTurn, normalizePaperclipWakePayload } from "@paperclipai/adapter-utils/server-utils";
+import { isPaperclipExternalChatContractTurn, normalizePaperclipWakePayload, PAPERCLIP_EARLIER_READ_COMMENT_NOTE } from "@paperclipai/adapter-utils/server-utils";
 
 /** Only new, authorized events belong in an already retained provider conversation.
  * Full bootstrap input is kept separately for an actual provider resume failure.
  */
+/** Above this size a resumed turn falls back to the bounded bootstrap prompt. */
+export const NATIVE_CONTINUATION_PROMPT_MAX_BYTES = 256_000;
+
 export function buildNativeContinuationPrompt(input: {
   wakePayload: unknown;
   previousRunId: string;
   issue: { title: string; description: string | null };
   previousIssue: { title: string; description: string | null };
-  /** The constructor opts plain-text chat into the existing resume protocol. */
+  /** The constructor opts complete plain-text chat batches into the resume protocol. */
   allowExternalChat?: boolean;
+  previousGitHubReviewConfigurationKeys?: readonly string[];
 }): string | null {
   const wake = normalizePaperclipWakePayload(input.wakePayload);
   const continuation = wake?.executionContinuation;
@@ -29,7 +33,7 @@ export function buildNativeContinuationPrompt(input: {
       (!Array.isArray((comment as Record<string, unknown>).attachments) ||
         ((comment as Record<string, unknown>).attachments as unknown[]).length > 0)));
   const externalChat = input.allowExternalChat === true &&
-    wake.externalChatProvider === "slack" &&
+    (wake.externalChatProvider === "slack" || wake.externalChatProvider === "github") &&
     isPaperclipExternalChatContractTurn(input.wakePayload) &&
     !hasAttachmentContext && wake.commentIds.length > 0 &&
     wake.latestCommentId === wake.commentIds.at(-1) &&
@@ -62,9 +66,12 @@ export function buildNativeContinuationPrompt(input: {
   // Do not substitute an unverified interaction outcome for an authorized answer.
   if (wake.interactionId && humanResponses.length === 0) return null;
   const events = {
-    // Only the current authenticated Slack delivery belongs to this turn.
+    ...(wake.githubReviewConfigurations.some((config) => !input.previousGitHubReviewConfigurationKeys?.includes(config.key))
+      ? { reviewConfigurations: wake.githubReviewConfigurations.filter((config) => !input.previousGitHubReviewConfigurationKeys?.includes(config.key)) }
+      : {}),
+    // Only the current authenticated chat delivery belongs to this turn.
     // The generic delta can also include edited historical comments or an old
-    // agent response; neither becomes a new Slack instruction.
+    // agent response; neither becomes a new provider instruction.
     messages: externalChat
       ? wake.commentIds.map((id) => delta.messages.find((message) => message.id === id)!)
       : delta.messages,
@@ -73,7 +80,19 @@ export function buildNativeContinuationPrompt(input: {
     ...(wake.childIssueSummaries.length ? { childResults: wake.childIssueSummaries } : {}),
     ...(wake.childIssueSummaryTruncated ? { childResultsTruncated: true } : {}),
     ...(wake.unresolvedBlockerIssueIds.length ? { unresolvedBlockerIssueIds: wake.unresolvedBlockerIssueIds } : {}),
+    // Server-rendered "App context (untrusted)" from the task's MCP Apps widgets:
+    // a resumed turn sees the current selection as well as the new comment.
+    ...(typeof rawWake.mcpAppContext === "string" && rawWake.mcpAppContext.trim() ? { appContext: rawWake.mcpAppContext.trim() } : {}),
   };
+  const earlierRead = wake.comments.filter((comment) => comment.readByEarlierTurn && comment.id
+    && events.messages.some((message) => message.id === comment.id)).map((comment) => comment.id!);
+  if (earlierRead.length > 0) Object.assign(events, { readByEarlierTurn: { messageIds: earlierRead, note: PAPERCLIP_EARLIER_READ_COMMENT_NOTE } });
   if (!events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length) return null;
-  return JSON.stringify(events);
+  const compact = JSON.stringify(events);
+  // One turn travels in a ~510 KiB PRP command. A delta too large for it uses
+  // the bootstrap prompt instead, whose continuation history is bounded. The
+  // delta is serialized twice more (model envelope, then the PRP command), and
+  // each layer escapes quotes and backslashes again, so measure that form.
+  if (Buffer.byteLength(JSON.stringify(JSON.stringify(compact)), "utf8") > NATIVE_CONTINUATION_PROMPT_MAX_BYTES) return null;
+  return compact;
 }

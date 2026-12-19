@@ -1,3 +1,4 @@
+import { assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
 import { Router, type Request } from "express";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
@@ -9,8 +10,10 @@ import { agentService } from "../services/agents.js";
 import { notFound } from "../errors.js";
 import { accessService } from "../services/access.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
+import { canConfigureAgentConnection } from "../modules/agent-lifecycle/index.js";
+import { resolveLiveOrigin, type LiveOrigin } from "../services/live-origin.js";
 
-export function dotRunnerRoutes(db: Db, resourceUrl?: string) {
+export function dotRunnerRoutes(db: Db, resourceUrl?: LiveOrigin<string | undefined>) {
   const router = Router();
   const broker = dotRunnerBroker(db);
   const path = "/companies/:companyId/agents/:agentId/dot-binding";
@@ -39,6 +42,7 @@ export function dotRunnerRoutes(db: Db, resourceUrl?: string) {
     res.set("Cache-Control", "no-store").json(await invitations.resume(companyId, operatorId));
   });
   router.post(invitePath, async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     const { companyId, operatorId } = await inviteScope(req);
     z.object({}).strict().parse(req.body ?? {});
     res.set("Cache-Control", "no-store").json(await invitations.create(companyId, operatorId));
@@ -47,11 +51,20 @@ export function dotRunnerRoutes(db: Db, resourceUrl?: string) {
     const input = scope(req);
     const agent = await agentService(db).getById(input.agentId);
     if (!agent || agent.companyId !== input.companyId) throw notFound("Agent not found");
-    const config = resourceUrl ? null : publicMcpConfig(process.env);
-    res.json({ agentStatus: agent.status, enabled: await broker.enabled(), resourceUrl: resourceUrl ?? (config ? config.origin + "/mcp/runner" : null), binding: await broker.bindingForAgent(input.companyId, input.agentId) });
+    const resolvedResourceUrl = resolveLiveOrigin(resourceUrl);
+    const config = resolvedResourceUrl ? null : publicMcpConfig(process.env);
+    res.json({
+      agentStatus: agent.status,
+      agentLifecycleState: agent.lifecycleState,
+      canConfigureConnection: canConfigureAgentConnection(agent),
+      enabled: await broker.enabled(),
+      resourceUrl: resolvedResourceUrl ?? (config ? config.origin + "/mcp/runner" : null),
+      binding: await broker.bindingForAgent(input.companyId, input.agentId),
+    });
   });
   router.post(path, async (req, res) => {
     const input = scope(req, true);
+    assertSupportSessionMayMintCredentials(req.actor);
     const body = z.object({ dotUrl: z.string().max(2048).optional(), replaceBindingId: z.uuid().optional() }).strict().parse(req.body ?? {});
     res.set("Cache-Control", "no-store").status(201).json(await broker.createPairing({ ...input, ...body }));
   });

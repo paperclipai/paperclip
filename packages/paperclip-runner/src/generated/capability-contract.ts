@@ -7,9 +7,9 @@ export type CapabilityPrimaryDisposition =
 
 export const capabilityInventoryCounts = {
   "skillReferenceCapabilities": 162,
-  "evalCases": 106,
-  "normativeRows": 268,
-  "legacyMcpAliases": 42
+  "evalCases": 103,
+  "normativeRows": 265,
+  "legacyMcpAliases": 43
 } as const;
 
 export const capabilityEvalGroups = [

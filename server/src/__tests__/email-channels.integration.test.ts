@@ -1,5 +1,10 @@
+import { startToolHealthWorker } from "./helpers/tool-health-worker.js";
+import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+import { aiConnectionService } from "../services/ai-connections.js";
+import { fastResponseService } from "../services/fast-responses.js";
+import { fastResponseReceipt } from "../services/fast-response-provider.js";
 import { connectionIntentService } from "../services/connection-intents.js";
-import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments, annotateConnectorSkills } from "../services/connector-runtime.js";
+import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments, annotateConnectorSkills, withConnectorResources } from "../services/connector-runtime.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { renderPaperclipWakePrompt, resolvePaperclipDesiredSkillNames, resolveLegacyPaperclipDesiredSkillNames } from "@paperclipai/adapter-utils/server-utils";
 import express from "express";
@@ -30,8 +35,11 @@ import {
 } from "vitest";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import {
+  applyPendingMigrations,
   createDb,
   companies,
+  budgetPolicies,
+  costEvents,
   agents,
   chatEndpoints,
   chatConversations,
@@ -40,6 +48,7 @@ import {
   emailEndpoints,
   emailMessages,
   emailSends,
+  fastResponseRequests,
   issueComments,
   heartbeatRuns,
   issues,
@@ -68,6 +77,8 @@ import { toolAccessService } from "../services/tool-access.js";
 import { emailSendSchema } from "@paperclipai/shared";
 import { chatChannelService } from "../services/chat-channels.js";
 
+const externalTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_EMAIL_TEST_DATABASE_URL");
+
 describe("AgentMail durable email pipeline", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
@@ -79,8 +90,9 @@ describe("AgentMail durable email pipeline", () => {
       folder,
       "master.key",
     );
-    database = await startEmbeddedPostgresTestDatabase("paperclip-email-");
-    db = createDb(database.connectionString);
+    if (!externalTestDatabaseUrl) database = await startEmbeddedPostgresTestDatabase("paperclip-email-");
+    if (externalTestDatabaseUrl) await applyPendingMigrations(externalTestDatabaseUrl);
+    db = createDb(externalTestDatabaseUrl ?? database!.connectionString);
     await instanceSettingsService(db).updateExperimental({
       enableChatConnectors: false,
     });
@@ -107,6 +119,7 @@ describe("AgentMail durable email pipeline", () => {
       );
   });
   afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
     await database?.cleanup();
     if (previous === undefined)
       delete process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
@@ -125,7 +138,10 @@ describe("AgentMail durable email pipeline", () => {
     expect(resolvePaperclipDesiredSkillNames(configured, configured.paperclipRuntimeSkills)).toEqual(["paperclipai/paperclip/agentmail"]);
     expect(resolveLegacyPaperclipDesiredSkillNames(configured, configured.paperclipRuntimeSkills)).toContain("paperclipai/paperclip/agentmail");
     const markdown = readFileSync(path.join(configured.paperclipRuntimeSkills[0].source, "SKILL.md"), "utf8");
-    expect(markdown).toContain(f.endpointId);
+    expect(markdown).not.toContain(f.endpointId);
+    const connectionInstructions = withConnectorResources(null, assignments);
+    expect(connectionInstructions?.text).toContain(f.endpointId);
+    expect(connectionInstructions?.text).not.toContain("test-key");
     expect(markdown).toContain("agentmail_send");
     expect(markdown).not.toContain("test-key");
     for (const adapterType of ["cursor_local", "gemini_local", "opencode_local", "pi_local", "codex_local"]) {
@@ -133,7 +149,7 @@ describe("AgentMail durable email pipeline", () => {
       expect(delivery.config.paperclipRuntimeSkills).toEqual([]);
       expect(delivery.config.paperclipConnectorSkillDigest).toBe(configured.paperclipConnectorSkillDigest);
       for (const resumedSession of [false, true]) {
-        expect(renderPaperclipWakePrompt({ connectorSkillInstructions: delivery.instructions }, { resumedSession })).toContain(f.endpointId);
+        expect(renderPaperclipWakePrompt({ connectorSkillInstructions: delivery.instructions, connectionInstructions }, { resumedSession })).toContain(f.endpointId);
       }
     }
     const nativeDelivery = await prepareConnectorSkillDelivery(configured, "paperclip_runner");
@@ -158,7 +174,7 @@ describe("AgentMail durable email pipeline", () => {
     expect(await resolveConnectorAssignments(db, binding)).toEqual([]);
   });
 
-  it("deduplicates multiple inboxes into one skill and changes the runtime bundle on reassignment", async () => {
+  it("reuses a single skill across inbox assignments and changes session compatibility", async () => {
     const first = await fixture();
     const second = await fixture();
     const binding = { companyId: first.companyId, agentId: first.agentId };
@@ -167,17 +183,20 @@ describe("AgentMail durable email pipeline", () => {
     const extra = await second.service.setup(first.companyId, {
       assignedAgentId: first.agentId, apiKey: "test-key", inboxId: second.address,
       receiveMode: "websocket", idempotencyKey: randomUUID(),
-    }, { userId: "email-board" });
+    }, { userId: "email-board", requester: null });
     const assignments = await resolveConnectorAssignments(db, binding);
     expect(assignments).toHaveLength(1);
     expect(assignments[0].resources).toHaveLength(2);
     const after = await applyConnectorSkills(before, before.paperclipRuntimeSkills, assignments);
     expect(after.paperclipRuntimeSkills).toHaveLength(1);
     expect(after.paperclipConnectorSkillDigest).not.toBe(before.paperclipConnectorSkillDigest);
-    expect(after.paperclipRuntimeSkills[0].source).not.toBe(before.paperclipRuntimeSkills[0].source);
+    expect(after.paperclipRuntimeSkills[0].source).toBe(before.paperclipRuntimeSkills[0].source);
     const markdown = readFileSync(path.join(after.paperclipRuntimeSkills[0].source, "SKILL.md"), "utf8");
-    expect(markdown).toContain(first.address);
-    expect(markdown).toContain(second.address);
+    expect(markdown).not.toContain(first.address);
+    expect(markdown).not.toContain(second.address);
+    const instructions = withConnectorResources(null, assignments);
+    expect(instructions?.text).toContain(first.address);
+    expect(instructions?.text).toContain(second.address);
     await second.service.control(extra.id, "remove", { userId: "email-board" });
     expect((await resolveConnectorAssignments(db, binding))[0].resources).toHaveLength(1);
   });
@@ -194,12 +213,20 @@ describe("AgentMail durable email pipeline", () => {
 
   it("can replay the additive email migration without losing existing data", async () => {
     const migration = readFileSync(new URL("../../../packages/db/src/migrations/0272_light_kate_bishop.sql", import.meta.url), "utf8");
-    await db.execute(sql.raw(migration));
-    await db.execute(sql.raw(migration));
-    expect(await db.select().from(authUsers).where(eq(authUsers.id, "email-board"))).toHaveLength(1);
+    // Replaying this historical migration reinstates its older connection constraint.
+    // Roll back the probe so later tests keep the current AI-connection schema.
+    const rollback = new Error("migration replay probe complete");
+    await expect(db.transaction(async tx => {
+      await tx.execute(sql.raw(migration));
+      await tx.execute(sql.raw(migration));
+      expect(await tx.select().from(authUsers).where(eq(authUsers.id, "email-board"))).toHaveLength(1);
+      throw rollback;
+    })).rejects.toBe(rollback);
   });
 
-  async function fixture(mode: "websocket" | "webhook" = "webhook", storage?: StorageService) {
+  async function fixture(mode: "websocket" | "webhook" = "webhook", storage?: StorageService,
+    beforeSetup?: (input: { companyId: string; fetcher: typeof fetch; wakeup: Parameters<typeof emailChannelService>[1]["heartbeat"]["wakeup"] }) => Promise<void>,
+  ) {
     const companyId = randomUUID(),
       agentId = randomUUID(),
       endpointId = randomUUID();
@@ -312,6 +339,7 @@ describe("AgentMail durable email pipeline", () => {
       storage,
     });
     services.push(service);
+    await beforeSetup?.({ companyId, fetcher, wakeup });
     await service.setup(
       companyId,
       {
@@ -321,11 +349,11 @@ describe("AgentMail durable email pipeline", () => {
         receiveMode: mode,
         idempotencyKey: endpointId,
       },
-      { userId: "email-board" },
+      { userId: "email-board", requester: null },
     );
     function message(
-      id = randomUUID(),
-      thread = randomUUID(),
+      id: string = randomUUID(),
+      thread: string = randomUUID(),
       extra: Partial<AgentmailMessage> = {},
     ) {
       return agentmailMessageSchema.parse({
@@ -374,6 +402,122 @@ describe("AgentMail durable email pipeline", () => {
       setWebhookError: (status: number) => { webhookError = status; },
     };
   }
+  it("schedules health after AgentMail activation and disarms it on pause", async () => {
+    let health: Awaited<ReturnType<typeof startToolHealthWorker>> | undefined;
+    try {
+      const f = await fixture("webhook", undefined, async ({ companyId, fetcher }) => {
+        vi.spyOn(globalThis, "fetch").mockImplementation(fetcher);
+        health = await startToolHealthWorker(db, companyId, new Date(), toolAccessService(db).checkHealth);
+        await health.expectDeadline(null);
+        await health.expectQuiet();
+      });
+      const endpoint = await f.service.getEndpoint(f.endpointId);
+      await vi.waitFor(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(health!.checkHealth).toHaveBeenCalledTimes(1);
+        expect(health!.checkHealth.mock.settledResults[0]?.type).toBe("fulfilled");
+      }, { timeout: 5_000 });
+      const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, endpoint.connectionId));
+      await health!.expectDeadline(connection.healthCheckedAt!.getTime() + 900_000);
+      await f.service.control(f.endpointId, "pause", { userId: "email-board" });
+      await health!.expectDeadline(null);
+      await health!.expectQuiet();
+    } finally { await health?.stop(); }
+  });
+  it("activates an empty running worker from another service and drains committed inbound and outbound work", async () => {
+    // Connector setup and tool calls construct short-lived service objects.
+    // Their committed writes must wake the app-owned worker sharing this DB.
+    let running!: EmailChannelService;
+    const f = await fixture("webhook", undefined, async ({ fetcher, wakeup }) => {
+      running = emailChannelService(db, { heartbeat: { wakeup }, fetch: fetcher });
+      services.push(running);
+      await running.start();
+      const select = vi.spyOn(db, "select");
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      expect(select).not.toHaveBeenCalled();
+      select.mockRestore();
+    });
+    await vi.waitFor(async () => {
+      const [config] = await db.select().from(emailEndpoints).where(eq(emailEndpoints.endpointId, f.endpointId));
+      expect(config.lastSyncAt).not.toBeNull();
+    }, { timeout: 5000 });
+    await running.tick();
+    await f.service.control(f.endpointId, "pause", { userId: "email-board" });
+    await f.service.control(f.endpointId, "resume", { userId: "email-board" });
+    const message = f.message();
+    f.messages.set(message.message_id, message);
+    await f.service.admit(await f.service.getEndpoint(f.endpointId), {
+      event_type: "message.received", message,
+    });
+    await vi.waitFor(() => expect(f.wakeup).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    const [parent] = await db.select().from(issues).where(eq(issues.companyId, f.companyId));
+    const input = emailSendSchema.parse({ endpointId: f.endpointId, parentIssueId: parent.id,
+      to: ["recipient@example.test"], subject: "Wake on send", text: "Hello", idempotencyKey: randomUUID() });
+    await f.service.queueSend(f.companyId, input, { userId: "email-board" });
+    await vi.waitFor(async () => expect((await f.service.publication(input.idempotencyKey, f.companyId)).outcome).toBe("sent"), { timeout: 5000 });
+    expect(f.sends).toHaveLength(1);
+    await running.tick();
+    await f.service.control(f.endpointId, "pause", { userId: "email-board" });
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const select = vi.spyOn(db, "select");
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    expect(select).not.toHaveBeenCalled();
+  });
+
+  it("restores a retry deadline without polling replies blocked behind that send", async () => {
+    const f = await fixture();
+    const message = f.message("received", "outbound-thread");
+    await f.receive(message);
+    const [conversation] = await db.select().from(chatConversations).where(eq(chatConversations.endpointId, f.endpointId));
+    const input = emailSendSchema.parse({ endpointId: f.endpointId, conversationId: conversation.id,
+      replyToMessageId: message.message_id, text: "First reply", idempotencyKey: randomUUID() });
+    await f.service.queueSend(f.companyId, input, { userId: "email-board" });
+    const second = { ...input, text: "Second reply", idempotencyKey: randomUUID() };
+    await f.service.queueSend(f.companyId, second, { userId: "email-board" });
+    // Simulate a previous process persisting a provider retry deadline. The
+    // second reply has no deadline but cannot overtake this first reply.
+    await db.update(chatPublications).set({ state: "retry", nextAttemptAt: new Date(Date.now() + 5000) })
+      .where(eq(chatPublications.id, input.idempotencyKey));
+    await f.service.start();
+    expect(f.sends).toHaveLength(0);
+    const select = vi.spyOn(db, "select");
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    expect(select).not.toHaveBeenCalled();
+    expect(f.sends).toHaveLength(0);
+    await vi.waitFor(() => expect(f.sends).toHaveLength(2), { timeout: 8000 });
+    await f.service.tick();
+    expect(f.sends.map(send => send.key)).toEqual([input.idempotencyKey, second.idempotencyKey]);
+    for (const id of [input.idempotencyKey, second.idempotencyKey])
+      expect((await f.service.publication(id, f.companyId)).outcome).toBe("sent");
+  });
+
+  it("publishes one sponsored fast response only to the originating email sender", async () => {
+    await instanceSettingsService(db).updateExperimental({ enableFastResponses: true });
+    const f = await fixture();
+    const binding = await aiConnectionService(db).save(f.companyId, "email-board", { provider: "openrouter", method: "api_key", name: "Fast email", ownership: "shared", apiKey: "fixture-key", agentIds: [], allAgents: true }, "fixture-key");
+    const provider = vi.fn(async () => ({ text: "I’ll check the settings panel border.", receipt: fastResponseReceipt({ usage: { inputTokens: 80, outputTokens: 9 }, response: { body: { usage: { cost: 0.00001 } } } }) }));
+    const fast = fastResponseService(db, { provider, authorizeExternal: f.service.authorizeFastResponse,
+      publishExternal: async (...args) => { await f.service.publishFastResponse(...args); return true; } });
+    await fast.configure(f.companyId, "email-board", { enabled: true, ...binding, model: "openai/gpt-oss-120b", allowSponsored: true });
+    vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    const incoming = f.message("fast-email", "fast-thread", { text: "Please check the settings panel border.", cc: ["bystander@example.test"] });
+    await f.receive(incoming);
+    const [job] = await db.select().from(fastResponseRequests).where(eq(fastResponseRequests.companyId, f.companyId));
+    expect(job).toMatchObject({ sponsored: true, responsibleUserId: null });
+    expect(f.wakeup).toHaveBeenCalled();
+    await f.service.start();
+    await fast.process(job);
+    await vi.waitFor(() => expect(f.sends).toHaveLength(1), { timeout: 5000 });
+    await f.service.flushPublications();
+    expect(f.sends).toHaveLength(1);
+    expect(f.sends[0].body.text).toBe("I’ll check the settings panel border.");
+    expect(f.sends[0].body.cc ?? []).not.toContain("bystander@example.test");
+    expect(f.sends[0].path).toContain("fast-email/reply");
+    const [receipt] = await db.select().from(issueComments).where(and(eq(issueComments.issueId, job.issueId!), eq(issueComments.origin, "fast_response")));
+    expect(receipt).toMatchObject({ authorAgentId: f.agentId, createdByRunId: null });
+    expect((await issueService(db).getById(job.issueId!))?.status).not.toBe("done");
+  });
+
   it("admits signed webhooks through the durable queue and rejects a valid signature for another inbox", async () => {
     const f = await fixture();
     const endpoint = await f.service.getEndpoint(f.endpointId);
@@ -405,6 +549,64 @@ describe("AgentMail durable email pipeline", () => {
       await db.select().from(issues).where(eq(issues.companyId, f.companyId)),
     ).toHaveLength(1);
   });
+  it("snapshots email workspace defaults only when a conversation creates a task", async () => {
+    const f = await fixture();
+    await db.update(chatEndpoints).set({ executionDefaults: { workspace: { kind: "task_directory" } } }).where(eq(chatEndpoints.id, f.endpointId));
+    const first = f.message();
+    await f.receive(first);
+    const tasks = () => db.select().from(issues).where(eq(issues.companyId, f.companyId));
+    const [task] = await tasks();
+    expect(task.workspaceSelection).toEqual({ version: 1, selection: { kind: "task_directory" }, source: "channel" });
+    expect(task.projectId).toBeNull();
+    await db.update(chatEndpoints).set({ executionDefaults: null }).where(eq(chatEndpoints.id, f.endpointId));
+    await f.receive(f.message(randomUUID(), first.thread_id));
+    expect((await tasks())[0].workspaceSelection).toEqual(task.workspaceSelection);
+    await f.receive(f.message());
+    expect(await tasks()).toEqual(expect.arrayContaining([expect.objectContaining({ workspaceSelection: null })]));
+  });
+
+  it("checks sponsor and agent assignment grants for protected email organizational defaults", async () => {
+    const f = await fixture();
+    const [project] = await db.insert(projects).values({ companyId: f.companyId, name: "Protected email tasks",
+      executionWorkspacePolicy: { authorizationPolicy: { assignmentPolicy: { mode: "protected" } } } }).returning();
+    const fetcher = vi.mocked(f.fetcher);
+    const fetch = fetcher.getMockImplementation()!;
+    let changedDefaults = false;
+    fetcher.mockImplementation(async (...args) => {
+      if (!changedDefaults && String(args[0]).includes("/threads/")) {
+        changedDefaults = true;
+        await db.update(chatEndpoints).set({ executionDefaults: { projectId: project.id, workspace: { kind: "task_directory" } } })
+          .where(eq(chatEndpoints.id, f.endpointId));
+      }
+      return fetch(...args);
+    });
+    await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "agent",
+      principalId: f.agentId, status: "active", membershipRole: "member" });
+    const tasks = () => db.select().from(issues).where(eq(issues.companyId, f.companyId));
+    await f.receive(f.message());
+    expect(await tasks()).toHaveLength(0);
+    expect(f.wakeup).not.toHaveBeenCalled();
+    const [sponsorGrant] = await db.insert(principalPermissionGrants).values({ companyId: f.companyId,
+      principalType: "user", principalId: "email-board", permissionKey: "tasks:assign_scope",
+      scope: { projectId: project.id, assigneeAgentId: f.agentId } }).returning();
+    await f.receive(f.message());
+    expect(await tasks()).toHaveLength(0);
+    expect(f.wakeup).not.toHaveBeenCalled();
+    await db.insert(principalPermissionGrants).values({ companyId: f.companyId,
+      principalType: "agent", principalId: f.agentId, permissionKey: "tasks:assign_scope",
+      scope: { projectId: project.id, assigneeAgentId: f.agentId } });
+    await f.receive(f.message());
+    expect(await tasks()).toEqual([expect.objectContaining({ projectId: project.id,
+      assigneeAgentId: f.agentId,
+      workspaceSelection: { version: 1, selection: { kind: "task_directory" }, source: "channel" } })]);
+    expect(f.wakeup).toHaveBeenCalledTimes(1);
+    await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.id, sponsorGrant.id));
+    await f.receive(f.message());
+    expect(await tasks()).toHaveLength(1);
+    expect(f.wakeup).toHaveBeenCalledTimes(1);
+    expect(await db.select().from(chatConversations).where(eq(chatConversations.endpointId, f.endpointId))).toHaveLength(1);
+  });
+
   it("deduplicates events/messages, keeps identical subjects separate, and never grants sender board identity", async () => {
     const f = await fixture();
     const m = f.message();
@@ -815,7 +1017,7 @@ describe("AgentMail durable email pipeline", () => {
       await expect(f.service.setup(f.companyId, {
         assignedAgentId: f.agentId, apiKey: "test-key", inboxId: f.address,
         receiveMode: "webhook", idempotencyKey: f.endpointId,
-      }, { userId: "email-board" })).rejects.toThrow();
+      }, { userId: "email-board", requester: null })).rejects.toThrow();
       expect(vi.mocked(f.fetcher).mock.calls.some(([url, init]) =>
         String(url).endsWith("/webhooks/owned-webhook") && init?.method === "DELETE",
       )).toBe(true);
@@ -933,10 +1135,10 @@ describe("AgentMail durable email pipeline", () => {
       chat.publishComment(f.endpointId, conversation.id, comment.id),
     ).rejects.toThrow(/explicit email/);
     await chat.shutdown();
-    await db
-      .update(agents)
-      .set({ budgetMonthlyCents: 100, spentMonthlyCents: 100 })
-      .where(eq(agents.id, f.agentId));
+    await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "agent", scopeId: f.agentId,
+      windowKind: "calendar_month_utc", amount: 100 });
+    await db.insert(costEvents).values({ companyId: f.companyId, agentId: f.agentId,
+      provider: "test", model: "test", costCents: 100, occurredAt: new Date() });
     await f.service.tick();
     expect(f.sends).toHaveLength(0);
     expect((await f.service.publication(queued.id, f.companyId)).outcome).toBe(
@@ -962,7 +1164,7 @@ describe("AgentMail durable email pipeline", () => {
       f.endpointId,
       "replacement-test-key",
       "websocket",
-      { userId: "email-board" },
+      { userId: "email-board", requester: null },
     );
     expect(reconnected.address).toBe(f.address);
     expect(reconnected.receiveMode).toBe("websocket");
@@ -974,10 +1176,41 @@ describe("AgentMail durable email pipeline", () => {
     ).toEqual(before);
   });
 
+  it("refuses a support session that connects or reconnects an inbox key", async () => {
+    const f = await fixture();
+    const support = { userId: "email-board", requester: { type: "board", source: "cloud_tenant", supportSession: true } };
+    const refused = { status: 403, details: { code: "support_session_credentials_restricted" } };
+    const inbox = { assignedAgentId: f.agentId, apiKey: "support-key", receiveMode: "websocket" as const, idempotencyKey: randomUUID() };
+    const fetcher = vi.fn((...args: Parameters<typeof f.fetcher>) => f.fetcher(...args));
+    const service = emailChannelService(db, { heartbeat: { wakeup: f.wakeup }, fetch: fetcher });
+    await expect(service.setup(f.companyId, inbox, support)).rejects.toMatchObject(refused);
+    await expect(service.reconnect(f.endpointId, "support-key", "websocket", support)).rejects.toMatchObject(refused);
+    await expect(emailConnectionService(db, fetcher).connect(f.companyId, {
+      apiKey: "support-key", grantKind: "organization", allAgents: true, agentIds: [], idempotencyKey: randomUUID(),
+    }, support)).rejects.toMatchObject(refused);
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(await f.service.getEndpoint(f.endpointId)).toMatchObject({ status: "active" });
+
+    const reconnect = (supportSession: boolean) => {
+      const server = express();
+      server.use(express.json());
+      server.use((req, _res, next) => {
+        req.actor = { type: "board", source: "cloud_tenant", userId: "email-board", companyIds: [f.companyId], isInstanceAdmin: true,
+          memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }], ...(supportSession ? { supportSession } : {}) };
+        next();
+      });
+      server.use("/api", emailRoutes(db, f.service));
+      server.use(errorHandler);
+      return request(server).post(`/api/email/inboxes/${f.endpointId}/reconnect`).send({ apiKey: "replacement-test-key", receiveMode: "websocket" });
+    };
+    expect((await reconnect(true)).status).toBe(403);
+    expect((await reconnect(false)).body).toMatchObject({ address: f.address, receiveMode: "websocket" });
+  });
+
   it("keeps live receiving active when the key cannot register a webhook", async () => {
     const f = await fixture("websocket");
     f.setWebhookError(403);
-    await expect(f.service.reconnect(f.endpointId, "replacement-test-key", "webhook", { userId: "email-board" }))
+    await expect(f.service.reconnect(f.endpointId, "replacement-test-key", "webhook", { userId: "email-board", requester: null }))
       .rejects.toThrow("Enable webhook create/read/delete permissions");
     expect(await f.service.getEndpoint(f.endpointId)).toMatchObject({ status: "active" });
     await f.receive(f.message());
@@ -987,13 +1220,13 @@ describe("AgentMail durable email pipeline", () => {
   it("suggests only same-provider active credentials authorized for this user", async () => {
     const f = await fixture();
     const svc = emailConnectionService(db, f.fetcher);
-    const actor = { userId: "email-board" };
+    const actor = { userId: "email-board", requester: null };
     const own = await svc.connect(f.companyId, { apiKey: "private-key", grantKind: "user", allAgents: false,
       agentIds: [], idempotencyKey: randomUUID() }, actor);
     const shared = await svc.connect(f.companyId, { apiKey: "shared-key", grantKind: "organization", allAgents: false,
       agentIds: [], idempotencyKey: randomUUID() }, actor);
     const other = await svc.connect(f.companyId, { apiKey: "other-user-key", grantKind: "user", allAgents: false,
-      agentIds: [], idempotencyKey: randomUUID() }, { userId: "different-user" });
+      agentIds: [], idempotencyKey: randomUUID() }, { userId: "different-user", requester: null });
     const choices = await svc.listCredentials(f.companyId, actor);
     expect(choices.map(option => option.id).sort()).toEqual([own.id, shared.id].sort());
     expect(JSON.stringify(choices)).not.toMatch(/private-key|shared-key|other-user-key|secretId|api_key_hash/);
@@ -1007,7 +1240,7 @@ describe("AgentMail durable email pipeline", () => {
 
   it("bounds legacy saved-key discovery and checks slow keys concurrently", async () => {
     const f = await fixture();
-    const actor = { userId: "email-board" };
+    const actor = { userId: "email-board", requester: null };
     const svc = emailConnectionService(db, f.fetcher);
     const ids = [];
     for (let i = 0; i < 2; i++) {
@@ -1038,7 +1271,7 @@ describe("AgentMail durable email pipeline", () => {
   it("saves a scoped credential before inbox setup, preserves personal ownership, and adds the chosen agent", async () => {
     const f = await fixture();
     const svc = emailConnectionService(db, f.fetcher);
-    const actor = { userId: "email-board" };
+    const actor = { userId: "email-board", requester: null };
     const input = {
       apiKey: "private-scoped-credential",
       grantKind: "user" as const,
@@ -1116,7 +1349,7 @@ describe("AgentMail durable email pipeline", () => {
 
   it.each(["new", "reused"] as const)("finishes a %s account for the final agent with only connection-management permission", async kind => {
     const f = await fixture("websocket");
-    const actor = { userId: "email-board" };
+    const actor = { userId: "email-board", requester: null };
     await f.service.control(f.endpointId, "remove", actor);
     const selectedAgentId = randomUUID();
     await db.insert(agents).values({ id: selectedAgentId, companyId: f.companyId, name: "Final email agent",
@@ -1124,7 +1357,7 @@ describe("AgentMail durable email pipeline", () => {
     await db.insert(principalPermissionGrants).values({ companyId: f.companyId, principalType: "user",
       principalId: actor.userId, permissionKey: "tools:manage_connections" });
     expect(await accessService(db).hasPermission(f.companyId, "user", actor.userId, "tools:manage_connections")).toBe(true);
-    expect(await accessService(db).hasPermission(f.companyId, "user", actor.userId, "agent_config:update")).toBe(false);
+    expect(await accessService(db).hasPermission(f.companyId, "user", actor.userId, "agents:configure")).toBe(false);
     const requestId = randomUUID();
     const svc = emailConnectionService(db, f.fetcher);
     const connection = await svc.connect(f.companyId, { apiKey: "test-key", grantKind: "organization",
@@ -1163,7 +1396,7 @@ describe("AgentMail durable email pipeline", () => {
     ["after a failed setup", "company"], ["after a failed setup", "agents"],
   ] as const)("preserves permissions edited %s to include %s access", async (when, scope) => {
     const f = await fixture("websocket");
-    const actor = { userId: "email-board" };
+    const actor = { userId: "email-board", requester: null };
     await f.service.control(f.endpointId, "remove", actor);
     const selectedAgentId = randomUUID(), otherAgentId = randomUUID();
     await db.insert(agents).values([selectedAgentId, otherAgentId].map(id => ({ id, companyId: f.companyId,
@@ -1224,7 +1457,7 @@ describe("AgentMail durable email pipeline", () => {
     const account = await emailConnectionService(db, f.fetcher).connect(f.companyId, {
       apiKey: "organization-test-key", grantKind: "organization", allAgents: false,
       agentIds: [f.agentId], idempotencyKey: randomUUID(),
-    }, { userId: "email-board" });
+    }, { userId: "email-board", requester: null });
     const server = express();
     server.use(express.json());
     server.use((req, _res, next) => {
@@ -1258,7 +1491,7 @@ describe("AgentMail durable email pipeline", () => {
 
   it.each(["inbox", "organization"] as const)("completes an AgentMail card with a %s key only after its assigned inbox is usable", async (scope) => {
     const f = await fixture("websocket");
-    const actor = { userId: "email-board" };
+    const actor = { userId: "email-board", requester: null };
     await f.service.control(f.endpointId, "remove", actor);
     const provider = vi.mocked(f.fetcher).getMockImplementation()!;
     const createdInboxes: unknown[] = [];
@@ -1327,7 +1560,7 @@ describe("AgentMail durable email pipeline", () => {
     const connection = await emailConnectionService(db, f.fetcher).connect(f.companyId, {
       apiKey: "private-scoped-credential", grantKind: "user", allAgents: false,
       agentIds: [f.agentId], idempotencyKey: randomUUID(),
-    }, { userId: "email-board" });
+    }, { userId: "email-board", requester: null });
     const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(f.fetcher);
     const tools = toolAccessService(db);
     const endpoint = await f.service.getEndpoint(f.endpointId);
@@ -1407,7 +1640,7 @@ describe("AgentMail durable email pipeline", () => {
           receiveMode: "websocket",
           idempotencyKey: randomUUID(),
         },
-        { userId: "email-board" },
+        { userId: "email-board", requester: null },
       ),
     ).rejects.toThrow(/boundary/);
     const [project] = await db
@@ -1439,7 +1672,7 @@ describe("AgentMail durable email pipeline", () => {
           receiveMode: "websocket",
           idempotencyKey: randomUUID(),
         },
-        { userId: "email-board" },
+        { userId: "email-board", requester: null },
       ),
     ).rejects.toThrow(/sandbox environment/);
     await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });

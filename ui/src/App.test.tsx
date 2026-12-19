@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CloudAccessGate } from "./components/CloudAccessGate";
 import { queryKeys } from "./lib/queryKeys";
 import appSource from "./App.tsx?raw";
+import appsConnectEntryRouteSource from "./pages/apps/AppsConnectEntryRoute.tsx?raw";
 
 const mockHealthApi = vi.hoisted(() => ({
   get: vi.fn(),
@@ -168,7 +169,7 @@ describe("CloudAccessGate", () => {
 
   it("admits signed-in nonmembers only for the private invitation landing page", async () => {
     mockAuthApi.getSession.mockResolvedValue({ user: { id: "invitee" } });
-    mockAccessApi.getCurrentBoardAccess.mockResolvedValue({ isInstanceAdmin: false, companyIds: [] });
+    mockAccessApi.getCurrentBoardAccess.mockResolvedValue({ userId: "invitee", isInstanceAdmin: false, companyIds: [] });
     const root = renderGate(container, true);
     await waitForText(container, "Outlet content");
     unmountRoot(root);
@@ -333,7 +334,9 @@ describe("Apps routes", () => {
     expect(appSource).toContain('<Route path="apps/byo" element={<AppsConnect byoOnly />} />');
     expect(appSource).toContain('path="apps/vercel-connect"');
     expect(appSource).toContain('<AppsConnectEntryRoute credentialSource="vercel_connect" />');
-    expect(appSource).toContain('<AppsConnect credentialSource={credentialSource} />');
+    expect(appsConnectEntryRouteSource).toContain('<AppsConnect credentialSource={credentialSource} />');
+    expect(appSource).not.toContain('import { canEnterAppsConnect }');
+    expect(appSource).not.toContain('import { AgentChats }');
     expect(appSource).toContain('<Route path="apps/connect/:appKey" element={<Navigate to="/apps" replace />} />');
     expect(appSource).toContain('<Route path="apps/connect/:appKey/:stage" element={<Navigate to="/apps" replace />} />');
     expect(appSource).toContain('<Route path="apps/advanced/gateways" element={<GatewaysList />} />');

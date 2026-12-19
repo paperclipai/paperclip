@@ -1,8 +1,9 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Shield, ShieldCheck } from "lucide-react";
 import { accessApi } from "@/api/access";
-import { ApiError } from "@/api/client";
+import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
@@ -32,11 +33,13 @@ export function InstanceAccess() {
     queryKey: queryKeys.access.adminUsers(search),
     queryFn: () => accessApi.searchAdminUsers(search),
   });
+  const usersView = useQueryView(usersQuery);
 
   const companiesQuery = useQuery({
     ...companyDirectoryQueryOptions(accountUserId),
     enabled: accountSettled && usersQuery.isSuccess,
   });
+  const companiesView = useQueryView(companiesQuery);
   const companies = companiesQuery.data ?? [];
 
   const selectedUser = useMemo(
@@ -49,6 +52,7 @@ export function InstanceAccess() {
     queryFn: () => accessApi.getUserCompanyAccess(selectedUserId!),
     enabled: !!selectedUserId,
   });
+  const userAccessView = useQueryView(userAccessQuery);
 
   useEffect(() => {
     if (!selectedUserId && usersQuery.data?.[0]) {
@@ -92,26 +96,39 @@ export function InstanceAccess() {
     },
   });
 
-  if (usersQuery.isLoading || !accountSettled || (usersQuery.isSuccess && companiesQuery.isPending)) {
+  if (
+    usersQuery.isLoading ||
+    usersView.kind === "reconnecting" ||
+    !accountSettled ||
+    (usersQuery.isSuccess && (companiesQuery.isPending || companiesView.kind === "reconnecting"))
+  ) {
     return <div className="text-sm text-muted-foreground">Loading instance access…</div>;
   }
 
-  if (usersQuery.error) {
-    const message =
-      usersQuery.error instanceof ApiError && usersQuery.error.status === 403
-        ? "Instance admin access is required to manage users."
-        : usersQuery.error instanceof Error
-          ? usersQuery.error.message
-          : "Failed to load users.";
-    return <div className="text-sm text-destructive">{message}</div>;
+  if (usersView.kind === "error") {
+    if (usersView.errorKind === "forbidden") {
+      return <div className="text-sm text-destructive">Instance admin access is required to manage users.</div>;
+    }
+    return (
+      <QueryErrorState
+        size="page"
+        error={usersQuery.error}
+        action="load users"
+        onRetry={usersView.retry}
+        retrying={usersView.isFetching}
+      />
+    );
   }
 
-  if (companiesQuery.error) {
+  if (companiesView.kind === "error") {
     return (
-      <div className="space-y-3">
-        <p className="text-sm text-destructive">Failed to load organizations. Try again before changing access.</p>
-        <Button onClick={() => void companiesQuery.refetch()}>Try again</Button>
-      </div>
+      <QueryErrorState
+        size="page"
+        error={companiesQuery.error}
+        action="load organizations"
+        onRetry={companiesView.retry}
+        retrying={companiesView.isFetching}
+      />
     );
   }
 
@@ -132,7 +149,7 @@ export function InstanceAccess() {
           <label className="block space-y-2 text-sm">
             <span className="font-medium">Search users</span>
             <input
-              className="w-full rounded-md border border-border bg-background px-3 py-2"
+              className={`w-full rounded-md border ${uiStyle("border-border", "field-outline")} bg-background px-3 py-2`}
               value={search}
               onChange={(event) => setSearch(event.target.value)}
               placeholder="Search by name or email"
@@ -156,7 +173,7 @@ export function InstanceAccess() {
                     <div className="truncate text-sm text-muted-foreground">{user.email || user.id}</div>
                   </div>
                   {user.isInstanceAdmin ? (
-                    <ShieldCheck className="h-4 w-4 text-emerald-600" />
+                    <ShieldCheck className={uiStyle("h-4 w-4 text-emerald-600", "h-4 w-4 text-success")} />
                   ) : null}
                 </div>
                 <div className="mt-2 text-xs text-muted-foreground">
@@ -170,12 +187,15 @@ export function InstanceAccess() {
         <Card className="block space-y-4 p-5">
           {!selectedUserId ? (
             <div className="text-sm text-muted-foreground">Select a user to inspect instance access.</div>
-          ) : userAccessQuery.isLoading ? (
+          ) : userAccessQuery.isLoading || userAccessView.kind === "reconnecting" ? (
             <div className="text-sm text-muted-foreground">Loading user access…</div>
-          ) : userAccessQuery.error ? (
-            <div className="text-sm text-destructive">
-              {userAccessQuery.error instanceof Error ? userAccessQuery.error.message : "Failed to load user access."}
-            </div>
+          ) : userAccessView.kind === "error" ? (
+            <QueryErrorState
+              error={userAccessQuery.error}
+              action="load user access"
+              onRetry={userAccessView.retry}
+              retrying={userAccessView.isFetching}
+            />
           ) : (
             <>
               <div className="flex flex-wrap items-start justify-between gap-4">

@@ -72,7 +72,12 @@ runs and browser instances. Each hosted run records its invocation, parent run,
 event cursor and cost checkpoint. A leased reconciler polls minimal status,
 drains bounded event pages, discovers browser instances by conversation, and
 checks each instance's authoritative conversation association. Restarting the
-server resumes reconciliation. A lost paid-create response becomes an explicit
+server resumes reconciliation. The app schedules the next check from saved
+session deadlines and cleanup leases. Session writes wake it after commit.
+With no live sessions it performs no recurring browser database scan. Existing
+sessions still poll provider state (about three seconds while running, fifteen
+while idle), enforce expiry and access changes, and retry failed cleanup.
+A lost paid-create response becomes an explicit
 unknown outcome and is never submitted again automatically; the operator must
 inspect Browser Use before starting replacement work.
 
@@ -276,6 +281,10 @@ reapplies the selection to new page targets, and serializes updates. Browser
 default clears the override while retaining the selected mode. Mode and ownership
 are shared by viewers on the same server process and reset on server/CDP restart.
 Unsupported older browsers retain their existing size and show an actionable error.
+A tab that closes or detaches during a resize is dropped; a protocol error from a
+tab that is still listed fails the resize. Each failure keeps the same message
+for the viewer and records only the failed step (address, discovery, socket, CDP
+method and Chromium's protocol error text) as its non-secret cause for logs and Sentry.
 
 The iframe stays mounted across resizing. Only the visible pane observes and
 renews ownership; it debounces changes for 250 ms and coalesces pending updates.

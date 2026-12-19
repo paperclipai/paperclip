@@ -14,6 +14,7 @@ export type {
   CapabilityCommandResult,
   CapabilityFixtureState,
   CapabilityRunContext,
+  CapabilitySchemaBlock,
   CapabilitySemanticCommand,
   SemanticConformanceAdapter,
   SemanticConformanceObservation,
@@ -25,6 +26,18 @@ const sourceUrl = new URL(
   import.meta.url,
 );
 const runnerTesting = await import(sourceUrl.href) as RunnerTestingModule;
+
+export const prepareIsolatedCodexHome: RunnerTestingModule["prepareIsolatedCodexHome"] =
+  runnerTesting.prepareIsolatedCodexHome;
+export const releaseMaterializedNativeRuntimeSkills: RunnerTestingModule["releaseMaterializedNativeRuntimeSkills"] =
+  runnerTesting.releaseMaterializedNativeRuntimeSkills;
+export const resolveRunnerdCodexSkillInputs: RunnerTestingModule["resolveRunnerdCodexSkillInputs"] =
+  runnerTesting.resolveRunnerdCodexSkillInputs;
+export const spawnRunner: RunnerTestingModule["spawnRunner"] = runnerTesting.spawnRunner;
+
+export const startOpenCodeMcpBridge:
+  RunnerTestingModule["startOpenCodeMcpBridge"] =
+  runnerTesting.startOpenCodeMcpBridge;
 
 export const CAPABILITY_HIGH_RISK_SEMANTIC_VECTORS:
   RunnerTestingModule["CAPABILITY_HIGH_RISK_SEMANTIC_VECTORS"] =

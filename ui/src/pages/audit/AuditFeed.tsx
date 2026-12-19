@@ -1,8 +1,9 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { useEffect, useMemo, useState } from "react";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, ScrollText, ShieldAlert } from "lucide-react";
-import type { Agent } from "@paperclipai/shared";
+import type { Agent, AiSignInRemoval, BoardBootstrapSession, ManagedGoogleAccessRemoval } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -17,14 +18,24 @@ import {
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Identity } from "@/components/Identity";
 import { cn, relativeTime } from "@/lib/utils";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { queryKeys } from "@/lib/queryKeys";
-import { formatActivityVerb } from "@/lib/activity-format";
+import { formatActivityEntityLabel, formatActivityOutcome, formatActivityVerb } from "@/lib/activity-format";
 import { buildCompanyUserProfileMap, type CompanyUserProfile } from "@/lib/company-members";
 import { auditApi, type AuditActionRecord, type AuditActionFilters } from "@/api/audit";
-import { agentsApi } from "@/api/agents";
-import { accessApi } from "@/api/access";
+import { accessApi, evaluateBoardAccessPermission } from "@/api/access";
+import {
+  boardAccessQueryOptions,
+  hasBoardAccessPermissions,
+  type BoardAccessCacheValue,
+} from "@/api/board-access-query";
 import { ApiError } from "@/api/client";
+import { describeError } from "@/api/errors";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useToastActions } from "@/context/ToastContext";
+import { aiSignInRemovalNotice, googleAccessRemovalNotice } from "@/features/connections/googleAccessRemoval";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 
 const PAGE_SIZE = 50;
 const ALL = "__all";
@@ -86,6 +97,11 @@ export interface AuditFeedProps {
   /** Optional controlled action prefix, used by links from connection testing. */
   actionDomain?: string;
   onActionDomainChange?: (actionDomain: string) => void;
+  /** Shareable resource filter, independent of attribution permission. */
+  entityType?: string;
+  onEntityTypeChange?: (entityType: string) => void;
+  /** Reset controlled URL filters together, preserving any locked agent/run. */
+  onClearFilters?: () => void;
 }
 
 function toStartIso(value: string): string | undefined {
@@ -100,7 +116,7 @@ function toEndIso(value: string): string | undefined {
   return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }
 
-/** Actor avatar + name — agents render their icon glyph, humans their avatar. */
+/** Actor avatar + name, using the same identity as the rest of the product. */
 function AuditActor({
   record,
   agentMap,
@@ -121,9 +137,7 @@ function AuditActor({
   if (agent) {
     return (
       <span className="inline-flex min-w-0 items-center gap-1.5" title={agent.name}>
-        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
-          <AgentAvatar agent={agent} size={16} className="h-3 w-3"/>
-        </span>
+        <AgentAvatar agent={agent} size={20} />
         <span className="truncate font-medium text-foreground">{agent.name}</span>
       </span>
     );
@@ -166,7 +180,7 @@ function AuditEntityNode({ record }: { record: AuditActionRecord }) {
   if (issueRef) {
     return (
       <Link to={`/issues/${issueRef}`} className="font-medium text-primary hover:underline">
-        {issue?.identifier ? `${issue.identifier}${issue.title ? ` · ${issue.title}` : ""}` : "the task"}
+        {issue?.identifier ? <>{issue.identifier}{issue.title ? <> · <span className={ANALYTICS_WORK_CONTENT_CLASS}>{issue.title}</span></> : null}</> : "the task"}
       </Link>
     );
   }
@@ -181,12 +195,22 @@ function AuditEntityNode({ record }: { record: AuditActionRecord }) {
   if (connectionId) {
     return (
       <Link to={`/apps/${connectionId}/permissions`} className="font-medium text-primary hover:underline">
-        the connection
+        {formatActivityEntityLabel("tool_connection", record.details)}
       </Link>
     );
   }
   // Non-linkable entities (company, agent, goal, …) — show a plain descriptor.
-  return <span className="text-muted-foreground">{record.entityType}</span>;
+  return <span className="text-muted-foreground">{formatActivityEntityLabel(record.entityType, record.details)}</span>;
+}
+
+function auditOutcome(record: AuditActionRecord): string | null {
+  if (record.action === "tool_connection.archived" || record.action === "tool_connection.grant_revoked") {
+    return (googleAccessRemovalNotice(
+      record.details?.providerAccess as ManagedGoogleAccessRemoval | undefined,
+      record.action === "tool_connection.grant_revoked" ? "credentials" : "connection",
+    ) ?? aiSignInRemovalNotice(record.details?.signInRemoval as AiSignInRemoval | undefined))?.body ?? null;
+  }
+  return formatActivityOutcome(record.action, record.details);
 }
 
 function AuditRow({
@@ -199,6 +223,7 @@ function AuditRow({
   userProfileMap: Map<string, CompanyUserProfile>;
 }) {
   const verb = formatActivityVerb(record.action, record.details, { agentMap, userProfileMap });
+  const outcome = auditOutcome(record);
   const responsible = record.responsibleUserId ? userProfileMap.get(record.responsibleUserId) : null;
   // Suppress the "on behalf of" chip when the human actor *is* the responsible user.
   const showOnBehalf = Boolean(
@@ -219,6 +244,7 @@ function AuditRow({
             <span className="text-muted-foreground">{verb}</span>
             <AuditEntityNode record={record} />
           </div>
+          {outcome ? <p className="text-muted-foreground">{outcome}</p> : null}
           {excerpt ? (
             <p className="line-clamp-2 border-l-2 border-border pl-2 text-muted-foreground">
               “{excerpt}”
@@ -243,7 +269,7 @@ function AuditRow({
                 View run
               </Link>
             ) : null}
-            <span className="font-mono text-(length:--text-micro) opacity-70">{record.action}</span>
+            <span className={uiStyle("font-mono text-(length:--text-micro) opacity-70", "font-mono text-(length:--text-micro) text-muted-foreground")}>{record.action}</span>
           </div>
         </div>
         <time
@@ -289,6 +315,9 @@ export function AuditFeed({
   onModeChange,
   actionDomain: controlledActionDomain,
   onActionDomainChange,
+  entityType: controlledEntityType,
+  onEntityTypeChange,
+  onClearFilters,
 }: AuditFeedProps) {
   const { pushToast } = useToastActions();
   const [agent, setAgent] = useState<string>(ALL);
@@ -299,20 +328,71 @@ export function AuditFeed({
     setLocalActionDomain(next);
     onActionDomainChange?.(next);
   };
-  const [entityType, setEntityType] = useState<string>(ALL);
+  const [localEntityType, setLocalEntityType] = useState<string>(ALL);
+  const entityType = controlledEntityType ?? localEntityType;
+  const setEntityType = (next: string) => {
+    setLocalEntityType(next);
+    onEntityTypeChange?.(next);
+  };
   const [dateFrom, setDateFrom] = useState<string>("");
   const [dateTo, setDateTo] = useState<string>("");
   const [exporting, setExporting] = useState(false);
   const [downgradeRecoveryAttempted, setDowngradeRecoveryAttempted] = useState(false);
 
+  const queryClient = useQueryClient();
+  const sessionState = queryClient.getQueryState<BoardBootstrapSession | null>(queryKeys.auth.session);
+  const session = sessionState?.data ?? undefined;
+  const sessionUserId = session?.user.id ?? null;
+  const sharedBoardAccess = sessionUserId
+    ? boardAccessQueryOptions(
+        sessionUserId,
+        session?.boardBootstrap,
+        sessionState?.dataUpdatedAt ?? 0,
+        () => {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.auth.session });
+        },
+      )
+    : null;
+  const cachedSharedBoardAccess = sharedBoardAccess
+    ? queryClient.getQueryData<BoardAccessCacheValue>(sharedBoardAccess.queryKey)
+    : undefined;
+  const sharedBootstrapAuthoritative = hasBoardAccessPermissions(
+    cachedSharedBoardAccess ?? sharedBoardAccess?.initialData,
+  );
+
+  const boardAccess = useQuery({
+    queryKey: sharedBoardAccess ? sharedBoardAccess.queryKey : queryKeys.access.currentBoardAccess,
+    queryFn: sharedBoardAccess ? sharedBoardAccess.queryFn : () => accessApi.getCurrentBoardAccess(),
+    initialData: sharedBootstrapAuthoritative ? sharedBoardAccess?.initialData : undefined,
+    initialDataUpdatedAt: sharedBootstrapAuthoritative ? sharedBoardAccess?.initialDataUpdatedAt : undefined,
+    enabled: Boolean(companyId),
+    staleTime: sharedBoardAccess && !sharedBootstrapAuthoritative ? 0 : 60_000,
+    refetchOnWindowFocus: false,
+  });
+  const boardAccessAuthoritative = hasBoardAccessPermissions(boardAccess.data);
+  const boardAccessPending =
+    boardAccess.isLoading || (boardAccess.isFetching && !boardAccessAuthoritative);
+  const lacksAgentAuditPermission =
+    evaluateBoardAccessPermission(
+      boardAccessAuthoritative ? boardAccess.data : undefined,
+      companyId,
+      "audit:view_agent_actions",
+    ) === "denied";
+  const lockedScopePresent = Boolean(lockedAgentId || lockedRunId || lockedEntity);
+  const skipLockedDirectoryReads = Boolean(
+    lockedScopePresent && (boardAccessPending || lacksAgentAuditPermission),
+  );
+
   const agents = useQuery({
-    queryKey: queryKeys.agents.list(companyId),
-    queryFn: () => agentsApi.list(companyId),
+    ...companyAgentsQuery(companyId),
+    enabled: Boolean(companyId) && !skipLockedDirectoryReads,
   });
   const userDirectory = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId),
-    queryFn: () => accessApi.listUserDirectory(companyId),
-    retry: false,
+    queryFn: ({ signal }) => accessApi.listUserDirectory(companyId, { signal }),
+    enabled: Boolean(companyId) && !skipLockedDirectoryReads,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const agentMap = useMemo(
@@ -328,7 +408,7 @@ export function AuditFeed({
   // carries an attribution filter and must not silently downgrade to the basic
   // tier. Everywhere else the mode picks the scope, defaulting to all actors.
   const resolvedMode: AuditFeedMode = lockedAgentId || lockedRunId ? "agents" : mode ?? "all";
-  const hasLockedScope = Boolean(lockedAgentId || lockedRunId || lockedEntity);
+  const hasLockedScope = lockedScopePresent;
 
   const filters: AuditActionFilters = {
     actorScope: resolvedMode,
@@ -350,9 +430,20 @@ export function AuditFeed({
       || dateFrom
       || dateTo,
   );
-  const hasPrivilegedFilters = Boolean(
-    !hasLockedScope && (agent !== ALL || responsibleUser !== ALL),
+  const hasPrivilegedFilters = Boolean(!hasLockedScope && hasActiveFilters);
+  const hasServerAttributionFilters = Boolean(
+    filters.agentId !== undefined
+      || filters.runId !== undefined
+      || filters.responsibleUserId !== undefined
+      || filters.action !== undefined
+      || filters.entityType !== undefined
+      || filters.entityId !== undefined
+      || filters.from !== undefined
+      || filters.to !== undefined,
   );
+  const requiresPrivilegedPermission = resolvedMode === "agents" || hasServerAttributionFilters;
+  const boardAccessPendingForPrivileged = boardAccessPending && requiresPrivilegedPermission;
+  const clientPermissionDenied = lacksAgentAuditPermission && requiresPrivilegedPermission;
 
   const feed = useInfiniteQuery({
     queryKey: queryKeys.audit.agentActions(companyId, {
@@ -366,14 +457,24 @@ export function AuditFeed({
       from: filters.from,
       to: filters.to,
     }),
-    queryFn: ({ pageParam }) =>
-      auditApi.listAgentActions(companyId, { ...filters, limit: PAGE_SIZE, cursor: pageParam ?? undefined }),
+    queryFn: ({ pageParam, signal }) =>
+      auditApi.listAgentActions(
+        companyId,
+        { ...filters, limit: PAGE_SIZE, cursor: pageParam ?? undefined },
+        { signal },
+      ),
+    enabled: Boolean(companyId) && !boardAccessPendingForPrivileged && !clientPermissionDenied,
     initialPageParam: null as string | null,
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
-    retry: (count, error) => !(error instanceof ApiError && error.status === 403) && count < 2,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    // The shared retry policy already covers this: a 403 never retries, a
+    // transient failure pauses across an outage and retries with backoff.
   });
 
-  const permissionDenied = feed.error instanceof ApiError && feed.error.status === 403;
+  const feedView = useQueryView(feed);
+  const permissionDenied =
+    clientPermissionDenied || (feed.error instanceof ApiError && feed.error.status === 403);
   const hasBasicPage = feed.data?.pages.some((page) => page.accessTier === "basic") ?? false;
   const hasFullPage = feed.data?.pages.some((page) => page.accessTier === "full") ?? false;
 
@@ -388,11 +489,12 @@ export function AuditFeed({
   }, [feed.data, hasBasicPage]);
   // Access may be revoked between cursor requests. Treat the least-privileged
   // page as authoritative until every cached page has been fetched again.
-  const accessTier = hasBasicPage ? "basic" : feed.data?.pages[0]?.accessTier;
+  const accessTier =
+    hasBasicPage || lacksAgentAuditPermission ? "basic" : feed.data?.pages[0]?.accessTier;
   const hasMixedAccessTiers = hasBasicPage && hasFullPage;
   const canUseAdvancedControls = lockedAgentId || lockedRunId
-    ? true
-    : accessTier === "full";
+    ? !lacksAgentAuditPermission
+    : !lacksAgentAuditPermission && accessTier === "full";
   // The recovery refetch below gets one shot. If it does not clear the mixed
   // pages — it errored, or it somehow came back mixed again — the cache keeps
   // them, so `hasMixedAccessTiers` would stay true forever. Only call the feed
@@ -422,6 +524,12 @@ export function AuditFeed({
       && onModeChange
       && !fallingBackToAllActivity
   );
+  const auditFeedReady =
+    !recoveringFromAccessDowngrade &&
+    !fallingBackToAllActivity &&
+    (permissionDenied ||
+      (!boardAccessPendingForPrivileged && isQueryViewSettled(feedView.kind)));
+  usePageContentReady(auditFeedReady, null, { enabled: Boolean(companyId) });
 
   useEffect(() => {
     if (fallingBackToAllActivity) onModeChange?.("all");
@@ -431,8 +539,29 @@ export function AuditFeed({
     if (!hasLockedScope && (accessTier === "basic" || recoveringFromAccessDowngrade)) {
       setAgent(ALL);
       setResponsibleUser(ALL);
+      setLocalActionDomain(ALL);
+      setLocalEntityType(ALL);
+      setDateFrom("");
+      setDateTo("");
+      if (controlledActionDomain && controlledActionDomain !== ALL) {
+        if (onClearFilters) onClearFilters();
+        else onActionDomainChange?.(ALL);
+      }
+      if (controlledEntityType && controlledEntityType !== ALL) {
+        if (onClearFilters) onClearFilters();
+        else onEntityTypeChange?.(ALL);
+      }
     }
-  }, [accessTier, hasLockedScope, recoveringFromAccessDowngrade]);
+  }, [
+    accessTier,
+    controlledActionDomain,
+    controlledEntityType,
+    hasLockedScope,
+    onActionDomainChange,
+    onClearFilters,
+    onEntityTypeChange,
+    recoveringFromAccessDowngrade,
+  ]);
 
   // Recover from a mid-pagination downgrade with exactly one refetch. `feed`
   // gets a new identity on every render, so an unguarded refetch here re-fires
@@ -450,10 +579,15 @@ export function AuditFeed({
   const clearFilters = () => {
     setAgent(ALL);
     setResponsibleUser(ALL);
-    setActionDomain(ALL);
-    setEntityType(ALL);
+    setLocalActionDomain(ALL);
+    setLocalEntityType(ALL);
     setDateFrom("");
     setDateTo("");
+    if (onClearFilters) onClearFilters();
+    else {
+      onActionDomainChange?.(ALL);
+      onEntityTypeChange?.(ALL);
+    }
   };
 
   const handleExport = async () => {
@@ -484,7 +618,7 @@ export function AuditFeed({
     } catch (error) {
       pushToast({
         title: "Export failed",
-        body: error instanceof Error ? error.message : "Could not export the audit log.",
+        body: describeError(error, { action: "export the audit log" }).body,
         tone: "error",
       });
     } finally {
@@ -502,27 +636,32 @@ export function AuditFeed({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2 className="text-lg font-semibold text-foreground">Activity</h2>
-            <p className="mt-1 max-w-2xl text-sm text-muted-foreground">
-              {resolvedMode === "agents"
-                ? "Every recorded agent action, newest first — with the responsible person and run behind each one."
-                : "Everything happening in your organization, newest first — people, agents, and the system. Each line is one recorded action."}
+            <p className="mt-1 grid max-w-2xl text-sm text-muted-foreground">
+              <span className="col-start-1 row-start-1" style={{ visibility: resolvedMode === "agents" ? "hidden" : "visible" }}>
+                Everything happening in your organization, newest first — people, agents, and the system. Each line is one recorded action.
+              </span>
+              <span className="col-start-1 row-start-1" style={{ visibility: resolvedMode === "agents" ? "visible" : "hidden" }}>
+                Every recorded agent action, newest first — with the responsible person and run behind each one.
+              </span>
             </p>
           </div>
         </div>
       ) : null}
 
       {showModeToggle ? (
-        <Tabs value={resolvedMode} onValueChange={(value) => onModeChange?.(value as AuditFeedMode)}>
-          <TabsList aria-label="Activity scope">
-            <TabsTrigger value="all">Activity</TabsTrigger>
-            <TabsTrigger
-              value="agents"
-              disabled={accessTier === "basic"}
-              title={accessTier === "basic" ? "Agent Actions requires audit access" : undefined}
-            >
-              Agent Actions
-            </TabsTrigger>
-          </TabsList>
+        <Tabs data-canonical-toolbar="audit-scope" value={resolvedMode} onValueChange={(value) => onModeChange?.(value as AuditFeedMode)}>
+          <div className="design-view-toggle">
+            <TabsList aria-label="Activity scope">
+              <TabsTrigger value="all">Activity</TabsTrigger>
+              <TabsTrigger
+                value="agents"
+                disabled={accessTier === "basic"}
+                title={accessTier === "basic" ? "Agent Actions requires audit access" : undefined}
+              >
+                Agent Actions
+              </TabsTrigger>
+            </TabsList>
+          </div>
         </Tabs>
       ) : null}
 
@@ -536,7 +675,7 @@ export function AuditFeed({
         </div>
       ) : null}
 
-      <div className="flex flex-wrap items-end gap-3 border-y border-border py-3">
+      {canUseAdvancedControls ? <div data-canonical-toolbar="audit-activity" role="toolbar" aria-label="Audit filters" className="flex flex-wrap items-end gap-3 border-y border-border py-3">
         {canUseAdvancedControls && !lockedAgentId && !lockedRunId ? (
           <label className="grid gap-1 text-(length:--text-micro) font-medium text-muted-foreground">
             <span>Agent</span>
@@ -645,7 +784,7 @@ export function AuditFeed({
             {exporting ? "Exporting…" : "Export CSV"}
           </Button>
         ) : null}
-      </div>
+      </div> : null}
 
       {recoveringFromAccessDowngrade || fallingBackToAllActivity ? (
         <Card>
@@ -653,21 +792,17 @@ export function AuditFeed({
             Refreshing audit access…
           </CardContent>
         </Card>
-      ) : feed.isLoading ? (
+      ) : feedView.kind === "loading" || feedView.kind === "reconnecting" ? (
         <Card>
           <CardContent className="py-14 text-center text-sm text-muted-foreground">Loading…</CardContent>
         </Card>
-      ) : feed.error ? (
-        <Card>
-          <CardContent className="flex flex-col items-center gap-3 py-14 text-center">
-            <p className="text-sm text-muted-foreground">
-              {feed.error instanceof Error ? feed.error.message : "Failed to load the audit log."}
-            </p>
-            <Button variant="outline" size="sm" onClick={() => feed.refetch()}>
-              Try again
-            </Button>
-          </CardContent>
-        </Card>
+      ) : feedView.kind === "error" ? (
+        <QueryErrorState
+          error={feedView.error}
+          action="load the audit log"
+          onRetry={feedView.retry}
+          retrying={feedView.isFetching}
+        />
       ) : items.length === 0 ? (
         <Card>
           <CardContent className="flex flex-col items-center gap-3 py-14 text-center">
@@ -711,8 +846,11 @@ export function AuditFeed({
           <Button
             variant="outline"
             size="sm"
-            onClick={() => feed.fetchNextPage()}
-            disabled={feed.isFetchingNextPage}
+            onClick={() => {
+              if (feed.isFetching) return;
+              void feed.fetchNextPage();
+            }}
+            disabled={feed.isFetching}
           >
             {feed.isFetchingNextPage ? "Loading…" : "Load more"}
           </Button>

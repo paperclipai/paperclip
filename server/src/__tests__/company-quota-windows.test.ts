@@ -25,6 +25,7 @@ vi.mock("@paperclipai/adapter-claude-local/server", () => ({
   fetchClaudeQuota: mocks.claude,
 }));
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
+import { idleWorkSnapshot } from "../services/task-admission.js";
 
 let revision = 1;
 const db = {
@@ -192,7 +193,8 @@ describe("connected account quotas", () => {
   it("bounds a stalled credential lookup and preserves its account identity", async () => {
     vi.useFakeTimers();
     mocks.accounts.mockResolvedValue([account("stalled")]);
-    mocks.credential.mockReturnValue(new Promise(() => {}));
+    let finish!: (value: string) => void;
+    mocks.credential.mockReturnValue(new Promise<string>(resolve => { finish = resolve; }));
     const pending = fetchCompanyQuotaWindows(db, "company-8", "user-8");
     await vi.advanceTimersByTimeAsync(20_001);
     const [result] = await pending;
@@ -203,6 +205,32 @@ describe("connected account quotas", () => {
     });
     expect(result.accountKey).toBeTruthy();
     expect(result.error).not.toContain("timed out");
+    finish(JSON.stringify({ accessToken: "fixture" }));
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  it("retains the actual credential refresh after its HTTP quota deadline expires", async () => {
+    vi.useFakeTimers();
+    const before = idleWorkSnapshot();
+    mocks.accounts.mockResolvedValue([account("tracked-refresh")]);
+    mocks.codex.mockRejectedValueOnce(new Error("401"));
+    let finish!: (value: string) => void;
+    mocks.refresh.mockReturnValue(new Promise<string>(resolve => { finish = resolve; }));
+    const pending = fetchCompanyQuotaWindows(db, "tracked-company", "tracked-user");
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.refresh).toHaveBeenCalledOnce();
+      expect(idleWorkSnapshot().active).toBe(before.active + 1);
+      await vi.advanceTimersByTimeAsync(20_001);
+      expect((await pending)[0].ok).toBe(false);
+      expect(idleWorkSnapshot().active).toBe(before.active + 1);
+    } finally {
+      finish(JSON.stringify({ accessToken: "fixture" }));
+      await vi.advanceTimersByTimeAsync(0);
+      await pending;
+    }
+    expect(idleWorkSnapshot().active).toBe(before.active);
+    expect(idleWorkSnapshot().generation).toBe(before.generation + 2);
   });
   it("does not start a provider request when a credential resolves after its deadline", async () => {
     vi.useFakeTimers();
@@ -231,15 +259,17 @@ describe("connected account quotas", () => {
     expect(signal.aborted).toBe(true);
   });
 
-  it("limits account probes to four concurrent requests and preserves account order", async () => {
+  it("limits account probes to four concurrent requests and preserves account order for both foreground and stale background refreshes", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T03:00:00.000Z"));
     mocks.accounts.mockResolvedValue(
       Array.from({ length: 9 }, (_, i) => account(`parallel-${i}`)),
     );
     mocks.credential.mockResolvedValue(
       JSON.stringify({ accessToken: "private", accountId: "actual" }),
     );
-    let active = 0,
-      maximum = 0;
+    let active = 0;
+    let maximum = 0;
     mocks.codex.mockImplementation(async () => {
       active++;
       maximum = Math.max(maximum, active);
@@ -247,10 +277,304 @@ describe("connected account quotas", () => {
       active--;
       return [];
     });
-    const results = await fetchCompanyQuotaWindows(db, "company-9", "user-9");
+    const pending = fetchCompanyQuotaWindows(db, "company-9", "user-9");
+    await vi.advanceTimersByTimeAsync(50);
+    const results = await pending;
     expect(maximum).toBe(4);
     expect(results.map((row) => row.accountLabel)).toEqual(
       Array.from({ length: 9 }, (_, i) => `parallel-${i}`),
     );
+
+    // Advance into the stale-while-revalidate window (180s-300s): all 9 stale
+    // accounts return immediately while their background refreshes stay capped at 4.
+    active = 0;
+    maximum = 0;
+    mocks.codex.mockClear();
+    await vi.advanceTimersByTimeAsync(181_000);
+    const staleResults = await fetchCompanyQuotaWindows(db, "company-9", "user-9");
+    expect(staleResults.map((row) => row.accountLabel)).toEqual(
+      Array.from({ length: 9 }, (_, i) => `parallel-${i}`),
+    );
+    await vi.advanceTimersByTimeAsync(50);
+    expect(mocks.codex).toHaveBeenCalledTimes(9);
+    expect(maximum).toBe(4);
+
+    // Mixed uncached + stale accounts also share the same 4-probe concurrency cap.
+    active = 0;
+    maximum = 0;
+    mocks.codex.mockClear();
+    mocks.accounts.mockResolvedValue([
+      ...Array.from({ length: 5 }, (_, i) => account(`parallel-${i}`)),
+      ...Array.from({ length: 5 }, (_, i) => account(`mixed-fresh-${i}`)),
+    ]);
+    await vi.advanceTimersByTimeAsync(181_000);
+    const mixedPending = fetchCompanyQuotaWindows(db, "company-9", "user-9");
+    await vi.advanceTimersByTimeAsync(50);
+    const mixedResults = await mixedPending;
+    expect(mixedResults).toHaveLength(10);
+    expect(mocks.codex).toHaveBeenCalledTimes(10);
+    expect(maximum).toBe(4);
+  });
+
+  it("cancels a still-queued background refresh when the stale window expires and runs a foreground probe instead", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T05:00:00.000Z"));
+    // Seed 5 accounts so all 5 enter the stale window together; 4 occupy slots, 1 stays queued.
+    const accs = Array.from({ length: 5 }, (_, i) => account(`queued-exp-${i}`));
+    mocks.accounts.mockResolvedValue(accs);
+    mocks.codex.mockResolvedValue([
+      { label: "5h", usedPercent: 0.1, resetsAt: null, valueLabel: null },
+    ]);
+    const seeded = await fetchCompanyQuotaWindows(db, "queued-exp-company", "queued-exp-user");
+    expect(seeded).toHaveLength(5);
+    expect(mocks.codex).toHaveBeenCalledTimes(5);
+
+    // At 295s (still inside 300s stale window), trigger background refresh for all 5.
+    // The first 4 block on deferred promises, leaving the 5th queued.
+    const resolvers: Array<(w: Array<{ label: string; usedPercent: number; resetsAt: null; valueLabel: null }>) => void> = [];
+    mocks.codex.mockImplementation(() => new Promise((resolve) => { resolvers.push(resolve); }));
+    await vi.advanceTimersByTimeAsync(295_000);
+    await fetchCompanyQuotaWindows(db, "queued-exp-company", "queued-exp-user");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolvers).toHaveLength(4); // 4 active, 5th still queued
+
+    // Advance past 300s (to 301s) and request the 5th account in foreground:
+    // its queued background job is cancelled and a foreground probe runs once a slot frees.
+    await vi.advanceTimersByTimeAsync(6_000);
+    mocks.accounts.mockResolvedValue([accs[4]!]);
+    const fgPending = fetchCompanyQuotaWindows(db, "queued-exp-company", "queued-exp-user");
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Finish the 4 active background probes; only 1 probe (the foreground one) should run for accs[4].
+    for (const r of resolvers.splice(0, 4)) {
+      r([{ label: "5h", usedPercent: 0.2, resetsAt: null, valueLabel: null }]);
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolvers).toHaveLength(1);
+    resolvers[0]!([{ label: "5h", usedPercent: 0.9, resetsAt: null, valueLabel: null }]);
+    const fgResult = await fgPending;
+    expect(fgResult[0].ok).toBe(true);
+    expect(fgResult[0].windows[0]?.usedPercent).toBe(0.9);
+    // Total probes after seeding: 4 background + 1 foreground (queued duplicate was cancelled).
+    expect(mocks.codex).toHaveBeenCalledTimes(10);
+  });
+
+  it("coalesces a queued foreground probe behind separate blockers and bounds foreground queue wait at 20s", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T06:00:00.000Z"));
+    const blockers = Array.from({ length: 4 }, (_, i) => account(`fg-blocker-${i}`));
+    const target = account("fg-queued-target");
+    const resolvers: Array<(w: Array<{ label: string; usedPercent: number; resetsAt: null; valueLabel: null }>) => void> = [];
+    mocks.codex.mockImplementation(() => new Promise((resolve) => { resolvers.push(resolve); }));
+
+    // Fill all 4 shared slots from a separate request first.
+    mocks.accounts.mockResolvedValue(blockers);
+    const blockerCall = fetchCompanyQuotaWindows(db, "fg-blocker-co", "fg-blocker-user");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolvers).toHaveLength(4);
+
+    // Enqueue target in its own foreground request while all 4 slots are busy.
+    mocks.accounts.mockResolvedValue([target]);
+    const firstTargetCall = fetchCompanyQuotaWindows(db, "fg-queue-co", "fg-queue-user");
+    await vi.advanceTimersByTimeAsync(10_000);
+    // A second request for target while still queued coalesces onto the same entry.
+    const secondTargetCall = fetchCompanyQuotaWindows(db, "fg-queue-co", "fg-queue-user");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolvers).toHaveLength(4); // target still queued
+
+    // Release one blocker at 15s: target starts once and both callers receive the same result.
+    await vi.advanceTimersByTimeAsync(5_000);
+    resolvers[0]!([{ label: "5h", usedPercent: 0.1, resetsAt: null, valueLabel: null }]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolvers).toHaveLength(5);
+    resolvers[4]!([{ label: "5h", usedPercent: 0.33, resetsAt: null, valueLabel: null }]);
+    const [resA, resB] = await Promise.all([firstTargetCall, secondTargetCall]);
+    expect(resA[0]?.ok).toBe(true);
+    expect(resA[0]?.windows[0]?.usedPercent).toBe(0.33);
+    expect(resB[0]?.windows[0]?.usedPercent).toBe(0.33);
+
+    // Release remaining blockers so slots are clear for the saturation timeout test.
+    for (const r of resolvers.slice(1, 4)) r([{ label: "5h", usedPercent: 0.1, resetsAt: null, valueLabel: null }]);
+    await blockerCall;
+
+    // Saturation timeout: 4 stalled active probes + 4 wave-2 probes + 2 extra queued
+    // foreground requests. The extra waiters must time out at 20s rather than waiting
+    // behind wave-2 for 40s+, and cancelled waiters never start provider probes.
+    mocks.codex.mockClear();
+    mocks.codex.mockImplementation((_t, _id, signal: AbortSignal) => new Promise((_res, rej) => {
+      signal.addEventListener("abort", () => rej(signal.reason), { once: true });
+    }));
+    const stalledWave1 = Array.from({ length: 4 }, (_, i) => account(`fg-stall-w1-${i}`));
+    const stalledWave2 = Array.from({ length: 4 }, (_, i) => account(`fg-stall-w2-${i}`));
+    mocks.accounts.mockResolvedValue(stalledWave1);
+    const wave1Call = fetchCompanyQuotaWindows(db, "fg-stall-w1", "fg-stall-user");
+    await vi.advanceTimersByTimeAsync(0);
+    mocks.accounts.mockResolvedValue(stalledWave2);
+    const wave2Call = fetchCompanyQuotaWindows(db, "fg-stall-w2", "fg-stall-user");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.codex).toHaveBeenCalledTimes(4);
+
+    mocks.accounts.mockResolvedValue([account("fg-waiter-1")]);
+    const waiter1 = fetchCompanyQuotaWindows(db, "fg-wait-1", "fg-wait-user");
+    mocks.accounts.mockResolvedValue([account("fg-waiter-2")]);
+    const waiter2 = fetchCompanyQuotaWindows(db, "fg-wait-2", "fg-wait-user");
+
+    await vi.advanceTimersByTimeAsync(20_001);
+    const [[w1], [w2]] = await Promise.all([waiter1, waiter2]);
+    expect(w1).toMatchObject({ ok: false, errorFamily: "provider_unavailable", windows: [] });
+    expect(w2).toMatchObject({ ok: false, errorFamily: "provider_unavailable", windows: [] });
+    // Advance another 20s to let wave2 finish cleanly; cancelled waiters never ran.
+    await vi.advanceTimersByTimeAsync(20_001);
+    await Promise.all([wave1Call, wave2Call]);
+    expect(mocks.codex).toHaveBeenCalledTimes(8); // 4 wave1 + 4 wave2, 0 for cancelled waiters
+  });
+
+  it("caches successful quota for 180s fresh, serves stale-while-revalidate up to 300s with coalesced refresh, and blocks after 300s", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T00:00:00.000Z"));
+    mocks.accounts.mockResolvedValue([account("swr-codex")]);
+    mocks.codex.mockResolvedValueOnce([
+      { label: "5h", usedPercent: 0.25, resetsAt: null, valueLabel: null },
+    ]);
+
+    const initial = await fetchCompanyQuotaWindows(db, "swr-company", "swr-user");
+    expect(initial[0].ok).toBe(true);
+    expect(initial[0].windows[0]?.usedPercent).toBe(0.25);
+    expect(mocks.codex).toHaveBeenCalledTimes(1);
+
+    // Still fresh at 179s: no provider call.
+    await vi.advanceTimersByTimeAsync(179_000);
+    const fresh = await fetchCompanyQuotaWindows(db, "swr-company", "swr-user");
+    expect(fresh[0].windows[0]?.usedPercent).toBe(0.25);
+    expect(mocks.codex).toHaveBeenCalledTimes(1);
+
+    // Between 180s and 300s: return stale immediately and coalesce a single background refresh.
+    let resolveRefresh!: (windows: Array<{ label: string; usedPercent: number; resetsAt: null; valueLabel: null }>) => void;
+    mocks.codex.mockImplementationOnce(() => new Promise((resolve) => { resolveRefresh = resolve; }));
+    await vi.advanceTimersByTimeAsync(2_000); // 181s total
+    const [staleA, staleB] = await Promise.all([
+      fetchCompanyQuotaWindows(db, "swr-company", "swr-user"),
+      fetchCompanyQuotaWindows(db, "swr-company", "swr-user"),
+    ]);
+    expect(staleA[0].windows[0]?.usedPercent).toBe(0.25);
+    expect(staleB[0].windows[0]?.usedPercent).toBe(0.25);
+    expect(mocks.codex).toHaveBeenCalledTimes(2);
+
+    resolveRefresh([{ label: "5h", usedPercent: 0.6, resetsAt: null, valueLabel: null }]);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const refreshed = await fetchCompanyQuotaWindows(db, "swr-company", "swr-user");
+    expect(refreshed[0].windows[0]?.usedPercent).toBe(0.6);
+    expect(mocks.codex).toHaveBeenCalledTimes(2);
+
+    // After 300s from the refreshed snapshot: blocks synchronously for a fresh read.
+    mocks.codex.mockResolvedValueOnce([
+      { label: "5h", usedPercent: 0.85, resetsAt: null, valueLabel: null },
+    ]);
+    await vi.advanceTimersByTimeAsync(301_000);
+    const afterExpiry = await fetchCompanyQuotaWindows(db, "swr-company", "swr-user");
+    expect(afterExpiry[0].windows[0]?.usedPercent).toBe(0.85);
+    expect(mocks.codex).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps failed quota cache TTL at 30s without stale-while-revalidate", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T01:00:00.000Z"));
+    mocks.accounts.mockResolvedValue([account("err-ttl-codex")]);
+    mocks.codex.mockRejectedValueOnce(new Error("provider outage"));
+
+    const failed = await fetchCompanyQuotaWindows(db, "err-ttl-company", "err-ttl-user");
+    expect(failed[0].ok).toBe(false);
+    expect(mocks.codex).toHaveBeenCalledTimes(1);
+
+    // Within 30s: cached error is reused.
+    await vi.advanceTimersByTimeAsync(29_000);
+    const stillFailed = await fetchCompanyQuotaWindows(db, "err-ttl-company", "err-ttl-user");
+    expect(stillFailed[0].ok).toBe(false);
+    expect(mocks.codex).toHaveBeenCalledTimes(1);
+
+    // Past 30s: blocks synchronously and retries provider.
+    mocks.codex.mockResolvedValueOnce([
+      { label: "5h", usedPercent: 0.1, resetsAt: null, valueLabel: null },
+    ]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    const recovered = await fetchCompanyQuotaWindows(db, "err-ttl-company", "err-ttl-user");
+    expect(recovered[0].ok).toBe(true);
+    expect(recovered[0].windows[0]?.usedPercent).toBe(0.1);
+    expect(mocks.codex).toHaveBeenCalledTimes(2);
+  });
+
+  it("invalidates cached quota immediately on credential revision change inside the 180s fresh window", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T02:00:00.000Z"));
+    mocks.accounts.mockResolvedValue([account("rot-codex")]);
+    mocks.codex
+      .mockResolvedValueOnce([{ label: "5h", usedPercent: 0.2, resetsAt: null, valueLabel: null }])
+      .mockResolvedValueOnce([{ label: "5h", usedPercent: 0.7, resetsAt: null, valueLabel: null }]);
+
+    const first = await fetchCompanyQuotaWindows(db, "rot-company", "rot-user");
+    expect(first[0].windows[0]?.usedPercent).toBe(0.2);
+
+    await vi.advanceTimersByTimeAsync(60_000); // Well inside 180s fresh window.
+    revision++;
+    const rotated = await fetchCompanyQuotaWindows(db, "rot-company", "rot-user");
+    expect(rotated[0].accountKey).not.toBe(first[0].accountKey);
+    expect(rotated[0].windows[0]?.usedPercent).toBe(0.7);
+    expect(mocks.codex).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves the last good quota snapshot with 30s backoff on transient background SWR failure, and clears stale windows on credential rejection", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T04:00:00.000Z"));
+    mocks.accounts.mockResolvedValue([account("swr-fail-codex")]);
+    mocks.codex.mockResolvedValueOnce([
+      { label: "5h", usedPercent: 0.4, resetsAt: null, valueLabel: null },
+    ]);
+
+    const initial = await fetchCompanyQuotaWindows(db, "swr-fail-company", "swr-fail-user");
+    expect(initial[0].ok).toBe(true);
+    expect(initial[0].windows[0]?.usedPercent).toBe(0.4);
+
+    // Enter SWR window (180s-300s) and fail the background refresh transiently.
+    mocks.codex.mockRejectedValueOnce(new Error("transient provider outage"));
+    await vi.advanceTimersByTimeAsync(181_000);
+    const stale = await fetchCompanyQuotaWindows(db, "swr-fail-company", "swr-fail-user");
+    expect(stale[0].ok).toBe(true);
+    expect(stale[0].windows[0]?.usedPercent).toBe(0.4);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.codex).toHaveBeenCalledTimes(2);
+
+    // Within 30s error backoff: serves last good snapshot without immediately re-probing.
+    await vi.advanceTimersByTimeAsync(10_000); // 191s total
+    const duringBackoff = await fetchCompanyQuotaWindows(db, "swr-fail-company", "swr-fail-user");
+    expect(duringBackoff[0].ok).toBe(true);
+    expect(duringBackoff[0].windows[0]?.usedPercent).toBe(0.4);
+    expect(mocks.codex).toHaveBeenCalledTimes(2);
+
+    // After 30s backoff (still inside 300s stale window): retries in background and recovers.
+    mocks.codex.mockResolvedValueOnce([
+      { label: "5h", usedPercent: 0.55, resetsAt: null, valueLabel: null },
+    ]);
+    await vi.advanceTimersByTimeAsync(21_000); // 212s total
+    const triggeringRetry = await fetchCompanyQuotaWindows(db, "swr-fail-company", "swr-fail-user");
+    expect(triggeringRetry[0].ok).toBe(true);
+    expect(triggeringRetry[0].windows[0]?.usedPercent).toBe(0.4);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.codex).toHaveBeenCalledTimes(3);
+
+    const recovered = await fetchCompanyQuotaWindows(db, "swr-fail-company", "swr-fail-user");
+    expect(recovered[0].ok).toBe(true);
+    expect(recovered[0].windows[0]?.usedPercent).toBe(0.55);
+
+    // On credential rejection (401 -> authentication_required) during SWR, stop serving stale windows.
+    mocks.codex.mockRejectedValueOnce(new Error("401 unauthorized"));
+    await vi.advanceTimersByTimeAsync(181_000);
+    await fetchCompanyQuotaWindows(db, "swr-fail-company", "swr-fail-user");
+    await vi.advanceTimersByTimeAsync(0);
+
+    const rejected = await fetchCompanyQuotaWindows(db, "swr-fail-company", "swr-fail-user");
+    expect(rejected[0].ok).toBe(false);
+    expect(rejected[0].errorFamily).toBe("authentication_required");
+    expect(rejected[0].windows).toEqual([]);
   });
 });

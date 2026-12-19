@@ -422,9 +422,10 @@ function parseTelegramLifecycle(
   ) {
     const title =
       string(migrationChat.title) ??
-      [string(migrationChat.first_name), string(migrationChat.last_name)]
+      ([string(migrationChat.first_name), string(migrationChat.last_name)]
         .filter(Boolean)
-        .join(" ") ??
+        .join(" ") ||
+        null) ??
       string(migrationChat.username) ??
       migrationToId;
     const updateId = numericSequence(payload.update_id);
@@ -464,9 +465,10 @@ function parseTelegramLifecycle(
   if (!available && !unavailable) return [];
   const title =
     string(chat.title) ??
-    [string(chat.first_name), string(chat.last_name)]
+    ([string(chat.first_name), string(chat.last_name)]
       .filter(Boolean)
-      .join(" ") ??
+      .join(" ") ||
+      null) ??
     string(chat.username) ??
     chatId;
   return [
@@ -493,6 +495,8 @@ export function parseChatProviderLifecycle(
   input: ParseChatProviderLifecycleInput,
 ): ChatProviderLifecycleEffect[] {
   switch (input.provider) {
+    case "speko":
+      return []; // Voice lifecycle is reconciled against persisted sessions.
     case "imessage-photon": return []; // Authenticated gRPC events own lifecycle.
     case "agentmail": return [];
     case "slack":

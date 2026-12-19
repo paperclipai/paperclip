@@ -29,7 +29,7 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 const QUALIFIED_BETA: &str = "managed-agents-2026-04-01";
 const MAX_REMOTE_EVENT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REMOTE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_REMOTE_TOOLS: usize = 128;
+pub(crate) const MAX_REMOTE_TOOLS: usize = 128;
 const MAX_HISTORY_EVENTS: usize = 10_000;
 const MAX_HISTORY_PAGES: usize = 100;
 // Managed Agents supports at most 500 deduplicated skills in a session.
@@ -2491,7 +2491,7 @@ fn extract_event_list(value: Value) -> Vec<Value> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{ErrorKind, Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -2723,6 +2723,15 @@ mod tests {
             )
             .into_owned(),
         })
+    }
+
+    #[test]
+    fn tool_catalog_matches_driver_limit() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../src/drivers/claude-managed/tool-catalog.json");
+        let catalog: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+        assert_eq!(catalog["maxOperations"], MAX_REMOTE_TOOLS);
     }
 
     #[test]
@@ -2998,6 +3007,33 @@ mod tests {
             move |key, beta| NetworkWorker::start_at(key, beta, &origin, false),
         )
         .map_err(|error| error.cause)
+    }
+
+    pub(crate) fn disconnected_executor_fixture(
+        config: ClaudeManagedProviderConfig,
+    ) -> (Box<dyn Provider>, impl Fn() -> Vec<String>) {
+        let service = FakeAnthropicService::start(Vec::new(), Vec::new());
+        let origin = service.origin.clone();
+        let provider = ClaudeManagedProvider::start_with_worker(
+            &config,
+            Vec::new(),
+            "test-scope",
+            None,
+            None,
+            0,
+            Vec::new(),
+            SensitiveApiKey("anthropic-test-secret".to_owned()),
+            move |key, beta| NetworkWorker::start_at(key, beta, &origin, false),
+        )
+        .map_err(|error| error.cause)
+        .unwrap();
+        (Box::new(provider), move || {
+            service
+                .captured()
+                .iter()
+                .map(|request| format!("{} {}", request.method, request.path))
+                .collect()
+        })
     }
 
     #[test]
