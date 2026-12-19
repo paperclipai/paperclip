@@ -95,6 +95,10 @@ export function ceoHiringDenial(permissions: unknown): CeoHiringDenial | null {
     : null;
 }
 
+export function hasExplicitTaskAssignDenial(permissions: unknown): boolean {
+  return asRecord(permissions)?.canAssignTasks === false;
+}
+
 export function normalizeAgentPermissions(
   permissions: unknown,
   options?: { context?: AgentPermissionsContext; role?: string | null },

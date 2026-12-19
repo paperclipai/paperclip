@@ -12,7 +12,12 @@ import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-runtime-response-delivery.js";
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
-import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
+import {
+  CEO_HIRING_DENIAL_KEY,
+  ceoHiringDenial,
+  hasExplicitTaskAssignDenial,
+  normalizeAgentPermissions,
+} from "../lib/agent-permissions.js";
 import { prepareRuntimeSettingsPatch } from "../services/agent-runtime-settings.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionManagementService, continuingConnectionManagement } from "../services/connection-management.js";
@@ -1431,7 +1436,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       };
     }
 
-    if (membership?.status === "active") {
+    if (membership?.status === "active" && !hasExplicitTaskAssignDenial(agent.permissions)) {
       return {
         canAssignTasks: true,
         taskAssignSource: "simple_default" as const,
@@ -5560,6 +5565,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // explicit agents:create grant that would otherwise still allow hiring.
     if (req.body.canCreateAgents === false) {
       await access.setPrincipalPermission(agent.companyId, "agent", agent.id, "agents:create", false, null);
+    }
+    if (req.body.canCreateSkills === false) {
+      await access.setPrincipalPermission(agent.companyId, "agent", agent.id, "skills:create", false, null);
     }
     await access.setPrincipalPermission(
       agent.companyId,
