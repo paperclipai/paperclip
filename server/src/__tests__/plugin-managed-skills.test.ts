@@ -71,7 +71,8 @@ describeEmbeddedPostgres("plugin-managed skills", () => {
 
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-plugin-managed-skills-");
-    db = createDb(tempDb.connectionString);
+    // A plugin transaction must not wait for another slot in its own pool.
+    db = createDb(tempDb.connectionString, { maxConnections: 1 });
   }, 20_000);
 
   afterEach(async () => {
@@ -83,6 +84,7 @@ describeEmbeddedPostgres("plugin-managed skills", () => {
   });
 
   afterAll(async () => {
+    await db?.$client.end();
     await tempDb?.cleanup();
   });
 

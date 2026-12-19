@@ -6962,7 +6962,16 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       const existingByIncomingSlug = existingBySlug.get(normalizedSlug) ?? null;
       const conflict = existingByIncomingKey ?? (options?.allowSlugCollision ? null : existingByIncomingSlug);
 
-      if (!conflict || conflictStrategy === "replace") {
+      // Exports represent bundled skills by reference. Only the installed
+      // distribution may supply their contents, even during a replace import.
+      const bundledReference = importedSkill.metadata?.sourceKind === "paperclip_bundled";
+      if (bundledReference && existingByIncomingKey?.metadata?.sourceKind !== "paperclip_bundled") {
+        throw unprocessable(`Bundled skill is not installed: ${originalKey}`);
+      }
+
+      const strategy = bundledReference || (conflictStrategy === "replace" && conflict?.metadata?.sourceKind === "paperclip_bundled")
+        ? "skip" : conflictStrategy;
+      if (!conflict || strategy === "replace") {
         const skillToPersist = conflict && conflict.key !== importedSkill.key
           ? {
               ...importedSkill,
@@ -6989,7 +6998,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         continue;
       }
 
-      if (conflictStrategy === "skip") {
+      if (strategy === "skip") {
         out.push({
           skill: conflict,
           action: "skipped",
@@ -7136,7 +7145,11 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       };
       const files = options.snapshots?.get(skill.key);
       if (files) {
-        const candidate = await publisher.prepareSnapshot(companyId, files, { creatingCompany: options.creatingCompany });
+        const candidate = await publisher.prepareSnapshot(companyId, files, {
+          creatingCompany: options.creatingCompany,
+          // Plugin installation already holds a transaction on the caller's pool.
+          database: database === packageDb ? undefined : database,
+        });
         const publish = (database: DbOrTransaction, base: CompanySkill | null) => {
           const content = database === db ? publisher : publisherFor(database);
           return content.install(base, candidate, values, options.publication);

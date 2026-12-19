@@ -2244,6 +2244,28 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(rows.some((row) => row.companyId === companyId && row.slug === "evil")).toBe(false);
   });
 
+  it("resolves a portable bundled reference without publishing its stub on replace", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Portable references", issuePrefix: "PORT" });
+    const key = "paperclipai/paperclip/paperclip";
+    const stub = { "skills/paperclip/SKILL.md": [
+      "---", "name: paperclip", "metadata:", `  skillKey: ${key}`, "  sources:",
+      "    - kind: github-dir", "      repo: paperclipai/paperclip", "      path: skills/paperclip",
+      `      commit: ${"a".repeat(40)}`, "---", "",
+    ].join("\n") };
+    const local = await svc.createLocalSkill(companyId, { name: "paperclip", markdown: "# Local" });
+    await expect(svc.importPackageFiles(companyId, stub, { onConflict: "replace" })).rejects.toThrow(/not installed/);
+    expect(await svc.getByKey(companyId, local.key)).toMatchObject({ id: local.id, currentVersionId: local.currentVersionId });
+    await db.delete(companySkills).where(eq(companySkills.id, local.id));
+    expect(await svc.getByKey(companyId, key)).toBeNull();
+    await svc.syncBundledSkills(companyId);
+    const original = (await svc.getByKey(companyId, key))!;
+    expect(original.fileInventory.length).toBeGreaterThan(1);
+    expect(await svc.importPackageFiles(companyId, stub, { onConflict: "replace" }))
+      .toMatchObject([{ action: "skipped", skill: { id: original.id } }]);
+    expect(await svc.getByKey(companyId, key)).toEqual(original);
+  });
+
   it("rejects unbundled package imports that claim reserved Paperclip skill keys", async () => {
     const companyId = randomUUID();
     const skillId = randomUUID();
