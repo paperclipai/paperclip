@@ -203,6 +203,8 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+const WORKSPACE_SOURCE_LOCK_WAIT = { waitMs: 30_000 } as const;
+
 export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspacePreparationInput) {
   const notices: string[] = [];
   const prepared = await collectRepositoryNotices(notices, () => prepareHeartbeatWorkspaceWithLocks(db, input));
@@ -217,7 +219,7 @@ async function prepareHeartbeatWorkspaceWithLocks(db: Db, input: HeartbeatWorksp
   // A run can be dispatched from inside another operation's source scope, for
   // example by a recovery timer. Its preparation owns its own locks.
   if (!sourceIssueId) return withIndependentWorkspaceSourceLocks(db, { companyId: input.agent.companyId },
-    () => prepareHeartbeatWorkspaceLocked(db, input));
+    () => prepareHeartbeatWorkspaceLocked(db, input), false, WORKSPACE_SOURCE_LOCK_WAIT);
   return withIndependentWorkspaceSourceLocks(db, { companyId: input.agent.companyId,
     issueIds: [...new Set([sourceIssueId, input.task.issueId].filter((id): id is string => Boolean(id)))] }, async () => {
     const reuse = { ...input.reuse };
@@ -246,8 +248,7 @@ async function prepareHeartbeatWorkspaceWithLocks(db: Db, input: HeartbeatWorksp
       }
     }
     return prepareHeartbeatWorkspaceLocked(db, { ...input, reuse }, lockedWorkspaceMetadata);
-  });
-}
+  }, false, WORKSPACE_SOURCE_LOCK_WAIT);}
 
 async function prepareHeartbeatWorkspaceLocked(
   db: Db,
