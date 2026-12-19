@@ -43,7 +43,9 @@ describe("live read receipts", () => {
     const badges = queryKeys.sidebarBadges("company-1");
     const chats = queryKeys.agentChats.list("company-1", "viewer");
     const navigation = queryKeys.issues.summaryBatch("company-1", "viewer", ["task-1"]);
-    const ownReads = [mine, touched, unread, badges, chats, navigation].map(key => watch(key));
+    const coordinatorTable = [...queryKeys.issues.coordinatorTable("company-1"), "index", "viewer"];
+    const coordinatorAttention = [...queryKeys.issues.coordinatorAttentionIndex("company-1"), "viewer", ["task-1"]];
+    const ownReads = [mine, touched, unread, badges, chats, navigation, coordinatorTable, coordinatorAttention].map(key => watch(key));
     const unrelatedReads = [
       queryKeys.issues.list("company-1"),
       [...queryKeys.issues.list("company-1"), "row-context"],
