@@ -81,7 +81,10 @@ export function createAdmissionIndex<Entry extends ScheduledEntry>(options: {
 }) {
   type AdmissionNode = { entry: Entry; keys: readonly string[] | null; at: number };
   type ParkedBucket = { ready: BinaryMinHeap<AdmissionNode>; future: BinaryMinHeap<AdmissionNode> };
-  const compareFuture = (a: AdmissionNode, b: AdmissionNode) => a.at < b.at;
+  const compareFuture = (a: AdmissionNode, b: AdmissionNode) =>
+    a.at !== b.at ? a.at < b.at
+      : a.entry.dueAt !== b.entry.dueAt ? a.entry.dueAt < b.entry.dueAt
+        : a.entry.id < b.entry.id;
   const compareReady = (a: AdmissionNode, b: AdmissionNode) =>
     a.entry.dueAt !== b.entry.dueAt ? a.entry.dueAt < b.entry.dueAt : a.entry.id < b.entry.id;
 

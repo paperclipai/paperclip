@@ -271,6 +271,52 @@ describe("registerScopedDeadlineWork concurrent admission", () => {
     expect(a2.kind === "candidate" && a2.candidate.id).toBe("e2");
   });
 
+  it("preserves (dueAt, id) ordering when promoting tied future entries sharing a key", () => {
+    const now = 10_000;
+    const tiedDeadline = now + 5_000;
+    const entries = new Map<string, Entry>([
+      ["holder", { id: "holder", companyId: "c1", dueAt: now - 100, keys: ["ep:1"] }],
+      ["z-entry", { id: "z-entry", companyId: "c1", dueAt: tiedDeadline, keys: ["ep:1"] }],
+      ["a-entry", { id: "a-entry", companyId: "c1", dueAt: tiedDeadline, keys: ["ep:1"] }],
+    ]);
+    const owned = new Set<string>();
+    const busyKeys = new Map<string, number>();
+
+    const index = createAdmissionIndex({
+      entries,
+      owned,
+      busyKeys,
+      keysOf: (entry) => entry.keys,
+      readyAtOf: (entry) => entry.dueAt,
+    });
+
+    // holder reserves ep:1; probing parks z-entry and a-entry in ep:1's future heap.
+    const held = index.next(now);
+    expect(held.kind === "candidate" && held.candidate.id).toBe("holder");
+    if (held.kind !== "candidate") return;
+    owned.add(held.candidate.id);
+    index.reserve(held.keys);
+    expect(index.next(now)).toEqual({ kind: "wait", wakeAt: null });
+
+    // Release ep:1 before tiedDeadline; a-entry must be promoted ahead of z-entry.
+    entries.delete("holder");
+    owned.delete("holder");
+    index.release(held.keys, now);
+    expect(index.next(now)).toEqual({ kind: "wait", wakeAt: tiedDeadline });
+
+    const first = index.next(tiedDeadline);
+    expect(first.kind === "candidate" && first.candidate.id).toBe("a-entry");
+    if (first.kind !== "candidate") return;
+    owned.add(first.candidate.id);
+    index.reserve(first.keys);
+    entries.delete("a-entry");
+    owned.delete("a-entry");
+    index.release(first.keys, tiedDeadline);
+
+    const second = index.next(tiedDeadline);
+    expect(second.kind === "candidate" && second.candidate.id).toBe("z-entry");
+  });
+
   it("enforces multi-key mutual exclusion and unparks entries only when all blocking keys are free", async () => {
     const owner = createTestOwner();
     const onError = vi.fn();
