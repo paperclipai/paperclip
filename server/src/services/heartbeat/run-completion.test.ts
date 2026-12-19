@@ -53,7 +53,7 @@ import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from ".
 import { createHeartbeatRunPreparation, ConfigurationIncompleteFailure, classifyManagedProjectAuthFailure } from "./run-preparation.js";
 import { createHeartbeatRunState, getAdapterSessionCodec } from "./run-state.js";
 import { buildEffectiveRunSessionConfigMetadata, WorkspaceValidationFailure } from "./workspaces.js";
-import { createHeartbeatRunCompletion, type CompleteHeartbeatRunInput, type FailHeartbeatRunInput, type HeartbeatRunCompletionDependencies } from "./run-completion.js";
+import { createHeartbeatRunCompletion, finalizeProviderTraceOnTeardown, type CompleteHeartbeatRunInput, type FailHeartbeatRunInput, type HeartbeatRunCompletionDependencies } from "./run-completion.js";
 import { createHeartbeatAgentStatus } from "./agent-status.js";
 import { createHeartbeatRetries } from "./retries.js";
 import { prepareNativeHeartbeatRun } from "../native-runtime/prepare-native-run.js";
@@ -675,6 +675,75 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     await completion;
     expect(finalizedEarly).toBe(0);
     expect(finalizedAfterRecovery).toEqual([true]);
+  });
+
+  it.each(["completeRun", "failRun"] as const)("closes the run log after a deferred recovery that outlives completion in %s", async operation => {
+    const f = await fixture();
+    let finishRecovery!: () => void;
+    const recovery = new Promise<void>(resolve => { finishRecovery = resolve; });
+    const output = { ...f.input.output, settleDeferredLogRecovery: () => recovery };
+    const finalized: number[] = [];
+    f.deps.runLogStore.finalize.mockImplementation(async () => {
+      finalized.push(1);
+      return { bytes: 321, sha256: null, compressed: false };
+    });
+    const completion = createHeartbeatRunCompletion(db, { ...f.deps, finalizeTimeoutMs: 25 });
+    if (operation === "completeRun") await completion.completeRun({ ...f.input, output });
+    else await completion.failRun({ ...f.failure(new Error("reattach preparation failed")), output });
+    expect(await read(f.run.id)).toMatchObject({ status: operation === "completeRun" ? "succeeded" : "failed" });
+    expect(finalized).toHaveLength(0);
+    finishRecovery();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(finalized).toHaveLength(1);
+  });
+
+  it("bounds the executor's teardown trace finalization", async () => {
+    const onFailure = vi.fn();
+    const finalize = vi.fn(() => new Promise<never>(() => {}));
+    const startedAt = Date.now();
+    const finalized = await finalizeProviderTraceOnTeardown({
+      providerTraceCapture: true,
+      providerTraceFinalized: false,
+      nativeSessionResumeScheduled: false,
+      traceStore: { finalize },
+      run: { id: "run-teardown", companyId: "company-teardown" },
+      timeoutMs: 25,
+      onFailure,
+    });
+    expect(finalized).toBe(false);
+    expect(onFailure).toHaveBeenCalledOnce();
+    expect(finalize).toHaveBeenCalledWith("run-teardown", "company-teardown");
+    expect(Date.now() - startedAt).toBeLessThan(1000);
+  });
+
+  it("keeps an open native trace capture when teardown runs during a same-run resume", async () => {
+    const finalize = vi.fn();
+    const finalized = await finalizeProviderTraceOnTeardown({
+      providerTraceCapture: true,
+      providerTraceFinalized: false,
+      nativeSessionResumeScheduled: true,
+      traceStore: { finalize },
+      run: { id: "run-resume", companyId: "company-resume" },
+      onFailure: vi.fn(),
+    });
+    expect(finalized).toBe(false);
+    expect(finalize).not.toHaveBeenCalled();
+  });
+
+  it("marks the teardown trace finalized when finalization completes in time", async () => {
+    const onFailure = vi.fn();
+    const finalize = vi.fn(async () => ({} as never));
+    const finalized = await finalizeProviderTraceOnTeardown({
+      providerTraceCapture: true,
+      providerTraceFinalized: false,
+      nativeSessionResumeScheduled: false,
+      traceStore: { finalize },
+      run: { id: "run-ok", companyId: "company-ok" },
+      timeoutMs: 25,
+      onFailure,
+    });
+    expect(finalized).toBe(true);
+    expect(onFailure).not.toHaveBeenCalled();
   });
 
   it("times out a hung run log finalization and completes the run", async () => {

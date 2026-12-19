@@ -82,7 +82,7 @@ import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-wo
 import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
 import { nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import { prepareAndSelectHeartbeatRuntime } from "./heartbeat/runtime-selection.js";
-import { createHeartbeatRunCompletion, OPTIONAL_FINALIZE_TIMEOUT_MS, withFinalizeTimeout } from "./heartbeat/run-completion.js";
+import { createHeartbeatRunCompletion, finalizeProviderTraceOnTeardown } from "./heartbeat/run-completion.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 export {
   MAX_TURN_CONTINUATION_WAKE_REASON,
@@ -4780,24 +4780,17 @@ export function heartbeatService(
         // runnerd had already closed (or never managed to write) its sidecar.
         // Same-run native resumes retain the open capture until the resumed
         // execution reaches a true terminal boundary.
-        if (
-          providerTraceCapture &&
-          !providerTraceFinalized &&
-          !nativeSessionResumeScheduled
-        ) {
-          try {
-            await withFinalizeTimeout(
-              traceStore.finalize(run.id, run.companyId),
-              OPTIONAL_FINALIZE_TIMEOUT_MS,
-            );
-            providerTraceFinalized = true;
-          } catch (traceFinalizeError) {
-            logger.warn(
-              { err: traceFinalizeError, runId: run.id },
-              "provider trace finalization failed during heartbeat teardown",
-            );
-          }
-        }
+        providerTraceFinalized = await finalizeProviderTraceOnTeardown({
+          providerTraceCapture: Boolean(providerTraceCapture),
+          providerTraceFinalized,
+          nativeSessionResumeScheduled,
+          traceStore,
+          run,
+          onFailure: (traceFinalizeError) => logger.warn(
+            { err: traceFinalizeError, runId: run.id },
+            "provider trace finalization failed during heartbeat teardown",
+          ),
+        });
         // Close the invariant "environment lease released implies the run is
         // terminal". When the teardown reaches this point with the run still
         // running or queued, force a terminal status before the lease is

@@ -150,7 +150,7 @@ import type { createAgentIdentityRedactor } from "../agent-identity-redaction.js
 import type { CurrentUserRedactionOptions } from "../../log-redaction.js";
 import { ACCOUNTING_CONTENTION_MESSAGE, isAccountingContentionError } from "../accounting-transaction.js";
 import type { AdapterExecutionResult } from "@paperclipai/adapter-utils";
-import type { getRunLogStore, RunLogHandle } from "../run-log-store.js";
+import type { getRunLogStore, RunLogFinalizeSummary, RunLogHandle } from "../run-log-store.js";
 import type { createHeartbeatRunState, getAdapterSessionCodec } from "./run-state.js";
 import type { EffectiveRunSessionConfigMetadata } from "./workspaces.js";
 import type { Db, agents } from "@paperclipai/db";
@@ -615,6 +615,74 @@ export function withFinalizeTimeout<T>(work: Promise<T>, timeoutMs: number): Pro
   ]).finally(() => clearTimeout(timer));
 }
 
+/**
+ * Bound optional run-log finalization without abandoning the log writer when a
+ * reattached run's deferred log recovery is still pending. Completion waits at
+ * most `timeoutMs` for recovery, then for finalization. When recovery outlives
+ * the timeout, the writer is finalized once recovery settles, so the store
+ * releases the open writer and its upload demand.
+ */
+export async function finalizeRunLogBounded(input: {
+  settleDeferredLogRecovery?: () => Promise<void>;
+  finalize: () => Promise<RunLogFinalizeSummary>;
+  timeoutMs: number;
+  onFailure: (error: unknown) => void;
+  onLateFailure: (error: unknown) => void;
+}): Promise<RunLogFinalizeSummary | null> {
+  const recovery = Promise.resolve()
+    .then(() => input.settleDeferredLogRecovery?.() ?? undefined)
+    .catch(() => undefined);
+  let recoverySettled = false;
+  try {
+    await withFinalizeTimeout(
+      recovery.then(() => { recoverySettled = true; }),
+      input.timeoutMs,
+    );
+  } catch (error) {
+    input.onFailure(error);
+  }
+  if (!recoverySettled) {
+    void recovery
+      .then(() => input.finalize())
+      .catch((lateError) => input.onLateFailure(lateError));
+    return null;
+  }
+  try {
+    return await withFinalizeTimeout(input.finalize(), input.timeoutMs);
+  } catch (error) {
+    input.onFailure(error);
+    return null;
+  }
+}
+
+/**
+ * Finalize a provider trace during executor teardown with a bound, so optional
+ * trace storage cannot hold environment leases or the active-run entry open.
+ */
+export async function finalizeProviderTraceOnTeardown(input: {
+  providerTraceCapture: boolean;
+  providerTraceFinalized: boolean;
+  nativeSessionResumeScheduled: boolean;
+  traceStore: Pick<ReturnType<typeof providerTraceStore>, "finalize">;
+  run: { id: string; companyId: string };
+  timeoutMs?: number;
+  onFailure: (error: unknown) => void;
+}): Promise<boolean> {
+  if (!input.providerTraceCapture || input.providerTraceFinalized || input.nativeSessionResumeScheduled) {
+    return input.providerTraceFinalized;
+  }
+  try {
+    await withFinalizeTimeout(
+      input.traceStore.finalize(input.run.id, input.run.companyId),
+      input.timeoutMs ?? OPTIONAL_FINALIZE_TIMEOUT_MS,
+    );
+    return true;
+  } catch (error) {
+    input.onFailure(error);
+    return false;
+  }
+}
+
 export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunCompletionDependencies) {
   const {
     getRun,
@@ -798,27 +866,21 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       }
     }
 
-    let logSummary: {
-      bytes: number | null;
-      sha256?: string | null;
-      compressed: boolean;
-    } | null = null;
+    let logSummary: RunLogFinalizeSummary | null = null;
     if (handle) {
-      try {
-        await withFinalizeTimeout(
-          output.settleDeferredLogRecovery?.() ?? Promise.resolve(),
-          finalizeTimeoutMs,
-        );
-        logSummary = await withFinalizeTimeout(
-          measureRunPhase("completion.output", () => runLogStore.finalize(handle)),
-          finalizeTimeoutMs,
-        );
-      } catch (error) {
-        logger.warn(
+      logSummary = await finalizeRunLogBounded({
+        settleDeferredLogRecovery: output.settleDeferredLogRecovery,
+        finalize: () => measureRunPhase("completion.output", () => runLogStore.finalize(handle)),
+        timeoutMs: finalizeTimeoutMs,
+        onFailure: (error) => logger.warn(
           { error, runId: run.id },
           "run log finalization failed without affecting run outcome",
-        );
-      }
+        ),
+        onLateFailure: (error) => logger.warn(
+          { error, runId: run.id },
+          "deferred run log finalization failed after completion",
+        ),
+      });
     }
     const finalLogBytes = logSummary?.bytes;
     if (outputProgressState.pending && typeof finalLogBytes === "number") {
@@ -1844,27 +1906,21 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     logger.error({ err: identityRedactor.redact({ message: err instanceof Error ? err.message : String(err), stack: err instanceof Error ? err.stack : undefined }), runId,
       errorCode: failureErrorCode, failureCause: thrownFailureCause }, "heartbeat execution failed");
 
-    let logSummary: {
-      bytes: number | null;
-      sha256?: string | null;
-      compressed: boolean;
-    } | null = null;
+    let logSummary: RunLogFinalizeSummary | null = null;
     if (handle) {
-      try {
-        await withFinalizeTimeout(
-          output.settleDeferredLogRecovery?.() ?? Promise.resolve(),
-          finalizeTimeoutMs,
-        );
-        logSummary = await withFinalizeTimeout(
-          measureRunPhase("completion.output", () => runLogStore.finalize(handle)),
-          finalizeTimeoutMs,
-        );
-      } catch (finalizeErr) {
-        logger.warn(
+      logSummary = await finalizeRunLogBounded({
+        settleDeferredLogRecovery: output.settleDeferredLogRecovery,
+        finalize: () => measureRunPhase("completion.output", () => runLogStore.finalize(handle)),
+        timeoutMs: finalizeTimeoutMs,
+        onFailure: (finalizeErr) => logger.warn(
           { err: finalizeErr, runId },
           "failed to finalize run log after error",
-        );
-      }
+        ),
+        onLateFailure: (finalizeErr) => logger.warn(
+          { err: finalizeErr, runId },
+          "failed to finalize run log after deferred recovery",
+        ),
+      });
     }
     const finalLogBytes = logSummary?.bytes;
     if (outputProgressState.pending && typeof finalLogBytes === "number") {
