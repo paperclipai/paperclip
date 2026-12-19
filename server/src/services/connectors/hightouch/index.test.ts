@@ -146,16 +146,61 @@ describe("Hightouch REST connector", () => {
     const noopRequest = async () => jsonResponse({});
     expect(() => hightouchClient({}, noopRequest)).toThrow(/Reconnect Hightouch/);
 
-    const client = hightouchClient({ Authorization: "Bearer ht_key" }, async () => jsonResponse({ ok: true }));
-    await expect(client.invoke("hightouch_get_sync", { syncId: "../etc/passwd" })).rejects.toMatchObject({
-      status: 422,
+    let invalidCalls = 0;
+    const strictClient = hightouchClient({ Authorization: "Bearer ht_key" }, async () => {
+      invalidCalls += 1;
+      return jsonResponse({ ok: true });
     });
+
+    const invalidCases: Array<[string, Record<string, unknown>]> = [
+      ["hightouch_list_syncs", { modelId: "../bad" }],
+      ["hightouch_list_syncs", { destinationId: "bad/id" }],
+      ["hightouch_list_syncs", { limit: 0 }],
+      ["hightouch_list_syncs", { limit: 101 }],
+      ["hightouch_list_syncs", { orderBy: "invalid" }],
+      ["hightouch_list_syncs", { extra: true }],
+      ["hightouch_get_sync", { syncId: "../etc/passwd" }],
+      ["hightouch_get_sync", { syncId: "" }],
+      ["hightouch_get_sync", { syncId: "sync_1", extra: true }],
+      ["hightouch_list_sync_runs", { syncId: "../bad" }],
+      ["hightouch_list_sync_runs", { syncId: "sync_1", runId: "a/b" }],
+      ["hightouch_list_sync_runs", { syncId: "sync_1", within: 0 }],
+      ["hightouch_list_sync_runs", { syncId: "sync_1", within: 366 }],
+      ["hightouch_list_sync_runs", { syncId: "sync_1", limit: 101 }],
+      ["hightouch_list_sync_runs", { syncId: "sync_1", orderBy: "createdAt" }],
+      ["hightouch_list_sync_runs", { syncId: "sync_1", extra: true }],
+      ["hightouch_trigger_sync", { syncId: "../bad" }],
+      ["hightouch_trigger_sync", { syncId: "sync_1", fullResync: "yes" }],
+      ["hightouch_trigger_sync", { syncId: "sync_1", resetCDC: 1 }],
+      ["hightouch_trigger_sync", { syncId: "sync_1", extra: true }],
+      ["hightouch_list_models", { limit: 0 }],
+      ["hightouch_list_models", { limit: 101 }],
+      ["hightouch_list_models", { after: "" }],
+      ["hightouch_list_models", { extra: true }],
+      ["hightouch_list_destinations", { limit: 0 }],
+      ["hightouch_list_destinations", { limit: 101 }],
+      ["hightouch_list_destinations", { orderBy: "bad" }],
+      ["hightouch_list_destinations", { extra: true }],
+      ["hightouch_list_sources", { limit: 0 }],
+      ["hightouch_list_sources", { limit: 101 }],
+      ["hightouch_list_sources", { orderBy: "bad" }],
+      ["hightouch_list_sources", { extra: true }],
+    ];
+
+    for (const [toolName, args] of invalidCases) {
+      await expect(strictClient.invoke(toolName, args)).rejects.toMatchObject({
+        status: 422,
+      });
+    }
+    await expect(strictClient.invoke("hightouch_unknown", {})).rejects.toMatchObject({
+      status: 404,
+    });
+    expect(invalidCalls).toBe(0);
+
+    const client = hightouchClient({ Authorization: "Bearer ht_key" }, async () => jsonResponse({ ok: true }));
     await expect(client.invoke("hightouch_trigger_sync", { syncId: "sync_123" })).rejects.toMatchObject({
       status: 502,
       details: { code: "hightouch_outcome_unknown" },
-    });
-    await expect(client.invoke("hightouch_unknown", {})).rejects.toMatchObject({
-      status: 404,
     });
   });
 });

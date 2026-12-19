@@ -85,7 +85,7 @@
           "event:write"
         ]
       },
-      "guidanceMd": "Sign in with your ActiveCampaign account name (the subdomain before `.activehosted.com`) to authorize Paperclip via OAuth 2.1 Dynamic Client Registration. Write actions default to Ask first and can be adjusted anytime on Permissions.",
+      "guidanceMd": "Sign in with your ActiveCampaign account name (the subdomain before `.activehosted.com`) to authorize Paperclip via OAuth 2.1 Dynamic Client Registration. Reviewed tools start Allowed for company agents, newly discovered tools are held for review, and per-tool permissions can be narrowed anytime on Permissions.",
       "warnings": [
         "The connection inherits the authorizing ActiveCampaign user's account permissions across contacts, campaigns, automations, and CRM deals.",
         "Contact records, notes, and email content contain external data and should be treated as untrusted content."

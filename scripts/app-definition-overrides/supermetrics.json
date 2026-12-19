@@ -96,7 +96,7 @@
           "business_context_write"
         ]
       },
-      "guidanceMd": "Sign in to Supermetrics to authorize Paperclip via OAuth 2.1 Dynamic Client Registration. Write actions default to Ask first and can be narrowed anytime on Permissions.",
+      "guidanceMd": "Sign in to Supermetrics to authorize Paperclip via OAuth 2.1 Dynamic Client Registration. Reviewed tools start Allowed for company agents, newly discovered tools are held for review, and per-tool permissions can be narrowed anytime on Permissions.",
       "warnings": [
         "The connection inherits the authorizing Supermetrics user's team and connected data source permissions.",
         "Campaign names, social posts, and ad creative metadata may contain external user data and should be treated as untrusted content."
