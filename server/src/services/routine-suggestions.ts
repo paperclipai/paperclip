@@ -40,6 +40,7 @@ import { workspacePreferenceService } from "./workspace-preferences.js";
 /** Parent chains are short; the bound only protects against a corrupt cycle. */
 const MAX_ANCESTOR_DEPTH = 64;
 const ROUTINE_EXECUTION_ORIGIN_KIND = "routine_execution";
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 type ExcludedOriginKind = (typeof RESPONSIBILITY_AUTOMATION_EXCLUDED_ORIGIN_KINDS)[number];
 
@@ -222,14 +223,24 @@ export function routineSuggestionService(
     seedIssueIds: readonly string[],
     options: {
       initialDepth?: number;
+      maxDepth?: number;
       excludedIds?: readonly string[];
       filterOriginKinds?: readonly string[];
     } = {},
   ): Promise<Array<{ start_id: string; depth: number; origin_kind: string }>> {
-    const uniqueSeeds = [...new Set(seedIssueIds)];
-    if (uniqueSeeds.length === 0) return [];
+    const validUuidSeeds = [...new Set(seedIssueIds)].filter((id) => UUID_RE.test(id));
+    if (validUuidSeeds.length === 0) return [];
     const initialDepth = options.initialDepth ?? 0;
-    const excludedIds = options.excludedIds ?? [];
+    const maxDepth = options.maxDepth ?? MAX_ANCESTOR_DEPTH;
+    const validExcludedIds = [...new Set(options.excludedIds ?? [])].filter((id) => UUID_RE.test(id));
+    const visitedSeedSql =
+      validExcludedIds.length > 0
+        ? sql`array[${sql.join(validExcludedIds.map((id) => sql`${id}::uuid`), sql`, `)}, i.id]`
+        : sql`array[i.id]`;
+    const seedIdListSql = sql.join(
+      validUuidSeeds.map((id) => sql`${id}::uuid`),
+      sql`, `,
+    );
     const filterKinds = options.filterOriginKinds;
     const rows = await db.execute<{ start_id: string; depth: number; origin_kind: string }>(sql`
       with recursive lineage(start_id, id, parent_id, origin_kind, depth, visited) as (
@@ -239,19 +250,17 @@ export function routineSuggestionService(
           i.parent_id,
           i.origin_kind,
           ${initialDepth}::int,
-          array(
-            select value::uuid from jsonb_array_elements_text(${JSON.stringify(excludedIds)}::jsonb)
-          ) || i.id
+          ${visitedSeedSql}
         from ${issues} i
         where i.company_id = ${companyId}::uuid
-          and i.id::text in (select value from jsonb_array_elements_text(${JSON.stringify(uniqueSeeds)}::jsonb))
+          and i.id in (${seedIdListSql})
         union all
         select l.start_id, p.id, p.parent_id, p.origin_kind, l.depth + 1, l.visited || p.id
         from lineage l
         join ${issues} p
           on p.id = l.parent_id
          and p.company_id = ${companyId}::uuid
-        where l.depth + 1 < ${MAX_ANCESTOR_DEPTH}
+        where l.depth < ${maxDepth}
           and not (p.id = any(l.visited))
       )
       select start_id, depth, origin_kind
@@ -278,6 +287,7 @@ export function routineSuggestionService(
     }
     const rows = await queryIssueLineageRows(issue.companyId, [issue.parentId], {
       initialDepth: 1,
+      maxDepth: MAX_ANCESTOR_DEPTH,
       excludedIds: [issue.id],
     });
     for (const row of rows) {
@@ -732,6 +742,8 @@ export function routineSuggestionService(
      */
     async unrepeatableIssueIds(companyId: string, issueIds: readonly string[]): Promise<Set<string>> {
       const rows = await queryIssueLineageRows(companyId, issueIds, {
+        initialDepth: 0,
+        maxDepth: MAX_ANCESTOR_DEPTH,
         filterOriginKinds: RESPONSIBILITY_AUTOMATION_EXCLUDED_ORIGIN_KINDS,
       });
       return new Set(rows.map((row) => row.start_id));

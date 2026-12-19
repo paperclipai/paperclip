@@ -12,7 +12,7 @@ import {
 import { beforeEach, expect, it } from "vitest";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { REPEATABLE_LINEAGE_RULES, routineSuggestionService } from "../services/routine-suggestions.js";
-import { captureClientQueries, type CapturedQuery } from "./helpers/query-plan.js";
+import { captureClientQueries, explainGenericPlan, type CapturedQuery } from "./helpers/query-plan.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 const WEEKLY_OFFER = {
@@ -39,21 +39,11 @@ describeEmbeddedPostgres("routine suggestions recursive lineage performance and 
   async function seedCompanyAndAgent() {
     const [company] = await ctx.db
       .insert(companies)
-      .values({
-        name: "Lineage Co",
-        issuePrefix: `L${randomUUID().replace(/[^A-Z0-9]/gi, "").slice(0, 6).toUpperCase()}`,
-      })
+      .values({ name: "Lineage Co", issuePrefix: `L${randomUUID().replace(/[^A-Z0-9]/gi, "").slice(0, 6).toUpperCase()}` })
       .returning();
     const [agent] = await ctx.db
       .insert(agents)
-      .values({
-        companyId: company!.id,
-        name: "Runner",
-        role: "general",
-        status: "idle",
-        adapterType: "codex_local",
-        adapterConfig: { model: "gpt-5.4" },
-      })
+      .values({ companyId: company!.id, name: "Runner", role: "general", status: "idle", adapterType: "codex_local", adapterConfig: { model: "gpt-5.4" } })
       .returning();
     return { company: company!, agent: agent! };
   }
@@ -62,13 +52,8 @@ describeEmbeddedPostgres("routine suggestions recursive lineage performance and 
     const [issue] = await ctx.db
       .insert(issues)
       .values({
-        companyId,
-        title: "Task",
-        status: "done",
-        priority: "medium",
-        assigneeAgentId: agentId,
-        originKind: opts.originKind ?? "manual",
-        parentId: opts.parentId ?? null,
+        companyId, title: "Task", status: "done", priority: "medium", assigneeAgentId: agentId,
+        originKind: opts.originKind ?? "manual", parentId: opts.parentId ?? null,
       })
       .returning();
     return issue!;
@@ -114,6 +99,14 @@ describeEmbeddedPostgres("routine suggestions recursive lineage performance and 
     );
     expect(countLineageQueries(deepAuto.queries)).toBe(1);
     expect(deepAuto.queries).toHaveLength(3);
+    const cteQuery = deepAuto.queries.find((entry) => /with\s+recursive\s+lineage/i.test(entry.query))!;
+    expect(cteQuery.query).not.toMatch(/::text/i);
+    const planNodes = await explainGenericPlan(ctx.db, cteQuery, { disableSeqScan: true });
+    const issueScans = planNodes.filter((node) => node.relation === "issues");
+    expect(issueScans).toHaveLength(2);
+    expect(issueScans.every((node) => node.type === "Index Scan")).toBe(true);
+    expect(issueScans.some((node) => node.index === "issues_company_id_uq" || node.index === "issues_pkey")).toBe(true);
+    expect(planNodes.some((node) => node.type === "Seq Scan")).toBe(false);
 
     const [otherAgent] = await ctx.db
       .insert(agents)
@@ -161,6 +154,20 @@ describeEmbeddedPostgres("routine suggestions recursive lineage performance and 
       svc.assertCanBeAutomated({ id: crossCompanyChild.id, companyId: company.id }),
     );
     expect(countLineageQueries(crossRes.queries)).toBe(1);
+    expect(await svc.unrepeatableIssueIds(company.id, ["not-a-uuid"])).toEqual(new Set());
+
+    const chainIds = Array.from({ length: 65 }, () => randomUUID());
+    await ctx.db.insert(issues).values(
+      chainIds.map((id, idx) => ({
+        id, companyId: company.id, title: `Hop ${idx}`, status: "done", priority: "medium",
+        assigneeAgentId: agent.id, originKind: idx === 0 ? "routine_execution" : "manual", parentId: idx === 0 ? null : chainIds[idx - 1]!,
+      })),
+    );
+    const depth64LeafId = chainIds[64]!;
+    expect(await svc.unrepeatableIssueIds(company.id, [depth64LeafId])).toEqual(new Set([depth64LeafId]));
+    await expect(svc.assertCanBeAutomated({ id: depth64LeafId, companyId: company.id })).rejects.toMatchObject({
+      status: 422, message: "This task already comes from a routine", details: { code: "routine_suggestion_routine_task" },
+    });
   });
 
   it("preserves exact 422 error messages and precedence across all disallowed lineage rules", async () => {
