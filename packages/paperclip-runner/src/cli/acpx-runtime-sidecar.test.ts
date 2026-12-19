@@ -1654,6 +1654,56 @@ describe("qualified ACPX runtime sidecar", () => {
     } finally { await sidecar.close(); rmSync(root,{recursive:true,force:true}); }
   }, 15000);
 
+  it("rejects depth-over-limit ACPX tool arguments as a tool error and allows corrected calls", async () => {
+    const root = mkdtempSync(join(tmpdir(), "acpx-deep-arguments-"));
+    const loader = join(root, "loader.mjs"), fixture = join(root, "host.mjs");
+    const base = new URL("../test-support/acpx-blocked-output-host.mjs", import.meta.url).href;
+    writeFileSync(fixture, `import { AcpxRuntimeHost as Base } from ${JSON.stringify(base)};
+      import { appendFileSync } from "node:fs";
+      import { join } from "node:path";
+      export class AcpxRuntimeHost extends Base {
+        static async open(options) { const host = await Base.open(options); Object.setPrototypeOf(host, this.prototype); return host; }
+        startTurn({ requestId }) {
+          let deep = {};
+          for (let depth = 0; depth < 65; depth += 1) deep = { child: deep };
+          this.options.semanticTools.handler({callId:"too-deep", tool:"run_paperclip_script", arguments:deep, signal:new AbortController().signal})
+            .then(() => appendFileSync(join(process.env.PAPERCLIP_TEST_OUTPUT_ROOT,"outcomes"), "too-deep:resolved\\n"),
+              error => appendFileSync(join(process.env.PAPERCLIP_TEST_OUTPUT_ROOT,"outcomes"), "too-deep:"+error.message+"\\n"));
+          this.options.semanticTools.handler({callId:"corrected", tool:"run_paperclip_script", arguments:{code:"return 1;"}, signal:new AbortController().signal})
+            .then(() => appendFileSync(join(process.env.PAPERCLIP_TEST_OUTPUT_ROOT,"outcomes"), "corrected:resolved\\n"),
+              error => appendFileSync(join(process.env.PAPERCLIP_TEST_OUTPUT_ROOT,"outcomes"), "corrected:"+error.message+"\\n"));
+          return {requestId, promptStarted:Promise.resolve(), result:this.result, events:(async function*(){})()};
+        }
+      }`);
+    writeFileSync(loader, `import { registerHooks } from "node:module"; import { pathToFileURL } from "node:url";
+      registerHooks({resolve(specifier,context,next){
+        if(context.parentURL?.includes("/acpx-runtime-sidecar.") && specifier.endsWith("/runtime-host.js"))
+          return {url:pathToFileURL(${JSON.stringify(fixture)}).href,shortCircuit:true};
+        return next(specifier,context);
+      }});`);
+    const sidecar = new SidecarProcess({loader, environment:{PAPERCLIP_TEST_OUTPUT_ROOT:root}});
+    children.add(sidecar);
+    const send = async (id:number, command:string, params:Record<string,unknown>) => {
+      sidecar.write({protocolVersion:ACPX_SIDECAR_PROTOCOL_VERSION,id,command,params});
+      expect(await sidecar.next(frame=>frame.id === id)).toMatchObject({ok:true});
+    };
+    try {
+      sidecar.write(initializeRequest(1,"codex"));
+      expect(await sidecar.next(frame=>frame.id === 1)).toMatchObject({ok:true});
+      await send(2,"session.open",{agent:"codex",model:"gpt-5.6-sol",runtimeDirectory:root,workingDirectory:root,
+        normalizedSessionId:"deep-arguments-session",permissionMode:"deny-all",systemInstructions:"Test deep arguments.",tools:[]});
+      await send(3,"run.attach",{runId:"deep-arguments-run",catalogRevision:1,tools:[]});
+      await send(4,"turn.start",{turnId:"deep-arguments-turn",message:"Run script."});
+      await vi.waitFor(() => expect(readFileSync(join(root,"outcomes"),"utf8"))
+        .toContain("too-deep:ACPX tool arguments exceed the 64-level canonical JSON depth limit"));
+      const called = await sidecar.next(frame=>frame.eventType === "runtime.tool_called");
+      expect(called.payload).toEqual({callId:"corrected",operationId:"run_paperclip_script",input:{code:"return 1;"}});
+      expect(sidecar.pending(frame=>frame.eventType === "runtime.tool_called")).toBe(0);
+      await send(5,"tool.resolve",{turnId:"deep-arguments-turn",callId:"corrected",result:{ok:true}});
+      await vi.waitFor(() => expect(readFileSync(join(root,"outcomes"),"utf8")).toContain("corrected:resolved"));
+    } finally { await sidecar.close(); rmSync(root,{recursive:true,force:true}); }
+  }, 15000);
+
   it("finishes cleanup when the controller closed the output pipe before shutdown", async () => {
     const root = mkdtempSync(join(tmpdir(), "acpx-shutdown-"));
     const loader = join(root, "loader.mjs"), fixture = join(root, "host.mjs");

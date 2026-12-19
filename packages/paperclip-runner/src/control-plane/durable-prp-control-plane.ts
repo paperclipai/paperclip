@@ -1177,6 +1177,7 @@ function credentialMaterial(token: string): {
 }
 
 const MAX_CANONICAL_JSON_DEPTH = 64;
+const MAX_ENVELOPE_CANONICAL_JSON_DEPTH = MAX_CANONICAL_JSON_DEPTH + 16;
 // Rust admits semantic tool inputs up to 480 KiB (at most 245,760 JSON nodes);
 // 250,000 covers every valid wire-bounded input while keeping over-limit proofs under maxFrameBytes.
 const MAX_RUNNER_INPUT_JSON_NODES = 250_000;
@@ -1187,10 +1188,11 @@ function canonicalJson(
   ancestors = new WeakSet<object>(),
   state = { nodes: 0, maxNodes: MAX_RUNNER_INPUT_JSON_NODES },
   depth = 0,
+  maxDepth = MAX_CANONICAL_JSON_DEPTH,
 ): string {
   state.nodes += 1;
   if (
-    depth > MAX_CANONICAL_JSON_DEPTH ||
+    depth > maxDepth ||
     state.nodes > state.maxNodes
   ) {
     throw new Error("durable_prp_canonical_json_too_large");
@@ -1226,7 +1228,7 @@ function canonicalJson(
         if (!Object.hasOwn(value, index)) {
           throw new Error("durable_prp_canonical_json_invalid");
         }
-        entries.push(canonicalJson(value[index], ancestors, state, depth + 1));
+        entries.push(canonicalJson(value[index], ancestors, state, depth + 1, maxDepth));
       }
       return `[${entries.join(",")}]`;
     }
@@ -1235,7 +1237,7 @@ function canonicalJson(
       .sort()
       .map(
         (key) =>
-          `${JSON.stringify(key)}:${canonicalJson(object[key], ancestors, state, depth + 1)}`,
+          `${JSON.stringify(key)}:${canonicalJson(object[key], ancestors, state, depth + 1, maxDepth)}`,
       )
       .join(",")}}`;
   } finally {
@@ -1257,6 +1259,16 @@ function canonicalDigest(value: unknown): string {
 
 function controllerJson(value: unknown): string {
   return canonicalJson(value, new WeakSet<object>(), { nodes: 0, maxNodes: MAX_CONTROLLER_JSON_NODES });
+}
+
+function envelopeJson(value: unknown): string {
+  return canonicalJson(
+    value,
+    new WeakSet<object>(),
+    { nodes: 0, maxNodes: MAX_CONTROLLER_JSON_NODES },
+    0,
+    MAX_ENVELOPE_CANONICAL_JSON_DEPTH,
+  );
 }
 
 function controllerDigest(value: unknown): string {
@@ -6024,7 +6036,7 @@ export class DurablePrpControlPlane {
       return;
     }
     if (existing !== undefined) {
-      if (controllerJson(existing.envelope) !== controllerJson(envelope)) {
+      if (envelopeJson(existing.envelope) !== envelopeJson(envelope)) {
         this.#failProtocolIntegrity(
           connection,
           new NativeSessionProtocolIntegrityError(

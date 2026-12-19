@@ -4981,6 +4981,43 @@ describe("DurablePrpControlPlane", () => {
     },
   );
 
+  it("accepts and replays valid semantic inputs nested up to canonical depth 64", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-prp-deep-replay-"));
+    const onProtocolIntegrityError = vi.fn();
+    const onSemanticToolInput = vi.fn(async () => ({ result: { ok: true } }));
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
+      onProtocolIntegrityError, onSemanticToolInput,
+    });
+    let nested: Record<string, unknown> = {};
+    for (let depth = 0; depth < 64; depth += 1) nested = { child: nested };
+    const digest = `sha256:${createHash("sha256")
+      .update(durableRecoveryInternals.controllerJson(nested)).digest("hex")}`;
+    try {
+      await core.start();
+      const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+      const event = semanticInputEvent(1, nested, digest);
+      sendSecure(client, event);
+      const frames = [await receiveSecure(client), await receiveSecure(client)];
+      expect(frames).toContainEqual(expect.objectContaining({
+        kind: "ack", payload: expect.objectContaining({ ackedSourceSeq: 1 }),
+      }));
+      expect(onSemanticToolInput).toHaveBeenCalledTimes(1);
+      expect(onProtocolIntegrityError).not.toHaveBeenCalled();
+
+      client.socket.destroy();
+      const replay = (await authenticate(core, client.leaseToken!))!;
+      sendSecure(replay, event);
+      const replayAck = await receiveSecure(replay);
+      expect(replayAck).toMatchObject({
+        kind: "ack", payload: expect.objectContaining({ ackedSourceSeq: 1 }),
+      });
+      expect(onSemanticToolInput).toHaveBeenCalledTimes(1);
+      expect(onProtocolIntegrityError).not.toHaveBeenCalled();
+      replay.socket.destroy();
+    } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
   it.each([
     "redacted_digest", "protected_field_tampering", "forged_digest",
     "over_node_limit", "over_depth_limit",
