@@ -1,5 +1,7 @@
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { activityLog, agents, companies, companyMemberships, createDb, principalPermissionGrants } from "@paperclipai/db";
@@ -9,6 +11,9 @@ import { agentService } from "../services/agents.js";
 import { authorizationService } from "../services/authorization.js";
 import { accessService } from "../services/access.js";
 import { agentJoinGrantsFromDefaults } from "../services/invite-grants.js";
+import { builtInAgentService } from "../services/built-in-agents.js";
+import { agentRoutes } from "../routes/agents.js";
+import { errorHandler } from "../middleware/error-handler.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describeDatabase = support.supported ? describe : describe.skip;
@@ -181,6 +186,7 @@ describeDatabase("new agent configuration defaults", () => {
     expect(grants.find((grant) => grant.principalId === rows[1]!.id)?.scope).toEqual({ agentIds: [rows[0]!.id] });
 
     await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, companyId));
+    await db.delete(companyMemberships).where(eq(companyMemberships.companyId, companyId));
     await db.delete(agents).where(eq(agents.companyId, companyId));
     await db.delete(activityLog).where(eq(activityLog.companyId, companyId));
     await db.delete(companies).where(eq(companies.id, companyId));
@@ -211,6 +217,7 @@ describeDatabase("new agent configuration defaults", () => {
       .map((grant) => grant.permissionKey).sort()).toEqual(expectedNewAgentGrantKeys);
 
     await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, companyId));
+    await db.delete(companyMemberships).where(eq(companyMemberships.companyId, companyId));
     await db.delete(agents).where(eq(agents.companyId, companyId));
     await db.delete(activityLog).where(eq(activityLog.companyId, companyId));
     await db.delete(companies).where(eq(companies.id, companyId));
@@ -237,6 +244,187 @@ describeDatabase("new agent configuration defaults", () => {
     const grants = await db.select().from(principalPermissionGrants)
       .where(eq(principalPermissionGrants.principalId, invited.id));
     expect(grants.map((grant) => grant.permissionKey).sort()).toEqual(expectedNewAgentGrantKeys);
+
+    await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, companyId));
+    await db.delete(companyMemberships).where(eq(companyMemberships.companyId, companyId));
+    await db.delete(agents).where(eq(agents.companyId, companyId));
+    await db.delete(activityLog).where(eq(activityLog.companyId, companyId));
+    await db.delete(companies).where(eq(companies.id, companyId));
+  });
+
+  it("excludes skills:create and task-assignment defaults on direct and approved hires when disabled", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Filtered hire defaults",
+      issuePrefix: `FH${companyId.slice(0, 6).toUpperCase()}`,
+    });
+    const restrictedPermissions = {
+      canCreateAgents: false,
+      canCreateSkills: false,
+      canAssignTasks: false,
+    };
+    const expectedFilteredGrantKeys = expectedNewAgentGrantKeys.filter(
+      (key) => key !== "skills:create" && key !== "tasks:assign" && key !== "tasks:assign_scope",
+    );
+
+    const direct = await createAgentLifecycle(db).requestHire(companyId, {
+      name: "Direct restricted",
+      role: "engineer",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: restrictedPermissions,
+    });
+    const directGrants = await db.select().from(principalPermissionGrants)
+      .where(eq(principalPermissionGrants.principalId, direct.id));
+    expect(directGrants.map((grant) => grant.permissionKey).sort()).toEqual(expectedFilteredGrantKeys);
+
+    const pending = await createAgentLifecycle(db).requestHire(companyId, {
+      name: "Pending restricted",
+      status: "pending_approval",
+      role: "engineer",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: restrictedPermissions,
+    });
+    const approved = await createAgentLifecycle(db).approveHire(pending.id);
+    expect(approved?.activated).toBe(true);
+    const approvedGrants = await db.select().from(principalPermissionGrants)
+      .where(eq(principalPermissionGrants.principalId, pending.id));
+    expect(approvedGrants.map((grant) => grant.permissionKey).sort()).toEqual(expectedFilteredGrantKeys);
+
+    await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, companyId));
+    await db.delete(companyMemberships).where(eq(companyMemberships.companyId, companyId));
+    await db.delete(agents).where(eq(agents.companyId, companyId));
+    await db.delete(activityLog).where(eq(activityLog.companyId, companyId));
+    await db.delete(companies).where(eq(companies.id, companyId));
+  });
+
+  it("excludes skills:create during root CEO default grant reconciliation when canCreateSkills=false", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Root CEO skill filter",
+      issuePrefix: `RC${companyId.slice(0, 6).toUpperCase()}`,
+    });
+    const [rootCeo] = await db.insert(agents).values({
+      companyId,
+      name: "Root CEO",
+      role: "ceo",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: { canCreateAgents: true, canCreateSkills: false },
+    }).returning();
+
+    await builtInAgentService(db).ensureCompanyDefaultAgentGrants(companyId);
+
+    const ceoGrants = await db.select().from(principalPermissionGrants)
+      .where(eq(principalPermissionGrants.principalId, rootCeo!.id));
+    const keys = ceoGrants.map((grant) => grant.permissionKey);
+    expect(keys).not.toContain("skills:create");
+    expect(keys).toContain("agents:configure");
+
+    await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, companyId));
+    await db.delete(companyMemberships).where(eq(companyMemberships.companyId, companyId));
+    await db.delete(agents).where(eq(agents.companyId, companyId));
+    await db.delete(activityLog).where(eq(activityLog.companyId, companyId));
+    await db.delete(companies).where(eq(companies.id, companyId));
+  });
+
+  it("revokes tasks:assign, tasks:assign_scope, and skills:create through PATCH /permissions and enforces denial on subtree assignment and workspace writes", async () => {
+    const companyId = randomUUID();
+    const projectId = randomUUID();
+    const userId = "board-user";
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Route permission revocation",
+      issuePrefix: `PR${companyId.slice(0, 6).toUpperCase()}`,
+    });
+
+    const lead = await createAgentLifecycle(db).requestHire(companyId, {
+      name: "Lead engineer",
+      role: "engineer",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
+    });
+    const report = await createAgentLifecycle(db).requestHire(companyId, {
+      name: "Direct report",
+      role: "engineer",
+      reportsTo: lead.id,
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
+    });
+    await accessService(db).ensureMembership(companyId, "agent", lead.id, "member", "active");
+
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        userId,
+        source: "local_implicit",
+        isInstanceAdmin: true,
+        companyIds: [companyId],
+      };
+      next();
+    });
+    app.use("/api", agentRoutes(db));
+    app.use(errorHandler);
+
+    const disableRes = await request(app)
+      .patch(`/api/agents/${lead.id}/permissions`)
+      .send({ canCreateAgents: false, canCreateSkills: false, canAssignTasks: false });
+    expect(disableRes.status, JSON.stringify(disableRes.body)).toBe(200);
+    expect(disableRes.body.access.canAssignTasks).toBe(false);
+    expect(disableRes.body.access.taskAssignSource).toBe("none");
+
+    const revokedKeys = (await db.select().from(principalPermissionGrants)
+      .where(eq(principalPermissionGrants.principalId, lead.id)))
+      .map((grant) => grant.permissionKey);
+    expect(revokedKeys).not.toContain("tasks:assign");
+    expect(revokedKeys).not.toContain("tasks:assign_scope");
+    expect(revokedKeys).not.toContain("skills:create");
+
+    const leadActor = { type: "agent" as const, agentId: lead.id, companyId, source: "agent_key" as const };
+    const selfAssign = await authorizationService(db).decide({
+      actor: leadActor,
+      action: "tasks:assign",
+      resource: { type: "company", companyId },
+      scope: { assigneeAgentId: lead.id },
+    });
+    expect(selfAssign).toMatchObject({ allowed: false, reason: "deny_missing_grant" });
+
+    const subordinateAssign = await authorizationService(db).decide({
+      actor: leadActor,
+      action: "tasks:assign",
+      resource: { type: "company", companyId },
+      scope: { assigneeAgentId: report.id },
+    });
+    expect(subordinateAssign).toMatchObject({ allowed: false, reason: "deny_missing_grant" });
+
+    const workspaceWrite = await authorizationService(db).decide({
+      actor: leadActor,
+      action: "project:write_workspace",
+      resource: { type: "issue", companyId, projectId, assigneeAgentId: lead.id },
+      scope: { projectId, assigneeAgentId: lead.id },
+    });
+    expect(workspaceWrite).toMatchObject({ allowed: false, reason: "deny_missing_grant" });
+
+    const reenableSkillsRes = await request(app)
+      .patch(`/api/agents/${lead.id}/permissions`)
+      .send({ canCreateAgents: false, canCreateSkills: true, canAssignTasks: false });
+    expect(reenableSkillsRes.status, JSON.stringify(reenableSkillsRes.body)).toBe(200);
+    const restoredKeys = (await db.select().from(principalPermissionGrants)
+      .where(eq(principalPermissionGrants.principalId, lead.id)))
+      .map((grant) => grant.permissionKey);
+    expect(restoredKeys).toContain("skills:create");
+    expect(restoredKeys).not.toContain("tasks:assign");
+    expect(restoredKeys).not.toContain("tasks:assign_scope");
 
     await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, companyId));
     await db.delete(companyMemberships).where(eq(companyMemberships.companyId, companyId));
