@@ -937,25 +937,44 @@ export async function startSandboxCallbackBridgeWorker(input: {
       await input.client.makeDir(directory);
     }
   }
+  // Write the host lease before the caller starts the gateway, then renew it
+  // on its own timer, apart from the poll loop, so a slow request never lets
+  // it lapse. A failed renewal is retried on the next tick; only a host that
+  // stops renewing for the whole lease timeout ends the gateway.
+  //
+  // `leaseRenewal` is the touch itself, not its timeout: the timeout only
+  // logs a slow renewal, and the touch keeps running on the host after it. The
+  // next tick starts no second touch until this one settles, and stop() waits
+  // for it, so no renewal lands after the caller has stopped the worker.
   let stopLeaseRenewal = () => {};
+  let leaseRenewal: Promise<void> | null = null;
   const touchFile = input.client.touchFile?.bind(input.client);
   if (touchFile) {
     const leaseRenewIntervalMs = normalizeTimeoutMs(input.leaseRenewIntervalMs, DEFAULT_BRIDGE_LEASE_RENEW_INTERVAL_MS);
     await touchFile(directories.leaseFile);
-    let renewing = false;
-    const leaseTimer = setInterval(() => {
-      if (renewing) return;
-      renewing = true;
-      void withTimeout(touchFile(directories.leaseFile), iterationTimeoutMs, "Sandbox callback bridge renew host lease")
-        .catch((error) => {
-          console.warn(
-            `[paperclip] sandbox callback bridge failed to renew the host lease: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        })
-        .finally(() => {
-          renewing = false;
-        });
-    }, leaseRenewIntervalMs);
+    const renewLease = () => {
+      if (leaseRenewal) return;
+      // A renewal is run-time work: its exec span parents to the live run
+      // span, not to the startup step the worker was created in.
+      const touch = runWithRuntimeParent(input.getRuntimeParentContext?.(), () =>
+        touchFile(directories.leaseFile),
+      );
+      const renewal = touch.then(
+        () => undefined,
+        () => undefined,
+      );
+      leaseRenewal = renewal;
+      void renewal.then(() => {
+        if (leaseRenewal === renewal) leaseRenewal = null;
+      });
+      void withTimeout(touch, iterationTimeoutMs, "Sandbox callback bridge renew host lease").catch((error) => {
+        console.warn(
+          `[paperclip] sandbox callback bridge failed to renew the host lease: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+    };
+    // Create the timer outside the startup step, so its ticks do not inherit it.
+    const leaseTimer = runWithoutActiveStep(() => setInterval(renewLease, leaseRenewIntervalMs));
     leaseTimer.unref();
     stopLeaseRenewal = () => clearInterval(leaseTimer);
   }
@@ -1719,6 +1738,18 @@ export async function startSandboxCallbackBridgeWorker(input: {
           settledPromise,
           new Promise<void>((resolve) => setTimeout(resolve, drainMs)),
         ]);
+      }
+      // Wait, within the same drain deadline, for a lease renewal still in
+      // flight, so it cannot refresh the lease after stop() returns.
+      if (leaseRenewal) {
+        let drainTimer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          leaseRenewal,
+          new Promise<void>((resolve) => {
+            drainTimer = setTimeout(resolve, Math.max(0, stopDeadline - Date.now()));
+          }),
+        ]);
+        clearTimeout(drainTimer);
       }
       await failPendingRequests("Bridge worker stopped before request could be handled.");
     },

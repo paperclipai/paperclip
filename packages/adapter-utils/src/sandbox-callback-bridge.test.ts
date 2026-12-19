@@ -3388,6 +3388,135 @@ describe("sandbox callback bridge", () => {
     }));
   });
 
+  /** An in-memory queue client with no requests; the test supplies touchFile. */
+  function leaseOnlyClient(touchFile: (filePath: string) => Promise<void>): SandboxCallbackBridgeQueueClient {
+    return {
+      makeDir: async () => {},
+      makeDirs: async () => {},
+      listJsonFiles: async () => [],
+      readTextFile: async () => "",
+      writeTextFile: async () => {},
+      rename: async () => {},
+      remove: async () => {},
+      touchFile,
+    };
+  }
+
+  it("never starts a second lease renewal while a slow one outlives the iteration timeout", async () => {
+    // A renewal that hangs past `iterationTimeoutMs` times out for logging,
+    // but its touch is still running on the host. The next tick must not start
+    // another touch on top of it.
+    let touches = 0;
+    let active = 0;
+    let maxActive = 0;
+    let releaseSlow: () => void = () => {};
+    const worker = await startSandboxCallbackBridgeWorker({
+      client: leaseOnlyClient(async () => {
+        touches += 1;
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        try {
+          // The first renewal (the second touch) hangs until the test releases it.
+          if (touches === 2) {
+            await new Promise<void>((resolve) => {
+              releaseSlow = resolve;
+            });
+          }
+        } finally {
+          active -= 1;
+        }
+      }),
+      queueDir: "/queue",
+      leaseRenewIntervalMs: 20,
+      iterationTimeoutMs: 100,
+      handleRequest: async () => ({ status: 200, body: "{}" }),
+    });
+    cleanupFns.push(() => worker.stop());
+
+    // Run well past the iteration timeout while the slow renewal hangs.
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(touches).toBe(2);
+    expect(maxActive).toBe(1);
+
+    // Once the slow touch settles, renewals resume.
+    releaseSlow();
+    await vi.waitFor(() => expect(touches).toBeGreaterThan(2));
+    expect(maxActive).toBe(1);
+  }, 15_000);
+
+  it("waits in stop() for a lease renewal that is still in flight", async () => {
+    // A renewal that lands after stop() returns would refresh a lease the
+    // caller has already given up. stop() must wait for it to settle.
+    let touches = 0;
+    let renewalStarted: () => void = () => {};
+    const started = new Promise<void>((resolve) => {
+      renewalStarted = resolve;
+    });
+    let releaseRenewal: () => void = () => {};
+    let renewalSettled = false;
+    const worker = await startSandboxCallbackBridgeWorker({
+      client: leaseOnlyClient(async () => {
+        touches += 1;
+        if (touches === 1) return;
+        renewalStarted();
+        await new Promise<void>((resolve) => {
+          releaseRenewal = resolve;
+        });
+        renewalSettled = true;
+      }),
+      queueDir: "/queue",
+      leaseRenewIntervalMs: 20,
+      handleRequest: async () => ({ status: 200, body: "{}" }),
+    });
+
+    await started;
+    let stopReturned = false;
+    const stopPromise = worker.stop({ drainTimeoutMs: 5_000 }).then(() => {
+      stopReturned = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(stopReturned).toBe(false);
+
+    releaseRenewal();
+    await stopPromise;
+    expect(renewalSettled).toBe(true);
+    expect(touches).toBe(2);
+  }, 15_000);
+
+  it("renews the lease under the run parent context, not the startup step", async () => {
+    // The worker starts inside the measured `bridge.paperclip` step. The first
+    // touch is startup work. Each renewal is run-time work, so its exec span
+    // must parent to the live run span, not to the ended startup step.
+    const runParentToken = { marker: "run-parent-token" };
+    const steps: Array<ReturnType<typeof getActiveStepContext>> = [];
+    const worker = await measureStartupStep(
+      {},
+      () => 0,
+      "bridge.paperclip",
+      () =>
+        startSandboxCallbackBridgeWorker({
+          client: leaseOnlyClient(async () => {
+            steps.push(getActiveStepContext());
+          }),
+          queueDir: "/queue",
+          leaseRenewIntervalMs: 20,
+          handleRequest: async () => ({ status: 200, body: "{}" }),
+          getRuntimeParentContext: () => runParentToken,
+        }),
+      { criticalPath: false },
+    );
+    cleanupFns.push(() => worker.stop());
+
+    await vi.waitFor(() => expect(steps.length).toBeGreaterThanOrEqual(3));
+    await worker.stop();
+
+    expect(steps[0]).not.toBeNull();
+    for (const step of steps.slice(1)) {
+      expect((step as { parentContext?: unknown } | null)?.parentContext).toBe(runParentToken);
+      expect((step as { criticalPath?: boolean } | null)?.criticalPath).toBe(false);
+    }
+  }, 15_000);
+
   it("exits nonzero for the retired duplex_v1 mode instead of starting the queue gateway", async () => {
     // The closed mode allowlist rejects `duplex_v1` before the queue-directory
     // check, so a stale `duplex_v1` launch environment fails startup instead
