@@ -17,14 +17,6 @@ interface ExternalObjectStatusSummaryProps {
   className?: string;
 }
 
-/**
- * Category and count when no listed object matches highestSeverity. A
- * liveness failure can raise the tone above every object's status category;
- * keep that warning visible instead of showing a successful category for a
- * refresh that failed, and count the objects in that liveness state. A
- * matched object's statusCategory is also a liveness name sometimes, so only
- * the liveness checks below return a liveness count.
- */
 function fallbackCategory(summary: ExternalObjectSummary): { category: string; count: number } {
   if (summary.highestSeverity === "danger") {
     if (summary.unreachableCount > 0) return { category: "unreachable", count: summary.unreachableCount };
@@ -33,9 +25,6 @@ function fallbackCategory(summary: ExternalObjectSummary): { category: string; c
   if (summary.highestSeverity === "warning" && (summary.byLiveness.rate_limited ?? 0) > 0) {
     return { category: "rate_limited", count: summary.byLiveness.rate_limited ?? 0 };
   }
-  // When no listed object carries the summary tone (the object list is
-  // truncated, or a stale count raised the tone), fall back to the most
-  // common known category rather than the "unknown" placeholder.
   let category = "unknown";
   let count = 0;
   for (const [key, value] of Object.entries(summary.byStatusCategory) as Array<[string, number]>) {
