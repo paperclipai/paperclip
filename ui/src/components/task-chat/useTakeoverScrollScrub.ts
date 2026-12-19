@@ -275,9 +275,6 @@ export function useTakeoverScrollScrub({
     const card = takeoverRef.current;
     const body = bodyRef.current;
     if (!card || !body || !active || manualCollapsed) return;
-    if (uiRefresh && scrubbedCompact && progressRef.current === 1) {
-      foldedHeightRef.current = card.getBoundingClientRect().height;
-    }
     if (!start || reducedMotion) return;
 
     const style = getComputedStyle(card);
@@ -285,6 +282,7 @@ export function useTakeoverScrollScrub({
     if (!(duration > 0)) return;
     const easing = style.getPropertyValue("--motion-ease-question-fold").trim();
     const endHeight = card.getBoundingClientRect().height;
+    if (scrubbedCompact) foldedHeightRef.current = endHeight;
     const fold = card.animate(
       [
         { height: `${start.height}px`, padding: start.padding, overflow: "hidden" },
@@ -434,8 +432,10 @@ export function useTakeoverScrollScrub({
         upwardTravel = 0;
         if (foldTimer !== undefined) cancelFold();
         if (!scrubbedCompactRef.current) return;
-        const dockTop = dock.getBoundingClientRect().top
-          + takeoverEl.getBoundingClientRect().height - foldedHeightRef.current;
+        const remainingFold = foldAnimationRef.current?.playState === "running"
+          ? takeoverEl.getBoundingClientRect().height - foldedHeightRef.current
+          : 0;
+        const dockTop = dock.getBoundingClientRect().top + remainingFold;
         if (dist < 1 || lastRowEnters(scroller, dockTop)) {
           flushSync(() => applyProgress(0, true));
         }

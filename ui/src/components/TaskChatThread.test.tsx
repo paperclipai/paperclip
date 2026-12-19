@@ -36,6 +36,7 @@ import type { HeartbeatRun } from "@paperclipai/shared";
 import { waitForStoppedRuns } from "@/lib/wait-for-stopped-runs";
 import { ApiError } from "@/api/api-error";
 import * as runAnswerVisibility from "@/lib/run-answer-visibility";
+import * as refresh from "@/lib/ui-refresh";
 
 const transcriptState = vi.hoisted(() => ({
   transcriptByRun: new Map(),
@@ -4581,6 +4582,26 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
   const props = { conversationMode, issueId: "issue-1", currentUserId: "user-board", onAdd: async () => {}, onSubmitInteractionAnswers: vi.fn() };
   const takeover = () => container.querySelector('[data-testid="task-chat-composer-takeover"]');
   const pendingIndicator = () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-pending-input-indicator"]');
+  it("keeps the paused agent action in the dock with an open question", () => {
+    vi.spyOn(refresh, "uiRefresh", "get").mockReturnValue(true);
+    const agent = { id: "agent", name: "Assistant", status: "paused", pauseReason: "manual" } as Agent;
+    const onResume = vi.fn();
+    render(<TaskChatThread
+      {...props}
+      comments={[]}
+      interactions={[newer]}
+      agentMap={new Map([[agent.id, agent]])}
+      currentAssigneeValue={`agent:${agent.id}`}
+      onResumeAssignee={onResume}
+    />);
+    const dock = takeover()?.closest('[data-testid="task-chat-composer-dock"]');
+    expect(dock).toBeTruthy();
+    const resume = dock!.querySelector<HTMLButtonElement>('[data-testid="issue-assignee-paused-resume"]');
+    expect(resume).not.toBeNull();
+    act(() => resume!.click());
+    expect(onResume).toHaveBeenCalledOnce();
+  });
+
   it.each([false, true])("removes an old plan approval as soon as the newer document arrives (coordinator=%s)", coordinator => {
     const review = planReviewInteraction();
     planState.data = planDocument();

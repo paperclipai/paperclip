@@ -3601,7 +3601,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     />
   ) : null;
 
-  const noticeInHistory = uiRefresh && showComposer && !composerPause && !!composerTakeover;
+  const noticeInDock = uiRefresh && showComposer && !composerPause && !!composerTakeover;
   const assigneeNotice = assignedAgentForNotice?.status === "paused" && !isTerminalIssueStatus(issueStatus) ? (
     <div className={cn("mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2", ANALYTICS_MASK_CLASS)}>
       <IssueAssigneePausedNotice
@@ -3612,9 +3612,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       />
     </div>
   ) : null;
-  const historyHeader = noticeInHistory && assigneeNotice
-    ? <>{threadHeaderWithBlockers}{assigneeNotice}</>
-    : threadHeaderWithBlockers;
 
   return (
     <TaskChatRequestHistoryContext.Provider value={requestHistory}>
@@ -3674,7 +3671,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       <div
                         className={cn("min-h-0 flex-1 overflow-y-auto", ANALYTICS_MASK_CLASS)}
                       >
-                        {historyHeader || pendingQuestions.isError || decisionReceipts.isError || decisionReceipts.hasNextPage || taskHandoffs.isError || taskHandoffs.hasNextPage ? (
+                        {threadHeaderWithBlockers || pendingQuestions.isError || decisionReceipts.isError || decisionReceipts.hasNextPage || taskHandoffs.isError || taskHandoffs.hasNextPage ? (
                           <div
                             className={cn(
                               "mx-auto flex w-full max-w-(--tc-shell-max-w) flex-col gap-6 px-4",
@@ -3683,7 +3680,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             )}
                             data-testid="task-chat-thread-header"
                           >
-                            {historyHeader}
+                            {threadHeaderWithBlockers}
                             <CoordinatorChatQuestionStatus query={pendingQuestions} /><CoordinatorChatReceiptStatus query={decisionReceipts} scroll={!!scrollingHistory} />
                             <CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} />
                           </div>
@@ -3712,7 +3709,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         transcriptKind={conversationMode ? "agent" : "task"}
                         entryFocusBlocked={Boolean(composerTakeover || composerPause || props.onboardingWelcomeAnimation)}
                         attachments={attachments}
-                        header={<>{historyHeader}{!issueBrief ? historyControl : null}<CoordinatorChatQuestionStatus query={pendingQuestions} /><CoordinatorChatReceiptStatus query={decisionReceipts} scroll={!!scrollingHistory} /><CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} /></>}
+                        header={<>{threadHeaderWithBlockers}{!issueBrief ? historyControl : null}<CoordinatorChatQuestionStatus query={pendingQuestions} /><CoordinatorChatReceiptStatus query={decisionReceipts} scroll={!!scrollingHistory} /><CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} /></>}
                         renderInteraction={renderInteraction}
                         renderBrief={renderBrief}
                         replayMask
@@ -3854,7 +3851,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 ) : null}
               </div>
             </div>
-            {!noticeInHistory && assigneeNotice}
+            {!noticeInDock && assigneeNotice}
             {showComposer ? (
               <TaskChatComposerDock mobile={isMobile} streamlined={streamlinedUiEnabled} concealed={!historyRevealed}>
                 {prepareInitialContent ? (
@@ -3874,6 +3871,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                       className="relative isolate flex flex-col"
                       data-testid="task-chat-composer-stack"
                     >
+                      {noticeInDock && assigneeNotice}
                       {!conversationMode ? queuedMessages : null}
                       <div className="relative z-10">
                         <TaskChatComposer

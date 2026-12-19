@@ -251,6 +251,18 @@ describe("useTakeoverScrollScrub", () => {
     expect(body.inert).toBe(false);
   });
 
+  it("waits for the row to clear the replacement header when switching folded cards", () => {
+    const { body, scroll, anchor } = mountTimedCard();
+    scroll(700);
+    act(() => vi.advanceTimersByTime(60));
+    expect(body.inert).toBe(true);
+    act(() => root!.render(<ScrubHarness takeoverKey="replacement" />));
+    scroll(anchor + 1);
+    expect(body.inert).toBe(true);
+    scroll(anchor);
+    expect(body.inert).toBe(false);
+  });
+
   it("uses the final queued chat message, even when it shares a tail with a long turn", () => {
     const { body, scroll, anchor, row } = mountTimedCard();
     const queue = document.createElement("div");
