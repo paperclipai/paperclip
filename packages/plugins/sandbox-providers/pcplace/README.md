@@ -43,14 +43,17 @@ What the plugin does:
 - Release: pause (`reuseLease: true`) or delete. Stop pauses. Release, stop and destroy return a receipt only after
   PC Place confirms the PC is paused or gone.
 - Cancel: a paused PC keeps its memory, so before release or stop pauses a cancelled run's PC
-  (`cancelActiveWork`), the plugin stops every process its commands started: the commands' sessions and their
-  descendants (including `setsid` and `sudo` children) get `SIGTERM`, then `SIGKILL` after 10 seconds, and the
-  plugin confirms they are gone. If it cannot confirm that (a process survives, or SSH fails or times out twice),
-  it throws and does not pause. A PC that was already paused is started first, so nothing frozen in it resumes.
-  Resume: `POST /v1/pcs/{name}/start`; a PC that no longer exists is reported as an expired lease.
+  (`cancelActiveWork`), the plugin stops every process its commands started. Each command runs in a transient
+  systemd user scope under `paperclip.slice` (`systemd-run --user --scope`; PC Place keeps linger on for user `pc`),
+  so the slice's cgroup holds daemons, double-forked and `sudo` children too. Cancel sends them `SIGTERM`, writes
+  `cgroup.kill` after 10 seconds, and confirms the cgroup is empty. If it cannot confirm that (a process survives,
+  the cgroup can't be read, the PC has no systemd user manager, or SSH fails or times out twice), it throws and does
+  not pause. A PC that was already paused is started first, so nothing frozen in it resumes.
+- Resume: `POST /v1/pcs/{name}/start`; a PC that no longer exists is reported as an expired lease.
 - Inspect: `GET /v1/pcs/{name}`: running is `active`, paused is `stopped`, and a missing PC is `destroyed`.
 - Probe: makes a real PC and deletes it, which is billed for the minutes it runs. If the delete fails after 3
-  tries, the probe fails and names the PC.
+  tries, the probe fails and names the PC. A PC that fails to start is deleted with the same 3 tries; if that
+  fails too, the error (`PcPlaceCleanupError`, with `pcName`) names the PC and says it may still be billed.
 
 Each PC runs on your PC Place account and is billed by the minute while it runs; pausing stops the compute charge.
 

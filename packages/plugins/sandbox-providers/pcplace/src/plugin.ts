@@ -70,6 +70,11 @@ const CANCEL_KILL_WAIT_S = 5;
 const CANCEL_SSH_ATTEMPTS = 2;
 const CANCEL_RETRY_DELAY_MS = 1_000;
 const CANCEL_STATE_TIMEOUT_MS = 120_000;
+// The systemd user slice that holds the scopes of this plugin's commands on a PC. One PC is one lease.
+export const LEASE_SLICE = "paperclip.slice";
+// Exit code of the stop script when the PC has no reachable systemd user manager, so it cannot confirm that
+// processes which left their session (daemons) are gone.
+const CANCEL_NO_CONTAINMENT_EXIT_CODE = 5;
 const DELETE_RETRY_DELAY_MS = 1_000;
 // GNU timeout exits 124 when the deadline stops the command, and 137 when the -k grace period kills it.
 const REMOTE_TIMEOUT_EXIT_CODE = 124;
@@ -134,6 +139,21 @@ export function normalizeNamePrefix(value: string | null): string {
     .replace(/-+$/, "");
   if (normalized.length === 0) normalized = "paperclip";
   return normalized;
+}
+
+// A PC that failed to start and could not be deleted either. It may still be billed; pcName lets the caller's
+// cleanup, or a later sweep, delete it.
+export class PcPlaceCleanupError extends Error {
+  readonly pcName: string;
+
+  constructor(pcName: string, cause: string, cleanupError: string) {
+    super(
+      `${cause} Also, PC ${pcName} could not be deleted and may still be billed: ${cleanupError}. ` +
+        `Delete it at https://pc.place or with DELETE /v1/pcs/${pcName}.`,
+    );
+    this.name = "PcPlaceCleanupError";
+    this.pcName = pcName;
+  }
 }
 
 export function parseDriverConfig(raw: Record<string, unknown>): PcPlaceDriverConfig {
@@ -280,7 +300,8 @@ export async function createPc(config: PcPlaceDriverConfig, publicKey: string): 
   try {
     return await waitForRunning(config, name);
   } catch (error) {
-    await deletePc(config, name).catch(() => undefined);
+    const cleanupError = await deletePcWithRetry(config, name);
+    if (cleanupError) throw new PcPlaceCleanupError(name, formatErrorMessage(error), cleanupError);
     throw error;
   }
 }
@@ -434,7 +455,7 @@ async function runSshCommand(
     if (!(timeoutMs > 0)) {
       // No deadline: "timeout -k 5 0" never fires, but it still marks the command as this plugin's, so a
       // cancelled run can find and stop it (stopActiveCommandsScript).
-      return await runProcess("ssh", buildSshArgs(config, pc, remoteTimeoutCommand(remoteCommand, 0), identity.sshIdentityFile), {
+      return await runProcess("ssh", buildSshArgs(config, pc, inLeaseScope(remoteTimeoutCommand(remoteCommand, 0)), identity.sshIdentityFile), {
         stdin: options.stdin,
       });
     }
@@ -443,7 +464,7 @@ async function runSshCommand(
     // for a connection that stops responding.
     const result = await runProcess(
       "ssh",
-      buildSshArgs(config, pc, remoteTimeoutCommand(remoteCommand, timeoutMs), identity.sshIdentityFile),
+      buildSshArgs(config, pc, inLeaseScope(remoteTimeoutCommand(remoteCommand, timeoutMs)), identity.sshIdentityFile),
       { stdin: options.stdin, timeoutMs: timeoutMs + REMOTE_TIMEOUT_BACKSTOP_MS },
     );
     if (result.exitCode === REMOTE_TIMEOUT_EXIT_CODE || result.exitCode === REMOTE_TIMEOUT_KILLED_EXIT_CODE) {
@@ -453,6 +474,19 @@ async function runSshCommand(
   } finally {
     await identity.cleanup();
   }
+}
+
+// Runs a command in its own transient systemd scope under LEASE_SLICE in the PC's user manager (PC Place turns
+// linger on for user pc). The scope's cgroup holds every process the command starts, including ones that
+// daemonize (setsid, double fork) or run under sudo, so a cancelled run can stop them all and confirm the
+// cgroup is empty. systemd-run --scope execs the command in place: stdin, stdout and the exit code are the
+// command's. Without a reachable user manager the command runs as is, and cancellation fails closed.
+export function inLeaseScope(command: string): string {
+  return (
+    "run() { if command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; " +
+    `then exec systemd-run --user --scope --quiet --collect --slice=${LEASE_SLICE} -- "$@"; fi; exec "$@"; }; ` +
+    `run ${command}`
+  );
 }
 
 // A duration of 0 turns GNU timeout's deadline off.
@@ -552,12 +586,7 @@ async function acquireNewPc(config: PcPlaceDriverConfig, requestedCwd: string | 
     return await buildLease(config, pc, requestedCwd, false);
   } catch (error) {
     const cleanupError = await deletePcWithRetry(config, pc.name);
-    if (cleanupError) {
-      throw new Error(
-        `${formatErrorMessage(error)} Also, PC ${pc.name} could not be deleted and is still billed: ${cleanupError}. ` +
-          "Delete it at https://pc.place or with DELETE /v1/pcs/" + pc.name + ".",
-      );
-    }
+    if (cleanupError) throw new PcPlaceCleanupError(pc.name, formatErrorMessage(error), cleanupError);
     throw error;
   }
 }
@@ -606,14 +635,21 @@ export async function destroyPcConfirmed(
 
 // Before a cancelled run pauses a PC, stop every process the plugin's commands started, and confirm they are
 // gone. PC Place keeps a paused PC's memory, so a process left running would be frozen and carry on when the PC
-// resumes. Each command runs under "timeout -k 5 <seconds>" (remoteTimeoutCommand, which sets up its own
-// process group). The script finds those, then the sessions of the commands and of everything they started
-// (a process can leave its group, and "sudo" starts a new session), and:
-//   1. sends SIGTERM to those sessions and waits up to CANCEL_GRACE_S for them to exit;
-//   2. sends SIGKILL to whatever is left (and anything started meanwhile), and waits up to CANCEL_KILL_WAIT_S;
-//   3. exits 3 if any process is still there, so the caller does not pause the PC.
-// It uses "sudo -n" when it can, so commands run with sudo stop too. It runs without the timeout wrapper, in
-// its own SSH session, so it neither matches its own pattern nor stops itself. Exit 4: it could not look.
+// resumes.
+//
+// Containment: each command runs in a transient scope under LEASE_SLICE (inLeaseScope), and the slice's cgroup
+// holds everything the commands started, daemons and sudo children included. The script lists the processes
+// in that cgroup tree and:
+//   1. sends them SIGTERM and waits up to CANCEL_GRACE_S for the cgroup tree to empty;
+//   2. writes cgroup.kill (SIGKILL to the whole tree, new forks included), and waits up to CANCEL_KILL_WAIT_S;
+//   3. exits 3 if any process is still in the tree, so the caller does not pause the PC.
+// It also sweeps commands outside the slice (run while the user manager was unreachable): it finds them by
+// their "timeout -k 5 <seconds>" wrapper (remoteTimeoutCommand) and stops their sessions and descendants the
+// same way. That sweep cannot see a process that left its session and was reparented, so when the PC has no
+// reachable user manager the script stops what it can and then exits 5: the caller fails closed.
+// It uses "sudo -n" when it can, so SIGTERM reaches root children too. It runs without the scope or the
+// timeout wrapper, in its own SSH session, so it neither matches its own pattern nor stops itself.
+// Exit 4: it could not look.
 export function stopActiveCommandsScript(): string {
   const pattern = shellQuote(`^timeout -k ${REMOTE_TIMEOUT_KILL_AFTER_S} [0-9]+ `);
   // Lists the sessions of the given pids, of processes in the given sessions, and of all their descendants,
@@ -624,24 +660,48 @@ export function stopActiveCommandsScript(): string {
     "END{do{c=0;for(i=1;i<=NR;i++)if(!(p[i] in k)&&(q[i] in k)){k[p[i]]=1;c=1}}while(c);",
     "o=\"\";for(i=1;i<=NR;i++)if((p[i] in k)&&d[i]>1&&d[i]!=me&&!(d[i] in u)){u[d[i]]=1;o=o (o==\"\"?\"\":\",\") d[i]}print o}",
   ].join("");
+  const graceTicks = CANCEL_GRACE_S * 2;
+  const killTicks = CANCEL_KILL_WAIT_S * 2;
   return [
     `p=${pattern}`,
     `me=$(ps -o sid= -p $$ | tr -d ' ')`,
     `S=""; U="-u ${SSH_USER}"`,
     `if sudo -n true >/dev/null 2>&1; then S="sudo -n"; U=""; fi`,
+    // 1. The lease's cgroup tree.
+    `contained=0`,
+    `if command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then`,
+    `  contained=1`,
+    `  cgp=$(systemctl --user show -p ControlGroup --value ${LEASE_SLICE}) || { echo "cannot read the ${LEASE_SLICE} cgroup" >&2; exit 4; }`,
+    `  cg=""; [ -n "$cgp" ] && cg="/sys/fs/cgroup$cgp"`,
+    `  procs() { [ -n "$cg" ] && [ -d "$cg" ] || return 0; find "$cg" -name cgroup.procs -exec cat {} + || echo unreadable; }`,
+    `  pids=$(procs)`,
+    `  case "$pids" in *unreadable*) echo "cannot list the processes in $cg" >&2; exit 4;; esac`,
+    `  if [ -n "$pids" ]; then`,
+    `    $S kill -TERM $pids 2>/dev/null`,
+    `    i=0; while [ -n "$pids" ] && [ "$i" -lt ${graceTicks} ]; do sleep 0.5; pids=$(procs); i=$((i+1)); done`,
+    `    if [ -n "$pids" ]; then`,
+    `      echo 1 > "$cg/cgroup.kill" 2>/dev/null || $S kill -KILL $pids 2>/dev/null`,
+    `      i=0; while [ -n "$pids" ] && [ "$i" -lt ${killTicks} ]; do sleep 0.5; pids=$(procs); i=$((i+1)); done`,
+    `    fi`,
+    `    case "$pids" in *unreadable*) echo "cannot list the processes in $cg" >&2; exit 4;; esac`,
+    `    [ -n "$pids" ] && { echo "processes still in $cg after SIGKILL: $(echo $pids)" >&2; exit 3; }`,
+    `  fi`,
+    `fi`,
+    // 2. Commands outside the slice, by their timeout wrapper.
     `anchors=$(pgrep -u ${SSH_USER} -f "$p"); rc=$?`,
     `[ "$rc" -gt 1 ] && { echo "pgrep failed ($rc)" >&2; exit 4; }`,
-    `[ -z "$anchors" ] && exit 0`,
     `anchors=$(echo $anchors)`,
     `sids=""`,
     `collect() { sids=$(ps -e -o pid=,ppid=,sid= | awk -v a="$anchors" -v s="$sids" -v me="$me" ${shellQuote(collect)}); }`,
     `alive() { [ -n "$sids" ] && ps -o stat= -s "$sids" 2>/dev/null | grep -qv '^Z'; }`,
+    `done_ok() { [ "$contained" = 1 ] && exit 0; echo "no systemd user manager on the PC, so processes that left their session cannot be found" >&2; exit ${CANCEL_NO_CONTAINMENT_EXIT_CODE}; }`,
+    `[ -z "$anchors" ] && done_ok`,
     `collect`,
-    `alive || exit 0`,
+    `alive || done_ok`,
     `$S pkill -TERM $U -s "$sids"`,
-    `i=0; while [ "$i" -lt ${CANCEL_GRACE_S * 2} ]; do sleep 0.5; collect; alive || exit 0; i=$((i+1)); done`,
-    `i=0; while [ "$i" -lt ${CANCEL_KILL_WAIT_S * 2} ]; do collect; alive || exit 0; $S pkill -KILL $U -s "$sids"; sleep 0.5; i=$((i+1)); done`,
-    `collect; alive || exit 0`,
+    `i=0; while [ "$i" -lt ${graceTicks} ]; do sleep 0.5; collect; alive || done_ok; i=$((i+1)); done`,
+    `i=0; while [ "$i" -lt ${killTicks} ]; do collect; alive || done_ok; $S pkill -KILL $U -s "$sids"; sleep 0.5; i=$((i+1)); done`,
+    `collect; alive || done_ok`,
     `echo "commands still running after SIGKILL: $(ps -o pid=,user=,args= -s "$sids" | head -5 | tr '\n' ';')" >&2`,
     `exit 3`,
   ].join("\n");
@@ -688,8 +748,9 @@ export async function stopActiveCommands(config: PcPlaceDriverConfig, name: stri
     failure = result.timedOut
       ? `Could not confirm that the commands on PC Place PC ${name} stopped: SSH timed out.`
       : formatSshFailure("stop active commands on", name, result);
-    // Exit 3 is a definite answer (a process survived SIGKILL); retry only when the script could not finish.
-    if (result.exitCode === 3) break;
+    // Exits 3 (a process survived SIGKILL) and 5 (no containment on the PC) are definite answers; retry only
+    // when the script could not finish.
+    if (result.exitCode === 3 || result.exitCode === CANCEL_NO_CONTAINMENT_EXIT_CODE) break;
     if (attempt < CANCEL_SSH_ATTEMPTS) await sleep(CANCEL_RETRY_DELAY_MS);
   }
   throw new Error(failure);
@@ -789,15 +850,19 @@ const plugin = definePlugin({
         },
       };
     } catch (error) {
+      const leftOver = error instanceof PcPlaceCleanupError ? error.pcName : null;
       return {
         ok: false,
-        summary: "PC Place environment probe failed.",
+        summary: leftOver
+          ? `PC Place environment probe failed, and probe PC ${leftOver} could not be deleted and may still be billed. Delete it at https://pc.place.`
+          : "PC Place environment probe failed.",
         metadata: {
           provider: "pcplace",
           size: config.size,
           timeoutMs: config.timeoutMs,
           reuseLease: config.reuseLease,
           error: formatErrorMessage(error),
+          ...(leftOver ? { cleanupPcName: leftOver } : {}),
         },
       };
     }

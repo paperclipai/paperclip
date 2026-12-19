@@ -66,7 +66,8 @@ describe.skipIf(!process.env.PCPLACE_LIVE_CREATE)("PC Place live create", () => 
 });
 
 // Live: a cancelled run must not leave any of its processes to carry on after the PC resumes (PC Place keeps a
-// paused PC's memory). The command ignores SIGTERM, starts a process in a new session and one under sudo.
+// paused PC's memory). One command double-forks a daemon and returns; another ignores SIGTERM and starts a process
+// in a new session and one under sudo.
 describe.skipIf(!process.env.PCPLACE_LIVE_CANCEL)("PC Place live cancel", () => {
   it("stop with cancelActiveWork stops every process the command started, then pauses", async () => {
     const d = plugin.definition;
@@ -82,6 +83,12 @@ describe.skipIf(!process.env.PCPLACE_LIVE_CANCEL)("PC Place live cancel", () => 
         "sudo -n sh -c 'trap \"\" TERM; while :; do sleep 1; done' &",
         "wait",
       ].join("\n");
+      // A daemon: double-forked into its own session, ignoring SIGTERM. Its command has returned (and its
+      // timeout wrapper exited) before the cancel, so only the lease's cgroup still knows about it.
+      const daemon = "(setsid sh -c 'trap \"\" TERM; while :; do date +%s >> /tmp/daemon-marker; sleep 1; done' " +
+        "</dev/null >/dev/null 2>&1 &); exit 0";
+      const started = await d.onEnvironmentExecute!({ driverKey: "pcplace", config: cfg, lease, command: "sh", args: ["-c", daemon], timeoutMs: 60000 } as never);
+      expect(started.exitCode).toBe(0);
       const running = d.onEnvironmentExecute!({ driverKey: "pcplace", config: cfg, lease, command: "sh", args: ["-c", script], timeoutMs: 600000 } as never);
       await new Promise((resolve) => setTimeout(resolve, 5000));
       const t0 = Date.now();
@@ -91,7 +98,7 @@ describe.skipIf(!process.env.PCPLACE_LIVE_CANCEL)("PC Place live cancel", () => 
       const ended = await running;
       console.log("the cancelled command returned", ended.exitCode, ended.signal);
       const again = await d.onEnvironmentResumeLease!({ driverKey: "pcplace", providerLeaseId: name, leaseMetadata: lease.metadata, config: cfg } as never);
-      const look = "a=$(wc -l < /tmp/cancel-marker); sleep 3; b=$(wc -l < /tmp/cancel-marker); echo grew=$((b-a)); " +
+      const look = "a=$(cat /tmp/cancel-marker /tmp/daemon-marker | wc -l); sleep 3; b=$(cat /tmp/cancel-marker /tmp/daemon-marker | wc -l); echo grew=$((b-a)); " +
         "pgrep -c -f '^(sudo -n )?sh -c trap' || true";
       const after = await d.onEnvironmentExecute!({ driverKey: "pcplace", config: cfg, lease: again, command: "sh", args: ["-c", look] } as never);
       console.log("after resume:", JSON.stringify(after.stdout));

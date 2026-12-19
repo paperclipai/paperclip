@@ -17,6 +17,8 @@ import plugin, {
   buildPcName,
   normalizeNamePrefix,
   parseDriverConfig,
+  PcPlaceCleanupError,
+  inLeaseScope,
   remoteTimeoutCommand,
   stopActiveCommandsScript,
 } from "./plugin.js";
@@ -81,6 +83,13 @@ function runningPc(name: string) {
     ssh_port: 22007,
     user: "pc",
   };
+}
+
+// The remote command inside the per-lease systemd scope wrapper (inLeaseScope).
+const SCOPE_PREFIX = inLeaseScope("");
+function unscoped(remote: string): string {
+  expect(remote.startsWith(SCOPE_PREFIX)).toBe(true);
+  return remote.slice(SCOPE_PREFIX.length);
 }
 
 const baseConfig = { apiKey: "pcp_test", sshPrivateKey: PRIVATE_KEY, size: "4gb" };
@@ -171,7 +180,7 @@ describe("PC Place sandbox provider plugin", () => {
     expect(spawnMock.mock.calls[1][0]).toBe("ssh");
     expect(sshArgs).toEqual(expect.arrayContaining(["-p", "22007", "pc@paperclip-abc123.on.pc.place", "BatchMode=yes"]));
     expect((spawnMock.mock.calls[2][1] as string[]).at(-1)).toContain("nodesource");
-    expect((spawnMock.mock.calls[3][1] as string[]).at(-1)).toMatch(
+    expect(unscoped((spawnMock.mock.calls[3][1] as string[]).at(-1) as string)).toMatch(
       /^timeout -k 5 \d+ mkdir -p '\/home\/pc\/paperclip-workspace'$/,
     );
 
@@ -199,6 +208,39 @@ describe("PC Place sandbox provider plugin", () => {
     expect(lease?.providerLeaseId).toBe("paperclip-ccc333");
     expect(fetchCalls().some((call) => call.method === "DELETE")).toBe(false);
   });
+
+  it("retries deleting a PC that failed to start, and names it when it cannot", async () => {
+    const failed = { name: "paperclip-ddd444", state: "failed", error: "boot failed" };
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(202, { name: "paperclip-ddd444", state: "creating" }))
+      .mockResolvedValueOnce(jsonResponse(200, failed))
+      .mockResolvedValueOnce(jsonResponse(500, { error: "busy" }))
+      .mockResolvedValueOnce(jsonResponse(500, { error: "busy" }))
+      .mockResolvedValueOnce(jsonResponse(500, { error: "still busy" }));
+    queueSpawn({ stdout: PUBLIC_KEY }); // ssh-keygen -y
+    const error = await plugin.definition
+      .onEnvironmentAcquireLease?.({ driverKey: "pcplace", config: baseConfig } as never)
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(PcPlaceCleanupError);
+    expect((error as PcPlaceCleanupError).pcName).toBe("paperclip-ddd444");
+    expect((error as Error).message).toContain("boot failed");
+    expect((error as Error).message).toContain("PC paperclip-ddd444 could not be deleted and may still be billed");
+    expect(fetchCalls().filter((call) => call.method === "DELETE")).toHaveLength(3);
+
+    fetchMock.mockReset();
+    spawnMock.mockReset();
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(202, { name: "paperclip-ddd444", state: "creating" }))
+      .mockResolvedValueOnce(jsonResponse(200, failed))
+      .mockResolvedValueOnce(jsonResponse(500, { error: "busy" }))
+      .mockResolvedValueOnce(jsonResponse(500, { error: "busy" }))
+      .mockResolvedValueOnce(jsonResponse(200, { deleted: true }));
+    queueSpawn({ stdout: PUBLIC_KEY });
+    await expect(
+      plugin.definition.onEnvironmentAcquireLease?.({ driverKey: "pcplace", config: baseConfig } as never),
+    ).rejects.toThrow(/^PC Place could not make PC paperclip-ddd444: boot failed$/);
+    expect(fetchCalls().filter((call) => call.method === "DELETE")).toHaveLength(3);
+  }, 15_000);
 
   it("picks a new name when one is taken", async () => {
     fetchMock
@@ -292,25 +334,52 @@ describe("PC Place sandbox provider plugin", () => {
     ]);
   });
 
-  it("stop script: signals the commands' whole sessions, waits, escalates to SIGKILL and fails if anything survives", () => {
+  it("runs each command in a systemd scope under the lease's slice, or as is without a user manager", () => {
+    const wrapped = inLeaseScope("timeout -k 5 3 sh -c 'true'");
+    expect(wrapped).toContain("systemctl --user show-environment");
+    expect(wrapped).toContain('exec systemd-run --user --scope --quiet --collect --slice=paperclip.slice -- "$@"');
+    expect(wrapped.endsWith("run timeout -k 5 3 sh -c 'true'")).toBe(true);
+    // The fallback still runs the command; only cancellation then fails closed.
+    expect(wrapped).toContain('fi; exec "$@"; }');
+  });
+
+  it("stop script: empties the lease's cgroup (TERM, wait, cgroup.kill, verify) and fails closed", () => {
     const script = stopActiveCommandsScript();
     const lines = script.split("\n");
     const at = (fragment: string) => lines.findIndex((line) => line.includes(fragment));
+    // Containment: the slice's cgroup tree holds daemons and sudo children too.
+    expect(at("systemctl --user show -p ControlGroup --value paperclip.slice")).toBeGreaterThan(0);
+    expect(script).toContain('find "$cg" -name cgroup.procs -exec cat {} +');
+    expect(at("$S kill -TERM $pids")).toBeLessThan(at('echo 1 > "$cg/cgroup.kill"'));
+    expect(lines[at("$S kill -TERM $pids") + 1]).toContain('-lt 20 ]'); // 10 s grace
+    expect(lines[at('echo 1 > "$cg/cgroup.kill"') + 1]).toContain('-lt 10 ]'); // 5 s after SIGKILL
+    expect(script).toContain('[ -n "$pids" ] && { echo "processes still in $cg after SIGKILL');
+    expect(script).toContain("exit 3;");
+    // It cannot look: exit 4, never success.
+    expect(script).toContain('cannot read the paperclip.slice cgroup" >&2; exit 4;');
+    expect(script).toContain('cannot list the processes in $cg" >&2; exit 4;');
+    // No user manager: it still stops what it can find, then fails closed (exit 5).
+    expect(script).toMatch(/done_ok\(\) \{ \[ "\$contained" = 1 \] && exit 0; .* exit 5; \}/);
+    // The fallback sweep: commands' sessions and descendants, SIGTERM then SIGKILL, never its own session.
     expect(lines[0]).toBe("p='^timeout -k 5 [0-9]+ '");
-    // Finds the commands by the timeout wrapper every command runs under, then their sessions and descendants.
-    expect(at('pgrep -u pc -f "$p"')).toBeGreaterThan(0);
-    expect(script).toContain("ps -e -o pid=,ppid=,sid=");
-    // SIGTERM first, a bounded wait, then SIGKILL, a bounded wait, then a non-zero exit.
-    expect(at("pkill -TERM")).toBeGreaterThan(lines.indexOf("alive || exit 0"));
     expect(at("pkill -TERM")).toBeLessThan(at("pkill -KILL"));
-    expect(lines[at("pkill -TERM") + 1]).toMatch(/^i=0; while \[ "\$i" -lt 20 \]; do sleep 0\.5; collect; alive \|\| exit 0;/);
-    expect(lines[at("pkill -KILL")]).toMatch(/while \[ "\$i" -lt 10 \]/);
-    expect(lines.at(-1)).toBe("exit 3");
-    // It never signals its own session, nor sessions 0 and 1.
     expect(script).toContain("d[i]>1&&d[i]!=me");
-    expect(script).toContain("me=$(ps -o sid= -p $$");
-    // When it cannot look at all, it fails instead of reporting success.
-    expect(script).toContain('[ "$rc" -gt 1 ] && { echo "pgrep failed ($rc)" >&2; exit 4; }');
+    expect(lines.at(-1)).toBe("exit 3");
+  });
+
+  it("fails closed when the PC has no systemd user manager to contain the commands", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, runningPc("paperclip-abc123")));
+    queueSpawn({ code: 5, stderr: "no systemd user manager on the PC" });
+    await expect(
+      plugin.definition.onEnvironmentStopLease?.({
+        driverKey: "pcplace",
+        providerLeaseId: "paperclip-abc123",
+        cancelActiveWork: true,
+        config: baseConfig,
+      } as never),
+    ).rejects.toThrow("no systemd user manager");
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    expect(fetchCalls().some((call) => call.url.endsWith("/pause"))).toBe(false);
   });
 
   it("stop script: runs in a POSIX shell", () => {
@@ -547,7 +616,7 @@ describe("PC Place sandbox provider plugin", () => {
       args: ["99"],
       timeoutMs: 2000,
     } as never);
-    expect((spawnMock.mock.calls[0][1] as string[]).at(-1)).toMatch(/^timeout -k 5 2 sh -c /);
+    expect(unscoped((spawnMock.mock.calls[0][1] as string[]).at(-1) as string)).toMatch(/^timeout -k 5 2 sh -c /);
     expect(result).toMatchObject({ exitCode: null, timedOut: true });
   });
 
@@ -562,7 +631,7 @@ describe("PC Place sandbox provider plugin", () => {
       args: ["99"],
       timeoutMs: 0,
     } as never);
-    expect((spawnMock.mock.calls[0][1] as string[]).at(-1)).toMatch(/^timeout -k 5 0 sh -c /);
+    expect(unscoped((spawnMock.mock.calls[0][1] as string[]).at(-1) as string)).toMatch(/^timeout -k 5 0 sh -c /);
     // With no deadline, exit 124 is the command's own code, not a timeout.
     expect(result).toMatchObject({ exitCode: 124, timedOut: false });
   });
