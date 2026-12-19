@@ -144,9 +144,9 @@ export function aiConnectionService(db: Db) {
   async function list(
     companyId: string,
     userId: string,
-    _agentId?: string,
+    agentId?: string,
   ): Promise<AiManagedConnectionSummary[]> {
-    const [accounts, defaults, members, owners] = await Promise.all([
+    const [accounts, defaults, members, owners, installs] = await Promise.all([
       rows(companyId),
       db.select({ grantId: aiProviderDefaults.grantId }).from(aiProviderDefaults)
         .where(and(eq(aiProviderDefaults.companyId, companyId), eq(aiProviderDefaults.userId, userId))),
@@ -157,11 +157,22 @@ export function aiConnectionService(db: Db) {
         .where(eq(connectionGrantMembers.companyId, companyId)),
       db.select({ id: authUsers.id, name: authUsers.name }).from(authUsers)
         .innerJoin(companyMemberships, and(eq(companyMemberships.principalId, authUsers.id), eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"))),
+      agentId
+        ? db.select({ connectionId: toolConnectionInstalls.connectionId }).from(toolConnectionInstalls)
+            .where(and(
+              eq(toolConnectionInstalls.companyId, companyId),
+              or(
+                and(eq(toolConnectionInstalls.targetType, "company"), eq(toolConnectionInstalls.targetId, companyId)),
+                and(eq(toolConnectionInstalls.targetType, "agent"), eq(toolConnectionInstalls.targetId, agentId)),
+              ),
+            ))
+        : Promise.resolve<Array<{ connectionId: string }>>([]),
     ]);
     const needsTeamLookup =
       accounts.some(({ grant }) => grant.kind === "team" && Boolean(grant.subjectTeamId)) ||
       members.some((member) => member.subjectType === "team");
     const userTeamIds = needsTeamLookup ? await getActorTeamIds(db, companyId, "user", userId) : [];
+    const installedConnectionIds = agentId ? new Set(installs.map((install) => install.connectionId)) : null;
     const membersByGrantId = new Map<string, Array<{ subjectType: string; subjectId: string }>>();
     for (const member of members) {
       const bucket = membersByGrantId.get(member.grantId);
@@ -177,6 +188,8 @@ export function aiConnectionService(db: Db) {
       if (!metadata.success) return [];
       const needsReconnect = aiSubscriptionNeedsIsolatedLogin(connection.config);
       if (!canUseCredential(grant, userId, membersByGrantId.get(grant.id) ?? [], userTeamIds))
+        return [];
+      if (installedConnectionIds && !installedConnectionIds.has(connection.id))
         return [];
       return [
         {
@@ -479,7 +492,7 @@ export function aiConnectionService(db: Db) {
         (input.allowUninstalledShared && binding.mode === "shared" && (grant.kind === "organization" || grant.kind === "team"))
       )
     )
-      throw forbidden("This connection is not permitted for this agent");
+      throw forbidden("This connection is not permitted for this agent. Grant this agent access in the connection's Permissions tab, then save again.");
     return {
       ...row,
       attribution: {

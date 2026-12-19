@@ -2269,6 +2269,26 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     expect(readAiConnectionConfigurationFailure(missingAgentPermission)).toBeNull();
     expect(sharedBinding).toEqual({ ...binding, mode: "shared", ...shared });
   });
+  it("lists only connections installed for the requested agent or the company", async () => {
+    const owner = "install-scope-owner";
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+    const otherAgentId = randomUUID();
+    await db.insert(agents).values({ id: otherAgentId, companyId, name: "Other install scope", adapterType: "claude_local" });
+    const uninstalled = await service.save(companyId, owner, { provider: "anthropic", method: "api_key", ownership: "personal", name: "Uninstalled account", apiKey: "fixture-uninstalled", agentIds: [], allAgents: false }, "fixture-uninstalled-secret");
+    const sharedUninstalled = await service.save(companyId, owner, { provider: "anthropic", method: "api_key", ownership: "shared", name: "Shared uninstalled account", apiKey: "fixture-shared-uninstalled", agentIds: [], allAgents: false }, "fixture-shared-uninstalled-secret");
+    const installed = await service.save(companyId, owner, { provider: "anthropic", method: "api_key", ownership: "personal", name: "Agent installed account", apiKey: "fixture-installed", agentIds: [agentId], allAgents: false }, "fixture-installed-secret");
+    const companyWide = await service.save(companyId, owner, { provider: "anthropic", method: "api_key", ownership: "personal", name: "Company installed account", apiKey: "fixture-company", agentIds: [], allAgents: true }, "fixture-company-secret");
+    const listed = await service.list(companyId, owner, agentId);
+    expect(listed.some(account => account.id === uninstalled.connectionId)).toBe(false);
+    expect(listed.some(account => account.id === sharedUninstalled.connectionId)).toBe(false);
+    expect(listed.some(account => account.id === installed.connectionId)).toBe(true);
+    expect(listed.some(account => account.id === companyWide.connectionId)).toBe(true);
+    const otherListed = await service.list(companyId, owner, otherAgentId);
+    expect(otherListed.some(account => account.id === uninstalled.connectionId)).toBe(false);
+    expect(otherListed.some(account => account.id === installed.connectionId)).toBe(false);
+    expect(otherListed.some(account => account.id === companyWide.connectionId)).toBe(true);
+    expect((await service.list(companyId, owner)).some(account => account.id === uninstalled.connectionId)).toBe(true);
+  });
   it.each(["inactive_owner", "wrong_binding_kind", "wrong_company_membership"] as const)(
     "does not classify other credential authorization denials as sharing configuration: %s", async (cause) => {
       const owner = `sharing-${cause}-owner`;
