@@ -256,6 +256,7 @@ describe.skipIf(!support.supported)("connectors.slack.resolve query budget and p
       expect(revisionReads).toHaveLength(3);
       expect(revisionReads[0]).toContain('"bound_bindings"');
 
+      const issueScope = { issueId: f.issue.id, projectId: f.issue.projectId };
       const directRevision = await slackAuthorizationRevision(
         db,
         f.company.id,
@@ -263,7 +264,7 @@ describe.skipIf(!support.supported)("connectors.slack.resolve query budget and p
         f.endpoints[0]!.connection.id,
         f.agent.id,
         f.userId,
-        { issueId: f.issue.id, projectId: null },
+        issueScope,
       );
       expect(directRevision).toMatch(/^[0-9a-f]{64}$/);
       expect(revisionReads[0]).toContain('"relevant_profiles"');
@@ -323,7 +324,7 @@ describe.skipIf(!support.supported)("connectors.slack.resolve query budget and p
         f.endpoints[0]!.connection.id,
         f.agent.id,
         f.userId,
-        { issueId: f.issue.id, projectId: null },
+        issueScope,
       );
       expect(afterUnrelatedProfiles).toBe(directRevision);
 
@@ -352,6 +353,22 @@ describe.skipIf(!support.supported)("connectors.slack.resolve query budget and p
         targetType: "issue",
         targetId: randomUUID(),
       });
+      const [otherProjectProfile] = await db
+        .insert(toolProfiles)
+        .values({
+          companyId: f.company.id,
+          profileKey: `project-${randomUUID()}`,
+          name: "Other project profile",
+          defaultAction: "allow",
+          status: "active",
+        })
+        .returning();
+      await db.insert(toolProfileBindings).values({
+        companyId: f.company.id,
+        profileId: otherProjectProfile!.id,
+        targetType: "project",
+        targetId: randomUUID(),
+      });
       const revAfterNullIssueBinding = await slackAuthorizationRevision(
         db,
         f.company.id,
@@ -362,6 +379,51 @@ describe.skipIf(!support.supported)("connectors.slack.resolve query budget and p
         { issueId: null, projectId: null },
       );
       expect(revAfterNullIssueBinding).toBe(revBeforeNullIssueBinding);
+      const revAfterOtherIssueAndProject = await slackAuthorizationRevision(
+        db,
+        f.company.id,
+        f.endpoints[0]!.endpoint.id,
+        f.endpoints[0]!.connection.id,
+        f.agent.id,
+        f.userId,
+        issueScope,
+      );
+      expect(revAfterOtherIssueAndProject).toBe(directRevision);
+
+      if (f.issue.projectId) {
+        await db.insert(toolProfileBindings).values({
+          companyId: f.company.id,
+          profileId: otherProjectProfile!.id,
+          targetType: "project",
+          targetId: f.issue.projectId,
+        });
+        const revAfterOwnProjectBinding = await slackAuthorizationRevision(
+          db,
+          f.company.id,
+          f.endpoints[0]!.endpoint.id,
+          f.endpoints[0]!.connection.id,
+          f.agent.id,
+          f.userId,
+          issueScope,
+        );
+        expect(revAfterOwnProjectBinding).not.toBe(directRevision);
+      }
+      await db.insert(toolProfileBindings).values({
+        companyId: f.company.id,
+        profileId: otherIssueProfile!.id,
+        targetType: "issue",
+        targetId: f.issue.id,
+      });
+      const revAfterOwnIssueBinding = await slackAuthorizationRevision(
+        db,
+        f.company.id,
+        f.endpoints[0]!.endpoint.id,
+        f.endpoints[0]!.connection.id,
+        f.agent.id,
+        f.userId,
+        issueScope,
+      );
+      expect(revAfterOwnIssueBinding).not.toBe(directRevision);
 
       const [otherAppProfile] = await db
         .insert(toolProfiles)

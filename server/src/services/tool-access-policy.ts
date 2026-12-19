@@ -3782,28 +3782,6 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       tasks.push(boundariesPromise);
     }
 
-    const bindingsKey = `profile-bindings:${input.companyId}`;
-    if (!cache.has(bindingsKey)) {
-      tasks.push(
-        cachedRead(cache, cacheState, bindingsKey, async () =>
-          db.select().from(toolProfileBindings).where(eq(toolProfileBindings.companyId, input.companyId))),
-      );
-    }
-
-    const enabledPoliciesKey = `enabled-policies:${input.companyId}`;
-    if (!cache.has(enabledPoliciesKey)) {
-      tasks.push(
-        cachedRead(cache, cacheState, enabledPoliciesKey, async () =>
-          indexEnabledToolPolicies(
-            await db
-              .select()
-              .from(toolPolicies)
-              .where(and(eq(toolPolicies.companyId, input.companyId), eq(toolPolicies.enabled, true)))
-              .orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt)),
-          )),
-      );
-    }
-
     if (tasks.length > 0) {
       await Promise.all(tasks);
     }
