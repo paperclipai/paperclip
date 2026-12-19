@@ -269,6 +269,9 @@ Issues support parent/child nesting.
 - Sub-issues can themselves have sub-issues (multi-level nesting)
 - Sub-issues inherit **project** from their parent at creation
   time (not retroactively), but NOT team, labels, or assignee
+- Agent-created tasks stay in the project of the task they are created
+  from. The server rejects a different `projectId`; board users are not
+  limited.
 
 ### Auto-close
 
