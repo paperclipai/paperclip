@@ -21,7 +21,7 @@ import { queryKeys } from "../lib/queryKeys";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
+import { ExperimentalSettingCard } from "@/components/ExperimentalSettingCard";
 import { LegacyUiSetting } from "@/components/LegacyUiSetting";
 import { ClassicWorkspaceSetting } from "@/components/ClassicWorkspaceSetting";
 import { describeError } from "@/api/errors";
@@ -68,7 +68,7 @@ const SHOW_CONFERENCE_ROOM_EXPERIMENTAL_SETTING = false;
 
 function ManagedByCloudBadge() {
   return (
-    <Badge variant="outline" className="text-muted-foreground">
+    <Badge variant="outline" className="max-w-full whitespace-normal text-muted-foreground">
       <Lock aria-hidden="true" />
       Managed by Paperclip Cloud
     </Badge>
@@ -77,6 +77,7 @@ function ManagedByCloudBadge() {
 
 function ExperimentalToggleCard({
   title,
+  heading,
   description,
   footnote,
   action,
@@ -88,6 +89,7 @@ function ExperimentalToggleCard({
   ariaLabel,
 }: {
   title: string;
+  heading?: "h2" | "h3";
   description: string;
   footnote?: ReactNode;
   action?: ReactNode;
@@ -103,17 +105,12 @@ function ExperimentalToggleCard({
   const isManaged = managed?.managed === true;
   if (hiddenSettings.has(experimentalSettingKey(settingKey))) return null;
   return (
-    <Card id={`experimental-${settingKey}`} className="block scroll-mt-4 bg-transparent p-5">
-      <div className="flex items-start justify-between gap-4">
-        <div className="space-y-1.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <h3 className="text-sm font-semibold">{title}</h3>
-            {isManaged ? <ManagedByCloudBadge /> : null}
-          </div>
-          <p className="max-w-2xl text-sm text-muted-foreground">{description}</p>
-          {footnote ? <p className="max-w-2xl text-xs text-muted-foreground">{footnote}</p> : null}
-          {action ? <div className="pt-1">{action}</div> : null}
-        </div>
+    <ExperimentalSettingCard
+      id={`experimental-${settingKey}`}
+      title={title}
+      heading={heading}
+      badge={isManaged ? <ManagedByCloudBadge /> : null}
+      toggle={
         <ToggleSwitch
           checked={checked}
           onCheckedChange={(next) => {
@@ -123,8 +120,12 @@ function ExperimentalToggleCard({
           disabled={disabled || isManaged}
           aria-label={ariaLabel}
         />
-      </div>
-    </Card>
+      }
+    >
+      <p>{description}</p>
+      {footnote ? <p className="text-xs">{footnote}</p> : null}
+      {action ? <div className="pt-1">{action}</div> : null}
+    </ExperimentalSettingCard>
   );
 }
 
@@ -190,28 +191,55 @@ export function InstanceExperimentalSettings() {
     },
   });
 
-  if (isWaitingForExperimental) {
-    return (
-      <div className="max-w-6xl space-y-6">
-        <LegacyUiSetting key="legacy-ui" />
-        <ClassicWorkspaceSetting key="personal-workspace" />
-        <div className="text-sm text-muted-foreground">Loading experimental settings...</div>
+  const header = (
+    <header className="space-y-4">
+      <div className="flex items-center gap-2">
+        <FlaskConical aria-hidden="true" className="size-5 text-muted-foreground" />
+        <h1 id="experimental-heading" className="text-section font-semibold tracking-title">Experimental</h1>
       </div>
-    );
-  }
+      <div
+        role="alert"
+        className={`rounded-2xl border ${uiStyle("border-amber-500/30 bg-amber-500/5", "border-warning/30 bg-warning-surface")} px-4 py-3`}
+      >
+        <div className="flex items-start gap-3">
+          <AlertTriangle className={uiStyle("mt-0.5 h-4 w-4 shrink-0 text-amber-700", "mt-0.5 h-4 w-4 shrink-0 text-warning")} />
+          <div className="space-y-1 text-sm">
+            <p className="text-balance font-semibold text-foreground">Experimental features may break at any time.</p>
+            <p className="text-pretty text-foreground/80">
+              These features are opt-in and come with no compatibility guarantees. They may change, break, or be
+              removed without notice. Avoid relying on them for critical or production workflows.
+            </p>
+          </div>
+        </div>
+      </div>
+    </header>
+  );
 
-  if (experimentalView.kind === "error") {
+  const personalSettings = (
+    <>
+      <LegacyUiSetting />
+      <ClassicWorkspaceSetting />
+    </>
+  );
+
+  if (isWaitingForExperimental || experimentalView.kind === "error") {
     return (
       <div className="max-w-6xl space-y-6">
-        <LegacyUiSetting key="legacy-ui" />
-        <ClassicWorkspaceSetting key="personal-workspace" />
-        <QueryErrorState
-          size="page"
-          error={experimentalQuery.error}
-          action="load experimental settings"
-          onRetry={experimentalView.retry}
-          retrying={experimentalView.isFetching}
-        />
+        {header}
+        <section className="space-y-3" aria-labelledby="experimental-heading">
+          {personalSettings}
+          {isWaitingForExperimental ? (
+            <div className="text-sm text-muted-foreground">Loading experimental settings...</div>
+          ) : (
+            <QueryErrorState
+              size="page"
+              error={experimentalQuery.error}
+              action="load experimental settings"
+              onRetry={experimentalView.retry}
+              retrying={experimentalView.isFetching}
+            />
+          )}
+        </section>
       </div>
     );
   }
@@ -281,50 +309,14 @@ export function InstanceExperimentalSettings() {
   const showLegacySection = isVisible("enableClassicTaskInterface") || isVisible("enableGoalsSidebarLink");
   return (
     <div className="max-w-6xl space-y-6">
-      <div className="space-y-2">
-        <div className="flex items-center gap-2">
-          <FlaskConical className="h-5 w-5 text-muted-foreground" />
-          <h1 className="text-lg font-semibold">Experimental</h1>
-        </div>
-        <p className="text-sm text-muted-foreground">
-          Opt into features that are still being evaluated before they become default behavior.
-        </p>
-      </div>
-
-      <LegacyUiSetting key="legacy-ui" />
-      <ClassicWorkspaceSetting key="personal-workspace" />
-
-      <div
-        role="alert"
-        className={`rounded-lg border ${uiStyle("border-amber-500/30 bg-amber-500/5", "border-warning/30 bg-warning-surface")} px-4 py-3`}
-      >
-        <div className="flex items-start gap-3">
-          <AlertTriangle className={uiStyle("mt-0.5 h-4 w-4 shrink-0 text-amber-700", "mt-0.5 h-4 w-4 shrink-0 text-warning")} />
-          <div className="space-y-1 text-sm">
-            <p className="font-medium text-foreground">Experimental features may break at any time.</p>
-            <p className="text-muted-foreground">
-              These features are opt-in and come with no compatibility guarantees. They may change, break, or be
-              removed without notice. Avoid relying on them for critical or production workflows.
-            </p>
+      {header}
+      <section className="space-y-3" aria-labelledby="experimental-heading">
+        {personalSettings}
+        {actionError && (
+          <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">
+            {actionError}
           </div>
-        </div>
-      </div>
-
-      {actionError && (
-        <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">
-          {actionError}
-        </div>
-      )}
-
-      <section className="space-y-3" aria-labelledby="experimental-features-heading">
-        <div className="space-y-1">
-          <h2 id="experimental-features-heading" className="text-sm font-semibold">
-            Experimental features
-          </h2>
-          <p className="text-sm text-muted-foreground">
-            Optional product features that are still being evaluated.
-          </p>
-        </div>
+        )}
 
         <ExperimentalToggleCard
           title="Areas & Responsibilities dashboard"
@@ -761,6 +753,7 @@ export function InstanceExperimentalSettings() {
           </div>
 
           <ExperimentalToggleCard
+            heading="h3"
             title="Auto-Restart Dev Server When Idle"
             description="In `pnpm dev:once`, wait for all queued and running local agent runs to finish, then restart the server automatically when backend changes or migrations make the current boot stale."
             checked={autoRestartDevServerWhenIdle}
@@ -774,6 +767,7 @@ export function InstanceExperimentalSettings() {
           />
 
           <ExperimentalToggleCard
+            heading="h3"
             title="Managed Environment Only"
             description="Hide the local environment and run all agents in the platform-managed environment."
             checked={enableManagedSandboxOnly}
@@ -787,6 +781,7 @@ export function InstanceExperimentalSettings() {
           />
 
           <ExperimentalToggleCard
+            heading="h3"
             title="Paperclip Developer Mode"
             description="Show internal Paperclip maintainer tools and observability links, including Honeycomb trace queries on run pages."
             checked={enablePaperclipDeveloperMode}
@@ -800,63 +795,60 @@ export function InstanceExperimentalSettings() {
           />
 
           {showWorktreeRunExecution ? (
-            <Card className="block bg-transparent p-5">
-              <div className="flex flex-col gap-4">
-                <div className="flex items-start justify-between gap-4">
-                  <div className="space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="text-sm font-semibold">Run tasks in this worktree</h3>
-                      {worktreeRunExecutionManaged ? <ManagedByCloudBadge /> : null}
-                    </div>
-                    <p className="max-w-2xl text-sm text-muted-foreground">
-                      This is an isolated git-worktree preview instance. Turn this on to let the scheduler execute runs
-                      here. Only tasks created after enabling will run automatically — copied/pre-existing tasks stay
-                      parked. Toggling off and on resets the cutoff.
+            <ExperimentalSettingCard
+              title="Run tasks in this worktree"
+              heading="h3"
+              badge={worktreeRunExecutionManaged ? <ManagedByCloudBadge /> : null}
+              toggle={
+                <ToggleSwitch
+                  checked={enableWorktreeRunExecution}
+                  onCheckedChange={(checked) => {
+                    if (worktreeRunExecutionManaged) return;
+                    toggleMutation.mutate({ enableWorktreeRunExecution: checked });
+                  }}
+                  disabled={toggleMutation.isPending || worktreeRunExecutionManaged}
+                  aria-label="Toggle worktree run execution setting"
+                />
+              }
+            >
+              <p>
+                This is an isolated git-worktree preview instance. Turn this on to let the scheduler execute runs
+                here. Only tasks created after enabling will run automatically — copied/pre-existing tasks stay
+                parked. Toggling off and on resets the cutoff.
+              </p>
+
+              {worktreeRunExecutionState.kind === "armed" ? (
+                <div className={`flex items-center gap-2 rounded-md border ${uiStyle("border-emerald-500/30 bg-emerald-500/5", "border-success/30 bg-success-surface")} px-3 py-2 text-sm text-foreground`}>
+                  <Play className={uiStyle("h-4 w-4 shrink-0 text-emerald-600", "h-4 w-4 shrink-0 text-success")} />
+                  <span>
+                    Running tasks created after{" "}
+                    <span className="font-medium">
+                      {formatActivationTimestamp(worktreeRunExecutionState.activatedAt)}
+                    </span>
+                    .
+                  </span>
+                </div>
+              ) : null}
+
+              {worktreeRunExecutionState.kind === "fail_closed" ? (
+                <div className={`flex items-start gap-2 rounded-md border ${uiStyle("border-amber-500/30 bg-amber-500/5", "border-warning/30 bg-warning-surface")} px-3 py-2 text-sm`}>
+                  <AlertTriangle className={uiStyle("mt-0.5 h-4 w-4 shrink-0 text-amber-700", "mt-0.5 h-4 w-4 shrink-0 text-warning")} />
+                  <div className="space-y-0.5">
+                    <p className="font-medium text-foreground">Execution is suppressed — effectively off.</p>
+                    <p className="text-muted-foreground">
+                      {worktreeRunExecutionState.reason === "instance_mismatch"
+                        ? "This setting was armed in a different instance and copied here, so no tasks run automatically."
+                        : "This setting is missing its activation cutoff, so no tasks run automatically."}{" "}
+                      Toggle it off and back on to arm execution for tasks created here.
                     </p>
                   </div>
-                  <ToggleSwitch
-                    checked={enableWorktreeRunExecution}
-                    onCheckedChange={(checked) => {
-                      if (worktreeRunExecutionManaged) return;
-                      toggleMutation.mutate({ enableWorktreeRunExecution: checked });
-                    }}
-                    disabled={toggleMutation.isPending || worktreeRunExecutionManaged}
-                    aria-label="Toggle worktree run execution setting"
-                  />
                 </div>
-
-                {worktreeRunExecutionState.kind === "armed" ? (
-                  <div className={`flex items-center gap-2 rounded-md border ${uiStyle("border-emerald-500/30 bg-emerald-500/5", "border-success/30 bg-success-surface")} px-3 py-2 text-sm text-foreground`}>
-                    <Play className={uiStyle("h-4 w-4 shrink-0 text-emerald-600", "h-4 w-4 shrink-0 text-success")} />
-                    <span>
-                      Running tasks created after{" "}
-                      <span className="font-medium">
-                        {formatActivationTimestamp(worktreeRunExecutionState.activatedAt)}
-                      </span>
-                      .
-                    </span>
-                  </div>
-                ) : null}
-
-                {worktreeRunExecutionState.kind === "fail_closed" ? (
-                  <div className={`flex items-start gap-2 rounded-md border ${uiStyle("border-amber-500/30 bg-amber-500/5", "border-warning/30 bg-warning-surface")} px-3 py-2 text-sm`}>
-                    <AlertTriangle className={uiStyle("mt-0.5 h-4 w-4 shrink-0 text-amber-700", "mt-0.5 h-4 w-4 shrink-0 text-warning")} />
-                    <div className="space-y-0.5">
-                      <p className="font-medium text-foreground">Execution is suppressed — effectively off.</p>
-                      <p className="text-muted-foreground">
-                        {worktreeRunExecutionState.reason === "instance_mismatch"
-                          ? "This setting was armed in a different instance and copied here, so no tasks run automatically."
-                          : "This setting is missing its activation cutoff, so no tasks run automatically."}{" "}
-                        Toggle it off and back on to arm execution for tasks created here.
-                      </p>
-                    </div>
-                  </div>
-                ) : null}
-              </div>
-            </Card>
+              ) : null}
+            </ExperimentalSettingCard>
           ) : null}
 
           <ExperimentalToggleCard
+            heading="h3"
             title="Server Info Debug View"
             description='Show a "Server" section in the account drawer with the current server restart time and running commit.'
             checked={enableServerInfoDebugView}
@@ -870,6 +862,7 @@ export function InstanceExperimentalSettings() {
           />
 
           <ExperimentalToggleCard
+            heading="h3"
             title="Task Plan Decomposition"
             description="Show accepted-plan decomposition history on task detail pages. Intended for debugging and validating subtask creation behavior while the presentation is still being refined."
             checked={enableIssuePlanDecompositions}
@@ -894,6 +887,7 @@ export function InstanceExperimentalSettings() {
           </div>
 
           <ExperimentalToggleCard
+            heading="h3"
             title="Classic Task Interface"
             description="Restores the previous task detail page: the page-level header with inline description editing, the plain comment thread, and the fixed Properties sidebar. Chat-only features — streaming activity folding, inline plan and question cards, the three-mode composer — are unavailable in the classic view."
             footnote="Switching takes effect immediately. No task data is affected."
@@ -908,6 +902,7 @@ export function InstanceExperimentalSettings() {
           />
 
           <ExperimentalToggleCard
+            heading="h3"
             title="Goals Sidebar Link"
             description="Restore the Goals item in the main sidebar while the goals surface is being evaluated."
             checked={enableGoalsSidebarLink}

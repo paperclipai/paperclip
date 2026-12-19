@@ -52,7 +52,7 @@ async function flushReact() {
   });
 }
 
-describe("InstanceExperimentalSettings Code Mode toggle", () => {
+describe("InstanceExperimentalSettings", () => {
   let container: HTMLDivElement;
   let root: Root | null = null;
 
@@ -71,6 +71,39 @@ describe("InstanceExperimentalSettings Code Mode toggle", () => {
     });
     root = null;
     container.remove();
+  });
+
+  it("keeps one title and the warning above the first preference as settings load", async () => {
+    let resolve!: (settings: ReturnType<typeof instanceExperimentalSettingsSchema.parse>) => void;
+    getExperimentalMock.mockReturnValue(new Promise((done) => {
+      resolve = done;
+    }));
+    const client = new QueryClient();
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={client}>
+          <InstanceExperimentalSettings />
+        </QueryClientProvider>,
+      );
+    });
+
+    const title = container.querySelector("h1");
+    const warning = container.querySelector('[role="alert"]');
+    const first = container.querySelector('#experimental-legacy-ui');
+    expect(title?.textContent).toBe("Experimental");
+    expect(Array.from(container.querySelectorAll('h1, [role="alert"], #experimental-legacy-ui')))
+      .toEqual([title, warning, first]);
+
+    await act(async () => {
+      resolve(instanceExperimentalSettingsSchema.parse({}));
+    });
+    await vi.waitFor(() => expect(container.querySelector("#experimental-enableCodeMode")).not.toBeNull());
+    expect(container.querySelector('[role="alert"]')).toBe(warning);
+    expect(container.querySelector('#experimental-legacy-ui')).toBe(first);
+    expect(container.querySelectorAll("h1")).toHaveLength(1);
+    expect(Array.from(container.querySelectorAll("h2"), (heading) => heading.textContent))
+      .not.toContain("Experimental features");
   });
 
   it("renders Code Mode off by default and persists enableCodeMode toggles", async () => {
