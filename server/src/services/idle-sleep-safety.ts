@@ -212,7 +212,7 @@ const WORK_CHECKS = [
   // An explicit board escalation has no automatic retry. Retain the visible
   // action and all execution/cleanup checks while the board decides what to do.
   workCheck("issue_recovery_actions", `SELECT 1 FROM issue_recovery_actions a WHERE a.status NOT IN ('resolved', 'cancelled')
-    AND (${passiveBoardRecovery('a')}) IS NOT TRUE`),
+    AND (${passiveBoardRecovery('a')}) IS NOT TRUE ORDER BY a.id LIMIT 1`),
   workCheck("status_cards", `SELECT 1 FROM status_cards WHERE archived_at IS NULL`),
   workCheck("coordination_deadlines", `SELECT 1 FROM record_requirements rr
     JOIN companies c ON c.id = rr.company_id
