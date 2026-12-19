@@ -7805,7 +7805,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#recordPreparedWorkingDirectory({ provider: record(record(controlPlaneState!.runAttachTemplate).provider) });
     }
     let environmentPrepared: PreparedRunnerProviderLaunch | undefined;
-    let overlappedResumeRegistration: ControlPlaneRegistration | null = null;
     if (this.options.recoveryLaunch) {
       const requirements = this.options.recoveryLaunch.requirements;
       const template = rotatedRunAttachPayload(controlPlaneState!, resumeDesiredIdentity, this.#authorizedTools,
@@ -7871,231 +7870,189 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         recoveryPrepared = reconstructedPrepared;
         recoveryRequirements = reconstructedRequirements;
       }
-      if (this.options.controlPlaneRegistration && !warmRecovery && !queuedSourceAttachment) {
-        const requirements = this.#buildOwnedProviderRequirements(
-          template, resumeDesiredIdentity, preparedContext, preparedInstructions, recoveryRequirements,
-        );
-        const registrationIdentity = this.#retainsSourceInputs()
-          ? identity
-          : this.#sourceRecoveryIdentity ?? undefined;
-        const [prepareResult, registrationResult] = await Promise.allSettled([
-          measureResumeStep("runner.resume.prepare_provider", () => this.#prepareOwnedProviderLaunch(requirements, recoveryPrepared)),
-          measureResumeStep("runner.resume.registration", () => this.#registerControlPlane(core, registrationIdentity)),
-        ]);
-        if (prepareResult.status === "rejected") {
-          if (registrationResult.status === "fulfilled") {
-            await Promise.resolve().then(() => registrationResult.value.release()).catch(() => undefined);
-          }
-          throw prepareResult.reason;
-        }
-        if (registrationResult.status === "rejected") {
-          throw registrationResult.reason;
-        }
-        try {
-          environmentPrepared = this.#commitPreparedOwnedProvider(
-            template, resumeDesiredIdentity, requirements, prepareResult.value,
-          );
-          this.#runAttachTemplate = structuredClone(template);
-        } catch (error) {
-          await Promise.resolve().then(() => registrationResult.value.release()).catch(() => undefined);
-          throw error;
-        }
-        overlappedResumeRegistration = registrationResult.value;
+      environmentPrepared = await measureResumeStep("runner.resume.prepare_provider", () => this.#prepareOwnedProvider(template, resumeDesiredIdentity,
+        preparedContext, preparedInstructions, recoveryPrepared, recoveryRequirements));
+      this.#runAttachTemplate = structuredClone(template);
+    }
+    if (rotatedAuthority || sourceAttachmentTarget) {
+      if (provider === "acpx" && this.options.acpxAgent === "copilot"
+        && typeof this.options.baseInstructions !== "string") {
+        throw new Error("native_runner_current_instruction_grant_unavailable");
+      }
+      const attachmentIdentity = sourceAttachmentTarget ?? desiredIdentity;
+      const runAttachTemplate = rotatedRunAttachPayload(
+        controlPlaneState,
+        attachmentIdentity,
+        this.#authorizedTools,
+        this.options.resumeCompletionContract,
+        runtimeContext,
+        this.options.baseInstructions === undefined
+          ? undefined
+          : { text: this.options.baseInstructions, context: sourceRuntimeContext },
+        preparesProviderLaunch && provider === "opencode"
+          ? { command: providerNodeCommand, args: [opencodeProxyPath] }
+          : undefined,
+      );
+      if (!this.options.prepareLaunch && provider === "codex") {
+        // These controller-owned, token-free paths belong to the new run.
+        // Keep the durable provider profile and thread identity unchanged.
+        const recordedCommand = record(runAttachTemplate.provider).command;
+        runAttachTemplate.runtimeLaunchArgs =
+          createRunnerdCodexAppServerArgs({
+            args: this.options.codexArgs,
+            disableWebSearch: this.options.disableCodexWebSearch,
+            environment: this.options.environment,
+            codexHome,
+            workingDirectory: this.options.resumeWorkingDirectory,
+            runtimeStateRoot: this.options.runnerFilesystemRoot ?? this.#root,
+            codexCommand: typeof recordedCommand === "string" ? recordedCommand : this.options.codexCommand,
+            instructionWorkingCopyRoot: runtimeContext?.instructions.workingCopy?.rootPath,
+            disableProjectInstructions: this.options.disableCodexProjectInstructions,
+            readOnlyRoots: [
+              ...trustedRuntimeReadOnlyRoots(this.options.environment),
+              ...codexRuntimeContextReadOnlyRoots(
+                codexHome,
+                runtimeContext,
+                this.options.runnerFilesystemRoot,
+              ),
+            ],
+          });
+      }
+      if (environmentPrepared) {
+        runAttachTemplate.provider = environmentPrepared.provider;
+      }
+      this.#runAttachTemplate = structuredClone(runAttachTemplate);
+      if (sourceAttachmentTarget) {
+        await this.options.onStagedRunAttachment?.(core, { sourceIdentity: desiredIdentity,
+          targetIdentity: sourceAttachmentTarget, templateDigest: controllerCommandDigest(runAttachTemplate) });
+        core.stageRunAttachment(sourceAttachmentTarget, runAttachTemplate);
       } else {
-        environmentPrepared = await measureResumeStep("runner.resume.prepare_provider", () => this.#prepareOwnedProvider(template, resumeDesiredIdentity,
-          preparedContext, preparedInstructions, recoveryPrepared, recoveryRequirements));
-        this.#runAttachTemplate = structuredClone(template);
+        core.persistRunAttachTemplate(runAttachTemplate);
+        core.queueCommand("run.attach", runAttachTemplate);
       }
     }
-    let oldTransitionRegistration: ControlPlaneRegistration | null = null;
-    let newTransitionRegistration: ControlPlaneRegistration | null = null;
-    let registration: ControlPlaneRegistration | null = null;
-    let runAttachment: ReturnType<typeof recoveredRunAttachment>;
-    let providerCleanupStopCommandId: string | null;
-    let recoveryProbeCommandId: string | null;
-    let recoveringAttachment: typeof warmRecovery | typeof queuedSourceAttachment;
-    let expectedRecoveryConnection: RunnerProcessConnection | undefined;
-    let recoverySource: DurableRecoveryIdentity | undefined;
-    let recoveryTarget: DurableRecoveryIdentity | undefined;
-    try {
-      if (rotatedAuthority || sourceAttachmentTarget) {
-        if (provider === "acpx" && this.options.acpxAgent === "copilot"
-          && typeof this.options.baseInstructions !== "string") {
-          throw new Error("native_runner_current_instruction_grant_unavailable");
-        }
-        const attachmentIdentity = sourceAttachmentTarget ?? desiredIdentity;
-        const runAttachTemplate = rotatedRunAttachPayload(
-          controlPlaneState,
-          attachmentIdentity,
-          this.#authorizedTools,
-          this.options.resumeCompletionContract,
-          runtimeContext,
-          this.options.baseInstructions === undefined
-            ? undefined
-            : { text: this.options.baseInstructions, context: sourceRuntimeContext },
-          preparesProviderLaunch && provider === "opencode"
-            ? { command: providerNodeCommand, args: [opencodeProxyPath] }
-            : undefined,
-        );
-        if (!this.options.prepareLaunch && provider === "codex") {
-          // These controller-owned, token-free paths belong to the new run.
-          // Keep the durable provider profile and thread identity unchanged.
-          const recordedCommand = record(runAttachTemplate.provider).command;
-          runAttachTemplate.runtimeLaunchArgs =
-            createRunnerdCodexAppServerArgs({
-              args: this.options.codexArgs,
-              disableWebSearch: this.options.disableCodexWebSearch,
-              environment: this.options.environment,
-              codexHome,
-              workingDirectory: this.options.resumeWorkingDirectory,
-              runtimeStateRoot: this.options.runnerFilesystemRoot ?? this.#root,
-              codexCommand: typeof recordedCommand === "string" ? recordedCommand : this.options.codexCommand,
-              instructionWorkingCopyRoot: runtimeContext?.instructions.workingCopy?.rootPath,
-              disableProjectInstructions: this.options.disableCodexProjectInstructions,
-              readOnlyRoots: [
-                ...trustedRuntimeReadOnlyRoots(this.options.environment),
-                ...codexRuntimeContextReadOnlyRoots(
-                  codexHome,
-                  runtimeContext,
-                  this.options.runnerFilesystemRoot,
-                ),
-              ],
-            });
-        }
-        if (environmentPrepared) {
-          runAttachTemplate.provider = environmentPrepared.provider;
-        }
-        this.#runAttachTemplate = structuredClone(runAttachTemplate);
-        if (sourceAttachmentTarget) {
-          await this.options.onStagedRunAttachment?.(core, { sourceIdentity: desiredIdentity,
-            targetIdentity: sourceAttachmentTarget, templateDigest: controllerCommandDigest(runAttachTemplate) });
-          core.stageRunAttachment(sourceAttachmentTarget, runAttachTemplate);
-        } else {
-          core.persistRunAttachTemplate(runAttachTemplate);
-          core.queueCommand("run.attach", runAttachTemplate);
-        }
-      }
-      const committedEvents = core.store.state.committedEvents;
-      runAttachment = recoveredRunAttachment(core.store.state);
-      // Reconnecting the exact run authority has no run.attach command to wake
-      // provider restoration. Queue a unique, side-effect-free barrier before
-      // runnerd starts so every provider backend restores its durable session.
-      providerCleanupStopCommandId =
-        sourceAttachmentTarget !== null && candidateRunnerState?.pendingProviderCleanup != null
-          ? core.prepareTurnStopForProviderCleanup(candidateRunnerState)
-          : null;
-      recoveryProbeCommandId =
-        warmRecovery === null && exactAuthority && runAttachment === null
-          ? `command_resume_probe_${randomUUID().replaceAll("-", "")}`
-          : null;
-      if (recoveryProbeCommandId !== null) {
-        core.queueCommand(sourceAttachmentTarget ? "session.open" : "runner.drain", {}, recoveryProbeCommandId);
-        this.#openingCommandId = recoveryProbeCommandId;
-      }
-      // A controller retry can open the exact authority after run.attach has
-      // already reached a durable outcome. Re-observe that command instead of
-      // silently waiting for an identity that a failed command can never emit.
-      // If attachment completed, replay only its latest identity event into the
-      // transport's in-memory evidence; session events are consumed internally
-      // and are not duplicated onto the provider notification stream.
-      this.#eventSourceSeq =
-        runAttachment !== null && runAttachment.providerIdentityEventIndex >= 0
-          ? committedEvents[runAttachment.providerIdentityEventIndex]!.sourceSeq -
-            1
-          : core.store.state.ackedSourceSeq;
-      const adoptedProviderIdentityIndex =
-        latestProviderIdentityEventIndex(committedEvents);
-      if (
-        this.options.adoptExistingRunner &&
-        exactAuthority &&
-        adoptedProviderIdentityIndex >= 0
-      ) {
-        this.#applyProviderIdentityEvent(
-          committedEvents[adoptedProviderIdentityIndex]!,
-        );
-      } else if (
-        (exactAuthority || warmRecovery !== null) &&
-        this.options.resumeProviderSession?.driverSessionId.trim() &&
-        this.options.resumeProviderSession.providerSessionId?.trim()
-      ) {
-        this.#threadId = this.options.resumeProviderSession.driverSessionId;
-        this.#sessionId = this.options.resumeProviderSession.providerSessionId;
-        if (this.options.resumeProviderSession.providerIdentity !== undefined) {
-          this.#providerIdentity = record(
-            structuredClone(this.options.resumeProviderSession.providerIdentity),
-          );
-        }
-        this.#checkpointProviderIdentityExpectation = {
-          driverSessionId: this.#threadId,
-          providerSessionId: this.#sessionId,
-          providerIdentity:
-            this.#providerIdentity === null
-              ? null
-              : structuredClone(this.#providerIdentity),
-        };
-        this.#diagnostic(
-          this.options.adoptExistingRunner && adoptedProviderIdentityIndex < 0
-            ? "restored adopted provider identity from the exact durable checkpoint after PRP event compaction; awaiting live confirmation"
-            : "restored provider identity from the exact durable checkpoint; awaiting live confirmation",
-        );
-      }
-      if (queuedSourceAttachment && this.#retainsSourceInputs() && this.options.recoveryPurpose !== "stop_cleanup"
-        && this.#checkpointProviderIdentityExpectation === null) {
-        if (!this.#threadId || !this.#sessionId) throw new Error("native_runner_warm_transition_completion_unproven");
-        const saved = this.options.resumeProviderSession;
-        this.#checkpointProviderIdentityExpectation = {
-          driverSessionId: saved?.driverSessionId ?? this.#threadId,
-          providerSessionId: saved?.providerSessionId ?? this.#sessionId,
-          providerIdentity: saved?.providerIdentity === undefined ? this.#providerIdentity : record(saved.providerIdentity),
-        };
-        this.#confirmCheckpointProviderIdentity({ threadId: this.#threadId, sessionId: this.#sessionId,
-          providerIdentity: this.#providerIdentity }, "committed queued attachment identity");
-      }
-      if (staged && !sourceAttachmentTarget) {
-        await this.options.onStagedRunAttachment?.(core, { sourceIdentity: staged.sourceIdentity,
-          targetIdentity: staged.targetIdentity, templateDigest: staged.templateDigest });
-        if (warmRecovery && this.options.adoptExistingRunner) core.prepareWarmTransitionAdoption({
-          transitionId: warmRecovery.transitionId, runnerState: warmRecovery.runnerState });
-      }
-      this.#assertStartupOpen();
-      recoveringAttachment = warmRecovery || queuedSourceAttachment;
-      const queuedCommand = queuedSourceAttachment ? core.getCommand(queuedSourceAttachment.commandId!) : undefined;
-      expectedRecoveryConnection = (warmRecovery?.proof.receipt.connection
-        ?? record(queuedCommand?.payload.paperclipNextAuthority).connection) as RunnerProcessConnection | undefined;
-      recoverySource = warmRecovery?.proof.receipt.oldIdentity ?? queuedSourceAttachment?.sourceIdentity;
-      recoveryTarget = warmRecovery?.proof.receipt.newIdentity ?? queuedSourceAttachment?.targetIdentity;
-      if (recoveringAttachment && this.options.controlPlaneRegistration) {
-        try {
-          if (!recoverySource || !recoveryTarget || !expectedRecoveryConnection
-            || (expectedRecoveryConnection.mode !== "connect" && !(staged && this.options.adoptExistingRunner
-              && this.options.warmTransitionRegistrationMode === "routed_same_endpoint"))) {
-            throw new Error("native_runner_warm_transition_requires_exact_owned_endpoint");
-          }
-          oldTransitionRegistration = await measureResumeStep("runner.resume.registration", () => this.#registerControlPlane(core, recoverySource));
-          this.#assertStartupOpen();
-          newTransitionRegistration = await measureResumeStep("runner.resume.registration", () => this.#registerControlPlane(core, recoveryTarget));
-          const connection = newTransitionRegistration.connection ?? { mode: "connect", connectUrl: newTransitionRegistration.connectUrl };
-          if (durableRecoveryInternals.canonicalJson(connection) !== durableRecoveryInternals.canonicalJson(expectedRecoveryConnection)) {
-            throw new Error("native_runner_warm_transition_registered_endpoint_mismatch");
-          }
-        } catch (error) {
-          await Promise.allSettled([oldTransitionRegistration, newTransitionRegistration].map(entry => Promise.resolve().then(() => entry?.release())));
-          throw error;
-        }
-      }
-      registration = oldTransitionRegistration && newTransitionRegistration
-        ? recoveryIdentityMatches(warmRecovery?.runnerIdentity ?? queuedSourceAttachment!.sourceIdentity, recoverySource!)
-          ? oldTransitionRegistration : newTransitionRegistration
-        : overlappedResumeRegistration
-          ?? (this.options.controlPlaneRegistration
-            ? await measureResumeStep("runner.resume.registration", () => this.#registerControlPlane(core, this.#retainsSourceInputs() ? identity : this.#sourceRecoveryIdentity ?? undefined)) : null);
-      overlappedResumeRegistration = null;
-    } catch (error) {
-      if (overlappedResumeRegistration !== null) {
-        await Promise.resolve().then(() => overlappedResumeRegistration!.release()).catch(() => undefined);
-      }
-      throw error;
+    const committedEvents = core.store.state.committedEvents;
+    const runAttachment = recoveredRunAttachment(core.store.state);
+    // Reconnecting the exact run authority has no run.attach command to wake
+    // provider restoration. Queue a unique, side-effect-free barrier before
+    // runnerd starts so every provider backend restores its durable session.
+    const providerCleanupStopCommandId =
+      sourceAttachmentTarget !== null && candidateRunnerState?.pendingProviderCleanup != null
+        ? core.prepareTurnStopForProviderCleanup(candidateRunnerState)
+        : null;
+    const recoveryProbeCommandId =
+      warmRecovery === null && exactAuthority && runAttachment === null
+        ? `command_resume_probe_${randomUUID().replaceAll("-", "")}`
+        : null;
+    if (recoveryProbeCommandId !== null) {
+      core.queueCommand(sourceAttachmentTarget ? "session.open" : "runner.drain", {}, recoveryProbeCommandId);
+      this.#openingCommandId = recoveryProbeCommandId;
     }
+    // A controller retry can open the exact authority after run.attach has
+    // already reached a durable outcome. Re-observe that command instead of
+    // silently waiting for an identity that a failed command can never emit.
+    // If attachment completed, replay only its latest identity event into the
+    // transport's in-memory evidence; session events are consumed internally
+    // and are not duplicated onto the provider notification stream.
+    this.#eventSourceSeq =
+      runAttachment !== null && runAttachment.providerIdentityEventIndex >= 0
+        ? committedEvents[runAttachment.providerIdentityEventIndex]!.sourceSeq -
+          1
+        : core.store.state.ackedSourceSeq;
+    const adoptedProviderIdentityIndex =
+      latestProviderIdentityEventIndex(committedEvents);
+    if (
+      this.options.adoptExistingRunner &&
+      exactAuthority &&
+      adoptedProviderIdentityIndex >= 0
+    ) {
+      this.#applyProviderIdentityEvent(
+        committedEvents[adoptedProviderIdentityIndex]!,
+      );
+    } else if (
+      (exactAuthority || warmRecovery !== null) &&
+      this.options.resumeProviderSession?.driverSessionId.trim() &&
+      this.options.resumeProviderSession.providerSessionId?.trim()
+    ) {
+      this.#threadId = this.options.resumeProviderSession.driverSessionId;
+      this.#sessionId = this.options.resumeProviderSession.providerSessionId;
+      if (this.options.resumeProviderSession.providerIdentity !== undefined) {
+        this.#providerIdentity = record(
+          structuredClone(this.options.resumeProviderSession.providerIdentity),
+        );
+      }
+      this.#checkpointProviderIdentityExpectation = {
+        driverSessionId: this.#threadId,
+        providerSessionId: this.#sessionId,
+        providerIdentity:
+          this.#providerIdentity === null
+            ? null
+            : structuredClone(this.#providerIdentity),
+      };
+      this.#diagnostic(
+        this.options.adoptExistingRunner && adoptedProviderIdentityIndex < 0
+          ? "restored adopted provider identity from the exact durable checkpoint after PRP event compaction; awaiting live confirmation"
+          : "restored provider identity from the exact durable checkpoint; awaiting live confirmation",
+      );
+    }
+    if (queuedSourceAttachment && this.#retainsSourceInputs() && this.options.recoveryPurpose !== "stop_cleanup"
+      && this.#checkpointProviderIdentityExpectation === null) {
+      if (!this.#threadId || !this.#sessionId) throw new Error("native_runner_warm_transition_completion_unproven");
+      const saved = this.options.resumeProviderSession;
+      this.#checkpointProviderIdentityExpectation = {
+        driverSessionId: saved?.driverSessionId ?? this.#threadId,
+        providerSessionId: saved?.providerSessionId ?? this.#sessionId,
+        providerIdentity: saved?.providerIdentity === undefined ? this.#providerIdentity : record(saved.providerIdentity),
+      };
+      this.#confirmCheckpointProviderIdentity({ threadId: this.#threadId, sessionId: this.#sessionId,
+        providerIdentity: this.#providerIdentity }, "committed queued attachment identity");
+    }
+    if (staged && !sourceAttachmentTarget) {
+      await this.options.onStagedRunAttachment?.(core, { sourceIdentity: staged.sourceIdentity,
+        targetIdentity: staged.targetIdentity, templateDigest: staged.templateDigest });
+      if (warmRecovery && this.options.adoptExistingRunner) core.prepareWarmTransitionAdoption({
+        transitionId: warmRecovery.transitionId, runnerState: warmRecovery.runnerState });
+    }
+    type RecoveryRegistration = Awaited<
+      ReturnType<
+        NonNullable<
+          CapabilityRunnerdCodexTransportOptions["controlPlaneRegistration"]
+        >
+      >
+    >;
+    let oldTransitionRegistration: RecoveryRegistration | null = null;
+    let newTransitionRegistration: RecoveryRegistration | null = null;
+    this.#assertStartupOpen();
+    const recoveringAttachment = warmRecovery || queuedSourceAttachment;
+    const queuedCommand = queuedSourceAttachment ? core.getCommand(queuedSourceAttachment.commandId!) : undefined;
+    const expectedRecoveryConnection = (warmRecovery?.proof.receipt.connection
+      ?? record(queuedCommand?.payload.paperclipNextAuthority).connection) as RunnerProcessConnection | undefined;
+    const recoverySource = warmRecovery?.proof.receipt.oldIdentity ?? queuedSourceAttachment?.sourceIdentity;
+    const recoveryTarget = warmRecovery?.proof.receipt.newIdentity ?? queuedSourceAttachment?.targetIdentity;
+    if (recoveringAttachment && this.options.controlPlaneRegistration) {
+      try {
+        if (!recoverySource || !recoveryTarget || !expectedRecoveryConnection
+          || (expectedRecoveryConnection.mode !== "connect" && !(staged && this.options.adoptExistingRunner
+            && this.options.warmTransitionRegistrationMode === "routed_same_endpoint"))) {
+          throw new Error("native_runner_warm_transition_requires_exact_owned_endpoint");
+        }
+        oldTransitionRegistration = await measureResumeStep("runner.resume.registration", () => this.#registerControlPlane(core, recoverySource));
+        this.#assertStartupOpen();
+        newTransitionRegistration = await measureResumeStep("runner.resume.registration", () => this.#registerControlPlane(core, recoveryTarget));
+        const connection = newTransitionRegistration.connection ?? { mode: "connect", connectUrl: newTransitionRegistration.connectUrl };
+        if (durableRecoveryInternals.canonicalJson(connection) !== durableRecoveryInternals.canonicalJson(expectedRecoveryConnection)) {
+          throw new Error("native_runner_warm_transition_registered_endpoint_mismatch");
+        }
+      } catch (error) {
+        await Promise.allSettled([oldTransitionRegistration, newTransitionRegistration].map(entry => Promise.resolve().then(() => entry?.release())));
+        throw error;
+      }
+    }
+    const registration = oldTransitionRegistration && newTransitionRegistration
+      ? recoveryIdentityMatches(warmRecovery?.runnerIdentity ?? queuedSourceAttachment!.sourceIdentity, recoverySource!)
+        ? oldTransitionRegistration : newTransitionRegistration
+      : this.options.controlPlaneRegistration
+        ? await measureResumeStep("runner.resume.registration", () => this.#registerControlPlane(core, this.#retainsSourceInputs() ? identity : this.#sourceRecoveryIdentity ?? undefined)) : null;
     this.#startupFailureCode =
       registration?.startupFailureCode ?? "runner_local_connect_failed";
     if (registration === null) {
