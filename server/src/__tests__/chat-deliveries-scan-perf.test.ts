@@ -21,6 +21,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { resolveChatOriginPublicationBindings } from "../services/issues.js";
+import { captureInboundQuery } from "./helpers/inbound-discovery-fixture.js";
 
 type ExplainNode = Record<string, unknown>;
 
@@ -268,33 +269,15 @@ describeEmbeddedPostgres(
     });
 
     it("earliestOpenConversationDelivery UNION ALL uses chat_deliveries_open_endpoint_idx with single-digit buffers", async () => {
-      const plan = await explainSql(
+      const captured = await captureInboundQuery(
         db,
-        `
-        SELECT * FROM (
-          SELECT * FROM chat_deliveries
-          WHERE endpoint_id = $1
-            AND state IN ('received', 'retry', 'processing')
-            AND event_kind NOT IN ('reaction_added', 'reaction_removed')
-            AND normalized_event->'conversation'->>'externalThreadId' = $2
-          UNION ALL
-          SELECT d.* FROM chat_actions a
-          INNER JOIN chat_deliveries d
-            ON d.id = a.delivery_id
-           AND d.company_id = a.company_id
-           AND d.endpoint_id = a.endpoint_id
-          WHERE a.endpoint_id = $1
-            AND a.kind = 'inbound_wakeup'
-            AND a.status IN ('issued', 'processing')
-            AND d.state = 'processed'
-            AND d.event_kind NOT IN ('reaction_added', 'reaction_removed')
-            AND d.normalized_event->'conversation'->>'externalThreadId' = $2
-        ) AS chat_deliveries
-        ORDER BY received_at ASC, id ASC
-        LIMIT 1
-        `,
-        [endpointId, "slack:C0:1"],
+        {
+          endpointId,
+          threadId: "slack:C0:1",
+        } as Parameters<typeof captureInboundQuery>[1],
+        "head",
       );
+      const plan = await explainSql(db, captured.sql, captured.params);
 
       expect(
         plan.scans.some((scan) =>
