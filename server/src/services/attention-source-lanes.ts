@@ -497,7 +497,12 @@ function loadJoinLane(options: AttentionSourceLaneOptions) {
   );
 }
 
-async function loadFailedRunLane(options: AttentionSourceLaneOptions) {
+function extractProviderHoldRunIds(recoveryRows: readonly RecoveryLaneRow[]) {
+  return recoveryRows.flatMap((row) =>
+    row.cause === "native_provider_usage_limit" && typeof row.evidence?.runId === "string" && UUID_RE.test(row.evidence.runId) ? [row.evidence.runId] : []);
+}
+
+async function loadFailedRunLane(options: AttentionSourceLaneOptions, recoveryPromise: ReturnType<typeof loadRecoveryLane>) {
   const { readDb, companyId, summaryOnly, includeAllSources, timing } = options;
   if (!includeAllSources) {
     return {
@@ -510,25 +515,19 @@ async function loadFailedRunLane(options: AttentionSourceLaneOptions) {
     };
   }
   return timing.time("lane_failed_runs", async () => {
-    const [exhausted, scheduled] = await Promise.all([
-      listAttentionExhaustedRuns(readDb, companyId, {
-        excludeClosedIssues: true,
-        compact: summaryOnly,
-      }),
+    const [exhausted, scheduled, { recoveryRows }] = await Promise.all([
+      listAttentionExhaustedRuns(readDb, companyId, { excludeClosedIssues: true, compact: summaryOnly }),
       scheduledProviderWaits(readDb, companyId),
+      recoveryPromise,
     ]);
+    const holdRunIds = new Set(extractProviderHoldRunIds(recoveryRows));
     const scheduledByRun = new Map(scheduled.map((run) => [run.id, run.limit]));
     const failedRows = [...exhausted, ...scheduled];
     const newerRunProbes = exhausted.flatMap((row) => {
-      if (scheduledByRun.has(row.id)) return [];
+      if (scheduledByRun.has(row.id) || holdRunIds.has(row.id)) return [];
       if (row.providerLimited && row.providerResumed) return [];
       if (row.settledProviderHold) return [];
-      return [{
-        id: row.id,
-        agentId: row.agentId,
-        issueId: row.boundTaskId ?? readRunIssueId(row.contextSnapshot),
-        createdAt: row.createdAt,
-      }];
+      return [{ id: row.id, agentId: row.agentId, issueId: row.boundTaskId ?? readRunIssueId(row.contextSnapshot), createdAt: row.createdAt }];
     });
     const failedRunsWithNewerRun = newerRunProbes.length > 0
       ? await listFailedRunsWithNewerRun(readDb, companyId, newerRunProbes)
@@ -655,9 +654,7 @@ async function loadReviewAndInteractionPreLane(
     return ids.length > 0 ? loadNewestSettledConfirmationAt(readDb, companyId, ids) : new Map<string, Date>();
   });
   const holdRunsPromise = recoveryPromise.then(({ recoveryRows }) => {
-    const ids = recoveryRows.flatMap((row) =>
-      row.cause === "native_provider_usage_limit" && typeof row.evidence?.runId === "string" && UUID_RE.test(row.evidence.runId)
-        ? [row.evidence.runId] : []);
+    const ids = extractProviderHoldRunIds(recoveryRows);
     return ids.length > 0
       ? providerHoldRuns(readDb, companyId, ids)
       : new Map<string, Awaited<ReturnType<typeof providerHoldRuns>> extends Map<string, infer V> ? V : never>();
@@ -770,7 +767,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
     const fastBlockedRootsPromise = loadFastBlockedRootsLane(options);
     const decisionsLanePromise = loadDecisionLane(options);
     const joinsPromise = loadJoinLane(options);
-    const failedLanePromise = loadFailedRunLane(options);
+    const failedLanePromise = loadFailedRunLane(options, recoveryPromise);
     const budgetIncidentsPromise = loadBudgetIncidentLane(options);
     const erroredAgentsPromise = loadErroredAgentLane(options);
 

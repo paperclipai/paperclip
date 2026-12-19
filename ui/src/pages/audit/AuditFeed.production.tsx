@@ -283,6 +283,7 @@ export function AuditFeed({
     queryFn: () => accessApi.getCurrentBoardAccess(),
     enabled: Boolean(companyId),
     staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const lacksAgentAuditPermission =
     evaluateBoardAccessPermission(boardAccess.data, companyId, "audit:view_agent_actions") === "denied";
@@ -293,13 +294,17 @@ export function AuditFeed({
 
   const agents = useQuery({
     queryKey: queryKeys.agents.list(companyId),
-    queryFn: () => agentsApi.list(companyId),
+    queryFn: ({ signal }) => agentsApi.list(companyId, { signal }),
     enabled: Boolean(companyId) && !skipLockedDirectoryReads,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const userDirectory = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId),
-    queryFn: () => accessApi.listUserDirectory(companyId),
+    queryFn: ({ signal }) => accessApi.listUserDirectory(companyId, { signal }),
     enabled: Boolean(companyId) && !skipLockedDirectoryReads,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const agentMap = useMemo(
@@ -352,11 +357,17 @@ export function AuditFeed({
       from: filters.from,
       to: filters.to,
     }),
-    queryFn: ({ pageParam }) =>
-      auditApi.listAgentActions(companyId, { ...filters, limit: PAGE_SIZE, cursor: pageParam ?? undefined }),
+    queryFn: ({ pageParam, signal }) =>
+      auditApi.listAgentActions(
+        companyId,
+        { ...filters, limit: PAGE_SIZE, cursor: pageParam ?? undefined },
+        { signal },
+      ),
     enabled: Boolean(companyId) && !boardAccessPendingForPrivileged && !clientPermissionDenied,
     initialPageParam: null as string | null,
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
     // The shared retry policy already covers this: a 403 never retries, a
     // transient failure pauses across an outage and retries with backoff.
   });
