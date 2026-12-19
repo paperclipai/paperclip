@@ -71,6 +71,32 @@ export const GENERATED_ACPX_SIDECAR_PROVIDER_POLICY_FIELDS = [
 
 export const GENERATED_ACPX_BACKGROUND_TASKS_MAX_LIVE = 9007199254740991;
 
+export const GENERATED_ACPX_TOOL_RESULT_IMAGES_SCHEMA = "paperclip.tool_result_images.v1";
+export const GENERATED_ACPX_TOOL_RESULT_MAX_IMAGES = 8;
+export const GENERATED_ACPX_TOOL_RESULT_IMAGE_MIME_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
+export const GENERATED_ACPX_TOOL_RESULT_IMAGE_DATA_PATTERN = /^[A-Za-z0-9+\/]+={0,2}$/;
+
+export type GeneratedAcpxToolResultImage = { data: string; mimeType: (typeof GENERATED_ACPX_TOOL_RESULT_IMAGE_MIME_TYPES)[number] };
+export type GeneratedAcpxToolResultImages = { result: unknown; images: GeneratedAcpxToolResultImage[] };
+
+export function readGeneratedAcpxToolResultImage(value: unknown): GeneratedAcpxToolResultImage | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const image = value as Record<string, unknown>;
+  if (Object.keys(image).some((key) => key !== "data" && key !== "mimeType")) return null;
+  if (typeof image.data !== "string" || image.data.length < 4 || !GENERATED_ACPX_TOOL_RESULT_IMAGE_DATA_PATTERN.test(image.data)) return null;
+  if (!(GENERATED_ACPX_TOOL_RESULT_IMAGE_MIME_TYPES as readonly unknown[]).includes(image.mimeType)) return null;
+  return { data: image.data, mimeType: image.mimeType as GeneratedAcpxToolResultImage["mimeType"] };
+}
+
+export function readGeneratedAcpxToolResultImages(value: unknown): GeneratedAcpxToolResultImages | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const envelope = value as Record<string, unknown>;
+  if (envelope.schema !== GENERATED_ACPX_TOOL_RESULT_IMAGES_SCHEMA || Object.keys(envelope).sort().join(",") !== "images,result,schema") return null;
+  if (!Array.isArray(envelope.images) || envelope.images.length < 1 || envelope.images.length > GENERATED_ACPX_TOOL_RESULT_MAX_IMAGES) return null;
+  const images = envelope.images.map(readGeneratedAcpxToolResultImage);
+  return images.every((image): image is GeneratedAcpxToolResultImage => image !== null) ? { result: envelope.result, images } : null;
+}
+
 export const GENERATED_ANTIGRAVITY_SWARM_PROVIDER_MODE = "swarm";
 export const GENERATED_ANTIGRAVITY_SWARM_ENVELOPE_SCHEMA = "paperclip.native-model-envelope.v3";
 export const GENERATED_ANTIGRAVITY_SWARM_REQUEST_FIELD = "swarmRequest";
