@@ -186,8 +186,16 @@ describeEmbeddedPostgres("responsibilityDashboardVersionService batched restore 
 
     expect(restoreResult.counts.linkDeleteCalls).toBe(1);
     expect(restoreResult.counts.linkInsertCalls).toBe(1);
-    expect(restoreResult.applied.events.filter((e) => e.action === "responsibility.unlinked")).toHaveLength(3);
-    expect(restoreResult.applied.events.filter((e) => e.action === "responsibility.linked")).toHaveLength(3);
+    const v1Links = snapshotV1.responsibilities[0]!.links!;
+    expect(
+      restoreResult.applied.events.map((e) => [e.action, `${e.details.targetType}:${e.details.targetId}`]),
+    ).toEqual([
+      ["responsibility.unlinked", `project:${createdProjects[2]!.id}`],
+      ["responsibility.unlinked", `project:${createdProjects[3]!.id}`],
+      ["responsibility.unlinked", `issue:${createdIssues[1]!.id}`],
+      ...v1Links.projectIds.map((id) => ["responsibility.linked", `project:${id}`]),
+      ...v1Links.issueIds.map((id) => ["responsibility.linked", `issue:${id}`]),
+    ]);
 
     const afterRestore = await svc.captureSnapshot(db, companyId, ownerUserId);
     expect(dashboardSnapshotHash(afterRestore)).toBe(dashboardSnapshotHash(snapshotV1));
