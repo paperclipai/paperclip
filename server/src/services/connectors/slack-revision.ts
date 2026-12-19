@@ -26,9 +26,11 @@ export async function slackAuthorizationRevision(
     sql`${toolProfileBindings.targetType} <> 'gateway'`,
     sql`(${toolProfileBindings.targetType} <> 'agent' or ${toolProfileBindings.targetId} = ${agentId})`,
   ];
-  if (scope?.issueId) {
+  if (scope && "issueId" in scope) {
     bindingConditions.push(
-      sql`(${toolProfileBindings.targetType} <> 'issue' or ${toolProfileBindings.targetId} = ${scope.issueId})`,
+      scope.issueId
+        ? sql`(${toolProfileBindings.targetType} <> 'issue' or ${toolProfileBindings.targetId} = ${scope.issueId})`
+        : sql`${toolProfileBindings.targetType} <> 'issue'`,
     );
   }
   if (scope && "projectId" in scope) {
@@ -75,13 +77,9 @@ export async function slackAuthorizationRevision(
           eq(toolProfiles.companyId, companyId),
           sql`exists (select 1 from bound_bindings where bound_bindings.profile_id = ${toolProfiles.id})`,
           sql`not (
-            coalesce(${toolProfiles.metadata}->>'source', '') in ('app_gallery_finish', 'tool_connection_install', 'connection_intent')
+            coalesce(${toolProfiles.metadata}->>'source', '') = 'connection_intent'
             and coalesce(${toolProfiles.metadata}->>'connectionId', '') <> ''
             and ${toolProfiles.metadata}->>'connectionId' <> ${connectionId}
-          )`,
-          sql`not (
-            ${toolProfiles.profileKey} like 'slack-bot:%'
-            and ${toolProfiles.profileKey} <> ${`slack-bot:${endpointId}`}
           )`,
         ),
       ),

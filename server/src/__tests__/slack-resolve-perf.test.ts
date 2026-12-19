@@ -269,28 +269,28 @@ describe.skipIf(!support.supported)("connectors.slack.resolve query budget and p
       expect(revisionReads[0]).toContain('"relevant_profiles"');
 
       const otherConnId = randomUUID();
-      const [unrelatedAppProfile] = await db
+      const [unrelatedIntentProfile] = await db
         .insert(toolProfiles)
         .values({
           companyId: f.company.id,
-          profileKey: `app:${otherConnId}`,
-          name: "Other app profile",
-          defaultAction: "deny",
+          profileKey: `connection-intent:${otherConnId}:${f.agent.id}`,
+          name: "Other connection intent profile",
+          defaultAction: "allow",
           status: "active",
-          metadata: { source: "app_gallery_finish", connectionId: otherConnId },
+          metadata: { source: "connection_intent", connectionId: otherConnId, agentId: f.agent.id },
         })
         .returning();
       await db.insert(toolProfileBindings).values({
         companyId: f.company.id,
-        profileId: unrelatedAppProfile!.id,
+        profileId: unrelatedIntentProfile!.id,
         targetType: "agent",
         targetId: f.agent.id,
       });
       await db.insert(toolProfileEntries).values({
         companyId: f.company.id,
-        profileId: unrelatedAppProfile!.id,
+        profileId: unrelatedIntentProfile!.id,
         selectorType: "tool_name",
-        toolName: "other_app_tool",
+        toolName: "other_intent_tool",
         effect: "include",
       });
       const [gatewayProfile] = await db
@@ -326,6 +326,83 @@ describe.skipIf(!support.supported)("connectors.slack.resolve query budget and p
         { issueId: f.issue.id, projectId: null },
       );
       expect(afterUnrelatedProfiles).toBe(directRevision);
+
+      const revBeforeNullIssueBinding = await slackAuthorizationRevision(
+        db,
+        f.company.id,
+        f.endpoints[0]!.endpoint.id,
+        f.endpoints[0]!.connection.id,
+        f.agent.id,
+        f.userId,
+        { issueId: null, projectId: null },
+      );
+      const [otherIssueProfile] = await db
+        .insert(toolProfiles)
+        .values({
+          companyId: f.company.id,
+          profileKey: `issue-${randomUUID()}`,
+          name: "Other issue profile",
+          defaultAction: "allow",
+          status: "active",
+        })
+        .returning();
+      await db.insert(toolProfileBindings).values({
+        companyId: f.company.id,
+        profileId: otherIssueProfile!.id,
+        targetType: "issue",
+        targetId: randomUUID(),
+      });
+      const revAfterNullIssueBinding = await slackAuthorizationRevision(
+        db,
+        f.company.id,
+        f.endpoints[0]!.endpoint.id,
+        f.endpoints[0]!.connection.id,
+        f.agent.id,
+        f.userId,
+        { issueId: null, projectId: null },
+      );
+      expect(revAfterNullIssueBinding).toBe(revBeforeNullIssueBinding);
+
+      const [otherAppProfile] = await db
+        .insert(toolProfiles)
+        .values({
+          companyId: f.company.id,
+          profileKey: `app:${otherConnId}`,
+          name: "Other app profile",
+          defaultAction: "deny",
+          status: "active",
+          metadata: { source: "app_gallery_finish", connectionId: otherConnId },
+        })
+        .returning();
+      await db.insert(toolProfileBindings).values({
+        companyId: f.company.id,
+        profileId: otherAppProfile!.id,
+        targetType: "agent",
+        targetId: f.agent.id,
+      });
+      const revOtherAppDeny = await slackAuthorizationRevision(
+        db,
+        f.company.id,
+        f.endpoints[0]!.endpoint.id,
+        f.endpoints[0]!.connection.id,
+        f.agent.id,
+        f.userId,
+        { issueId: f.issue.id, projectId: null },
+      );
+      await db
+        .update(toolProfiles)
+        .set({ defaultAction: "allow" })
+        .where(eq(toolProfiles.id, otherAppProfile!.id));
+      const revOtherAppAllow = await slackAuthorizationRevision(
+        db,
+        f.company.id,
+        f.endpoints[0]!.endpoint.id,
+        f.endpoints[0]!.connection.id,
+        f.agent.id,
+        f.userId,
+        { issueId: f.issue.id, projectId: null },
+      );
+      expect(revOtherAppAllow).not.toBe(revOtherAppDeny);
 
       await db
         .update(toolProfiles)

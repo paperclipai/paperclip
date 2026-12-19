@@ -2291,12 +2291,21 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       if (cachedEntryState !== undefined) {
         entryState = cachedEntryState;
       } else if (cache && cacheState) {
-        const allActiveCandidateProfileIds: string[] = [];
-        for (let i = 0; i < candidateProfiles.length; i += 1) {
-          const profile = candidateProfiles[i]!;
-          if (profile.status === "active") allActiveCandidateProfileIds.push(profile.id);
+        const includeAdditiveAppProfiles = gateway?.defaultProfileMode !== "gateway_only";
+        const batchBindings = includeAdditiveAppProfiles
+          ? effectiveToolProfileBindings(
+              matchingBindings,
+              candidateProfiles,
+              null,
+              { includeAdditiveAppProfiles: true },
+            )
+          : activeBindings;
+        const batchActiveProfileIds: string[] = [];
+        for (const id of profileIdsInBindingOrder(batchBindings)) {
+          const profile = profilesById.get(id);
+          if (profile && profile.status === "active") batchActiveProfileIds.push(profile.id);
         }
-        const allEntriesKey = `all-profile-entries:${ctx.companyId}:${sortedIdKey(allActiveCandidateProfileIds)}`;
+        const allEntriesKey = `all-profile-entries:${ctx.companyId}:${sortedIdKey(batchActiveProfileIds)}`;
         const cachedAllByProfile = cacheState.resolved.get(allEntriesKey) as ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>> | undefined;
         const allByProfile = cachedAllByProfile !== undefined
           ? cachedAllByProfile
@@ -2306,47 +2315,47 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
                 .from(toolProfileEntries)
                 .where(and(
                   eq(toolProfileEntries.companyId, ctx.companyId),
-                  inArray(toolProfileEntries.profileId, allActiveCandidateProfileIds),
+                  inArray(toolProfileEntries.profileId, batchActiveProfileIds),
                 ));
               return indexProfileEntriesByProfile(rows);
             });
-        const entries: Array<typeof toolProfileEntries.$inferSelect> = [];
-        const slicedEntriesByProfile = new Map<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>>();
-        let entryConnectionIds: Set<string> | null = null;
-        let hasTimeWindowConditions = false;
-        for (let i = 0; i < activeProfileIds.length; i += 1) {
-          const profileId = activeProfileIds[i]!;
-          const profileEntries = allByProfile.get(profileId);
-          if (!profileEntries || profileEntries.length === 0) continue;
-          slicedEntriesByProfile.set(profileId, profileEntries);
-          for (let j = 0; j < profileEntries.length; j += 1) {
-            const entry = profileEntries[j]!;
-            entries.push(entry);
-            if (entry.connectionId) {
-              if (!entryConnectionIds) entryConnectionIds = new Set();
-              entryConnectionIds.add(entry.connectionId);
-            }
-            if (!hasTimeWindowConditions && entryHasTimeWindowCondition(entry)) {
-              hasTimeWindowConditions = true;
+        entryState = await cachedRead(cache, cacheState, entriesKey, async () => {
+          const entries: Array<typeof toolProfileEntries.$inferSelect> = [];
+          const slicedEntriesByProfile = new Map<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>>();
+          let entryConnectionIds: Set<string> | null = null;
+          let hasTimeWindowConditions = false;
+          for (let i = 0; i < activeProfileIds.length; i += 1) {
+            const profileId = activeProfileIds[i]!;
+            const profileEntries = allByProfile.get(profileId);
+            if (!profileEntries || profileEntries.length === 0) continue;
+            slicedEntriesByProfile.set(profileId, profileEntries);
+            for (let j = 0; j < profileEntries.length; j += 1) {
+              const entry = profileEntries[j]!;
+              entries.push(entry);
+              if (entry.connectionId) {
+                if (!entryConnectionIds) entryConnectionIds = new Set();
+                entryConnectionIds.add(entry.connectionId);
+              }
+              if (!hasTimeWindowConditions && entryHasTimeWindowCondition(entry)) {
+                hasTimeWindowConditions = true;
+              }
             }
           }
-        }
-        const entriesByProfile: ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>> =
-          slicedEntriesByProfile.size === 0 ? EMPTY_PROFILE_ENTRIES_BY_PROFILE : slicedEntriesByProfile;
-        if (slicedEntriesByProfile.size > 0) {
-          compiledProfileEntryIndices.set(
-            slicedEntriesByProfile,
-            compiledProfileEntryIndices.get(allByProfile) ?? new Map(),
-          );
-        }
-        entryState = {
-          entries,
-          entriesByProfile,
-          entryConnectionIds: entryConnectionIds ?? EMPTY_STRING_SET,
-          hasTimeWindowConditions,
-        };
-        cache.set(entriesKey, Promise.resolve(entryState));
-        cacheState.resolved.set(entriesKey, entryState);
+          const entriesByProfile: ReadonlyMap<string, ReadonlyArray<typeof toolProfileEntries.$inferSelect>> =
+            slicedEntriesByProfile.size === 0 ? EMPTY_PROFILE_ENTRIES_BY_PROFILE : slicedEntriesByProfile;
+          if (slicedEntriesByProfile.size > 0) {
+            compiledProfileEntryIndices.set(
+              slicedEntriesByProfile,
+              compiledProfileEntryIndices.get(allByProfile) ?? new Map(),
+            );
+          }
+          return {
+            entries,
+            entriesByProfile,
+            entryConnectionIds: entryConnectionIds ?? EMPTY_STRING_SET,
+            hasTimeWindowConditions,
+          };
+        });
       } else {
         const entries = await db
           .select()
