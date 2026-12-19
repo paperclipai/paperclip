@@ -15056,6 +15056,7 @@ describe("native warm session supervision", () => {
       await run(next, { ...db, select: (columns?: Record<string, unknown>) => columns?.status && columns?.runnerProfileJson
         ? { from: () => ({ where: () => ({ limit: () => Promise.resolve([{ status: "succeeded", runnerProfileJson: { nativeExecutionInput: first } }]) }) }) }
         : db.select(columns as never) } as unknown as Db);
+      expect(factory).toHaveBeenCalledTimes(2);
       expect(factory.mock.calls[1]?.[1].binding.runId).toBe(next.binding.runId);
       expect(state.execute).toHaveBeenCalledTimes(2);
     });

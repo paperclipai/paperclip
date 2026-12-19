@@ -554,7 +554,11 @@ export class PaperclipRunnerToolAuthority {
   /** Reserve the exact first-party and discovery definitions before any catalog reads. */
   async prepareDirectTools() {
     if (this.binding.firstPartyOnly || this.binding.museRuntime || this.binding.nativeReview || this.binding.workMode === "skill_test") return;
-    await this.binding.assignedMcpTools?.prepareDirectTools?.(this.definitions());
+    const existingDirect = new Set(this.binding.assignedMcpTools?.directToolNames ?? []);
+    const reserved = existingDirect.size > 0
+      ? this.definitions().filter(def => !(typeof def.name === "string" && existingDirect.has(def.name)))
+      : this.definitions();
+    await this.binding.assignedMcpTools?.prepareDirectTools?.(reserved);
   }
 
   definitions(): Array<Record<string, unknown>> {

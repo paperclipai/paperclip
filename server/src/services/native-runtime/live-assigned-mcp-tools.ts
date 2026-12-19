@@ -54,16 +54,17 @@ export function warmAppCatalog() {
   let disposed = false;
   return {
     async matches(previous: AssignedMcpTools | undefined, next: AssignedMcpTools | undefined) {
-      let matched = false;
+      let kept = false;
       try {
         if (disposed || !previous?.reservedDefinitions || !next?.prepareDirectTools) return false;
         await next.prepareDirectTools(previous.reservedDefinitions);
-        if (disposed || !next.catalogDigest || next.catalogDigest !== previous.catalogDigest) return false;
+        if (disposed) return false;
+        prepared?.close?.();
         prepared = next;
-        matched = true;
-        return true;
+        kept = true;
+        return Boolean(next.catalogDigest && next.catalogDigest === previous.catalogDigest);
       } finally {
-        if (!matched) next?.close?.();
+        if (!kept) next?.close?.();
       }
     },
     take() {
@@ -92,16 +93,26 @@ export function createLiveAssignedMcpTools(input: {
   let selected: Awaited<ReturnType<typeof catalog.select>> | undefined;
   let deferred = false;
   let reservedDefinitions: AssignedMcpTools["reservedDefinitions"];
+  let reservedDigest: string | undefined;
   const directRefs = new Map<string, string>();
   const isReadOnlyTool = (call: { tool: string }) =>
     call.tool === SEARCH_TOOL || selected?.actions.get(call.tool)?.risk === "read";
 
   return {
     async prepareDirectTools(reserved) {
-      if (deferred || selected) return;
-      reservedDefinitions = reserved;
-      selected = await catalog.select(budget, reserved);
-      for (const [name, action] of selected.actions) directRefs.set(name, action.ref);
+      if (deferred) return;
+      const normalizedReserved = directRefs.size > 0
+        ? reserved.filter(def => !(typeof def.name === "string" && directRefs.has(def.name)))
+        : reserved;
+      const nextReservedDigest = hashToolValue(normalizedReserved);
+      if (selected && reservedDigest === nextReservedDigest) return;
+      const nextSelected = await catalog.select(budget, normalizedReserved);
+      if (deferred) return;
+      reservedDefinitions = normalizedReserved;
+      reservedDigest = nextReservedDigest;
+      selected = nextSelected;
+      directRefs.clear();
+      for (const [name, action] of nextSelected.actions) directRefs.set(name, action.ref);
     },
     get reservedDefinitions() { return reservedDefinitions; },
     get directToolNames() { return [...directRefs.keys()]; },
@@ -113,6 +124,7 @@ export function createLiveAssignedMcpTools(input: {
     deferDirectTools() {
       deferred = true;
       selected = undefined;
+      reservedDigest = undefined;
       directRefs.clear();
     },
     definitions() {
