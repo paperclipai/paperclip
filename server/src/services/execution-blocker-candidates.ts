@@ -1,5 +1,6 @@
-import { and, eq, inArray, not, or, sql, type SQL } from "drizzle-orm";
+import { and, eq, not, or, sql, type SQL } from "drizzle-orm";
 import { heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { preparedStatements } from "./prepared-statements.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { neverStartedDispatchCancellationPredicate } from "./pre-dispatch-review-wait.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
@@ -60,13 +61,16 @@ export function unreconciledNativeExportRowCandidateSql() {
     or(
       and(
         or(
-          inArray(issueRecoveryActions.status, ["active", "escalated"]),
-          and(eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.resolutionNote, "new_source_execution_path")),
+          sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+          and(
+            sql`${issueRecoveryActions.status} = 'resolved'`,
+            sql`${issueRecoveryActions.resolutionNote} = 'new_source_execution_path'`,
+          ),
         ),
         sql`${issueRecoveryActions.evidence}->'executionReconciliation'->'workspaceReconstruction' is null`,
       ),
       and(
-        eq(issueRecoveryActions.status, "resolved"),
+        sql`${issueRecoveryActions.status} = 'resolved'`,
         sql`${issueRecoveryActions.evidence}->'executionReconciliation'->'workspaceReconstruction'->>'schema' = 'paperclip.workspace-reconstruction.v1'`,
         sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
       ),
@@ -108,6 +112,70 @@ export function classifyCandidateAction(action: CandidateBlockerAction): Candida
   };
 }
 
+type VerifyExportMode = "0" | "a" | "s";
+type VerifyCandidateShape = `${"1" | "m"}:${"0" | "1"}:${"0" | "1"}:${"0" | "1"}:${VerifyExportMode}:${"0" | "1"}`;
+
+let nextRestorePredicateId = 0;
+const verifyCandidateStatementsByPredicate = new WeakMap<
+  () => SQL,
+  (db: Db, shape: VerifyCandidateShape) => ReturnType<typeof prepareVerifyCandidateStatement>
+>();
+
+function prepareVerifyCandidateStatement(
+  db: Db,
+  shape: VerifyCandidateShape,
+  restoreHoldReleasedPredicate: () => SQL,
+  predicateId: number,
+) {
+  const [arity, legacy, nonRestore, shutdown, exportMode, restoreRelease] = shape.split(":") as [
+    "1" | "m", "0" | "1", "0" | "1", "0" | "1", VerifyExportMode, "0" | "1",
+  ];
+  const predicates: (SQL | undefined)[] = [
+    eq(issueRecoveryActions.companyId, sql.placeholder("companyId")),
+    arity === "1"
+      ? eq(issueRecoveryActions.id, sql.placeholder("actionId"))
+      : sql`${issueRecoveryActions.id} = any(${sql.placeholder("actionIds")}::uuid[])`,
+  ];
+  if (legacy === "1") {
+    predicates.push(not(conversationRecoveryActionPredicate()!));
+  }
+  if (nonRestore === "1") {
+    predicates.push(
+      not(preDispatchExecutionWaitRecoveryActionPredicate()),
+      not(neverStartedDispatchCancellationExclusionSql()),
+    );
+  }
+  if (shutdown === "1") {
+    predicates.push(not(legacyShutdownBeforeDispatchExclusionSql()));
+  }
+  if (exportMode === "a") {
+    predicates.push(unreconciledNativeExportPredicate());
+  } else if (exportMode === "s") {
+    predicates.push(or(unreconciledNativeExportPredicate(), effectiveReconciliationHoldPredicate()));
+  }
+  if (restoreRelease === "1") {
+    predicates.push(not(restoreHoldReleasedPredicate()));
+  }
+  const statementSuffix = shape.replaceAll(":", "_");
+  return db
+    .select({ id: issueRecoveryActions.id })
+    .from(issueRecoveryActions)
+    .where(and(...predicates))
+    .prepare(`exec_blocker_verify_${predicateId}_${statementSuffix}`);
+}
+
+function getVerifyCandidateStatements(restoreHoldReleasedPredicate: () => SQL) {
+  let statements = verifyCandidateStatementsByPredicate.get(restoreHoldReleasedPredicate);
+  if (!statements) {
+    const predicateId = ++nextRestorePredicateId;
+    statements = preparedStatements((db: Db, shape: VerifyCandidateShape) =>
+      prepareVerifyCandidateStatement(db, shape, restoreHoldReleasedPredicate, predicateId),
+    );
+    verifyCandidateStatementsByPredicate.set(restoreHoldReleasedPredicate, statements);
+  }
+  return statements;
+}
+
 export function verifyCandidateRecoveryActions(
   db: Db,
   companyId: string,
@@ -115,33 +183,16 @@ export function verifyCandidateRecoveryActions(
   restoreHoldReleasedPredicate: () => SQL,
 ) {
   if (!entries.length) return Promise.resolve([] as Array<{ id: string }>);
-  const predicates: (SQL | undefined)[] = [
-    eq(issueRecoveryActions.companyId, companyId),
-    entries.length === 1
-      ? eq(issueRecoveryActions.id, entries[0]!.action.id)
-      : inArray(issueRecoveryActions.id, entries.map((entry) => entry.action.id)),
-  ];
-  if (entries.some((e) => e.meta.isLegacyReconciliation)) {
-    predicates.push(not(conversationRecoveryActionPredicate()!));
-  }
-  if (entries.some((e) => e.meta.needsLegacyNonRestoreExclusions)) {
-    predicates.push(
-      not(preDispatchExecutionWaitRecoveryActionPredicate()),
-      not(neverStartedDispatchCancellationExclusionSql()),
-    );
-  }
-  if (entries.some((e) => e.meta.needsLegacyShutdownExclusion)) {
-    predicates.push(not(legacyShutdownBeforeDispatchExclusionSql()));
-  }
+  const arity = entries.length === 1 ? "1" : "m";
+  const legacy = entries.some((e) => e.meta.isLegacyReconciliation) ? "1" : "0";
+  const nonRestore = entries.some((e) => e.meta.needsLegacyNonRestoreExclusions) ? "1" : "0";
+  const shutdown = entries.some((e) => e.meta.needsLegacyShutdownExclusion) ? "1" : "0";
   const anyExport = entries.some((e) => e.meta.isExportCause);
-  const allExport = entries.every((e) => e.meta.isExportCause);
-  if (anyExport) {
-    predicates.push(allExport
-      ? unreconciledNativeExportPredicate()
-      : or(unreconciledNativeExportPredicate(), effectiveReconciliationHoldPredicate()));
-  }
-  if (entries.some((e) => e.meta.needsRestoreReleaseCheck)) {
-    predicates.push(not(restoreHoldReleasedPredicate()));
-  }
-  return db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(...predicates));
+  const exportMode: VerifyExportMode = !anyExport ? "0" : entries.every((e) => e.meta.isExportCause) ? "a" : "s";
+  const restoreRelease = entries.some((e) => e.meta.needsRestoreReleaseCheck) ? "1" : "0";
+  const shape: VerifyCandidateShape = `${arity}:${legacy}:${nonRestore}:${shutdown}:${exportMode}:${restoreRelease}`;
+  const stmt = getVerifyCandidateStatements(restoreHoldReleasedPredicate)(db, shape);
+  return arity === "1"
+    ? stmt.execute({ companyId, actionId: entries[0]!.action.id })
+    : stmt.execute({ companyId, actionIds: entries.map((entry) => entry.action.id) });
 }
