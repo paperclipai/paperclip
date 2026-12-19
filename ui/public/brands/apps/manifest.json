@@ -859,6 +859,13 @@
       "darkAsset": "/brands/apps/granola-dark.svg"
     },
     {
+      "slug": "greptile",
+      "provider": "Greptile",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/greptile.svg",
+      "darkAsset": "/brands/apps/greptile-dark.svg"
+    },
+    {
       "slug": "growthbook",
       "provider": "GrowthBook",
       "catalogVisible": true,
