@@ -68,10 +68,12 @@ POST   /api/companies/{companyId}/record-databases/{dbRef}/records
 POST   /api/companies/{companyId}/record-databases/{dbRef}/records/upsert
 POST   /api/companies/{companyId}/record-databases/{dbRef}/records/query
 GET    /api/companies/{companyId}/record-databases/{dbRef}/records/{recordRef}
+POST   /api/companies/{companyId}/records/batch-hydrate
 GET    /api/companies/{companyId}/records/{recordId}
 PATCH  /api/companies/{companyId}/records/{recordId}
 ```
 
+- `POST /records/batch-hydrate` hydrates up to 50 `recordIds` and up to 50 `databaseIds` (all UUIDs) in one company-scoped request, with optional `includeArchived` (default `false`). Returns `{ records, redactedRecordIds, missingRecordIds, databases, redactedDatabaseIds, missingDatabaseIds }`: records in databases the caller cannot `read` appear in `redactedRecordIds` without leaking their `databaseId`, while missing, cross-company, or excluded archived records appear in `missingRecordIds`. `databases` includes active (non-archived) readable databases from both explicit `databaseIds` and returned readable `records`, matching `GET /record-databases/{dbRef}` (`archived` databases are omitted and reported in `missingDatabaseIds` when explicitly requested).
 - `POST /records/upsert` matches active records within the target database in priority order: (1) `id` (returns `404` if `id` is supplied and not found in the target database), (2) `recordKey`, (3) `(externalRef.provider, externalRef.objectType, externalRef.externalId)`, (4) `naturalKeyHash`. Returns `201` (`created: true`) or `200` (`created: false`).
 - `PATCH /records/{recordId}` updates `title`, `properties`, `recordKey`, `externalRef`, `body`, `position`, `issueIds`, or `archived` (`true` to archive, `false` to restore). Single-record `GET` endpoints support `?includeArchived=true`.
 - Optimistic concurrency: pass `expectedGeneration` on `PATCH /records/{recordId}`, `POST /records/upsert`, document edits, relation mutations, or attachment changes. Stale generations return `409` (`code: "record_generation_conflict"`).
@@ -94,3 +96,20 @@ DELETE /api/companies/{companyId}/records/{recordId}/attachments/{assetId}
 - `POST` / `DELETE /records/{recordId}/relations` atomically links or unlinks `{ column, targetRecords, expectedGeneration? }` (visible from both forward and paired reverse columns).
 - `POST` / `DELETE /records/{recordId}/issues` and `GET /api/issues/{issueId}/records` manage typed record-to-task links (`related`, `work`, `origin`, `output`), enforcing `issue:read` on task visibility.
 - `POST /records/{recordId}/attachments` accepts `multipart/form-data` with field `file` plus optional `column` and `expectedGeneration`, uploading a new company `assets` row and binding it to a `files` column or inline page attachments (`column` omitted). Existing readable company assets can also be bound to a `files` column by passing their asset UUIDs in `properties.<filesColumnKey>` on `POST` or `PATCH` record calls. Asset content reads (`GET /api/assets/{assetId}/content`) enforce `read` permission on record databases referencing that asset.
+
+## Document Revision History & Property Change Audit Log
+
+```
+GET    /api/companies/{companyId}/records/{recordId}/document/revisions
+GET    /api/companies/{companyId}/records/{recordId}/document/revisions/{revisionId}
+POST   /api/companies/{companyId}/records/{recordId}/document/revisions/{revisionId}/restore
+GET    /api/companies/{companyId}/records/{recordId}/history
+```
+
+- **Permissions:** All read endpoints require `read` permission on the record's database (including archived records). `POST .../restore` requires `update` permission and writes an activity log entry (`record.document_restored`).
+- `GET /records/{recordId}/document/revisions` lists immutable document revisions newest-first with keyset pagination (`limit` 1–100, default 30; `cursor` from `nextCursor`). Full Markdown `body` strings are omitted by default; pass `?includeBody=true` to reconstruct and include them. Unchanged body writes are suppressed and do not append duplicate revisions.
+- `GET /records/{recordId}/document/revisions/{revisionId}` fetches a single revision by revision UUID or 1-based `revisionNumber`, reconstructing its full Markdown `body` from keyframe/delta storage when applicable.
+- `POST /records/{recordId}/document/revisions/{revisionId}/restore` accepts `{ expectedGeneration? }` and appends a **new** revision with the target revision's body (preserving linear immutable history), increments `records.generation`, and records a `document_updated` audit entry. Returns `409` (`code: "record_generation_conflict"`) if `expectedGeneration` does not match the current record generation (or if the target revision is already the latest body).
+- `GET /records/{recordId}/history` returns cursor-paginated sparse audit entries (`record_changes`) ordered newest-first by `(generation DESC, createdAt DESC, id DESC)` (`limit` 1–100, default 30; `cursor` from `nextCursor`).
+  - **Filters:** `kind` (`created`, `updated`, `archived`, `restored`, `document_updated`, `relations_changed`, `attachments_changed`, `issues_changed` — matching both primary `eventKind` and mixed edits containing that change type), `actorType` (`user`, `agent`, `system`), and `columnId` (column UUID).
+  - **Redaction:** Unreadable restricted-database relation targets are returned in `relatedRecordTitles` as `{ title: "Private record", redacted: true }`. Task references (`field: "issues"`) are checked against `issue:read` and `hiddenAt IS NULL`; unauthorized or hidden tasks are redacted to `{ issueId: null, identifier: null, redacted: true }` without disclosing task IDs, identifiers, or relationship metadata.

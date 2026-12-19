@@ -1,3 +1,4 @@
+import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
@@ -7,6 +8,7 @@ import { updateAgentConfigurationInTransaction } from "../services/agent-configu
 import { approvals, issueApprovals } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
+import { clearMembershipReadCacheForDb } from "../services/membership-read-cache.js";
 // Background plan observations have their own provider-fixture coverage. Runtime
 // auth tests must not send the selected fixture credentials to a real provider.
 vi.mock("../services/subscription-refresh.js", () => ({ refreshSubscriptionConnection: vi.fn().mockResolvedValue(undefined) }));
@@ -1753,7 +1755,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, saved.grantId));
     await expect(service.select({ ...input, binding: selected, userId: "alice", adapterType: "codex_local", model: "openai/gpt-5.4" })).rejects.toThrow("Reconnect");
   });
-  it.each(["openrouter", "gateway"] as const)("preserves Claude custom headers for managed %s connections", async (kind) => {
+  it.each([["openrouter", false], ["gateway", false], ["openrouter", true], ["gateway", true]] as const)("preserves Claude custom headers for managed %s connections (restricted instance %s)", async (kind, restricted) => {
     const provider = kind === "openrouter" ? "openrouter" : "anthropic";
     const routing = { kind, protocol: "messages", auth: "bearer", ...(kind === "gateway" ? { baseUrl: "https://gateway.example/v1" } : {}), models: [] } as const;
     const saved = await service.save(companyId, "alice", { provider, method: "api_key", name: `Headers ${kind}`, ownership: "personal", allAgents: true, agentIds: [], routing: { ...routing, models: [] } }, "fixture-credential");
@@ -1762,13 +1764,14 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     const reference = { type: "secret_ref", secretId: randomUUID(), version: "latest" };
     const inherited = process.env.ANTHROPIC_CUSTOM_HEADERS;
     process.env.ANTHROPIC_CUSTOM_HEADERS = "X-Gateway-Route: inherited-route";
+    const restoreRestriction = setHostProcessRestriction(() => restricted);
     try {
       for (const adapterType of ["claude_local", "paperclip_runner"]) {
         for (const configured of [customHeaders, reference, undefined]) {
           const runtime = await prepareManagedAiRuntime(db, { companyId, agentId, responsibleUserId: "alice", binding: selected, adapterType,
             config: { provider: "acpx", acpxAgent: "claude", env: configured === undefined ? {} : { ANTHROPIC_CUSTOM_HEADERS: configured } } });
           try {
-            const effective = configured ?? process.env.ANTHROPIC_CUSTOM_HEADERS;
+            const effective = configured ?? (restricted ? "" : process.env.ANTHROPIC_CUSTOM_HEADERS);
             const expected = kind === "openrouter" && typeof effective === "string"
               ? openRouterClaudeHeaders(effective)
               : configured;
@@ -1777,6 +1780,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
         }
       }
     } finally {
+      restoreRestriction();
       if (inherited === undefined) delete process.env.ANTHROPIC_CUSTOM_HEADERS;
       else process.env.ANTHROPIC_CUSTOM_HEADERS = inherited;
     }
@@ -2664,6 +2668,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       await db.insert(connectionGrants).values(ids.map(connectionId => ({ ...grant, id: randomUUID(), connectionId })));
       selects.mockClear();
       invalidateInstanceSettingsCache();
+      clearMembershipReadCacheForDb(db);
       const large = await request(app).get(url);
       largeQueries = selects.mock.calls.length;
       expect(large.status).toBe(200);

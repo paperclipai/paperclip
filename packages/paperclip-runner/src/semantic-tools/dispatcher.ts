@@ -1,5 +1,6 @@
 import { toolInputVariantError } from "../contracts/tool-input-variants.js";
 import { Ajv2020, type ValidateFunction } from "ajv/dist/2020.js";
+import { FinishTaskInputError, normalizeFinishTaskPayload } from "../protocol-actions/finish-task-payload.js";
 import type {
   CapabilityCommandOutcome,
   CapabilityJsonValue,
@@ -222,6 +223,10 @@ export class CapabilitySemanticDispatcher {
             "upsert_record" as const,
             "update_record" as const,
             "attach_record_file" as const,
+            "upsert_requirement" as const,
+            "set_record_requirements" as const,
+            "inspect_work_frontier" as const,
+            "create_coordinated_tasks" as const,
           ])],
         },
         this.options.explicitClaims ?? context.capabilities,
@@ -401,9 +406,19 @@ export class CapabilitySemanticDispatcher {
           title: requiredString(input.title),
         };
         break;
-      case "finish_task":
-        command = { kind: "finish_task", taskId, summary: requiredString(input.summary) };
+      case "finish_task": {
+        let structured: ReturnType<typeof normalizeFinishTaskPayload>;
+        try {
+          structured = normalizeFinishTaskPayload(input);
+        } catch (err) {
+          throw new SemanticDispatchFailure(
+            "input_invalid",
+            err instanceof Error ? err.message : "Invalid finish_task structured payload.",
+          );
+        }
+        command = { kind: "finish_task", taskId, summary: requiredString(input.summary), ...structured };
         break;
+      }
       case "block_task":
         command = { kind: "block_task", taskId, reason: requiredString(input.reason), blockedByTaskIds: optionalStringArray(input.blockedByTaskIds) };
         break;

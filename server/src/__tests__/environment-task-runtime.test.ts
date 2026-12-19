@@ -52,10 +52,26 @@ describe("stopped Runner checkpoint settlement", () => {
   const idle = () => ({ schema: "paperclip.runner.durable.state.v1", lifecycle: "ready", lastControllerCommandSeq: 7,
     ackedSourceSeq: 11, nextSourceSeq: 12, outbox: [] as unknown[], processedCommands: { done: { status: "completed" } } as Record<string, unknown>,
     pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null } as Record<string, unknown>);
-  it("treats only a ready journal at a fully settled cut as suspended", () => {
+  it("treats ready or fresh-bootstrap transport-exit journals at a fully settled cut as suspended", () => {
     expect(isSettledReadyRunnerState(idle())).toBe(true);
+    for (const recoverableFailure of [
+      "lease_expired_requires_bootstrap",
+      "transport_reconnect_deadline_exceeded",
+      "transport_reconnect_grace_exceeded",
+    ] as const) {
+      expect(
+        isSettledReadyRunnerState({ ...idle(), lifecycle: "recoverable_failure", recoverableFailure }),
+        recoverableFailure,
+      ).toBe(true);
+      expect(
+        isSettledReadyRunnerState({ ...idle(), lifecycle: "recoverable_failure", recoverableFailure, outbox: [{ sourceSeq: 12 }] }),
+        `${recoverableFailure} with pending outbox`,
+      ).toBe(false);
+    }
     for (const change of [
-      { lifecycle: "suspended" }, { lifecycle: "recoverable_failure" }, { lifecycle: "backpressure" }, { schema: "unknown" },
+      { lifecycle: "suspended" }, { lifecycle: "recoverable_failure" },
+      { lifecycle: "recoverable_failure", recoverableFailure: "provider_failed" },
+      { lifecycle: "backpressure" }, { schema: "unknown" },
       { outbox: [{ sourceSeq: 12 }] }, { outbox: undefined }, { ackedSourceSeq: 10 }, { nextSourceSeq: 0 }, { nextSourceSeq: undefined },
       { processedCommands: { turn: { status: "pending" } } }, { processedCommands: { turn: { status: "indeterminate" } } },
       { processedCommands: { turn: {} } }, { processedCommands: undefined }, { processedCommands: [] },
@@ -112,7 +128,15 @@ describe("plugin-provided Runner execution", () => {
     release();
     const result = await checked;
     if (preparationStopped) { expect(result).toEqual({ value: "completed", error: null }); expect(operations).toEqual(["stop", "status", "complete"]); }
-    else { expect(result.error?.message).toContain("termination is unconfirmed"); expect(fixture.sets).toContainEqual(expect.objectContaining({ status: "pending_cleanup", cleanupStatus: "failed" })); }
+    else {
+      expect(result.error?.message).toContain("termination is unconfirmed");
+      expect((result.error as { cleanupDiagnostic?: unknown })?.cleanupDiagnostic).toMatchObject({
+        stage: "status",
+        terminationConfirmed: false,
+        reason: "termination_unconfirmed",
+      });
+      expect(fixture.sets).toContainEqual(expect.objectContaining({ status: "pending_cleanup", cleanupStatus: "failed" }));
+    }
   });
   it.each([true, false])("checks startup preparation proof after resume observed the stop (%s)", async preparationStopped => {
     const value = row();
@@ -784,7 +808,12 @@ describe("plugin-provided Runner execution", () => {
     workers.call.mockRejectedValueOnce(new JsonRpcCallError({ code: -32003, message: "secret-provider-token-123" }));
     const timeoutError = await executeEnvironmentTask(database().db, workers as never, { companyId: "company", leaseId, operation: submit }).catch(caught => caught);
     expect(timeoutError.message).toBe("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying");
-    expect(timeoutError.pluginTaskError).toEqual({ operation: "submit", rpcErrorCode: "timeout" });
+    expect(timeoutError.pluginTaskError).toEqual({
+      operation: "submit",
+      rpcErrorCode: "timeout",
+      cause: "rpc_timeout",
+      retryable: true,
+    });
     expect(JSON.stringify({ ...timeoutError, message: timeoutError.message })).not.toContain("secret-provider-token-123");
     expect(timeoutError.cause).toBeUndefined();
 
@@ -798,6 +827,7 @@ describe("plugin-provided Runner execution", () => {
       operation: "submit",
       errorCode: "runner_revision_mismatch",
       rpcErrorCode: "worker_error",
+      retryable: true,
     });
     expect(JSON.stringify({ ...mismatchError, message: mismatchError.message })).not.toContain("secret-revision-token-456");
 
@@ -813,9 +843,117 @@ describe("plugin-provided Runner execution", () => {
       operation: "submit",
       rpcErrorCode: "worker_error",
       workspaceFailureReason: "storage_grant_unavailable",
+      retryable: false,
     });
     expect(JSON.stringify({ ...grantError, message: grantError.message })).not.toContain("secret-mount-token-789");
     expect(grantError.cause).toBeUndefined();
+  });
+  it("classifies closed-enum cause and retryability for describe/prepare/read_state RPC worker errors without leaking worker text", async () => {
+    const workers = worker();
+
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32002,
+      message: "describe timed out after 10084ms while sending Bearer secret-token-describe",
+    }));
+    const timeoutErr = await executeEnvironmentTask(database().db, workers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "describe" },
+    }).catch(caught => caught);
+    expect(timeoutErr.pluginTaskError).toEqual({
+      operation: "describe",
+      rpcErrorCode: "worker_error",
+      cause: "worker_timeout",
+      retryable: true,
+    });
+    expect(JSON.stringify({ ...timeoutErr, message: timeoutErr.message })).not.toContain("secret-token-describe");
+    expect(timeoutErr.cause).toBeUndefined();
+
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32002,
+      message: "fetch failed: ECONNREFUSED internal-secret-host.local:8443",
+    }));
+    const transportErr = await executeEnvironmentTask(database().db, workers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "describe" },
+    }).catch(caught => caught);
+    expect(transportErr.pluginTaskError).toEqual({
+      operation: "describe",
+      rpcErrorCode: "worker_error",
+      cause: "upstream_transport_error",
+      retryable: true,
+    });
+    expect(JSON.stringify({ ...transportErr, message: transportErr.message })).not.toContain("internal-secret-host");
+
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32002,
+      message: "403 Forbidden for api_key=secret-provider-key",
+    }));
+    const authErr = await executeEnvironmentTask(database().db, workers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "describe" },
+    }).catch(caught => caught);
+    expect(authErr.pluginTaskError).toEqual({
+      operation: "describe",
+      rpcErrorCode: "worker_error",
+      cause: "upstream_auth_error",
+      retryable: false,
+    });
+    expect(authErr.message).toContain("upstream_auth_error");
+    expect(JSON.stringify({ ...authErr, message: authErr.message })).not.toContain("secret-provider-key");
+
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32001,
+      message: "missing capability for secret-tenant",
+    }));
+    const capabilityErr = await executeEnvironmentTask(database().db, workers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "describe" },
+    }).catch(caught => caught);
+    expect(capabilityErr.pluginTaskError).toEqual({
+      operation: "describe",
+      rpcErrorCode: "capability_denied",
+      cause: "capability_denied",
+      retryable: false,
+    });
+    expect(capabilityErr.message).toContain("capability_denied");
+    expect(JSON.stringify({ ...capabilityErr, message: capabilityErr.message })).not.toContain("secret-tenant");
+
+    // Bare numbers in ports or paths (e.g. :403, /404/) must not disable retries
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32002,
+      message: "connect ECONNREFUSED 127.0.0.1:403",
+    }));
+    const port403Err = await executeEnvironmentTask(database().db, workers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "describe" },
+    }).catch(caught => caught);
+    expect(port403Err.pluginTaskError).toEqual({
+      operation: "describe",
+      rpcErrorCode: "worker_error",
+      cause: "upstream_transport_error",
+      retryable: true,
+    });
+
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32002,
+      message: "worker failed on task 404 in batch 400",
+    }));
+    const bareNumberErr = await executeEnvironmentTask(database().db, workers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "describe" },
+    }).catch(caught => caught);
+    expect(bareNumberErr.pluginTaskError).toEqual({
+      operation: "describe",
+      rpcErrorCode: "worker_error",
+      cause: "worker_exception",
+      retryable: true,
+    });
   });
   it("accepts PRP identity characters and length limits", () => {
     for (const field of ["runnerId", "leaseId", "runId", "sessionId", "turnId", "itemId"]) {

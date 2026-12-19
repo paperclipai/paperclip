@@ -18,6 +18,7 @@ import type {
   TaskChatTurnChildItem,
   TaskChatTurnItem,
   TaskChatProviderActivityItem,
+  TaskChatProtocolChild,
   TaskChatProtocolDetail,
   TaskChatProtocolItem,
   TaskChatProtocolStep,
@@ -612,10 +613,48 @@ function meaningfulProviderToolSummary(value: string | undefined): boolean {
  * output, while earlier identity/progress fields survive when later frames
  * omit them or carry ACPX's literal `tool call` placeholder.
  */
+function mergeDelegationChildren(
+  previous: readonly TaskChatProtocolChild[],
+  incoming: readonly TaskChatProtocolChild[],
+): TaskChatProtocolChild[] {
+  if (incoming.length === 0) return [...previous];
+  const previousById = new Map(previous.map((child) => [child.id, child]));
+  const singleFallback =
+    previous.length === 1 && incoming.length === 1 ? previous[0] : undefined;
+  return incoming.map((child) => {
+    const prev = previousById.get(child.id) ?? singleFallback;
+    if (!prev) return child;
+    const role = child.role ?? prev.role;
+    const model = child.model ?? prev.model;
+    const summary = child.summary ?? prev.summary;
+    const prompt = child.prompt ?? prev.prompt;
+    const result = child.result ?? prev.result;
+    return {
+      ...child,
+      title: role ?? (child.title !== "Subagent" ? child.title : prev.title),
+      role,
+      model,
+      summary,
+      prompt,
+      result,
+      metadata: [model, child.progress].filter(Boolean).join(" · ") || undefined,
+    };
+  });
+}
+
 function mergeProviderActivityItem(
   previous: TaskChatProviderActivityItem,
   incoming: TaskChatProviderActivityItem,
 ): TaskChatProviderActivityItem {
+  if (previous.family === "delegation" && incoming.family === "delegation") {
+    return {
+      ...incoming,
+      id: previous.id,
+      startedAt: previous.startedAt ?? incoming.startedAt,
+      ...(previous.startedAtMs != null ? { startedAtMs: previous.startedAtMs } : {}),
+      children: mergeDelegationChildren(previous.children, incoming.children),
+    };
+  }
   if (
     previous.family !== "tool_execution" ||
     incoming.family !== "tool_execution"
@@ -2573,6 +2612,7 @@ export function coalesceSettledTurns(
         const mcpStartupFailures = mergeMcpStartupFailures(held.mcpStartupFailures, item.mcpStartupFailures);
         out.push({
           ...held,
+          sourceRunId: item.sourceRunId ?? held.sourceRunId,
           items: [...held.items, ...item.items],
           ...(mcpStartupFailures ? { mcpStartupFailures } : {}),
           finalResponse: item.finalResponse ?? held.finalResponse,

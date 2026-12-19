@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "slug": "ngrok",
+  "name": "ngrok",
+  "description": "Inspect reserved domains, active endpoints, tunnels, tunnel sessions, and manage IP policies via ngrok's REST API.",
+  "categories": [
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/ngrok.svg",
+    "darkLogoUrl": "/brands/apps/ngrok-dark.svg"
+  },
+  "urlPatterns": [
+    "https://api.ngrok.com/*",
+    "https://dashboard.ngrok.com/*"
+  ],
+  "docsUrl": "https://ngrok.com/docs/api/",
+  "agentInstructions": {
+    "id": "ngrok-default-v1",
+    "version": 1,
+    "label": "ngrok agent workflow guidance",
+    "text": "When working with ngrok, start with `ngrok_list_reserved_domains`, `ngrok_list_endpoints`, `ngrok_list_tunnels`, or `ngrok_list_ip_policies` to inspect current account state before making changes. Use the returned resource IDs (`rd_...`, `ep_...`, `ipp_...`) with detail or update tools rather than guessing IDs. Before retrying an uncertain `ngrok_create_ip_policy`, re-list policies with `ngrok_list_ip_policies` to avoid duplicates; before retrying an uncertain `ngrok_create_ip_policy_rule`, confirm in the ngrok Dashboard or with the user since `ngrok_list_ip_policies` does not return individual rules."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect ngrok with an API key from the ngrok Dashboard.",
+      "defaults": {
+        "serverUrl": "https://api.ngrok.com"
+      },
+      "guidanceMd": "Create an API key in the ngrok Dashboard (`https://dashboard.ngrok.com/api`) and paste it here. Paperclip sends `ngrok-version: 2` automatically and stores the key in the encrypted vault.",
+      "riskTier": "S3",
+      "label": "Use an API key",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "ngrok API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your ngrok API key",
+          "secret": true,
+          "helperMd": "Actions permitted by the ngrok API key (read reserved domains, endpoints, tunnels, sessions, and manage IP policies). Paperclip cannot expand an API key's permissions."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://dashboard.ngrok.com/api",
+        "docs": "https://ngrok.com/docs/api/"
+      }
+    }
+  ]
+}

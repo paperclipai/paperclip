@@ -143,7 +143,7 @@ describeEmbeddedPostgres("chat channels: slack setup and registration", () => {
   });
 
   describe("automatic Slack registration", () => {
-    const actor = { userId: "owner-user", sessionId: null, bypassPermissionCheck: false };
+    const actor = { userId: "owner-user", sessionId: null, bypassPermissionCheck: false, requester: null };
     const appDetails = { appName: "Maya Test", botName: "maya-test", command: "/maya" };
     const configToken = "configuration-token-canary";
     const signingSecret = "signing-secret-canary";
@@ -355,7 +355,7 @@ describeEmbeddedPostgres("chat channels: slack setup and registration", () => {
         expect(JSON.stringify(pending)).not.toContain(token);
         expect(await f.service.sendSlackTestMessage(f.endpoint.id, actor, input)).toEqual(pending);
         expect(posts(f)).toHaveLength(1);
-        await f.service.confirmIdentityLink(token, actor.userId);
+        await f.service.confirmIdentityLink(token, actor.userId, null);
         expect(await f.service.sendSlackTestMessage(f.endpoint.id, actor, input)).toMatchObject({ status: "sent" });
         expect(new URLSearchParams(String(posts(f).at(-1)![1]!.body)).get("text")).toContain("This is your test message");
       });
@@ -1503,25 +1503,25 @@ describeEmbeddedPostgres("chat channels: slack setup and registration", () => {
     await db.insert(authUsers).values({ id: outsiderId, name: "Outside Person", email: `${outsiderId}@example.test`, emailVerified: true, createdAt: now, updatedAt: now });
     const outsideApp = routesApp(db, randomUUID(), service, outsiderId);
     expect((await request(outsideApp).get(`/api/chat-identity-links/preview?token=${token}`)).body).toMatchObject({ selfService: true, canConfirm: false });
-    await expect(service.confirmIdentityLink(token, outsiderId)).rejects.toMatchObject({ status: 403 });
+    await expect(service.confirmIdentityLink(token, outsiderId, null)).rejects.toMatchObject({ status: 403 });
     await request(outsideApp).post("/api/chat-identity-links/confirm").send({ token }).expect(403);
     expect((await request(outsideApp).post("/api/chat-identity-links/request-access").send({ token })).body).toMatchObject({ status: "pending_approval" });
-    await service.requestIdentityAccess(token, outsiderId, "test");
+    await service.requestIdentityAccess(token, outsiderId, "test", null);
     expect(await db.select().from(joinRequests).where(eq(joinRequests.companyId, fixture.companyId))).toHaveLength(1);
     expect(await db.select().from(companyMemberships).where(and(eq(companyMemberships.companyId, fixture.companyId), eq(companyMemberships.principalId, outsiderId)))).toHaveLength(0);
-    const adminOnly = await service.createLinkIntent(other.id, identity.principalId, 600);
+    const adminOnly = await service.createLinkIntent(other.id, identity.principalId, 600, null);
     const adminToken = new URL(adminOnly.confirmationUrl).searchParams.get("token")!;
     expect((await request(outsideApp).get(`/api/chat-identity-links/preview?token=${adminToken}`)).status).toBe(404);
-    await expect(service.requestIdentityAccess(adminToken, outsiderId, "test")).rejects.toMatchObject({ status: 403 });
+    await expect(service.requestIdentityAccess(adminToken, outsiderId, "test", null)).rejects.toMatchObject({ status: 403 });
     const providerRuntime = runtime.endpoints.get(endpoint.id)!;
     const originalThread = providerRuntime.thread.bind(providerRuntime);
     const confirmationNotice = vi.fn(async () => ({ id: "linked-notice", threadId: "C-CONNECT" }));
     providerRuntime.thread = (id: string) => ({ ...originalThread(id), postEphemeral: confirmationNotice });
-    await service.confirmIdentityLink(token, "owner-user");
+    await service.confirmIdentityLink(token, "owner-user", null);
     await vi.waitFor(() => expect(confirmationNotice).toHaveBeenCalledWith("U-CONNECT", expect.stringContaining("account is connected"), { fallbackToDM: false }));
     expect((await service.listPrincipals(endpoint.id))[0]).toMatchObject({ status: "linked", paperclipUserId: "owner-user" });
     await expect(service.test(endpoint.id)).rejects.toMatchObject({ details: { code: "chat_test_follow_up_missing" } });
-    await expect(service.confirmIdentityLink(token, "owner-user")).rejects.toMatchObject({ status: 422 });
+    await expect(service.confirmIdentityLink(token, "owner-user", null)).rejects.toMatchObject({ status: 422 });
     await request(outsideApp).post("/api/chat-identity-links/request-access").send({ token }).expect(422);
     expect(await service.setupTestStatus(endpoint.id, "owner-user")).toEqual({ messageReceivedAt: null });
     const finished = await service.finishSlackSetup(endpoint.id, "owner-user");

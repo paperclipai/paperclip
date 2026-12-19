@@ -35,6 +35,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { NativeSelect } from "@/components/ui/select";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { copyTextToClipboard } from "@/lib/clipboard";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import { RecordColumnIcon } from "./RecordPrimitives";
 import type { NormalizedRecordViewSettings } from "./record-utils";
@@ -195,7 +196,13 @@ export function RecordViewSettingsPopover({
         </Button>
       </PopoverTrigger>
 
-      <PopoverContent align="end" className="w-80 p-0 text-xs">
+      <PopoverContent
+        align="end"
+        className={cn(
+          "w-80 max-h-(--sz-record-popover-max-h) max-w-(--sz-record-popover-max-w) overflow-y-auto p-0 text-xs",
+          ANALYTICS_WORK_CONTENT_CLASS,
+        )}
+      >
         <div className="flex items-center justify-between border-b border-border px-3 py-2">
           <div className="flex items-center gap-1.5">
             {panel !== "root" ? (
@@ -292,7 +299,7 @@ export function RecordViewSettingsPopover({
                 <span>Filter</span>
               </span>
               <span className="inline-flex items-center gap-1 text-muted-foreground">
-                {filterCount > 0 ? <span className="font-mono">{filterCount}</span> : null}
+                {filterCount > 0 ? <span className="count-badge font-mono">{filterCount}</span> : null}
                 <ChevronRight className="size-3.5" />
               </span>
             </button>

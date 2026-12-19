@@ -62,11 +62,7 @@ export function externalConversationStateSql() {
       and not exists (select 1 from issue_relations edge join issues blocker on blocker.id = edge.issue_id and blocker.company_id = edge.company_id
         where edge.company_id = c.company_id and edge.related_issue_id = c.issue_id and edge.type = 'blocks' and blocker.status <> 'done')
       and not exists (select 1 from heartbeat_runs r where r.company_id = c.company_id
-        and (r.context_snapshot->>'issueId') = c.issue_id::text
-        and r.status in ('queued', 'running', 'scheduled_retry'))
-      and not exists (select 1 from heartbeat_runs r where r.company_id = c.company_id
-        and (r.context_snapshot->>'issueId') is null
-        and (r.context_snapshot->>'taskId') = c.issue_id::text
+        and coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId') = c.issue_id::text
         and r.status in ('queued', 'running', 'scheduled_retry'))
       and not exists (select 1 from heartbeat_runs r where r.company_id = c.company_id
         and (r.context_snapshot->>'issueId') is null

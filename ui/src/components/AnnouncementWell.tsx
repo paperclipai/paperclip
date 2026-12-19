@@ -28,7 +28,7 @@ export function useModalOpen(enabled: boolean, selector = MODAL_SELECTOR) {
 }
 
 const FINISHED_ONBOARDING_STATUSES = new Set(["done", "cancelled"]);
-const ONBOARDING_SETTLED_STALE_MS = 5 * 60_000;
+const ONBOARDING_SETTLED_STALE_MS = Infinity;
 const ONBOARDING_ACTIVE_STALE_MS = 60_000;
 
 function hasUnfinishedOnboardingTask(
@@ -54,6 +54,7 @@ export function useOnboardingInProgress(companyId: string | null) {
       ),
     enabled: Boolean(companyId),
     refetchOnWindowFocus: false,
+    gcTime: Infinity,
     staleTime: (currentQuery) =>
       currentQuery.state.data && !hasUnfinishedOnboardingTask(currentQuery.state.data)
         ? ONBOARDING_SETTLED_STALE_MS

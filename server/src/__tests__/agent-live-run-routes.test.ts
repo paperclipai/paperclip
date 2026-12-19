@@ -283,15 +283,46 @@ async function requestApp(
 
 describe("agent live run routes", () => {
   it.each([
-    ["", 200], ["?limit=10&agentId=agent-1&summary=true", 10],
+    ["", 200], [`?limit=10&agentId=${routeAgentId}&summary=true`, 10],
     ["?limit=99999", 1000], ["?limit=invalid", 200], ["?limit=-10", 1],
   ])("bounds company history reads for %s", async (query, limit) => {
     const app = await createApp({});
     const response = await requestApp(app, baseUrl => request(baseUrl).get(`/api/companies/company-1/heartbeat-runs${query}`));
     expect(response.status).toBe(200);
-    expect(mockHeartbeatService.list).toHaveBeenCalledWith("company-1", query.includes("agentId") ? "agent-1" : undefined,
+    expect(mockHeartbeatService.list).toHaveBeenCalledWith("company-1", query.includes("agentId") ? routeAgentId : undefined,
       limit, { summary: query.includes("summary=true") });
     expect(mockRunSecretRedactionRegistry.redactForRuns).toHaveBeenCalled();
+  });
+
+  // A truncated agent ID such as "f48ef3e2-" reached the uuid comparison in
+  // heartbeat.list, so PostgreSQL rejected it and the route answered 500.
+  it.each([
+    ["agentId=f48ef3e2-"],
+    ["agentId=eca31b20"],
+    ["agentId=not-a-uuid"],
+    ["agentId="],
+    [`agentId=${encodeURIComponent(` ${routeAgentId} `)}`],
+    [`agentId=${routeAgentId}&agentId=${routeAgentId}`],
+  ])("rejects a malformed agentId filter with 400 before querying runs (%s)", async (query) => {
+    const app = await createApp({});
+    const response = await requestApp(app, baseUrl => request(baseUrl).get(`/api/companies/company-1/heartbeat-runs?${query}`));
+    expect(response.status).toBe(400);
+    expect(response.body).toMatchObject({ error: "Agent ID filter must be an agent UUID" });
+    expect(mockHeartbeatService.list).not.toHaveBeenCalled();
+  });
+
+  it("pushes latestFailuresOnly down to heartbeat.list", async () => {
+    const app = await createApp({});
+    const response = await requestApp(
+      app,
+      (baseUrl) => request(baseUrl).get("/api/companies/company-1/heartbeat-runs?limit=50&latestFailuresOnly=true"),
+    );
+    expect(response.status).toBe(200);
+    expect(mockHeartbeatService.list).toHaveBeenCalledWith("company-1", undefined, 50, {
+      summary: false,
+      offset: undefined,
+      latestFailuresOnly: true,
+    });
   });
   beforeEach(async () => {
     vi.resetModules();
@@ -753,10 +784,14 @@ describe("agent live run routes", () => {
   );
 
   it("reads persisted plugin activation only after normal run-read authorization", async () => {
-    const limit = vi.fn(async () => [{ payload: { namespace: "example.runtime", activityKey: "desktop.used" }, pluginKey: "example.live-view",
-      manifest: { ui: { slots: [{ id: "screen", type: "detailTab", entityTypes: ["agent"], taskSidePanel: { availabilityPath: "/agents/:entityId/ready", activation: { namespace: "example.runtime", activityKey: "desktop.used" } } }] } } }]);
-    const query = { from: vi.fn().mockReturnThis(), innerJoin: vi.fn().mockReturnThis(), where: vi.fn().mockReturnThis(), limit };
-    const db = { selectDistinct: vi.fn(() => query) };
+    const installedPlugins = [{
+      pluginKey: "example.live-view",
+      manifest: { ui: { slots: [{ id: "screen", type: "detailTab", entityTypes: ["agent"], taskSidePanel: { availabilityPath: "/agents/:entityId/ready", activation: { namespace: "example.runtime", activityKey: "desktop.used" } } }] } },
+    }];
+    const pluginQuery = { from: vi.fn().mockReturnThis(), where: vi.fn(async () => installedPlugins) };
+    const limit = vi.fn(async () => [{ payload: { namespace: "example.runtime", activityKey: "desktop.used" } }]);
+    const eventQuery = { from: vi.fn().mockReturnThis(), where: vi.fn().mockReturnThis(), limit };
+    const db = { select: vi.fn(() => pluginQuery), selectDistinct: vi.fn(() => eventQuery) };
     const response = await requestApp(await createApp(db), url => request(url).get(
       "/api/heartbeat-runs/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/events?view=plugin-panels"));
     expect(response.status).toBe(200);
@@ -766,7 +801,7 @@ describe("agent live run routes", () => {
     mockHeartbeatService.getRunReadAccess.mockResolvedValue(null);
     const denied = await requestApp(await createApp(db), url => request(url).get(
       "/api/heartbeat-runs/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/events?view=plugin-panels"));
-    expect(denied.status).toBe(404); expect(limit).toHaveBeenCalledTimes(1);
+    expect(denied.status).toBe(404); expect(db.select).toHaveBeenCalledTimes(1); expect(limit).toHaveBeenCalledTimes(1);
   });
 
   it("lists workspace operations using narrow current run access", async () => {
@@ -781,7 +816,11 @@ describe("agent live run routes", () => {
     expect(response.body).toEqual([]);
     expect(mockHeartbeatService.getRunWorkspaceAccess).toHaveBeenCalledWith("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
     expect(mockHeartbeatService.getRun).not.toHaveBeenCalled();
-    expect(mockWorkspaceOperationService.listForRun).toHaveBeenCalledWith("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "workspace-one");
+    expect(mockWorkspaceOperationService.listForRun).toHaveBeenCalledWith(
+      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "workspace-one",
+      "company-1",
+    );
   });
 
   it("lets a board operator read the assigned-work invariant for their company only", async () => {

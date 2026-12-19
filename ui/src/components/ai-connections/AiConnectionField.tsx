@@ -12,6 +12,8 @@ import {
   type AiManagedConnectionSummary,
 } from "@paperclipai/shared";
 import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
+import { queryKeys } from "@/lib/queryKeys";
 import { describeError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
 import { AiConnectionSelect } from "./AiConnectionSelect";
@@ -140,11 +142,12 @@ export function AiConnectionField({
     else onChange(next);
   };
   const client = useQueryClient();
-  const accounts = useQuery({
-    queryKey: ["ai-connections", companyId, agentId],
-    queryFn: () => aiConnectionsApi.list(companyId, agentId),
-    enabled: Boolean(provider),
-  });
+  const accounts = useQuery(
+    aiConnectionsQueryOptions(companyId, {
+      agentId,
+      enabled: Boolean(provider),
+    }),
+  );
   const accountsView = useQueryView(accounts);
   const personalDefault = accounts.data?.connections.find((account) => account.provider === provider && account.isDefault && account.ownership === "personal" && account.ownerUserId === accounts.data.currentUserId);
   const pendingAccount = pendingAdoption?.mode === "responsible_user"
@@ -160,7 +163,7 @@ export function AiConnectionField({
       return result;
     },
     onSuccess: async (result) => {
-      await client.invalidateQueries({ queryKey: ["ai-connections", companyId] });
+      await client.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
       changeBinding({ provider: provider!, method: result.method, mode: "responsible_user" });
       closeConnection();
     },
@@ -215,6 +218,7 @@ export function AiConnectionField({
         onUseHarnessAuth={onUseHarnessAuth}
         requirement={{ companyId, provider }}
         connections={accounts.data?.connections ?? []}
+        pluginProviders={accounts.data?.pluginProviders}
         value={value}
         currentUserId={accounts.data?.currentUserId ?? ""}
         agentId={agentId ?? ""}
@@ -288,7 +292,7 @@ export function AiConnectionField({
             onCancel={() => preferAdvanced ? closeConnection() : showSetup(false)}
             onComplete={binding => {
               if (generation !== viewGeneration.current) return;
-              void client.invalidateQueries({ queryKey: ["ai-connections", companyId] });
+              void client.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
               closeConnection();
               changeBinding(binding);
             }}

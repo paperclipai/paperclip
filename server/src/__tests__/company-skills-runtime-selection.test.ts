@@ -29,6 +29,7 @@ describeDatabase("selected runtime skill reconciliation", () => {
     process.env.PAPERCLIP_HOME = home;
     process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce";
     await db.insert(companies).values({ id: companyId, name: "Runtime selection", issuePrefix: `RS${companyId.slice(0, 6)}` });
+    await companySkillService(db).syncBundledSkills(companyId);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterAll(async () => {

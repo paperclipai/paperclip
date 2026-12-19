@@ -55,6 +55,77 @@ export function resolveQualifiedAcpxProfile(
   return { ...structuredClone(profile), qualificationModel: requestedModel, reportedModelId: requestedModel };
 }
 
+const HOST_PARKABLE_ACPX_AGENTS: ReadonlySet<QualifiedAcpxAgent> = new Set(["codex", "claude", "antigravity"]);
+
+export type AcpxHostParkingProfileInput = Pick<
+  NativeAcpxProfileSnapshot,
+  | "driverKind"
+  | "acpxVersion"
+  | "agentServerPackage"
+  | "agentServerVersion"
+  | "agentRuntimePackage"
+  | "agentRuntimeVersion"
+  | "commandDigest"
+>;
+
+/**
+ * Whether an ACPX agent and optional profile snapshot satisfy `paperclip-runnerd`'s
+ * `AcpxSessionDescriptor::supports_host_parking` check against the generated
+ * `QUALIFIED_ACPX_PROFILES` release manifest.
+ */
+export function acpxProfileSupportsHostParking(
+  agent: string,
+  profile?: AcpxHostParkingProfileInput | null,
+): boolean {
+  if (!Object.hasOwn(QUALIFIED_ACPX_PROFILES, agent)) return false;
+  const qualifiedAgent = agent as QualifiedAcpxAgent;
+  if (!HOST_PARKABLE_ACPX_AGENTS.has(qualifiedAgent)) return false;
+  const expected = QUALIFIED_ACPX_PROFILES[qualifiedAgent];
+  if (expected.qualificationStatus === "pending") return false;
+  if (!profile) return true;
+  return (
+    profile.driverKind === expected.driverKind &&
+    profile.acpxVersion === expected.acpxVersion &&
+    profile.agentServerPackage === expected.agentServerPackage &&
+    profile.agentServerVersion === expected.agentServerVersion &&
+    profile.agentRuntimePackage === expected.agentRuntimePackage &&
+    profile.agentRuntimeVersion === expected.agentRuntimeVersion &&
+    profile.commandDigest === expected.commandDigest
+  );
+}
+
+/**
+ * Whether `paperclip-runnerd` supports `HostRequest::Park` / `HostRequest::Claim`
+ * (`release` / `resume`) for a native execution provider and driver kind.
+ */
+export function runnerProviderSupportsHostParking(input: {
+  provider: {
+    kind: string;
+    agent?: string;
+    profile?: AcpxHostParkingProfileInput | null;
+  };
+  driverKind?: string | null;
+}): boolean {
+  if (input.provider.kind === "codex") {
+    return input.driverKind === undefined || input.driverKind === null || input.driverKind === "codex_app_server";
+  }
+  if (input.provider.kind === "opencode") {
+    return input.driverKind === undefined || input.driverKind === null || input.driverKind === "opencode_server";
+  }
+  if (input.provider.kind === "acpx" && typeof input.provider.agent === "string") {
+    return (
+      (input.driverKind === undefined || input.driverKind === null || input.driverKind === ACPX_DRIVER_KIND) &&
+      acpxProfileSupportsHostParking(input.provider.agent, input.provider.profile)
+    );
+  }
+  return false;
+}
+
+export function runnerHarnessSupportsHostParking(harness: string): boolean {
+  if (harness === "codex" || harness === "opencode") return true;
+  return acpxProfileSupportsHostParking(harness);
+}
+
 function deepFreeze<T>(value: T): T {
   if (typeof value !== "object" || value === null || Object.isFrozen(value))
     return value;

@@ -27,7 +27,10 @@ export type UnrunnableWorktreeIssueRef = {
 
 function cloneRecord(value: Record<string, unknown> | null | undefined): Record<string, unknown> | null {
   if (!value) return null;
-  return { ...value };
+  if (Object.prototype.hasOwnProperty.call(value, "__proto__")) {
+    return { ...value };
+  }
+  return Object.assign({}, value);
 }
 
 function parseExecutionWorkspaceStrategy(raw: unknown): ExecutionWorkspaceStrategy | null {
@@ -114,8 +117,6 @@ export function parseProjectExecutionWorkspacePolicy(raw: unknown): ProjectExecu
   const enabled = typeof parsed.enabled === "boolean" ? parsed.enabled : false;
   const workspaceStrategy = parseExecutionWorkspaceStrategy(parsed.workspaceStrategy);
   const defaultMode = asString(parsed.defaultMode, "");
-  const defaultProjectWorkspaceId =
-    typeof parsed.defaultProjectWorkspaceId === "string" ? parsed.defaultProjectWorkspaceId : undefined;
   const allowIssueOverride =
     typeof parsed.allowIssueOverride === "boolean" ? parsed.allowIssueOverride : undefined;
   const sharedWorkspaceConcurrency = parseSharedWorkspaceConcurrency(parsed.sharedWorkspaceConcurrency);
@@ -138,7 +139,6 @@ export function parseProjectExecutionWorkspacePolicy(raw: unknown): ProjectExecu
     ...(sharedWorkspaceConcurrency ? { sharedWorkspaceConcurrency } : {}),
     ...(normalizedDefaultMode ? { defaultMode: normalizedDefaultMode } : {}),
     ...(allowIssueOverride !== undefined ? { allowIssueOverride } : {}),
-    ...(defaultProjectWorkspaceId ? { defaultProjectWorkspaceId } : {}),
     ...(workspaceStrategy ? { workspaceStrategy } : {}),
     ...(parsed.workspaceRuntime && typeof parsed.workspaceRuntime === "object" && !Array.isArray(parsed.workspaceRuntime)
       ? { workspaceRuntime: { ...(parsed.workspaceRuntime as Record<string, unknown>) } }
@@ -298,6 +298,17 @@ export class ManagedSandboxUnavailableError extends Error {
     );
     this.name = "ManagedSandboxUnavailableError";
   }
+}
+
+export function lowTrustIssueEnvironmentIdForResolution(
+  trustKind: string,
+  issueExecutionWorkspaceSettings: unknown,
+): string | null {
+  return trustKind === "low_trust_review"
+    ? (parseIssueExecutionWorkspaceSettings(issueExecutionWorkspaceSettings, {
+        includeEnvironmentId: true,
+      })?.environmentId ?? null)
+    : null;
 }
 
 export function resolveExecutionWorkspaceEnvironmentId(input: {
