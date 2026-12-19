@@ -713,6 +713,8 @@ const OPENCODE_RUNTIME_CHECKPOINT_EXCLUDED_ENTRIES = [
 const ACPX_RUNTIME_CHECKPOINT_EXCLUDED_ENTRIES = [
   "home/.npm",
   "data/pnpm/store",
+  "home/.codex/tmp",
+  "home/.codex/.tmp",
 ] as const;
 const RUNNERD_STATE_SCHEMA = "paperclip.runner.durable.state.v1";
 const CODEX_PROVIDER_STATE_SCHEMA = "paperclip.runner.codex-provider-state.v1";
@@ -9499,9 +9501,12 @@ export function resolveNativeHarnessPersistenceProfile(
               // ACPX stores each provider beneath a stable session directory.
               // Codex creates process-local executable aliases in tmp/arg0;
               // they may point outside the runtime tree and are neither safe
-              // nor necessary to restore. Credentials and launch-time config
-              // are also re-materialized in the replacement sandbox. Grok
-              // diagnostics can contain auth fields and are not session state.
+              // nor necessary to restore. A Codex CLI run as a tool by another
+              // ACPX agent keeps its home under home/.codex, so its tmp roots
+              // are excluded for every ACPX agent. Credentials and launch-time
+              // config are also re-materialized in the replacement sandbox.
+              // Grok diagnostics can contain auth fields and are not session
+              // state.
               excludeEntries: [
                 ...ACPX_RUNTIME_CHECKPOINT_EXCLUDED_ENTRIES.map((entry) =>
                   `acpx/${acpxRuntimeSessionDirectoryName(nativeSessionKey(execution))}/${entry}`),
