@@ -4,7 +4,7 @@ import { materializeAsset } from "./runtime-context.js";
 import { taskBridgeApiRequest } from "./paperclip-runner-tool-authority.js";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { executeWorkspaceTool, readAssignedSkill, readWorkspaceUploadFile, runnerBridgeDefinitions, workspaceCommandSandboxAvailable, settleRunnerBridgeRead } from "./runner-bridge-tools.js";
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
@@ -200,8 +200,11 @@ if sys.argv[1] != "completion":
     await expect(readAssignedSkill(twins, { skill: "qa-saved-skill" })).rejects.toThrow("not_assigned");
     expect(await readAssignedSkill(twins, { skill: "qa-saved-skill--aa" })).toMatchObject({ skill: "paperclipai/paperclip/qa-saved-skill" });
     await expect(readAssignedSkill(context, { skill: "assigned", path: "../private" })).rejects.toThrow();
-    await expect(readAssignedSkill(context, { skill: "assigned", path: "not-pinned.txt" })).rejects.toThrow("not_pinned");
-    await expect(readAssignedSkill({ ...context, skills: [{ ...context.skills[0], bundle: { ...bundle, manifestDigest: createHash("sha256").update("different").digest("hex") } }] }, { skill: "assigned" })).rejects.toThrow("manifest_digest");
+    const restore = vi.fn(async (skill: typeof context.skills[number]) => skill);
+    await expect(readAssignedSkill(context, { skill: "assigned", path: "not-pinned.txt" }, restore)).rejects.toThrow("not_pinned");
+    expect(restore).not.toHaveBeenCalled();
+    await expect(readAssignedSkill({ ...context, skills: [{ ...context.skills[0], bundle: { ...bundle, manifestDigest: createHash("sha256").update("different").digest("hex") } }] }, { skill: "assigned" }, restore)).rejects.toThrow("manifest_digest");
+    expect(restore).toHaveBeenCalledTimes(1);
   });
 
   it("settles missing-file reads without disclosing host paths or leaving an unknown effect", async () => {

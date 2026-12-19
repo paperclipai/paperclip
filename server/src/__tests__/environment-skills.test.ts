@@ -98,8 +98,9 @@ describeDatabase("environment managed skills", () => {
   it("binds installed environment versions in one query and publishes from empty storage directories", async () => {
     vi.stubEnv("PAPERCLIP_STORAGE_LOCAL_DIR", path.join(home, "durable"));
     const extra = { skillKey: "handbook", displayName: "Handbook", markdown: "# A handbook" };
-    const updated = { ...manifest, skills: [...manifest.skills!, extra], environmentDrivers:
-      manifest.environmentDrivers!.map(driver => ({ ...driver, skillKeys: ["computer-use", extra.skillKey] })) };
+    const other = { skillKey: "welcome", displayName: "Welcome", markdown: "# Welcome" };
+    const updated = { ...manifest, skills: [...manifest.skills!, extra, other], environmentDrivers:
+      manifest.environmentDrivers!.map(driver => ({ ...driver, skillKeys: ["computer-use", extra.skillKey, other.skillKey] })) };
     await db.update(plugins).set({ manifestJson: updated }).where(eq(plugins.id, pluginId));
     await expect(environmentSkillConfig(db, companyId, environment, {}, false, true)).rejects.toMatchObject({
       code: "configuration_incomplete", resultJson: { configurationIncomplete: { reason: "skill_unavailable" } },
@@ -118,24 +119,32 @@ describeDatabase("environment managed skills", () => {
     };
     try {
       const entries = await prepare();
-      expect(selects).toHaveBeenCalledTimes(1);
-      expect(entries).toHaveLength(2);
+      // One selection plus a single cold query for small SKILL.md candidates.
+      expect(selects).toHaveBeenCalledTimes(2);
+      expect(entries).toHaveLength(3);
       expect(entries.every(entry => entry.sourceStatus === "available" && entry.versionId)).toBe(true);
-      expect(reads).toHaveBeenCalledTimes(4);
+      expect(reads).toHaveBeenCalledTimes(2);
       const desktop = entries.find(entry => entry.key.endsWith("/computer-use"))!;
       expect(await fs.readFile(path.join(desktop.source, "references/linux.md"), "utf8")).toBe("Use the installed cua-driver.");
       const handbook = entries.find(entry => entry.key.endsWith("/handbook"))!;
       const original = await fs.readFile(path.join(handbook.source, "SKILL.md"), "utf8");
       expect(original).toContain("# A handbook");
       expect(await prepare()).toEqual(entries);
-      expect(reads).toHaveBeenCalledTimes(4);
+      expect(selects).toHaveBeenCalledTimes(3);
+      expect(reads).toHaveBeenCalledTimes(2);
       // A mutable copy with the right length must never override pinned bytes.
       await db.update(companySkills).set({ markdown: original.replace("handbook", "handboox") })
         .where(and(eq(companySkills.companyId, companyId), eq(companySkills.key, handbook.key)));
       await removeRuntimeAssetTree(handbook.source);
       const repaired = (await prepare()).find(entry => entry.key === handbook.key)!;
       expect(await fs.readFile(path.join(repaired.source, "SKILL.md"), "utf8")).toEqual(original);
-      expect(reads).toHaveBeenCalledTimes(5);
+      expect(reads).toHaveBeenCalledTimes(3);
+      // A fresh instance cannot reuse the in-memory manifest. Reject the
+      // same-size catalog edit and use that package's manifest and archive.
+      vi.stubEnv("PAPERCLIP_HOME", path.join(empty, "fresh"));
+      const fresh = (await prepare()).find(entry => entry.key === handbook.key)!;
+      expect(await fs.readFile(path.join(fresh.source, "SKILL.md"), "utf8")).toEqual(original);
+      expect(reads).toHaveBeenCalledTimes(7);
       await db.update(plugins).set({ status: "disabled" }).where(eq(plugins.id, pluginId));
       await expect(prepare()).rejects.toMatchObject({ status: 422 });
     } finally {

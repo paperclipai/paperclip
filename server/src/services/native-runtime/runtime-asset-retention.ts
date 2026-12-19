@@ -119,19 +119,32 @@ export function runtimeAssetRetention(db: Db) {
     }
     // A crash between bundle rename and manifest publication can leave an
     // unreferenced bundle. The same age, lock and run-pin checks apply.
-    const bundles = path.join(root(), "bundles");
-    try {
-      await ensureSkillCacheDirectory(bundles);
-      for (const entry of await fs.readdir(bundles, { withFileTypes: true })) {
-        signal.throwIfAborted();
-        if (!entry.isDirectory() || !/^[a-f0-9]{64}$/.test(entry.name) || seen.has(entry.name)) continue;
-        const stat = await fs.lstat(path.join(bundles, entry.name)).catch(() => null);
-        if (!stat?.isDirectory()) continue;
-        const at = stat.mtimeMs + RUNTIME_ASSET_RETENTION_MS;
-        if (at <= Date.now()) candidates.push({ digest: entry.name, at });
-        else next = Math.min(next ?? Infinity, at);
-      }
-    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    for (const name of ["bundles", ".staging"]) {
+      const parent = path.join(root(), name);
+      try {
+        await ensureSkillCacheDirectory(parent);
+        for (const entry of await fs.readdir(parent, { withFileTypes: true })) {
+          signal.throwIfAborted();
+          if (!entry.isDirectory() || !/^[a-f0-9]{64}$/.test(entry.name)) continue;
+          if (name === "bundles" && seen.has(entry.name)) continue;
+          const target = runtimeAssetPaths(entry.name);
+          const stat = await fs.lstat(path.join(parent, entry.name)).catch(() => null);
+          if (!stat?.isDirectory()) continue;
+          const at = stat.mtimeMs + (name === ".staging" ? TOUCH_MS : RUNTIME_ASSET_RETENTION_MS);
+          if (at > Date.now()) next = Math.min(next ?? Infinity, at);
+          else if (name === "bundles") candidates.push({ digest: entry.name, at });
+          else {
+            // Staging is never a run target. A live installer holds this
+            // digest lock until its publication or rollback has finished.
+            await ensureSkillCacheDirectory(path.dirname(target.bundle), true);
+            await withDirectoryPublicationLock(target.bundle, async () => {
+              const current = await fs.lstat(target.staging).catch(() => null);
+              if (current?.isDirectory() && current.mtimeMs === stat.mtimeMs) await removeRuntimeAssetTree(target.staging);
+            });
+          }
+        }
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    }
     if (!candidates.length) return; // No SQL merely to discover idle history.
     const pins = await protectedAssets(db);
     if (!pins) return; // Reconsider on the next asset use or startup, without polling.
