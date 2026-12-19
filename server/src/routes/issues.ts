@@ -5561,9 +5561,10 @@ export function issueRoutes(
     req: Request,
     companyId: string,
     assignmentScope?: TaskAssignmentAuthorizationScope,
+    deciding: Pick<typeof access, "decide"> = access,
   ) {
     assertCompanyAccess(req, companyId);
-    const decision = await access.decide({
+    const decision = await deciding.decide({
       actor: req.actor,
       action: "tasks:assign",
       resource: {
@@ -5581,7 +5582,7 @@ export function issueRoutes(
     throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
   }
 
-  async function assertCanReuseCreatedIssue(req: Request, issue: typeof issueRows.$inferSelect) {
+  async function assertCanReuseCreatedIssue(req: Request, issue: typeof issueRows.$inferSelect, tx: Db) {
     if (req.actor.type !== "agent") return;
     await assertCanAssignTasks(req, issue.companyId, {
       issueId: issue.id,
@@ -5589,7 +5590,7 @@ export function issueRoutes(
       parentIssueId: issue.parentId,
       assigneeAgentId: issue.assigneeAgentId,
       assigneeUserId: issue.assigneeUserId,
-    });
+    }, accessService(tx));
   }
 
   function isTaskBridgeKeyActor(req: Request) {
@@ -14594,7 +14595,7 @@ export function issueRoutes(
         actorResponsibleUserId: authenticatedActorResponsibleUserId(req),
         trustExplicitResponsibleUserId: actor.actorType === "user",
         watchdogActorRunId: actor.runId,
-        assertCanReuseIssue: (existing: typeof issueRows.$inferSelect) => assertCanReuseCreatedIssue(req, existing),
+        assertCanReuseIssue: (existing: typeof issueRows.$inferSelect, tx: Db) => assertCanReuseCreatedIssue(req, existing, tx),
         onDeduplicated: (reason: "idempotency_key" | "recent_open_title") => {
           deduplicationReason = reason;
         },
@@ -15060,7 +15061,7 @@ export function issueRoutes(
         actorAgentId: actor.agentId,
         actorUserId: actor.actorType === "user" ? actor.actorId : null,
         watchdogActorRunId: actor.runId,
-        assertCanReuseIssue: (existing) => assertCanReuseCreatedIssue(req, existing),
+        assertCanReuseIssue: (existing, tx) => assertCanReuseCreatedIssue(req, existing, tx),
       });
       for (const pub of childChannelPublications) {
         publishActivity(pub);
