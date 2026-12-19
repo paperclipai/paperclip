@@ -8,7 +8,6 @@ import { createTarballFromDirectory } from "@paperclipai/adapter-utils/sandbox-m
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { stageRemoteLaunchAssets } from "./remote-launch-assets.js";
 import { writeSkillPackageArchive } from "../skill-package-files.js";
-import { resolvePaperclipRunnerBinary } from "./native-codex-runner.js";
 import { deliverSkillPackages, type AuthorizedSkillPackage } from "./remote-skill-delivery.js";
 import { prepareIsolatedCodexHome, releaseMaterializedNativeRuntimeSkills, resolveRunnerdCodexSkillInputs } from "../../vendor/paperclip-runner/testing.js";
 
@@ -118,9 +117,20 @@ async function filesystemFixture() {
   return { ...f, source, remote };
 }
 
-it.runIf(process.platform !== "win32")("installs only missing archives through Runner and exposes only assigned skills to Codex", async () => {
+it("restores deferred local projection when the remote Runner lacks package support", async () => {
+  const { root, input, remote } = await filesystemFixture();
+  await releaseMaterializedNativeRuntimeSkills(join(root, "codex-home", "skills"));
+  input.runtimeContext!.deferredSkills = true;
+  await stageRemoteLaunchAssets(input);
+  expect(readFileSync(join(remote, "skills", "test", "SKILL.md"), "utf8")).toContain("Use a native confirmation.");
+});
+
+// The general server shards do not build Rust. Exercise the real transport
+// when a Runner has been built or selected explicitly for this checkout.
+const binary = process.env.PAPERCLIP_RUNNER_BINARY ?? join(import.meta.dirname,
+  "../../../../packages/paperclip-runner/runner/target/release/paperclip-runnerd");
+it.runIf(process.platform !== "win32" && existsSync(binary))("installs only missing archives through Runner and exposes only assigned skills to Codex", async () => {
   const { input, root, remote } = await filesystemFixture();
-  const binary = resolvePaperclipRunnerBinary();
   expect(JSON.parse(execFileSync(binary, ["--build-metadata"], { encoding: "utf8" }))).toMatchObject({ runtimeSkillPackagesVersion: 1 });
   const context = input.runtimeContext!;
   context.filesystemRoot = dirname(remote);

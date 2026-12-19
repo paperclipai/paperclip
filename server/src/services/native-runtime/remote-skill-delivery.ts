@@ -3,7 +3,7 @@ import { posix } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { Db } from "@paperclipai/db";
 import type { NativeRuntimeAssetReference, RuntimeSkillDelivery, RuntimeSkillPackage } from "../../vendor/paperclip-runner/index.js";
-import { skillPackageStore, skillVersionUsesWholePackage, type StoredSkillVersion } from "../skill-package-store.js";
+import { skillPackageStore, type StoredSkillVersion } from "../skill-package-store.js";
 import { repositoryPolicyPath } from "../skill-repository-package.js";
 
 type Upload = NonNullable<RuntimeSkillDelivery["uploads"]>[number];
@@ -29,9 +29,13 @@ export async function authorizedSkillPackage(
     projection.wrapper = version.repositoryWrapper;
     const policy = repositoryPolicyPath(version.repositorySkillPath);
     if ((await store.manifest(version.companyId, id)).files.some(file => file.path === policy)) projection.policy = policy;
-  } else if (version.packageFileMap && !skillVersionUsesWholePackage(version, await store.manifest(version.companyId, id))) {
+  } else if (version.packageFileMap) {
     // A projection over a subset must never disclose its sibling files.
-    return null;
+    const { files } = await store.manifest(version.companyId, id);
+    const paths = new Set(version.packageFileMap.map(file => file.path));
+    if (version.packageFileMap.length !== files.length || paths.size !== files.length
+      || version.packageFileMap.some(file => file.path !== file.sourcePath)
+      || files.some(file => !paths.has(file.path))) return null;
   }
   const { archiveSha256, archiveBytes } = storage;
   const { digest, fileCount, totalBytes } = bundle;
