@@ -2117,6 +2117,13 @@
       "provider": "Dreamdata",
       "catalogVisible": true,
       "localAsset": "/brands/apps/dreamdata.png"
+    },
+    {
+      "slug": "shoplist",
+      "provider": "Shoplist",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/shoplist.svg",
+      "darkAsset": "/brands/apps/shoplist-dark.svg"
     }
   ]
 }
