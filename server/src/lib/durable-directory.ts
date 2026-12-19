@@ -58,11 +58,16 @@ export async function ensureDurableDirectory(directory: string) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return null;
   });
+  const created = !ancestry;
   if (!ancestry) {
+    // A cached proof describes the deleted directory. A recreated path can
+    // reuse the same inode with an equal (e.g. zero) birthtime, so it must
+    // not satisfy the cache check below.
+    durableDirectories.delete(resolved);
     await fs.mkdir(resolved, { recursive: true, mode: 0o700 });
     ancestry = await directoryAncestry(resolved);
   }
-  if (durableDirectories.get(resolved) === ancestry.identity) return;
+  if (!created && durableDirectories.get(resolved) === ancestry.identity) return;
   for (const parent of ancestry.directories) await syncDirectory(parent);
   // Cache only a fully flushed path. Failures, siblings and fresh processes
   // each retry the entire chain rather than inferring durability from existence.
