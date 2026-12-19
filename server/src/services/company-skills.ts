@@ -3449,6 +3449,14 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         const fields = { ...linkedSkillFields(skill, files), sourceLocator: folder.realDirectory ?? skill.sourceLocator };
         const candidate = await publisher.prepare(companyId, files, signal);
         signal?.throwIfAborted();
+        // Recheck the mount before acquiring any publication locks. Inside
+        // the transaction only compare the recorded workspace roots and row.
+        const current = await skillFolder(skill, roots);
+        if (!current || await isSkillPathOutside(current) || current.realDirectory !== folder.realDirectory) {
+          throw conflict("Linked skill source changed during synchronization.");
+        }
+        const checkedRoots = new Set(await roots());
+        signal?.throwIfAborted();
         await publisher.publish(skill, candidate, fields, { type: "system" }, {
           label: "Linked folder update", reuseCurrentVersion: true,
           validate: async tx => {
@@ -3456,8 +3464,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
             const [unchanged] = await tx.select({ id: companySkills.id }).from(companySkills)
               .where(and(eq(companySkills.id, skill.id), eq(companySkills.companyId, companyId), sql`xmin::text = ${row.token}`));
             if (!unchanged) throw conflict("Linked skill changed during synchronization.");
-            const current = await skillFolder(skill, projectRootsOnce(companyId, tx));
-            if (!current || await isSkillPathOutside(current) || current.realDirectory !== folder.realDirectory) {
+            if (!isDeepStrictEqual(checkedRoots, new Set(await listProjectRoots(companyId, tx)))) {
               throw conflict("Linked skill source changed during synchronization.");
             }
             signal?.throwIfAborted();
