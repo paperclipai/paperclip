@@ -798,6 +798,10 @@ export function directoryMergeConflicts(baseline: DirectorySnapshot, source: Dir
   return [...conflicts].sort();
 }
 
+export interface DirectoryMergeResult {
+  matchedBaseline: boolean;
+}
+
 export async function mergeDirectoryWithBaseline(input: {
   baseline: DirectorySnapshot;
   sourceDir: string;
@@ -815,15 +819,17 @@ export async function mergeDirectoryWithBaseline(input: {
   repositoryLimits?: Partial<RestoredSettingsLimits>;
   onRepositoryFilesLeftOut?: (message: string, changes: RestoredRepositoryChanges) => void | Promise<void>;
   onFilesNotWritten?: (message: string) => void | Promise<void>;
-}): Promise<void> {
+}): Promise<DirectoryMergeResult> {
   const capture = input.workspaceSnapshotIsolation === "worker" ? captureDirectorySnapshotOffThread : captureDirectorySnapshot;
   const options = { exclude: input.baseline.exclude, ignoredPaths: input.baseline.ignoredPaths, diskBacked: true };
   const source = input.snapshots?.source ?? await capture(input.sourceDir, options);
+  let matchedBaseline = false;
   try {
     await withDirectoryMergeLock(input.targetDir, async (canonicalTargetDir) => {
       const folders = new ReadOnlyFolders(canonicalTargetDir, path.join(await resolveDirectoryMergeLockRoot(process.env), `${createHash("sha256").update(canonicalTargetDir).digest("hex")}.folders`));
       await folders.restoreEarlier();
       if (!input.snapshots?.current && directorySnapshotsMatch(input.baseline, source)) {
+        matchedBaseline = true;
         await input.beforeApply?.();
         await input.afterApply?.();
         return;
@@ -914,6 +920,7 @@ export async function mergeDirectoryWithBaseline(input: {
       }
     });
   } finally { await disposeDirectorySnapshot(source); }
+  return { matchedBaseline };
 }
 
 export async function directoryEntryMatchesBaseline(

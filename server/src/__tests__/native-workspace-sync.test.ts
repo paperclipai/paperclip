@@ -1,7 +1,11 @@
-import { mkdtemp, readdir, rm, mkdir, writeFile, readFile, appendFile, symlink, stat } from "node:fs/promises";
+import { mkdtemp, readdir, rm, mkdir, writeFile, readFile, appendFile, symlink, stat, realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { environmentLeases, heartbeatRuns } from "@paperclipai/db";
+import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
 import {
   directorySnapshotSha256,
@@ -9,6 +13,7 @@ import {
   captureDirectorySnapshot,
   disposeDirectorySnapshot,
 } from "@paperclipai/adapter-utils/workspace-restore-merge";
+import * as restoreMerge from "@paperclipai/adapter-utils/workspace-restore-merge";
 
 import {
   classifyNativeWorkspaceInbound,
@@ -21,6 +26,81 @@ import {
 } from "../services/native-runtime/native-workspace-sync.js";
 
 const digest = "a".repeat(64);
+
+function localRunner(): CommandManagedRuntimeRunner {
+  return {
+    execute: (input) => new Promise((resolve) => {
+      const startedAt = new Date().toISOString();
+      const child = spawn(input.command, input.args ?? [], {
+        cwd: input.cwd,
+        env: { ...process.env, ...input.env },
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+      child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+      child.on("error", () => resolve({
+        exitCode: 127, signal: null, timedOut: false, stdout, stderr, pid: null, startedAt,
+      }));
+      child.on("close", (code, signal) => resolve({
+        exitCode: code ?? 0, signal, timedOut: false, stdout, stderr, pid: child.pid ?? null, startedAt,
+      }));
+      child.stdin.on("error", () => undefined);
+      child.stdin.end(input.stdin ?? "");
+    }),
+  };
+}
+
+function createNativeSyncDb(input: {
+  runId: string;
+  companyId: string;
+  leaseId: string;
+}) {
+  const run: Record<string, unknown> = {
+    id: input.runId,
+    companyId: input.companyId,
+    agentId: randomUUID(),
+    issueId: randomUUID(),
+    nativeIssueId: null,
+    runtimeMode: "native",
+    driverKind: "codex_app_server",
+    runnerProfileJson: {},
+  };
+  const lease: Record<string, unknown> = {
+    metadata: {},
+    companyId: input.companyId,
+    heartbeatRunId: input.runId,
+  };
+  const rowsFor = (table: unknown) => table === environmentLeases ? [lease] : [run];
+  const whereResult = (table: unknown) => {
+    const rows = async () => rowsFor(table);
+    return {
+      then: (onFulfilled: (value: unknown[]) => unknown, onRejected?: (reason: unknown) => unknown) =>
+        rows().then(onFulfilled, onRejected),
+      limit: rows,
+      for: () => ({ limit: rows }),
+    };
+  };
+  const select = () => ({
+    from: (table: unknown) => ({
+      where: () => whereResult(table),
+    }),
+  });
+  const update = (table: unknown) => ({
+    set: (value: Record<string, unknown>) => ({
+      where: async () => {
+        if (table === environmentLeases) lease.metadata = value.metadata;
+        else run.runnerProfileJson = value.runnerProfileJson;
+      },
+    }),
+  });
+  const db = {
+    select,
+    transaction: async (callback: (tx: unknown) => Promise<unknown>) =>
+      callback({ select, update, execute: vi.fn() }),
+  };
+  return { db, run, lease };
+}
 
 describe("native workspace sync durable metadata", () => {
   const originalPaperclipHome = process.env.PAPERCLIP_HOME;
@@ -440,4 +520,83 @@ describe("native workspace sync durable metadata", () => {
       },
     });
   });
+
+  async function prepareLocalSync(name: string) {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), `paperclip-native-sync-${name}-`)));
+    cleanupDirs.push(root);
+    process.env.PAPERCLIP_HOME = path.join(root, "paperclip-home");
+    process.env.PAPERCLIP_INSTANCE_ID = `native-sync-${name}`;
+    const host = path.join(root, "host");
+    const remote = path.join(root, "remote");
+    await mkdir(host, { recursive: true });
+    await mkdir(remote, { recursive: true });
+    await writeFile(path.join(host, "existing.txt"), "baseline\n");
+    const runId = `run-${randomUUID()}`;
+    const companyId = `company-${randomUUID()}`;
+    const leaseId = `lease-${randomUUID()}`;
+    const providerLeaseId = `provider-${randomUUID()}`;
+    const { db } = createNativeSyncDb({ runId, companyId, leaseId });
+    const prepared = await prepareNativeWorkspaceSync({
+      db: db as never,
+      runId,
+      companyId,
+      workspaceId: "workspace-1",
+      workspaceLocalDir: host,
+      lease: { id: leaseId, companyId, heartbeatRunId: runId, issueId: randomUUID(), providerLeaseId } as never,
+      target: {
+        kind: "remote",
+        transport: "sandbox",
+        providerKey: "test",
+        leaseId,
+        remoteCwd: remote,
+        timeoutMs: 30_000,
+        sandboxLeaseAcquisition: { outcome: "created", providerLeaseId },
+        runner: localRunner(),
+      },
+    });
+    if (!prepared) throw new Error("Expected a prepared native workspace sync");
+    const hostCaptures = (capture: ReturnType<typeof vi.spyOn>) =>
+      capture.mock.calls.filter(([rootDir]: unknown[]) => path.resolve(String(rootDir)) === host).length;
+    return { root, host, remote, prepared, hostCaptures };
+  }
+
+  it("does not recapture the host workspace when the sandbox restore matched the baseline", async () => {
+    const capture = vi.spyOn(restoreMerge, "captureDirectorySnapshotOffThread");
+    let prepared: Awaited<ReturnType<typeof prepareLocalSync>>["prepared"] | undefined;
+    try {
+      const fixture = await prepareLocalSync("unchanged");
+      prepared = fixture.prepared;
+      expect(fixture.hostCaptures(capture)).toBe(1);
+      const baselineSha256 = prepared.reference.baselineSha256;
+      await prepared.restoreWorkspace();
+      expect(fixture.hostCaptures(capture)).toBe(1);
+      expect(prepared.reference).toMatchObject({
+        state: "finalized",
+        baselineSha256,
+        finalHostSha256: baselineSha256,
+      });
+    } finally {
+      capture.mockRestore();
+      await prepared?.cleanup();
+    }
+  }, 30_000);
+
+  it("captures the host workspace and stamps a different hash when the sandbox changed a file", async () => {
+    const capture = vi.spyOn(restoreMerge, "captureDirectorySnapshotOffThread");
+    let prepared: Awaited<ReturnType<typeof prepareLocalSync>>["prepared"] | undefined;
+    try {
+      const fixture = await prepareLocalSync("changed");
+      prepared = fixture.prepared;
+      expect(fixture.hostCaptures(capture)).toBe(1);
+      const baselineSha256 = prepared.reference.baselineSha256;
+      await writeFile(path.join(fixture.remote, "existing.txt"), "sandbox change\n");
+      await prepared.restoreWorkspace();
+      expect(fixture.hostCaptures(capture)).toBeGreaterThan(1);
+      expect(prepared.reference.finalHostSha256).not.toBe(baselineSha256);
+      expect(await readFile(path.join(fixture.host, "existing.txt"), "utf8")).toBe("sandbox change\n");
+    } finally {
+      capture.mockRestore();
+      await prepared?.cleanup();
+    }
+  }, 30_000);
 });
