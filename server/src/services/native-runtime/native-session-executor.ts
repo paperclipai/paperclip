@@ -19948,23 +19948,31 @@ async function createRunnerdBackendWithinSessionClaim(
       (value): PromiseSettledResult<T> => ({ status: "fulfilled", value }),
       (reason): PromiseSettledResult<T> => ({ status: "rejected", reason }),
     );
+  let pluginTaskPrefetchCancelled = false;
   const shouldPrefetchPluginTaskDescription = Boolean(
     canPrefetchPluginTaskReads && pluginTask && (needsResumedStopBeforeDescribe || !hasMatchingPriorDescription),
   );
   const pluginTaskDescriptionPromise = shouldPrefetchPluginTaskDescription
     ? toSettled(reviewRunPromise.then(async (reviewRow) => {
-        if (readNativeReviewAssignmentContext(reviewRow?.contextSnapshot)) return undefined;
+        if (pluginTaskPrefetchCancelled || readNativeReviewAssignmentContext(reviewRow?.contextSnapshot)) return undefined;
         input.executionContext?.signal.throwIfAborted();
         if (needsResumedStopBeforeDescribe) {
+          let stoppedCleanly = false;
           await timeController("plugin_task_resumed_reset", async () => {
+            if (pluginTaskPrefetchCancelled) return;
             await pluginTask!({ kind: "stop" });
+            if (pluginTaskPrefetchCancelled) return;
             const stopped = environmentTaskResultSchema.parse(await pluginTask!({ kind: "status" }));
             if (stopped.kind !== "status" || stopped.executionStopped !== true) {
               throw new Error("Plugin Runner termination is unconfirmed; reconcile the saved task");
             }
+            if (pluginTaskPrefetchCancelled) return;
             await pluginTask!({ kind: "complete" });
+            stoppedCleanly = true;
           });
+          if (pluginTaskPrefetchCancelled || !stoppedCleanly) return undefined;
         }
+        if (pluginTaskPrefetchCancelled) return undefined;
         return timeController("plugin_task_describe", async () =>
           environmentTaskResultSchema.parse(await pluginTask!({ kind: "describe" })));
       }))
@@ -19982,6 +19990,10 @@ async function createRunnerdBackendWithinSessionClaim(
           },
         })))
     : undefined;
+  const drainPluginTaskPrefetch = async () => {
+    pluginTaskPrefetchCancelled = true;
+    await Promise.allSettled([pluginTaskDescriptionPromise, pluginTaskResumeFromPromise]);
+  };
   const [
     ,
     preparedWakeComments,
@@ -20043,8 +20055,8 @@ async function createRunnerdBackendWithinSessionClaim(
   const releaseUnusedAssignedMcp = () => {
     if (preparedAssignedMcp.status === "fulfilled") preparedAssignedMcp.value?.close?.();
   };
-  if (preparedWakeComments.status === "rejected") { releaseUnusedAssignedMcp(); throw preparedWakeComments.reason; }
-  if (preparedReviewRun.status === "rejected") { releaseUnusedAssignedMcp(); throw preparedReviewRun.reason; }
+  if (preparedWakeComments.status === "rejected") { releaseUnusedAssignedMcp(); await drainPluginTaskPrefetch(); throw preparedWakeComments.reason; }
+  if (preparedReviewRun.status === "rejected") { releaseUnusedAssignedMcp(); await drainPluginTaskPrefetch(); throw preparedReviewRun.reason; }
   const currentWakeComments = preparedWakeComments.value;
   const reviewRun = preparedReviewRun.value;
   const nativeReview = readNativeReviewAssignmentContext(reviewRun?.contextSnapshot);
@@ -20052,13 +20064,16 @@ async function createRunnerdBackendWithinSessionClaim(
     releaseUnusedAssignedMcp();
     if (!await getNativeReviewAssignment(input.db, {
       ...input.execution.binding, contextSnapshot: nativeReview,
-    })) throw new Error("native_review_assignment_no_longer_available");
+    })) {
+      await drainPluginTaskPrefetch();
+      throw new Error("native_review_assignment_no_longer_available");
+    }
   }
-  if (preparedEnvironment.status === "rejected") { releaseUnusedAssignedMcp(); throw preparedEnvironment.reason; }
-  if (!nativeReview && preparedAssignedMcp.status === "rejected") throw preparedAssignedMcp.reason;
-  if (preparedPluginTaskOwner.status === "rejected") { releaseUnusedAssignedMcp(); throw preparedPluginTaskOwner.reason; }
-  if (preparedDotAttachmentActor.status === "rejected") { releaseUnusedAssignedMcp(); throw preparedDotAttachmentActor.reason; }
-  if (preparedMuseAuthorizingUserId.status === "rejected") { releaseUnusedAssignedMcp(); throw preparedMuseAuthorizingUserId.reason; }
+  if (preparedEnvironment.status === "rejected") { releaseUnusedAssignedMcp(); await drainPluginTaskPrefetch(); throw preparedEnvironment.reason; }
+  if (!nativeReview && preparedAssignedMcp.status === "rejected") { await drainPluginTaskPrefetch(); throw preparedAssignedMcp.reason; }
+  if (preparedPluginTaskOwner.status === "rejected") { releaseUnusedAssignedMcp(); await drainPluginTaskPrefetch(); throw preparedPluginTaskOwner.reason; }
+  if (preparedDotAttachmentActor.status === "rejected") { releaseUnusedAssignedMcp(); await drainPluginTaskPrefetch(); throw preparedDotAttachmentActor.reason; }
+  if (preparedMuseAuthorizingUserId.status === "rejected") { releaseUnusedAssignedMcp(); await drainPluginTaskPrefetch(); throw preparedMuseAuthorizingUserId.reason; }
   const runnerEnvironment = preparedEnvironment.value;
   const assignedMcpTools = nativeReview ? undefined : (preparedAssignedMcp.status === "fulfilled" ? preparedAssignedMcp.value : undefined);
   if (input.toolCatalogStartup?.mode === "deferred") assignedMcpTools?.deferDirectTools?.();
@@ -20075,7 +20090,11 @@ async function createRunnerdBackendWithinSessionClaim(
   });
   const dotAttachmentActor = preparedDotAttachmentActor.value;
   const museAuthorizingUserId = preparedMuseAuthorizingUserId.value;
-  input.executionContext?.signal.throwIfAborted();
+  if (input.executionContext?.signal.aborted) {
+    releaseUnusedAssignedMcp();
+    await drainPluginTaskPrefetch();
+    input.executionContext.signal.throwIfAborted();
+  }
   const remoteWorkspaceBindings = !pluginTask && remoteTarget && remoteCommandRunner
     ? createRemoteWorkspaceBindings(remoteTarget.remoteCwd, remoteCommandRunner)
     : undefined;
@@ -20154,6 +20173,7 @@ async function createRunnerdBackendWithinSessionClaim(
     input.executionContext?.signal.throwIfAborted();
   } catch (error) {
     authorityEpoch.revoke();
+    await drainPluginTaskPrefetch();
     throw error;
   }
   const { root, durableIdentity, durableBinding } = durableState ??= readDurableState();
@@ -20514,11 +20534,18 @@ async function createRunnerdBackendWithinSessionClaim(
       ownerInput,
       pluginTaskCredentialKey,
       pluginTaskLiveWriteback,
-    } = await timeController("plugin_task_owner", () => (pluginTaskOwner ??= preparePluginTaskOwner({
-      description: pluginTaskDescriptionPromise,
-      ...(pluginTaskResumeFromPromise ? { resumeFrom: pluginTaskResumeFromPromise } : {}),
-      resumedStopApplied: Boolean(shouldPrefetchPluginTaskDescription && needsResumedStopBeforeDescribe && !nativeReview),
-    })));
+    } = await timeController("plugin_task_owner", async () => {
+      try {
+        return await (pluginTaskOwner ??= preparePluginTaskOwner({
+          description: pluginTaskDescriptionPromise,
+          ...(pluginTaskResumeFromPromise ? { resumeFrom: pluginTaskResumeFromPromise } : {}),
+          resumedStopApplied: Boolean(shouldPrefetchPluginTaskDescription && needsResumedStopBeforeDescribe && !nativeReview),
+        }));
+      } catch (error) {
+        await drainPluginTaskPrefetch();
+        throw error;
+      }
+    });
     const pluginWorkspaceBindings: WarmAttachReusableState["pluginWorkspaceBindings"] = {};
     if (description.workspaceFileReadVersion === 1) {
       authority.binding.readRemoteApiFile = owner.readWorkspaceFile;

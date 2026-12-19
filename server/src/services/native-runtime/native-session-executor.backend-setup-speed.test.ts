@@ -470,4 +470,103 @@ describe("backend setup speed optimizations", () => {
       env.restore();
     }
   });
+
+  it("drains in-flight plugin_task_resumed_reset and halts follow-up RPCs when tool_authority fails", async () => {
+    const env = await withTempStateAndWorkspace();
+    try {
+      vi.spyOn(nativeControllerRecoveryModule, "resolveNativeControllerRecovery").mockResolvedValue({
+        kind: "no_prior_execution",
+      } as never);
+      const operations: string[] = [];
+      let stopEntered!: () => void;
+      let releaseStop!: () => void;
+      const stopStarted = new Promise<void>((resolve) => { stopEntered = resolve; });
+      const stopGate = new Promise<void>((resolve) => { releaseStop = resolve; });
+      let stopSettled = false;
+
+      vi.spyOn(assignedMcpToolsModule, "createAssignedMcpTools").mockResolvedValue({
+        definitions: () => [],
+        has: () => false,
+        execute: async () => ({ result: null }),
+        close: () => {},
+      });
+
+      const runnerTask = vi.fn(async (operation: unknown) => {
+        const kind = (operation as { kind?: string }).kind;
+        operations.push(String(kind));
+        if (kind === "stop") {
+          stopEntered();
+          await stopGate;
+          stopSettled = true;
+          return { kind: "accepted", taskId: "task-resumed-fail" };
+        }
+        throw new Error(`Unexpected pluginTask operation after startup failure: ${String(kind)}`);
+      });
+
+      const runId = "10000000-0000-4000-8000-000000000007";
+      const resumedExecution = makeExecution(env.workspace, runId);
+      resumedExecution.session.normalizedSessionId = null;
+      resumedExecution.session.lifecyclePolicy = { mode: "per_turn", idleTimeoutMs: null };
+      let backendRejected = false;
+      const backendPromise = createRunnerdBackend({
+        db: makeFakeDb(),
+        execution: resumedExecution,
+        runnerInstanceId: "runner-7",
+        runnerIngressAuthorized: true,
+        managedAiAccountIdentity: "acct-resumed-fail",
+        preResolvedWakeComments: { value: null },
+        runnerEnvironment: {
+          PAPERCLIP_NATIVE_MCP_NAME: "assigned",
+          PAPERCLIP_NATIVE_MCP_URL: "http://127.0.0.1:3100/mcp/gateways/gw_123",
+          PAPERCLIP_NATIVE_MCP_TOKEN: "tok_123",
+          OPENAI_API_KEY: "sk-test-not-a-real-key",
+        },
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          providerKey: "plugin:paperclip-cloud.plugin-agent-computer:tasks",
+          environmentId: "env-1",
+          leaseId: "lease-1",
+          remoteCwd: ".",
+          runnerLifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
+          reusableLeaseConfigured: true,
+          effectiveCapabilities: {
+            reusableLeases: true,
+            nativeSyncIn: false,
+            nativeSyncOut: false,
+            persistentProcessSessions: false,
+            independentControlCommands: false,
+            incrementalSessionOutput: false,
+            concurrentSyncOperations: false,
+            duplexCommandStream: false,
+            runnerWebSocketIngress: true,
+          },
+          sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "task-resumed-fail" },
+          runnerTask,
+        } as never,
+        timeController: async (phase, fn) => {
+          if (phase === "tool_authority") {
+            await stopStarted;
+            throw new Error("tool_authority_boom");
+          }
+          return await fn();
+        },
+      }).catch((error) => {
+        backendRejected = true;
+        throw error;
+      });
+
+      await stopStarted;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(backendRejected).toBe(false);
+      expect(stopSettled).toBe(false);
+
+      releaseStop();
+      await expect(backendPromise).rejects.toThrow("tool_authority_boom");
+      expect(stopSettled).toBe(true);
+      expect(operations).toEqual(["stop"]);
+    } finally {
+      env.restore();
+    }
+  });
 });
