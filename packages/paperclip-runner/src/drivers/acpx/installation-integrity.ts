@@ -7,8 +7,9 @@ import {
   spawn as spawnChildProcess,
   type ChildProcess,
   type SpawnOptionsWithoutStdio,
+  type IOType,
 } from "node:child_process";
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import {
   lstat,
   open,
@@ -530,12 +531,12 @@ export async function verifyNativeAcpxInstallation(
         null, null, native.snapshot,
       );
       return {
-        spawn(args = [], options = {}, lifetime) {
+        spawn(args = [], options = {}, lifetime, sandbox) {
           if (args.length !== 0) throw new Error("Native ACPX distribution accepts only its fixed profile arguments");
           return lease.spawn([], { ...options, env: {
             ...(options.env ?? process.env),
             PAPERCLIP_ACPX_NATIVE_GUARDED: lifetime === undefined ? "0" : "1",
-          } }, lifetime);
+          } }, lifetime, sandbox);
         },
         close: () => lease.close(),
       };
@@ -553,8 +554,16 @@ export interface VerifiedAcpxCommandLease {
     args?: readonly string[],
     options?: SpawnOptionsWithoutStdio,
     lifetime?: VerifiedAcpxProviderLifetime,
+    sandbox?: VerifiedAcpxSandboxLaunch,
   ): ChildProcess;
   close(): Promise<void>;
+}
+
+export interface VerifiedAcpxSandboxLaunch {
+  command: string;
+  runtime(executable: string): string;
+  args(fdCount: number, readablePaths: readonly string[], runtimeExecutable: string): string[];
+  env: Readonly<Record<string, string>>;
 }
 
 export interface VerifiedAcpxProviderLifetime {
@@ -1492,6 +1501,11 @@ function commandLease(
   privateSnapshot: AcpxPrivateSnapshot | null,
 ): VerifiedAcpxCommandLease {
   let consumed = false;
+  const verifiedLaunchPaths = (): string[] => [
+    ...(privateSnapshot?.roots ?? []),
+    ...[commandDirectory, ...dependencyAncestors, ...(providerRuntimeExecutable ? [providerRuntimeExecutable] : [])]
+      .map((handle) => readlinkSync(`/proc/self/fd/${handle.fd}`)),
+  ];
   let directoriesRelease: Promise<void> | undefined;
   let spawnedChild: ChildProcess | null = null;
   let childExit: Promise<void> | null = null;
@@ -1553,6 +1567,7 @@ function commandLease(
       args: readonly string[] = [],
       options: SpawnOptionsWithoutStdio = {},
       lifetime?: VerifiedAcpxProviderLifetime,
+      sandbox?: VerifiedAcpxSandboxLaunch,
     ): ChildProcess {
       if (consumed) throw new Error("Verified ACPX command lease is closed");
       consumed = true;
@@ -1615,8 +1630,7 @@ function commandLease(
           environment[VERIFIED_PROVIDER_RUNTIME_TARGET_ENV] =
             providerRuntimeEnvironmentVariable;
         }
-        child = spawnedChild = spawnChildProcess(
-          runtimeHandoff.executable,
+        const launchArgs =
           guarded
             ? [
                 // Keep resolved module URLs on the retained descriptor paths
@@ -1646,17 +1660,9 @@ function commandLease(
                 JSON.stringify(dependencyAncestorFormats),
                 String(providerRuntimeExecutableCount),
                 ...args,
-              ],
-          {
-            ...options,
-            // In production this process is a persistent sentinel and group
-            // leader. It arms owner-death before spawning provider code, keeps
-            // both credential quorum listeners inherited, and pins the PGID
-            // until its single whole-group reap.
-            detached: process.platform !== "win32",
-            env: environment,
-            shell: false,
-            stdio: guarded
+              ];
+        const stdio: Array<IOType | number> =
+            guarded
               ? [
                   "pipe",
                   "pipe",
@@ -1688,7 +1694,27 @@ function commandLease(
                   ...(runtimeHandoff.sourceFd === null
                     ? []
                     : [runtimeHandoff.sourceFd]),
-                ],
+                ];
+        const sandboxRuntime = sandbox?.runtime(runtimeHandoff.sourceFd === null
+          ? runtimeHandoff.executable : `/proc/self/fd/${runtimeHandoff.sourceFd}`);
+        child = spawnedChild = spawnChildProcess(
+          sandbox === undefined ? runtimeHandoff.executable : sandbox.command,
+          sandbox === undefined
+            ? launchArgs
+            : [...sandbox.args(stdio.length, verifiedLaunchPaths(), sandboxRuntime!), sandboxRuntime!, ...launchArgs],
+          {
+            ...options,
+            // In production this process is a persistent sentinel and group
+            // leader. It arms owner-death before spawning provider code, keeps
+            // both credential quorum listeners inherited, and pins the PGID
+            // until its single whole-group reap.
+            detached: process.platform !== "win32",
+            env: sandbox === undefined ? environment : {
+              ...environment, ...sandbox.env,
+              ...(environment[VERIFIED_RUNTIME_EXECUTABLE_ENV] === undefined ? {} : { [VERIFIED_RUNTIME_EXECUTABLE_ENV]: sandboxRuntime! }),
+            },
+            shell: false,
+            stdio,
           },
         );
         spawnedChild = child;

@@ -120,6 +120,9 @@ export function createSanitizedAcpxSpawnInput(
   environment: NodeJS.ProcessEnv | undefined,
   agent: QualifiedAcpxAgent,
 ): SanitizedAcpxSpawnInput {
+  if (agent !== "claude" && environment?.PAPERCLIP_RUNNER_LOCAL_SANDBOX) {
+    throw new Error(`local_sandbox_unsupported: the local sandbox does not support ${agent}`);
+  }
   const source = agent === "claude" && environment?.PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME !== undefined
     ? { ...environment, CLAUDE_CONFIG_DIR: environment.PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME }
     : environment ?? process.env;
@@ -156,6 +159,7 @@ export function createSanitizedAcpxSpawnInput(
     ...(agent === "claude" ? CLAUDE_ROUTING_ENV_KEYS : []),
     // The environment owner supplies helper paths, not a replacement provider executable.
     ...(agent === "claude" && environment !== undefined ? ["MCP_TOOL_TIMEOUT"] : []),
+    ...(agent === "claude" && environment !== undefined ? ["PAPERCLIP_RUNNER_LOCAL_SANDBOX"] : []),
     ...(agent === "claude" && environment?.PAPERCLIP_GITHUB_LAUNCHER_DIR?.trim()
       ? ["BASH_ENV", "ZDOTDIR", "GH_CONFIG_DIR", "PAPERCLIP_GITHUB_LAUNCHER_DIR",
         "PAPERCLIP_GITHUB_BROKER_URL", "PAPERCLIP_GITHUB_BROKER_TOKEN", "PAPERCLIP_GITHUB_BRIDGE_TOKEN"] : []),

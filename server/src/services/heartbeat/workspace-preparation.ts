@@ -2094,7 +2094,7 @@ async function prepareHeartbeatWorkspaceLocked(
   await bindIssueToPersistedExecutionWorkspace(persistedExecutionWorkspace);
   const workspaceRealization = realizationResult.workspaceRealization;
   const executionTarget = realizationResult.executionTarget;
-  assertLowTrustExecutionTarget({ resolution: trustPreset, executionTarget });
+  assertLowTrustExecutionTarget({ resolution: trustPreset, executionTarget, adapterType: agent.adapterType });
   if (isHostExecutionTargetDeniedByPolicy({ policy: executionPolicy, controllerOnly,
     startsNoHostProcess: adapterStartsNoHostProcess(agent.adapterType), executionTargetKind: executionTarget?.kind })) {
     throw unprocessable(
