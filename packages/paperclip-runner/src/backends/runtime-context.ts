@@ -1,4 +1,5 @@
 import { explicitTaskSkillNames } from "../contracts/runtime-context.js";
+import { createHash } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { CODEX_SKILLLESS_BASE_INSTRUCTIONS } from "../contracts/codex.js";
@@ -21,15 +22,10 @@ export function nativeRunAttachReservedBytes(input: NativeExecutionInput): numbe
   }
 }
 
-export function nativeSystemInstructions(input: NativeExecutionInput): string {
-  if (!("runtimeContext" in input)) return CODEX_SKILLLESS_BASE_INSTRUCTIONS;
-  const configuredRoot = resolve(
-    input.runtimeContext.instructions.bundle.rootPath,
-  );
+function readContainedUtf8File(rootPath: string, relativeEntryPath: string): { content: Buffer; text: string } {
+  const configuredRoot = resolve(rootPath);
   const bundleRoot = realpathSync(configuredRoot);
-  const entryPath = realpathSync(
-    resolve(configuredRoot, input.runtimeContext.instructions.entryPath),
-  );
+  const entryPath = realpathSync(resolve(configuredRoot, relativeEntryPath));
   const pathFromRoot = relative(bundleRoot, entryPath);
   if (
     pathFromRoot === ".." ||
@@ -38,7 +34,57 @@ export function nativeSystemInstructions(input: NativeExecutionInput): string {
   ) {
     throw new Error("native_runtime_context_entry_outside_bundle");
   }
-  const entry = readFileSync(entryPath, "utf8");
+  const content = readFileSync(entryPath);
+  return { content, text: content.toString("utf8") };
+}
+
+function singleFileBundleDigestMatches(entryPath: string, content: Buffer, expectedDigest: string): boolean {
+  const normalizedPath = entryPath.replaceAll("\\", "/");
+  const contentHash = createHash("sha256").update(content).digest("hex");
+  const digest = createHash("sha256")
+    .update(JSON.stringify([{ path: normalizedPath, sha256: contentHash, mode: 0o444, size: content.byteLength }]))
+    .digest("hex");
+  return digest === expectedDigest;
+}
+
+function readVerifiedWorkingCopyEntry(
+  instructions: NativeRuntimeContextSnapshot["instructions"],
+): string | null {
+  const workingCopy = instructions.workingCopy;
+  if (!workingCopy || instructions.bundle.fileCount !== 1) return null;
+  try {
+    const { content, text } = readContainedUtf8File(workingCopy.rootPath, workingCopy.entryPath);
+    if (content.byteLength !== instructions.bundle.totalBytes) return null;
+    if (!singleFileBundleDigestMatches(instructions.entryPath, content, instructions.bundle.digest)) return null;
+    return text;
+  } catch {
+    return null;
+  }
+}
+
+export function nativeSystemInstructions(input: NativeExecutionInput): string {
+  if (!("runtimeContext" in input)) return CODEX_SKILLLESS_BASE_INSTRUCTIONS;
+  let entry: string;
+  try {
+    entry = readContainedUtf8File(
+      input.runtimeContext.instructions.bundle.rootPath,
+      input.runtimeContext.instructions.entryPath,
+    ).text;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      const recovered = readVerifiedWorkingCopyEntry(input.runtimeContext.instructions);
+      if (recovered !== null) {
+        entry = recovered;
+      } else {
+        throw new Error(
+          `native_runtime_context_instructions_missing: ${(error as Error).message}`,
+          { cause: error },
+        );
+      }
+    } else {
+      throw error;
+    }
+  }
   if (input.provider.kind === "acpx" && isAntigravitySwarmRoute(input.provider.agent, input.provider.mode)) {
     return composeNativeSystemInstructions(input.runtimeContext,
       [entry.trim(), antigravitySwarmHandInInstructions(input.completionContract.contract)].filter(Boolean).join("\n\n"));

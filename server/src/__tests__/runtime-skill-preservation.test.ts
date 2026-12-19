@@ -1,16 +1,16 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agentInstructionRevisions, agents, companies, heartbeatRuns, issues, companySkillRepositorySnapshots as snapshots,
+import { activityLog, agentFileRoots, agentInstructionRevisions, agents, companies, heartbeatRuns, issues, companySkillRepositorySnapshots as snapshots,
   nativeRunFinalizations, createDb } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import * as storageModule from "../storage/index.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
-import { materializeAsset, rehydratePinnedInstructionAsset, rehydratePinnedSkillAssets } from "../services/native-runtime/runtime-context.js";
+import { materializeAsset, prepareRuntimeContextSource, rehydratePinnedInstructionAsset, rehydratePinnedSkillAssets } from "../services/native-runtime/runtime-context.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { canonicalNativeRuntimeContextDigest, parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
 import { preserveRuntimeSkillAssets, hasLocalRuntimeSkillObligations, migrateRuntimeSkillAssets, stageNativeRuntimeSkillAssets } from "../services/native-runtime/runtime-skill-preservation.js";
@@ -40,6 +40,7 @@ describe("admitted unversioned runtime skill preservation", () => {
     await db.delete(nativeRunFinalizations);
     await db.delete(heartbeatRuns);
     await db.delete(issues);
+    await db.delete(agentFileRoots);
     await db.delete(agents);
     await db.delete(snapshots);
     await db.delete(companies);
@@ -276,6 +277,147 @@ describe("admitted unversioned runtime skill preservation", () => {
     expect(await fs.readFile(path.join(bundle.rootPath, "AGENTS.md"), "utf8")).toBe("# Admitted instructions\n");
     const elsewhere = { ...context, instructions: { ...context.instructions, bundle: { ...bundle, rootPath: "/other-home/runtime-context-assets/bundles/x" } } };
     expect(await rehydratePinnedInstructionAsset(db, { companyId, agentId }, elsewhere)).toBe(elsewhere);
+  });
+
+  it("rehydrates multi-file pinned instruction bundles after container restart even when entry was edited after admission", async () => {
+    const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Multi-file rehydration", issuePrefix: `M${companyId.slice(0, 6)}` });
+    const managedRoot = path.join(home, "managed-instructions", companyId, agentId);
+    await fs.mkdir(path.join(managedRoot, "references"), { recursive: true });
+    const admittedEntry = Buffer.from("# Admitted multi-file v1\n");
+    const editedEntry = Buffer.from("# Edited after admission v2\n");
+    const sibling = Buffer.from("Sibling policy rules.\n");
+    await fs.writeFile(path.join(managedRoot, "AGENTS.md"), editedEntry);
+    await fs.writeFile(path.join(managedRoot, "references", "policy.md"), sibling);
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "MultiFileAgent",
+      adapterConfig: { instructionsBundleMode: "managed", instructionsRootPath: managedRoot, instructionsEntryFile: "AGENTS.md" },
+    });
+    for (const content of [admittedEntry, editedEntry]) {
+      await db.insert(agentInstructionRevisions).values({
+        companyId,
+        agentId,
+        entryFile: "AGENTS.md",
+        contentBase64: content.toString("base64"),
+        contentHash: createHash("sha256").update(content).digest("hex"),
+        byteLength: content.byteLength,
+        source: "board",
+      });
+    }
+    const bundle = await materializeAsset([
+      { path: "AGENTS.md", content: admittedEntry, mode: 0o444 },
+      { path: "references/policy.md", content: sibling, mode: 0o444 },
+    ]);
+    const context = nativeRuntimeContextFixture();
+    context.instructions = { entryPath: "AGENTS.md", bundle };
+    // Simulate container restart with an empty ephemeral runtime-context-assets directory.
+    await removeRuntimeAssetTree(path.dirname(path.dirname(bundle.rootPath)));
+    await expect(fs.lstat(bundle.rootPath)).rejects.toMatchObject({ code: "ENOENT" });
+
+    const rehydrated = await rehydratePinnedInstructionAsset(db, { companyId, agentId }, context);
+    expect(rehydrated.instructions.bundle).toEqual(bundle);
+    expect(await fs.readFile(path.join(bundle.rootPath, "AGENTS.md"), "utf8")).toBe("# Admitted multi-file v1\n");
+    expect(await fs.readFile(path.join(bundle.rootPath, "references", "policy.md"), "utf8")).toBe("Sibling policy rules.\n");
+  });
+
+  it("rehydrates single-file and multi-file durable agentFileRoots bundles after restart without legacy revisions", async () => {
+    const companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Durable rehydration", issuePrefix: `D${companyId.slice(0, 6)}` });
+    // Configured entryFile changed after admission, and no legacy agentInstructionRevisions exist.
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "DurableAgent",
+      adapterConfig: { instructionsBundleMode: "managed", instructionsEntryFile: "NEW_ENTRY.md" },
+    });
+    const entryBytes = Buffer.from("# Durable AGENTS instructions\n");
+    const siblingBytes = Buffer.from("Connector reference notes.\n");
+    const putDurable = async (relativePath: string, bytes: Buffer) => {
+      const sha = createHash("sha256").update(bytes).digest("hex");
+      const stored = await storage.putFile({
+        companyId,
+        namespace: `agent-files/${agentId}`,
+        originalFilename: path.basename(relativePath),
+        contentType: "application/octet-stream",
+        body: bytes,
+      });
+      return { path: relativePath, kind: "file" as const, mode: 0o644, size: bytes.byteLength, sha256: sha, objectKey: stored.objectKey };
+    };
+    const entryMeta = await putDurable("AGENTS.md", entryBytes);
+    const siblingMeta = await putDurable("notes/context.md", siblingBytes);
+    await db.insert(agentFileRoots).values({
+      companyId,
+      agentId,
+      generation: randomUUID(),
+      entries: [entryMeta, siblingMeta],
+    });
+
+    // 1. Single-file bundle (agent_files mode)
+    const singleBundle = await materializeAsset([{ path: "AGENTS.md", content: entryBytes, mode: 0o444 }]);
+    const singleContext = nativeRuntimeContextFixture();
+    singleContext.instructions = { entryPath: "AGENTS.md", bundle: singleBundle };
+
+    // 2. Multi-file bundle
+    const multiBundle = await materializeAsset([
+      { path: "AGENTS.md", content: entryBytes, mode: 0o444 },
+      { path: "notes/context.md", content: siblingBytes, mode: 0o444 },
+    ]);
+    const multiContext = nativeRuntimeContextFixture();
+    multiContext.instructions = { entryPath: "AGENTS.md", bundle: multiBundle };
+
+    // Wipe runtime-context-assets completely (simulating ephemeral container restart).
+    await removeRuntimeAssetTree(path.dirname(path.dirname(singleBundle.rootPath)));
+    await expect(fs.lstat(singleBundle.rootPath)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(fs.lstat(multiBundle.rootPath)).rejects.toMatchObject({ code: "ENOENT" });
+
+    const rehydratedSingle = await rehydratePinnedInstructionAsset(db, { companyId, agentId }, singleContext);
+    expect(rehydratedSingle.instructions.bundle).toEqual(singleBundle);
+    expect(await fs.readFile(path.join(singleBundle.rootPath, "AGENTS.md"), "utf8")).toBe("# Durable AGENTS instructions\n");
+
+    const rehydratedMulti = await rehydratePinnedInstructionAsset(db, { companyId, agentId }, multiContext);
+    expect(rehydratedMulti.instructions.bundle).toEqual(multiBundle);
+    expect(await fs.readFile(path.join(multiBundle.rootPath, "AGENTS.md"), "utf8")).toBe("# Durable AGENTS instructions\n");
+    expect(await fs.readFile(path.join(multiBundle.rootPath, "notes", "context.md"), "utf8")).toBe("Connector reference notes.\n");
+  });
+
+  it("rehydrates pinned instruction assets via prepareRuntimeContextSource before staging and repairs partial bundle dirs", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Staging rehydration", issuePrefix: `S${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "StagingAgent" });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      runtimeMode: "native",
+      status: "running",
+      runnerProfileJson: {},
+      contextSnapshot: {},
+    });
+    const admitted = Buffer.from("# Staged instruction bundle\n");
+    await db.insert(agentInstructionRevisions).values({
+      companyId,
+      agentId,
+      entryFile: "AGENTS.md",
+      contentBase64: admitted.toString("base64"),
+      contentHash: createHash("sha256").update(admitted).digest("hex"),
+      byteLength: admitted.byteLength,
+      source: "board",
+    });
+    const bundle = await materializeAsset([{ path: "AGENTS.md", content: admitted, mode: 0o444 }]);
+    const context = nativeRuntimeContextFixture();
+    context.instructions = { entryPath: "AGENTS.md", bundle };
+    context.skills = [];
+
+    // Leave manifest intact but replace bundle directory with an empty directory (corrupt/partial state).
+    await removeRuntimeAssetTree(bundle.rootPath);
+    await fs.mkdir(bundle.rootPath, { recursive: true });
+
+    const prepared = await prepareRuntimeContextSource(db, { companyId, runId, agentId }, context, { deferUntilStaged: true });
+    const staged = await prepared.forStaging();
+    expect(staged.instructions.bundle).toEqual(bundle);
+    expect(await fs.readFile(path.join(bundle.rootPath, "AGENTS.md"), "utf8")).toBe("# Staged instruction bundle\n");
   });
 
   it("fast-paths warm stageNativeRuntimeSkillAssets via verified metadata and invalidates on durability or content change", async () => {
