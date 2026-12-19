@@ -98,6 +98,8 @@ fn spawn_listening_runner() -> (Runner, u16, TcpStream) {
                 &format!("sha256:{}", "a".repeat(64)),
                 "--max-runtime-ms",
                 "20000",
+                "--reconnect-delay-ms",
+                "3000",
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -132,7 +134,7 @@ fn listener_answers_the_next_connection_without_waiting_out_the_reconnect_delay(
     let mut current = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let waited = upgrade(&mut current);
     assert!(
-        waited < Duration::from_millis(120),
+        waited < Duration::from_secs(2),
         "listener answered after {waited:?}"
     );
 }

@@ -1236,6 +1236,11 @@ impl SupervisedProcess {
         self.shutdown_grace
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_shutdown_grace_for_test(&mut self, grace: Duration) {
+        self.shutdown_grace = grace;
+    }
+
     pub fn receive_stdout_line(
         &self,
         timeout: Duration,
