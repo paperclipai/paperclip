@@ -20136,6 +20136,10 @@ async function createRunnerdBackendWithinSessionClaim(
     prefetchedPluginPrior.environmentLeaseId !== remoteTarget.leaseId,
   );
   const runtimeContextForRehydrate = "runtimeContext" in input.execution ? input.execution.runtimeContext : undefined;
+  const instructionRehydrate = runtimeContextForRehydrate
+    ? timeController("instruction_rehydrate", () =>
+        rehydratePinnedInstructionAsset(input.db, input.execution.binding, runtimeContextForRehydrate).catch(() => undefined))
+    : Promise.resolve(undefined);
   const reviewRunPromise = timeController("review_run", () =>
     input.db.select({ contextSnapshot: heartbeatRuns.contextSnapshot })
       .from(heartbeatRuns).where(and(
@@ -20203,10 +20207,7 @@ async function createRunnerdBackendWithinSessionClaim(
     preparedDotAttachmentActor,
     preparedMuseAuthorizingUserId,
   ] = await Promise.allSettled([
-    runtimeContextForRehydrate
-      ? timeController("instruction_rehydrate", () =>
-          rehydratePinnedInstructionAsset(input.db, input.execution.binding, runtimeContextForRehydrate).catch(() => undefined))
-      : Promise.resolve(undefined),
+    instructionRehydrate,
     input.preResolvedWakeComments
       ? Promise.resolve(input.preResolvedWakeComments.value)
       : timeController("wake_binding", () => resolveCurrentWakeCommentsBinding(
@@ -20218,7 +20219,8 @@ async function createRunnerdBackendWithinSessionClaim(
       ? timeController("runner_env", async () => (await input.prepareRunnerEnvironment!()) ?? input.runnerEnvironment)
       : Promise.resolve(input.runnerEnvironment),
     Promise.resolve().then(() => usesLiveApps(input.execution)
-      ? input.takeWarmAppTools?.() ?? timeController("assigned_mcp", () => liveAppsForExecution(input.db, input.execution))
+      ? input.takeWarmAppTools?.() ?? instructionRehydrate.then(() =>
+          timeController("assigned_mcp", () => liveAppsForExecution(input.db, input.execution)))
       : !firstPartyOnly && !museRuntime && assignedMcpUrl && assignedMcpToken
       ? timeController("assigned_mcp", () => withToolDiscoveryScope(
         input.db,
