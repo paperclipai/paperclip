@@ -2294,6 +2294,7 @@ export function createToolGatewayService(
       // second read gets only the connections that have listed tools.
       const readCatalog = () => db.transaction(
         async (tx) => {
+          const aliasLimit = runCandidates ? Math.max(100, runCandidates.length * 5) : undefined;
           const catalogRows = await measureRunPhase("connectors.discovery.connections.transaction.catalog_entries", async () => {
             const query = tx
               .select({ catalogEntry: policyOnly ? {
@@ -2321,9 +2322,9 @@ export function createToolGatewayService(
                 ),
               )
               .orderBy(toolConnections.name, toolCatalogEntries.name);
-            return runCandidates ? query.limit(101) : query;
+            return aliasLimit !== undefined ? query.limit(aliasLimit + 1) : query;
           });
-          if (runCandidates && catalogRows.length > 100) {
+          if (aliasLimit !== undefined && catalogRows.length > aliasLimit) {
             throw new ToolGatewayHttpError(409, "Too many matching aliases", "tool_name_collision");
           }
           const connectionIds = [

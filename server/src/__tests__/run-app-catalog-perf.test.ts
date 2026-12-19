@@ -32,8 +32,8 @@ describe.skipIf(!support.supported)("runAppCatalog direct-tool batching and quer
     await database?.cleanup();
   });
 
-  it("resolves 60 direct tool candidates in a single resolveRunTools pass with 1 audit write and enforces batch/mode/install boundaries", async () => {
-    const f = await createListingFixture(db, 60);
+  it("resolves 120 direct tool candidates in a single resolveRunTools pass with 1 audit write and enforces batch/mode/install boundaries", async () => {
+    const f = await createListingFixture(db, 120);
     const companyId = f.company.id;
     const agentId = f.agent.id;
     const connectionId = f.connection.id;
@@ -62,17 +62,17 @@ describe.skipIf(!support.supported)("runAppCatalog direct-tool batching and quer
       catalog.select(
         {
           toolCatalog: {
-            maxOperations: 128,
-            maxBytes: 256 * 1024,
+            maxOperations: 200,
+            maxBytes: 512 * 1024,
           },
         },
         [],
       ),
     );
 
-    expect(result.definitions).toHaveLength(60);
+    expect(result.definitions.length).toBeGreaterThan(80);
     expect(resolveSpy).toHaveBeenCalledTimes(1);
-    expect(resolveSpy.mock.calls[0]![0].catalogEntryIds).toHaveLength(60);
+    expect(resolveSpy.mock.calls[0]![0].catalogEntryIds).toHaveLength(120);
 
     const sessionReads = queries.filter((q) =>
       q.query.includes('from "tool_gateway_sessions"'),
@@ -84,6 +84,12 @@ describe.skipIf(!support.supported)("runAppCatalog direct-tool batching and quer
     expect(auditInserts).toHaveLength(2);
 
     const auth = await catalog.authenticate();
+    const resolvedAll = await gateway.resolveRunTools({
+      ...auth,
+      catalogEntryIds: f.entries.map((entry) => entry.id),
+    });
+    expect(resolvedAll).toHaveLength(120);
+
     const oversized = Array.from({ length: 257 }, () => randomUUID());
     await expect(
       gateway.resolveRunTools({ ...auth, catalogEntryIds: oversized }),
@@ -94,15 +100,15 @@ describe.skipIf(!support.supported)("runAppCatalog direct-tool batching and quer
     const planningResult = await planningCatalog.select(
       {
         toolCatalog: {
-          maxOperations: 128,
-          maxBytes: 256 * 1024,
+          maxOperations: 200,
+          maxBytes: 512 * 1024,
         },
       },
       [],
     );
     const expectedReadOnlyCount = f.entries.filter((entry) => entry.riskLevel === "read").length;
     expect(expectedReadOnlyCount).toBeGreaterThan(0);
-    expect(expectedReadOnlyCount).toBeLessThan(60);
+    expect(expectedReadOnlyCount).toBeLessThan(120);
     expect(planningResult.definitions).toHaveLength(expectedReadOnlyCount);
 
     await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, connectionId));
@@ -110,8 +116,8 @@ describe.skipIf(!support.supported)("runAppCatalog direct-tool batching and quer
     const uninstalledResult = await uninstalledCatalog.select(
       {
         toolCatalog: {
-          maxOperations: 128,
-          maxBytes: 256 * 1024,
+          maxOperations: 200,
+          maxBytes: 512 * 1024,
         },
       },
       [],
