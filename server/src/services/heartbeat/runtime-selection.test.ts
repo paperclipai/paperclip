@@ -32,6 +32,7 @@ import { nativeControllerMigrationDescriptor } from "../native-runtime/native-se
 import { prepareAndSelectHeartbeatRuntime, selectHeartbeatRuntime, type HeartbeatRuntimeSelectionInput } from "./runtime-selection.js";
 import { ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { resolveRunnerEnvironmentForRun, resolveWarmRunnerIdleTimeoutMsForRun } from "../runner-environment-lifecycle.js";
+import { ensureNativeCompletionContract } from "../native-runtime/completion-contracts.js";
 import { reserveRunBudget } from "../budget-reservations.js";
 import { legacyControllerClaim } from "../legacy-controller-lease.js";
 import { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
@@ -1577,6 +1578,32 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
       await db.execute(sql`DROP FUNCTION IF EXISTS test_runtime_selection_deadlock_once()`);
       await db.execute(sql`DROP SEQUENCE IF EXISTS test_runtime_selection_deadlock_seq`);
     }
+  });
+
+  it("serializes concurrent ensureNativeCompletionContract writes cleanly via pipelined advisory lock and reuses unchanged revisions", async () => {
+    const f = await fixture();
+    const issue = { id: f.issue.id, title: f.issue.title, description: f.issue.description, reviewPolicy: null };
+
+    const [first, second, third] = await Promise.all([
+      ensureNativeCompletionContract({ db, companyId: f.agent.companyId, issue, actorId: f.agent.id, immediateRequest: "Request A" }),
+      ensureNativeCompletionContract({ db, companyId: f.agent.companyId, issue, actorId: f.agent.id, immediateRequest: "Request B" }),
+      ensureNativeCompletionContract({ db, companyId: f.agent.companyId, issue, actorId: f.agent.id, immediateRequest: "Request C" }),
+    ]);
+    const revisions = [first.row.revision, second.row.revision, third.row.revision].sort((a, b) => a - b);
+    expect(revisions).toEqual([1, 2, 3]);
+
+    // Repeating the latest request reuses revision 3 without inserting a new row.
+    const latest = [first, second, third].find((entry) => entry.row.revision === 3)!;
+    const latestRequest = latest.contract.criteria[0]!.requirement;
+    const reused = await ensureNativeCompletionContract({
+      db,
+      companyId: f.agent.companyId,
+      issue,
+      actorId: f.agent.id,
+      immediateRequest: latestRequest,
+    });
+    expect(reused.row.id).toBe(latest.row.id);
+    expect(reused.row.revision).toBe(3);
   });
 
 });

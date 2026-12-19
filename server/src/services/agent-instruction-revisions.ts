@@ -4,7 +4,7 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { createHash } from "node:crypto";
 import { adoptAgentFiles, agentFileToken, isAgentFileSaveRecorded } from "./agent-file-store.js";
-import { createDurableGenerationCache, readDurableAgentFileBytes, resolveDurableAgentFileEntry, tagSnapshotDurableGeneration, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead } from "./agent-file-durability.js";
+import { createDurableGenerationCache, hasLocalAgentFileProjection, readDurableAgentFileBytes, readDurableAgentRoot, resolveDurableAgentFileEntry, tagSnapshotDurableGeneration, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead } from "./agent-file-durability.js";
 import { invalidateAgentFileProjection, persistDurableAgentFiles } from "./agent-file-durability.js";
 import { and, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import {
@@ -346,6 +346,35 @@ export function agentInstructionRevisionService(db: Db) {
   /** Trusted orchestration read for the already authorized run target. This
    * never seeds or writes, and is not exposed through HTTP or model tools. */
   async function readCommittedForRuntime(target: InstructionTarget): Promise<AgentInstructionSnapshot | null> {
+    const managedRoot = resolveManagedInstructionsRoot({
+      id: target.agentId,
+      companyId: target.companyId,
+      name: "",
+      adapterConfig: {},
+    });
+    if (await hasLocalAgentFileProjection(managedRoot)) {
+      const durableRow = await readDurableAgentRoot(db, { companyId: target.companyId, id: target.agentId });
+      if (!durableRow) throw notFound("Agent not found");
+      if (agentInstructionsBundleMode(durableRow.agent) === "external") {
+        throw unprocessable(
+          "External host instructions do not support revision write-back. Ask an instance administrator to migrate this bundle to managed storage.",
+          { code: "INSTRUCTION_MANAGED_BUNDLE_REQUIRED" },
+        );
+      }
+      if (durableRow.head) {
+        const resolved = resolveDurableAgentFileEntry(durableRow.head, deriveBundleState(durableRow.agent).entryFile, {
+          maxBytes: MAX_INSTRUCTION_BYTES,
+          oversizedError: () => unprocessable(
+            "Instructions must be a regular UTF-8 file of at most 1 MiB",
+            { code: "INSTRUCTION_CONTENT_INVALID" },
+          ),
+        });
+        if (!resolved) return null;
+        const raw = await readDurableAgentFileBytes(durableRow.agent, resolved.entry, { maxBytes: MAX_INSTRUCTION_BYTES });
+        const bytes = instructionBytes(raw);
+        return snapshot(currentRow(target, resolved.normalizedPath, bytes));
+      }
+    }
     return withAgentFilesRestoredBeforeLock(() => db.transaction(async (tx) => {
       const state = await lockTarget(tx, target);
       const current = await currentFile(tx, target, state);

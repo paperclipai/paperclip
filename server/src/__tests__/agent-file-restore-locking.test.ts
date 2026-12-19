@@ -440,4 +440,60 @@ describe("agent file restore locking", () => {
     expect(objects.downloads).toHaveLength(0);
     expect(await stagingLeftovers()).toEqual([]);
   });
+
+  it("serves warm readCommittedForRuntime and exportFiles via lock-free durable MVCC reads without transactions and observes subsequent writes", async () => {
+    const store = agentFileStore(db);
+    await store.write({ companyId, agentId, path: "docs/TOOLS.md", bytes: Buffer.from("## Tools v1\n"), baseHash: null }, board());
+    const [agentRow] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    expect(agentRow).toBeDefined();
+
+    // Warm the content-addressed durable byte cache once.
+    const revisions = agentInstructionRevisionService(db);
+    const instructions = agentInstructionsService(db);
+    const [warmCurrent, warmExport] = await Promise.all([
+      revisions.readCommittedForRuntime(target()),
+      instructions.exportFiles(agentRow!, { rejectSymlinks: true }),
+    ]);
+    expect(warmCurrent?.content).toBe("# Policy\n");
+    expect(warmExport.files).toEqual({
+      "AGENTS.md": "# Policy\n",
+      "docs/TOOLS.md": "## Tools v1\n",
+    });
+
+    // Subsequent warm turn: 0 DB transactions (no FOR UPDATE/FOR SHARE locks) and 0 S3 downloads.
+    objects.downloads.length = 0;
+    const storageDb = fileStorageDb(db);
+    const txSpy = vi.spyOn(storageDb, "transaction");
+    try {
+      const [secondCurrent, secondExport] = await Promise.all([
+        revisions.readCommittedForRuntime(target()),
+        instructions.exportFiles(agentRow!, { rejectSymlinks: true }),
+      ]);
+      expect(secondCurrent?.content).toBe("# Policy\n");
+      expect(secondExport.files).toEqual({
+        "AGENTS.md": "# Policy\n",
+        "docs/TOOLS.md": "## Tools v1\n",
+      });
+      expect(txSpy).not.toHaveBeenCalled();
+      expect(objects.downloads).toEqual([]);
+    } finally {
+      txSpy.mockRestore();
+    }
+
+    // Fail-closed freshness: after a new commit, both readers immediately observe the new head.
+    await store.write({
+      companyId,
+      agentId,
+      path: entryFile,
+      bytes: Buffer.from("# Policy v2\n"),
+      baseHash: fileHash(Buffer.from("# Policy\n")),
+    }, board());
+    const [updatedCurrent, updatedExport] = await Promise.all([
+      revisions.readCommittedForRuntime(target()),
+      instructions.exportFiles(agentRow!, { rejectSymlinks: true }),
+    ]);
+    expect(updatedCurrent?.content).toBe("# Policy v2\n");
+    expect(updatedExport.files["AGENTS.md"]).toBe("# Policy v2\n");
+    expect(updatedExport.files["docs/TOOLS.md"]).toBe("## Tools v1\n");
+  });
 });

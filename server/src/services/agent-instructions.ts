@@ -1,5 +1,5 @@
 import { adoptAgentFiles, inspectAgentFile, fileHash, agentFilePath, isAgentFilesMigrationRequired, AgentFileLimitError, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
-import { backfillLegacyDurableBinaryFlags, createDurableGenerationCache, invalidateAgentFileProjection, persistDurableAgentFiles, readDurableAgentFileBytes, resolveDurableAgentFileEntry, restoreDurableAgentFiles, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead, type DurableAgentFileHead } from "./agent-file-durability.js";
+import { backfillLegacyDurableBinaryFlags, createDurableGenerationCache, invalidateAgentFileProjection, persistDurableAgentFiles, readDurableAgentFileBytes, readDurableAgentRoot, resolveDurableAgentFileEntry, restoreDurableAgentFiles, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead, type DurableAgentFileHead } from "./agent-file-durability.js";
 import fs from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import path from "node:path";
@@ -1031,9 +1031,57 @@ export function agentInstructionsService(db?: Db) {
     };
   }
 
+  function shouldIgnoreDurableExportPath(relativePath: string): boolean {
+    const segments = relativePath.split("/");
+    for (let i = 0; i < segments.length - 1; i++) {
+      if (IGNORED_INSTRUCTIONS_DIRECTORY_NAMES.has(segments[i]!)) return true;
+    }
+    const name = segments[segments.length - 1] ?? "";
+    return (
+      IGNORED_INSTRUCTIONS_FILE_NAMES.has(name)
+      || name.startsWith("._")
+      || name.endsWith(".pyc")
+      || name.endsWith(".pyo")
+    );
+  }
+
+  async function readDurableExportFiles(
+    current: AgentLike,
+    head: DurableAgentFileHead,
+  ): Promise<ExportedFiles> {
+    const state = await resolveDurableBundleState(current, head.entries);
+    if (state.rootPath) {
+      const fileEntries = head.entries
+        .filter((entry): entry is Extract<DurableAgentFileEntry, { kind: "file" }> => entry.kind === "file")
+        .map((entry) => ({ relativePath: instructionPath(entry.path), entry }))
+        .filter(({ relativePath }) => !shouldIgnoreDurableExportPath(relativePath))
+        .sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+      if (fileEntries.length > 0) {
+        const files = Object.fromEntries(await Promise.all(fileEntries.map(async ({ relativePath, entry }) => {
+          const bytes = await readDurableAgentFileBytes(current, entry);
+          return [relativePath, bytes.toString("utf8")] as const;
+        })));
+        return { files, entryFile: state.entryFile, warnings: state.warnings };
+      }
+    }
+    const legacyBody = await readLegacyInstructions(current, state.config);
+    return {
+      files: { [state.entryFile]: legacyBody || "_No AGENTS instructions were resolved from current agent config._" },
+      entryFile: state.entryFile,
+      warnings: state.warnings,
+    };
+  }
+
   async function exportFilesForAgent(agent: AgentLike, options?: ExportFilesOptions): Promise<ExportedFiles> {
     const { savedRevisionsWhenFilesUnavailable, ...exportOptions } = options ?? {};
     try {
+      if (db) {
+        const durableRow = await readDurableAgentRoot(db, { companyId: agent.companyId, id: agent.id });
+        if (!durableRow) throw notFound("Agent not found");
+        if (agentInstructionsBundleMode(durableRow.agent) !== "external" && durableRow.head) {
+          return await readDurableExportFiles(durableRow.agent, durableRow.head);
+        }
+      }
       return await withProjection(agent, false, current => exportFiles(current, exportOptions));
     } catch (error) {
       if (!db || !savedRevisionsWhenFilesUnavailable || !isAgentFilesMigrationRequired(error)) throw error;

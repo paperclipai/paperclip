@@ -125,6 +125,17 @@ type ColdDurableRootRow = {
 
 const inFlightColdRootReads = new WeakMap<Db, Map<string, Promise<ColdDurableRootRow | undefined>>>();
 
+export function hasLocalAgentFileProjection(root: string): Promise<boolean> {
+  return hasLocalProjectionOnDisk(root);
+}
+
+export function readDurableAgentRoot(
+  db: Db,
+  owner: { companyId: string; id: string },
+): Promise<ColdDurableRootRow | undefined> {
+  return readColdDurableRoot(db, owner);
+}
+
 function readColdDurableRoot(
   db: Db,
   owner: { companyId: string; id: string },

@@ -1163,18 +1163,24 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       measureRunTransaction(db, "runtime_selection", async (tx) => {
         ownershipHeld = false;
         const lockedRun = await measureRunPhase("runtime_selection.row_lock", async () => {
-          await tx
-            .select({ id: issues.id })
-            .from(issues)
-            .where(and(eq(issues.id, issueRef.id), eq(issues.companyId, agent.companyId)))
-            .for("key share");
-          return tx
-            .select()
-            .from(heartbeatRuns)
-            .where(eq(heartbeatRuns.id, run.id))
-            .for("update")
-            .limit(1)
-            .then((rows) => rows[0] ?? null);
+          // Pipeline both row locks on the same transaction connection while
+          // preserving strict lock acquisition order (issues -> heartbeat_runs).
+          // Keep both Drizzle queries lazy (no chained .then()) so Promise.all
+          // dispatches the issue lock strictly before the run lock.
+          const [, rows] = await Promise.all([
+            tx
+              .select({ id: issues.id })
+              .from(issues)
+              .where(and(eq(issues.id, issueRef.id), eq(issues.companyId, agent.companyId)))
+              .for("key share"),
+            tx
+              .select()
+              .from(heartbeatRuns)
+              .where(eq(heartbeatRuns.id, run.id))
+              .for("update")
+              .limit(1),
+          ]);
+          return rows[0] ?? null;
         });
         if (!lockedRun) throw new Error("native_runtime_run_missing");
         // Cancellation and runtime selection serialize on this row. A
