@@ -190,22 +190,28 @@ export function publishActivity(publication: ActivityPublication) {
   } finally { finish(); }
 }
 
-async function prepareActivityRow(
-  db: ActivityDb,
-  input: LogActivityInput,
-  redactor?: ActivityDetailsRedactor,
-) {
-  const rawDetails = input.authorization
+function buildRawActivityDetails(input: LogActivityInput): Record<string, unknown> | null {
+  return input.authorization
     ? {
         ...input.details,
         permissionDecision: input.authorization,
         ...(input.agentApiKeyId ? { agentApiKeyId: input.agentApiKeyId } : {}),
       }
     : (input.details ?? null);
-  const redactedDetails = redactor
-    ? redactor(rawDetails)
-    : await redactActivityDetails(db, rawDetails);
-  const responsibleUserId = await resolveResponsibleUserIdForActivity(db, input);
+}
+
+async function prepareActivityRow(
+  db: ActivityDb,
+  input: LogActivityInput,
+  redactor?: ActivityDetailsRedactor,
+) {
+  const rawDetails = buildRawActivityDetails(input);
+  const [redactedDetails, responsibleUserId] = await Promise.all([
+    redactor
+      ? Promise.resolve(redactor(rawDetails))
+      : redactActivityDetails(db, rawDetails),
+    resolveResponsibleUserIdForActivity(db, input),
+  ]);
   return { input, redactedDetails, responsibleUserId };
 }
 
@@ -368,10 +374,20 @@ export async function logActivitiesBatch(
     return single ? [single] : [];
   }
 
-  const redactor = options?.redactor ?? (await createActivityDetailsRedactor(db));
-  const preparedRows = await Promise.all(
-    inputs.map((input) => prepareActivityRow(db, input, redactor)),
-  );
+  const rawDetailsList = inputs.map(buildRawActivityDetails);
+  const needsRedactor = !options?.redactor && rawDetailsList.some((details) => details !== null);
+  const [redactor, responsibleUserIds] = await Promise.all([
+    needsRedactor ? createActivityDetailsRedactor(db) : Promise.resolve(options?.redactor),
+    Promise.all(inputs.map((input) => resolveResponsibleUserIdForActivity(db, input))),
+  ]);
+  const preparedRows = inputs.map((input, index) => {
+    const rawDetails = rawDetailsList[index]!;
+    return {
+      input,
+      redactedDetails: redactor ? redactor(rawDetails) : null,
+      responsibleUserId: responsibleUserIds[index]!,
+    };
+  });
 
   const insertBatch = async (runner: Db) => {
     for (const { input } of preparedRows) {
