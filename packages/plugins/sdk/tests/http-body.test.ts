@@ -1,3 +1,4 @@
+import { constants as bufferConstants } from "node:buffer";
 import { describe, expect, it } from "vitest";
 import { decodeHttpBody, encodeHttpBody } from "../src/http-body.js";
 
@@ -11,13 +12,23 @@ describe("http.fetch body wire encoding", () => {
     expect(decodeHttpBody(encoded)).toBe('{"ok":true}');
   });
 
-  it("round trips binary bytes through bodyBase64", () => {
+  it("round trips binary bytes through bodyBase64 without a lossy text copy", () => {
     const encoded = encodeHttpBody(PNG);
     expect(encoded.bodyBase64).toBe(PNG.toString("base64"));
-    expect(encoded.body.startsWith("\uFFFD")).toBe(true);
+    expect(encoded.body).toBe("");
     const decoded = decodeHttpBody(encoded);
     expect(decoded).toBeInstanceOf(Uint8Array);
     expect(Buffer.from(decoded as Uint8Array).equals(PNG)).toBe(true);
+  });
+
+  it("keeps the binary wire payload at the base64 size, below the Node string limit", () => {
+    const bytes = Buffer.alloc(1024 * 1024);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = i % 256;
+    const encoded = encodeHttpBody(bytes);
+    expect(encoded.body).toBe("");
+    const wireChars = JSON.stringify(encoded).length;
+    expect(wireChars).toBeLessThanOrEqual(Math.ceil(bytes.length / 3) * 4 + 128);
+    expect(wireChars * 200).toBeLessThan(bufferConstants.MAX_STRING_LENGTH);
   });
 
   it("encodes an empty body as an empty string", () => {

@@ -2309,8 +2309,8 @@ describe("worker http.fetch binary response", () => {
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
     const plugin = definePlugin({
       async setup(ctx) {
-        ctx.data.register("fetch", async ({ url }: { url: string }) => {
-          const response = await ctx.http.fetch(url);
+        ctx.data.register("fetch", async (params) => {
+          const response = await ctx.http.fetch(String(params.url));
           const bytes = Buffer.from(await response.arrayBuffer());
           return { base64: bytes.toString("base64"), contentType: response.headers.get("content-type"), status: response.status };
         });

@@ -257,7 +257,7 @@ describe("plugin host services http.fetch SSRF protection", () => {
     }
   });
 
-  it("returns binary response bytes intact alongside the lossy text body", async () => {
+  it("returns binary response bytes intact without a lossy text copy", async () => {
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe]);
     const unpinnedFetch = vi.fn(async () => new Response(png, {
       status: 200,
@@ -280,6 +280,6 @@ describe("plugin host services http.fetch SSRF protection", () => {
     expect(res.status).toBe(200);
     expect(res.bodyBase64).toBe(png.toString("base64"));
     expect(Buffer.from(res.bodyBase64!, "base64").equals(png)).toBe(true);
-    expect(Buffer.from(res.body, "utf8").equals(png)).toBe(false);
+    expect(res.body).toBe("");
   });
 });

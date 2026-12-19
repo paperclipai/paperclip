@@ -12,7 +12,7 @@ export function encodeHttpBody(bytes: Uint8Array): HttpBodyResult {
   if (Buffer.from(body, "utf8").equals(buffer)) {
     return { body };
   }
-  return { body, bodyBase64: buffer.toString("base64") };
+  return { body: "", bodyBase64: buffer.toString("base64") };
 }
 
 export function decodeHttpBody(result: HttpBodyResult): string | Uint8Array<ArrayBuffer> {
