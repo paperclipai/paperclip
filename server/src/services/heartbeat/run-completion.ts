@@ -190,6 +190,7 @@ function classifyPreExecutionNativePlatformErrorCode(
   }
   return null;
 }
+const OPTIONAL_FINALIZE_TIMEOUT_MS = 30_000;
 
 /** Completion persists terminal outcomes; the executor retains dispatch and cleanup ownership. */
 export interface HeartbeatRunCompletionDependencies extends Pick<RunState,
@@ -211,6 +212,7 @@ export interface HeartbeatRunCompletionDependencies extends Pick<RunState,
   budgetHooks: BudgetServiceHooks;
   runLogStore: Pick<ReturnType<typeof getRunLogStore>, "finalize">;
   traceStore: Pick<ReturnType<typeof providerTraceStore>, "finalize">;
+  finalizeTimeoutMs?: number;
   processRunCancellationSettlements: Pick<HeartbeatRunControlDependencies["processRunCancellationSettlements"], "get">;
   failedProcessRunCancellations: HeartbeatRunCompletionDependencies["processRunCancellationSettlements"];
   pluginWorkerManager?: PluginWorkerManager;
@@ -602,6 +604,17 @@ export async function recordRunPresentationDecision(db: Db, input: {
   });
 }
 
+function withFinalizeTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    work,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`finalization timed out after ${timeoutMs}ms`)), timeoutMs);
+      timer.unref?.();
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunCompletionDependencies) {
   const {
     getRun,
@@ -636,6 +649,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     budgetHooks,
     runLogStore,
     traceStore,
+    finalizeTimeoutMs = OPTIONAL_FINALIZE_TIMEOUT_MS,
     processRunCancellationSettlements,
     failedProcessRunCancellations,
     pluginWorkerManager,
@@ -791,7 +805,17 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     } | null = null;
     if (handle) {
       await output.settleDeferredLogRecovery?.();
-      logSummary = await measureRunPhase("completion.output", () => runLogStore.finalize(handle));
+      try {
+        logSummary = await withFinalizeTimeout(
+          measureRunPhase("completion.output", () => runLogStore.finalize(handle)),
+          finalizeTimeoutMs,
+        );
+      } catch (error) {
+        logger.warn(
+          { error, runId: run.id },
+          "run log finalization failed without affecting run outcome",
+        );
+      }
     }
     const finalLogBytes = logSummary?.bytes;
     if (outputProgressState.pending && typeof finalLogBytes === "number") {
@@ -801,7 +825,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
 
     if (providerTraceCapture) {
       try {
-        await traceStore.finalize(run.id, run.companyId);
+        await withFinalizeTimeout(
+          traceStore.finalize(run.id, run.companyId),
+          finalizeTimeoutMs,
+        );
         onProviderTraceFinalized();
       } catch (error) {
         logger.warn(
@@ -1822,7 +1849,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     if (handle) {
       try {
         await output.settleDeferredLogRecovery?.();
-        logSummary = await measureRunPhase("completion.output", () => runLogStore.finalize(handle));
+        logSummary = await withFinalizeTimeout(
+          measureRunPhase("completion.output", () => runLogStore.finalize(handle)),
+          finalizeTimeoutMs,
+        );
       } catch (finalizeErr) {
         logger.warn(
           { err: finalizeErr, runId },
