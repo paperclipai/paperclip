@@ -22,6 +22,7 @@ import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres
 import { resolveGitHubOperationCredentials, resolveGitHubPullRequestProposalCredentials } from "../github-operation-credentials.js";
 import { buildLowTrustSourceTrust } from "../source-trust.js";
 import { workProductService } from "../work-products.js";
+import { recoverToolCallback } from "../../vendor/paperclip-runner/index.js";
 import { nativePullRequestCompletionReferences, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { LOW_TRUST_PR_LABEL } from "./propose-pull-request-safety.js";
@@ -814,5 +815,160 @@ describe("controller-mediated propose_pull_request integration", () => {
       .where(eq(issueWorkProducts.issueId, scenario.issueId));
     expect(products).toHaveLength(1);
     expect((products[0]!.metadata as Record<string, unknown>).labelApplied).toBe(true);
+  });
+
+  it("preserves retryable finalization on restart when settling a published receipt fails transiently", async () => {
+    const scenario = await seedLowTrustScenario();
+    await writeFile(path.join(scenario.workspace.dir, "src/index.ts"), "export const answer = 91;\n");
+
+    const publisher = vi.fn<DraftPullRequestPublisher>(async (req) => ({
+      number: 91,
+      url: "https://github.com/acme/widget/pull/91",
+      headRef: req.branchName,
+      baseRef: req.baseBranch,
+      draft: true,
+      commitSha: "e".repeat(40),
+      labelApplied: false,
+    }));
+    const applyLabel = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+
+    const args = {
+      title: "Restart published receipt recovery",
+      body: "Verify transient label failure stays retryable on restart",
+      branchSlug: "restart-published",
+    };
+
+    const initialAuthority = new PaperclipRunnerToolAuthority(db, {
+      companyId: scenario.companyId,
+      issueId: scenario.issueId,
+      runId: scenario.runId,
+      agentId: scenario.agentId,
+      workspaceRoot: scenario.workspace.dir,
+      executionTargetKind: "local",
+      publishDraftPullRequest: publisher,
+      applyDraftPullRequestLabel: applyLabel,
+    });
+
+    await expect(
+      initialAuthority.execute({
+        callId: "call-restart-published",
+        tool: PROPOSE_PULL_REQUEST,
+        arguments: args,
+      }),
+    ).rejects.toThrow("low-trust-proposed label failed");
+
+    const restartedAuthority = new PaperclipRunnerToolAuthority(db, {
+      companyId: scenario.companyId,
+      issueId: scenario.issueId,
+      runId: scenario.runId,
+      agentId: scenario.agentId,
+      workspaceRoot: scenario.workspace.dir,
+      executionTargetKind: "local",
+      publishDraftPullRequest: publisher,
+      applyDraftPullRequestLabel: applyLabel,
+    });
+    const call = { callId: "call-restart-published", tool: PROPOSE_PULL_REQUEST, arguments: args };
+
+    await expect(
+      recoverToolCallback({
+        runId: scenario.runId,
+        call,
+        admission: "earlier_controller",
+        recover: () => restartedAuthority.recover(call),
+      }),
+    ).rejects.toThrow("low-trust-proposed label failed");
+
+    const settled = await recoverToolCallback({
+      runId: scenario.runId,
+      call,
+      admission: "earlier_controller",
+      recover: () => restartedAuthority.recover(call),
+    });
+    expect(settled?.isError).not.toBe(true);
+    expect((settled?.result as { outcome: string; pullRequest: { number: number; labelApplied: boolean } }).outcome).toBe("proposed");
+    expect((settled?.result as { pullRequest: { number: number; labelApplied: boolean } }).pullRequest.number).toBe(91);
+    expect((settled?.result as { pullRequest: { number: number; labelApplied: boolean } }).pullRequest.labelApplied).toBe(true);
+    expect(publisher).toHaveBeenCalledTimes(1);
+    expect(applyLabel).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves retryable reconciliation on restart for uncertain receipts and settles interrupted only when no PR exists", async () => {
+    const scenario = await seedLowTrustScenario();
+    await writeFile(path.join(scenario.workspace.dir, "src/index.ts"), "export const answer = 92;\n");
+
+    const publisher = vi.fn<DraftPullRequestPublisher>(async () => {
+      throw new Error("socket hang up during PR creation");
+    });
+    const reconciler = vi
+      .fn<DraftPullRequestReconciler>()
+      .mockRejectedValueOnce(new Error("GitHub API 503"))
+      .mockResolvedValueOnce({
+        number: 92,
+        url: "https://github.com/acme/widget/pull/92",
+        headRef: "low-trust/restart-uncertain-reconciled",
+        baseRef: "main",
+        draft: true,
+        commitSha: "f".repeat(40),
+        labelApplied: true,
+      })
+      .mockResolvedValueOnce(null);
+
+    const args = {
+      title: "Restart uncertain receipt recovery",
+      body: "Verify transient reconcile failure stays retryable on restart",
+      branchSlug: "restart-uncertain",
+    };
+
+    const initialAuthority = new PaperclipRunnerToolAuthority(db, {
+      companyId: scenario.companyId,
+      issueId: scenario.issueId,
+      runId: scenario.runId,
+      agentId: scenario.agentId,
+      workspaceRoot: scenario.workspace.dir,
+      executionTargetKind: "local",
+      publishDraftPullRequest: publisher,
+    });
+    const callReconcile = { callId: "call-uncertain-reconcile", tool: PROPOSE_PULL_REQUEST, arguments: args };
+    const callMissing = { callId: "call-uncertain-missing", tool: PROPOSE_PULL_REQUEST, arguments: args };
+    await expect(initialAuthority.execute(callReconcile)).rejects.toThrow("socket hang up");
+    await expect(initialAuthority.execute(callMissing)).rejects.toThrow("socket hang up");
+
+    const restartedAuthority = new PaperclipRunnerToolAuthority(db, {
+      companyId: scenario.companyId,
+      issueId: scenario.issueId,
+      runId: scenario.runId,
+      agentId: scenario.agentId,
+      workspaceRoot: scenario.workspace.dir,
+      executionTargetKind: "local",
+      reconcileDraftPullRequest: reconciler,
+    });
+
+    await expect(
+      recoverToolCallback({
+        runId: scenario.runId,
+        call: callReconcile,
+        admission: "earlier_controller",
+        recover: () => restartedAuthority.recover(callReconcile),
+      }),
+    ).rejects.toThrow("GitHub API 503");
+
+    const recovered = await recoverToolCallback({
+      runId: scenario.runId,
+      call: callReconcile,
+      admission: "earlier_controller",
+      recover: () => restartedAuthority.recover(callReconcile),
+    });
+    expect(recovered?.isError).not.toBe(true);
+    expect((recovered?.result as { outcome: string; pullRequest: { number: number } }).outcome).toBe("proposed");
+    expect((recovered?.result as { pullRequest: { number: number } }).pullRequest.number).toBe(92);
+
+    const interrupted = await recoverToolCallback({
+      runId: scenario.runId,
+      call: callMissing,
+      admission: "earlier_controller",
+      recover: () => restartedAuthority.recover(callMissing),
+    });
+    expect(interrupted?.isError).toBe(true);
+    expect((interrupted?.result as { error: { code: string } }).error.code).toBe("tool_call_interrupted_by_restart");
   });
 });

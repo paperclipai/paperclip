@@ -675,20 +675,12 @@ export class PaperclipRunnerToolAuthority {
         return { result: receipt.result };
       }
       if (receipt.state === "published" && receipt.payload) {
-        try {
-          const result = await this.#settlePublishedPullRequestProposal(key, receipt.digest as string, receipt.payload as PublishedProposalReceiptPayload);
-          return { result };
-        } catch {
-          return null;
-        }
+        const result = await this.#settlePublishedPullRequestProposal(key, receipt.digest as string, receipt.payload as PublishedProposalReceiptPayload);
+        return { result };
       }
       if (receipt.state === "uncertain" && receipt.payload) {
-        try {
-          const result = await this.#reconcileUncertainPullRequestProposal(key, receipt.digest as string, receipt.payload as UncertainProposalReceiptPayload);
-          return result ? { result } : null;
-        } catch {
-          return null;
-        }
+        const result = await this.#reconcileUncertainPullRequestProposal(key, receipt.digest as string, receipt.payload as UncertainProposalReceiptPayload);
+        return result ? { result } : null;
       }
       return null;
     }
@@ -1881,7 +1873,9 @@ export class PaperclipRunnerToolAuthority {
       remoteUrl: payload.repoUrl,
       projectAuthorized: true,
     });
-    if (credential.status !== "available") return null;
+    if (credential.status !== "available") {
+      throw unprocessable("GitHub credentials are currently unavailable to reconcile the uncertain pull request proposal.");
+    }
     const reconciler = this.binding.reconcileDraftPullRequest ?? findExistingLowTrustDraftPullRequest;
     const existing = await reconciler({
       hostname: payload.hostname,
@@ -1890,7 +1884,7 @@ export class PaperclipRunnerToolAuthority {
       branchName: payload.branchName,
       baseBranch: payload.baseBranch,
       token: credential.token,
-    }).catch(() => null);
+    });
     if (!existing) return null;
     const publishedPayload: PublishedProposalReceiptPayload = {
       published: existing,
