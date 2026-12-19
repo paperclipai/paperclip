@@ -496,6 +496,9 @@ export const issueExecutionStageParticipantSchema =
       }
     });
 
+export const MAX_ISSUE_EXECUTION_STAGES = 20;
+export const MAX_ISSUE_EXECUTION_STAGE_PARTICIPANTS = 50;
+
 export const issueExecutionStageSchema = z.object({
   id: z.string().guid().optional(),
   type: z.enum(ISSUE_EXECUTION_STAGE_TYPES),
@@ -574,6 +577,28 @@ export const issueExecutionPolicySchema = z.object({
     .optional()
     .nullable()
     .default(null),
+});
+
+// Request bodies use this schema. Saved policies keep using the uncapped
+// schema, so a task whose saved policy is over a limit stays readable and
+// editable.
+export const issueExecutionPolicyInputSchema = issueExecutionPolicySchema.superRefine((policy, ctx) => {
+  if (policy.stages.length > MAX_ISSUE_EXECUTION_STAGES) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: `Execution policies can have at most ${MAX_ISSUE_EXECUTION_STAGES} stages`,
+      path: ["stages"],
+    });
+  }
+  policy.stages.forEach((stage, index) => {
+    if (stage.participants.length > MAX_ISSUE_EXECUTION_STAGE_PARTICIPANTS) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Execution policy stages can have at most ${MAX_ISSUE_EXECUTION_STAGE_PARTICIPANTS} participants`,
+        path: ["stages", index, "participants"],
+      });
+    }
+  });
 });
 
 export const issueExecutionMonitorStateSchema = z.object({
@@ -930,7 +955,7 @@ const createIssueBaseSchema = z.object({
   assigneeAdapterOverrides: issueAssigneeAdapterOverridesSchema
     .optional()
     .nullable(),
-  executionPolicy: issueExecutionPolicySchema.optional().nullable(),
+  executionPolicy: issueExecutionPolicyInputSchema.optional().nullable(),
   executionWorkspaceId: z.string().guid().optional().nullable(),
   executionWorkspacePreference: z
     .enum(ISSUE_EXECUTION_WORKSPACE_PREFERENCES)
