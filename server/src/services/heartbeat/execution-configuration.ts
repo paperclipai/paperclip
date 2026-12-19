@@ -521,6 +521,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     await time("configuration_secrets", () => resolveExecutionRunAdapterConfig({
       db,
       managedAiCredentials: stripAiEnv,
+      useSshHostAuth,
       managedGitHubCredentials: !useHostGitHub,
       companyId: agent.companyId,
       agentId: agent.id,
