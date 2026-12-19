@@ -1164,7 +1164,7 @@ export function agentInstructionsService(db?: Db) {
     if (!state.rootPath) return async () => toBundle(current, state, []);
     instructionPath(state.entryFile);
     return async () => {
-      const resolvedHead = db ? await backfillLegacyDurableBinaryFlags(db, current, head) : head;
+      const resolvedHead = db ? await backfillLegacyDurableBinaryFlags(db, current, head, state.rootPath ?? undefined) : head;
       const summaries = resolvedHead.entries
         .filter((entry): entry is Extract<DurableAgentFileEntry, { kind: "file" }> => entry.kind === "file")
         .map((entry) => summarizeDurableEntry(instructionPath(entry.path), state.entryFile, entry));

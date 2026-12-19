@@ -649,19 +649,23 @@ export async function backfillLegacyDurableBinaryFlags(
   db: Db,
   owner: { companyId: string; id: string },
   head: Head,
+  localRoot?: string,
 ): Promise<Head> {
   if (head.entries.every((entry) => entry.kind !== "file" || entry.binary !== undefined)) {
     return head;
   }
   const healedEntries: DurableAgentFileEntry[] = [...head.entries];
   const pendingIndexes: number[] = [];
+  let changed = false;
   for (let index = 0; index < healedEntries.length; index++) {
     const entry = healedEntries[index]!;
     if (entry.kind !== "file" || entry.binary !== undefined) continue;
     if (entry.size === 0) {
       healedEntries[index] = { ...entry, binary: false };
+      changed = true;
     } else if (entry.size > MAX_INSTRUCTION_BYTES) {
       healedEntries[index] = { ...entry, binary: true };
+      changed = true;
     } else {
       pendingIndexes.push(index);
     }
@@ -669,14 +673,31 @@ export async function backfillLegacyDurableBinaryFlags(
   for (let offset = 0; offset < pendingIndexes.length; offset += 8) {
     await Promise.all(pendingIndexes.slice(offset, offset + 8).map(async (index) => {
       const entry = healedEntries[index] as Extract<DurableAgentFileEntry, { kind: "file" }>;
-      const bytes = await readDurableAgentFileBytes(owner, entry, { maxBytes: MAX_INSTRUCTION_BYTES });
-      healedEntries[index] = { ...entry, binary: isBinaryInstructionBuffer(bytes) };
+      if (localRoot) {
+        try {
+          const filename = await assertInstructionPathSafe(localRoot, instructionPath(entry.path));
+          const binary = await classifyAgentFileBinary(filename, entry.size, entry.sha256);
+          healedEntries[index] = { ...entry, binary };
+          changed = true;
+          return;
+        } catch {
+        }
+      }
+      try {
+        const bytes = await readDurableAgentFileBytes(owner, entry, { maxBytes: MAX_INSTRUCTION_BYTES });
+        healedEntries[index] = { ...entry, binary: isBinaryInstructionBuffer(bytes) };
+        changed = true;
+      } catch {
+      }
     }));
   }
-  await db
-    .update(agentFileRoots)
-    .set({ entries: healedEntries })
-    .where(and(where(owner), eq(agentFileRoots.generation, head.generation)));
+  if (changed) {
+    await db
+      .update(agentFileRoots)
+      .set({ entries: healedEntries })
+      .where(and(where(owner), eq(agentFileRoots.generation, head.generation)))
+      .catch(() => {});
+  }
   return { ...head, entries: healedEntries };
 }
 

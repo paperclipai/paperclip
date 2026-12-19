@@ -26,6 +26,7 @@ import { agentInstructionsService, resolveManagedInstructionsRoot } from "../ser
 const objects = vi.hoisted(() => ({
   bytes: new Map<string, Buffer>(),
   downloads: [] as string[],
+  failGetObject: false,
 }));
 
 vi.mock("../storage/index.js", () => ({
@@ -39,6 +40,7 @@ vi.mock("../storage/index.js", () => ({
       return { objectKey };
     },
     async getObject(_companyId: string, objectKey: string) {
+      if (objects.failGetObject) throw new Error("s3 unavailable");
       const body = objects.bytes.get(objectKey);
       if (!body) throw new Error("fixture object missing");
       objects.downloads.push(objectKey);
@@ -102,6 +104,7 @@ describe("agent instructions durable read performance caches and coalescing", ()
     vi.stubEnv("PAPERCLIP_DURABLE_AGENT_FILES", "true");
     objects.bytes.clear();
     objects.downloads.length = 0;
+    objects.failGetObject = false;
 
     companyId = randomUUID();
     agentId = randomUUID();
@@ -343,6 +346,42 @@ describe("agent instructions durable read performance caches and coalescing", ()
       expect(repeatHealedBundle).toEqual(warmBundle);
       expect(objects.downloads).toEqual([]);
       expect(repeatHealQueries.some((q) => /update\s+"agent_file_roots"/i.test(q))).toBe(false);
+
+      await store.write({ companyId, agentId, path: "outage-text.bin", bytes: Buffer.from("outage safe text\n"), baseHash: null }, board());
+      await store.write({ companyId, agentId, path: "outage-bin.md", bytes: Buffer.from([0x21, 0x00, 0x78]), baseHash: null }, board());
+      const [outageHead] = await db.select().from(agentFileRoots)
+        .where(and(eq(agentFileRoots.companyId, companyId), eq(agentFileRoots.agentId, agentId)));
+      const outageStripped = outageHead!.entries.map((entry) => {
+        if (entry.kind !== "file") return entry;
+        const { binary: _binary, ...legacy } = entry;
+        return legacy;
+      });
+      await db.update(agentFileRoots)
+        .set({ entries: outageStripped })
+        .where(and(eq(agentFileRoots.companyId, companyId), eq(agentFileRoots.agentId, agentId)));
+
+      objects.failGetObject = true;
+      try {
+        const warmDuringOutage = await instructions.getBundle(agentRow!);
+        expect(warmDuringOutage.files.find((f) => f.path === "outage-text.bin")).toMatchObject({ binary: false, editable: true });
+        expect(warmDuringOutage.files.find((f) => f.path === "outage-bin.md")).toMatchObject({ binary: true, editable: false });
+        const [healedFromLocal] = await db.select().from(agentFileRoots)
+          .where(and(eq(agentFileRoots.companyId, companyId), eq(agentFileRoots.agentId, agentId)));
+        expect(healedFromLocal!.generation).toBe(outageHead!.generation);
+        expect(healedFromLocal!.entries.every((e) => e.kind !== "file" || typeof e.binary === "boolean")).toBe(true);
+
+        await db.update(agentFileRoots)
+          .set({ entries: outageStripped })
+          .where(and(eq(agentFileRoots.companyId, companyId), eq(agentFileRoots.agentId, agentId)));
+        await loseLocalProjection();
+        const coldDuringOutage = await instructions.getBundle(agentRow!);
+        expect(coldDuringOutage.files.map((f) => f.path)).toEqual(warmDuringOutage.files.map((f) => f.path));
+        const [unhealedAfterColdOutage] = await db.select().from(agentFileRoots)
+          .where(and(eq(agentFileRoots.companyId, companyId), eq(agentFileRoots.agentId, agentId)));
+        expect(unhealedAfterColdOutage!.entries.find((e) => e.kind === "file" && e.path === "outage-text.bin")).not.toHaveProperty("binary");
+      } finally {
+        objects.failGetObject = false;
+      }
     } finally {
       readdirSpy.mockRestore();
       openSpy.mockRestore();
