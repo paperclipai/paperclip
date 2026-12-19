@@ -104,3 +104,19 @@ export function decideLegacyContinuation(input: LegacyContinuationInput):
     instruction: LEGACY_DISPOSITION_REPAIR_INSTRUCTION,
   };
 }
+
+/** The dispatch gate suppresses a repair before adapter bootstrap or any
+ * provider call. Record that, so recovery does not hold the task to reconcile
+ * actions that never happened (#16816). */
+export function legacyRepairSuppressionResult(reason: string, now: Date) {
+  return {
+    executionRecovery: { kind: "bootstrap" as const, providerWorkStarted: false },
+    cancellation: {
+      source: "control_plane" as const,
+      expected: true,
+      initiator: { type: "system" as const },
+      reason: `Disposition repair suppressed: ${reason}`.slice(0, 512),
+      recordedAt: now.toISOString(),
+    },
+  };
+}
