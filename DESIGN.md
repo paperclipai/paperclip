@@ -46,7 +46,7 @@ Use `--background` for the work area, `--sidebar` for the rail and `--border` fo
 
 **Interaction highlights.** In both themes, use `--selected` with `--foreground` for the highlighted command, menu option, picker item, tab or row. This token follows the warm gray `--muted-highlight`. When hover and selection can coexist, use `--muted` for hover or keep a distinct selection marker. The current checklist step uses a stronger gray. Use `--selection` for text ranges and search matches so they remain visible inside highlighted rows. Reserve `--info-surface` for informational content.
 
-**The Ownership Rule.** Only the viewer's messages get a solid `--liveness-blue` bubble with white text. That blue stays fixed across themes. Use the theme's `--interactive` for carets and focus rings, and `--info` for small blue text and links.
+**The Ownership Rule.** Only the viewer's messages get a solid `--liveness-blue` bubble with white text. That blue stays fixed across themes. Use `--ring` for carets and focus rings. It follows `--foreground` in both themes. Place the composer focus ring directly over its border. Use `--info` for small blue text and links.
 
 Use [status-colors.ts](ui/src/lib/status-colors.ts) for labels, badges and glyphs. Pair color with text or a distinct shape.
 
@@ -69,7 +69,7 @@ Use the matching surface token behind a tinted message. Errors pair `--destructi
 
 ## Typography
 
-Use Inter for reading and controls. Task titles in rows use 14px body type with semibold for unread work. Use `text-label font-label` for controls, `text-copy` for conversation text and `text-section font-semibold tracking-title` for page headings. Keep the page and drawer sizes in [detailTypography.ts](ui/src/lib/detailTypography.ts). Paper Mono sets IDs, times and machine values with normal tracking.
+Use Inter for reading and controls. Task titles in rows use 14px body type with semibold for unread work. Use `text-label font-label` for controls, `text-copy` for conversation text and `text-section font-semibold tracking-title` for page headings. Keep the page and drawer sizes in [detailTypography.ts](ui/src/lib/detailTypography.ts). In task rows, use Paper Mono at `--text-label` for the task ID alone. Use Inter for all other cells and chat timestamps. Keep task titles in Recents at regular weight and mark unread work with a dot.
 
 When adding a named type size or weight, register it in [the class merger](ui/src/lib/utils.ts) so a component can change its ink without losing its type scale.
 
@@ -89,11 +89,13 @@ Use the shared input and select components for forms. A native field with specia
 
 ### List headers with UI Refresh
 
-Use the shared `data-canonical-toolbar` and `ToolbarSearch` components for list views. Keep scope and search together, then layout and filter controls. Place the neutral create action at the trailing edge. Use `--selected` and `--foreground` for the active layout and sort direction. Keep search muted at rest, with a blue focus ring. Use the same field in split panes. Clearing a query with Escape or the clear button keeps the field focused.
+Use the shared `data-canonical-toolbar` and `ToolbarSearch` components for list views. Keep scope and search together, then layout and filter controls. Place the neutral create action at the trailing edge. Use `--selected` and `--foreground` for the active layout and sort direction. Keep search muted at rest, with a neutral focus ring. Use the same field in split panes. Clearing a query with Escape or the clear button keeps the field focused.
 
 Use 36px controls for a fine pointer and 44px controls on small or touch screens. Allow search to resize before wrapping and keep DOM order on narrow panes. Separate the toolbar from column labels by 16px. Labels use the shared list heading size and weight, aligned with their data. Keep the 44px column header and horizontal scrolling for additional columns.
 
 Only one tooltip should be visible. Opening a task status hint dismisses the previous hint without moving keyboard focus. Preserve the link through pointer down and click. Touch taps go straight to the task.
+
+With UI Refresh enabled, keep pending questions and confirmations anchored above the composer while the conversation scrolls independently. Fold the card into its compact header once the reader scrolls more than 48px from the bottom. Restore it within 16px of the bottom. Keep the manual controls available and never leave a partially clipped form.
 
 ## Elevation & Depth
 
@@ -101,9 +103,7 @@ Let rows share hairlines. Reserve `--shadow-segment` for the active segment, `--
 
 Give each inbox decision one raised surface. Apply `--shadow-decision` to the outer card only. In dark mode, `--decision-surface` is a step lighter than the page and a fine edge replaces the shadow. Use `--decision-inset` for supporting questions and documents. Selected answers use `--selected` and a filled marker.
 
-With UI Refresh enabled, keep pending questions anchored above the composer while the conversation scrolls independently. Only the collapse and expand controls should toggle the card between its full form and compact header.
-
-Task and chat composers keep the production 16px corner, padding and light shadow. The dark composer uses a borderless `--composer-surface` one step above decisions. Keep the send action neutral and the focus outline blue.
+Task and chat composers keep the production 16px corner, padding and light shadow. The dark composer uses a borderless `--composer-surface` one step above decisions. Keep the send action neutral.
 
 ## Shapes
 
@@ -156,7 +156,7 @@ Existing tiers already in index.css (~80+ tokens) — extraction maps to these o
 3. **Spacing routes through tokens.** Use the shared spacing and radius scales above. Preserve existing density when extracting a legacy value. Set one gap on the container and avoid adding margins between those same siblings.
 4. **Hierarchy through structure, not decoration.** Prefer position, size, and weight over borders, backgrounds, and dividers. Every border, divider, and background fill must justify itself; when in doubt, remove it. A screen should survive the removal of one visual layer.
 5. **Status is systematic.** States like running / paused / blocked / awaiting-approval / over-budget map to a single semantic status token set used identically everywhere (badge, row, chart, log). An operator learns the vocabulary once.
-6. **Machine values look machine-made.** IDs, costs, token counts, timestamps, and log output use the monospace token and consistent formatting helpers. Never format these ad hoc per screen.
+6. **Machine values look machine-made.** IDs, costs, token counts, diagnostic timestamps, and log output use the monospace token and consistent formatting helpers. Never format these ad hoc per screen.
 7. **Words are part of the system.** One name per concept across the entire UI — the canonical term is *task* (never *issue* or *ticket* in copy, labels, or empty states). Buttons name the action ("Approve hire," not "Submit"). Errors say what happened and what to do. Empty states say what to do first. **Note:** enforcing the task rename is a visible change and is explicitly OUT of the zero-visual-change extraction run; it happens in its own follow-up run.
 8. **Agent-modifiable by design.** The system must be changeable via instructions: single token source, lint rules that enforce it, and this document kept current. A correct change should be expressible as "edit tokens + run checks," not "visit 40 files."
 9. **Use links for destinations and buttons for actions.** When a control takes someone to a URL, render an anchor with a real `href`, even if it looks like a button. Use the app’s `Link` for internal routes and `<a href="…">` for external URLs. Preserve browser actions such as copying the link and opening it in a new tab. When a control performs an action without a navigation destination, such as saving a form or copying a code, render a `<button>`.

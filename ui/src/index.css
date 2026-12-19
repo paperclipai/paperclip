@@ -950,7 +950,7 @@
   --accent-foreground: var(--foreground);
   --destructive-foreground: var(--background);
   --input: color-mix(in srgb, var(--foreground) 53%, var(--background));
-  --ring: var(--interactive);
+  --ring: var(--foreground);
   --selected: var(--muted-highlight);
   --selection: color-mix(in srgb, var(--foreground) 20%, var(--background));
   --primary-sidebar-background: var(--sidebar);
@@ -1056,7 +1056,7 @@
     background: var(--selection);
     color: var(--foreground);
   }
-  :where([data-ui-refresh]) :where(input, textarea, [contenteditable]) { caret-color: var(--interactive); }
+  :where([data-ui-refresh]) :where(input, textarea, [contenteditable]) { caret-color: var(--ring); }
   :where([data-ui-refresh]) :where(code, pre, kbd, samp, .font-mono, time) { letter-spacing: normal; }
   :where([data-ui-refresh]) time { font-family: var(--font-paper-mono); font-variant-numeric: tabular-nums; }
   :where([data-ui-refresh]) :where(a) { text-underline-offset: 0.18em; }
@@ -5234,11 +5234,16 @@ html:has(.design-proposal-theme) [data-slot="card-title"] { color: var(--foregro
 .task-row-columns [data-column="parentTask"] .font-mono {
   font-family: var(--task-row-font-mono);
 }
-:where([data-ui-refresh]) .task-row-columns :is([data-column="taskId"], [data-column="worktree"], [data-column="lastUpdated"]),
-:where([data-ui-refresh]) .task-row-columns [data-column="parentTask"] .font-mono{
-  letter-spacing: normal;
+:where([data-ui-refresh]) .task-row-refreshed :is(.font-mono, time, [data-column="worktree"]),
+:where([data-ui-refresh]) .task-row-columns [data-column="parentTask"] .font-mono,
+:where([data-ui-refresh]) [data-testid="task-chat-thread"] time {
+  font-family: var(--font-sans);
 }
-:where([data-ui-refresh]) .task-row-columns [data-column="lastUpdated"] { font-family: var(--font-paper-mono); }
+:where([data-ui-refresh]) .task-row-refreshed :is([data-column="taskId"], [data-slot="task-row-identifier"]) {
+  font-family: var(--task-row-font-mono);
+  letter-spacing: normal;
+  &, & * { font-size: var(--text-label); }
+}
 
 .task-list-column-header [role="columnheader"] { min-width: 0; }
 .task-list-column-header [data-dragging="true"] { position: relative; z-index: 10; }
@@ -6088,7 +6093,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 }
 :where([data-ui-refresh]) .paperclip-task-chat-composer:has([contenteditable]:focus-visible) {
   outline: var(--focus-ring-stroke-width) solid var(--ring);
-  outline-offset: var(--task-row-rule-width);
+  outline-offset: calc(-1 * var(--focus-ring-stroke-width));
 }
 .coordinator-workspace [cmdk-root] { height: auto; flex: none; }
 .coordinator-workspace [cmdk-list] { flex: none; }
@@ -6537,7 +6542,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   background-color: var(--background);
   border-color: var(--ring);
   box-shadow: var(--focus-ring-shadow);
-  color: var(--interactive);
+  color: var(--ring);
 }
 [data-ui-refresh] [data-toolbar-search] input {
   border-radius: 0;
