@@ -19,6 +19,7 @@ import {
 } from "@/lib/issue-chat-bootstrap";
 import { EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
 import { queryKeys } from "@/lib/queryKeys";
+import { hasAgentChatPainted, resetAgentChatPaintedForTest } from "@/hooks/useChatInitialLoadSettled";
 import { TaskDetailSurface } from "./IssueDetail";
 
 const { CompanyLiveConnectionContext } = __liveUpdatesTestUtils;
@@ -385,6 +386,7 @@ describe("TaskDetailSurface conversationMode hard-load bootstrap first paint and
     client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
+    resetAgentChatPaintedForTest();
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -394,6 +396,7 @@ describe("TaskDetailSurface conversationMode hard-load bootstrap first paint and
     act(() => root.unmount());
     container.remove();
     client.clear();
+    resetAgentChatPaintedForTest();
     resetIssueChatBootstrapsForTest();
     delete (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL];
     globalThis.fetch = originalFetch;
@@ -567,5 +570,105 @@ describe("TaskDetailSurface conversationMode hard-load bootstrap first paint and
     });
 
     expect(requests.filter((req) => req === `GET /api/issues/${CHAT_ID}`)).toHaveLength(1);
+  });
+
+  it("defers full GET /api/issues/:id past first paint until conversationSecondaryReady for a non-blocked conversation with a historical failed run, with zero chat-bootstrap", async () => {
+    const basePayload = buildEarlyPayload();
+    const historicalFailedRun = {
+      ...basePayload.bootstrap!.recentRuns![0]!,
+      runId: "dddd4444-4444-4444-8444-444444444444",
+      status: "failed",
+      errorCode: "provider_timeout",
+      finishedAt: "2026-08-01T10:02:00Z",
+    };
+    const payload: EarlyAgentChatBootstrapPayload = {
+      ...basePayload,
+      bootstrap: {
+        ...basePayload.bootstrap!,
+        recentRuns: [historicalFailedRun, ...basePayload.bootstrap!.recentRuns!],
+      },
+    };
+    client.setQueryData(queryKeys.agents.list(COMPANY_ID), [AGENT]);
+    client.setQueryData(queryKeys.auth.session, {
+      session: { id: "s1", userId: USER_ID },
+      user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
+      sentryDsn: null,
+    });
+    client.setQueryData(queryKeys.access.currentBoardAccess, {
+      source: "session",
+      userId: USER_ID,
+      isInstanceAdmin: false,
+      companyIds: [COMPANY_ID],
+      memberships: [{ companyId: COMPANY_ID, status: "active", membershipRole: "owner" }],
+    });
+
+    (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] = {
+      prefix: "ACME",
+      agentRef: "builder",
+      startedAt: Date.now(),
+      promise: Promise.resolve(payload),
+    };
+    adoptHardLoadChatBootstrap(client);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    requests.length = 0;
+
+    // Hold a background query in flight so conversationSecondaryReady waits for settle
+    // even after contentPaintedAt fires.
+    let finishHold!: () => void;
+    void client
+      .fetchQuery({
+        queryKey: ["test-hold-secondary-settle"],
+        queryFn: () => new Promise<string>((resolve) => { finishHold = () => resolve("ok"); }),
+      })
+      .catch(() => {});
+
+    await act(async () => {
+      root.render(
+        <Providers client={client}>
+          <Routes>
+            <Route
+              path="/:companyPrefix/chats/:agentRef"
+              element={
+                <TaskDetailSurface
+                  conversation={{
+                    agent: AGENT,
+                    issue: CHAT_ISSUE,
+                    userId: USER_ID,
+                    ensureIssue: async () => CHAT_ISSUE,
+                  }}
+                />
+              }
+            />
+          </Routes>
+        </Providers>,
+      );
+    });
+
+    // Conversation messages are visible immediately on frame 0; paint signal waits for two-frame paint boundary.
+    expect(container.querySelector('[aria-label="Conversation messages"]')).not.toBeNull();
+    expect(hasAgentChatPainted()).toBe(false);
+
+    // Advance past two animation frames (contentPaintedAt & agentChatPainted fire -> postPaintReady = true),
+    // while conversationSecondaryReady is still waiting for settle.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(hasAgentChatPainted()).toBe(true);
+
+    // Zero GET /api/issues/:id and zero chat-bootstrap before conversationSecondaryReady settles!
+    expect(requests.filter((req) => req === `GET /api/issues/${CHAT_ID}`)).toEqual([]);
+    expect(requests.filter((req) => req.includes("/issues/chat-bootstrap"))).toEqual([]);
+
+    // Once the page settles (conversationSecondaryReady flips true), full detail hydrates cleanly.
+    await act(async () => {
+      finishHold();
+      await vi.advanceTimersByTimeAsync(500);
+    });
+
+    expect(requests.filter((req) => req === `GET /api/issues/${CHAT_ID}`)).toHaveLength(1);
+    expect(requests.filter((req) => req.includes("/issues/chat-bootstrap"))).toEqual([]);
   });
 });

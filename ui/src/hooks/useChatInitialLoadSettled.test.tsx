@@ -22,7 +22,10 @@ import { useTaskBrowsers } from "./useTaskBrowsers";
 import { useTaskPanelPeople } from "./useTaskPanelPeople";
 import {
   CHAT_CHROME_SETTLE_MAX_WAIT_MS,
+  hasAgentChatPainted,
   isAgentChatRoute,
+  markAgentChatPainted,
+  resetAgentChatPaintedForTest,
   useChatInitialLoadSettled,
 } from "./useChatInitialLoadSettled";
 
@@ -68,6 +71,7 @@ beforeEach(() => {
   vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
   localStorage.clear();
   sessionStorage.clear();
+  resetAgentChatPaintedForTest();
   client = new QueryClient({
     defaultOptions: {
       queries: {
@@ -86,6 +90,7 @@ afterEach(async () => {
   });
   container.remove();
   client.clear();
+  resetAgentChatPaintedForTest();
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -109,15 +114,11 @@ describe("isAgentChatRoute", () => {
 });
 
 describe("useChatInitialLoadSettled", () => {
-  it("defers on /chats/:agentRef until primary reads finish and the page settles", async () => {
-    let finishPrimary!: (value: string) => void;
+  it("stays false on /chats/:agentRef until markAgentChatPainted fires, then flips true on the next frame (even while other queries are still fetching)", async () => {
     void client
       .fetchQuery({
-        queryKey: ["agent-chat-bootstrap"],
-        queryFn: () =>
-          new Promise<string>((resolve) => {
-            finishPrimary = resolve;
-          }),
+        queryKey: ["slow-sidebar-query"],
+        queryFn: () => new Promise<string>(() => {}),
       })
       .catch(() => {});
 
@@ -130,26 +131,51 @@ describe("useChatInitialLoadSettled", () => {
     await renderInRoute("/ACME/chats/codie", <Probe />);
     expect(states[0]).toBe(false);
 
+    // Even after 300ms (and with no queries or slow queries), must stay false until paint signal.
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(400);
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(states.at(-1)).toBe(false);
+
+    // Conversation messages commit -> markAgentChatPainted() waits for the two-frame paint boundary.
+    await act(async () => {
+      markAgentChatPainted();
+      await vi.advanceTimersByTimeAsync(16);
+    });
+    expect(hasAgentChatPainted()).toBe(false);
+    expect(states.at(-1)).toBe(false);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(hasAgentChatPainted()).toBe(true);
+    expect(states.at(-1)).toBe(true);
+  });
+
+  it("does not race ahead of conversation paint when no queries are fetching and 2,000ms elapse", async () => {
+    const states: boolean[] = [];
+    function Probe() {
+      states.push(useChatInitialLoadSettled());
+      return null;
+    }
+
+    await renderInRoute("/ACME/chats/codie", <Probe />);
+    expect(states[0]).toBe(false);
+
+    // With 0 queries fetching and 2s elapsed (beyond the old 1.5s timer), still false until paint signal!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
     });
     expect(states.at(-1)).toBe(false);
 
     await act(async () => {
-      finishPrimary("ready");
-      await vi.advanceTimersByTimeAsync(120);
+      markAgentChatPainted();
+      await vi.advanceTimersByTimeAsync(40);
     });
     expect(states.at(-1)).toBe(true);
   });
 
-  it("unblocks after CHAT_CHROME_SETTLE_MAX_WAIT_MS even if a query keeps fetching", async () => {
-    void client
-      .fetchQuery({
-        queryKey: ["long-poll"],
-        queryFn: () => new Promise<string>(() => {}),
-      })
-      .catch(() => {});
-
+  it("unblocks after CHAT_CHROME_SETTLE_MAX_WAIT_MS fallback even if paint never signals", async () => {
     const states: boolean[] = [];
     function Probe() {
       states.push(useChatInitialLoadSettled());
@@ -272,13 +298,14 @@ describe("deferred sidebar/chrome/browsers queries on /chats/:agentRef", () => {
     // Fallback taxonomy icon renders immediately while provider icons are deferred.
     expect(container.querySelector('[data-testid="tool-icon"]')?.tagName.toLowerCase()).toBe("svg");
 
-    // Once primary chat bootstrap completes and first paint settles, all deferred queries load cleanly.
+    // Once conversation messages pass the two-frame paint boundary, all deferred queries load!
     await act(async () => {
+      markAgentChatPainted();
       finishBootstrap("ok");
-      await vi.advanceTimersByTimeAsync(200);
+      await vi.advanceTimersByTimeAsync(40);
     });
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(50);
+      await vi.advanceTimersByTimeAsync(20);
     });
 
     expect(summarySpy).toHaveBeenCalledTimes(1);
@@ -352,8 +379,9 @@ describe("deferred sidebar/chrome/browsers queries on /chats/:agentRef", () => {
     expect(directorySpy).not.toHaveBeenCalled();
 
     await act(async () => {
+      markAgentChatPainted();
       finishBootstrap("ok");
-      await vi.advanceTimersByTimeAsync(200);
+      await vi.advanceTimersByTimeAsync(40);
     });
     expect(directorySpy).toHaveBeenCalledTimes(1);
   });

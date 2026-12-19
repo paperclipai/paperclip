@@ -12,6 +12,7 @@ import {
   awaitEarlyAgentChatBootstrap,
   consumeGlobalEarlyAgentChatBootstrap,
   getAdoptedEarlyAgentChatIssueAliases,
+  getInFlightEarlyAgentChatBootstrap,
   readAdoptedEarlyAgentChatBootstrap,
   resetEarlyAgentChatBootstrapForTest,
   type AdoptedAgentChatBootstrapHandle,
@@ -522,6 +523,57 @@ export function getAdoptedEarlyAgentChatBootstrap(
     agentRef,
     seedAndTrackEarlyIssueBootstrap,
   );
+}
+
+/**
+ * Register known conversation aliases against an in-flight early agent-chat
+ * bootstrap so `TaskDetailSurface` readers (`readFromIssueChatBootstrap`)
+ * share that pending request instead of firing overlapping per-endpoint
+ * reads while it is in flight. Returns `true` when an in-flight early
+ * bootstrap is active.
+ */
+export function registerEarlyAgentChatBootstrapAliases(
+  queryClient: QueryClient,
+  aliases: readonly (string | null | undefined)[],
+  target: {
+    companyPrefix?: string | null;
+    agentRefs: readonly (string | null | undefined)[];
+  },
+): boolean {
+  const early = getInFlightEarlyAgentChatBootstrap();
+  if (!early) return false;
+  if (target.companyPrefix && early.prefix !== target.companyPrefix.toUpperCase()) return false;
+  const candidateAgentRefs = target.agentRefs.filter((ref): ref is string => Boolean(ref));
+  if (
+    candidateAgentRefs.length === 0 ||
+    !candidateAgentRefs.some((ref) => refKey(ref) === refKey(early.agentRef))
+  ) {
+    return false;
+  }
+  const validAliases = [...new Set(aliases.filter((alias): alias is string => Boolean(alias)))];
+  if (validAliases.length === 0) return true;
+  const missing = validAliases.filter((alias) => !currentEntry(queryClient, alias));
+  if (missing.length === 0) return true;
+  const existing = validAliases.map((alias) => currentEntry(queryClient, alias)).find(Boolean);
+  if (existing) {
+    for (const alias of missing) entries.set(refKey(alias), existing);
+    return true;
+  }
+  const aliasKeys = new Set(validAliases.map(refKey));
+  const owner = newOwner(queryClient);
+  track(
+    queryClient,
+    validAliases,
+    owner,
+    early.startedAt,
+    early.promise.then((payload) => {
+      const item = payload?.bootstrap;
+      if (!item?.issue) return undefined;
+      const itemRefs = [item.ref, item.issue.id, item.issue.identifier].filter((r): r is string => Boolean(r));
+      return itemRefs.some((r) => aliasKeys.has(refKey(r))) ? item : undefined;
+    }, () => undefined),
+  );
+  return true;
 }
 
 /**
