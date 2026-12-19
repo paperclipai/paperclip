@@ -6091,7 +6091,7 @@ export function createToolGatewayService(
     tool: ToolGatewayDescriptor,
     parameters: unknown,
     requestedTimeoutMs: number | undefined,
-  ) {
+  ): Promise<RemoteHttpExecutionResult> {
     const [connection] = await db.select().from(toolConnections).where(and(
       eq(toolConnections.companyId, session.companyId),
       eq(toolConnections.id, tool.connectionId ?? ""),
@@ -6117,7 +6117,7 @@ export function createToolGatewayService(
     identity: NonNullable<ReturnType<typeof pluginConnectionIdentity>>,
     parameters: unknown,
     executionTimeoutMs: number,
-  ) {
+  ): Promise<RemoteHttpExecutionResult> {
     const grant = await resolveConnectionGrant(session, connection);
     let credential: { kind: "api_key"; value: string } | undefined;
     if (connection.authKind === "api_key") {
@@ -6157,7 +6157,10 @@ export function createToolGatewayService(
     }
     // A worker error is returned, not thrown: callers screen and redact the
     // result (error text included) before reporting it.
-    return result;
+    return {
+      result,
+      ...(credential ? { sensitiveValues: [credential.value] } : {}),
+    };
   }
 
   async function resolveConnectionGrant(
@@ -11265,7 +11268,7 @@ export function createToolGatewayService(
               )
             : args.tool.providerType === "paperclip_plugin_connection"
               // Test calls run plugin connector tools through the same worker path.
-              ? { result: await executePluginConnectionTool(args.session, args.tool, args.parameters, args.timeoutMs) } as unknown as Awaited<ReturnType<typeof executeLocalStdioTool>>
+              ? await executePluginConnectionTool(args.session, args.tool, args.parameters, args.timeoutMs) as unknown as Awaited<ReturnType<typeof executeLocalStdioTool>>
               : null;
       if (!connectedMcpExecution) {
         throw new ToolGatewayHttpError(
@@ -12170,10 +12173,13 @@ export function createToolGatewayService(
                 invocation.id,
               )
             : null;
+      const pluginConnectionExecution = connectedMcpExecution || tool.providerType !== "paperclip_plugin_connection"
+        ? null
+        : await executePluginConnectionTool(session, tool, parameters, executionTimeoutMs);
       const result = connectedMcpExecution
         ? connectedMcpExecution.result
-        : tool.providerType === "paperclip_plugin_connection"
-          ? await executePluginConnectionTool(session, tool, parameters, executionTimeoutMs)
+        : pluginConnectionExecution
+          ? pluginConnectionExecution.result
         : tool.providerType !== "paperclip_plugin"
           ? await runWithTimeout(
               executeBuiltinTool(session, tool, parameters, invocation.id),
@@ -12198,7 +12204,8 @@ export function createToolGatewayService(
         const githubCode = isGitHubAccessErrorCode(resultRecord.errorCode) ? resultRecord.errorCode : null;
         throw new ToolGatewayHttpError(
           githubCode ? 403 : 502,
-          toolResultErrorMessage(resultRecord, connectedMcpExecution?.failureInstructions, connectedMcpExecution?.sensitiveValues),
+          toolResultErrorMessage(resultRecord, connectedMcpExecution?.failureInstructions,
+            connectedMcpExecution?.sensitiveValues ?? pluginConnectionExecution?.sensitiveValues),
           githubCode ?? "tool_execution_failed",
           connectedToolErrorDetails(connectedMcpExecution, resultRecord),
         );
@@ -15396,10 +15403,13 @@ export function createToolGatewayService(
                   invocationId,
                 )
               : null;
+        const pluginConnectionExecution = connectedMcpExecution || recoveredGitHubPublication || tool.providerType !== "paperclip_plugin_connection"
+          ? null
+          : await executePluginConnectionTool(session, tool, effectiveParameters, input.timeoutMs);
         const result = recoveredGitHubPublication ?? (connectedMcpExecution
           ? connectedMcpExecution.result
-          : tool.providerType === "paperclip_plugin_connection"
-            ? await executePluginConnectionTool(session, tool, effectiveParameters, input.timeoutMs)
+          : pluginConnectionExecution
+            ? pluginConnectionExecution.result
           : tool.providerType === "paperclip_plugin"
             ? await runWithTimeout(
                 pluginToolDispatcher!.executeTool(
@@ -15434,7 +15444,8 @@ export function createToolGatewayService(
           const githubCode = isGitHubAccessErrorCode(validatedMcpResult.errorCode) ? validatedMcpResult.errorCode : null;
           throw new ToolGatewayHttpError(
             githubCode ? 403 : 502,
-            toolResultErrorMessage(validatedMcpResult, connectedMcpExecution?.failureInstructions, connectedMcpExecution?.sensitiveValues),
+            toolResultErrorMessage(validatedMcpResult, connectedMcpExecution?.failureInstructions,
+              connectedMcpExecution?.sensitiveValues ?? pluginConnectionExecution?.sensitiveValues),
             githubCode ?? "tool_error",
             { execution: connectedMcpExecution?.execution, ...connectedToolErrorDetails(connectedMcpExecution, validatedMcpResult) },
           );
