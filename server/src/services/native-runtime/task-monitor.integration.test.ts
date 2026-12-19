@@ -261,12 +261,16 @@ describeEmbeddedPostgres("native task monitors", () => {
       { ...value.monitor, maxAttempts: 101 },
     ]) await expect(value.call({ idempotencyKey: randomUUID(), monitor })).rejects.toThrow();
     await db.update(issues).set({ monitorAttemptCount: 1 }).where(eq(issues.id, value.issueId));
-    await expect(value.call({ idempotencyKey: "exhausted", monitor: { ...value.monitor, maxAttempts: 1 } })).rejects.toThrow();
+    // A consumed attempt budget is recoverable: an explicit re-arm resets the
+    // counter and schedules a fresh budget instead of rejecting.
+    expect(await value.call({ idempotencyKey: "exhausted", monitor: { ...value.monitor, maxAttempts: 1 } }))
+      .toMatchObject({ monitor: { status: "scheduled", attemptCount: 0 } });
+    expect((await value.read()).monitorAttemptCount).toBe(0);
     for (const status of ["blocked", "backlog", "done", "cancelled"] as const) {
       await db.update(issues).set({ status }).where(eq(issues.id, value.issueId));
       await expect(value.call({ idempotencyKey: randomUUID(), monitor: value.monitor })).rejects.toThrow();
     }
-    expect((await value.read()).monitorNextCheckAt).toBeNull();
+    expect((await value.read()).monitorAttemptCount).toBe(0);
   });
 
   it("accepts unfinished monitor waits only after scheduling the current task", async () => {
