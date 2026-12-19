@@ -19848,10 +19848,53 @@ async function createRunnerdBackendWithinSessionClaim(
   const museRuntime = input.execution.provider.kind === "muse";
   let durableState: ReturnType<typeof readDurableState> | undefined;
   let pluginTaskOwner: ReturnType<typeof preparePluginTaskOwner> | undefined;
-  const earlyPluginTaskOwner = pluginTask && remoteTarget?.transport === "sandbox" && input.beginRetainedRunAttachment
+  const isPluginTaskWorkspace = Boolean(
+    pluginTask &&
+    remoteTarget?.transport === "sandbox" &&
+    input.execution.schema !== "paperclip.native-execution-input.v6" &&
+    input.execution.schema !== "paperclip.native-execution-input.v8",
+  );
+  const earlyPluginTaskOwner = isPluginTaskWorkspace && input.beginRetainedRunAttachment
     && input.retainedPluginTaskOwner && !input.remoteWarmRecovery && !input.restartRecovery && !input.prepareRunnerEnvironment
     ? pluginTaskOwner = preparePluginTaskOwner().then(prepared => { input.beginRetainedRunAttachment!(); return prepared; })
     : undefined;
+  const canPrefetchPluginTaskReads = isPluginTaskWorkspace
+    && !earlyPluginTaskOwner
+    && input.restartRecovery?.kind !== "reattach_remote_runner";
+  const prefetchedDurableForPlugin = canPrefetchPluginTaskReads ? (durableState ??= readDurableState()) : undefined;
+  const needsResumedStopBeforeDescribe = Boolean(
+    remoteTarget?.transport === "sandbox" &&
+    remoteTarget.sandboxLeaseAcquisition?.outcome === "resumed" &&
+    !prefetchedDurableForPlugin?.durableBinding &&
+    !input.retainedPluginTaskOwner &&
+    !input.remoteWarmRecovery &&
+    !input.relaunchReleased,
+  );
+  const hasMatchingPriorDescription = Boolean(
+    input.pluginTaskDescription &&
+    remoteTarget?.transport === "sandbox" &&
+    input.pluginTaskDescription.taskId === remoteTarget.sandboxLeaseAcquisition?.providerLeaseId,
+  );
+  const prefetchedPluginPrior = prefetchedDurableForPlugin?.durableBinding
+    ? prefetchedDurableForPlugin.durableIdentity as RunnerdDurableIdentity
+    : undefined;
+  const canPrefetchPluginResume = Boolean(
+    canPrefetchPluginTaskReads &&
+    hasMatchingPriorDescription &&
+    !input.retainedPluginTaskOwner &&
+    !input.remoteWarmRecovery &&
+    !input.relaunchReleased &&
+    prefetchedPluginPrior &&
+    remoteTarget?.leaseId &&
+    prefetchedPluginPrior.environmentLeaseId !== remoteTarget.leaseId,
+  );
+  const runtimeContextForRehydrate = "runtimeContext" in input.execution ? input.execution.runtimeContext : undefined;
+  const reviewRunPromise = timeController("review_run", () =>
+    input.db.select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+      .from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.id, input.execution.binding.runId),
+        eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+      )).limit(1).then((rows) => rows[0]));
   const [
     ,
     preparedWakeComments,
@@ -19861,9 +19904,12 @@ async function createRunnerdBackendWithinSessionClaim(
     preparedPluginTaskOwner,
     preparedDotAttachmentActor,
     preparedMuseAuthorizingUserId,
+    preparedPluginTaskDescription,
+    preparedPluginTaskResumeFrom,
   ] = await Promise.allSettled([
-    "runtimeContext" in input.execution
-      ? rehydratePinnedInstructionAsset(input.db, input.execution.binding, input.execution.runtimeContext).catch(() => undefined)
+    runtimeContextForRehydrate
+      ? timeController("instruction_rehydrate", () =>
+          rehydratePinnedInstructionAsset(input.db, input.execution.binding, runtimeContextForRehydrate).catch(() => undefined))
       : Promise.resolve(undefined),
     input.preResolvedWakeComments
       ? Promise.resolve(input.preResolvedWakeComments.value)
@@ -19871,12 +19917,10 @@ async function createRunnerdBackendWithinSessionClaim(
           input.db,
           input.execution.binding,
         )),
-    input.db.select({ contextSnapshot: heartbeatRuns.contextSnapshot })
-      .from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.id, input.execution.binding.runId),
-        eq(heartbeatRuns.companyId, input.execution.binding.companyId),
-      )).limit(1).then((rows) => rows[0]),
-    Promise.resolve().then(() => input.prepareRunnerEnvironment?.() ?? input.runnerEnvironment),
+    reviewRunPromise,
+    input.prepareRunnerEnvironment
+      ? timeController("runner_env", async () => (await input.prepareRunnerEnvironment!()) ?? input.runnerEnvironment)
+      : Promise.resolve(input.runnerEnvironment),
     Promise.resolve().then(() => usesLiveApps(input.execution)
       ? input.takeWarmAppTools?.() ?? timeController("assigned_mcp", () => liveAppsForExecution(input.db, input.execution))
       : !firstPartyOnly && !museRuntime && assignedMcpUrl && assignedMcpToken
@@ -19909,6 +19953,27 @@ async function createRunnerdBackendWithinSessionClaim(
       : Promise.resolve(undefined),
     input.execution.provider.kind === "muse"
       ? museRunnerBroker(input.db).authorizingUserIdForBinding(input.execution.provider.binding)
+      : Promise.resolve(undefined),
+    canPrefetchPluginTaskReads && !needsResumedStopBeforeDescribe && !hasMatchingPriorDescription && pluginTask
+      ? reviewRunPromise.then((reviewRow) => {
+          if (readNativeReviewAssignmentContext(reviewRow?.contextSnapshot)) return undefined;
+          input.executionContext?.signal.throwIfAborted();
+          return timeController("plugin_task_describe", async () =>
+            environmentTaskResultSchema.parse(await pluginTask({ kind: "describe" })));
+        })
+      : Promise.resolve(undefined),
+    canPrefetchPluginResume && prefetchedPluginPrior && remoteTarget?.leaseId
+      ? timeController("plugin_task_resume_lookup", () =>
+          resolvePluginTaskResume(input.db, {
+            companyId: input.execution.binding.companyId,
+            leaseId: remoteTarget.leaseId!,
+            priorIdentity: {
+              runnerInstanceId: prefetchedPluginPrior.runnerInstanceId,
+              environmentLeaseId: prefetchedPluginPrior.environmentLeaseId,
+              runId: prefetchedPluginPrior.runId,
+              normalizedSessionId: prefetchedPluginPrior.normalizedSessionId,
+            },
+          }))
       : Promise.resolve(undefined),
   ]);
   const releaseUnusedAssignedMcp = () => {
@@ -20167,7 +20232,10 @@ async function createRunnerdBackendWithinSessionClaim(
       },
     });
   }
-  async function preparePluginTaskOwner() {
+  async function preparePluginTaskOwner(prefetched?: {
+    description?: PromiseSettledResult<Awaited<ReturnType<typeof environmentTaskResultSchema.parse>> | undefined>;
+    resumeFrom?: PromiseSettledResult<Awaited<ReturnType<typeof resolvePluginTaskResume>> | undefined>;
+  }) {
     if (!pluginTask || remoteTarget?.transport !== "sandbox" || input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8") {
       throw new Error("Plugin Runner tasks require a workspace session");
     }
@@ -20188,7 +20256,13 @@ async function createRunnerdBackendWithinSessionClaim(
       await pluginTask({kind:"complete"});
       priorDescription = undefined;
     }
-    const description = priorDescription ?? environmentTaskResultSchema.parse(await pluginTask({ kind: "describe" }));
+    const description = priorDescription
+      ?? (prefetched?.description?.status === "fulfilled" && prefetched.description.value
+        ? prefetched.description.value
+        : prefetched?.description?.status === "rejected"
+          ? (() => { throw prefetched.description.reason; })()
+          : await timeController("plugin_task_describe", async () =>
+              environmentTaskResultSchema.parse(await pluginTask({ kind: "describe" }))));
     if (description.kind !== "description" || description.launchPreparationVersion !== 1 || description.projectAuthCheckVersion !== 1) throw new Error("Plugin Runner launch preparation v1 unavailable");
     const saved = durableBinding ? durableIdentity as RunnerdDurableIdentity : undefined;
     const prior = saved ? {
@@ -20208,8 +20282,16 @@ async function createRunnerdBackendWithinSessionClaim(
     } : undefined;
 
     const resumeFrom = !retainedOwner && !adopting && !input.relaunchReleased && prior && prior.environmentLeaseId !== remoteTarget.leaseId
-      ? await resolvePluginTaskResume(input.db, { companyId: input.execution.binding.companyId,
-          leaseId: remoteTarget.leaseId!, priorIdentity: prior }) : undefined;
+      ? (prefetched?.resumeFrom
+        ? (prefetched.resumeFrom.status === "fulfilled"
+          ? prefetched.resumeFrom.value
+          : (() => { throw prefetched.resumeFrom.reason; })())
+        : await timeController("plugin_task_resume_lookup", () => resolvePluginTaskResume(input.db, {
+            companyId: input.execution.binding.companyId,
+            leaseId: remoteTarget.leaseId!,
+            priorIdentity: prior,
+          })))
+      : undefined;
     if (provider.kind === "acpx" && provider.agent === "antigravity") {
       const refusal = antigravityConnectionRefusal({
         apiKey: Boolean(input.runnerEnvironment?.GEMINI_API_KEY?.trim()),
@@ -20221,11 +20303,11 @@ async function createRunnerdBackendWithinSessionClaim(
       if (refusal) throw new AntigravityConnectionConfigurationError(refusal);
     }
     const harness = provider.kind === "acpx" ? provider.agent : provider.kind;
-    const credentials = await preparePluginRunnerCredentials({
+    const credentials = await timeController("plugin_task_credentials", () => preparePluginRunnerCredentials({
       provider: harness,
       identity: input.managedAiCredentialIdentity, accountIdentity: input.managedAiAccountIdentity,
       home: input.managedAiCredentialHome, environment: input.runnerEnvironment ?? {},
-    });
+    }));
     if (credentials.writeback && (!input.managedAiCredentialWriteback
       || Boolean(credentials.writeback.requiresGoogleGeneration) !== Boolean(input.managedAiCredentialWriteback.google))) {
       throw new Error("Plugin Runner credential writeback authority unavailable");
@@ -20233,9 +20315,10 @@ async function createRunnerdBackendWithinSessionClaim(
     // Same-lease recovery already has a writeback binding. A portable move creates a new lease.
     if ((!adopting || input.remoteWarmRecovery?.portableSourceTaskId) && input.managedAiCredentialWriteback && credentials.accountIdentity) {
       if (!remoteTarget.leaseId) throw new Error("Plugin Runner credential lease unavailable");
-      await registerPluginTaskCredentialHandoff(input.db, { companyId: input.execution.binding.companyId, leaseId: remoteTarget.leaseId },
-        credentials.accountIdentity, input.managedAiCredentialWriteback,
-        credentials.credential?.type === "auth-file" ? credentials.credential.provider : undefined);
+      await timeController("plugin_task_credential_handoff", () =>
+        registerPluginTaskCredentialHandoff(input.db, { companyId: input.execution.binding.companyId, leaseId: remoteTarget.leaseId! },
+          credentials.accountIdentity!, input.managedAiCredentialWriteback!,
+          credentials.credential?.type === "auth-file" ? credentials.credential.provider : undefined));
     }
     const taskConfiguredEnvironment = pluginTaskConfiguredEnvironment(input.runnerEnvironment);
     if (description.configuredEnvironmentVersion !== 1 && Object.keys(taskConfiguredEnvironment).length > 0) {
@@ -20358,7 +20441,10 @@ async function createRunnerdBackendWithinSessionClaim(
       ownerInput,
       pluginTaskCredentialKey,
       pluginTaskLiveWriteback,
-    } = await (pluginTaskOwner ??= preparePluginTaskOwner());
+    } = await timeController("plugin_task_owner", () => (pluginTaskOwner ??= preparePluginTaskOwner({
+      description: preparedPluginTaskDescription,
+      ...(canPrefetchPluginResume ? { resumeFrom: preparedPluginTaskResumeFrom } : {}),
+    })));
     const pluginWorkspaceBindings: WarmAttachReusableState["pluginWorkspaceBindings"] = {};
     if (description.workspaceFileReadVersion === 1) {
       authority.binding.readRemoteApiFile = owner.readWorkspaceFile;
