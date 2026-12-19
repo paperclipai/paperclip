@@ -348,6 +348,11 @@ export {
   type NewRecordChangeRow,
 } from "./records.js";
 export {
+  userDecisionProfiles,
+  userAttentionScores,
+  userDecisionBehaviorEvents,
+} from "./decision_prioritization.js";
+export {
   requirements,
   databaseRequirementRules,
   recordRequirements,

@@ -77,7 +77,10 @@ export function DecisionQueuePage() {
 
   // Toolbar preferences (persisted to localStorage, shared with the desk).
   const [groupBy, setGroupBy] = useState<AttentionGroupBy>(() => loadAttentionGroupBy());
-  const [sortOrder, setSortOrder] = useState<AttentionSortOrder>(() => loadAttentionSortOrder());
+  const [sortOrder, setSortOrder] = useState<AttentionSortOrder>(() => {
+    const saved = loadAttentionSortOrder();
+    return saved === "priority" ? "newest" : saved;
+  });
   const [filters, setFilters] = useState<AttentionFilterState>(() => defaultAttentionFilterState);
   const [collapsedGroupKeys, setCollapsedGroupKeys] = useState<Set<string>>(() => new Set());
   const [agingOpen, setAgingOpen] = useState(false);
