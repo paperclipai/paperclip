@@ -25,8 +25,6 @@ export const questionPayloadSchema = {
       properties: { key: { type: "string", pattern: "^[a-z][a-z0-9_-]{0,79}$" } },
       additionalProperties: false,
     },
-    // Keep the compact schema within the provider budget. The server completes
-    // document bindings from run context and validates each target variant.
     target: {
       type: ["object", "null"],
       description: "A confirmation target object requires type: issue_document, issue_attachment, or custom. For a pull request use custom with key (repository and PR number), label (visible PR name), href (PR URL), and revisionId (head commit SHA). Use an output document revision or immutable attachment for quality review; a plan does not qualify.",
