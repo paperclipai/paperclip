@@ -8036,9 +8036,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             && this.options.warmTransitionRegistrationMode === "routed_same_endpoint"))) {
           throw new Error("native_runner_warm_transition_requires_exact_owned_endpoint");
         }
-        oldTransitionRegistration = await this.#registerControlPlane(core, recoverySource);
+        oldTransitionRegistration = await measureResumeStep("runner.resume.registration", () => this.#registerControlPlane(core, recoverySource));
         this.#assertStartupOpen();
-        newTransitionRegistration = await this.#registerControlPlane(core, recoveryTarget);
+        newTransitionRegistration = await measureResumeStep("runner.resume.registration", () => this.#registerControlPlane(core, recoveryTarget));
         const connection = newTransitionRegistration.connection ?? { mode: "connect", connectUrl: newTransitionRegistration.connectUrl };
         if (durableRecoveryInternals.canonicalJson(connection) !== durableRecoveryInternals.canonicalJson(expectedRecoveryConnection)) {
           throw new Error("native_runner_warm_transition_registered_endpoint_mismatch");
@@ -8210,19 +8210,22 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#assertStartupOpen();
     let targetRecoveryActivated = registration === newTransitionRegistration;
     if (oldTransitionRegistration && newTransitionRegistration) {
-      // Guest listeners and hosted external ingress serve only their physical
-      // run. Open that route first so its receipt ACK can activate the target.
-      await registration?.activate?.();
-      this.#assertStartupOpen();
-      if (registration === oldTransitionRegistration) {
-        // Source authentication can consume its receipt and disappear before
-        // a sampled count sees it. The durable/physical proof loop below owns
-        // that progress; only target authentication completes recovery.
-        if (expectedRecoveryConnection?.mode !== "listen"
-          && !(expectedRecoveryConnection?.mode === "external" && this.options.readRunnerState)) {
-          await newTransitionRegistration.activate?.(); targetRecoveryActivated = true;
+      const targetTransitionRegistration = newTransitionRegistration;
+      await measureResumeStep("runner.resume.activate", async () => {
+        // Guest listeners and hosted external ingress serve only their physical
+        // run. Open that route first so its receipt ACK can activate the target.
+        await registration?.activate?.();
+        this.#assertStartupOpen();
+        if (registration === oldTransitionRegistration) {
+          // Source authentication can consume its receipt and disappear before
+          // a sampled count sees it. The durable/physical proof loop below owns
+          // that progress; only target authentication completes recovery.
+          if (expectedRecoveryConnection?.mode !== "listen"
+            && !(expectedRecoveryConnection?.mode === "external" && this.options.readRunnerState)) {
+            await targetTransitionRegistration.activate?.(); targetRecoveryActivated = true;
+          }
         }
-      }
+      });
     } else await measureResumeStep("runner.resume.activate", async () => { await registration?.activate?.(); });
     this.#assertStartupOpen();
     if (registration?.failure && !recoveringAttachment) {
