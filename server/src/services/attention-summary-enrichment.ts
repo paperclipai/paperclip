@@ -359,10 +359,12 @@ export function filterSuspectReviews<T extends ReviewCoverageCandidate>(
 
 /**
  * Whether a `summaryOnly` read needs `IssueAudienceContext` for an item.
- * `item.stale` is unused in summary mode; `resolveAttentionAudience` and
- * `escalateStaleAudience` only consult `ctx` when an item is not
- * `companyScoped` and either lacks an explicit recipient/owner or is a
- * `required` card old enough to escalate past `staleAfterDays`.
+ * Summary reads still resolve `item.stale` for view counts, but stale falls
+ * back to the source lane's issue status (`input.issueStatus`, `relatedIssue`,
+ * or issue subject); `resolveAttentionAudience` and `escalateStaleAudience`
+ * only consult `ctx` when an item is not `companyScoped` and either lacks an
+ * explicit recipient/owner or is a `required` card old enough to escalate past
+ * `staleAfterDays`.
  */
 export function needsAudienceContextInSummary(
   input: {

@@ -1677,7 +1677,11 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             updatedAt: toIso(approval.updatedAt),
             relatedIssue: null,
             detail: approvalDetail(approval.type, approval.payload),
-          }), { issueId: linkedIssueId, requestedByUserId: approval.requestedByUserId }, {
+          }), {
+            issueId: linkedIssueId,
+            requestedByUserId: approval.requestedByUserId,
+            issueStatus: linkedIssueId ? getExecutionIssue(linkedIssueId)?.status ?? null : null,
+          }, {
             // `updatedAt` moves only when the request (re)enters pending, e.g. a
             // resubmission with a revised proposal; comments do not touch it.
             content: approval.changeContent,
@@ -2412,8 +2416,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         // One count per view for the switch, the Unassigned banner and the shared
         // badge. Counted before the view, date and queue
         // filters and pagination, so every surface reads the same numbers. The
-        // three audience views and Everyone skip the cards this person archived
-        // or snoozed; the Archived tab counts exactly those. Only For
+        // three audience views and Everyone skip the cards this person archived,
+        // snoozed or that are stale (the desk files stale cards separately); the
+        // Archived tab counts exactly the archived or snoozed ones. Only For
         // you is the badge. Each obligation counts once, as its lead.
         for (const item of summaryItems) {
           if (summaryLeadOf(item) !== item) continue;
@@ -2427,6 +2432,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             continue;
           }
           if (automatic(item)) continue;
+          if (item.stale) continue;
           for (const countedView of ATTENTION_PERSONAL_VIEWS) {
             if (countedView === "archived") continue;
             if (audienceMatchesView(item.audience, countedView, options.userId)) viewCounts[countedView] += 1;
