@@ -19,7 +19,7 @@ import {
   toolProfileEntries,
   type Db,
 } from "@paperclipai/db";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { badRequest, forbidden } from "../../errors.js";
 import {
   invalidateSlackPreparationAuthority,
@@ -141,55 +141,45 @@ export async function slackAssignedResource(
 ) {
   const endpoints = await measureRunPhase("connectors.slack.candidates", () => slackEndpointCandidates(db, binding));
   if (endpoints.length === 0 || !binding.runId || !binding.issueId) return [];
-  const profileKeyByEndpointId = new Map(endpoints.map((ep) => [ep.id, `slack-bot:${ep.id}`]));
-  const endpointByProfileKey = new Map(endpoints.map((ep) => [`slack-bot:${ep.id}`, ep]));
-  const profileKeys = [...profileKeyByEndpointId.values()];
+  const endpointPairs = sql.join(
+    endpoints.map((ep) => sql`(${ep.id}::uuid, ${`slack-bot:${ep.id}`}::text, ${ep.connectionId}::uuid)`),
+    sql`, `,
+  );
   const [entriesCurrentByConnection, profileRows] = await Promise.all([
     slackBotCatalogEntriesByConnection(db, binding.companyId, endpoints.map((ep) => ep.connectionId)),
     measureRunPhase("connectors.slack.profile", () => db
       .select({
+        endpointId: sql<string>`ep.endpoint_id`,
         profileId: toolProfiles.id,
-        profileKey: toolProfiles.profileKey,
-        status: toolProfiles.status,
-        bindingId: toolProfileBindings.id,
-        entryConnectionId: toolProfileEntries.connectionId,
+        enabled: sql<boolean>`${toolProfiles.status} = 'active' and exists (
+          select 1 from ${toolProfileBindings}
+          where ${toolProfileBindings.profileId} = ${toolProfiles.id}
+            and ${toolProfileBindings.companyId} = ${binding.companyId}
+            and ${toolProfileBindings.targetType} = 'agent'
+            and ${toolProfileBindings.targetId} = ${binding.agentId}
+        ) and exists (
+          select 1 from ${toolProfileEntries}
+          where ${toolProfileEntries.companyId} = ${binding.companyId}
+            and ${toolProfileEntries.profileId} = ${toolProfiles.id}
+            and ${toolProfileEntries.connectionId} = ep.connection_id
+            and ${toolProfileEntries.effect} = 'include'
+        )`,
       })
-      .from(toolProfiles)
-      .leftJoin(
-        toolProfileBindings,
+      .from(sql`(values ${endpointPairs}) as ep(endpoint_id, profile_key, connection_id)`)
+      .innerJoin(
+        toolProfiles,
         and(
-          eq(toolProfileBindings.profileId, toolProfiles.id),
-          eq(toolProfileBindings.companyId, binding.companyId),
-          eq(toolProfileBindings.targetType, "agent"),
-          eq(toolProfileBindings.targetId, binding.agentId),
+          eq(toolProfiles.companyId, binding.companyId),
+          sql`${toolProfiles.profileKey} = ep.profile_key`,
         ),
-      )
-      .leftJoin(
-        toolProfileEntries,
-        and(
-          eq(toolProfileEntries.companyId, binding.companyId),
-          eq(toolProfileEntries.profileId, toolProfiles.id),
-          eq(toolProfileEntries.effect, "include"),
-        ),
-      )
-      .where(and(
-        eq(toolProfiles.companyId, binding.companyId),
-        inArray(toolProfiles.profileKey, profileKeys),
-      ))),
+      )),
   ]);
   const hasProfileByEndpointId = new Set<string>();
   const enabledProfileByEndpointId = new Map<string, { id: string }>();
   for (const row of profileRows) {
-    const endpoint = endpointByProfileKey.get(row.profileKey);
-    if (!endpoint) continue;
-    hasProfileByEndpointId.add(endpoint.id);
-    if (
-      row.status === "active" &&
-      row.bindingId &&
-      row.entryConnectionId === endpoint.connectionId &&
-      !enabledProfileByEndpointId.has(endpoint.id)
-    ) {
-      enabledProfileByEndpointId.set(endpoint.id, { id: row.profileId });
+    hasProfileByEndpointId.add(row.endpointId);
+    if (row.enabled) {
+      enabledProfileByEndpointId.set(row.endpointId, { id: row.profileId });
     }
   }
   return prepareSlackEndpoints(endpoints, endpoint => slackAssignedEndpoint(db, {

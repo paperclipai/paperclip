@@ -241,7 +241,7 @@ describe.skipIf(!support.supported)("connectors.slack.resolve query budget and p
       expect(resources).toHaveLength(3);
 
       const statements = recorded.statements;
-      const profileReads = statements.filter((s) => s.includes('from "tool_profiles"') && !s.includes("hash_record_extended"));
+      const profileReads = statements.filter((s) => s.includes('"tool_profiles"') && !s.includes("hash_record_extended"));
       const catalogReads = statements.filter((s) => s.includes('from "tool_catalog_entries"') && !s.includes("hash_record_extended"));
       const settingsReads = statements.filter((s) => s.includes('from "instance_settings"'));
       const runOriginReads = statements.filter((s) => s.includes('from "heartbeat_runs"'));
@@ -289,10 +289,12 @@ describe.skipIf(!support.supported)("connectors.slack.resolve query budget and p
         .set({ status: "active" })
         .where(eq(companyMemberships.principalId, f.userId));
       await instanceSettingsService(recorded.db).updateExperimental({ enableChatConnectors: false });
+      recorded.statements.length = 0;
       const afterDisableConnectors = await withSlackPreparationScope(recorded.db, binding, () =>
         slackAssignedResource(recorded.db, binding),
       );
       expect(afterDisableConnectors).toHaveLength(0);
+      expect(recorded.statements.filter((s) => s.includes('from "heartbeat_runs"'))).toHaveLength(0);
     } finally {
       unregisterSlackTaskAuthority();
     }

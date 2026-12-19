@@ -56,15 +56,9 @@ export function createSlackTaskAuthorityRegistration(db: Db, options: SlackTaskA
 
 
   const authorize = async (binding: SlackTaskBinding, includeRevision = false) => {
-    const [settingsResult, identityResult] = await Promise.allSettled([
-      measureRunPhase("connectors.slack.settings", () => instanceSettingsService(db).getExperimental()),
-      measureRunPhase("connectors.slack.identity", () => slackRunOrigin(db, binding)),
-    ]);
-    if (settingsResult.status === "rejected") throw settingsResult.reason;
-    if (!settingsResult.value.enableChatConnectors)
+    if (!(await measureRunPhase("connectors.slack.settings", () => instanceSettingsService(db).getExperimental())).enableChatConnectors)
       throw forbidden("Chat connectors are disabled");
-    if (identityResult.status === "rejected") throw identityResult.reason;
-    const identity = identityResult.value;
+    const identity = await measureRunPhase("connectors.slack.identity", () => slackRunOrigin(db, binding));
     const run = identity.run;
     if (boundRunIssueId(run) !== binding.issueId || !run.responsibleUserId)
       throw forbidden("Slack tools require the bound task and an accepted linked user");
