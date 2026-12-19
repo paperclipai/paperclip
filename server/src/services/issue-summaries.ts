@@ -5,6 +5,7 @@ import { ISSUE_SUMMARIES_MAX_IDS } from "@paperclipai/shared";
 import {
   directHumanCommentCondition,
   humanCreatedIssueCondition,
+  pendingUserRequestAddresseeCondition,
   pendingUserRequestCondition,
   userParticipationActivityCondition,
 } from "./issue-participation.js";
@@ -207,7 +208,7 @@ export async function listIssueNavigationState(
           where ${issueThreadInteractions.companyId} = ${companyId}
             and ${issueThreadInteractions.issueId} = pr.id
             and ${issueThreadInteractions.status} = 'pending'
-            and ${issueThreadInteractions.addresseeUserId} = ${userId}
+            and ${pendingUserRequestAddresseeCondition(userId)}
             and ${issueThreadInteractions.addresseeAgentId} is null
             and ${issueThreadInteractions.createdAt} > pr.last_read_at
         )
