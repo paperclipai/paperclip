@@ -706,6 +706,15 @@ describe("adapter routes", () => {
         expect.objectContaining({ key: "apiKey", required: true }),
       ]),
     );
+
+    const openclawGateway = await request(app).get("/api/adapters/openclaw_gateway/config-schema");
+    expect(openclawGateway.status, JSON.stringify(openclawGateway.body)).toBe(200);
+    expect(openclawGateway.body.fields).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ key: "url", required: true }),
+        expect.objectContaining({ key: "authToken", meta: { secret: true } }),
+      ]),
+    );
   });
 
   it("GET /api/adapters lists acpx_local only as a model-less tombstone", async () => {
