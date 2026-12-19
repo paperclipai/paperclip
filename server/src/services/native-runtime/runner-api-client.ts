@@ -1,3 +1,4 @@
+import { runnerApiRestriction, runnerApiBodyRestriction } from "./runner-api-policy.js";
 import { z } from "zod";
 import { badRequest, forbidden, unprocessable } from "../../errors.js";
 import { runnerApiSensitiveResponse } from "./runner-api-sensitive-response.js";
@@ -66,6 +67,9 @@ export function validateRunnerApiCall(value: unknown, context: RunnerApiContext)
   let input = parsed.data;
   const operation = runnerApiOperation(input.operationId);
   if (operation.transport !== "rest") throw unprocessable(`This endpoint requires its existing protocol client; call_api supports REST only and no other API route substitutes for it.${operation.description.trim() ? " Read its catalog description for details." : ""}`);
+  const restriction = runnerApiRestriction(operation.method, operation.path)
+    ?? runnerApiBodyRestriction(operation.method, operation.path, input, context);
+  if (restriction) throw forbidden(restriction);
   if (input.saveResponse && (operation.method !== "GET" || runnerApiSensitiveResponse(operation.method, operation.path))) {
     throw badRequest("This request was not sent: saveResponse supports non-sensitive GET reads only.");
   }
