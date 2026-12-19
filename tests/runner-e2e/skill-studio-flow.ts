@@ -1,7 +1,8 @@
 import { expect, type Page } from "@playwright/test";
 
 type StudioStep = "open_card" | "read_preview" | "open_studio" | "load_file" | "edit_file"
-  | "save_file" | "verify_saved" | "reload_file" | "return_task" | "reopen_card";
+  | "save_file" | "verify_saved" | "reload_file" | "return_task" | "reopen_card"
+  | "click_returned_card" | "reopen_preview" | "read_saved_marker";
 
 class SkillStudioFlowError extends Error {
   readonly outcome = "failed";
@@ -55,10 +56,17 @@ export async function editCreatedSkillThroughStudio(input: {
     await page.goBack();
     await expect(page).toHaveURL(/\/issues\//);
     step = "reopen_card";
-    await expect(card).toBeVisible();
-    await card.getByRole("button").click();
-    await expect(page.getByRole("heading", { name: skillName, exact: true })).toBeVisible();
-    await expect(page.getByText(input.marker, { exact: true })).toBeVisible();
+    // A Studio reload makes Back a cold task load. Share one bounded wait
+    // across task activity, the card action and the fresh skill query.
+    const reopenBy = Math.min(input.deadlineAt, Date.now() + 30_000);
+    const remaining = () => ({ timeout: Math.max(1, reopenBy - Date.now()) });
+    await expect(card).toBeVisible(remaining());
+    step = "click_returned_card";
+    await card.getByRole("button").click(remaining());
+    step = "reopen_preview";
+    await expect(page.getByRole("heading", { name: skillName, exact: true })).toBeVisible(remaining());
+    step = "read_saved_marker";
+    await expect(page.getByText(input.marker, { exact: true })).toBeVisible(remaining());
   } catch {
     throw new SkillStudioFlowError(step);
   }
