@@ -2644,18 +2644,25 @@ beforeEach(() => {
     expect(trigger().textContent).toContain("Me");
   });
 
+  const unassigned = { assigneeAgentId: null, assigneeUserId: null };
   it.each([
-    { pick: false, expected: undefined },
-    { pick: true, expected: { assigneeAgentId: null, assigneeUserId: null } },
-  ])("unassigns a human task only after an explicit choice (picked=$pick)", async ({ pick, expected }) => {
+    { picker: "simple", pick: false, expected: undefined },
+    { picker: "simple", pick: true, expected: unassigned },
+    { picker: "run settings", pick: false, expected: undefined },
+    { picker: "run settings", pick: true, expected: unassigned },
+  ])("unassigns a human task only after an explicit choice ($picker picker, picked=$pick)", async ({ picker, pick, expected }) => {
     const onAdd = vi.fn().mockResolvedValue(undefined);
-    renderComposer({ onAdd, workMode: "standard", enableReassign: true,
+    const props: ComponentProps<typeof TaskChatComposer> = { onAdd, workMode: "standard", enableReassign: true,
       currentAssigneeValue: "user:u1", suggestedAssigneeValue: "",
-      reassignOptions: [{ id: "agent:a1", label: "Alpha" }, { id: "user:u1", label: "Me" }] });
+      reassignOptions: [{ id: "agent:a1", label: "Alpha" }, { id: "user:u1", label: "Me" }],
+      ...(picker === "run settings" ? { companyId: "company-1", modelAgents: new Map<string, Agent>() } : {}) };
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    render(<QueryClientProvider client={new QueryClient()}><TaskChatComposer {...props} /></QueryClientProvider>);
     if (pick) {
       flushSync(() => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-assignee"]')!.click());
       await flushAsync();
-      const none = [...document.querySelectorAll("button")].find((button) => button.textContent?.trim() === "No assignee")!;
+      const choices = picker === "simple" ? "button" : '[aria-label="Assignees"] [role="option"]';
+      const none = [...document.querySelectorAll<HTMLButtonElement>(choices)].find((button) => button.textContent?.trim() === "No assignee")!;
       flushSync(() => none.click());
       await flushAsync();
     }

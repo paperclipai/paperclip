@@ -244,10 +244,10 @@ export function ComposerRunSettingsPicker({
 
   const chooseAssignee = (value: string) => {
     if (value) trackRecentAssigneeSelection(value, companyId);
-    if (value !== assigneeValue) {
-      onAssigneeChange(value);
-      onSettingsChange(null);
-    }
+    // The composer can show "No assignee" without it having been chosen, so
+    // picking it again still has to be recorded.
+    if (value !== assigneeValue || !value) onAssigneeChange(value);
+    if (value !== assigneeValue) onSettingsChange(null);
     setOpen(false);
     setView("settings");
     setAssigneeSearch("");
