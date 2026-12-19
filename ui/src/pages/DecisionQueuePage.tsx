@@ -13,6 +13,7 @@ import { useToastActions } from "../context/ToastContext";
 import { useInboxDismissals } from "../hooks/useInboxBadge";
 import { usePageContentReady } from "../hooks/usePageContentReady";
 import { companyAgentsQuery } from "../lib/company-agents-query";
+import { decisionQueuesListQueryOptions } from "../lib/decision-queues-query";
 import { queryKeys } from "../lib/queryKeys";
 import { attentionObligationEvidence, foldAttentionObligations } from "../lib/attention-obligations";
 import {
@@ -46,7 +47,7 @@ import { describeError } from "../api/errors";
 import { AttentionQueueRow } from "../components/AttentionQueueRow";
 import { DecisionsToolbar } from "../components/DecisionsToolbar";
 import { Curtain, AgingItemRow } from "../components/DecisionShelf";
-import { DecisionQueueRail, decisionQueuesListQueryOptions } from "../components/DecisionQueueRail";
+import { DecisionQueueRail } from "../components/DecisionQueueRail";
 import { DecisionDateChips, type AttentionCustomRange } from "../components/DecisionDateChips";
 import { IssueGroupHeader } from "../components/IssueGroupHeader";
 import { Button } from "../components/ui/button";
@@ -94,10 +95,7 @@ export function DecisionQueuePage() {
     [dateRange, customRange],
   );
 
-  const { data: queues } = useQuery({
-    ...decisionQueuesListQueryOptions(selectedCompanyId ?? ""),
-    enabled: !!selectedCompanyId,
-  });
+  const { data: queues } = useQuery(decisionQueuesListQueryOptions(selectedCompanyId));
   const queue = useMemo(() => queues?.find((q) => q.key === queueKey) ?? null, [queues, queueKey]);
 
   const feedQuery = useQuery({

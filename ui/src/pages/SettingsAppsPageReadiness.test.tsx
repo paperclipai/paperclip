@@ -158,10 +158,7 @@ vi.mock("@/api/decisionQueues", () => ({
   decisionQueuesApi: { list: (...args: unknown[]) => state.api.queues(...args), update: vi.fn(), removeItem: vi.fn() },
 }));
 vi.mock("@/api/auth", () => ({ authApi: { getSession: () => state.api.session() } }));
-vi.mock("@/components/DecisionQueueRail", async () => ({
-  ...(await vi.importActual<typeof import("@/components/DecisionQueueRail")>("@/components/DecisionQueueRail")),
-  DecisionQueueRail: () => null,
-}));
+vi.mock("@/components/DecisionQueueRail", () => ({ DecisionQueueRail: () => null }));
 vi.mock("@/components/DecisionsToolbar", () => ({ DecisionsToolbar: () => null }));
 vi.mock("@/components/DecisionDateChips", () => ({ DecisionDateChips: () => null }));
 

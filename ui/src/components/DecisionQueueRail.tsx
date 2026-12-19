@@ -1,7 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@/lib/router";
-import { decisionQueuesApi } from "../api/decisionQueues";
-import { queryKeys } from "../lib/queryKeys";
+import { decisionQueuesListQueryOptions } from "../lib/decision-queues-query";
 import { cn } from "../lib/utils";
 
 const RECENT_ACTIVITY_MS = 24 * 60 * 60 * 1000;
@@ -24,20 +23,8 @@ interface DecisionQueueRailProps {
  * the only fixed chip. A dot marks a queue with recent activity; the count is
  * the queue's pending items.
  */
-export function decisionQueuesListQueryOptions(companyId: string) {
-  return {
-    queryKey: queryKeys.decisionQueues.list(companyId),
-    queryFn: () => decisionQueuesApi.list(companyId),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  } as const;
-}
-
 export function DecisionQueueRail({ companyId, activeQueueKey = null }: DecisionQueueRailProps) {
-  const { data: queues } = useQuery({
-    ...decisionQueuesListQueryOptions(companyId),
-    enabled: !!companyId,
-  });
+  const { data: queues } = useQuery(decisionQueuesListQueryOptions(companyId));
 
   // Nothing to show until at least one queue exists — the desk still works
   // without the rail, so render nothing rather than a lone "All" chip.
