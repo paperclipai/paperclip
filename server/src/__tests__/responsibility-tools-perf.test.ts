@@ -11,7 +11,7 @@ const TASK_B = "55555555-5555-4555-8555-555555555552";
 const DB_A = "66666666-6666-4666-8666-666666666661";
 const ISSUE = "77777777-7777-4777-8777-777777777777";
 const AGENT = "88888888-0000-4000-8000-000000000000";
-const base = { apiUrl: "http://paperclip.test/api", token: "agent-token", companyId: COMPANY, issueId: ISSUE, agentId: AGENT, companyPrefix: "PAP" };
+const base = { apiUrl: "http://paperclip.test/api", token: "agent-token", companyId: COMPANY, issueId: ISSUE, agentId: AGENT, companyPrefix: "ACM" };
 
 function makeResponsibility(overrides: Record<string, unknown> = {}) {
   return {
@@ -65,8 +65,8 @@ describe("responsibility tools performance and concurrency", () => {
         gates.set(path, gate);
         if (gates.size === 3) {
           gates.get(`/companies/${COMPANY}/record-databases/crm%2Fleads`)!.resolve(jsonResponse({ id: DB_A }));
-          gates.get("/issues/PAP-2")!.resolve(jsonResponse({ id: TASK_B }));
-          gates.get("/issues/PAP-1")!.resolve(jsonResponse({ id: TASK_A }));
+          gates.get("/issues/ACM-2")!.resolve(jsonResponse({ id: TASK_B }));
+          gates.get("/issues/ACM-1")!.resolve(jsonResponse({ id: TASK_A }));
         }
         try { return await gate.promise; } finally { inFlight -= 1; }
       }
@@ -82,7 +82,7 @@ describe("responsibility tools performance and concurrency", () => {
       name: "file_under_responsibility",
       arguments: {
         responsibilityId: RESPONSIBILITY,
-        items: [{ kind: "task", id: "PAP-1" }, { kind: "routine", id: ROUTINE }, { kind: "task", id: "PAP-2" }, { kind: "record_database", id: "crm/leads" }],
+        items: [{ kind: "task", id: "ACM-1" }, { kind: "routine", id: ROUTINE }, { kind: "task", id: "ACM-2" }, { kind: "record_database", id: "crm/leads" }],
       },
     }, fetcher);
 
@@ -102,9 +102,9 @@ describe("responsibility tools performance and concurrency", () => {
       const method = init?.method ?? "GET";
       if (method === "GET") {
         getCounts.set(path, (getCounts.get(path) ?? 0) + 1);
-        if (path === "/issues/PAP-1") return jsonResponse({ id: TASK_A });
+        if (path === "/issues/ACM-1") return jsonResponse({ id: TASK_A });
         if (path === `/companies/${COMPANY}/record-databases/crm%2Fleads`) return jsonResponse({ id: DB_A });
-        if (path === "/issues/PAP-404") return jsonResponse({ error: "Issue not found" }, 404);
+        if (path === "/issues/ACM-404") return jsonResponse({ error: "Issue not found" }, 404);
       }
       if (method === "POST" && path === `/responsibilities/${RESPONSIBILITY}/unfile`) {
         unfileBody = JSON.parse(String(init?.body));
@@ -118,11 +118,11 @@ describe("responsibility tools performance and concurrency", () => {
       name: "remove_from_responsibility",
       arguments: {
         responsibilityId: RESPONSIBILITY,
-        items: [{ kind: "task", id: "PAP-1" }, { kind: "record_database", id: "crm/leads" }, { kind: "task", id: "PAP-1" }, { kind: "record_database", id: "crm/leads" }],
+        items: [{ kind: "task", id: "ACM-1" }, { kind: "record_database", id: "crm/leads" }, { kind: "task", id: "ACM-1" }, { kind: "record_database", id: "crm/leads" }],
       },
     }, fetcher);
 
-    expect(getCounts.get("/issues/PAP-1")).toBe(1);
+    expect(getCounts.get("/issues/ACM-1")).toBe(1);
     expect(getCounts.get(`/companies/${COMPANY}/record-databases/crm%2Fleads`)).toBe(1);
     expect(unfileBody).toEqual({
       items: [{ kind: "task", id: TASK_A }, { kind: "record_database", id: DB_A }, { kind: "task", id: TASK_A }, { kind: "record_database", id: DB_A }],
@@ -132,15 +132,15 @@ describe("responsibility tools performance and concurrency", () => {
     await expect(callResponsibilityTool({
       ...base,
       name: "file_under_responsibility",
-      arguments: { responsibilityId: RESPONSIBILITY, items: [{ kind: "task", id: "PAP-404" }, { kind: "task", id: "PAP-404" }] },
+      arguments: { responsibilityId: RESPONSIBILITY, items: [{ kind: "task", id: "ACM-404" }, { kind: "task", id: "ACM-404" }] },
     }, fetcher)).rejects.toMatchObject({ status: 404, message: "Issue not found" });
-    expect(getCounts.get("/issues/PAP-404")).toBe(1);
+    expect(getCounts.get("/issues/ACM-404")).toBe(1);
 
     const beforeInvalid = getCounts.size;
     await expect(callResponsibilityTool({
       ...base,
       name: "file_under_responsibility",
-      arguments: { responsibilityId: RESPONSIBILITY, items: [{ kind: "task", id: "PAP-999" }, { kind: "project", id: "not-a-uuid" }] },
+      arguments: { responsibilityId: RESPONSIBILITY, items: [{ kind: "task", id: "ACM-999" }, { kind: "project", id: "not-a-uuid" }] },
     }, fetcher)).rejects.toMatchObject({ status: 422, message: "A project id must be a UUID" });
     expect(getCounts.size).toBe(beforeInvalid);
   });
@@ -168,7 +168,7 @@ describe("responsibility tools performance and concurrency", () => {
             readGates.get(`/companies/${COMPANY}/responsibilities?includeLetGo=false`)!.resolve(
               jsonResponse(makeOverview(mode === "reused" ? [makeResponsibility()] : [])),
             );
-            readGates.get("/issues/PAP-1")!.resolve(jsonResponse({ id: TASK_A }));
+            readGates.get("/issues/ACM-1")!.resolve(jsonResponse({ id: TASK_A }));
             readGates.get(`/companies/${COMPANY}/record-databases/crm%2Fleads`)!.resolve(jsonResponse({ id: DB_A }));
           }
           try { return await gate.promise; } finally { readInFlight -= 1; }
@@ -196,13 +196,13 @@ describe("responsibility tools performance and concurrency", () => {
         name: "create_responsibility",
         arguments: {
           title: mode === "created" ? "Hiring" : "Fundraising",
-          fileItems: [{ kind: "task", id: "PAP-1" }, { kind: "record_database", id: "crm/leads" }, { kind: "task", id: "PAP-1" }],
+          fileItems: [{ kind: "task", id: "ACM-1" }, { kind: "record_database", id: "crm/leads" }, { kind: "task", id: "ACM-1" }],
           standardsMarkdown: "# Bar\nRespond within 24h",
         },
       }, fetcher);
 
       expect(peakReadInFlight).toBe(3);
-      expect(getCounts.get("/issues/PAP-1")).toBe(1);
+      expect(getCounts.get("/issues/ACM-1")).toBe(1);
       expect(fileBody).toEqual({
         items: [{ kind: "task", id: TASK_A }, { kind: "record_database", id: DB_A }, { kind: "task", id: TASK_A }],
       });
@@ -220,7 +220,7 @@ describe("responsibility tools performance and concurrency", () => {
       const method = init?.method ?? "GET";
       if (method !== "GET") mutations.push(`${method} ${path}`);
       if (method === "GET" && path === `/companies/${COMPANY}/responsibilities?includeLetGo=false`) return jsonResponse(makeOverview());
-      if (method === "GET" && path === "/issues/PAP-404") return jsonResponse({ error: "Issue not found" }, 404);
+      if (method === "GET" && path === "/issues/ACM-404") return jsonResponse({ error: "Issue not found" }, 404);
       throw new Error(`unexpected ${method} ${path}`);
     }) as typeof fetch;
 
@@ -233,7 +233,7 @@ describe("responsibility tools performance and concurrency", () => {
     await expect(callResponsibilityTool({
       ...base,
       name: "create_responsibility",
-      arguments: { title: "Hiring", fileItems: [{ kind: "task", id: "PAP-404" }], standardsMarkdown: "# Bar" },
+      arguments: { title: "Hiring", fileItems: [{ kind: "task", id: "ACM-404" }], standardsMarkdown: "# Bar" },
     }, invalidFetcher)).rejects.toMatchObject({ status: 404, message: "Issue not found" });
     expect(mutations).toEqual([]);
 
