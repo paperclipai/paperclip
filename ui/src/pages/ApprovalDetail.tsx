@@ -41,6 +41,8 @@ export function ApprovalDetail() {
     queryKey: queryKeys.approvals.detail(approvalId!),
     queryFn: () => approvalsApi.get(approvalId!),
     enabled: !!approvalId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const { data: approval } = approvalQuery;
   const approvalView = useQueryView(approvalQuery);
@@ -50,12 +52,16 @@ export function ApprovalDetail() {
     queryKey: queryKeys.approvals.comments(approvalId!),
     queryFn: () => approvalsApi.listComments(approvalId!),
     enabled: !!approvalId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 
   const { data: directory } = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(approval?.companyId ?? ""),
-    queryFn: () => accessApi.listUserDirectory(approval!.companyId),
+    queryFn: ({ signal }) => accessApi.listUserDirectory(approval!.companyId, { signal }),
     enabled: !!approval?.companyId && !!comments?.some((comment) => comment.authorUserId),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const users = useMemo(() => buildCompanyUserProfileMap(directory?.users), [directory]);
 
@@ -63,6 +69,8 @@ export function ApprovalDetail() {
     queryKey: queryKeys.approvals.issues(approvalId!),
     queryFn: () => approvalsApi.listIssues(approvalId!),
     enabled: !!approvalId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 
   const { data: agents } = useQuery({
