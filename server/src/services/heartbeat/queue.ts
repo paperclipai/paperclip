@@ -2149,12 +2149,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (!candidate) return;
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
       const snapshot = parseObject(candidate.contextSnapshot);
-      const boundIssueId =
+      const rawBoundIssueId =
         candidate.nativeIssueId ??
         candidate.issueId ??
         readNonEmptyString(snapshot.issueId) ??
         readNonEmptyString(snapshot.taskId) ??
         undefined;
+      const boundIssueId = rawBoundIssueId && isUuidLike(rawBoundIssueId)
+        ? rawBoundIssueId
+        : undefined;
       await notifyChatRunMilestones(tx, { companyId: candidate.companyId, runId,
         issueId: boundIssueId });
       const released = await tx

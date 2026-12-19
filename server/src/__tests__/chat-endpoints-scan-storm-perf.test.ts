@@ -480,19 +480,27 @@ describeEmbeddedPostgres("chat_endpoints / chat_conversations / chat_message_lin
       direction: "outbound",
     });
 
-    let capturedSql = "";
+    let capturedQuery: { sql: string; params: unknown[] } | null = null;
     const captureDb = new Proxy(db, {
       get(target, prop, receiver) {
         if (prop === "select") {
           return (...args: unknown[]) => {
             const builder = (target.select as unknown as (...a: unknown[]) => Record<string, unknown>)(...args);
+            let isOuterActionQuery = false;
             const wrap = (obj: Record<string, unknown>): unknown =>
               new Proxy(obj, {
                 get(t, p, r) {
-                  if (p === "limit") {
+                  if (p === "from") {
+                    return (...f: unknown[]) => {
+                      if (f[0] === chatActions) isOuterActionQuery = true;
+                      const res = (t.from as (...a: unknown[]) => Record<string, unknown>)(...f);
+                      return wrap(res);
+                    };
+                  }
+                  if (p === "limit" && isOuterActionQuery) {
                     return (...l: unknown[]) => {
-                      const finalBuilder = (t.limit as (...a: unknown[]) => { toSQL: () => { sql: string } })(...l);
-                      capturedSql = finalBuilder.toSQL().sql;
+                      const finalBuilder = (t.limit as (...a: unknown[]) => { toSQL: () => { sql: string; params: unknown[] } })(...l);
+                      capturedQuery = finalBuilder.toSQL();
                       return Promise.resolve([]);
                     };
                   }
@@ -524,8 +532,26 @@ describeEmbeddedPostgres("chat_endpoints / chat_conversations / chat_message_lin
     });
     await notices.reconcileInboundWakeNotices({ scope: { companyId, issueId } });
 
-    const messageLinksOccurrences = (capturedSql.match(/chat_message_links/g) ?? []).length;
-    expect(messageLinksOccurrences).toBe(1);
+    expect(capturedQuery).not.toBeNull();
+    const messageLinksJoins = (capturedQuery!.sql.match(/join\s+"?chat_message_links"?/gi) ?? []).length;
+    expect(messageLinksJoins).toBe(1);
+
+    // Execute EXPLAIN (ANALYZE, BUFFERS) on the real database to prove
+    // PostgreSQL does not pull up the lateral subquery and repeat the
+    // chat_message_links scan across outer WHERE predicates.
+    const stmt = `notice_plan_${randomUUID().replaceAll("-", "")}`;
+    const args = capturedQuery!.params
+      .map((p) => (typeof p === "number" || typeof p === "boolean" ? String(p) : `'${String(p).replaceAll("'", "''")}'`))
+      .join(", ");
+    const planRows = await db.$client.begin(async (tx) => {
+      await tx.unsafe(`PREPARE ${stmt} AS ${capturedQuery!.sql}`);
+      const plan = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS) EXECUTE ${stmt}(${args})`);
+      await tx.unsafe(`DEALLOCATE ${stmt}`);
+      return plan;
+    });
+    const planText = planRows.map((r: Record<string, unknown>) => String(r["QUERY PLAN"])).join("\n");
+    const planMessageLinksScans = (planText.match(/on chat_message_links/g) ?? []).length;
+    expect(planMessageLinksScans).toBe(1);
   });
 
   it("probes chat_endpoints once (not 3 times) per publication in publicationEligibility", async () => {

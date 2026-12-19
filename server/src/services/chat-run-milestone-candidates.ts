@@ -1,6 +1,7 @@
 import { sql, Subquery } from "drizzle-orm";
-import { chatConversations, chatEndpoints, chatGitHubConfigurations, heartbeatRuns } from "@paperclipai/db";
+import { chatConversations, chatEndpoints, heartbeatRuns } from "@paperclipai/db";
 import type { ChatRunMilestoneScope } from "./chat-run-milestone-notifications.js";
+import { allowsAutomaticRunPublicationForEndpoint } from "./chat-run-publication-policy.js";
 
 export const chatRunMilestoneBoundIssueId = sql<string>`"heartbeat_runs"."bound_issue_id"`;
 export const chatRunMilestoneConversationId = sql<string>`"heartbeat_runs"."conversation_id"`;
@@ -9,19 +10,20 @@ export const chatRunMilestoneAllowsAutomaticRunPublication = sql<boolean>`"heart
 
 const hrBoundIssueIdExpr = sql`coalesce(hr.native_issue_id::text, hr.issue_id::text, case when jsonb_typeof(hr.context_snapshot->'issueId') = 'string' then nullif(btrim(hr.context_snapshot->>'issueId'), '') end, case when jsonb_typeof(hr.context_snapshot->'taskId') = 'string' then nullif(btrim(hr.context_snapshot->>'taskId'), '') end)`;
 
+const milestoneRunSelectedFields = {
+  id: heartbeatRuns.id,
+  companyId: heartbeatRuns.companyId,
+  agentId: heartbeatRuns.agentId,
+  status: heartbeatRuns.status,
+  errorCode: heartbeatRuns.errorCode,
+  updatedAt: heartbeatRuns.updatedAt,
+  nativeIssueId: heartbeatRuns.nativeIssueId,
+  issueId: heartbeatRuns.issueId,
+  contextSnapshot: heartbeatRuns.contextSnapshot,
+  resultJson: heartbeatRuns.resultJson,
+};
+
 export function chatRunAutomaticMilestoneSource(since: Date, scope?: ChatRunMilestoneScope) {
-  const selectedFields = {
-    id: heartbeatRuns.id,
-    companyId: heartbeatRuns.companyId,
-    agentId: heartbeatRuns.agentId,
-    status: heartbeatRuns.status,
-    errorCode: heartbeatRuns.errorCode,
-    updatedAt: heartbeatRuns.updatedAt,
-    nativeIssueId: heartbeatRuns.nativeIssueId,
-    issueId: heartbeatRuns.issueId,
-    contextSnapshot: heartbeatRuns.contextSnapshot,
-    resultJson: heartbeatRuns.resultJson,
-  };
   const sinceIso = since.toISOString();
   const scopeCompanyFilter = scope
     ? sql`and c.company_id = ${scope.companyId}::uuid`
@@ -47,15 +49,7 @@ export function chatRunAutomaticMilestoneSource(since: Date, scope?: ChatRunMile
         c.id as conversation_id,
         c.endpoint_id,
         e.assigned_agent_id,
-        (
-          e.provider <> 'github'
-          or not exists (
-            select 1
-            from ${chatGitHubConfigurations} g
-            where g.company_id = e.company_id
-              and g.endpoint_id = e.id
-          )
-        ) as allows_automatic_run_publication
+        ${allowsAutomaticRunPublicationForEndpoint("e")} as allows_automatic_run_publication
       from active_endpoint_issues aei
       inner join ${chatEndpoints} e
         on e.company_id = aei.company_id
@@ -84,22 +78,10 @@ export function chatRunAutomaticMilestoneSource(since: Date, scope?: ChatRunMile
         and hr.updated_at >= ${sinceIso}::timestamptz
     )
     select * from chat_milestone_runs
-  `, selectedFields, "heartbeat_runs");
+  `, milestoneRunSelectedFields, "heartbeat_runs");
 }
 
 export function chatRunMilestoneSource(since: Date, scope?: ChatRunMilestoneScope) {
-  const selectedFields = {
-    id: heartbeatRuns.id,
-    companyId: heartbeatRuns.companyId,
-    agentId: heartbeatRuns.agentId,
-    status: heartbeatRuns.status,
-    errorCode: heartbeatRuns.errorCode,
-    updatedAt: heartbeatRuns.updatedAt,
-    nativeIssueId: heartbeatRuns.nativeIssueId,
-    issueId: heartbeatRuns.issueId,
-    contextSnapshot: heartbeatRuns.contextSnapshot,
-    resultJson: heartbeatRuns.resultJson,
-  };
   const sinceIso = since.toISOString();
   const scopeCompanyFilter = scope
     ? sql`and ${chatConversations.companyId} = ${scope.companyId}::uuid`
@@ -129,5 +111,5 @@ export function chatRunMilestoneSource(since: Date, scope?: ChatRunMilestoneScop
         and hr.updated_at >= ${sinceIso}::timestamptz
     )
     select * from chat_milestone_runs
-  `, selectedFields, "heartbeat_runs");
+  `, milestoneRunSelectedFields, "heartbeat_runs");
 }

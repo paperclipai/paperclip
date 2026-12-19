@@ -145,30 +145,46 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
     const payloadAgentId = payloadUuid(sql`${chatActions.payload}->>'agentId'`);
     const payloadCommentId = payloadUuid(sql`${chatActions.payload}->>'commentId'`);
     const coalescedOwnerId = sql`${agentWakeupRequests.payload}->>'coalescedIntoWakeupRequestId'`;
-    const sourceRemoved = sql`exists (select 1 from issue_comments removed_comment
-      where removed_comment.company_id = "chat_actions"."company_id"
-        and removed_comment.issue_id = ${payloadIssueId}
-        and removed_comment.id = ${payloadCommentId}
-        and removed_comment.deleted_at is not null)`;
-    const hasVisibleQueue = sql`exists (select 1 from chat_publications queued_notice
-      join chat_message_links visible_queue on visible_queue.publication_id = queued_notice.id
-        and visible_queue.company_id = queued_notice.company_id
-        and visible_queue.endpoint_id = queued_notice.endpoint_id
-        and visible_queue.conversation_id = queued_notice.conversation_id
-        and visible_queue.provider_message_id = queued_notice.provider_message_id
-        and visible_queue.direction = 'outbound' and visible_queue.comment_id is null
-      where queued_notice.company_id = "chat_actions"."company_id"
-        and queued_notice.comment_id = ${payloadCommentId}
-        and queued_notice.state = 'published'
-        and queued_notice.idempotency_key = 'wake:' || "chat_notice_owner"."id"::text || ':queued:' ||
-          "chat_actions"."endpoint_id"::text || ':' || "chat_actions"."conversation_id"::text)`;
-    const noticeState = db
-      .select({
-        sourceRemoved: sourceRemoved.as("notice_source_removed"),
-        hasVisibleQueue: hasVisibleQueue.as("notice_has_visible_queue"),
-      })
-      .from(sql`(select 1) as _chat_notice_state_row`)
-      .as("chat_notice_state");
+    const removedCommentState = db
+      .select({ ok: sql<boolean>`true`.as("notice_source_removed") })
+      .from(issueComments)
+      .where(
+        and(
+          sql`${issueComments.companyId} = "chat_actions"."company_id"`,
+          sql`${issueComments.issueId} = ${payloadIssueId}`,
+          sql`${issueComments.id} = ${payloadCommentId}`,
+          sql`${issueComments.deletedAt} is not null`,
+        ),
+      )
+      .limit(1)
+      .as("chat_notice_removed_comment");
+    const visibleQueueState = db
+      .select({ ok: sql<boolean>`true`.as("notice_has_visible_queue") })
+      .from(chatPublications)
+      .innerJoin(
+        chatMessageLinks,
+        and(
+          eq(chatMessageLinks.publicationId, chatPublications.id),
+          eq(chatMessageLinks.companyId, chatPublications.companyId),
+          eq(chatMessageLinks.endpointId, chatPublications.endpointId),
+          eq(chatMessageLinks.conversationId, chatPublications.conversationId),
+          eq(chatMessageLinks.providerMessageId, chatPublications.providerMessageId),
+          eq(chatMessageLinks.direction, "outbound"),
+          isNull(chatMessageLinks.commentId),
+        ),
+      )
+      .where(
+        and(
+          sql`${chatPublications.companyId} = "chat_actions"."company_id"`,
+          sql`${chatPublications.commentId} = ${payloadCommentId}`,
+          eq(chatPublications.state, "published"),
+          sql`${chatPublications.idempotencyKey} = 'wake:' || "chat_notice_owner"."id"::text || ':queued:' || "chat_actions"."endpoint_id"::text || ':' || "chat_actions"."conversation_id"::text`,
+        ),
+      )
+      .limit(1)
+      .as("chat_notice_visible_queue");
+    const noticeSourceRemoved = sql<boolean>`coalesce(${removedCommentState.ok}, false)`;
+    const noticeHasVisibleQueue = sql<boolean>`coalesce(${visibleQueueState.ok}, false)`;
     // A bounded keyset sweep, not an in-memory work queue. Advancing even past
     // revoked candidates prevents an inaccessible old message starving others.
     return db
@@ -211,7 +227,8 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
           eq(chatDeliveries.id, chatActions.deliveryId),
         ),
       )
-      .innerJoinLateral(noticeState, sql`true`)
+      .leftJoinLateral(removedCommentState, sql`true`)
+      .leftJoinLateral(visibleQueueState, sql`true`)
       .where(
         and(
           eq(chatActions.kind, "inbound_wakeup"),
@@ -228,7 +245,7 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
             : undefined,
           inArray(chatActions.status, ["processed", "failed"]),
           eq(issues.assigneeAgentId, payloadAgentId),
-          sql`(${noticeState.hasVisibleQueue} or ${issues.status} not in ('backlog', 'done', 'cancelled'))`,
+          sql`(${noticeHasVisibleQueue} or ${issues.status} not in ('backlog', 'done', 'cancelled'))`,
           eq(chatEndpoints.assignedAgentId, payloadAgentId),
           inArray(chatEndpoints.status, ["verifying", "active"]),
           eq(chatConversations.endpointId, chatActions.endpointId),
@@ -249,18 +266,18 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
                 "skipped",
               ]),
             ),
-            and(sql`${noticeState.sourceRemoved}`, sql`${noticeState.hasVisibleQueue}`),
+            and(noticeSourceRemoved, noticeHasVisibleQueue),
           ),
           sql`(( ${owner.status} = 'deferred_issue_execution'
-          and ${agentWakeupRequests.status} not in ('cancelled','failed','skipped') and not (${noticeState.sourceRemoved}))
-          or ${noticeState.hasVisibleQueue})`,
+          and ${agentWakeupRequests.status} not in ('cancelled','failed','skipped') and not (${noticeSourceRemoved}))
+          or ${noticeHasVisibleQueue})`,
           cursor
             ? sql`(${chatActions.createdAt}, ${chatActions.id}) > (${cursor.createdAt}::timestamptz, ${cursor.id}::uuid)`
             : undefined,
           sql`not exists (select 1 from chat_publications notice
           where notice.company_id = ${chatActions.companyId}
             and notice.idempotency_key = 'wake:' || ${owner.id}::text || ':' ||
-              (case when ${noticeState.sourceRemoved} then 'removed' when ${owner.status} = 'deferred_issue_execution'
+              (case when ${noticeSourceRemoved} then 'removed' when ${owner.status} = 'deferred_issue_execution'
                 and ${agentWakeupRequests.status} not in ('cancelled','failed','skipped')
                 then 'queued' else 'not_started' end) || ':' ||
               ${chatActions.endpointId}::text || ':' || ${chatActions.conversationId}::text)`,

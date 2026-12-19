@@ -1149,7 +1149,7 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
           (!primary || !["queued", "claimed"].includes(primary.status) || primary.runId !== current.id
             || (input.durableReceipt && (primary.requestedByActorType !== input.requestedByActorType || primary.requestedByActorId !== input.requestedByActorId))
             || primary.payload?.issueId !== input.mergedContextSnapshot.issueId)) return null;
-      const coalescedIssueId =
+      const rawCoalescedIssueId =
         current.nativeIssueId ??
         current.issueId ??
         (typeof input.mergedContextSnapshot.issueId === "string" && input.mergedContextSnapshot.issueId.trim().length > 0
@@ -1158,6 +1158,9 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
         (typeof input.mergedContextSnapshot.taskId === "string" && input.mergedContextSnapshot.taskId.trim().length > 0
           ? input.mergedContextSnapshot.taskId.trim()
           : undefined);
+      const coalescedIssueId = rawCoalescedIssueId && isUuidLike(rawCoalescedIssueId)
+        ? rawCoalescedIssueId
+        : undefined;
       await notifyChatRunMilestones(tx, {
         companyId: input.companyId,
         issueId: coalescedIssueId,
