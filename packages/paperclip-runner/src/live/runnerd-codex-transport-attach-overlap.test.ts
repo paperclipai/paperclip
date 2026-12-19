@@ -10,7 +10,7 @@ import {
   type PreparedRunnerProviderLaunch,
   type RunnerProviderLaunchRequirements,
 } from "./runner-provider-launch.js";
-import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport.js";
+import { createCapabilityRunnerdCodexTransport, runnerdRecoveryInternals } from "./runnerd-codex-transport.js";
 import { defaultCapabilityRunnerdBinary, fakeCodex, fakeCodexArgs } from "../../test/support/runnerd-transport.js";
 
 function preparedLaunch(
@@ -409,6 +409,7 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
         };
       });
 
+      const observedResumeSpans: string[] = [];
       adopted = createCapabilityRunnerdCodexTransport({
         provider: "codex",
         codexCommand: fakeCodex,
@@ -423,6 +424,7 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
         },
         controlPlaneRegistration,
         measureOperation: async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+          if (name.startsWith("runner.resume.")) observedResumeSpans.push(name);
           if (name === "runner.attach.activation_wait") {
             const startedAtMs = Date.now();
             try {
@@ -452,6 +454,13 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
       await adopted.transport.request("thread/read", {});
       expect(prefetchEndpoint).toHaveBeenCalledTimes(1);
       expect(callOrder.slice(0, 2)).toEqual(["prefetchEndpoint", "activate"]);
+      expect(observedResumeSpans).toEqual(
+        expect.arrayContaining([
+          "runner.resume.registration",
+          "runner.resume.activate",
+          "runner.resume.adopted_connection",
+        ]),
+      );
 
       // Quick warm attach activation_wait must not block on a slow (400ms) remote isAlive() RPC.
       slowIsAlive = true;
@@ -486,6 +495,82 @@ describe("runnerd warm attach registration and prepareLaunch overlap", () => {
         }
       }
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("awaitAdoptedRunnerAuthentication wakes on state change without immediate isAlive RPC, honors isExitObserved, and probes at cadence", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-09-08T00:00:00.000Z"));
+    try {
+      // 1. Quick authentication wakes immediately via waitForStateChange without calling isAlive().
+      let connections = 0;
+      let wakeStateChange: () => void = () => undefined;
+      const isAliveQuick = vi.fn(async () => true);
+      const quickPromise = runnerdRecoveryInternals.awaitAdoptedRunnerAuthentication({
+        activeConnectionCount: () => connections,
+        isAlive: isAliveQuick,
+        isExitObserved: () => false,
+        waitForStateChange: (maxDelayMs) =>
+          new Promise<void>((resolve) => {
+            const timer = setTimeout(() => {
+              wakeStateChange = () => undefined;
+              resolve();
+            }, maxDelayMs);
+            wakeStateChange = () => {
+              clearTimeout(timer);
+              wakeStateChange = () => undefined;
+              resolve();
+            };
+          }),
+        probeIntervalMs: 250,
+        throwIfFailed: () => undefined,
+        failure: new Promise<never>(() => undefined),
+        timeoutMs: 5_000,
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      connections = 1;
+      wakeStateChange();
+      await quickPromise;
+      expect(isAliveQuick).not.toHaveBeenCalled();
+
+      // 2. Observed exit fails immediately without invoking isAlive().
+      const isAliveObserved = vi.fn(async () => true);
+      await expect(
+        runnerdRecoveryInternals.awaitAdoptedRunnerAuthentication({
+          activeConnectionCount: () => 0,
+          isAlive: isAliveObserved,
+          isExitObserved: () => true,
+          probeIntervalMs: 250,
+          throwIfFailed: () => undefined,
+          failure: new Promise<never>(() => undefined),
+          timeoutMs: 5_000,
+        }),
+      ).rejects.toThrow("native_adopted_runner_exited");
+      expect(isAliveObserved).not.toHaveBeenCalled();
+
+      // 3. Stalled authentication probes isAlive() at 250ms cadence and fails closed when false.
+      const isAliveStalled = vi.fn(async () => false);
+      const stalledPromise = runnerdRecoveryInternals
+        .awaitAdoptedRunnerAuthentication({
+          activeConnectionCount: () => 0,
+          isAlive: isAliveStalled,
+          isExitObserved: () => false,
+          probeIntervalMs: 250,
+          throwIfFailed: () => undefined,
+          failure: new Promise<never>(() => undefined),
+          timeoutMs: 5_000,
+        })
+        .then(
+          () => "ok",
+          (error: Error) => error.message,
+        );
+      await vi.advanceTimersByTimeAsync(200);
+      expect(isAliveStalled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(75);
+      expect(await stalledPromise).toContain("native_adopted_runner_exited");
+      expect(isAliveStalled).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });
