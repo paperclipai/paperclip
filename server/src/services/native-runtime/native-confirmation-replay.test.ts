@@ -2,8 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { activityLog, agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issueThreadInteractions, issues } from "@paperclipai/db";
-import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
-import { requestHumanInputExamples } from "../../../../packages/paperclip-runner/src/protocol-actions/request-human-input.js";
+import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, requestConfirmationTargetSchema } from "@paperclipai/shared";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { documentService } from "../documents.js";
@@ -103,7 +102,17 @@ describe("native accepted confirmation replay", () => {
 
   it("saves the advertised pull request confirmation as a pending card with the exact target", async () => {
     const { authority, issueId } = await fixture();
+    const { requestHumanInputExamples } = await import(new URL(
+      "../../../../packages/paperclip-runner/src/protocol-actions/request-human-input.ts", import.meta.url,
+    ).href);
     const input = requestHumanInputExamples.pullRequestConfirmation;
+    const tool = authority.definitions().find(definition => definition.name === "request_human_input");
+    expect(tool?.description).toContain(JSON.stringify(input));
+    expect(tool?.inputSchema).toMatchObject({
+      properties: { payload: { properties: { target: { properties: { type: {
+        enum: requestConfirmationTargetSchema.options.map(option => option.shape.type.value),
+      } } } } } },
+    });
     const { type: _type, ...untypedTarget } = input.payload.target;
 
     await expect(authority.execute({
