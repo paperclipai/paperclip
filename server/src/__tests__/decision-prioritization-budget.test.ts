@@ -374,13 +374,25 @@ describe("decision-prioritization budget reservation & security", () => {
   });
 
   it("keeps reservation held on unpriced receipt and records a recoverable decision_invocation", async () => {
-    const { companyId } = await setupCompanyFixture({ policyAmountCents: 1000, reservationCents: 100 });
+    const { companyId } = await setupCompanyFixture();
+    await db.insert(budgetPolicies).values({
+      companyId,
+      scopeType: "company",
+      scopeId: companyId,
+      windowKind: "calendar_month_utc",
+      amount: 1000,
+      reservationCents: "100",
+      notifyEnabled: false,
+    });
     await seedBehaviorEvents(companyId, "alice", 5);
 
     const textProvider = vi.fn(async (): Promise<FastResponseOutcome> => ({
       errorCode: "provider_timeout",
       noProviderWork: false,
-      receipt: fastResponseReceipt({ costStatus: "unpriced" }),
+      receipt: {
+        ...fastResponseReceipt(),
+        costStatus: "unpriced",
+      },
     }));
 
     const service = decisionPrioritizationService(db, { textProvider });
@@ -410,13 +422,15 @@ describe("decision-prioritization budget reservation & security", () => {
 
     const textProvider = vi.fn(async (): Promise<FastResponseOutcome> => ({
       text: "Prioritizes urgent engineering blockers and production incidents.",
-      receipt: fastResponseReceipt({
+      receipt: {
+        ...fastResponseReceipt(),
         inputTokens: 150,
         outputTokens: 25,
-        costCents: "0.02",
+        costCents: "0.0200000",
         costStatus: "reported",
+        pricingProvenance: { source: "provider_reported", evidence: "fixture" },
         providerRequestId: `req-${randomUUID()}`,
-      }),
+      },
     }));
 
     const service = decisionPrioritizationService(db, { textProvider });
