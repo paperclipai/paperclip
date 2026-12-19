@@ -41,6 +41,7 @@ export interface WarmPrepareSpeculation {
     aiRuntimePromise: Promise<ManagedAiRuntime> | null;
     observabilityPromise: Promise<ResolvedAgentObservability | null> | null;
   }>;
+  readonly transferAiRuntimeOwnership: () => void;
   readonly dispose: () => Promise<void>;
 }
 
@@ -133,14 +134,17 @@ export function startWarmPrepareSpeculation(params: {
   }
 
   let disposed = false;
-  let consumedHit = false;
+  let ownershipTransferred = false;
+  const transferAiRuntimeOwnership = () => {
+    ownershipTransferred = true;
+  };
   const dispose = async () => {
-    if (disposed || consumedHit) return;
+    if (disposed) return;
     disposed = true;
     await lookupPromise.catch(() => {});
-    if (aiRuntimeSettledPromise) {
+    if (aiRuntimeSettledPromise && !ownershipTransferred) {
       const settled = await aiRuntimeSettledPromise;
-      if (settled.status === "fulfilled") {
+      if (settled.status === "fulfilled" && !ownershipTransferred) {
         await settled.value.cleanup().catch(() => {
           logger.warn({ runId: params.runId }, "Speculative warm AI runtime cleanup failed");
         });
@@ -154,11 +158,27 @@ export function startWarmPrepareSpeculation(params: {
   return {
     inputDigest: params.inputDigest,
     lookupStartedAtMs,
+    transferAiRuntimeOwnership,
     dispose,
     consume: async () => {
-      const lookup = await lookupPromise;
+      let lookup: WarmTurnPrepareCacheLookupResult;
+      try {
+        lookup = await lookupPromise;
+      } catch (error) {
+        await dispose();
+        throw error;
+      }
       if (lookup.hit) {
-        consumedHit = true;
+        if (peeked && lookup.entryVersion !== peeked.entryVersion) {
+          await dispose();
+          return {
+            lookup,
+            lookupStartedAtMs,
+            lookupEndedAtMs,
+            aiRuntimePromise: null,
+            observabilityPromise: null,
+          };
+        }
         return {
           lookup,
           lookupStartedAtMs,

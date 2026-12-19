@@ -88,6 +88,7 @@ export interface WarmTurnExecutionConfigurationSnapshot {
 
 interface CacheEntry {
   key: string;
+  entryVersion: number;
   inputDigest: string;
   fingerprint: WarmTurnPrepareRevisionFingerprint;
   watermarks?: WarmTurnHeavyTableWatermarks;
@@ -199,7 +200,7 @@ export function cloneWarmTurnExecutionConfigurationSnapshot(
 }
 
 export type WarmTurnPrepareCacheLookupResult =
-  | { hit: true; snapshot: WarmTurnExecutionConfigurationSnapshot }
+  | { hit: true; snapshot: WarmTurnExecutionConfigurationSnapshot; entryVersion: number }
   | {
       hit: false;
       reason:
@@ -219,6 +220,7 @@ export class WarmTurnPrepareCache {
   private readonly ttlMs: number;
   private readonly maxEntries: number;
   private readonly now: () => number;
+  private nextEntryVersion = 0;
 
   constructor(options?: { ttlMs?: number; maxEntries?: number; now?: () => number }) {
     this.ttlMs = options?.ttlMs ?? DEFAULT_WARM_TURN_PREPARE_CACHE_TTL_MS;
@@ -241,7 +243,7 @@ export class WarmTurnPrepareCache {
       storedSkillVersions?: Record<string, string | null> | null;
       savedShadowedSkills?: ReadonlyArray<{ key: string; shadowedBy: string }>;
     },
-  ): { resolvedConfig: Record<string, unknown>; observabilityCache: WarmTurnObservabilityCacheState } | null {
+  ): { entryVersion: number; resolvedConfig: Record<string, unknown>; observabilityCache: WarmTurnObservabilityCacheState } | null {
     const entry = this.entries.get(formatWarmTurnPrepareCacheKey(key));
     if (!entry) return null;
     if (this.now() - entry.cachedAtMs > this.ttlMs) return null;
@@ -257,6 +259,7 @@ export class WarmTurnPrepareCache {
       }
     }
     return {
+      entryVersion: entry.entryVersion,
       resolvedConfig: structuredClone(entry.snapshot.resolvedConfig),
       observabilityCache: entry.snapshot.observabilityCache,
     };
@@ -275,8 +278,10 @@ export class WarmTurnPrepareCache {
       const oldestKey = this.entries.keys().next().value;
       if (oldestKey !== undefined) this.entries.delete(oldestKey);
     }
+    this.nextEntryVersion += 1;
     this.entries.set(formatted, {
       key: formatted,
+      entryVersion: this.nextEntryVersion,
       inputDigest,
       fingerprint: { ...fingerprint },
       ...(watermarks ? { watermarks: { ...watermarks } } : {}),
@@ -361,7 +366,7 @@ export class WarmTurnPrepareCache {
     entry.watermarks = { ...validation.watermarks };
     this.entries.delete(formatted);
     this.entries.set(formatted, entry);
-    return { hit: true, snapshot: cloneWarmTurnExecutionConfigurationSnapshot(entry.snapshot) };
+    return { hit: true, snapshot: cloneWarmTurnExecutionConfigurationSnapshot(entry.snapshot), entryVersion: entry.entryVersion };
   }
 
   async getValidated(

@@ -3176,6 +3176,8 @@ export function heartbeatService(
         Awaited<ReturnType<typeof persistLedgerScope>>,
         Awaited<ReturnType<typeof selectWorkspace>>
       >>>;
+      let workspaceSelection: Awaited<ReturnType<typeof selectWorkspace>>;
+      let executionConfiguration: Awaited<ReturnType<typeof prepareHeartbeatExecutionConfiguration>>;
       try {
         preparedTaskAndEnvironment = await executeParallelTaskAndEnvironmentPreparation({
           context,
@@ -3188,33 +3190,32 @@ export function heartbeatService(
           persistLedgerScope,
           selectWorkspace: selectWorkspaceWithWarmPrefetch,
         });
-      } catch (error) {
+        workspaceSelection = preparedTaskAndEnvironment.workspaceSelection;
+        if (workspaceSelection.detachedCrossStorageReview) {
+          requestedExecutionWorkspaceMode = "isolated_workspace";
+        }
+        executionConfiguration = await timePreparation("execution_configuration", () => prepareHeartbeatExecutionConfiguration(db, {
+          run, agent,
+          task: { issueId, context, responsibleUserId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision, taskProjectContext, routineEnvContext, pinnedSkillTest: preparedTaskAndEnvironment.taskContext.pinnedSkillTest,
+            adoptingLiveRunner },
+          config: { sourceWorkspaceConfig: workspaceSelection.sourceWorkspaceConfig, aiBinding },
+          policy: { trustPreset, useIsolatedTaskDirectory: workspaceSelection.useIsolatedTaskDirectory,
+            explicitTaskDirectory: workspaceSelection.explicitTaskDirectory, requestedExecutionWorkspaceMode },
+          environment: workspaceSelection,
+          services: { secretsSvc, companySkills, appendRunEvent, finalizeAiConnectionBusyDeferral, pluginWorkerManager },
+          onFailureSecretsResolved: (readSecrets) => { readFailureReportSecrets = () => [...readSecrets(), ...identityRedactor.values]; },
+          onManagedAiRuntimeAcquired: (runtime) => { managedAiRuntime = runtime; },
+          onCloudTrialRuntimeCleanup: (cleanup) => { cloudTrialRuntimeCleanup = cleanup; },
+          onIdentityRedactorPrepared: (redactor) => { identityRedactor = redactor; },
+          prefetchedWarm,
+        }));
+      } finally {
         await (prefetchedWarm as WarmPrepareSpeculation | null)?.dispose();
-        throw error;
       }
       const {
         continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
       } = preparedTaskAndEnvironment.taskContext;
       const runLedgerScope = preparedTaskAndEnvironment.ledgerScope;
-      let workspaceSelection = preparedTaskAndEnvironment.workspaceSelection;
-      if (workspaceSelection.detachedCrossStorageReview) {
-        requestedExecutionWorkspaceMode = "isolated_workspace";
-      }
-      const executionConfiguration = await timePreparation("execution_configuration", () => prepareHeartbeatExecutionConfiguration(db, {
-        run, agent,
-        task: { issueId, context, responsibleUserId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision, taskProjectContext, routineEnvContext, pinnedSkillTest,
-          adoptingLiveRunner },
-        config: { sourceWorkspaceConfig: workspaceSelection.sourceWorkspaceConfig, aiBinding },
-        policy: { trustPreset, useIsolatedTaskDirectory: workspaceSelection.useIsolatedTaskDirectory,
-          explicitTaskDirectory: workspaceSelection.explicitTaskDirectory, requestedExecutionWorkspaceMode },
-        environment: workspaceSelection,
-        services: { secretsSvc, companySkills, appendRunEvent, finalizeAiConnectionBusyDeferral, pluginWorkerManager },
-        onFailureSecretsResolved: (readSecrets) => { readFailureReportSecrets = () => [...readSecrets(), ...identityRedactor.values]; },
-        onManagedAiRuntimeAcquired: (runtime) => { managedAiRuntime = runtime; },
-        onCloudTrialRuntimeCleanup: (cleanup) => { cloudTrialRuntimeCleanup = cleanup; },
-        onIdentityRedactorPrepared: (redactor) => { identityRedactor = redactor; },
-        prefetchedWarm,
-      }));
       if (!executionConfiguration.prepared) return;
       let { mergedConfig, configSnapshot } = executionConfiguration;
       const { runScopedMentionedSkillKeys, githubSelection, useHostGitHub,

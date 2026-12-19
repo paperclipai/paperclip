@@ -153,6 +153,21 @@ export function buildHeartbeatWorkspaceConfiguration(
 
 /** Assembles effective run configuration; the executor retains cleanup ownership. */
 export async function prepareHeartbeatExecutionConfiguration(db: Db, input: HeartbeatExecutionConfigurationInput) {
+  let activeSpeculation: WarmPrepareSpeculation | null = input.prefetchedWarm ?? null;
+  try {
+    return await prepareHeartbeatExecutionConfigurationInner(db, input, (spec) => {
+      activeSpeculation = spec;
+    });
+  } finally {
+    await activeSpeculation?.dispose();
+  }
+}
+
+async function prepareHeartbeatExecutionConfigurationInner(
+  db: Db,
+  input: HeartbeatExecutionConfigurationInput,
+  setActiveSpeculation: (spec: WarmPrepareSpeculation | null) => void,
+) {
   const { run, agent, onFailureSecretsResolved, onManagedAiRuntimeAcquired, onIdentityRedactorPrepared } = input;
   const time = createHeartbeatPreparationTiming(run.id);
   const { issueId, context, responsibleUserId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision, taskProjectContext, routineEnvContext, pinnedSkillTest } = input.task;
@@ -300,6 +315,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       unsupportedObservability,
       time,
     })!;
+    setActiveSpeculation(speculation);
     const {
       lookup,
       lookupStartedAtMs,
@@ -340,6 +356,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
             config: { ...cached.resolvedConfig },
           })));
           onManagedAiRuntimeAcquired(managedAiRuntime);
+          speculation.transferAiRuntimeOwnership();
         } catch (error) {
           if (isAiConnectionBusy(error) && !persistedNativeExecutionInput) {
             const authorizedNonAssigneeWake =

@@ -90,7 +90,7 @@ describe("startWarmPrepareSpeculation", () => {
 
     vi.spyOn(cache, "getValidatedDetailed").mockImplementation(async () => {
       await arrive();
-      return { hit: true, snapshot };
+      return { hit: true, snapshot, entryVersion: 1 };
     });
 
     const cleanup = vi.fn(async () => {});
@@ -137,6 +137,8 @@ describe("startWarmPrepareSpeculation", () => {
     expect(arrived).toBe(3);
     expect(consumed.lookup.hit).toBe(true);
     expect(await consumed.aiRuntimePromise).toBe(fakeRuntime);
+    spec!.transferAiRuntimeOwnership();
+    await spec!.dispose();
     expect(cleanup).not.toHaveBeenCalled();
   });
 
@@ -224,7 +226,7 @@ describe("startWarmPrepareSpeculation", () => {
     expect(prepareAiSpy).not.toHaveBeenCalled();
 
     cache.set(key, "digest-1", makeFingerprint(), makeSnapshot("disabled"));
-    getValidatedSpy.mockResolvedValue({ hit: true, snapshot: makeSnapshot("disabled") });
+    getValidatedSpy.mockResolvedValue({ hit: true, snapshot: makeSnapshot("disabled"), entryVersion: 1 });
     const cleanup = vi.fn(async () => {});
     const warmSpec = startWarmPrepareSpeculation({
       db: dummyDb,
@@ -253,5 +255,72 @@ describe("startWarmPrepareSpeculation", () => {
     await warmSpec!.dispose();
     await warmSpec!.dispose();
     expect(cleanup).toHaveBeenCalledTimes(1);
+  });
+
+  it("disposes stale speculative AI runtime when the cache entry is replaced between peek and validation or when lookup rejects", async () => {
+    const cache = new WarmTurnPrepareCache();
+    const key = { companyId: "co-1", agentId: "ag-1", issueId: "is-1" };
+    cache.set(key, "digest-1", makeFingerprint(), makeSnapshot("disabled"));
+
+    const staleCleanup = vi.fn(async () => {});
+    vi.spyOn(cache, "getValidatedDetailed").mockResolvedValueOnce({
+      hit: true,
+      snapshot: makeSnapshot("disabled"),
+      entryVersion: 2,
+    });
+
+    const replacedSpec = startWarmPrepareSpeculation({
+      db: dummyDb,
+      warmCache: cache,
+      key,
+      inputDigest: "digest-1",
+      wakeCommentIds: [],
+      selectedEnvironmentId: null,
+      storedSkillVersions: null,
+      savedShadowedSkills: [],
+      runId: "run-replace",
+      companyId: "co-1",
+      agentId: "ag-1",
+      issueId: "is-1",
+      responsibleUserId: "user-1",
+      adapterType: "paperclip_runner",
+      aiBinding: dummyAiBinding,
+      pluginWorkerManager: undefined,
+      unsupportedObservability: undefined,
+      time: async (_phase, work) => work(),
+      prepareAiRuntime: (async () => ({ cleanup: staleCleanup })) as never,
+    });
+
+    const replacedConsumed = await replacedSpec!.consume();
+    expect(replacedConsumed.lookup.hit).toBe(true);
+    expect(replacedConsumed.aiRuntimePromise).toBeNull();
+    expect(staleCleanup).toHaveBeenCalledTimes(1);
+
+    const rejectCleanup = vi.fn(async () => {});
+    vi.spyOn(cache, "getValidatedDetailed").mockRejectedValueOnce(new Error("db_down"));
+    const rejectingSpec = startWarmPrepareSpeculation({
+      db: dummyDb,
+      warmCache: cache,
+      key,
+      inputDigest: "digest-1",
+      wakeCommentIds: [],
+      selectedEnvironmentId: null,
+      storedSkillVersions: null,
+      savedShadowedSkills: [],
+      runId: "run-reject",
+      companyId: "co-1",
+      agentId: "ag-1",
+      issueId: "is-1",
+      responsibleUserId: "user-1",
+      adapterType: "paperclip_runner",
+      aiBinding: dummyAiBinding,
+      pluginWorkerManager: undefined,
+      unsupportedObservability: undefined,
+      time: async (_phase, work) => work(),
+      prepareAiRuntime: (async () => ({ cleanup: rejectCleanup })) as never,
+    });
+
+    await expect(rejectingSpec!.consume()).rejects.toThrow("db_down");
+    expect(rejectCleanup).toHaveBeenCalledTimes(1);
   });
 });
