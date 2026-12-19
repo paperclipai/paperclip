@@ -29,10 +29,11 @@ import { useParams, useNavigate, useLocation, Link, Navigate, useBeforeUnload, t
 import { useQuery, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   agentsApi,
-  type AgentKey,
   type ClaudeLoginResult,
   type AgentPermissionUpdate,
 } from "../api/agents";
+import { KeysTab, type KeyCreationBlockReason } from "./agent-detail/KeysTab";
+export { KeysTab };
 import { builtInAgentsApi, type BuiltInManagedResourceKind } from "../api/builtInAgents";
 import { heartbeatsApi } from "../api/heartbeats";
 import { runCancellationLabel } from "../lib/run-cancellation-label";
@@ -118,9 +119,7 @@ import {
   Slash,
   RotateCcw,
   Plus,
-  Key,
   Eye,
-  EyeOff,
   Copy,
   CodeXml,
   ChevronRight,
@@ -242,7 +241,7 @@ export {
   heartbeatProgressLogLineKey,
   RunInvocationCard,
 } from "../components/run-log/RunDetails";
-import { ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 
 const AgentAdvancedTab = lazy(() => import("./AgentAdvancedTab").then(module => ({ default: module.AgentAdvancedTab })));
 
@@ -1397,12 +1396,19 @@ export function AgentDetail() {
       {activeView === "api-keys" && (
         <div className="max-w-3xl">
           <KeysTab
+            key={agent.id}
             agentId={agent.id}
             companyId={resolvedCompanyId ?? undefined}
-            needsSetup={isNeedsSetup}
+            keyCreationBlockReason={
+              isNeedsSetup
+                ? "setup"
+                : isPendingApproval
+                  ? "pending_approval"
+                  : currentAgent.status === "terminated"
+                    ? "terminated"
+                    : null satisfies KeyCreationBlockReason | null
+            }
             setupHref={`/agents/${canonicalAgentRef}/runtime`}
-            pendingApproval={isPendingApproval}
-            terminated={currentAgent.status === "terminated"}
           />
         </div>
       )}
@@ -4173,248 +4179,6 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
             : undefined
         }
       />
-    </div>
-  );
-}
-
-/* ---- Keys Tab ---- */
-
-export function KeysTab({
-  agentId,
-  companyId,
-  needsSetup = false,
-  setupHref,
-  pendingApproval = false,
-  terminated = false,
-}: {
-  agentId: string;
-  companyId?: string;
-  needsSetup?: boolean;
-  setupHref?: string;
-  pendingApproval?: boolean;
-  terminated?: boolean;
-}) {
-  const queryClient = useQueryClient();
-  const { pushToast } = useToastActions();
-  const [newKeyName, setNewKeyName] = useState("");
-  const [newToken, setNewToken] = useState<string | null>(null);
-  const [tokenVisible, setTokenVisible] = useState(false);
-  const [copied, setCopied] = useState(false);
-
-  const keyCreationBlockedReason = needsSetup
-    ? "Finish agent setup before creating keys. Configure the agent's harness settings and finish setup first."
-    : pendingApproval
-      ? "This agent is awaiting approval. Approve the agent before creating API keys."
-      : terminated
-        ? "API keys cannot be created for a terminated agent."
-        : null;
-  const keyCreationBlocked = keyCreationBlockedReason !== null;
-
-  const { data: keys, isLoading } = useQuery({
-    queryKey: queryKeys.agents.keys(agentId),
-    queryFn: () => agentsApi.listKeys(agentId, companyId),
-  });
-
-  const createKey = useMutation({
-    mutationFn: () => agentsApi.createKey(agentId, newKeyName.trim() || "Default", companyId),
-    onSuccess: (data) => {
-      setNewToken(data.token);
-      setTokenVisible(true);
-      setNewKeyName("");
-      queryClient.invalidateQueries({ queryKey: queryKeys.agents.keys(agentId) });
-    },
-    onError: (err) => {
-      const message = err instanceof Error ? err.message : "Failed to create API key.";
-      pushToast({ title: "Could not create API key", body: message, tone: "error" });
-    },
-  });
-
-  const revokeKey = useMutation({
-    mutationFn: (keyId: string) => agentsApi.revokeKey(agentId, keyId, companyId),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.agents.keys(agentId) });
-    },
-    onError: (err) => {
-      const message = err instanceof Error ? err.message : "Failed to revoke API key.";
-      pushToast({ title: "Could not revoke API key", body: message, tone: "error" });
-    },
-  });
-
-  function copyToken() {
-    if (!newToken) return;
-    void copyTextToClipboard(newToken)
-      .then(() => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
-      })
-      .catch(() => {
-        pushToast({ title: "Copy failed", body: "Clipboard access is unavailable.", tone: "error" });
-      });
-  }
-
-  const activeKeys = (keys ?? []).filter((k: AgentKey) => !k.revokedAt);
-  const revokedKeys = (keys ?? []).filter((k: AgentKey) => k.revokedAt);
-
-  return (
-    <div className="space-y-6">
-      {/* New token banner */}
-      {newToken && (
-        <div className={`border ${uiStyle("border-yellow-300 dark:border-yellow-600/40 bg-yellow-50 dark:bg-yellow-500/5", "border-warning/30 bg-warning-surface")} rounded-lg p-4 space-y-2`}>
-          <p className={uiStyle("text-sm font-medium text-yellow-700 dark:text-yellow-400", "text-sm font-medium text-warning")}>
-            API key created — copy it now, it will not be shown again.
-          </p>
-          <div className="flex items-center gap-2">
-            <code className={cn(uiStyle("flex-1 bg-neutral-100 dark:bg-neutral-950 rounded px-3 py-1.5 text-xs font-mono text-green-700 dark:text-green-300 truncate", "flex-1 bg-muted rounded px-3 py-1.5 text-xs font-mono text-success truncate"), ANALYTICS_NO_CAPTURE_CLASS)}>
-              {tokenVisible ? newToken : newToken.replace(/./g, "•")}
-            </code>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              onClick={() => setTokenVisible((v) => !v)}
-              title={tokenVisible ? "Hide" : "Show"}
-            >
-              {tokenVisible ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              onClick={copyToken}
-              title="Copy"
-            >
-              <Copy className="h-3.5 w-3.5" />
-            </Button>
-            {copied && <span className={uiStyle("text-xs text-green-400", "text-xs text-success")}>Copied!</span>}
-          </div>
-          <Button
-            variant="ghost"
-            size="sm"
-            className="text-muted-foreground text-xs"
-            onClick={() => setNewToken(null)}
-          >
-            Dismiss
-          </Button>
-        </div>
-      )}
-
-      {/* Create new key */}
-      <div className="border border-border rounded-lg p-4 space-y-3">
-        <h3 className="text-xs font-medium text-muted-foreground flex items-center gap-2">
-          <Key className="h-3.5 w-3.5" />
-          Create API Key
-        </h3>
-        <p className="text-xs text-muted-foreground">
-          API keys allow this agent to authenticate calls to the Paperclip server.
-        </p>
-        {keyCreationBlockedReason && (
-          <div className={`flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs ${uiStyle("border-amber-300/60 bg-amber-50 text-amber-900 dark:border-amber-400/40 dark:bg-amber-950/30 dark:text-amber-200", "border-warning/30 bg-warning-surface text-warning")}`}>
-            <span>{keyCreationBlockedReason}</span>
-            {needsSetup && setupHref && (
-              <Button variant="outline" size="sm" asChild>
-                <Link to={setupHref}>Configure harness</Link>
-              </Button>
-            )}
-          </div>
-        )}
-        <div className="flex items-center gap-2">
-          <Input
-            placeholder="Key name (e.g. production)"
-            value={newKeyName}
-            onChange={(e) => setNewKeyName(e.target.value)}
-            className="h-8 text-sm"
-            disabled={keyCreationBlocked || createKey.isPending}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !keyCreationBlocked && !createKey.isPending) {
-                createKey.mutate();
-              }
-            }}
-          />
-          <Button
-            size="sm"
-            onClick={() => {
-              if (!keyCreationBlocked && !createKey.isPending) {
-                createKey.mutate();
-              }
-            }}
-            disabled={keyCreationBlocked || createKey.isPending}
-          >
-            <Plus className="h-3.5 w-3.5 mr-1" />
-            Create
-          </Button>
-        </div>
-        {createKey.error && (
-          <div
-            role="alert"
-            className={`rounded-md border px-3 py-2 text-xs ${uiStyle("border-destructive/40 bg-destructive/5 text-destructive", "border-destructive/30 bg-danger-surface text-destructive")}`}
-          >
-            {createKey.error instanceof Error ? createKey.error.message : "Failed to create API key."}
-          </div>
-        )}
-      </div>
-
-      {/* Active keys */}
-      {isLoading && <p className="text-sm text-muted-foreground">Loading keys...</p>}
-
-      {!isLoading && activeKeys.length === 0 && !newToken && (
-        <p className="text-sm text-muted-foreground">No active API keys.</p>
-      )}
-
-      {activeKeys.length > 0 && (
-        <div>
-          <h3 className="text-xs font-medium text-muted-foreground mb-2">
-            Active Keys
-          </h3>
-          {revokeKey.error && (
-            <div
-              role="alert"
-              className={`mb-2 rounded-md border px-3 py-2 text-xs ${uiStyle("border-destructive/40 bg-destructive/5 text-destructive", "border-destructive/30 bg-danger-surface text-destructive")}`}
-            >
-              {revokeKey.error instanceof Error ? revokeKey.error.message : "Failed to revoke API key."}
-            </div>
-          )}
-          <div className="border border-border rounded-lg divide-y divide-border">
-            {activeKeys.map((key: AgentKey) => (
-              <div key={key.id} className="flex items-center justify-between px-4 py-2.5">
-                <div>
-                  <span className="text-sm font-medium">{key.name}</span>
-                  <span className="text-xs text-muted-foreground ml-3">
-                    Created {formatDate(key.createdAt)}
-                  </span>
-                </div>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="text-destructive hover:text-destructive text-xs"
-                  onClick={() => revokeKey.mutate(key.id)}
-                  disabled={revokeKey.isPending}
-                >
-                  Revoke
-                </Button>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Revoked keys */}
-      {revokedKeys.length > 0 && (
-        <div>
-          <h3 className="text-xs font-medium text-muted-foreground mb-2">
-            Revoked Keys
-          </h3>
-          <div className="border border-border rounded-lg divide-y divide-border opacity-50">
-            {revokedKeys.map((key: AgentKey) => (
-              <div key={key.id} className="flex items-center justify-between px-4 py-2.5">
-                <div>
-                  <span className="text-sm line-through">{key.name}</span>
-                  <span className="text-xs text-muted-foreground ml-3">
-                    Revoked {key.revokedAt ? formatDate(key.revokedAt) : ""}
-                  </span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
     </div>
   );
 }

@@ -4,14 +4,14 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "@/lib/router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError } from "../api/api-error";
-import { agentsApi, type AgentKey } from "../api/agents";
+import { ApiError } from "../../api/api-error";
+import { agentsApi, type AgentKey } from "../../api/agents";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
 const pushToastMock = vi.fn();
 
-vi.mock("../context/ToastContext", () => ({
+vi.mock("../../context/ToastContext", () => ({
   useToastActions: () => ({
     pushToast: pushToastMock,
     dismissToast: vi.fn(),
@@ -23,7 +23,7 @@ vi.mock("../context/ToastContext", () => ({
   }),
 }));
 
-vi.mock("../context/CompanyContext", () => ({
+vi.mock("../../context/CompanyContext", () => ({
   useCompany: () => ({
     selectedCompanyId: "company-1",
     selectedCompany: null,
@@ -31,7 +31,7 @@ vi.mock("../context/CompanyContext", () => ({
   }),
 }));
 
-import { KeysTab } from "./AgentDetail";
+import { KeysTab, type KeysTabProps } from "./KeysTab";
 
 async function waitForCondition(assertion: () => void, timeoutMs = 2000) {
   const deadline = Date.now() + timeoutMs;
@@ -67,7 +67,7 @@ describe("KeysTab", () => {
     document.body.innerHTML = "";
   });
 
-  function mountKeysTab(props: React.ComponentProps<typeof KeysTab>) {
+  function mountKeysTab(initialProps: KeysTabProps) {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     });
@@ -75,7 +75,7 @@ describe("KeysTab", () => {
     document.body.appendChild(container);
     const root = createRoot(container);
 
-    const render = async () => {
+    const render = async (props: KeysTabProps = initialProps) => {
       await act(async () => {
         root.render(
           <QueryClientProvider client={queryClient}>
@@ -127,11 +127,42 @@ describe("KeysTab", () => {
 
       expect(pushToastMock).toHaveBeenCalledWith(
         expect.objectContaining({
-          title: "Could not create API key",
+          title: "Couldn't create an API key",
           body: "Finish agent setup before creating keys",
           tone: "error",
         }),
       );
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("uses shared describeError copy for transient network errors instead of raw browser strings", async () => {
+    createKeySpy.mockRejectedValue(new TypeError("Failed to fetch"));
+
+    const { container, render, cleanup } = mountKeysTab({
+      agentId: "agent-1",
+      companyId: "company-1",
+    });
+
+    try {
+      await render();
+
+      const createButton = Array.from(container.querySelectorAll("button")).find(
+        (button) => button.textContent?.trim() === "Create",
+      );
+      expect(createButton).toBeTruthy();
+
+      await act(async () => {
+        createButton!.click();
+      });
+
+      await waitForCondition(() => {
+        const alert = container.querySelector('[role="alert"]');
+        expect(alert).not.toBeNull();
+        expect(alert!.textContent).not.toContain("Failed to fetch");
+        expect(alert!.textContent).toContain("temporarily unavailable");
+      });
     } finally {
       cleanup();
     }
@@ -179,7 +210,7 @@ describe("KeysTab", () => {
 
       expect(pushToastMock).toHaveBeenCalledWith(
         expect.objectContaining({
-          title: "Could not revoke API key",
+          title: "Couldn't revoke the API key",
           body: "Failed to revoke key",
           tone: "error",
         }),
@@ -189,11 +220,73 @@ describe("KeysTab", () => {
     }
   });
 
+  it("clears previous errors and one-time token banner when switching to another agent", async () => {
+    createKeySpy
+      .mockResolvedValueOnce({
+        id: "key-created",
+        name: "Default",
+        token: "pcp_secret_agent_1_token",
+        createdAt: new Date("2026-12-18T12:00:00.000Z"),
+      })
+      .mockRejectedValueOnce(
+        new ApiError("Finish agent setup before creating keys", 409, {
+          error: "Finish agent setup before creating keys",
+        }),
+      );
+
+    const { container, render, cleanup } = mountKeysTab({
+      agentId: "agent-1",
+      companyId: "company-1",
+    });
+
+    try {
+      await render();
+
+      const getCreateButton = () =>
+        Array.from(container.querySelectorAll("button")).find(
+          (button) => button.textContent?.trim() === "Create",
+        );
+
+      // 1. Create a key on agent-1 so the one-time token banner is visible
+      await act(async () => {
+        getCreateButton()!.click();
+      });
+
+      await waitForCondition(() => {
+        expect(container.textContent).toContain("pcp_secret_agent_1_token");
+      });
+
+      // 2. Trigger a failure on agent-1 so an inline error alert is also visible
+      await act(async () => {
+        getCreateButton()!.click();
+      });
+
+      await waitForCondition(() => {
+        const alert = container.querySelector('[role="alert"]');
+        expect(alert).not.toBeNull();
+        expect(alert!.textContent).toContain("Finish agent setup before creating keys");
+      });
+
+      // 3. Switch to agent-2 (same mounted KeysTab instance)
+      await render({
+        agentId: "agent-2",
+        companyId: "company-1",
+      });
+
+      await waitForCondition(() => {
+        expect(container.querySelector('[role="alert"]')).toBeNull();
+        expect(container.textContent).not.toContain("pcp_secret_agent_1_token");
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
   it("shows setup-hold guidance and disables key creation when agent setup is unfinished", async () => {
     const { container, render, cleanup } = mountKeysTab({
       agentId: "agent-1",
       companyId: "company-1",
-      needsSetup: true,
+      keyCreationBlockReason: "setup",
       setupHref: "/agents/agent-1/runtime",
     });
 
@@ -225,7 +318,7 @@ describe("KeysTab", () => {
     const pendingMount = mountKeysTab({
       agentId: "agent-1",
       companyId: "company-1",
-      pendingApproval: true,
+      keyCreationBlockReason: "pending_approval",
     });
 
     try {
@@ -242,7 +335,7 @@ describe("KeysTab", () => {
     const terminatedMount = mountKeysTab({
       agentId: "agent-1",
       companyId: "company-1",
-      terminated: true,
+      keyCreationBlockReason: "terminated",
     });
 
     try {
