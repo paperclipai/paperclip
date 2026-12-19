@@ -724,6 +724,12 @@ export function activityService(db: Db) {
     const usePrecomputedProjections = Boolean(
       precomputedExecutionProjections && (!precomputedExecutionProjectionsLiveOnly || hasLiveRuns),
     );
+    // When skipping a caller-provided live-only promise for settled runs, attach
+    // a rejection handler immediately so a concurrent presence failure cannot
+    // surface as an unhandled rejection.
+    if (precomputedExecutionProjections && !usePrecomputedProjections) {
+      void precomputedExecutionProjections.catch(() => {});
+    }
     const executionProjectionsPromise = usePrecomputedProjections
       ? precomputedExecutionProjections!.then(async (precomputed) => {
           const missingRunIds = runIds.filter((id) => !precomputed.has(id));
@@ -1071,6 +1077,9 @@ export function activityService(db: Db) {
         conversationIssueIds?: ReadonlySet<string>;
       } = {},
     ) => {
+      if (options.precomputedExecutionProjections && options.precomputedExecutionProjectionsLiveOnly) {
+        void options.precomputedExecutionProjections.catch(() => {});
+      }
       if (selectedRunIds && !selectedRunIds.length) return [];
       if (!UUID_PATTERN.test(issueId)) return [];
       if (!options.skipLivenessBackfill) scheduleRunLivenessBackfill(companyId, issueId);
@@ -1125,6 +1134,9 @@ export function activityService(db: Db) {
         conversationIssueIds?: ReadonlySet<string>;
       } = {},
     ) => {
+      if (options.precomputedExecutionProjections && options.precomputedExecutionProjectionsLiveOnly) {
+        void options.precomputedExecutionProjections.catch(() => {});
+      }
       const uniqueIssueIds = [...new Set(issueIds.filter(Boolean))];
       const validIssueIds = uniqueIssueIds.filter((id) => UUID_PATTERN.test(id));
       if (!options.skipLivenessBackfill) {

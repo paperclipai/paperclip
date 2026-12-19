@@ -259,4 +259,58 @@ describe("runsForIssue selectedRunIds eager overlap and rejection safety", () =>
       process.off("unhandledRejection", onUnhandled);
     }
   });
+
+  it("attaches a rejection handler to skipped live-only precomputedExecutionProjections for settled runs", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const primaryRow = deferred<unknown[]>();
+      const leaseOk = deferred<unknown[]>();
+      const precomputedFail = deferred<Map<string, never>>();
+      const spy = vi.spyOn(executionProjectionModule, "executionProjectionsForRuns").mockResolvedValueOnce(new Map());
+      const { db } = makeOverlapMockDb(primaryRow, leaseOk);
+
+      const pending = activityService(db).runsForIssue(
+        COMPANY_ID,
+        ISSUE_ID_A,
+        null,
+        2,
+        undefined,
+        {
+          skipLivenessBackfill: true,
+          precomputedExecutionProjections: precomputedFail.promise,
+          precomputedExecutionProjectionsLiveOnly: true,
+        },
+      );
+
+      primaryRow.resolve([{
+        runId: RUN_ID_1,
+        status: "succeeded",
+        runtimeMode: "legacy",
+        agentId: "00000000-0000-4000-8000-000000000099",
+        retryOfRunId: null,
+        wakeupRequestId: null,
+        invocationSource: "on_demand",
+        _resultBundle: null,
+        _ctxBundle: null,
+        _driverKind: null,
+        _executionControlDeadlineAt: null,
+        _lastOutputAt: null,
+        _nativeIssueId: null,
+        _processPid: null,
+      }]);
+      leaseOk.resolve([]);
+
+      const result = await pending;
+      expect(result).toHaveLength(1);
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      precomputedFail.reject(new Error("presence failed after settled run read"));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });

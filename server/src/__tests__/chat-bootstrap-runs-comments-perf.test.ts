@@ -84,13 +84,15 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
   });
 
   async function explainJson(query: string, parameters: unknown[], mode: "auto" | "force_generic_plan") {
-    await db.$client.unsafe(`SET plan_cache_mode = ${mode}`);
-    const rows = await db.$client.unsafe(
-      `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`,
-      parameters as never[],
-    );
-    const planArray = Object.values(rows[0] as Record<string, unknown>)[0] as Array<{ Plan: ExplainPlanNode }>;
-    return planArray[0]!.Plan;
+    return await db.$client.begin(async (tx) => {
+      await tx.unsafe(`SET LOCAL plan_cache_mode = ${mode}`);
+      const rows = await tx.unsafe(
+        `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`,
+        parameters as never[],
+      );
+      const planArray = Object.values(rows[0] as Record<string, unknown>)[0] as Array<{ Plan: ExplainPlanNode }>;
+      return planArray[0]!.Plan;
+    });
   }
 
   it("avoids repeated TOAST detoasts, temp spills, and redundant heartbeat_runs re-reads in cb_runs", async () => {
