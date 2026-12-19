@@ -17,10 +17,13 @@ import { beforeAll } from "vitest";
  * result for every test in the block.
  *
  * Read `.value` only inside a test body. It throws before `beforeAll` runs.
+ * Defaults `beforeAll` timeout to 60s so cold Vite transforms of large route
+ * graphs (for example `routes/issues.ts`) do not flake under serial CI load.
  */
 export function hoistModuleGraph<T>(
   registerMocks: () => void,
   loadGraph: () => Promise<T>,
+  timeoutMs = 120_000,
 ): { readonly value: T } {
   let graph: T | undefined;
 
@@ -31,7 +34,7 @@ export function hoistModuleGraph<T>(
   beforeAll(async () => {
     registerMocks();
     graph = await loadGraph();
-  }, 120_000);
+  }, timeoutMs);
 
   return {
     get value(): T {

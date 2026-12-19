@@ -23,17 +23,75 @@ use crate::provider_events::normalized_codex_terminal_event_type;
 use crate::qualified_launch::verify_launch_artifact;
 use crate::question_response::validate_question_response;
 
+pub(crate) const MAX_CODEX_LAUNCH_ARG_BYTES: usize = 65_536;
+
+pub(crate) fn validate_codex_launch_arg_bytes(args: &[String]) -> Result<(), LocalRunnerError> {
+    if args.iter().any(|argument| {
+        argument.len() > MAX_CODEX_LAUNCH_ARG_BYTES
+            || argument.chars().any(|character| character == '\0')
+    }) {
+        return Err(LocalRunnerError::invalid(
+            "Codex arguments exceed the bounded launch contract",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn merge_codex_filesystem_grants(
+    args: &mut [String],
+    profile: &str,
+    grants: &[(&str, &str)],
+) -> bool {
+    let prefix = format!("permissions.{profile}.filesystem=");
+    let Some(index) = args.iter().rposition(|arg| arg.starts_with(&prefix)) else {
+        return false;
+    };
+    let value = &args[index][prefix.len()..];
+    let Ok(mut config) = format!("filesystem={value}").parse::<toml_edit::DocumentMut>() else {
+        return false;
+    };
+    let Some(filesystem) = config["filesystem"].as_inline_table_mut() else {
+        return false;
+    };
+    for &(path, mode) in grants {
+        let mut toml_value: toml_edit::Value = mode.into();
+        toml_value.decor_mut().set_prefix("");
+        toml_value.decor_mut().set_suffix("");
+        filesystem.insert(path, toml_value);
+    }
+    // Keep the serialized inline table compact (`"k"="v"`) so merging post-prepare
+    // grants never inflates a large skill-list arg with unnecessary whitespace.
+    // Note: in `toml_edit`, `clear()` resets decor to `None` (default spaces),
+    // whereas setting explicit empty strings suppresses spaces around `=` and `,`.
+    filesystem.decor_mut().set_prefix("");
+    filesystem.decor_mut().set_suffix("");
+    filesystem.set_preamble("");
+    for (mut key, value) in filesystem.iter_mut() {
+        key.leaf_decor_mut().set_prefix("");
+        key.leaf_decor_mut().set_suffix("");
+        key.dotted_decor_mut().set_prefix("");
+        key.dotted_decor_mut().set_suffix("");
+        value.decor_mut().set_prefix("");
+        value.decor_mut().set_suffix("");
+    }
+    args[index] = format!("{prefix}{filesystem}");
+    true
+}
+
 #[cfg(unix)]
-pub(crate) fn runtime_notification_codex_args(
-    args: &[String],
+pub(crate) fn merge_runtime_notification_codex_args(
+    args: &mut Vec<String>,
     profile: &str,
     paths: &[PathBuf; 4],
-) -> Vec<String> {
-    let prefix = "shell_environment_policy.include_only=";
-    let mut extra = Vec::new();
-    if let Some(keys) = args.iter().rev().find_map(|arg| arg.strip_prefix(prefix)) {
-        let Ok(mut keys) = serde_json::from_str::<Vec<String>>(keys) else {
-            return vec![];
+) {
+    let include_only_prefix = "shell_environment_policy.include_only=";
+    if let Some(index) = args
+        .iter()
+        .rposition(|arg| arg.starts_with(include_only_prefix))
+    {
+        let raw = &args[index][include_only_prefix.len()..];
+        let Ok(mut keys) = serde_json::from_str::<Vec<String>>(raw) else {
+            return;
         };
         for key in [
             crate::runtime_notifications::CONTEXT_ENV,
@@ -43,35 +101,43 @@ pub(crate) fn runtime_notification_codex_args(
                 keys.push(key.into());
             }
         }
-        extra.extend([
-            "-c".into(),
-            format!("{prefix}{}", serde_json::to_string(&keys).unwrap()),
-            "-c".into(),
-            "shell_environment_policy.inherit=\"all\"".into(),
-        ]);
-    }
-    for profile in BTreeSet::from([profile, "paperclip-runner-workspace-read-only"]) {
-        let prefix = format!("permissions.{profile}.filesystem=");
-        let Some(value) = args.iter().rev().find_map(|arg| arg.strip_prefix(&prefix)) else {
-            continue;
-        };
-        let Ok(mut config) = format!("filesystem={value}").parse::<toml_edit::DocumentMut>() else {
-            continue;
-        };
-        let Some(filesystem) = config["filesystem"].as_inline_table_mut() else {
-            continue;
-        };
-        let Some(channel_directory) = paths[3].parent().filter(|path| path.parent().is_some())
-        else {
-            continue;
-        };
-        filesystem.insert(channel_directory.to_string_lossy().as_ref(), "write".into());
-        for path in &paths[..3] {
-            filesystem.insert(path.to_string_lossy().as_ref(), "read".into());
+        args[index] = format!(
+            "{include_only_prefix}{}",
+            serde_json::to_string(&keys).unwrap()
+        );
+        let inherit_prefix = "shell_environment_policy.inherit=";
+        if let Some(inherit_index) = args.iter().rposition(|arg| arg.starts_with(inherit_prefix)) {
+            args[inherit_index] = "shell_environment_policy.inherit=\"all\"".into();
+        } else {
+            let position = args
+                .iter()
+                .position(|arg| arg == "app-server")
+                .unwrap_or(args.len());
+            args.splice(
+                position..position,
+                [
+                    "-c".into(),
+                    "shell_environment_policy.inherit=\"all\"".into(),
+                ],
+            );
         }
-        extra.extend(["-c".into(), format!("{prefix}{filesystem}")]);
     }
-    extra
+    let Some(channel_directory) = paths[3].parent().filter(|path| path.parent().is_some()) else {
+        return;
+    };
+    let channel = channel_directory.to_string_lossy();
+    let path0 = paths[0].to_string_lossy();
+    let path1 = paths[1].to_string_lossy();
+    let path2 = paths[2].to_string_lossy();
+    let grants = [
+        (channel.as_ref(), "write"),
+        (path0.as_ref(), "read"),
+        (path1.as_ref(), "read"),
+        (path2.as_ref(), "read"),
+    ];
+    for profile in BTreeSet::from([profile, "paperclip-runner-workspace-read-only"]) {
+        merge_codex_filesystem_grants(args, profile, &grants);
+    }
 }
 
 pub const CODEX_APP_SERVER_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -160,6 +226,24 @@ fn remember_spawned_descendants(
     params: &Value,
 ) -> Result<(), &'static str> {
     let item = &params["item"];
+    if matches!(method, "item/started" | "item/updated" | "item/completed")
+        && item["type"] == "subAgentActivity"
+    {
+        if params["threadId"] != root {
+            return Err("invalid_spawn_lineage");
+        }
+        let agent_thread_id = item["agentThreadId"]
+            .as_str()
+            .ok_or("invalid_spawn_lineage")?;
+        if agent_thread_id.is_empty() || agent_thread_id.len() > 240 || agent_thread_id == root {
+            return Err("invalid_spawn_lineage");
+        }
+        if item.get("displayOnly").and_then(Value::as_bool) == Some(true) {
+            return Ok(());
+        }
+        remember_descendant_thread(ids, agent_thread_id)?;
+        return Ok(());
+    }
     if method != "item/completed"
         || item["type"] != "collabAgentToolCall"
         || item["tool"] != "spawnAgent"
@@ -640,17 +724,12 @@ impl CodexProviderConfig {
                 "Codex cwd must be an existing absolute directory",
             ));
         }
-        const MAX_CODEX_LAUNCH_ARG_BYTES: usize = 65_536;
-        if self.args.len() > 64
-            || self.args.iter().any(|argument| {
-                argument.len() > MAX_CODEX_LAUNCH_ARG_BYTES
-                    || argument.chars().any(|character| character == '\0')
-            })
-        {
+        if self.args.len() > 64 {
             return Err(LocalRunnerError::invalid(
                 "Codex arguments exceed the bounded launch contract",
             ));
         }
+        validate_codex_launch_arg_bytes(&self.args)?;
         if self
             .model
             .as_ref()
@@ -880,6 +959,7 @@ pub struct CodexProvider {
     settled_provider_turn_ids: SettledProviderTurnIds,
     descendant_thread_ids: BTreeSet<String>,
     notification_identity_diagnostics: usize,
+    unauthorized_tool_diagnostics: usize,
     rejected_accepted_turn: Option<RejectedAcceptedTurn>,
     quarantined: bool,
     trace: Option<ProviderTraceSink>,
@@ -1198,14 +1278,15 @@ impl CodexProvider {
         #[cfg(unix)]
         if config.provider == "codex" {
             if let Some(paths) = crate::runtime_notifications::access_paths() {
-                let extra =
-                    runtime_notification_codex_args(&launch_args, &permission_profile, &paths);
-                let position = launch_args
-                    .iter()
-                    .position(|arg| arg == "app-server")
-                    .unwrap_or(launch_args.len());
-                launch_args.splice(position..position, extra);
+                merge_runtime_notification_codex_args(
+                    &mut launch_args,
+                    &permission_profile,
+                    &paths,
+                );
             }
+        }
+        if config.provider == "codex" {
+            validate_codex_launch_arg_bytes(&launch_args)?;
         }
         let spawn = (|| {
             if config.provider == "cursor_cloud" {
@@ -1326,6 +1407,7 @@ impl CodexProvider {
             settled_provider_turn_ids: SettledProviderTurnIds::default(),
             descendant_thread_ids: BTreeSet::new(),
             notification_identity_diagnostics: 0,
+            unauthorized_tool_diagnostics: 0,
             rejected_accepted_turn: None,
             quarantined: false,
             trace: ProviderTraceSink::from_environment(),
@@ -1599,6 +1681,7 @@ impl CodexProvider {
         self.active_turn_result_authoritative = false;
         self.completion_reconciliation_pending = false;
         self.expected_shutdown = false;
+        self.unauthorized_tool_diagnostics = 0;
         self.completion_contract = completion_contract;
         Ok(true)
     }
@@ -2310,6 +2393,7 @@ impl CodexProvider {
         self.active_turn_result_authoritative = false;
         self.completion_reconciliation_pending = false;
         self.completed_tool_call_ids.clear();
+        self.unauthorized_tool_diagnostics = 0;
         // Retain the prior settled identity while the next turn runs. Besides
         // recognizing delayed prior-turn requests, this fails closed if a
         // provider ambiguously reuses the same turn id for fresh work.
@@ -2766,6 +2850,41 @@ impl CodexProvider {
         }))
     }
 
+    fn reject_unauthorized_tool_request(
+        &mut self,
+        rpc_id: Value,
+        operation_id: &str,
+    ) -> Result<Option<CodexProviderEvent>, LocalRunnerError> {
+        // A model may request a stale or unadvertised dynamic tool name (for
+        // example, a tool name remembered from earlier in a resumed thread's
+        // conversation history or omitted from the current run's authorized
+        // tool set). Reject the RPC with a structured tool error without
+        // executing anything or crashing runnerd so the model can recover.
+        let bounded_tool = bounded_method(operation_id);
+        let display_tool = if bounded_tool.is_empty() {
+            "unknown"
+        } else {
+            bounded_tool.as_str()
+        };
+        let message = format!("Paperclip did not authorize tool {display_tool} for this run");
+        self.send_courtesy_response(&json!({
+            "id": rpc_id,
+            "result": codex_tool_failure(&message),
+        }))?;
+        if self.unauthorized_tool_diagnostics >= 32 {
+            return Ok(None);
+        }
+        self.unauthorized_tool_diagnostics += 1;
+        Ok(Some(CodexProviderEvent::Notification {
+            method: "warning".to_owned(),
+            params: json!({
+                "message": format!("rejected unauthorized tool {display_tool}"),
+                "providerMethod": "item/tool/call",
+                "operationId": display_tool,
+            }),
+        }))
+    }
+
     fn reject_post_terminal_request(
         &mut self,
         rpc_id: Value,
@@ -2861,7 +2980,10 @@ impl CodexProvider {
         }
         message.get("id").is_none()
             && normalized_codex_terminal_event_type(method, params).is_none()
-            && params.pointer("/item/type").and_then(Value::as_str) != Some("collabAgentToolCall")
+            && !matches!(
+                params.pointer("/item/type").and_then(Value::as_str),
+                Some("collabAgentToolCall" | "subAgentActivity")
+            )
             && matches!(
                 classify_notification_thread(
                     method,
@@ -3171,14 +3293,7 @@ impl CodexProvider {
                     "Codex tool name",
                 )?;
                 if !self.authorized_tool_ids.contains(&operation_id) {
-                    self.send_courtesy_response(&json!({
-                        "id": rpc_id,
-                        "result": codex_tool_failure("Paperclip did not authorize this tool for the run"),
-                    }))?;
-                    return Err(LocalRunnerError::invalid(format!(
-                        "Codex requested unauthorized tool {}",
-                        bounded_method(&operation_id)
-                    )));
+                    return self.reject_unauthorized_tool_request(rpc_id, &operation_id);
                 }
                 let input = params.get("arguments").cloned().unwrap_or(Value::Null);
                 let input_bytes = serde_json::to_vec(&input)
@@ -3473,29 +3588,18 @@ impl CodexProvider {
             if identity == NotificationThread::Descendant {
                 let id =
                     notification_thread_id(&params).expect("classified descendant has an identity");
-                let newly_known = match remember_descendant_thread(
-                    &mut self.descendant_thread_ids,
-                    id,
-                ) {
-                    Ok(newly_known) => newly_known,
-                    Err(code) => {
-                        return Ok(Some(CodexProviderEvent::ResourceLimit {
-                            diagnostic: json!({
-                                "code": code, "recoverable": false, "classification": "resource_capacity",
-                                "message": "Codex reached the child-thread inventory limit. Reconcile child work before continuing in a fresh provider session.",
-                                "method": bounded_method(method), "limit": MAX_DESCENDANT_THREAD_IDS,
-                                "expectedThreadId": self.thread_id, "receivedThreadId": id,
-                            }),
-                        }))
-                    }
-                };
-                // Retain each discovered child's effect inventory independently of
-                // the informational diagnostic budget, then bound repeated progress.
-                if !newly_known && self.notification_identity_diagnostics >= 32 {
-                    return Ok(None);
+                if let Err(code) = remember_descendant_thread(&mut self.descendant_thread_ids, id) {
+                    return Ok(Some(CodexProviderEvent::ResourceLimit {
+                        diagnostic: json!({
+                            "code": code, "recoverable": false, "classification": "resource_capacity",
+                            "message": "Codex reached the child-thread inventory limit. Reconcile child work before continuing in a fresh provider session.",
+                            "method": bounded_method(method), "limit": MAX_DESCENDANT_THREAD_IDS,
+                            "expectedThreadId": self.thread_id, "receivedThreadId": id,
+                        }),
+                    }));
                 }
-                self.notification_identity_diagnostics += 1;
-                // Descendant terminals are progress only. They never settle root authority.
+                // Descendant notifications carry child tools, progress, and results only.
+                // They never settle root authority and must not consume the identity diagnostic budget.
                 return Ok(Some(CodexProviderEvent::DescendantNotification {
                     method: method.to_owned(),
                     params,
@@ -3760,9 +3864,9 @@ impl CodexProvider {
     pub(crate) fn fence_local_receipt_limit(
         &mut self,
     ) -> Result<FencedProviderOutput, LocalRunnerError> {
-        if self.config.provider != "codex" {
+        if !matches!(self.config.provider.as_str(), "codex" | "opencode") {
             return Err(LocalRunnerError::invalid(
-                "local receipt-limit fence requires Codex",
+                "local receipt-limit fence requires a local provider",
             ));
         }
         self.expected_shutdown = true;
@@ -5420,7 +5524,7 @@ done
     #[cfg(unix)]
     fn runtime_notification_grants_file_access_without_an_environment_allowlist() {
         let profile = "paperclip-runner-workspace-read-only";
-        let args = vec![
+        let mut args = vec![
             "shell_environment_policy.inherit=\"all\"".to_string(),
             "shell_environment_policy.exclude=[\"OPENAI_API_KEY\"]".to_string(),
             format!("permissions.{profile}.filesystem={{\":root\"=\"none\"}}"),
@@ -5431,16 +5535,17 @@ done
             PathBuf::from("/tmp/prn-channel/activity.lock"),
             PathBuf::from("/tmp/prn-channel/activity.fifo"),
         ];
-        let extra = runtime_notification_codex_args(&args, profile, &paths);
-        assert!(!extra
+        merge_runtime_notification_codex_args(&mut args, profile, &paths);
+        assert!(!args
             .iter()
             .any(|arg| arg.starts_with("shell_environment_policy.include_only=")));
         let prefix = format!("permissions.{profile}.filesystem=");
-        let value = extra
+        let matching: Vec<&str> = args
             .iter()
-            .find_map(|arg| arg.strip_prefix(&prefix))
-            .unwrap();
-        let config = format!("filesystem={value}")
+            .filter_map(|arg| arg.strip_prefix(&prefix))
+            .collect();
+        assert_eq!(matching.len(), 1);
+        let config = format!("filesystem={}", matching[0])
             .parse::<toml_edit::DocumentMut>()
             .unwrap();
         let filesystem = config["filesystem"].as_inline_table().unwrap();
@@ -5456,6 +5561,103 @@ done
                 .and_then(toml_edit::Value::as_str),
             Some("read")
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn post_prepare_codex_filesystem_args_do_not_duplicate_or_overflow_launch_budget() {
+        let profile = "paperclip-runner-workspace-only";
+        let prefix = format!("permissions.{profile}.filesystem=");
+        let mut entries = vec![
+            "\":root\"=\"none\"".to_owned(),
+            "\":minimal\"=\"read\"".to_owned(),
+            "\":tmpdir\"=\"none\"".to_owned(),
+            "\"/state/private\"=\"none\"".to_owned(),
+        ];
+        let mut index = 0usize;
+        while format!("{prefix}{{{}}}", entries.join(",")).len() < 64_500 {
+            entries.push(format!(
+                "\"/var/lib/paperclip/runtime-assets/bundles/{index:064x}\"=\"read\""
+            ));
+            index += 1;
+        }
+        let initial_fs_arg = format!("{prefix}{{{}}}", entries.join(","));
+        let initial_len = initial_fs_arg.len();
+        assert!(
+            initial_len <= MAX_CODEX_LAUNCH_ARG_BYTES,
+            "initial filesystem arg should fit launch budget: {initial_len}"
+        );
+        let mut args = vec![
+            "-c".to_owned(),
+            initial_fs_arg,
+            "app-server".to_owned(),
+            "--stdio".to_owned(),
+        ];
+        let state_dir = Path::new("/tmp/paperclip-state");
+        crate::attachment_download::merge_codex_attachment_read_args(&mut args, state_dir);
+
+        let paths = [
+            PathBuf::from("/runtime/runnerd"),
+            PathBuf::from("/state/private/runtime-notifications.json"),
+            PathBuf::from("/tmp/prn-channel/activity.lock"),
+            PathBuf::from("/tmp/prn-channel/activity.fifo"),
+        ];
+        merge_runtime_notification_codex_args(&mut args, profile, &paths);
+
+        let fs_args: Vec<&String> = args.iter().filter(|arg| arg.starts_with(&prefix)).collect();
+        assert_eq!(
+            fs_args.len(),
+            1,
+            "post-prepare Codex args must merge filesystem grants in-place instead of duplicating them"
+        );
+        assert!(
+            fs_args[0].len() <= MAX_CODEX_LAUNCH_ARG_BYTES,
+            "merged filesystem arg must stay within {MAX_CODEX_LAUNCH_ARG_BYTES} bytes, got {}",
+            fs_args[0].len()
+        );
+        assert!(
+            !fs_args[0].contains(" = ") && !fs_args[0].contains(", "),
+            "merged filesystem arg should preserve compact TOML inline-table formatting"
+        );
+        assert!(
+            fs_args[0].len() - initial_len < 300,
+            "merging 5 paths should only grow the filesystem arg by the added paths, grew by {} bytes",
+            fs_args[0].len() - initial_len
+        );
+        validate_codex_launch_arg_bytes(&args).unwrap();
+
+        let config = format!("filesystem={}", fs_args[0].strip_prefix(&prefix).unwrap())
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        let filesystem = config["filesystem"].as_inline_table().unwrap();
+        for (path, mode) in [
+            (":root", "none"),
+            ("/state/private", "none"),
+            ("/tmp/paperclip-state/attachment-downloads", "read"),
+            ("/runtime/runnerd", "read"),
+            ("/state/private/runtime-notifications.json", "read"),
+            ("/tmp/prn-channel/activity.lock", "read"),
+            ("/tmp/prn-channel", "write"),
+        ] {
+            assert_eq!(
+                filesystem.get(path).and_then(toml_edit::Value::as_str),
+                Some(mode)
+            );
+        }
+
+        // When a merged filesystem arg genuinely exceeds MAX_CODEX_LAUNCH_ARG_BYTES,
+        // post-expansion validation rejects it cleanly.
+        let mut overflowing = vec![
+            "-c".to_owned(),
+            format!(
+                "{prefix}{{\":root\"=\"none\",\"/{}\"=\"read\"}}",
+                "a".repeat(MAX_CODEX_LAUNCH_ARG_BYTES - prefix.len() - 40)
+            ),
+            "app-server".to_owned(),
+        ];
+        assert!(validate_codex_launch_arg_bytes(&overflowing).is_ok());
+        merge_runtime_notification_codex_args(&mut overflowing, profile, &paths);
+        assert!(validate_codex_launch_arg_bytes(&overflowing).is_err());
     }
 
     #[test]
@@ -5479,11 +5681,10 @@ done
             PathBuf::from("/tmp/prn-channel/activity.lock"),
             PathBuf::from("/tmp/prn-channel/activity.fifo"),
         ];
-        let extra =
-            runtime_notification_codex_args(&args, "paperclip-runner-workspace-only", &paths);
+        merge_runtime_notification_codex_args(&mut args, "paperclip-runner-workspace-only", &paths);
         let keys: Vec<String> = serde_json::from_str(
-            extra[1]
-                .strip_prefix("shell_environment_policy.include_only=")
+            args.iter()
+                .find_map(|arg| arg.strip_prefix("shell_environment_policy.include_only="))
                 .unwrap(),
         )
         .unwrap();
@@ -5497,13 +5698,13 @@ done
                 crate::runtime_notifications::HELPER_ENV
             ]
         );
-        let serialized = extra.join("\n");
+        let serialized = args.join("\n");
         for profile in [
             "paperclip-runner-workspace-only",
             "paperclip-runner-workspace-read-only",
         ] {
             let prefix = format!("permissions.{profile}.filesystem=");
-            let value = extra
+            let value = args
                 .iter()
                 .find_map(|arg| arg.strip_prefix(&prefix))
                 .unwrap();
@@ -5755,6 +5956,172 @@ done
             assert_eq!(retained.trace_frame_id, Some(12));
             assert_eq!(provider.active_provider_turn_id(), Some("offline-turn"));
         }
+        provider.shutdown().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unauthorized_dynamic_tool_call_returns_tool_error_and_keeps_session_alive() {
+        let mut provider = completion_tail_provider();
+        provider.active_provider_turn_id = Some("turn-1".to_owned());
+        provider
+            .authorized_tool_ids
+            .insert("get_task_context".to_owned());
+        let sent_frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let observed = std::sync::Arc::clone(&sent_frames);
+        provider.sent_frame_observer = Some(Box::new(move |frame| {
+            observed.lock().unwrap().push(frame.clone());
+        }));
+
+        let unauthorized = json!({
+            "id": "tool-req-unauth-1",
+            "method": "item/tool/call",
+            "params": {
+                "threadId": "reader-tail-thread",
+                "turnId": "turn-1",
+                "callId": "call-unauth-1",
+                "tool": "app_mcp_example__stale_tool_0001",
+                "arguments": {}
+            }
+        });
+        let authorized = json!({
+            "id": "tool-req-auth-1",
+            "method": "item/tool/call",
+            "params": {
+                "threadId": "reader-tail-thread",
+                "turnId": "turn-1",
+                "callId": "call-auth-1",
+                "tool": "get_task_context",
+                "arguments": {}
+            }
+        });
+        for message in [&unauthorized, &authorized] {
+            provider.pending_message_bytes += json_size(message, "fixture").unwrap();
+            provider
+                .pending_messages
+                .push_back(BufferedProviderMessage {
+                    value: message.clone(),
+                    trace_frame_id: None,
+                });
+        }
+
+        let first = provider
+            .poll()
+            .expect("unauthorized dynamic tool call must not crash CodexProvider");
+        match first {
+            Some(CodexProviderEvent::Notification { method, params }) => {
+                assert_eq!(method, "warning");
+                assert_eq!(params["providerMethod"], "item/tool/call");
+                assert_eq!(params["operationId"], "app_mcp_example__stale_tool_0001");
+                assert!(params["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("unauthorized tool")));
+            }
+            other => panic!("expected warning notification, got {other:?}"),
+        }
+        assert!(provider.pending_tool_requests.is_empty());
+        assert_eq!(provider.active_provider_turn_id(), Some("turn-1"));
+
+        let frames = sent_frames.lock().unwrap().clone();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["id"], "tool-req-unauth-1");
+        assert_eq!(frames[0].pointer("/result/success"), Some(&json!(false)));
+        assert!(frames[0]
+            .pointer("/result/contentItems/0/text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.contains("did not authorize")));
+
+        // Subsequent authorized tool call in the same turn still dispatches normally.
+        let second = provider
+            .poll()
+            .expect("session stays alive for subsequent authorized tool call");
+        match second {
+            Some(CodexProviderEvent::ToolCall {
+                call_id,
+                operation_id,
+                ..
+            }) => {
+                assert_eq!(call_id, "call-auth-1");
+                assert_eq!(operation_id, "get_task_context");
+            }
+            other => panic!("expected authorized ToolCall, got {other:?}"),
+        }
+        provider.shutdown().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unauthorized_dynamic_tool_call_diagnostics_are_bounded_per_turn() {
+        let mut provider = completion_tail_provider();
+        provider.active_provider_turn_id = Some("turn-1".to_owned());
+        let sent_frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let observed = std::sync::Arc::clone(&sent_frames);
+        provider.sent_frame_observer = Some(Box::new(move |frame| {
+            observed.lock().unwrap().push(frame.clone());
+        }));
+
+        for index in 0..35 {
+            let message = json!({
+                "id": format!("tool-req-unauth-{index}"),
+                "method": "item/tool/call",
+                "params": {
+                    "threadId": "reader-tail-thread",
+                    "turnId": "turn-1",
+                    "callId": format!("call-unauth-{index}"),
+                    "tool": "app_mcp_example__stale_tool_0001",
+                    "arguments": {}
+                }
+            });
+            provider.pending_message_bytes += json_size(&message, "fixture").unwrap();
+            provider
+                .pending_messages
+                .push_back(BufferedProviderMessage {
+                    value: message,
+                    trace_frame_id: None,
+                });
+        }
+
+        let mut warning_count = 0;
+        for _ in 0..35 {
+            match provider
+                .poll()
+                .expect("repeated unauthorized tool calls must not crash provider")
+            {
+                Some(CodexProviderEvent::Notification { method, .. }) if method == "warning" => {
+                    warning_count += 1;
+                }
+                None => {}
+                other => panic!("unexpected event for unauthorized tool call: {other:?}"),
+            }
+        }
+        assert_eq!(warning_count, 32);
+        assert_eq!(sent_frames.lock().unwrap().len(), 35);
+        assert!(provider.pending_tool_requests.is_empty());
+
+        // Starting a replacement turn resets the per-turn diagnostic budget.
+        provider.accept_replacement_turn("turn-2".to_owned(), [7; 16]);
+        let next_turn_unauth = json!({
+            "id": "tool-req-unauth-next",
+            "method": "item/tool/call",
+            "params": {
+                "threadId": "reader-tail-thread",
+                "turnId": "turn-2",
+                "callId": "call-unauth-next",
+                "tool": "app_mcp_example__stale_tool_0001",
+                "arguments": {}
+            }
+        });
+        provider.pending_message_bytes += json_size(&next_turn_unauth, "fixture").unwrap();
+        provider
+            .pending_messages
+            .push_back(BufferedProviderMessage {
+                value: next_turn_unauth,
+                trace_frame_id: None,
+            });
+        assert!(matches!(
+            provider.poll().expect("new turn unauthorized call stays alive"),
+            Some(CodexProviderEvent::Notification { method, .. }) if method == "warning"
+        ));
         provider.shutdown().unwrap();
     }
 
@@ -7282,6 +7649,99 @@ mod notification_identity_tests {
             Err("provider_descendant_capacity_exhausted")
         );
         assert_eq!(full.len(), MAX_DESCENDANT_THREAD_IDS);
+    }
+
+    #[test]
+    fn sub_agent_activity_registers_descendant_thread_on_start_and_complete() {
+        let started = json!({
+            "threadId": "root",
+            "turnId": "turn-1",
+            "item": {
+                "type": "subAgentActivity",
+                "model": "gpt-5.6-sol",
+                "reasoningEffort": "high",
+                "id": "call_alpha",
+                "kind": "started",
+                "agentThreadId": "child-alpha",
+                "agentPath": "/root/read_alpha"
+            }
+        });
+        let mut ids = BTreeSet::new();
+        remember_spawned_descendants(&mut ids, "root", "item/started", &started).unwrap();
+        assert!(ids.contains("child-alpha"));
+        assert_eq!(
+            classify_notification_thread(
+                "turn/started",
+                "root",
+                &ids,
+                &json!({"threadId": "child-alpha", "turn": {"id": "child-turn"}})
+            )
+            .unwrap(),
+            NotificationThread::Descendant
+        );
+
+        let completed = json!({
+            "threadId": "root",
+            "turnId": "turn-1",
+            "item": {
+                "type": "subAgentActivity",
+                "model": null,
+                "reasoningEffort": null,
+                "id": "subagent-completed-1",
+                "kind": "completed",
+                "agentThreadId": "child-beta",
+                "agentPath": "/root/read_beta"
+            }
+        });
+        remember_spawned_descendants(&mut ids, "root", "item/completed", &completed).unwrap();
+        assert!(ids.contains("child-beta"));
+
+        // Display-only delegations (e.g., OpenCode proxy) stay out of descendant thread
+        // tracking so finished sessions remain eligible for host parking.
+        let display_only = json!({
+            "threadId": "root",
+            "turnId": "turn-1",
+            "item": {
+                "type": "subAgentActivity",
+                "id": "prt_task_1",
+                "kind": "running",
+                "agentThreadId": "prt_task_1",
+                "displayOnly": true
+            }
+        });
+        remember_spawned_descendants(&mut ids, "root", "item/updated", &display_only).unwrap();
+        assert!(!ids.contains("prt_task_1"));
+
+        // Foreign root or invalid agentThreadId fails closed
+        let mut bad_root = started.clone();
+        bad_root["threadId"] = json!("foreign");
+        assert!(remember_spawned_descendants(
+            &mut BTreeSet::new(),
+            "root",
+            "item/started",
+            &bad_root
+        )
+        .is_err());
+
+        for bad_id in [json!(""), json!("root"), json!(42), json!(null)] {
+            let mut bad = started.clone();
+            bad["item"]["agentThreadId"] = bad_id;
+            assert!(remember_spawned_descendants(
+                &mut BTreeSet::new(),
+                "root",
+                "item/started",
+                &bad
+            )
+            .is_err());
+        }
+
+        let mut full: BTreeSet<String> = (0..MAX_DESCENDANT_THREAD_IDS)
+            .map(|n| format!("child-{n}"))
+            .collect();
+        assert_eq!(
+            remember_spawned_descendants(&mut full, "root", "item/started", &started),
+            Err("provider_descendant_capacity_exhausted")
+        );
     }
 
     #[test]

@@ -80,6 +80,41 @@ Company logo uploads use the normal Paperclip attachment size limit.
 
 Then set the company logo by PATCHing the returned `assetId` into `logoAssetId`.
 
+## Read Asset Content
+
+```
+GET /api/assets/{assetId}/content
+GET /api/assets/{assetId}/content?size={px}
+```
+
+Streams or revalidates a company-scoped asset (such as a company logo, avatar, inline draft image, or record attachment). Requires an authenticated board user or agent with company access and read permission on any linked task, draft, or record database; missing or unauthorized assets return `404`.
+
+- **Optional thumbnail resizing (`size`)**: Pass `?size=<px>` (a positive integer) to request a downscaled raster thumbnail for cacheable branding and avatar assets (`assets/companies/...`, `agent-avatars/...`, `assets/profiles/<userId>/...`) stored as `image/png`, `image/jpeg`, or `image/webp`. Non-positive or non-integer `size` values return `400` after authorization. Requested sizes snap upward to the nearest allowlisted bucket (`32`, `48`, `64`, `96`, `128`, `256`, `512`) and resize inside `bucket x bucket` without upscaling. Non-branding assets, SVGs, GIFs, and animated images ignore `size` and pass through unchanged; malformed raster bytes or exhausted resize budgets fall back to serving the original bytes (with raw ETag on streaming fallback).
+- **Conditional revalidation**: For company logo and avatar paths (`assets/companies/...`, `agent-avatars/...`, `assets/profiles/<userId>/...`) with a 64-character hex `sha256` digest, full raw responses emit `ETag: "<sha256>"` and `Cache-Control: private, no-cache`, while resized thumbnail responses emit a size-qualified `ETag: "<sha256>-s<bucket>"` and `Accept-Ranges: none`. Subsequent requests carrying a matching `If-None-Match` header (`*`, `"<etag>"`, `W/"<etag>"`, or a comma-separated tag list) return `304 Not Modified` after authorization succeeds and before reading object storage. Sensitive and non-branding paths (`issues`, `assets/agents`, `records`, `runner-api`, `projects`, `general`, and other attachment namespaces) always emit `Cache-Control: private, no-store` and bypass `304` and server-memory caching.
+- **Byte ranges**: Single-range requests (`Range: bytes=<start>-<end>`) on raw (non-resized) responses return `206 Partial Content` with `Cache-Control: private, no-store` (`416` for malformed or unsatisfiable ranges). Resized `?size=` responses advertise `Accept-Ranges: none` and ignore `Range` headers so a sized URL never mixes raw and resized bytes.
+
+## Get Sidebar Badges
+
+```
+GET /api/companies/{companyId}/sidebar-badges
+```
+
+Requires an authenticated board user or agent with company access. Returns actionable badge counts for workspace and settings navigation.
+
+Optional query parameter:
+
+- `scope` — `all` (default) or `joins`. Any other value returns `400`.
+  - `all`: computes `inbox`, `approvals`, `failedRuns`, `joinRequests`, and `unreadIssueIds` for the caller, honoring inbox dismissals, snoozes, and task privacy grants.
+  - `joins`: computes only pending join-request counts (`joinRequests`, with `inbox` equal to `joinRequests` and `approvals: 0`, `failedRuns: 0`, `unreadIssueIds: []`), skipping unread task, approval, and heartbeat-run queries. Callers without `joins:approve` permission receive all zeroes.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `inbox` | number | Total actionable badge count for the requested scope |
+| `approvals` | number | Actionable pending or revision-requested approvals (`0` when `scope=joins`) |
+| `failedRuns` | number | Visible latest failed or timed-out runs (`0` when `scope=joins`) |
+| `joinRequests` | number | Visible pending join requests when the caller holds `joins:approve`, otherwise `0` |
+| `unreadIssueIds` | string[] | Visible unread Mine task IDs (`[]` when `scope=joins`) |
+
 ## Archive Company
 
 ```
@@ -152,7 +187,8 @@ Requires a board user with company access. Returns live database, controller lea
 | `activeControllerLeases` | number | Count of unexpired non-terminal native runner controller leases |
 | `liveProviderSandboxes` | number | Count of active, retained, pending-cleanup, or failed-cleanup environment leases |
 | `terminationReceipts` | number | Count of released/destroyed environment leases with termination receipts |
-| `unconfirmedLeases` | array | Details for leases still awaiting confirmed teardown or with failed cleanup |
+| `unconfirmedLeaseCount` | number | Exact total count of company-scoped environment leases still awaiting confirmed teardown or with failed cleanup |
+| `unconfirmedLeases` | array | Bounded details for up to the 25 most recently updated unconfirmed leases (`updated_at DESC, id DESC`); use `unconfirmedLeaseCount` for the exact total |
 | `verifiedStopped` | boolean | `true` only when admission is blocked and every active run, retry, browser session, controller lease, and unconfirmed sandbox count is zero |
 | `checkedAt` | string | ISO timestamp when the proof snapshot was read |
 
@@ -172,6 +208,23 @@ Returns whether agent trace export is set up for the company. Every member of th
 | `credentialsConfigured` | boolean | Whether credentials are saved for the destination |
 | `updatedAt` | string \| null | When the settings last changed |
 | `lastTest` | object \| null | Latest connection test: `status` and `finishedAt` |
+
+## Get Tool Timing Report
+
+```
+GET /api/companies/{companyId}/telemetry/tool-timings?sinceHours=24
+```
+
+Board only. Aggregates native `tool.execute` run performance spans from the company's run log over the last `sinceHours` hours (default `24`, at most `336`). Operations use Paperclip's closed tool vocabulary: first-party tools by name, built-in app connector tools as `connector_tool`, tools from assigned MCP servers as `assigned_mcp_tool`, and anything else as `other`. Rows are sorted by `totalMs`, highest first.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `sinceHours` | number | Window length in hours |
+| `since` / `generatedAt` | string | Window start and report time |
+| `totals` | object | `calls`, `failed`, and `totalMs` across all operations |
+| `operations[]` | array | Per operation: `operation`, `calls`, `failed`, `errorRate`, `p50Ms`, `p95Ms`, `avgMs`, `minMs`, `maxMs`, `totalMs` |
+
+`scripts/tool-timing-report.mjs --company <id> [--api <url>]` prints this report as a table.
 
 ## Company Fields
 

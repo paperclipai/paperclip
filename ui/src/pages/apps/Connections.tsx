@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { connectionRemovalToast, GOOGLE_CONTENT_DELETION_NOTICE } from "@/features/connections/googleAccessRemoval";
 import { useAuthorizationWindow } from "@/hooks/useAuthorizationWindow";
 import { isGoogleWorkspaceConnectionConfig, isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "@paperclipai/shared";
@@ -115,8 +116,8 @@ function rowNeedsAttention(row: AppRow): boolean {
 }
 
 const STATUS_CLASS: Record<AppStatus["tone"], string> = {
-  connected: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-  attention: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  connected: uiStyle("border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300", "border-success/30 bg-success-surface text-success"),
+  attention: uiStyle("border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300", "border-warning/30 bg-warning-surface text-warning"),
   paused: "border-border bg-muted text-muted-foreground",
   not_connected: "border-border bg-background text-muted-foreground",
 };
@@ -377,18 +378,18 @@ export function Connections() {
             <button
               type="button"
               onClick={() => navigate("/apps/review")}
-              className="flex w-full items-center gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-left transition-colors hover:bg-amber-500/15"
+              className={`flex w-full items-center gap-3 rounded-xl border ${uiStyle("border-amber-500/40 bg-amber-500/10 px-4 py-3 text-left transition-colors hover:bg-amber-500/15", "border-warning/30 bg-warning-surface px-4 py-3 text-left transition-colors hover:bg-warning/15")}`}
             >
-              <ShieldQuestion className="h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <ShieldQuestion className={uiStyle("h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400", "h-5 w-5 shrink-0 text-warning")} />
               <div className="min-w-0 flex-1">
-                <div className="text-sm font-semibold text-amber-900 dark:text-amber-100">
+                <div className={uiStyle("text-sm font-semibold text-amber-900 dark:text-amber-100", "text-sm font-semibold text-warning")}>
                   {reviewCount} {reviewCount === 1 ? "action is" : "actions are"} waiting for your OK
                 </div>
-                <div className="truncate text-xs text-amber-700 dark:text-amber-300">
+                <div className={uiStyle("truncate text-xs text-amber-700 dark:text-amber-300", "truncate text-xs text-warning")}>
                   Your agents paused to check with you before making a change.
                 </div>
               </div>
-              <span className="shrink-0 text-xs font-semibold text-amber-800 dark:text-amber-200">Review →</span>
+              <span className={uiStyle("shrink-0 text-xs font-semibold text-amber-800 dark:text-amber-200", "shrink-0 text-xs font-semibold text-warning")}>Review →</span>
             </button>
           )}
 
@@ -396,18 +397,18 @@ export function Connections() {
             <button
               type="button"
               onClick={() => setFilter("attention")}
-              className="flex w-full items-center gap-3 rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-left transition-colors hover:bg-red-500/15"
+              className={`flex w-full items-center gap-3 rounded-xl border ${uiStyle("border-red-500/40 bg-red-500/10 px-4 py-3 text-left transition-colors hover:bg-red-500/15", "border-destructive/30 bg-danger-surface px-4 py-3 text-left transition-colors hover:bg-destructive/15")}`}
             >
-              <ShieldAlert className="h-5 w-5 shrink-0 text-red-600 dark:text-red-400" />
+              <ShieldAlert className={uiStyle("h-5 w-5 shrink-0 text-red-600 dark:text-red-400", "h-5 w-5 shrink-0 text-destructive")} />
               <div className="min-w-0 flex-1">
-                <div className="text-sm font-semibold text-red-900 dark:text-red-100">
+                <div className={uiStyle("text-sm font-semibold text-red-900 dark:text-red-100", "text-sm font-semibold text-destructive")}>
                   {rowsNeedingAttention.length} {rowsNeedingAttention.length === 1 ? "connection needs" : "connections need"} attention
                 </div>
-                <div className="truncate text-xs text-red-700 dark:text-red-300">
+                <div className={uiStyle("truncate text-xs text-red-700 dark:text-red-300", "truncate text-xs text-destructive")}>
                   {floatSummary(rowsNeedingAttention)}
                 </div>
               </div>
-              <span className="shrink-0 text-xs font-semibold text-red-800 dark:text-red-200">Fix →</span>
+              <span className={uiStyle("shrink-0 text-xs font-semibold text-red-800 dark:text-red-200", "shrink-0 text-xs font-semibold text-destructive")}>Fix →</span>
             </button>
           )}
 
@@ -456,7 +457,7 @@ export function Connections() {
                       onClick={() => navigate(appHref)}
                       className={cn(
                         "cursor-pointer border-b border-border transition-colors last:border-0 hover:bg-muted/30",
-                        attention && "bg-amber-500/[0.06]",
+                        attention && uiStyle("bg-amber-500/[0.06]", "bg-warning-surface"),
                       )}
                     >
                       <td className="px-4 py-3">
@@ -676,7 +677,7 @@ function FilterChip({
         disabled && "cursor-not-allowed opacity-50",
         active
           ? tone === "danger"
-            ? "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300"
+            ? uiStyle("border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300", "border-destructive/30 bg-danger-surface text-destructive")
             : "border-foreground/30 bg-foreground/[0.06] text-foreground"
           : "border-border bg-background text-muted-foreground hover:border-foreground/30 hover:text-foreground",
       )}

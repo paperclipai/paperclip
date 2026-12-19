@@ -232,14 +232,12 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
     expect(readyEvent).not.toBeNull();
     expect(readyEvent!.issueId).toBe(plan.tasks[1]!.id);
 
-    // 6. Claim "e2e", ask a humanOnly question (stateless pool auto-releases lease & blocks!), then approve
+    // 6. Claim "e2e", ask a question (stateless pool auto-releases lease & blocks!), then approve
     const claimedE2e = await pc.as("worker-b").tasks.claim({ channel: "ci/", ready: true });
     expect(claimedE2e).not.toBeNull();
     expect(claimedE2e!.task.id).toBe(plan.tasks[1]!.id);
 
-    const asked = await claimedE2e!.ask("Approve production smoke target?", {
-      humanOnly: true,
-    });
+    const asked = await claimedE2e!.ask("Approve production smoke target?");
     expect(asked.status).toBe("pending");
 
     // Human approves -> requeues to todo!
@@ -409,8 +407,6 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
       "--choices",
       "yes,no",
       "--human-only",
-      "--as",
-      "pool-runner",
     ]);
     await runCli(["approve", createdTask.identifier, "--answer", "yes"]);
     const afterApproveRead = await runCli(["read", createdTask.identifier]);

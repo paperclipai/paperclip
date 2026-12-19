@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { History as HistoryIcon, RotateCcw, Search } from "lucide-react";
@@ -12,26 +13,17 @@ import type {
   RoutineVariable,
   SecretVersionSelector,
 } from "@paperclipai/shared";
-import {
-  routinesApi,
-  type RestoreRoutineRevisionResponse,
-} from "../api/routines";
+import { routinesApi, type RestoreRoutineRevisionResponse } from "../api/routines";
 import { ApiError } from "../api/client";
 import { describeError } from "../api/errors";
-import { QueryErrorState, useQueryView } from "./QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "./QueryView";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { queryKeys } from "../lib/queryKeys";
 import { buildLineDiff, type DiffRow } from "../lib/line-diff";
 import { relativeTime } from "../lib/utils";
 import { useToastActions } from "../context/ToastContext";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -93,6 +85,7 @@ export function RoutineHistoryTab({
     queryFn: () => routinesApi.listRevisions(routine.id),
   });
   const revisionsView = useQueryView(revisionsQuery);
+  usePageContentReady(isQueryViewSettled(revisionsView.kind), null, { enabled: Boolean(routine.id) });
 
   const revisions = useMemo(() => revisionsQuery.data ?? [], [revisionsQuery.data]);
   const sortedRevisions = useMemo(
@@ -333,10 +326,10 @@ function HistoricalPreviewBanner({
   pending: boolean;
 }) {
   return (
-    <div className="rounded-md border border-amber-500/30 bg-amber-500/5 px-4 py-3">
+    <div className={`rounded-md border ${uiStyle("border-amber-500/30 bg-amber-500/5", "border-warning/30 bg-warning-surface")} px-4 py-3`}>
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="space-y-1">
-          <p className="text-sm font-medium text-amber-800 dark:text-amber-200">
+          <p className={uiStyle("text-sm font-medium text-amber-800 dark:text-amber-200", "text-sm font-medium text-warning")}>
             Viewing revision {revisionNumber} (read-only)
           </p>
           <p className="text-xs text-muted-foreground">
@@ -372,10 +365,10 @@ function ConflictBanner({
     : ["the routine"];
   const fieldsText = formatDirtyFieldList(labels);
   return (
-    <div className="rounded-md border border-amber-500/30 bg-amber-500/5 px-4 py-3">
+    <div className={`rounded-md border ${uiStyle("border-amber-500/30 bg-amber-500/5", "border-warning/30 bg-warning-surface")} px-4 py-3`}>
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="space-y-1">
-          <p className="text-sm font-medium text-amber-800 dark:text-amber-200">Unsaved routine edits</p>
+          <p className={uiStyle("text-sm font-medium text-amber-800 dark:text-amber-200", "text-sm font-medium text-warning")}>Unsaved routine edits</p>
           <p className="text-xs text-muted-foreground">
             You changed {fieldsText} but haven&apos;t saved yet. Save or discard before previewing or
             restoring an older revision.
@@ -394,7 +387,7 @@ function ConflictBanner({
         <ul className="mt-3 space-y-1 text-xs text-muted-foreground">
           {dirtyFields.map((field) => (
             <li key={field.key} className="flex items-center gap-2">
-              <span className="h-1 w-1 rounded-full bg-amber-400" />
+              <span className={uiStyle("h-1 w-1 rounded-full bg-amber-400", "h-1 w-1 rounded-full bg-warning")} />
               {field.label}
             </li>
           ))}
@@ -441,13 +434,13 @@ function RevisionList({
         const blockedByEdits = isEditDirty && isHistorical;
         const baseClass = "w-full rounded-md border px-3 py-2 text-left transition-colors";
         const stateClass = isHighlighted
-          ? "border-emerald-500/40 bg-emerald-500/10"
+          ? uiStyle("border-emerald-500/40 bg-emerald-500/10", "border-success/30 bg-success-surface")
           : isSelected && isHistorical
-          ? "border-amber-500/40 bg-amber-500/10"
+          ? uiStyle("border-amber-500/40 bg-amber-500/10", "border-warning/30 bg-warning-surface")
           : isSelected
           ? "border-border bg-accent/40"
           : blockedByEdits
-          ? "border-amber-500/30 bg-amber-500/5 opacity-70 cursor-not-allowed"
+          ? `${uiStyle("border-amber-500/30 bg-amber-500/5", "border-warning/30 bg-warning-surface")} opacity-70 cursor-not-allowed`
           : "border-border/60 hover:bg-accent/40";
         return (
           <button
@@ -466,7 +459,7 @@ function RevisionList({
                 </Badge>
               )}
               {revision.restoredFromRevisionId && (
-                <Badge variant="outline" className="border-amber-500/40 bg-amber-500/10 px-1.5 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-amber-800 dark:text-amber-200">
+                <Badge variant="outline" className={uiStyle("border-amber-500/40 bg-amber-500/10 px-1.5 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-amber-800 dark:text-amber-200", "border-warning/30 bg-warning-surface px-1.5 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-warning")}>
                   Restored
                 </Badge>
               )}
@@ -513,7 +506,7 @@ function RevisionPreview({
   const currentSnapshot = currentRevision?.snapshot.routine ?? null;
   const restoreLabel = isHistorical ? "Restore this revision" : "Restore this revision";
   const cardWrapper = `rounded-md border transition-colors duration-1000 ${
-    highlighted ? "border-emerald-500/40 bg-emerald-500/10" : "border-border"
+    highlighted ? uiStyle("border-emerald-500/40 bg-emerald-500/10", "border-success/30 bg-success-surface") : "border-border"
   }`;
 
   const envSummary = summarizeEnv(snapshot.env ?? null);
@@ -612,7 +605,7 @@ function RevisionPreview({
               <p className="text-sm">
                 {row.value || <span className="text-muted-foreground">—</span>}
                 {row.differs && (
-                  <Badge variant="outline" className="ml-2 border-amber-500/40 bg-amber-500/10 px-1.5 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-amber-800 dark:text-amber-200">
+                  <Badge variant="outline" className={uiStyle("ml-2 border-amber-500/40 bg-amber-500/10 px-1.5 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-amber-800 dark:text-amber-200", "ml-2 border-warning/30 bg-warning-surface px-1.5 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-warning")}>
                     differs from current
                   </Badge>
                 )}
@@ -653,7 +646,7 @@ function RevisionPreview({
                   {summarizeTriggerSnapshot(trigger)}
                 </span>
                 <span
-                  className={`ml-auto text-xs ${trigger.enabled ? "text-emerald-400" : "text-muted-foreground"}`}
+                  className={`ml-auto text-xs ${trigger.enabled ? uiStyle("text-emerald-400", "text-success") : "text-muted-foreground"}`}
                 >
                   {trigger.enabled ? "enabled" : "disabled"}
                 </span>
@@ -725,22 +718,22 @@ function RestoreConfirmDialog({
         </DialogHeader>
         <ul className="space-y-2 text-sm">
           <li className="flex items-start gap-2">
-            <span className="mt-1 inline-block h-1.5 w-1.5 rounded-full bg-emerald-400" />
+            <span className={uiStyle("mt-1 inline-block h-1.5 w-1.5 rounded-full bg-emerald-400", "mt-1 inline-block h-1.5 w-1.5 rounded-full bg-success")} />
             Routine field values, variables, and schedule cron will revert.
           </li>
           {envDiffCounts.total > 0 && (
             <li className="flex items-start gap-2">
-              <span className="mt-1 inline-block h-1.5 w-1.5 rounded-full bg-emerald-400" />
+              <span className={uiStyle("mt-1 inline-block h-1.5 w-1.5 rounded-full bg-emerald-400", "mt-1 inline-block h-1.5 w-1.5 rounded-full bg-success")} />
               Routine secrets will revert: {formatEnvDiffCounts(envDiffCounts)}.
             </li>
           )}
           <li className="flex items-start gap-2">
-            <span className="mt-1 inline-block h-1.5 w-1.5 rounded-full bg-emerald-400" />
+            <span className={uiStyle("mt-1 inline-block h-1.5 w-1.5 rounded-full bg-emerald-400", "mt-1 inline-block h-1.5 w-1.5 rounded-full bg-success")} />
             Previous run history is preserved.
           </li>
           {recreatedWebhookLabels.map((label) => (
-            <li key={label} className="flex items-start gap-2 text-amber-800 dark:text-amber-200">
-              <span className="mt-1 inline-block h-1.5 w-1.5 rounded-full bg-amber-400" />
+            <li key={label} className={uiStyle("flex items-start gap-2 text-amber-800 dark:text-amber-200", "flex items-start gap-2 text-warning")}>
+              <span className={uiStyle("mt-1 inline-block h-1.5 w-1.5 rounded-full bg-amber-400", "mt-1 inline-block h-1.5 w-1.5 rounded-full bg-warning")} />
               The webhook trigger {label} will be recreated with a new URL and secret. Paperclip will
               show the secret once after restore — copy it before closing.
             </li>
@@ -860,10 +853,10 @@ function RoutineRevisionDiffModal({
                     {fieldChanges.map((change) => (
                       <tr key={change.field} className="border-t border-border/60">
                         <td className="px-3 py-2 align-top text-xs font-medium">{change.field}</td>
-                        <td className="px-3 py-2 align-top text-xs text-red-700 dark:text-red-300">
+                        <td className={uiStyle("px-3 py-2 align-top text-xs text-red-700 dark:text-red-300", "px-3 py-2 align-top text-xs text-destructive")}>
                           {change.oldValue ?? "—"}
                         </td>
-                        <td className="px-3 py-2 align-top text-xs text-emerald-700 dark:text-emerald-300">
+                        <td className={uiStyle("px-3 py-2 align-top text-xs text-emerald-700 dark:text-emerald-300", "px-3 py-2 align-top text-xs text-success")}>
                           {change.newValue ?? "—"}
                         </td>
                       </tr>
@@ -910,8 +903,8 @@ function RevisionPicker({
   tone: "red" | "green";
 }) {
   const toneClass = tone === "red"
-    ? "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300"
-    : "border-green-500/30 bg-green-500/10 text-green-700 dark:text-green-300";
+    ? uiStyle("border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300", "border-destructive/30 bg-danger-surface text-destructive")
+    : uiStyle("border-green-500/30 bg-green-500/10 text-green-700 dark:text-green-300", "border-success/30 bg-success-surface text-success");
   return (
     <div className="flex items-center gap-2">
       <Badge variant="outline"
@@ -944,8 +937,8 @@ function DiffTable({ rows }: { rows: DiffRow[] }) {
   }
   const lineClassesByKind: Record<DiffRow["kind"], string> = {
     context: "bg-transparent",
-    removed: "bg-red-500/10 text-red-900 dark:text-red-100",
-    added: "bg-green-500/10 text-green-900 dark:text-green-100",
+    removed: uiStyle("bg-red-500/10 text-red-900 dark:text-red-100", "bg-danger-surface text-destructive"),
+    added: uiStyle("bg-green-500/10 text-green-900 dark:text-green-100", "bg-success-surface text-success"),
   };
   const markerByKind: Record<DiffRow["kind"], string> = {
     context: " ",

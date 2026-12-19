@@ -1,7 +1,9 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   pluginManagedResources,
+  plugins,
+  companySkills,
 } from "@paperclipai/db";
 import { joinFrontmatterBlock, normalizeAgentUrlKey, splitFrontmatterBlock } from "@paperclipai/shared";
 import type {
@@ -10,7 +12,7 @@ import type {
   PluginManagedSkillDeclaration,
   PluginManagedSkillResolution,
 } from "@paperclipai/shared";
-import { notFound } from "../errors.js";
+import { conflict, notFound } from "../errors.js";
 import { logActivity } from "./activity-log.js";
 import { companySkillService } from "./company-skills.js";
 
@@ -158,11 +160,12 @@ function resolution(
   };
 }
 
-export function pluginManagedSkillService(
+function managedSkills(
   db: Db,
   options: PluginManagedSkillServiceOptions,
+  packageDb = db,
 ) {
-  const skills = companySkillService(db);
+  const skills = companySkillService(db, { packageDb });
 
   function declarationFor(skillKey: string) {
     const declaration = options.manifest?.skills?.find((skill) => skill.skillKey === skillKey);
@@ -236,24 +239,14 @@ export function pluginManagedSkillService(
   ): Promise<PluginManagedSkillResolution["defaultDrift"]> {
     if (!skill) return null;
     const declaredFiles = buildDeclaredSkillFiles(options.pluginKey, declaration);
-    const currentFiles: Record<string, string | null> = {};
-    const paths = new Set([
-      ...Object.keys(declaredFiles),
-      ...skill.fileInventory.map((entry) => entry.path),
-    ]);
-
-    for (const filePath of paths) {
-      if (filePath === "SKILL.md") {
-        currentFiles[filePath] = skill.markdown;
-        continue;
-      }
-      try {
-        currentFiles[filePath] = (await skills.readFile(companyId, skill.id, filePath))?.content ?? null;
-      } catch {
-        currentFiles[filePath] = null;
+    const currentFiles: Record<string, string | null> = { "SKILL.md": skill.markdown };
+    const paths = new Set([...Object.keys(declaredFiles), ...skill.fileInventory.map(file => file.path)]);
+    if (paths.size > 1 && skill.currentVersionId) {
+      const version = await skills.getVersion(companyId, skill.id, skill.currentVersionId);
+      for (const file of version?.fileInventory ?? []) {
+        if (file.path !== "SKILL.md") currentFiles[file.path] = file.content;
       }
     }
-
     const changedFiles = [...paths]
       .filter((filePath) => (currentFiles[filePath] ?? null) !== (declaredFiles[filePath] ?? null))
       .sort((left, right) => left.localeCompare(right));
@@ -280,19 +273,23 @@ export function pluginManagedSkillService(
     companyId: string,
     declaration: PluginManagedSkillDeclaration,
     mode: "reconcile" | "reset",
-    skipInventoryRefresh = false,
   ) {
     const beforeByKey = mode === "reconcile"
       ? await skills.getByKey(companyId, canonicalSkillKey(options.pluginKey, declaration.skillKey))
       : null;
     if (beforeByKey) {
+      if (beforeByKey.metadata?.skillSourceState === "removed") {
+        await db.update(companySkills).set({ metadata: sql`${companySkills.metadata} - 'skillSourceState'`, updatedAt: new Date() })
+          .where(and(eq(companySkills.companyId, companyId), eq(companySkills.id, beforeByKey.id)));
+        delete beforeByKey.metadata.skillSourceState;
+      }
       await upsertBinding(companyId, declaration, beforeByKey.id);
       return { skill: beforeByKey, status: "relinked" as const };
     }
     const results = await skills.importPackageFiles(
       companyId,
       buildPackageFiles(options.pluginKey, declaration),
-      { onConflict: "replace", allowSlugCollision: true, skipInventoryRefresh },
+      { onConflict: "replace", allowSlugCollision: true, skipInventoryRefresh: true },
     );
     const imported = results.find((result) =>
       result.skill.key === canonicalSkillKey(options.pluginKey, declaration.skillKey)
@@ -315,14 +312,14 @@ export function pluginManagedSkillService(
     return resolvedSkill(companyId, declaration, skill, skill ? "resolved" : "missing");
   }
 
-  async function reconcile(skillKey: string, companyId: string, reconciliation: { skipInventoryRefresh?: boolean } = {}) {
+  async function reconcile(skillKey: string, companyId: string) {
     const declaration = declarationFor(skillKey);
     const current = await get(skillKey, companyId);
     if (current.skill) {
       await upsertBinding(companyId, declaration, current.skill.id);
       return current;
     }
-    const imported = await importDeclaredSkill(companyId, declaration, "reconcile", reconciliation.skipInventoryRefresh);
+    const imported = await importDeclaredSkill(companyId, declaration, "reconcile");
     await logActivity(db, {
       companyId,
       actorType: "plugin",
@@ -357,9 +354,26 @@ export function pluginManagedSkillService(
     return resolvedSkill(companyId, declaration, imported.skill, "reset");
   }
 
+  return { get, reconcile, reset, declarationFor };
+}
+
+export function pluginManagedSkillService(db: Db, options: PluginManagedSkillServiceOptions) {
+  const { get, declarationFor } = managedSkills(db, options);
+  function write(skillKey: string, companyId: string, operation: "reconcile" | "reset") {
+    const declaration = declarationFor(skillKey);
+    return db.transaction(async tx => {
+      const [plugin] = await tx.select({ manifest: plugins.manifestJson, status: plugins.status })
+        .from(plugins).where(eq(plugins.id, options.pluginId)).for("share");
+      const live = plugin?.manifest.skills?.find(skill => skill.skillKey === skillKey);
+      if (!live || plugin.status === "uninstalled" || stableJson(live) !== stableJson(declaration)) {
+        throw conflict("Plugin skill declaration changed. Reload before retrying.");
+      }
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`environment-skill:${companyId}:${options.pluginId}:${skillKey}`}, 0))`);
+      return managedSkills(tx as unknown as Db, options, db)[operation](skillKey, companyId);
+    });
+  }
   return {
-    get,
-    reconcile,
-    reset,
+    get, reconcile: (key: string, companyId: string) => write(key, companyId, "reconcile"),
+    reset: (key: string, companyId: string) => write(key, companyId, "reset"),
   };
 }

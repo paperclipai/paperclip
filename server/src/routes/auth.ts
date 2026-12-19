@@ -10,12 +10,11 @@ import {
 } from "@paperclipai/shared";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { unauthorized } from "../errors.js";
+import { boardMutationGuard } from "../middleware/board-mutation-guard.js";
 import { validate } from "../middleware/validate.js";
 import { resolveSentryDsns } from "../sentry-dsn.js";
-import { resolveBrowserTracingConfig, warnOnce } from "../browser-tracing-config.js";
 import { logger } from "../middleware/logger.js";
 import { loadBoardBootstrap } from "../services/board-bootstrap.js";
-import { resolveBrowserAnalyticsConfig } from "../services/cloud-posthog-browser.js";
 import {
   setResolvedCloudTrialInferenceEnabled,
   setResolvedOnboardingVariant,
@@ -46,8 +45,6 @@ async function loadCurrentUserProfile(db: Db, userId: string) {
     image: user.image ?? null,
   });
 }
-
-const warnBrowserTracing = warnOnce((message) => logger.warn(message));
 
 export function authRoutes(db: Db) {
   const router = Router();
@@ -94,15 +91,8 @@ export function authRoutes(db: Db) {
       sentryDsn: resolveSentryDsns().frontend,
       // Match the server SDK's runtime environment, including in reused images.
       sentryEnvironment: process.env.SENTRY_ENVIRONMENT || null,
-      // Hosted Paperclip Cloud only; null everywhere else. The ingest key is
-      // ingest-only by construction — see `server/src/browser-tracing-config.ts`.
-      browserTracing: resolveBrowserTracingConfig(process.env, warnBrowserTracing),
-      // Hosted Paperclip Cloud with PAPERCLIP_POSTHOG_BROWSER_ENABLED=1 only;
-      // null everywhere else. See `server/src/services/cloud-posthog-browser.ts`.
-      browserAnalytics: resolveBrowserAnalyticsConfig(process.env, req.headers, {
-        ...(typeof cloudTrialInferenceEnabled === "boolean" ? { cloudTrialInferenceEnabled } : {}),
-        ...(onboardingVariant ? { onboardingVariant } : {}),
-      }),
+      browserTracing: null,
+      browserAnalytics: null,
       ...(onboardingVariant ? { onboardingVariant } : {}),
     });
     res.json({ ...session, ...(boardBootstrap ? { boardBootstrap } : {}) });
@@ -116,7 +106,7 @@ export function authRoutes(db: Db) {
     res.json(await loadCurrentUserProfile(db, req.actor.userId));
   });
 
-  router.patch("/profile", validate(updateCurrentUserProfileSchema), async (req, res) => {
+  router.patch("/profile", boardMutationGuard(), validate(updateCurrentUserProfileSchema), async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
       throw unauthorized("User authentication required");
     }

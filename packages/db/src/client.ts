@@ -521,7 +521,7 @@ export async function withDedicatedDbConnection<T>(db: Db, action: (dedicated: D
     hold.active = false;
     try {
       if (dedicated && completed && !set.closed && !set.ended.has(dedicated)
-        && (set.idle.length < DEDICATED_CONNECTION_IDLE_MAX || set.idle.length + set.inUse <= set.limit)) {
+        && set.idle.length + set.inUse <= set.limit) {
         set.idle.push(dedicated);
       } else if (dedicated && !set.ended.has(dedicated)) {
         await dedicated.$client.end({ timeout: 1 });
@@ -984,8 +984,6 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0469_zippy_photon.sql",
   "0495_tiny_rage.sql",
   "0499_numerous_whizzer.sql",
-
-
   "0384_funny_adam_warlock.sql",
   "0383_tool_review_company_expiry.sql",
   "0505_nice_rawhide_kid.sql",
@@ -1014,6 +1012,18 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0543_flowery_nekra.sql",
   "0544_mean_inertia.sql",
   "0548_abnormal_namor.sql",
+  "0549_mature_corsair.sql",
+  "0550_lovely_morgan_stark.sql",
+  "0551_regular_puck.sql",
+  "0552_opposite_sabretooth.sql",
+  "0554_conscious_zaran.sql",
+  "0555_jazzy_carnage.sql",
+  "0557_tearful_star_brand.sql",
+  "0558_flat_night_thrasher.sql",
+  "0559_panoramic_gambit.sql",
+  "0560_wild_whistler.sql",
+  "0561_funny_guardsmen.sql",
+  "0563_happy_wolfsbane.sql",
 ]);
 
 async function applyPendingMigrationsManually(

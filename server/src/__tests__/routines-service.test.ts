@@ -2280,7 +2280,6 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         executionWorkspacePolicy: {
           enabled: true,
           defaultMode: "shared_workspace",
-          defaultProjectWorkspaceId: projectWorkspaceId,
         },
       })
       .where(eq(projects.id, projectId));
@@ -2342,7 +2341,6 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         executionWorkspacePolicy: {
           enabled: true,
           defaultMode: "shared_workspace",
-          defaultProjectWorkspaceId: projectWorkspaceId,
         },
       })
       .where(eq(projects.id, projectId));

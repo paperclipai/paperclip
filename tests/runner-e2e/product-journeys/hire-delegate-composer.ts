@@ -23,6 +23,15 @@ export async function sendHireHandoffMessage(page: Page, text: string, reference
   if (tokens[0]!.kind === tokens[1]!.kind) throw new JourneyError("failed", "hire_handoff_context_unverified");
   const composer = page.getByTestId("task-chat-composer-input").last();
   const editable = composer.locator('[contenteditable="true"]').first();
+  const insertDraftText = async (value: string) => {
+    const [firstCharacter] = value;
+    if (!firstCharacter) return;
+    // Typing one character establishes a text node at an empty caret or
+    // immediately after a mention chip.
+    await editable.pressSequentially(firstCharacter, { timeout: timeout() });
+    const remainder = value.slice(firstCharacter.length);
+    if (remainder) await page.keyboard.insertText(remainder);
+  };
   let operation = "wait-for-editor";
   try {
     await editable.waitFor({ state: "visible", timeout: timeout(30_000) });
@@ -31,9 +40,8 @@ export async function sendHireHandoffMessage(page: Page, text: string, reference
     let offset = 0;
     for (const token of tokens) {
       operation = `type-${token.kind}-mention`;
-      const prefix = text.slice(offset, token.at);
-      if (prefix) await editable.pressSequentially(prefix);
-      await editable.pressSequentially(`@${token.name}`);
+      await insertDraftText(text.slice(offset, token.at));
+      await insertDraftText(`@${token.name}`);
       operation = `select-${token.kind}-mention`;
       const menu = page.getByTestId("mention-autocomplete-menu");
       const option = menu.getByRole("button").filter({ has: page.getByText(token.name, { exact: true }) });
@@ -60,8 +68,7 @@ export async function sendHireHandoffMessage(page: Page, text: string, reference
       offset = token.at + token.markdown.length;
     }
     operation = "complete-draft";
-    const suffix = text.slice(offset);
-    if (suffix) await editable.pressSequentially(suffix);
+    await insertDraftText(text.slice(offset));
     const hrefs = await editable.locator("a[data-mention-kind]").evaluateAll(nodes => nodes.map(node => node.getAttribute("href")));
     if (JSON.stringify(hrefs) !== JSON.stringify(tokens.map(token => token.href))) throw new JourneyError("failed", "hire_handoff_mention_mismatch");
     operation = beforeSubmit ? "wait-for-send" : "click-send";

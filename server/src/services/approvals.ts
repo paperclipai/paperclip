@@ -150,20 +150,22 @@ export function approvalRecords(db: Db) {
         .then((rows) => rows[0]), { approvalId: id });
     },
 
-    listComments: async (approvalId: string) => {
-      const existing = await getExistingApproval(approvalId);
-      const { censorUsernameInLogs } = await instanceSettings.getGeneral();
-      return db
-        .select()
-        .from(approvalComments)
-        .where(
-          and(
-            eq(approvalComments.approvalId, approvalId),
-            eq(approvalComments.companyId, existing.companyId),
-          ),
-        )
-        .orderBy(asc(approvalComments.createdAt))
-        .then((comments) => comments.map((comment) => redactApprovalComment(comment, censorUsernameInLogs)));
+    listComments: async (approvalId: string, options?: { companyId?: string }) => {
+      const companyId = options?.companyId ?? (await getExistingApproval(approvalId)).companyId;
+      const [{ censorUsernameInLogs }, comments] = await Promise.all([
+        instanceSettings.getGeneral(),
+        db
+          .select()
+          .from(approvalComments)
+          .where(
+            and(
+              eq(approvalComments.approvalId, approvalId),
+              eq(approvalComments.companyId, companyId),
+            ),
+          )
+          .orderBy(asc(approvalComments.createdAt)),
+      ]);
+      return comments.map((comment) => redactApprovalComment(comment, censorUsernameInLogs));
     },
 
     addComment: async (

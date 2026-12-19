@@ -1,10 +1,11 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
 import { useEffect, useMemo, useState } from "react";
 import { Link, Navigate, useLocation, useNavigate, useParams } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ExecutionWorkspace, Issue, Project, ProjectWorkspace, RoutineListItem, WorkspaceOperation } from "@paperclipai/shared";
 import { Copy, ExternalLink, Loader2, Play, Repeat } from "lucide-react";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { QueryErrorState, isQueryViewSettled, useQueryView } from "@/components/QueryView";
 import { describeError } from "@/api/errors";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardAction } from "@/components/ui/card";
@@ -26,17 +27,8 @@ import { PageTabBar } from "../components/PageTabBar";
 import { SummarySlotCard } from "../components/SummarySlotCard";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { PluginSlotMount, PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
-import {
-  RoutineRunVariablesDialog,
-  type RoutineRunDialogSubmitData,
-} from "../components/RoutineRunVariablesDialog";
-import {
-  buildWorkspaceRuntimeControlSections,
-  buildWorkspaceServiceControlEntries,
-  resolveWorkspaceServiceControlRequests,
-  WorkspaceRuntimeControls,
-  type WorkspaceRuntimeControlRequest,
-} from "../components/WorkspaceRuntimeControls";
+import { RoutineRunVariablesDialog, type RoutineRunDialogSubmitData } from "../components/RoutineRunVariablesDialog";
+import { buildWorkspaceRuntimeControlSections, buildWorkspaceServiceControlEntries, resolveWorkspaceServiceControlRequests, WorkspaceRuntimeControls, type WorkspaceRuntimeControlRequest } from "../components/WorkspaceRuntimeControls";
 import { WorkspaceServiceControlBar } from "../components/WorkspaceServiceControlBar";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
@@ -45,11 +37,8 @@ import { useToastActions } from "../context/ToastContext";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import { queryKeys } from "../lib/queryKeys";
 import { cn, formatDateTime, issueUrl, projectRouteRef, projectWorkspaceUrl } from "../lib/utils";
-import {
-  getWorkspaceSpecificRoutineVariableNames,
-  routineHasWorkspaceSpecificVariables,
-  sortWorkspaceRoutinesByName,
-} from "../lib/workspace-routines";
+import { getWorkspaceSpecificRoutineVariableNames, routineHasWorkspaceSpecificVariables, sortWorkspaceRoutinesByName } from "../lib/workspace-routines";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { safeExternalHttpUrl } from "@/lib/safe-url";
@@ -446,7 +435,7 @@ export function RuntimeProvisionStatusValue({
   if (status.kind === "deferred") {
     return (
       <div className="flex flex-col gap-1">
-        <StatusPill className="border-amber-500/40 text-amber-600 dark:text-amber-400">Deferred</StatusPill>
+        <StatusPill className={uiStyle("border-amber-500/40 text-amber-600 dark:text-amber-400", "border-warning/30 text-warning")}>Deferred</StatusPill>
         <span className="text-xs text-muted-foreground">
           Runs once before the first runtime-service start.
         </span>
@@ -463,7 +452,7 @@ export function RuntimeProvisionStatusValue({
   }
   if (status.kind === "provisioned") {
     return (
-      <StatusPill className="border-emerald-500/40 text-emerald-600 dark:text-emerald-400">
+      <StatusPill className={uiStyle("border-emerald-500/40 text-emerald-600 dark:text-emerald-400", "border-success/30 text-success")}>
         Provisioned{status.at ? ` · ${formatDateTime(status.at)}` : ""}
       </StatusPill>
     );
@@ -656,6 +645,7 @@ function ExecutionWorkspaceRoutinesList({
   // during a transient refetch failure,and a no-data failure shows readable
   // copy with Retry.
   const routinesView = useQueryView(routinesQuery);
+  usePageContentReady(isQueryViewSettled(routinesView.kind));
 
   const { data: agents } = useQuery({
     queryKey: queryKeys.agents.list(workspace.companyId),
@@ -812,6 +802,7 @@ export function ExecutionWorkspaceDetail() {
     queryFn: () => projectsApi.get(workspace!.projectId!, workspace!.companyId),
     enabled: Boolean(workspace?.projectId),
   });
+  const projectView = useQueryView(projectQuery);
   const project = projectQuery.data ?? null;
 
   const sourceIssueQuery = useQuery({
@@ -833,8 +824,9 @@ export function ExecutionWorkspaceDetail() {
     queryKey: workspace
       ? queryKeys.issues.listByExecutionWorkspace(workspace.companyId, workspace.id)
       : ["issues", "__execution-workspace__", "__none__"],
-    queryFn: () => issuesApi.list(workspace!.companyId, { executionWorkspaceId: workspace!.id }),
+    queryFn: ({ signal }) => issuesApi.list(workspace!.companyId, { executionWorkspaceId: workspace!.id }, { signal }),
     enabled: Boolean(workspace?.companyId),
+    staleTime: 30_000,
   });
   const linkedIssuesView = useQueryView(linkedIssuesQuery);
   const linkedIssues = linkedIssuesQuery.data ?? [];
@@ -990,6 +982,12 @@ export function ExecutionWorkspaceDetail() {
     },
   });
 
+  const activePluginTab = workspacePluginTabItems.find((item) => item.value === activeTab) ?? null;
+  const workspaceReady = isQueryViewSettled(workspaceView.kind) && (workspaceView.kind === "error" || Boolean(workspace && form && initialState));
+  const activeTabReady = activeTab === "issues" ? isQueryViewSettled(linkedIssuesView.kind) : activeTab === "runtime_logs" ? isQueryViewSettled(opsView.kind) : activeTab === "services" ? (!workspace?.projectId || isQueryViewSettled(projectView.kind)) : activeTab === "configuration" ? workspaceVisibilityLoaded : isExecutionWorkspacePluginTab(activeTab) ? !workspacePluginDetailSlotsLoading : true;
+  const redirectingWorkspaceTab = Boolean(workspaceId && (activeTab === null || (activeTab === "configuration" && workspaceVisibilityLoaded && !workspaceIsolationControlsVisible)));
+  usePageContentReady(workspaceView.kind === "error" ? true : workspaceReady && activeTabReady, null, { enabled: Boolean(workspaceId) && !redirectingWorkspaceTab });
+
   if (workspaceQuery.isLoading || workspaceView.kind === "reconnecting") {
     return <p className="text-sm text-muted-foreground">Loading workspace…</p>;
   }
@@ -1026,7 +1024,6 @@ export function ExecutionWorkspaceDetail() {
     entityId: workspace.id,
     entityType: "execution_workspace" as const,
   };
-  const activePluginTab = workspacePluginTabItems.find((item) => item.value === activeTab) ?? null;
 
   if (activeTab === "configuration" && !workspaceVisibilityLoaded) return null;
   if (workspaceId && activeTab === "configuration" && !workspaceIsolationControlsVisible) {
