@@ -4,6 +4,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 export const TERMINAL_WORKSPACE_RETRY_MS = 5 * 60 * 1000;
 export const MAX_TERMINAL_WORKSPACE_TARGETS = 50;
 export const TERMINAL_WORKSPACE_BACKSTOP_MS = 60 * 60 * 1000;
+export const TERMINAL_WORKSPACE_ROTATION_PAGE_COOLDOWN_MS = 30 * 1000;
 export const TERMINAL_WORKSPACE_PLUGIN_HINT = "plugin-workspaces";
 
 export function notifyTerminalWorkspaceWork(transaction: object, hint?: string) {
@@ -100,11 +101,17 @@ export function registerTerminalWorkspaceWork(
           throw error;
         }
       }
-      const backstopDue = backstopArmed && Date.now() >= lastFullRotationAt + TERMINAL_WORKSPACE_BACKSTOP_MS;
-      if (startup || backstopDue || legacyDue || (continuing && Date.now() >= lastRotationPageAt + 1000)) {
+      const backstopDue = !continuing && backstopArmed && Date.now() >= lastFullRotationAt + TERMINAL_WORKSPACE_BACKSTOP_MS;
+      if (startup || backstopDue || legacyDue || (continuing && Date.now() >= lastRotationPageAt + TERMINAL_WORKSPACE_ROTATION_PAGE_COOLDOWN_MS)) {
         lastRotationPageAt = Date.now();
         if (!continuing) { lastFullRotationAt = Date.now(); backstopArmed = false; pluginRefresh = false; }
-        return service.sweepTerminalWorkspaces(50, signal, options);
+        try {
+          return await service.sweepTerminalWorkspaces(50, signal, options);
+        } finally {
+          const finishedAt = Date.now();
+          lastRotationPageAt = finishedAt;
+          if (!service.hasTerminalWorkspaceSweepContinuation()) lastFullRotationAt = finishedAt;
+        }
       }
       if (pendingCount() === 0 && !prelude) return { checked: 0 };
       const targets = takeTargets();
@@ -117,10 +124,14 @@ export function registerTerminalWorkspaceWork(
       }
     },
     hasPending: async () => {
-      if (canRun()) continuing = service.hasTerminalWorkspaceSweepContinuation();
+      const wasContinuing = continuing;
+      if (canRun()) {
+        continuing = service.hasTerminalWorkspaceSweepContinuation();
+        if (wasContinuing && !continuing) lastFullRotationAt = Date.now();
+      }
       if (!canRun()) next = Date.now() + TERMINAL_WORKSPACE_RETRY_MS;
-      else if (continuing) next = Math.max(Date.now(), lastRotationPageAt + 1000);
       else if (pendingCount() > 0 || pluginRefresh) next = Date.now();
+      else if (continuing) next = Math.max(Date.now(), lastRotationPageAt + TERMINAL_WORKSPACE_ROTATION_PAGE_COOLDOWN_MS);
       else {
         const deadline = await service.nextTerminalWorkspaceSweepAt();
         next = deadline === null ? null : deadline > Date.now()
@@ -128,7 +139,7 @@ export function registerTerminalWorkspaceWork(
         dueAt = next;
         recovered = true;
       }
-      if (backstopArmed && canRun()) {
+      if (!continuing && backstopArmed && canRun()) {
         const backstopAt = lastFullRotationAt + TERMINAL_WORKSPACE_BACKSTOP_MS;
         next = next === null ? backstopAt : Math.min(next, backstopAt);
       }
