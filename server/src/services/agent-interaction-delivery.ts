@@ -6,6 +6,7 @@ import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteract
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { currentPluginInteractionOrigin, withPluginInteractionOrigin } from "./plugin-interaction-context.js";
+import { postgresErrorCode } from "./transient-lock-contention.js";
 
 export const INTERACTION_DELIVERY_DENIED = "agent_interaction_delivery_denied";
 const DENIALS_KEY = "interactionPermissionDenials";
@@ -25,6 +26,17 @@ const record = (value: unknown): Record<string, unknown> =>
 const string = (value: unknown) => typeof value === "string" && value.length ? value : null;
 const ids = (value: unknown): string[] => Array.isArray(value)
   ? value.filter((entry): entry is string => typeof entry === "string") : [];
+
+async function retryQueuedInteractionTransaction<T>(attempt: () => Promise<T>): Promise<T> {
+  for (let retries = 0; ; retries += 1) {
+    try {
+      return await attempt();
+    } catch (error) {
+      const code = postgresErrorCode(error);
+      if (retries >= 4 || (code !== "40P01" && code !== "40001")) throw error;
+    }
+  }
+}
 
 export function agentInteractionDeliveryDenial(db: Executor, input: AgentInteractionInput) {
   return withPluginInteractionOrigin(undefined, () => agentInteractionDenial(db, input));
@@ -264,7 +276,7 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
 }> {
   if (run.status !== "queued") return { run, denied: false, denials: {} };
   const issueId = run.nativeIssueId ?? run.issueId ?? string(record(run.contextSnapshot).issueId);
-  return db.transaction(async tx => {
+  return retryQueuedInteractionTransaction(() => db.transaction(async tx => {
     if (issueId) await tx.select({ id: issues.id }).from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).for("update");
     const wakes = await tx.select().from(agentWakeupRequests).where(and(
@@ -322,7 +334,7 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
     }).where(eq(heartbeatRuns.id, current.id)).returning();
     if (assignment && issueId && allowed.size) await retainAllowedMessages(tx, current, issueId, [...allowed]);
     return { run: updated ?? current, denied, denials };
-  });
+  }));
 }
 
 export async function assertQueuedCommentInteractionDelivery(db: Executor, input: {
@@ -335,7 +347,7 @@ export async function assertQueuedCommentInteractionDelivery(db: Executor, input
 export async function recheckQueuedCommentInteractionDelivery(db: Db, input: {
   companyId: string; issueId: string; agentId: string; commentId: string; queueId: string;
 }) {
-  const denial = await db.transaction(async tx => {
+  const denial = await retryQueuedInteractionTransaction(() => db.transaction(async tx => {
     await tx.select({ id: issues.id }).from(issues).where(and(
       eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).for("update");
     const [wake] = await tx.select().from(agentWakeupRequests).where(and(
@@ -348,7 +360,7 @@ export async function recheckQueuedCommentInteractionDelivery(db: Db, input: {
     if (!pendingIds.includes(input.commentId)) return null;
     const checked = await filterQueuedInteractionComments(tx, { ...input, commentIds: pendingIds, wake, lock: true });
     return checked.denials[input.commentId] ?? null;
-  });
+  }));
   if (denial) throw forbidden("Queued agent input is no longer permitted.", {
     ...record(denial), deliveryCode: INTERACTION_DELIVERY_DENIED,
   });
