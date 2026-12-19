@@ -5,8 +5,6 @@ import {
   agents,
   approvals,
   budgetIncidents,
-  decisionBundles,
-  decisions,
   invites,
   issueApprovals,
   issueRecoveryActions,
@@ -19,11 +17,7 @@ import { inUuidArray } from "../database-id-filter.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { listAttentionExhaustedRuns } from "./attention-exhausted-runs.js";
-import {
-  getDecisionPresenceCacheToken,
-  isCompanyOpenDecisionsKnownEmpty,
-  markCompanyOpenDecisionsEmpty,
-} from "./decision-presence-cache.js";
+import { loadDecisionLane } from "./attention-decision-lane.js";
 import {
   issueSummaryMap,
   loadBlockedAttentionRootsFast,
@@ -97,7 +91,7 @@ function jsonbTruthy(expr: SQL) {
 function changeHashExpr(
   summaryOnly: boolean,
   dismissals: ReadonlyMap<string, unknown>,
-  idColumn: typeof approvals.id | typeof issueThreadInteractions.id | typeof decisions.id,
+  idColumn: typeof approvals.id | typeof issueThreadInteractions.id,
   keyPrefix: string,
   hashSql: SQL<string>,
 ) {
@@ -430,58 +424,6 @@ async function loadBlockedGraphLane(
     countedBlockerAttention,
     usedFastBlockedOrder: false,
   };
-}
-
-async function loadDecisionLane(options: AttentionSourceLaneOptions) {
-  const { readDb, companyId, summaryOnly, dismissals, includeAllSources, all, openDecisionLimit, timing } = options;
-  const cacheDb = options.cacheDb ?? readDb;
-  if (!includeAllSources) {
-    return { openDecisions: [], bundleRows: [] as Array<{ id: string; title: string }> };
-  }
-  return timing.time("lane_decisions", async () => {
-    if (isCompanyOpenDecisionsKnownEmpty(cacheDb, companyId)) {
-      return { openDecisions: [], bundleRows: [] as Array<{ id: string; title: string }> };
-    }
-    const cacheToken = getDecisionPresenceCacheToken(cacheDb);
-    const openDecisionQuery = readDb
-      .select({
-        id: decisions.id,
-        bundleId: decisions.bundleId,
-        originAgentId: decisions.originAgentId,
-        ruleKey: decisions.ruleKey,
-        title: decisions.title,
-        changeContent: changeHashExpr(
-          summaryOnly,
-          dismissals,
-          decisions.id,
-          "attention:decision:",
-          sql<string>`md5(jsonb_build_object('title', ${decisions.title}, 'body', ${decisions.body}, 'options', ${decisions.options})::text)`,
-        ),
-        body: summaryOnly ? sql<string>`''` : decisions.body,
-        status: decisions.status,
-        expiresAt: decisions.expiresAt,
-        originIssueId: decisions.originIssueId,
-        createdAt: decisions.createdAt,
-        updatedAt: decisions.updatedAt,
-      })
-      .from(decisions)
-      .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open")))
-      .orderBy(desc(decisions.updatedAt), desc(decisions.id));
-    const openDecisions = await (all ? openDecisionQuery : openDecisionQuery.limit(openDecisionLimit));
-    if (openDecisions.length === 0) {
-      markCompanyOpenDecisionsEmpty(cacheDb, companyId, cacheToken);
-    }
-    const bundleIds = !summaryOnly
-      ? [...new Set(openDecisions.map((decision) => decision.bundleId).filter((value): value is string => Boolean(value)))]
-      : [];
-    const bundleRows = bundleIds.length > 0
-      ? await readDb
-          .select({ id: decisionBundles.id, title: decisionBundles.title })
-          .from(decisionBundles)
-          .where(and(eq(decisionBundles.companyId, companyId), inArray(decisionBundles.id, bundleIds)))
-      : [];
-    return { openDecisions, bundleRows };
-  });
 }
 
 function loadJoinLane(options: AttentionSourceLaneOptions) {
