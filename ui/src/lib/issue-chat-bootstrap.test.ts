@@ -992,4 +992,35 @@ describe("early agent chat bootstrap adoption", () => {
       stop();
     }
   });
+
+  it("recovers background chat-bootstrap preloads when an early agent-chat bootstrap stalls past the share deadline", async () => {
+    vi.useFakeTimers();
+    const neverSettlingEarly = new Promise<EarlyAgentChatBootstrapPayload | null>(() => {});
+    (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] = {
+      prefix: "DEMO",
+      agentRef: "codie",
+      startedAt: Date.now(),
+      promise: neverSettlingEarly,
+    };
+
+    adoptHardLoadChatBootstrap(client);
+    const stop = scheduleBackgroundIssueChatBootstrap(client, {
+      companyId: "company-1",
+      priority: "sidebar",
+      getTargets: () => [{ id: "cold-after-stall", identifier: "ABC-88" }],
+    });
+
+    try {
+      // Stays deferred while within the early share deadline.
+      await vi.advanceTimersByTimeAsync(CHAT_BOOTSTRAP_SHARE_DEADLINE_MS - 500);
+      expect(chatBootstrap).not.toHaveBeenCalled();
+
+      // Once the early bootstrap exceeds the share deadline, settle + defer completes and preloads run.
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(chatBootstrap).toHaveBeenCalledTimes(1);
+      expect(chatBootstrap).toHaveBeenCalledWith("company-1", ["cold-after-stall"]);
+    } finally {
+      stop();
+    }
+  });
 });

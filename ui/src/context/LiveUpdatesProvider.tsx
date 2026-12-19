@@ -1706,7 +1706,8 @@ const CHAT_DECISION_PANEL_PREFIXES = [
 
 const CHAT_DECISION_PANEL_UNSCOPED_FRESH_MS = 2_000;
 
-const USER_DECISION_PANEL_UNSCOPED_ISSUE_ACTIONS = new Set([
+const UNSCOPED_DECISION_PANEL_ISSUE_ACTIONS = new Set([
+  "issue.thread_interaction_created",
   "issue.thread_interaction_accepted",
   "issue.thread_interaction_answered",
   "issue.thread_interaction_rejected",
@@ -1782,7 +1783,7 @@ function invalidateChatDecisionPanels(
   // `scoped: true`). Never blindly invalidate all mounted chat decision panels
   // on unrelated background task chatter.
   if (!scoped) {
-    if (entityType === "issue" && (!action || !USER_DECISION_PANEL_UNSCOPED_ISSUE_ACTIONS.has(action))) {
+    if (entityType === "issue" && (!action || !UNSCOPED_DECISION_PANEL_ISSUE_ACTIONS.has(action))) {
       return;
     }
     chatDecisionPanelUnscopedInvalidator.schedule(queryClient, companyId, false);

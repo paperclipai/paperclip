@@ -587,7 +587,6 @@ describe("LiveUpdatesProvider attention & scoped chat invalidations", () => {
           "issue.updated",
           "issue.created",
           "issue.status_decision_recorded",
-          "issue.thread_interaction_created",
         ].entries()) {
           socket!.onmessage?.({
             data: JSON.stringify(
@@ -602,7 +601,19 @@ describe("LiveUpdatesProvider attention & scoped chat invalidations", () => {
             ),
           });
         }
-        // Also an unscoped company-wide approval event during the <2s startup window must coalesce/defer.
+        // Unscoped direct-task question creation and company-wide approval during <2s startup coalesce past the freshness window.
+        socket!.onmessage?.({
+          data: JSON.stringify(
+            makeLiveEvent("activity.logged", {
+              entityType: "issue",
+              entityId: "direct-task-first-question",
+              action: "issue.thread_interaction_created",
+              actorType: "agent",
+              actorId: "agent-other",
+              recentSubtaskParentIds: [],
+            }),
+          ),
+        });
         socket!.onmessage?.({
           data: JSON.stringify(
             makeLiveEvent("activity.logged", {
@@ -620,6 +631,14 @@ describe("LiveUpdatesProvider attention & scoped chat invalidations", () => {
       expect(decisionReceiptsRead).toHaveBeenCalledTimes(1);
       expect(chatHandoffsRead).toHaveBeenCalledTimes(1);
 
+      // Once the 2s freshness window elapses, the coalesced unscoped fallback fires once so direct-task questions are not missed.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(700);
+      });
+      expect(pendingQuestionsRead).toHaveBeenCalledTimes(2);
+      expect(decisionReceiptsRead).toHaveBeenCalledTimes(2);
+      expect(chatHandoffsRead).toHaveBeenCalledTimes(2);
+
       // 3. An event targeting a tracked subtask of the visible chat invalidates immediately.
       await act(async () => {
         socket!.onmessage?.({
@@ -635,9 +654,9 @@ describe("LiveUpdatesProvider attention & scoped chat invalidations", () => {
         });
         await vi.advanceTimersByTimeAsync(300);
       });
-      expect(pendingQuestionsRead).toHaveBeenCalledTimes(2);
-      expect(decisionReceiptsRead).toHaveBeenCalledTimes(2);
-      expect(chatHandoffsRead).toHaveBeenCalledTimes(2);
+      expect(pendingQuestionsRead).toHaveBeenCalledTimes(3);
+      expect(decisionReceiptsRead).toHaveBeenCalledTimes(3);
+      expect(chatHandoffsRead).toHaveBeenCalledTimes(3);
 
       // 4. issue.conversation_session_started on the visible chat invalidates immediately.
       await act(async () => {
@@ -652,9 +671,9 @@ describe("LiveUpdatesProvider attention & scoped chat invalidations", () => {
         });
         await vi.advanceTimersByTimeAsync(300);
       });
-      expect(pendingQuestionsRead).toHaveBeenCalledTimes(3);
-      expect(decisionReceiptsRead).toHaveBeenCalledTimes(3);
-      expect(chatHandoffsRead).toHaveBeenCalledTimes(3);
+      expect(pendingQuestionsRead).toHaveBeenCalledTimes(4);
+      expect(decisionReceiptsRead).toHaveBeenCalledTimes(4);
+      expect(chatHandoffsRead).toHaveBeenCalledTimes(4);
     } finally {
       await act(async () => {
         root.unmount();
