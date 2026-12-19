@@ -1223,6 +1223,7 @@ export function aiConnectionService(db: Db) {
     runStartedAt: Date;
     attribution: AiConnectionAttribution & { identity: string };
     onLatched?: (failedRunIds: string[]) => void;
+    latchThreshold?: number;
   }): Promise<AiAuthenticationFailureOutcome> {
     return withAccountHomeSecretMutationLock(undefined, input.companyId, async () => {
       let recovered = false;
@@ -1269,7 +1270,7 @@ export function aiConnectionService(db: Db) {
           outcome = "recovered";
           return;
         }
-        const threshold = input.runId ? AI_AUTHENTICATION_FAILURE_LATCH_THRESHOLD : 1;
+        const threshold = input.runId ? input.latchThreshold ?? AI_AUTHENTICATION_FAILURE_LATCH_THRESHOLD : 1;
         const sameGeneration = and(
           sql`${heartbeatRuns.contextSnapshot}->'aiConnection'->>'identity' like ${`${grant.id}:%`}`,
           sql`${heartbeatRuns.contextSnapshot}->'aiConnection'->>'identity' like ${`%:${generation}`}`,
