@@ -157,7 +157,9 @@ describeEmbeddedPostgres("costService.windowSpend single-scan aggregation", () =
     }
 
     const nodes = flattenRawPlan(rawPlan);
-    expect(nodes.filter((n) => n["Relation Name"] === "cost_events")).toHaveLength(1);
+    const costEventScans = nodes.filter((n) => n["Relation Name"] === "cost_events");
+    expect(costEventScans).toHaveLength(1);
+    expect(Number(costEventScans[0]!["Actual Loops"] ?? 1)).toBe(1);
     expect(nodes.some((n) => n["Node Type"] === "Aggregate")).toBe(true);
     for (const node of nodes) {
       expect(Number(node["Temp Written Blocks"] ?? 0)).toBe(0);
