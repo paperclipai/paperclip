@@ -245,24 +245,54 @@ function findGitAuthenticationFailureCode(error: unknown): string | null {
   return null;
 }
 
+function findErrorInCauseChain<T>(
+  error: unknown,
+  match: (value: unknown) => value is T,
+): T | null {
+  for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth += 1) {
+    if (match(cause)) return cause;
+  }
+  return null;
+}
+
+function findProjectAccessDeniedError(error: unknown): ProjectAccessDeniedError | null {
+  return findErrorInCauseChain(error, (value): value is ProjectAccessDeniedError => value instanceof ProjectAccessDeniedError);
+}
+
+function findConfigurationIncompleteFailure(error: unknown): ConfigurationIncompleteFailure | null {
+  return findErrorInCauseChain(error, (value): value is ConfigurationIncompleteFailure => value instanceof ConfigurationIncompleteFailure);
+}
+
+function findWorkspaceValidationFailure(error: unknown) {
+  return findErrorInCauseChain(error, isWorkspaceValidationFailure);
+}
+
 function nonRetryablePreflightFailureCode(error: unknown): string | null {
-  if (error instanceof ProjectAccessDeniedError) return PROJECT_ACCESS_DENIED;
+  if (findProjectAccessDeniedError(error)) return PROJECT_ACCESS_DENIED;
   if (findSecretProviderAccessDenied(error)) return "permission_denied";
   const gitAuthCode = findGitAuthenticationFailureCode(error);
   if (gitAuthCode) return gitAuthCode;
-  if (error instanceof PaperclipRunnerProviderProfileError && error.code === ANTIGRAVITY_SWARM_UNAVAILABLE) return ANTIGRAVITY_SWARM_UNAVAILABLE;
-  if (error instanceof ChatControlRecoveryUnresolvedError)
-    return CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE;
-  if (
-    error instanceof HttpError &&
-    error.status === 409 &&
-    parseObject(error.details).code === "chat_failed_run_retry_not_authorized"
-  ) {
-    return "chat_failed_run_retry_not_authorized";
+  for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth += 1) {
+    if (cause instanceof PaperclipRunnerProviderProfileError && cause.code === ANTIGRAVITY_SWARM_UNAVAILABLE) {
+      return ANTIGRAVITY_SWARM_UNAVAILABLE;
+    }
+    if (cause instanceof ChatControlRecoveryUnresolvedError) {
+      return CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE;
+    }
+    if (!(cause instanceof HttpError)) continue;
+    const code = readNonEmptyString(parseObject(cause.details).code);
+    if (cause.status === 409 && code === "chat_failed_run_retry_not_authorized") {
+      return "chat_failed_run_retry_not_authorized";
+    }
+    if (
+      (cause.status === 403 || cause.status === 409 || cause.status === 422) &&
+      code &&
+      NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has(code)
+    ) {
+      return code;
+    }
   }
-  if (!(error instanceof HttpError) || (error.status !== 422 && error.status !== 403)) return null;
-  const code = readNonEmptyString(parseObject(error.details).code);
-  return code && NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has(code) ? code : null;
+  return null;
 }
 
 export const MAX_TURN_CONTINUATION_WAKE_REASON = "max_turns_continuation_retry";
@@ -385,12 +415,6 @@ function mergeAdapterRecoveryMetadata(input: {
         }
       : {}),
   };
-}
-
-function isConfigurationIncompleteFailure(
-  error: unknown,
-): error is ConfigurationIncompleteFailure {
-  return error instanceof ConfigurationIncompleteFailure;
 }
 
 type DotConfigurationIncompleteReason =
@@ -1451,14 +1475,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const accountingContention = isAccountingContentionError(err);
     const thrownMessage = accountingContention ? ACCOUNTING_CONTENTION_MESSAGE : withoutSqlStatementText(
       redactFailureText(err instanceof Error ? err.message : "Unknown adapter failure"), thrownFailureCause);
-    const workspaceValidationFailure = isWorkspaceValidationFailure(err)
-      ? err
-      : null;
-    const configurationIncompleteFailure = isConfigurationIncompleteFailure(
-      err,
-    )
-      ? err
-      : dotConfigIncompleteFailure(err, run);
+    const workspaceValidationFailure = findWorkspaceValidationFailure(err);
+    const configurationIncompleteFailure =
+      findConfigurationIncompleteFailure(err) ?? dotConfigIncompleteFailure(err, run);
     const recordedResponsibleUserDenialCode =
       normalizeResponsibleUserDenialCode(
         (await getRun(run.id).catch(() => null))?.errorCode,
@@ -1892,15 +1911,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // A missing secret/env binding is a known pre-dispatch configuration gap,
     // not an opaque setup crash. Surface it with its own errorCode so the
     // recovery path routes it to a human owner instead of looping retries.
-    const workspaceValidationSetupFailure = isWorkspaceValidationFailure(
+    const workspaceValidationSetupFailure = findWorkspaceValidationFailure(
       outerErr,
-    )
-      ? outerErr
-      : null;
+    );
     const configurationIncompleteSetupFailure =
-      isConfigurationIncompleteFailure(outerErr)
-        ? outerErr
-        : dotConfigIncompleteFailure(outerErr, run);
+      findConfigurationIncompleteFailure(outerErr) ??
+      dotConfigIncompleteFailure(outerErr, run);
     const unresolvedBaseRefSetupFailure = isUnresolvedWorkspaceBaseRefError(
       outerErr,
     )
@@ -2060,12 +2076,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // The structured failure payload drives the recovery notice and next
     // action, so it is persisted even when the agent lookup failed and the
     // agent-scoped stop metadata cannot be merged in.
+    const projectAccessDenied = findProjectAccessDeniedError(outerErr);
     const setupFailureDetails =
-      (outerErr instanceof ProjectAccessDeniedError
+      (projectAccessDenied
         ? {
             projectAccessDenied: {
-              projectId: outerErr.projectId,
-              ...(outerErr.reason === "private_project" ? { reason: outerErr.reason } : {}),
+              projectId: projectAccessDenied.projectId,
+              ...(projectAccessDenied.reason === "private_project"
+                ? { reason: projectAccessDenied.reason }
+                : {}),
             },
           }
         : null) ??
@@ -2240,7 +2259,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           // carries the interaction and escalates on exhaustion.
           const interactionOwnsRetry = isInteractionOwnedTransientSetupCode(livenessRun.errorCode)
             && isResolvedInteractionContinuationWakeContext(livenessRun.contextSnapshot);
-          const retry = await (isTransientWorkspacePreparationCode(livenessRun.errorCode) && !interactionOwnsRetry
+          const retry = await Promise.resolve(isTransientWorkspacePreparationCode(livenessRun.errorCode) && !interactionOwnsRetry
             ? livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE
               ? scheduleBoundedRetryForRun(livenessRun, failedAgent, RUNNER_REVISION_MISMATCH_RETRY)
               : livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE
