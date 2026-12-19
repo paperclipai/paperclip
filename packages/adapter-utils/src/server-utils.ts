@@ -4337,7 +4337,8 @@ function normalizeConfiguredPaperclipRuntimeSkills(
       asString(entry.name, ""),
     ).trim();
     const source = asString(entry.source, "").trim();
-    if (!key || !runtimeName || !source) continue;
+    // A cold listing carries the pinned name and version before any directory exists.
+    if (!key || !runtimeName || (!source && entry.sourceStatus !== "missing")) continue;
     out.push({
       key,
       runtimeName,

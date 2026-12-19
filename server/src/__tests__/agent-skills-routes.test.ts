@@ -979,7 +979,6 @@ describe("agent skill routes", () => {
     const localSkillDir = path.join(tempHome, "local-custom-skill");
     const bundles = path.join(tempHome, "runtime-context-assets", "bundles");
     const versionedDir = path.join(bundles, "a".repeat(64));
-    const unmaterializedDir = path.join(bundles, "b".repeat(64));
     const cursorSkillsHome = path.join(tempHome, ".cursor", "skills");
     await fs.mkdir(localSkillDir, { recursive: true });
     await fs.writeFile(path.join(localSkillDir, "SKILL.md"), "# Local skill\n", "utf8");
@@ -1012,7 +1011,7 @@ describe("agent skill routes", () => {
           runtimeName: buildSkillRuntimeName("github/acme/deploy", "deploy"),
           versionId: "ver-unmaterialized",
           currentVersionId: "ver-unmaterialized",
-          source: unmaterializedDir,
+          source: "",
           sourceStatus: "missing" as const,
           missingDetail: "The selected skill version will be materialized on the next run.",
         },
@@ -1080,8 +1079,8 @@ describe("agent skill routes", () => {
         });
         expect(fastRes.body.entries.find((entry: Record<string, unknown>) => entry.key === "paperclipai/paperclip/paperclip")?.state)
           .toBe(candidate.type === "cursor" ? "installed" : "configured");
-        expect(fastRes.body.entries.find((entry: Record<string, unknown>) => entry.key === "github/acme/deploy")?.state)
-          .toBe("missing");
+        expect(fastRes.body.entries.find((entry: Record<string, unknown>) => entry.key === "github/acme/deploy"))
+          .toMatchObject({ state: "missing", runtimeName: runtimeEntries[1]!.runtimeName, versionId: "ver-unmaterialized" });
         expect(fastRes.body.entries.find((entry: Record<string, unknown>) => entry.key === "company/company-1/local-custom")?.state)
           .toBe("available");
         expect(fastRes.body.entries.find((entry: Record<string, unknown>) => entry.key === "paperclipai/paperclip/slack"))

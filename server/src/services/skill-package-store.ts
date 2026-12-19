@@ -427,7 +427,8 @@ function rememberManifest(key: string, manifest: SkillPackageManifest, bytes: nu
 }
 export function skillPackagePaths(companyId: string, snapshotId: string) {
   if (![companyId, snapshotId].every(id => /^[a-f0-9-]{36}$/i.test(id))) throw new Error("Invalid skill package identity");
-  const parent = path.join(resolvePaperclipInstanceRoot(), "skills", companyId, "__packages__");
+  // Older servers trim UUID directories under __packages__ using a different lock.
+  const parent = path.join(resolvePaperclipInstanceRoot(), "skills", companyId, "__packages__", "v2");
   return { parent, directory: path.join(parent, snapshotId), manifest: path.join(parent, `${snapshotId}.json`) };
 }
 async function readBoundedObject(storage: StorageService, companyId: string, key: string, length: number, hash: string, signal: AbortSignal) {
