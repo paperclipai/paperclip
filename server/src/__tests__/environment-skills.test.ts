@@ -101,7 +101,9 @@ describeDatabase("environment managed skills", () => {
     const updated = { ...manifest, skills: [...manifest.skills!, extra], environmentDrivers:
       manifest.environmentDrivers!.map(driver => ({ ...driver, skillKeys: ["computer-use", extra.skillKey] })) };
     await db.update(plugins).set({ manifestJson: updated }).where(eq(plugins.id, pluginId));
-    await expect(environmentSkillConfig(db, companyId, environment, {}, false, true)).rejects.toMatchObject({ status: 422 });
+    await expect(environmentSkillConfig(db, companyId, environment, {}, false, true)).rejects.toMatchObject({
+      code: "configuration_incomplete", resultJson: { configurationIncomplete: { reason: "skill_unavailable" } },
+    });
     await environmentSkillConfig(db, companyId, environment, {});
     const empty = path.join(home, randomUUID());
     vi.stubEnv("PAPERCLIP_HOME", empty);
