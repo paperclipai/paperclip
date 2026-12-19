@@ -145,6 +145,63 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     } finally { vi.unstubAllGlobals(); }
   });
 
+  it("reports a supporting file whose body read aborts as a 422, not a raw abort", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Stalled body", issuePrefix: `T${companyId.slice(0, 6)}` });
+    const revision = "c".repeat(40);
+    vi.stubGlobal("fetch", async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes("/commits/")) return Response.json({ sha: revision });
+      if (url.includes("/git/trees/")) return Response.json({ tree: [{ path: "stalled/SKILL.md", type: "blob" }, { path: "stalled/reference.md", type: "blob" }] });
+      if (url.endsWith("/SKILL.md")) return new Response("---\nname: stalled\ndescription: A fixture\n---\n# Stalled\n");
+      if (url.endsWith("/reference.md")) {
+        // Headers arrive, then the body read is aborted, as ghFetch's timeout does mid-stream.
+        return new Response(new ReadableStream({
+          pull(controller) { controller.error(new DOMException("The operation was aborted due to timeout", "TimeoutError")); },
+        }));
+      }
+      return Response.json({ default_branch: "main" });
+    });
+    try {
+      await expect(svc.importFromSource(companyId, "https://github.com/acme/stalled")).rejects.toMatchObject({
+        status: 422,
+        message: expect.stringMatching(/Could not read the response from raw\.githubusercontent\.com/),
+      });
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("applies the GitHub per-response size cap to supporting file downloads", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Oversized body", issuePrefix: `T${companyId.slice(0, 6)}` });
+    const revision = "d".repeat(40);
+    const previousLimit = process.env.PAPERCLIP_GITHUB_MAX_RESPONSE_BYTES;
+    process.env.PAPERCLIP_GITHUB_MAX_RESPONSE_BYTES = "100";
+    vi.stubGlobal("fetch", async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes("/commits/")) return Response.json({ sha: revision });
+      if (url.includes("/git/trees/")) return Response.json({ tree: [{ path: "big/SKILL.md", type: "blob" }, { path: "big/reference.md", type: "blob" }] });
+      if (url.endsWith("/SKILL.md")) return new Response("---\nname: big\ndescription: A fixture\n---\n# Big\n");
+      if (url.endsWith("/reference.md")) {
+        // 101 bytes streamed with no content-length: only the running total can stop it.
+        return new Response(new ReadableStream({
+          start(controller) { controller.enqueue(new TextEncoder().encode("a".repeat(101))); controller.close(); },
+        }));
+      }
+      return Response.json({ default_branch: "main" });
+    });
+    try {
+      await expect(svc.importFromSource(companyId, "https://github.com/acme/big")).rejects.toMatchObject({
+        status: 422,
+        message: expect.stringMatching(/exceeds the 100 byte limit/),
+      });
+      expect(await db.select().from(companySkills).where(and(eq(companySkills.companyId, companyId), eq(companySkills.sourceType, "github")))).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+      if (previousLimit === undefined) delete process.env.PAPERCLIP_GITHUB_MAX_RESPONSE_BYTES;
+      else process.env.PAPERCLIP_GITHUB_MAX_RESPONSE_BYTES = previousLimit;
+    }
+  });
+
   it("keeps upstream changes dormant until explicit update and refreshes supporting-only changes", async () => {
     const companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Update cache", issuePrefix: `T${companyId.slice(0, 6)}` });

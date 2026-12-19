@@ -140,7 +140,16 @@ import {
 } from "@paperclipai/shared";
 import { resolveManagedProjectWorkspaceDir, resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
-import { ghFetch, gitHubApiBase, resolveRawGitHubUrl } from "./github-fetch.js";
+import {
+  ghFetch,
+  gitHubApiBase,
+  gitHubBodyReadError,
+  maxResponseBytes as maxGitHubResponseBytes,
+  readGitHubResponseJson,
+  readGitHubResponseText,
+  resolveRawGitHubUrl,
+  tooLarge as gitHubResponseTooLarge,
+} from "./github-fetch.js";
 import { agentService } from "./agents.js";
 import { listSkillUsageAgentRows, skillExistsForCompany } from "./company-skills-detail-queries.js";
 import { issueDocumentSelect, mapIssueDocumentRow } from "./documents.js";
@@ -1028,7 +1037,7 @@ async function fetchText(url: string) {
   if (!response.ok) {
     throw unprocessable(`Failed to fetch ${url}: ${response.status}`);
   }
-  return response.text();
+  return readGitHubResponseText(response, url);
 }
 
 async function fetchJson<T>(url: string): Promise<T> {
@@ -1040,7 +1049,7 @@ async function fetchJson<T>(url: string): Promise<T> {
   if (!response.ok) {
     throw unprocessable(`Failed to fetch ${url}: ${response.status}`);
   }
-  return response.json() as Promise<T>;
+  return readGitHubResponseJson<T>(response, url);
 }
 
 
@@ -7212,15 +7221,26 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         if (!response.body) throw unprocessable("Installed file response has no body.");
         const reader = response.body.getReader();
         const chunks: Uint8Array[] = [];
+        const responseLimit = maxGitHubResponseBytes();
+        let responseBytes = 0;
         try {
-          while (true) {
-            const part = await reader.read();
-            if (part.done) break;
-            bytes += part.value.byteLength;
-            if (bytes > MAX_SKILL_SNAPSHOT_BYTES) throw unprocessable("Skill exceeds package limits.");
-            chunks.push(part.value);
-          }
-        } finally { await reader.cancel(); reader.releaseLock(); }
+          try {
+            while (true) {
+              const part = await reader.read();
+              if (part.done) break;
+              responseBytes += part.value.byteLength;
+              if (responseBytes > responseLimit) throw gitHubResponseTooLarge(url, responseLimit);
+              bytes += part.value.byteLength;
+              if (bytes > MAX_SKILL_SNAPSHOT_BYTES) throw unprocessable("Skill exceeds package limits.");
+              chunks.push(part.value);
+            }
+          } finally { await reader.cancel(); reader.releaseLock(); }
+        } catch (err) {
+          // ghFetch's timeout stays armed while the body streams; report a stall
+          // or dropped connection as the same 422 as the other GitHub readers.
+          if (err instanceof HttpError) throw err;
+          throw gitHubBodyReadError(url);
+        }
         files.push(snapshotFile(entry.path, entry.kind, Buffer.concat(chunks)));
       }
       snapshots.set(skill.key, files);
