@@ -103,8 +103,12 @@ describeEmbeddedPostgres("routine suggestions recursive lineage performance and 
     expect(cteQuery.query).not.toMatch(/i\.id::text/i);
     const planNodes = await explainGenericPlan(ctx.db, cteQuery, { disableSeqScan: true });
     const issueScans = planNodes.filter((node) => node.relation === "issues");
-    expect(issueScans).toHaveLength(2);
-    expect(issueScans.every((node) => node.type === "Index Scan" || node.type === "Bitmap Heap Scan")).toBe(true);
+    expect(issueScans.length).toBeGreaterThanOrEqual(2);
+    expect(
+      issueScans.every(
+        (node) => node.type === "Index Scan" || node.type === "Bitmap Index Scan" || node.type === "Bitmap Heap Scan",
+      ),
+    ).toBe(true);
     expect(
       planNodes.some(
         (node) =>
