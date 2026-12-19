@@ -406,6 +406,11 @@ export type ExecutionWorkspaceServiceOptions = {
   // becomes terminal before it archives the workspace. A value of 0 disables
   // the cooldown. The default is 1 day.
   workspaceReaperCooldownDays?: number;
+  // The terminal-workspace reaper scans a closed worktree's git status in the
+  // background, one workspace at a time, so it can wait longer than an
+  // interactive close-readiness read. Interactive reads keep the scheduler's
+  // process-wide deadline (8 s by default). The default is 60 s.
+  workspaceReaperGitScanTimeoutMs?: number;
   // The reaper removes regenerable files (installed dependencies, build output,
   // tool caches) from a terminal workspace this long after its issue tree
   // becomes terminal. The worktree, its branch, its commits, and every source
@@ -616,12 +621,16 @@ async function runExpensiveGitStatus(input: {
   cwd: string;
   operation: string;
   fairnessKeys?: readonly string[];
+  timeoutMs?: number;
 }) {
   return workspaceGitOperationScheduler.run({
     workspacePath: input.cwd,
     args: input.args,
     operation: input.operation,
     fairnessKeys: input.fairnessKeys,
+    // Undefined keeps the scheduler's process-wide deadline for interactive
+    // reads; background callers can pass a longer deadline.
+    timeoutMs: input.timeoutMs,
     cacheTtlMs: 0,
     bypassSingleFlight: true,
     // Nested task worktrees can exceed the scheduler's 1 MiB default.
@@ -1000,7 +1009,7 @@ async function quarantineRestoreDirtyWorkspaceBranch(input: {
   }
 }
 
-async function inspectGitCloseReadiness(workspace: ExecutionWorkspace): Promise<{
+async function inspectGitCloseReadiness(workspace: ExecutionWorkspace, timeoutMs?: number): Promise<{
   git: ExecutionWorkspaceCloseGitReadiness | null;
   warnings: string[];
   statusInspectionSucceeded: boolean;
@@ -1100,6 +1109,7 @@ async function inspectGitCloseReadiness(workspace: ExecutionWorkspace): Promise<
           `workspace:${workspace.id}`,
           ...(workspace.sourceIssueId ? [`issue:${workspace.sourceIssueId}`] : []),
         ],
+        timeoutMs,
       })).stdout;
       for (const line of statusOutput.split(/\r?\n/)) {
         if (!line) continue;
@@ -1645,12 +1655,16 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   const destroyRemoteLease: DestroyRemoteWorkspaceLease = input => opts.destroyRemoteWorkspaceLease
     ? opts.destroyRemoteWorkspaceLease(input)
     : import("./environment-runtime.js").then(({ environmentRuntimeService }) => environmentRuntimeService(db).destroyRemoteWorkspaceLease(input));
-  async function inspectWorkspace(workspace: ExecutionWorkspace, recoveryPullRequest?: { number: number; headSha: string }) {
+  async function inspectWorkspace(
+    workspace: ExecutionWorkspace,
+    recoveryPullRequest?: { number: number; headSha: string },
+    gitStatusTimeoutMs?: number,
+  ) {
     if (readRemoteWorkspaceAuthority(workspace.metadata)) {
       const state = await inspectRemoteWorkspacePersistence(db, workspace);
       return { statusInspectionSucceeded: state.ready, warnings: state.reason ? [state.reason] : [], git: null };
     }
-    if (workspace.providerType !== "plugin") return (opts.inspectGitCloseReadiness ?? inspectGitCloseReadiness)(workspace);
+    if (workspace.providerType !== "plugin") return (opts.inspectGitCloseReadiness ?? inspectGitCloseReadiness)(workspace, gitStatusTimeoutMs);
     const [row] = await db.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, workspace.id), eq(executionWorkspaces.companyId, workspace.companyId)));
     if (!row) throw notFound("Workspace is unavailable");
     let state;
@@ -2111,6 +2125,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     0,
     (opts.workspaceReaperCooldownDays ?? 1) * 24 * 60 * 60 * 1000,
   );
+  const workspaceReaperGitScanTimeoutMs =
+    typeof opts.workspaceReaperGitScanTimeoutMs === "number"
+    && Number.isFinite(opts.workspaceReaperGitScanTimeoutMs)
+      ? opts.workspaceReaperGitScanTimeoutMs
+      : 60_000;
   const workspaceCompactionDelayMs = typeof opts.workspaceCompactionDelayMs === "number"
     ? Math.max(0, opts.workspaceCompactionDelayMs)
     : null;
@@ -2439,7 +2458,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     }
 
     const [current, currentHeadSha, currentBranchName] = await Promise.all([
-      inspectWorkspace(toExecutionWorkspace(workspace)),
+      inspectWorkspace(toExecutionWorkspace(workspace), undefined, workspaceReaperGitScanTimeoutMs),
       readGitStdout(["rev-parse", "HEAD"], workspacePath).catch(() => null),
       readGitStdout(["symbolic-ref", "--quiet", "--short", "HEAD"], workspacePath).catch(() => null),
     ]);
@@ -4422,7 +4441,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         let inspection = readinessByWorkingTree.get(readinessKey);
         const inspectionStartedAt = now().getTime();
         if (!inspection) {
-          inspection = inspectWorkspace(toExecutionWorkspace(workspace), recoveryPullRequest);
+          inspection = inspectWorkspace(toExecutionWorkspace(workspace), recoveryPullRequest, workspaceReaperGitScanTimeoutMs);
           readinessByWorkingTree.set(readinessKey, inspection);
         }
         const inspected = await inspection;

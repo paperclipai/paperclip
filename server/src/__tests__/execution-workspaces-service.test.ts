@@ -614,6 +614,51 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     }
   });
 
+  it("gives the reaper's close-readiness git status scan a longer deadline than an interactive read", async () => {
+    const seed = await seedTerminalWorkspace({ mergedPr: true });
+    const scan = vi.spyOn(workspaceGitOperationScheduler, "run");
+    try {
+      await svc.getCloseReadiness(seed.executionWorkspaceId);
+      const interactive = scan.mock.calls
+        .map(([input]) => input)
+        .filter((input) => input.operation === "execution_workspaces.close_readiness_status");
+      expect(interactive.length).toBeGreaterThan(0);
+      expect(interactive.every((input) => input.timeoutMs === undefined)).toBe(true);
+
+      scan.mockClear();
+      expect(await svc.sweepTerminalWorkspaces()).toMatchObject({ archived: 1 });
+      const reaper = scan.mock.calls
+        .map(([input]) => input)
+        .filter((input) => input.operation === "execution_workspaces.close_readiness_status");
+      expect(reaper.length).toBeGreaterThan(0);
+      expect(reaper.every((input) => input.timeoutMs === 60_000)).toBe(true);
+    } finally {
+      scan.mockRestore();
+    }
+  }, 20_000);
+
+  it("honors a configured reaper git scan deadline", async () => {
+    const seed = await seedTerminalWorkspace({ mergedPr: true });
+    const service = executionWorkspaceService(db, {
+      resolvePullRequestDetails: async (companyId, reference) =>
+        pullRequestDetailsByKey.get(`${companyId}:${reference.number}`)
+        ?? { state: "unknown" as const, headRef: null, headSha: null },
+      workspaceReaperCooldownDays: 0,
+      workspaceReaperGitScanTimeoutMs: 90_000,
+    });
+    const scan = vi.spyOn(workspaceGitOperationScheduler, "run");
+    try {
+      expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 1 });
+      const reaper = scan.mock.calls
+        .map(([input]) => input)
+        .filter((input) => input.operation === "execution_workspaces.close_readiness_status");
+      expect(reaper.length).toBeGreaterThan(0);
+      expect(reaper.every((input) => input.timeoutMs === 90_000)).toBe(true);
+    } finally {
+      scan.mockRestore();
+    }
+  }, 20_000);
+
   it("backs off unchanged terminal candidates while unrelated commits wake the worker", async () => {
     await seedTerminalWorkspace();
     let clock = Date.now();
