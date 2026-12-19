@@ -56,6 +56,36 @@ function gitCacheExpirationRemovedWorkspace(workspace: Parameters<typeof readGit
     && Number.isSafeInteger(expiration.generation) && expiration.generation === workspace.metadata?.lifecycleGeneration;
 }
 
+function shouldReopenClosedBoundExecutionWorkspace(
+  workspace: ExecutionWorkspace,
+  issueId: string,
+): boolean {
+  if (workspace.status !== "archived" && workspace.status !== "cleanup_failed") {
+    return false;
+  }
+  if (
+    gitCacheExpirationRemovedWorkspace(
+      workspace as Parameters<typeof readGitCacheExpiration>[0],
+    ) ||
+    readTaskDirectoryRetention(workspace) !== null
+  ) {
+    return true;
+  }
+  if (workspace.sourceIssueId !== issueId) {
+    return false;
+  }
+  if (workspace.cleanupReason?.startsWith("issue_terminal") === true) {
+    return true;
+  }
+  return (
+    workspace.providerType === "plugin" &&
+    workspace.mode === "isolated_workspace" &&
+    workspace.cleanupReason === null &&
+    workspace.metadata?.workspaceProviderRetired !== true &&
+    !workspace.metadata?.workspaceProviderRemoval
+  );
+}
+
 export async function resolveSshAuthenticationBeforeRouting(input: {
   agentDefaultEnvironmentId: string | null;
   lowTrustIssueEnvironmentId: string | null;
@@ -452,11 +482,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   }
   if (existingExecutionWorkspace && issueId && !controllerOnly && !fresh
     && existingExecutionWorkspace.id === readNonEmptyString(issueRef?.executionWorkspaceId)
-    && (existingExecutionWorkspace.status === "archived" || existingExecutionWorkspace.status === "cleanup_failed")
-    && (gitCacheExpirationRemovedWorkspace(existingExecutionWorkspace as Parameters<typeof readGitCacheExpiration>[0])
-      || readTaskDirectoryRetention(existingExecutionWorkspace) !== null
-      || (existingExecutionWorkspace.sourceIssueId === issueId
-        && existingExecutionWorkspace.cleanupReason?.startsWith("issue_terminal") === true))) {
+    && shouldReopenClosedBoundExecutionWorkspace(existingExecutionWorkspace, issueId)) {
     const [boundIssue] = await db.select({ id: issues.id, companyId: issues.companyId, projectId: issues.projectId })
       .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId)));
     if (!boundIssue) throw new Error("Execution workspace issue is unavailable");
