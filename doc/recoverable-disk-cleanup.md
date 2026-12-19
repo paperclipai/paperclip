@@ -18,6 +18,12 @@ reconsider a held bundle. A missing bundle is restored from the authorized
 version on demand. The [package cache](skill-package-storage.md) has its
 own capacity limit and durability checks.
 
+The package reader now uses `<instance>/skills/<company>/__packages__/v2/`.
+Earlier servers use UUID directories directly under `__packages__/` and a
+different lock. Each generation trims only its own directories. Allow room
+for both during an upgrade. Keep old copies until earlier processes have
+stopped and you have verified their durable storage or recovery sources.
+
 The old `PAPERCLIP_SKILL_VERSION_RETENTION_*` settings only applied to the
 retired version-directory worker and have no effect on shared assets.
 During a rolling upgrade, older processes may still hold paths under

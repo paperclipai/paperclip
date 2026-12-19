@@ -2,7 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { and, eq, inArray } from "drizzle-orm";
 import { companySkillRepositorySnapshots as snapshots, type Db } from "@paperclipai/db";
-import { withDirectoryPublicationLock } from "@paperclipai/adapter-utils/workspace-restore-merge";
+import { tryWithDirectoryMergeLock } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 
 /** Never traverse a symlink below the configured instance root. */
@@ -76,7 +76,7 @@ export async function trimSkillPackageCache(db: Db, companyId: string, directory
       if (error.code !== "ENOENT") throw error;
       return null;
     });
-    if (!stat) return null;
+    if (!stat?.isDirectory()) return null;
     return { id, location, receipt, lastUsed: used.get(location) ?? stat.mtimeMs,
       // Include an upper bound on block rounding and directory/manifest overhead.
       bytes: receipt ? receipt.totalBytes + receipt.fileCount * 8192 : 64 * 1024 * 1024 };
@@ -95,13 +95,15 @@ export async function trimSkillPackageCache(db: Db, companyId: string, directory
     // A storage outage must not discard the last recoverable copy. Keep the
     // excess until the next cold fill can confirm a durable copy independently.
     if (byId.has(entry.id) && !await verifyDurable(entry.id, signal)) break;
-    let removed = false;
-    await withDirectoryPublicationLock(entry.location, async () => {
-      if (activePackages.has(entry.location) || (used.get(entry.location) ?? entry.lastUsed) > entry.lastUsed) return;
+    if (signal.aborted) break;
+    // Publication holds the same lock. A future cold fill can retry a busy tree.
+    const removed = await tryWithDirectoryMergeLock(entry.location, async () => {
+      await ensureSkillCacheDirectory(entry.location);
+      if (signal.aborted || activePackages.has(entry.location) || (used.get(entry.location) ?? entry.lastUsed) > entry.lastUsed) return;
       await fs.rm(entry.location, { recursive: true, force: true });
       await fs.rm(path.join(parent, `${entry.id}.json`), { force: true });
       used.delete(entry.location);
-      removed = true;
+      return true;
     });
     if (!removed) continue;
     bytes -= entry.bytes;

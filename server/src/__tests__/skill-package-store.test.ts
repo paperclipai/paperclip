@@ -1,3 +1,4 @@
+import { withDirectoryPublicationLock } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { describeSkillVersion, installSkillVersion } from "../services/native-runtime/runtime-context.js";
 import { removeRuntimeAssetTree, runtimeAssetPaths } from "../services/native-runtime/runtime-asset-retention.js";
 import { skillPackageRuntime } from "../services/skill-package-runtime.js";
@@ -958,6 +959,46 @@ describe.skipIf(!support.supported)("external skill packages", () => {
       expect(await second).toEqual(skillPackageManifest(files));
       expect(read).toHaveBeenCalledOnce();
     } finally { release(); await Promise.allSettled([first, second]); }
+  });
+
+  it("keeps older package readers and their cleanup separate during an upgrade", async () => {
+    const f = await fixture();
+    const paths = skillPackagePaths(f.companyId, f.id);
+    const legacy = path.join(home, "instances", process.env.PAPERCLIP_INSTANCE_ID ?? "default", "skills", f.companyId, "__packages__", f.id);
+    await fs.mkdir(legacy, { recursive: true });
+    const marker = path.join(legacy, "held-by-old-reader");
+    await fs.writeFile(marker, "held");
+    await f.store.withPackage(f.companyId, f.id, async root => {
+      expect(root).toBe(paths.directory);
+      expect(await fs.readFile(marker, "utf8")).toBe("held");
+      await fs.rm(legacy, { recursive: true });
+      expect(await fs.readFile(path.join(root, files[0]!.path), "utf8")).toBe(files[0]!.content);
+    });
+  });
+
+  it("skips a busy trim candidate and preserves it when verification is cancelled", async () => {
+    const f = await fixture();
+    await f.resolve();
+    const { directory, parent } = skillPackagePaths(f.companyId, f.id);
+    const later = new Date(Date.now() + 60_000);
+    for (let i = 0; i < 9; i++) {
+      const other = path.join(parent, randomUUID());
+      await fs.mkdir(other);
+      await fs.utimes(other, later, later);
+    }
+    const trim = (verify: () => Promise<boolean>, signal?: AbortSignal) =>
+      packageCache.trimSkillPackageCache(db, f.companyId, path.join(parent, "latest"), verify, signal);
+    const verified = vi.fn(async () => true);
+    await withDirectoryPublicationLock(directory, async () => {
+      const deadline = AbortSignal.timeout(1500);
+      await Promise.race([trim(verified), new Promise((_, reject) =>
+        deadline.addEventListener("abort", () => reject(new Error("Trim waited on an active publisher")), { once: true }))]);
+    });
+    expect(verified).toHaveBeenCalledOnce();
+    const controller = new AbortController();
+    await trim(async () => { controller.abort(); return true; }, controller.signal);
+    expect(controller.signal.aborted).toBe(true);
+    expect((await fs.stat(directory)).isDirectory()).toBe(true);
   });
 
   it("keeps warm preparation responsive while a read-triggered cache trim verifies storage", async () => {

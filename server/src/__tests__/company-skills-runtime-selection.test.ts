@@ -1,6 +1,6 @@
+import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, companyMemberships, companySkillSources, companySkills, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, projectAccessMembers, projects, projectSkillSources } from "@paperclipai/db";
@@ -19,6 +19,7 @@ const describeDatabase = support.supported ? describe : describe.skip;
 describeDatabase("selected runtime skill reconciliation", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
+  let cleanupHome: (() => void) | undefined;
   let home: string;
   const previousHome = process.env.PAPERCLIP_HOME;
   const previousPrivacy = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
@@ -27,7 +28,7 @@ describeDatabase("selected runtime skill reconciliation", () => {
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("runtime-skill-selection-");
     db = createDb(database.connectionString);
-    home = await fs.mkdtemp(path.join(os.tmpdir(), "runtime-skill-selection-"));
+    ({ home, cleanup: cleanupHome } = createIsolatedTestHome());
     process.env.PAPERCLIP_HOME = home;
     process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce";
     await db.insert(companies).values({ id: companyId, name: "Runtime selection", issuePrefix: `RS${companyId.slice(0, 6)}` });
@@ -40,7 +41,7 @@ describeDatabase("selected runtime skill reconciliation", () => {
     if (previousPrivacy === undefined) delete process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
     else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = previousPrivacy;
     await database?.cleanup();
-    if (home) await fs.rm(home, { recursive: true, force: true });
+    cleanupHome?.();
   });
 
   it("delivers the real legacy operational selection on cold and repeated reads", async () => {
