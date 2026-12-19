@@ -44,6 +44,7 @@ export const help: Record<string, string> = {
   maxTurnsPerRun: "Maximum number of agentic turns (tool calls) per heartbeat run.",
   command: "The command to execute (e.g. node, python).",
   localCommand: "Override the path to the CLI command you want the adapter to call (e.g. /usr/local/bin/claude, codex, opencode).",
+  selfManagedReadiness: "Declare that a custom command (e.g. a wrapper or sandbox launcher) runs its own readiness check. Skips the managed CLI version and hello probes during Test and agent verification.",
   args: "Command-line arguments, comma-separated.",
   extraArgs: "Extra CLI arguments for local adapters, comma-separated.",
   envVars: "Environment variables injected into the adapter process. Use plain values or secret references.",
@@ -112,6 +113,7 @@ export function ToggleField({
   checked: boolean;
   onChange: (v: boolean) => void;
   toggleTestId?: string;
+  configSection?: import("../adapters/types").AdapterConfigSection;
 }) {
   return (
     <div className="flex items-center justify-between">
