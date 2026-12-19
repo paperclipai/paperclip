@@ -2,8 +2,18 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agentRuntimeState, agents, companies, createDb } from "@paperclipai/db";
-import { readProviderRateLimits, type ProviderRateLimitSnapshot } from "@paperclipai/shared";
-import { recordAgentProviderRateLimits, preservedAccountRuntimeState } from "../services/agent-provider-rate-limits.js";
+import {
+  PROVIDER_LIMIT_EVIDENCE_AFTER_KEY,
+  readProviderLimitEvidenceAfter,
+  readProviderRateLimits,
+  type ProviderRateLimitSnapshot,
+} from "@paperclipai/shared";
+import {
+  markAgentProviderLimitAccountChange,
+  providerLimitAccountChangeState,
+  recordAgentProviderRateLimits,
+  preservedAccountRuntimeState,
+} from "../services/agent-provider-rate-limits.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
@@ -137,7 +147,28 @@ describePostgres("agent provider rate limits", () => {
   });
 
   it("preserves only account keys", () => {
-    expect(preservedAccountRuntimeState({ providerRateLimits: { a: 1 }, other: 2 })).toEqual({ providerRateLimits: { a: 1 } });
+    const at = "2026-11-05T15:00:00.000Z";
+    expect(preservedAccountRuntimeState({
+      providerRateLimits: { schema: "paperclip.provider.rate_limits.v1", provider: "openai", windows: [], credits: null, limitReached: null, observedAt: at },
+      [PROVIDER_LIMIT_EVIDENCE_AFTER_KEY]: at,
+      other: 2,
+    })).toEqual({
+      providerRateLimits: {
+        schema: "paperclip.provider.rate_limits.v1", provider: "openai", windows: [], credits: null, limitReached: null, observedAt: at,
+      },
+      [PROVIDER_LIMIT_EVIDENCE_AFTER_KEY]: at,
+    });
     expect(preservedAccountRuntimeState(null)).toEqual({});
+    expect(providerLimitAccountChangeState(new Date(at))).toEqual({ [PROVIDER_LIMIT_EVIDENCE_AFTER_KEY]: at });
+  });
+
+  it("marks a provider-limit account change on runtime state", async () => {
+    const binding = await seed();
+    const at = "2026-11-05T15:00:00.000Z";
+    await recordAgentProviderRateLimits(db, binding, notice(snapshot({ observedAt: at, windows: [fiveHour(70)] })));
+    await markAgentProviderLimitAccountChange(db, binding, new Date(at));
+    const row = await db.select().from(agentRuntimeState).where(eq(agentRuntimeState.agentId, binding.agentId)).then((rows) => rows[0]!);
+    expect(readProviderRateLimits(row.stateJson)).toBeNull();
+    expect(readProviderLimitEvidenceAfter(row.stateJson)).toBe(at);
   });
 });
