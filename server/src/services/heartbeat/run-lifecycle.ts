@@ -27,9 +27,9 @@ import {
   shouldRequireIssueCommentForWake,
 } from "./queue.js";
 import {
-  HEARTBEAT_RUN_TERMINAL_STATUSES,
   DETACHED_PROCESS_ERROR_CODE,
 } from "./recovery.js";
+import { isHeartbeatRunTerminalStatus } from "./terminal-status.js";
 import { normalizeAgentNameKey } from "./retries.js";
 import {
   type RunSessionOutcome,
@@ -278,6 +278,13 @@ const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
 
 export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   "project_access_denied",
+  "permission_denied",
+  "github_repo_not_accessible",
+  "github_auth_required",
+  "codex_auth_required",
+  "ephemeral_execution_configuration_required",
+  "task_workspace_binding_unavailable",
+  "plugin_workspace_owner_mismatch",
   "low_trust_isolation_unavailable",
   "low_trust_requires_isolated_workspace",
   "low_trust_boundary_mismatch",
@@ -319,13 +326,7 @@ interface MaxTurnContinuationPolicy {
   delayMs: number;
 }
 
-export function isHeartbeatRunTerminalStatus(
-  status: string | null | undefined,
-): status is (typeof HEARTBEAT_RUN_TERMINAL_STATUSES)[number] {
-  return HEARTBEAT_RUN_TERMINAL_STATUSES.includes(
-    status as (typeof HEARTBEAT_RUN_TERMINAL_STATUSES)[number],
-  );
-}
+export { isHeartbeatRunTerminalStatus };
 
 export function isHeartbeatRunRuntimeStatusActive(
   status: string | null | undefined,

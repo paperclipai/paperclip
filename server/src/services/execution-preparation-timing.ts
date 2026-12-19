@@ -40,7 +40,14 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "assigned_mcp" | "tool_authority" | "companion_selection" | "runner_binary"
   | "github_stop" | "coordinator_release" | "instruction_checkpoint"
   | "instruction_changes" | "warm_release" | "instruction_collection"
-  | "attachment_staging" | "warm_restore" | "span_persistence" | "state_migration";
+  | "attachment_staging" | "warm_restore" | "span_persistence" | "state_migration"
+  | "retire_superseded_warm" | "wait_warm_settled" | "retire_ended_sandbox_warm"
+  | "retire_warm_entry" | "warm_session_close" | "warm_instruction_collection"
+  | "refresh_warm_projection" | "accounting_history" | "plugin_task_describe"
+  | "instruction_copy_check" | "retire_released_controller" | "startup_context_fallback"
+  | "usage_delivery" | "instruction_rehydrate" | "review_run" | "runner_env"
+  | "plugin_task_owner" | "plugin_task_credentials" | "plugin_task_credential_handoff"
+  | "plugin_task_resume_lookup";
 
 export type ExecutionPhase =
   | "skills.inventory" | "skills.inventory.wait" | "skills.inventory.bundled" | "skills.inventory.releases"

@@ -39,6 +39,9 @@ import {
   assertTaskWorkspaceSourceProjectAccess,
 } from "./task-workspace-access.js";
 import { forbidden, conflict } from "../errors.js";
+import { PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "./plugin-workspace-lifecycle-error.js";
+
+export { isPluginWorkspaceLifecycleChangedError, PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "./plugin-workspace-lifecycle-error.js";
 
 export { callWorkspaceProvider } from "./plugin-workspace-preparation.js";
 export type { WorkspaceWorkers } from "./project-workspace-provider.js";
@@ -439,7 +442,7 @@ export async function preparePluginWorkspace(
       (current.metadata?.lifecycleGeneration ?? 0) !==
         (workspace.metadata?.lifecycleGeneration ?? 0)
     ) {
-      throw conflict("Workspace lifecycle changed; reopen before preparing", { code: "plugin_workspace_lifecycle_changed" });
+      throw conflict("Workspace lifecycle changed; reopen before preparing", { code: PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE });
     }
     if (taskLease) await authorize(replacement ? workspace.id : undefined);
     const replacementScope = replacement && taskLease ? and(

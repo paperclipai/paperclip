@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import {
   Download,
@@ -37,17 +37,23 @@ import {
   stripArtifactThumbnailSize,
   withArtifactThumbnailSize,
 } from "@/components/artifacts/thumbnail-url";
+import { useResolvedTheme } from "@/context/ThemeContext";
 import { queryKeys } from "@/lib/queryKeys";
-import { relativeTime } from "@/lib/utils";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { cn, relativeTime } from "@/lib/utils";
 import { RecordMediaPreviewDialog } from "./RecordMediaPreviewDialog";
+import { RecordUnresolvedImagePlaceholder } from "./RecordUnresolvedImagePlaceholder";
 import { formatRecordByteSize } from "./record-utils";
+import {
+  buildRecordMarkdownImageIndex,
+  extractResolvedMarkdownImageAssetIds,
+  isRelativeMarkdownImagePath,
+  resolveRelativeRecordImage,
+  type RecordMarkdownImageCandidate,
+} from "./record-markdown-images";
 
 const RECORD_DOCUMENT_CONTENT_CLASS =
   "paperclip-edit-in-place-content min-h-(--sz-220px) text-sm leading-7";
-
-function resolveRecordMarkdownImageSrc(src: string): string {
-  return withArtifactThumbnailSize(src, 512) ?? src;
-}
 
 export interface RecordDocumentDiffRequest {
   leftRevisionNumber?: number | null;
@@ -61,6 +67,7 @@ interface RecordDocumentSectionProps {
   body: string | null;
   document: RecordDocumentSummary | null;
   attachments?: readonly RecordHydratedAttachment[];
+  relatedImageCandidates?: readonly RecordMarkdownImageCandidate[];
   userLabels?: ReadonlyMap<string, string>;
   agentLabels?: ReadonlyMap<string, string>;
   mentions?: MentionOption[];
@@ -288,7 +295,7 @@ function RecordDocumentHistoryMenu({
             <span>v{latestRevNumber}</span>
           </Button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="w-80 p-1.5">
+        <DropdownMenuContent align="end" className={cn("w-80 p-1.5", ANALYTICS_WORK_CONTENT_CLASS)}>
           <div className="flex items-center justify-between border-b border-border/60 px-2 py-1.5">
             <span className="text-xs font-medium text-foreground">
               Document revisions
@@ -459,6 +466,7 @@ export function RecordDocumentSection({
   body,
   document,
   attachments = [],
+  relatedImageCandidates = [],
   userLabels,
   agentLabels,
   mentions,
@@ -470,6 +478,7 @@ export function RecordDocumentSection({
   onUploadInlineAttachment,
   onRemoveInlineAttachment,
 }: RecordDocumentSectionProps) {
+  const theme = useResolvedTheme();
   const savedBody = document?.body ?? body ?? "";
   const [editing, setEditing] = useState(false);
   const [draftBody, setDraftBody] = useState(savedBody);
@@ -505,13 +514,40 @@ export function RecordDocumentSection({
     return () => cancelAnimationFrame(frame);
   }, [editing]);
 
+  const markdownImageIndex = useMemo(
+    () => buildRecordMarkdownImageIndex(attachments, relatedImageCandidates),
+    [attachments, relatedImageCandidates],
+  );
+
   const attachmentByContentPath = useMemo(() => {
-    const map = new Map<string, RecordHydratedAttachment>();
+    const map = new Map<string, RecordHydratedAttachment>(markdownImageIndex.byContentPath);
     for (const att of attachments) {
       map.set(att.contentPath, att);
     }
     return map;
-  }, [attachments]);
+  }, [attachments, markdownImageIndex]);
+
+  const resolveRecordMarkdownImageSrc = useCallback(
+    (src: string): string | null => {
+      if (isRelativeMarkdownImagePath(src)) {
+        const matched = resolveRelativeRecordImage(src, markdownImageIndex, {
+          theme: theme === "dark" ? "dark" : "light",
+        });
+        if (!matched) return null;
+        return withArtifactThumbnailSize(matched.contentPath, 512) ?? matched.contentPath;
+      }
+      return withArtifactThumbnailSize(src, 512) ?? src;
+    },
+    [markdownImageIndex, theme],
+  );
+
+  const renderUnresolvedRecordImage = useCallback(
+    ({ src, alt, title }: { src: string; alt: string; title?: string }) => {
+      if (!isRelativeMarkdownImagePath(src)) return null;
+      return <RecordUnresolvedImagePlaceholder src={src} alt={alt} title={title} />;
+    },
+    [],
+  );
 
   /**
    * Unified notes gallery list: all unique attachments bound to the page
@@ -531,16 +567,29 @@ export function RecordDocumentSection({
     return items;
   }, [attachments, savedBody]);
 
+  const resolvedInlineAssetIds = useMemo(
+    () =>
+      extractResolvedMarkdownImageAssetIds(savedBody, markdownImageIndex, {
+        theme: theme === "dark" ? "dark" : "light",
+      }),
+    [markdownImageIndex, savedBody, theme],
+  );
+
   /**
    * Inline note media embeds to render below/with the Markdown prose:
-   * excludes images already rendered inline via `![...](path)` in `savedBody`.
+   * excludes images already rendered inline via `![...](path)` in `savedBody`
+   * (whether referenced by canonical contentPath or resolved relative path).
    */
   const inlineMediaAttachments = useMemo(
     () =>
       notesGalleryAttachments.filter(
-        (att) => !(att.mediaKind === "image" && savedBody.includes(att.contentPath)),
+        (att) =>
+          !(
+            att.mediaKind === "image" &&
+            (savedBody.includes(att.contentPath) || resolvedInlineAssetIds.has(att.assetId))
+          ),
       ),
-    [notesGalleryAttachments, savedBody],
+    [notesGalleryAttachments, resolvedInlineAssetIds, savedBody],
   );
 
   const handleCancel = () => {
@@ -781,9 +830,11 @@ export function RecordDocumentSection({
         {savedBody.trim() ? (
           <div className="px-1.5">
             <MarkdownBody
+              replayContent="work"
               className="paperclip-edit-in-place-content text-sm leading-7"
               linkIssueReferences
               resolveImageSrc={resolveRecordMarkdownImageSrc}
+              renderUnresolvedImage={renderUnresolvedRecordImage}
               onImageClick={handleImageClick}
             >
               {savedBody}

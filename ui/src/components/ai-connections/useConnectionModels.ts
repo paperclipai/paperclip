@@ -8,7 +8,7 @@ import {
   type AiProviderRouting,
   type AiRuntimeConnectionBinding,
 } from "@paperclipai/shared";
-import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { agentsApi } from "@/api/agents";
 import { useQueryView } from "@/components/QueryView";
 import { queryKeys } from "@/lib/queryKeys";
@@ -110,14 +110,14 @@ export function useConnectionModelsState(
   companyId: string | null | undefined,
   binding: AiConnectionBinding | undefined,
   harness: string,
+  agentId?: string,
 ) {
-  const accounts = useQuery({
-    queryKey: ["ai-connections", companyId],
-    queryFn: () => aiConnectionsApi.list(companyId!),
-    enabled: Boolean(companyId && binding),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
+  const accounts = useQuery(
+    aiConnectionsQueryOptions(companyId, {
+      agentId,
+      enabled: Boolean(binding),
+    }),
+  );
   const connection = accounts.data?.connections.find((c) =>
     binding?.mode === "responsible_user"
       ? c.provider === binding.provider && c.isDefault && c.ownerUserId === accounts.data?.currentUserId && c.ownership === "personal"
@@ -186,6 +186,7 @@ export function useConnectionModels(
   companyId: string | null | undefined,
   binding: AiConnectionBinding | undefined,
   harness: string,
+  agentId?: string,
 ) {
-  return useConnectionModelsState(companyId, binding, harness).connectionModels;
+  return useConnectionModelsState(companyId, binding, harness, agentId).connectionModels;
 }

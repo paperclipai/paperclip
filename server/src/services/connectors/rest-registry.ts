@@ -119,6 +119,7 @@ import { FINNHUB_TOOLS, isFinnhubConnection, isCurrentFinnhubCatalogEntry, finnh
 import { SHORT_IO_TOOLS, isShortIoConnection, isCurrentShortIoCatalogEntry, shortIoClient, shortIoRisk } from "./short-io/index.js";
 import { WAVE7_REST_CONNECTORS } from "./rest-registry-wave7.js";
 import { WAVE8_REST_CONNECTORS } from "./rest-registry-wave8.js";
+import { PARTNER_REST_CONNECTORS } from "./rest-registry-partner.js";
 
 type Connection = { transport: string; config?: Record<string, unknown> };
 type CatalogEntry = { toolName: string; versionHash: string; schemaHash: string | null; riskLevel: string };
@@ -846,6 +847,7 @@ export const REST_CONNECTORS: readonly RestConnector[] = [
   },
   ...WAVE7_REST_CONNECTORS,
   ...WAVE8_REST_CONNECTORS,
+  ...PARTNER_REST_CONNECTORS,
 ];
 
 export function restConnectorFor(connection: Connection): RestConnector | undefined {

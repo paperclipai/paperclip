@@ -8,12 +8,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { SidebarAccountMenu } from "./SidebarAccountMenu";
 
-const listCloudStacksMock = vi.hoisted(() => vi.fn());
 const mockUsePluginSlots = vi.hoisted(() => vi.fn());
-
-vi.mock("@/api/cloud", () => ({
-  cloudApi: { listStacks: listCloudStacksMock },
-}));
 
 vi.mock("@/api/auth", () => ({
   authApi: {
@@ -83,18 +78,13 @@ describe("SidebarAccountMenu plugin slots", () => {
     (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
     container = document.createElement("div");
     document.body.appendChild(container);
-    listCloudStacksMock.mockReset();
-    listCloudStacksMock.mockResolvedValue({
-      stacks: [{ stackSlug: "acme", role: "owner", isCurrent: true }],
-      slackFeedback: { href: "https://slack.com/app_redirect?channel=C123" },
-    });
   });
 
   afterEach(() => {
     container.remove();
   });
 
-  it("renders sidebarFooterAction and skips /api/cloud/stacks when both sidebar slots are provided by plugins", async () => {
+  it("renders sidebarFooterAction and sidebarAccountMenuAction plugin slots", async () => {
     mockUsePluginSlots.mockImplementation(({ slotTypes }: { slotTypes: string[] }) => {
       if (slotTypes.includes("sidebarFooterAction")) {
         return {
@@ -156,36 +146,6 @@ describe("SidebarAccountMenu plugin slots", () => {
 
     expect(container.querySelector('[data-testid="plugin-slot-slack-feedback"]')?.textContent).toBe("Slack feedback (plugin)");
     expect(document.body.querySelector('[data-testid="plugin-slot-account-invite"]')?.textContent).toBe("Invite (plugin)");
-    expect(listCloudStacksMock).not.toHaveBeenCalled();
-
-    await act(async () => root.unmount());
-  });
-
-  it("falls back to legacy cloud portfolio links when no plugin occupies the slots", async () => {
-    mockUsePluginSlots.mockReturnValue({
-      slots: [],
-      isLoading: false,
-      errorMessage: null,
-      error: null,
-      retry: vi.fn(),
-    });
-
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const root = createRoot(container);
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={client}>
-          <TooltipProvider>
-            <SidebarAccountMenu deploymentMode="authenticated" />
-          </TooltipProvider>
-        </QueryClientProvider>,
-      );
-    });
-    await act(async () => {
-      await Promise.resolve();
-    });
-
-    expect(listCloudStacksMock).toHaveBeenCalledTimes(1);
 
     await act(async () => root.unmount());
   });

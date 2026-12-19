@@ -6,7 +6,7 @@ import type { AgentRunner, AgentRunnerChoice, AiConnectionBinding } from "@paper
 import { needsClaudeSetupQualification, qualifyClaudeSetup } from "../lib/qualify-claude-setup";
 import { blocksAgentCreate, runOnboardingConnectionTest } from "../lib/onboarding-connection-test";
 import { agentComputerAwaitsHire, agentComputerHostsLogin, useAgentComputerLogin } from "../lib/agent-computer-login";
-import { agentHarnessType, agentRunner, ANTIGRAVITY_GENERATED_MODEL_CATALOG } from "@paperclipai/shared";
+import { agentHarnessType, agentRunner, ANTIGRAVITY_GENERATED_MODEL_CATALOG, parseManagedAiHarnessChoiceId } from "@paperclipai/shared";
 import { PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
 import { adaptersApi, type AdapterInfo } from "../api/adapters";
 import { healthApi } from "@/api/health";
@@ -19,8 +19,16 @@ import {
   type CloudTrialInferenceStatusCompat,
 } from "@/lib/cloud-trial-gate";
 import { aiProviderForAdapter } from "./ai-connections/AiConnectionField";
+import {
+  buildManagedAiHarnessAdapterConfig,
+  managedAiHarnessBinding,
+  type ManagedAiHarnessOption,
+} from "./ai-connections/managed-harness";
 import { useConnectionModelsState } from "./ai-connections/useConnectionModels";
+import { useManagedAiHarnessChoices } from "./new-agent/ManagedAiHarnessTiles";
 import { OnboardingGatewaySetup } from "./onboarding/OnboardingGatewaySetup";
+import { OnboardingManagedHarnessStep } from "./onboarding/OnboardingManagedHarnessStep";
+import { AppLogo } from "@/pages/apps/AppLogo";
 import { randomAgentAppearance, resolveAgentAppearance, agentAppearanceSchema } from "@paperclipai/shared";
 import { OnboardingCharacter } from "./onboarding/OnboardingCharacter";
 import { useCallback, useEffect, useState, useMemo, useRef } from "react";
@@ -68,6 +76,7 @@ import { agentsApi } from "../api/agents";
 import { approvalsApi } from "../api/approvals";
 import { agentChatsApi } from "../api/agentChats";
 import { environmentsApi } from "../api/environments";
+import { companyEnvironmentsQuery } from "../lib/company-environments-query";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import {
   resolveAdapterTestEnvironmentId,
@@ -507,6 +516,7 @@ function OnboardingWizardInner({
       && typeof saved.createdCompanyId === "string" && (!existingCompanyId || existingCompanyId === saved.createdCompanyId)
       && typeof saved.openedClaudeSessionId === "string" ? saved.openedClaudeSessionId : null);
   const [sourcePicked, setSourcePicked] = useState(Boolean(openedClaudeSessionId));
+  const [selectedManagedHarnessKey, setSelectedManagedHarnessKey] = useState<string | null>(null);
   const [desktopNudgeDismissedFor, setDesktopNudgeDismissedFor] = useState<string | null>(null);
   const modelSourceContainer = useRef<HTMLDivElement>(null);
   const [setupNameConflict, setSetupNameConflict] = useState<string | null>(null);
@@ -642,6 +652,7 @@ function OnboardingWizardInner({
       setConnectPhase("idle");
     }
     setRestoredSetup(null);
+    setSelectedManagedHarnessKey(null);
     dismissedLoginResumesRef.current.clear();
     setGatewayConnection(undefined);
     connectedProviderRef.current = null;
@@ -789,13 +800,12 @@ function OnboardingWizardInner({
   // managed-sandbox-only redirect (see AgentConfigForm.tsx:618-640). A render
   // must not throw, so a resolver error yields no login environment rather
   // than an error boundary.
-  const { data: loginEnvironmentList = [], isSuccess: loginEnvironmentsReady, isFetching: loginEnvironmentsFetching, isError: loginEnvironmentsFailed, refetch: refetchLoginEnvironments } = useQuery({
-    queryKey: createdCompanyId
-      ? queryKeys.environments.list(createdCompanyId)
-      : ["environments", "none"],
-    queryFn: () => environmentsApi.list(createdCompanyId!),
-    enabled: Boolean(createdCompanyId) && effectiveOnboardingOpen && step === 4,
-  });
+  const { data: loginEnvironmentList = [], isSuccess: loginEnvironmentsReady, isFetching: loginEnvironmentsFetching, isError: loginEnvironmentsFailed, refetch: refetchLoginEnvironments } = useQuery(
+    companyEnvironmentsQuery(createdCompanyId, {
+      enabled: effectiveOnboardingOpen && step === 4,
+      refetchOnWindowFocus: true,
+    }),
+  );
   const { data: instanceSettingsForLogin, isSuccess: loginSettingsReady, isFetching: loginSettingsFetching, isError: loginSettingsFailed, refetch: refetchLoginSettings } = useQuery({
     queryKey: queryKeys.instance.settings,
     queryFn: () => instanceSettingsApi.get(),
@@ -977,8 +987,7 @@ function OnboardingWizardInner({
     experimentalSettingsForLogin?.enableManagedSandboxOnly,
   ]);
   const resolvedLoginEnvironmentId = loginEnvironmentResolution.environmentId;
-  const loginEnvironmentSettingsReady = loginEnvironmentsReady && loginSettingsReady && loginPolicyReady
-    && !loginEnvironmentsFetching && !loginSettingsFetching && !loginPolicyFetching;
+  const loginEnvironmentSettingsReady = loginEnvironmentsReady && loginSettingsReady && loginPolicyReady;
   const runnerDiscovery = useQuery({
     queryKey: queryKeys.adapters.availability(createdCompanyId, resolvedLoginEnvironmentId),
     queryFn: () => adaptersApi.list({ companyId: createdCompanyId!, environmentId: resolvedLoginEnvironmentId }),
@@ -994,7 +1003,7 @@ function OnboardingWizardInner({
     : runner;
   const runnerDiscoveryReady = !needsRunnerDiscovery
     || (loginEnvironmentSettingsReady
-      && runnerDiscovery.isSuccess && !runnerDiscovery.isFetching && resolvedRunner !== undefined);
+      && runnerDiscovery.isSuccess && resolvedRunner !== undefined);
   const runnerDiscoveryError = needsRunnerDiscovery && (loginEnvironmentsFailed || loginSettingsFailed || loginPolicyFailed)
     ? "Could not load execution environment settings. Retry setup."
     : needsRunnerDiscovery && (runnerDiscoveryView.kind === "error")
@@ -1138,6 +1147,7 @@ function OnboardingWizardInner({
       effectiveOnboardingOpen &&
       step === 4 &&
       !sourcePicked &&
+      !selectedManagedHarnessKey &&
       Boolean(createdCompanyId) &&
       candidateSupportsPty &&
       Boolean(resumeLoginTarget) &&
@@ -1146,11 +1156,11 @@ function OnboardingWizardInner({
   });
   useEffect(() => {
     const session = activeOnboardingLoginSessionQuery.data;
-    if (!session || sourcePicked || step !== 4) return;
+    if (!session || sourcePicked || selectedManagedHarnessKey || step !== 4) return;
     if (dismissedLoginResumesRef.current.has(session.sessionId)) return;
     setCredentialMode("subscription");
     setSourcePicked(true);
-  }, [activeOnboardingLoginSessionQuery.data, sourcePicked, step]);
+  }, [activeOnboardingLoginSessionQuery.data, selectedManagedHarnessKey, sourcePicked, step]);
   useEffect(() => {
     hiringAgentRef.current = null;
     if (step === 4) {
@@ -1158,7 +1168,7 @@ function OnboardingWizardInner({
       setAdapterEnvLoading(false);
     }
     return () => { connectAttemptRef.current++; };
-  }, [effectiveOnboardingOpen, createdCompanyId, adapterType, credentialMode, step]);
+  }, [effectiveOnboardingOpen, createdCompanyId, adapterType, credentialMode, selectedManagedHarnessKey, step]);
 
   const candidateRequiresAgent = environmentLoginRequiresAgent(loginHost, loginEnvironmentCapabilities);
   const loginComputer = useAgentComputerLogin({
@@ -1226,9 +1236,53 @@ function OnboardingWizardInner({
     return listed;
   }, [disabledTypes, antigravityAvailable]);
   const offeredSourceTypes = useMemo(() => new Set(recommendedAdapters.map((a) => a.type)), [recommendedAdapters]);
+  const availableManagedBaseHarnesses = useMemo(() => {
+    const listedAdapters = runnerDiscovery.data ?? allAdapters;
+    if (listedAdapters && listedAdapters.length > 0) {
+      return listedAdapters
+        .filter(
+          (adapter) =>
+            adapter.loaded &&
+            !adapter.disabled &&
+            adapter.supportedRunners?.length !== 0 &&
+            !disabledTypes.has(adapter.type) &&
+            (!cloudInstance || harnessPolicy.isCloudHarnessAllowed(adapter.type)),
+        )
+        .map((adapter) => adapter.type);
+    }
+    return listUIAdapters()
+      .filter(
+        (adapter) =>
+          !disabledTypes.has(adapter.type) &&
+          (!cloudInstance || harnessPolicy.isCloudHarnessAllowed(adapter.type)),
+      )
+      .map((adapter) => adapter.type);
+  }, [allAdapters, cloudInstance, disabledTypes, harnessPolicy, runnerDiscovery.data]);
+  const managedHarnesses = useManagedAiHarnessChoices({
+    companyId: createdCompanyId,
+    open: effectiveOnboardingOpen && step === 4,
+    availableBaseHarnesses: availableManagedBaseHarnesses,
+  });
+  const activeManagedHarness = useMemo(
+    () =>
+      selectedManagedHarnessKey
+        ? managedHarnesses.find((item) => item.pluginKey === selectedManagedHarnessKey) ?? null
+        : null,
+    [managedHarnesses, selectedManagedHarnessKey],
+  );
 
   const sourceSelected =
-    sourcePicked && recommendedAdapters.some((opt) => opt.type === adapterType);
+    sourcePicked &&
+    (selectedManagedHarnessKey
+      ? Boolean(activeManagedHarness)
+      : recommendedAdapters.some((opt) => opt.type === adapterType));
+  useEffect(() => {
+    if (selectedManagedHarnessKey && !activeManagedHarness) {
+      setSelectedManagedHarnessKey(null);
+      setSourcePicked(false);
+      setConnectPhase("idle");
+    }
+  }, [activeManagedHarness, selectedManagedHarnessKey]);
 
   const desktopOnboardingDestination = cloudInstance && mobileOnboardingViewport
     ? cloudDesktopOnboardingUrl(cloudInstance, window.location.origin)
@@ -1308,7 +1362,7 @@ function OnboardingWizardInner({
           agent.status !== "terminated" && agent.pauseReason !== "setup"
           && agent.name.trim().toLowerCase() === agentName.trim().toLowerCase());
         const existing = sourceSelected ? sameName.find(agent => agentHarnessType(agent.adapterType, agent.adapterConfig)
-          === agentHarnessType(adapterType)) : undefined;
+          === (activeManagedHarness ? activeManagedHarness.baseHarness : agentHarnessType(adapterType))) : undefined;
         if (existing) { restoring = true; return existing; }
         // A same-name record may already be complete; choose its provider before adopting it.
         if (!sourceSelected && sameName.length) {
@@ -1316,11 +1370,19 @@ function OnboardingWizardInner({
           return null;
         }
       }
-      const provisionalAdapter = disabledTypes.has("process") ? recommendedAdapters[0]?.type : "process";
+      const provisionalAdapter = disabledTypes.has("process")
+        ? (recommendedAdapters[0]?.type ?? managedHarnesses[0]?.baseHarness)
+        : "process";
       if (!sourceSelected && !provisionalAdapter) throw new Error("No agent adapters are available on this instance.");
-      const createAdapter = sourceSelected ? adapterType : provisionalAdapter!;
+      const createAdapter = sourceSelected
+        ? (activeManagedHarness ? activeManagedHarness.baseHarness : adapterType)
+        : provisionalAdapter!;
       const wireCreateAdapter = createAdapter === "antigravity_runtime" ? "paperclip_runner" : createAdapter;
-      const wireCreateConfig = createAdapter === "antigravity_runtime" ? { provider: "acpx", acpxAgent: "antigravity" } : {};
+      const wireCreateConfig = sourceSelected && activeManagedHarness
+        ? buildManagedAiHarnessAdapterConfig(activeManagedHarness)
+        : createAdapter === "antigravity_runtime"
+          ? { provider: "acpx", acpxAgent: "antigravity" }
+          : {};
       if (!stillTheSameCompany(companyId) || mobileDesktopHandoffAvailableRef.current) return null;
       setSetupAgentId(id);
       return agentsApi.create(companyId, {
@@ -1329,7 +1391,7 @@ function OnboardingWizardInner({
       // The name-only record is held in setup and has no selected harness yet.
       // Apply the runner only once a real source is chosen; sending a native
       // runner with the provisional process adapter is an invalid combination.
-      ...(sourceSelected && createAdapter !== "antigravity_runtime" ? { runner } : {}),
+      ...(sourceSelected && !activeManagedHarness && createAdapter !== "antigravity_runtime" ? { runner } : {}),
       adapterConfig: wireCreateConfig,
       metadata: { setupAdapterPending: !sourceSelected },
       onboardingFirstAgent: true, runtimeConfig: buildNewAgentRuntimeConfig({ heartbeatEnabled: false }),
@@ -1457,6 +1519,7 @@ function OnboardingWizardInner({
     setCredentialMode("subscription");
     setConnectPhase("idle");
     setSourcePicked(false);
+    setSelectedManagedHarnessKey(null);
     connectedProviderRef.current = null;
     setGatewayConnection(undefined);
     setAdapterEnvResult(null);
@@ -1690,12 +1753,23 @@ function OnboardingWizardInner({
 
   const setupSnapshot = (step === 3 || step === 4) && setupPrepared && setupAgentId && !createdAgentId && !loading
     ? JSON.stringify({ name: agentName.trim() || AGENT_ROLE_LABELS[agentRole], appearance: agentAppearance,
-      ...(sourceSelected && runnerDiscoveryReady ? {
-        adapterType: requestAdapterType, ...(isAntigravity ? {} : { runner }),
-        adapterConfig: buildAdapterConfig(),
-        defaultEnvironmentId: resolvedLoginEnvironmentId, runtimeConfig: buildSetupRuntimeConfig(),
-        metadata: { ...restoredSetup?.metadata, setupAdapterPending: false },
-      } : {}),
+      ...(sourceSelected && (activeManagedHarness || runnerDiscoveryReady)
+        ? activeManagedHarness
+          ? {
+              adapterType: activeManagedHarness.baseHarness,
+              runner: "auto",
+              adapterConfig: buildManagedAiHarnessAdapterConfig(activeManagedHarness),
+              defaultEnvironmentId: resolvedLoginEnvironmentId,
+              runtimeConfig: buildSetupRuntimeConfig(undefined, managedAiHarnessBinding(activeManagedHarness)),
+              metadata: { ...restoredSetup?.metadata, setupAdapterPending: false },
+            }
+          : {
+              adapterType: requestAdapterType, ...(isAntigravity ? {} : { runner }),
+              adapterConfig: buildAdapterConfig(),
+              defaultEnvironmentId: resolvedLoginEnvironmentId, runtimeConfig: buildSetupRuntimeConfig(),
+              metadata: { ...restoredSetup?.metadata, setupAdapterPending: false },
+            }
+        : {}),
     })
     : null;
   useEffect(() => {
@@ -1750,10 +1824,7 @@ function OnboardingWizardInner({
         let managedSandboxOnly: boolean;
         try {
           const [list, generalSettings, experimentalSettings] = await Promise.all([
-            queryClient.ensureQueryData({
-              queryKey: queryKeys.environments.list(createdCompanyId),
-              queryFn: () => environmentsApi.list(createdCompanyId),
-            }),
+            queryClient.ensureQueryData(companyEnvironmentsQuery(createdCompanyId)),
             queryClient.ensureQueryData({
               queryKey: queryKeys.instance.settings,
               queryFn: () => instanceSettingsApi.get(),
@@ -2157,6 +2228,95 @@ function OnboardingWizardInner({
         );
         setLoading(false);
       }
+    }
+  }
+
+  async function handleConnectManagedHarness(managed: ManagedAiHarnessOption) {
+    if (!createdCompanyId || loading) return;
+    const companyId = createdCompanyId;
+    const attempt = ++connectAttemptRef.current;
+    hiringAgentRef.current = attempt;
+    const isCurrent = () => stillTheSameCompany(companyId) && connectAttemptRef.current === attempt;
+    setLoading(true);
+    setError(null);
+    const hireName = agentName.trim() || AGENT_ROLE_LABELS[agentRole];
+    const managedConfig = buildManagedAiHarnessAdapterConfig(managed);
+    const managedBinding = managedAiHarnessBinding(managed);
+    try {
+      if (createdAgentId) {
+        const existingAgent = await agentsApi.get(createdAgentId, companyId);
+        if (!isCurrent()) return;
+        await agentsApi.update(
+          createdAgentId,
+          {
+            name: hireName,
+            appearance: agentAppearance,
+            adapterType: managed.baseHarness,
+            runner: "auto",
+            adapterConfig: managedConfig,
+            ...(restoredSetup?.companyId === companyId && restoredSetup.defaultEnvironmentId
+              ? { defaultEnvironmentId: resolvedLoginEnvironmentId }
+              : {}),
+            runtimeConfig: buildSetupRuntimeConfig(existingAgent, managedBinding),
+          },
+          companyId,
+        );
+        if (!isCurrent()) return;
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
+        setConnectAnalyticsOverride({
+          outcome: "api_key",
+          adapterType: managed.baseHarness,
+          provider: managed.slug,
+        });
+        setStep(5);
+        return;
+      }
+
+      await setupSave.current.catch(() => {});
+      if (!isCurrent()) return;
+      const hire = await agentsApi.hire(companyId, {
+        ...(setupAgentId ? { setupAgentId } : {}),
+        name: hireName,
+        appearance: agentAppearance,
+        role: agentRole,
+        ...(restoredSetup?.companyId === companyId ? { reportsTo: restoredSetup.reportsTo } : {}),
+        adapterType: managed.baseHarness,
+        adapterConfig: managedConfig,
+        onboardingFirstAgent: true,
+        ...(restoredSetup?.companyId === companyId && restoredSetup.defaultEnvironmentId
+          ? { defaultEnvironmentId: resolvedLoginEnvironmentId }
+          : {}),
+        runtimeConfig: buildSetupRuntimeConfig(undefined, managedBinding),
+      });
+      if (!isCurrent()) return;
+      if (hire.approval) {
+        await approvalsApi.approve(
+          hire.approval.id,
+          "Approved during onboarding first-agent setup.",
+        );
+        queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(companyId) });
+      }
+      queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
+      setCreatedAgentId(hire.agent.id);
+      setConnectAnalyticsOverride({
+        outcome: "api_key",
+        adapterType: managed.baseHarness,
+        provider: managed.slug,
+      });
+      setStep(5);
+    } catch (err) {
+      if (!isCurrent()) return;
+      captureOnboardingStepFailed({
+        step: "connect_model",
+        reason: "agent_create_failed",
+        companyId,
+        provider: managed.slug,
+        adapterType: managed.baseHarness,
+      });
+      setError(err instanceof Error ? err.message : "Failed to create agent");
+    } finally {
+      if (hiringAgentRef.current === attempt) hiringAgentRef.current = null;
+      if (isCurrent()) setLoading(false);
     }
   }
 
@@ -2641,22 +2801,59 @@ function OnboardingWizardInner({
                   <div ref={modelSourceContainer}>
                     <ModelSourceTiles
                       label="Model source"
-                      sources={recommendedAdapters.map((opt) => ({
-                        id: opt.type,
-                        label: CONNECT_SOURCE_NAMES[opt.type] ?? opt.label,
-                        icon: <ModelSourceMark type={opt.type} Fallback={opt.icon} />,
-                      }))}
+                      sources={[
+                        ...managedHarnesses.map((managed) => ({
+                          id: managed.choiceId,
+                          label: managed.label,
+                          icon: (
+                            <AppLogo
+                              name={managed.label}
+                              brandKey={managed.slug}
+                              logoUrl={managed.logoUrl}
+                              darkLogoUrl={managed.darkLogoUrl}
+                              size={24}
+                              compact
+                            />
+                          ),
+                        })),
+                        ...recommendedAdapters.map((opt) => ({
+                          id: opt.type,
+                          label: CONNECT_SOURCE_NAMES[opt.type] ?? opt.label,
+                          icon: <ModelSourceMark type={opt.type} Fallback={opt.icon} />,
+                        })),
+                      ]}
                       mode={null}
-                      selectedId={sourceSelected ? adapterType : null}
+                      selectedId={activeManagedHarness ? activeManagedHarness.choiceId : sourceSelected ? adapterType : null}
                       collapsed={sourceSelected}
                       onSelect={(id) => {
                         if (sourceSelected) return;
+                        const managedPluginKey = parseManagedAiHarnessChoiceId(id);
+                        if (managedPluginKey) {
+                          const matched = managedHarnesses.find((item) => item.pluginKey === managedPluginKey);
+                          if (!matched) return;
+                          captureOnboardingModelSourceSelected({
+                            adapterType: matched.baseHarness,
+                            provider: matched.slug,
+                            credentialMode: "api_key",
+                            companyId: createdCompanyId,
+                          });
+                          setSelectedManagedHarnessKey(matched.pluginKey);
+                          setSourcePicked(true);
+                          setConnectPhase("ready");
+                          setGatewayConnection(undefined);
+                          connectedProviderRef.current = null;
+                          setError(null);
+                          setAdapterEnvResult(null);
+                          setAdapterEnvError(null);
+                          return;
+                        }
                         captureOnboardingModelSourceSelected({
                           adapterType: id,
                           provider: aiProviderForAdapter(id) ?? id,
                           credentialMode: "subscription",
                           companyId: createdCompanyId,
                         });
+                        setSelectedManagedHarnessKey(null);
                         setSourcePicked(true);
                         setAdapterType(id);
                         setCredentialMode("subscription");
@@ -2673,7 +2870,7 @@ function OnboardingWizardInner({
                       }}
                     />
 
-                    {adapterRegistryLoaded && recommendedAdapters.length === 0 && (
+                    {adapterRegistryLoaded && recommendedAdapters.length === 0 && managedHarnesses.length === 0 && (
                       <p role="status" className="text-sm text-muted-foreground">
                         Claude, Codex, Grok, and Antigravity are unavailable on this instance. Ask an administrator to enable one,
                         or exit setup and choose New Agent on the Agents page to use another provider.
@@ -2681,7 +2878,43 @@ function OnboardingWizardInner({
                     )}
                   </div>
 
-                  {sourceSelected && createdCompanyId && isOnboardingAdapterType(adapterType) && (
+                  {sourceSelected && createdCompanyId && activeManagedHarness && (
+                    <OnboardingManagedHarnessStep
+                      managedHarness={activeManagedHarness}
+                      preparingEnvironment={!setupPrepared && !createdAgentId && !setupError}
+                      setupError={setupError}
+                      loading={loading}
+                      error={visibleError}
+                      canSubmit={Boolean(agentName.trim())}
+                      onPrimarySubmitRef={step4PrimarySubmitRef}
+                      onBack={() => {
+                        connectAttemptRef.current++;
+                        hiringAgentRef.current = null;
+                        setLoading(false);
+                        setSelectedManagedHarnessKey(null);
+                        setSourcePicked(false);
+                        setConnectPhase("idle");
+                        setError(null);
+                      }}
+                      onSubmit={() => {
+                        if (Date.now() - lastStep4EnterAtRef.current > 250) {
+                          captureOnboardingStepSubmitted({
+                            step: "connect_model",
+                            via: "button",
+                            companyId: createdCompanyId,
+                          });
+                        }
+                        void handleConnectManagedHarness(activeManagedHarness);
+                      }}
+                      onRetrySetup={() => {
+                        setSetupError(false);
+                        setError(null);
+                        setSetupAttempt((n) => n + 1);
+                      }}
+                    />
+                  )}
+
+                  {sourceSelected && createdCompanyId && !activeManagedHarness && isOnboardingAdapterType(adapterType) && (
                     <ProviderAuthStep
                       key={createdCompanyId}
                       companyId={createdCompanyId}

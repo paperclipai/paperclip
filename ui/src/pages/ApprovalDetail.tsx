@@ -8,6 +8,8 @@ import { approvalsApi } from "../api/approvals";
 import { accessApi } from "../api/access";
 import { buildCompanyUserProfileMap } from "../lib/company-members";
 import { agentsApi } from "../api/agents";
+import { companyAgentsQuery } from "../lib/company-agents-query";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -15,12 +17,13 @@ import { StatusBadge } from "../components/StatusBadge";
 import { Identity } from "../components/Identity";
 import { approvalLabel, typeIcon, defaultTypeIcon, ApprovalPayloadRenderer } from "../components/ApprovalPayload";
 import { PageSkeleton } from "../components/PageSkeleton";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "../components/QueryView";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { CheckCircle2, ChevronRight, Sparkles } from "lucide-react";
 import type { ApprovalComment } from "@paperclipai/shared";
 import { MarkdownBody } from "../components/MarkdownBody";
-import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 
 export function ApprovalDetail() {
@@ -34,11 +37,13 @@ export function ApprovalDetail() {
   const [error, setError] = useState<string | null>(null);
   const [showRawPayload, setShowRawPayload] = useState(false);
 
-  const { data: approval, isLoading } = useQuery({
+  const approvalQuery = useQuery({
     queryKey: queryKeys.approvals.detail(approvalId!),
     queryFn: () => approvalsApi.get(approvalId!),
     enabled: !!approvalId,
   });
+  const { data: approval } = approvalQuery;
+  const approvalView = useQueryView(approvalQuery);
   const resolvedCompanyId = approval?.companyId ?? selectedCompanyId;
 
   const { data: comments } = useQuery({
@@ -61,10 +66,11 @@ export function ApprovalDetail() {
   });
 
   const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(resolvedCompanyId ?? ""),
-    queryFn: () => agentsApi.list(resolvedCompanyId ?? ""),
+    ...companyAgentsQuery(resolvedCompanyId ?? ""),
     enabled: !!resolvedCompanyId,
   });
+
+  usePageContentReady(!approvalId || isQueryViewSettled(approvalView.kind));
 
   useEffect(() => {
     if (!approval?.companyId || approval.companyId === selectedCompanyId) return;
@@ -155,7 +161,22 @@ export function ApprovalDetail() {
     onError: (err) => setError(err instanceof Error ? err.message : "Delete failed"),
   });
 
-  if (isLoading) return <PageSkeleton variant="detail" />;
+  if (!approvalId) return <p className="text-sm text-muted-foreground">Approval not found.</p>;
+  if (!isQueryViewSettled(approvalView.kind)) return <PageSkeleton variant="detail" />;
+  if (approvalView.kind === "error") {
+    if (approvalView.errorKind === "not_found") {
+      return <p className="text-sm text-muted-foreground">Approval not found.</p>;
+    }
+    return (
+      <QueryErrorState
+        size="page"
+        error={approvalView.error}
+        action="load this approval"
+        onRetry={approvalView.retry}
+        retrying={approvalView.isFetching}
+      />
+    );
+  }
   if (!approval) return <p className="text-sm text-muted-foreground">Approval not found.</p>;
 
   const payload = approval.payload as Record<string, unknown>;
@@ -265,7 +286,7 @@ export function ApprovalDetail() {
                   <span className="font-mono text-muted-foreground mr-2">
                     {issue.identifier ?? issue.id.slice(0, 8)}
                   </span>
-                  <span>{issue.title}</span>
+                  <span className={ANALYTICS_WORK_CONTENT_CLASS}>{issue.title}</span>
                 </Link>
               ))}
             </div>

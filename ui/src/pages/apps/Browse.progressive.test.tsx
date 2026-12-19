@@ -863,4 +863,65 @@ describe("Browse progressive render and aggregator poll stability", () => {
     });
     expect(toolsApi.syncAggregatorApps).toHaveBeenCalledWith("conn-composio-1");
   });
+
+  it("seeds cache from syncing response and backs off polling instead of firing rapid back-to-back GET requests", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(toolsApi.listConnections).mockResolvedValue({
+        connections: [activeComposioGateway()],
+      } as never);
+      const staleResponse: AggregatorAppsResponse = {
+        provider: "composio",
+        apps: [],
+        discovery: { availability: "available", message: null },
+        sync: {
+          status: "ready",
+          coverage: "supported_catalog",
+          checked: 0,
+          total: 10,
+          failed: 0,
+          lastCompletedAt: null,
+          error: null,
+        },
+      };
+      const syncingResponse: AggregatorAppsResponse = {
+        ...staleResponse,
+        sync: { ...staleResponse.sync, status: "syncing" },
+      };
+      vi.mocked(toolsApi.listAggregatorApps)
+        .mockResolvedValueOnce(staleResponse)
+        .mockResolvedValue(syncingResponse);
+      vi.mocked(toolsApi.syncAggregatorApps).mockResolvedValue(syncingResponse);
+
+      await renderBrowse("/APP/apps");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+
+      expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(1);
+      expect(toolsApi.syncAggregatorApps).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600);
+      });
+      expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_000);
+      });
+      expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_200);
+      });
+      expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

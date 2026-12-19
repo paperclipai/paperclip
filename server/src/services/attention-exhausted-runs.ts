@@ -68,11 +68,11 @@ export function listAttentionExhaustedRuns(
 
   const closedIssuesPredicate = options.excludeClosedIssues
     ? sql`and (
-        (
-          ${heartbeatRuns.issueId} is null
-          and ${heartbeatRuns.nativeIssueId} is null
-          and ${legacyIssueText} is null
-        )
+        case
+          when ${heartbeatRuns.issueId} is null and ${heartbeatRuns.nativeIssueId} is null
+            then (${legacyIssueText}) is null
+          else false
+        end
         or (
           ${issues.id} is not null
           and ${issues.status} not in ('done', 'cancelled')
@@ -85,31 +85,32 @@ export function listAttentionExhaustedRuns(
     : sql``;
 
   const candidateRunsSubquery = sql`(
-    with "candidate_runs" as materialized (
+    with "latest_exhaustion" as materialized (
+      select distinct on (${heartbeatRunEvents.runId})
+        ${heartbeatRunEvents.runId} as "run_id",
+        ${heartbeatRunEvents.id} as "event_id",
+        ${latestExhaustionSelectMessage}
+      from ${heartbeatRunEvents}
+      where ${heartbeatRunEvents.companyId} = ${companyId}
+        and ${heartbeatRunEvents.eventType} = 'lifecycle'
+        and ${heartbeatRunEvents.message} like 'Bounded retry exhausted%'
+      order by ${heartbeatRunEvents.runId} asc, ${heartbeatRunEvents.id} desc
+    ),
+    "candidate_runs" as materialized (
       select
         ${heartbeatRuns.id} as "run_id",
         ${agents.name} as "agent_name",
         "latest_exhaustion"."event_id" as "event_id",
         "latest_exhaustion"."message" as "exhaustion_message"
-      from ${heartbeatRuns}
+      from "latest_exhaustion"
+      inner join ${heartbeatRuns}
+        on ${heartbeatRuns.id} = "latest_exhaustion"."run_id"
+        and ${heartbeatRuns.companyId} = ${companyId}
       inner join ${agents}
         on ${heartbeatRuns.agentId} = ${agents.id}
         and ${agents.companyId} = ${companyId}
-      inner join (
-        select distinct on (${heartbeatRunEvents.runId})
-          ${heartbeatRunEvents.runId} as "run_id",
-          ${heartbeatRunEvents.id} as "event_id",
-          ${latestExhaustionSelectMessage}
-        from ${heartbeatRunEvents}
-        where ${heartbeatRunEvents.companyId} = ${companyId}
-          and ${heartbeatRunEvents.eventType} = 'lifecycle'
-          and ${heartbeatRunEvents.message} like 'Bounded retry exhausted%'
-        order by ${heartbeatRunEvents.runId} asc, ${heartbeatRunEvents.id} desc
-      ) "latest_exhaustion"
-        on "latest_exhaustion"."run_id" = ${heartbeatRuns.id}
       ${closedIssuesJoin}
-      where ${heartbeatRuns.companyId} = ${companyId}
-        and ${agents.status} <> 'terminated'
+      where ${agents.status} <> 'terminated'
         and ${heartbeatRuns.status} in ('failed', 'timed_out')
         ${closedIssuesPredicate}
     )

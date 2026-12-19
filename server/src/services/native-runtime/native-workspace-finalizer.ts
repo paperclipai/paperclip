@@ -330,7 +330,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
           await ownership.assertHeld();
           const code = classifyNativeWorkspaceFailure(error).code === "workspace_sync_out_unrecoverable"
             ? "workspace_sync_out_unrecoverable" : "workspace_sync_out_failed";
-          return workspaceSyncFailure(code);
+          return workspaceSyncFailure(code, remoteWorkspaceFailureCause(error) ?? undefined);
         }
       }
       let pluginWorkspace: Record<string, unknown> | null;

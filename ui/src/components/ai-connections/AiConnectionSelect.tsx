@@ -15,6 +15,7 @@ import {
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { Button } from "@/components/ui/button";
 import { aiConnectionDisplayLabel, aiConnectionProblem, isAiConnectionCompatibleForSelection, personalAiDefault } from "./model";
+import { isHiddenManagedPluginConnection } from "./managed-harness";
 import type { AiConnectionPickerProps } from "./AiConnectionPicker";
 import type { AiConnectionSummary } from "./model";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -85,6 +86,7 @@ export function AiConnectionSelect({
     .filter(
       (c) =>
         c.companyId === requirement.companyId &&
+        (!isHiddenManagedPluginConnection(c, pluginProviders) || c.id === selected?.id) &&
         isAiConnectionCompatibleForSelection(
           c,
           adapterType,

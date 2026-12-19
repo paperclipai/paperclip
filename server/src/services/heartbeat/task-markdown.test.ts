@@ -54,10 +54,14 @@ describe("heartbeat task markdown rendering", () => {
     expect(interview).toContain("https://example.test/team");
     expect(interview).toContain("Is that you?");
     expect(interview).toContain("Slack, Gmail, GitHub and Notion");
+    expect(interview).toContain('use “Other apps” for the custom answer and “Name any other tools” for its placeholder');
+    expect(interview).toContain("Keep the daily-apps question optional so the card shows its Skip button");
+    expect(interview).toContain("do not add a Skip choice or mention skipping in option labels, placeholders, or prefilled answers");
     expect(interview).toContain("observable definition of done");
     expect(interview).toContain('interactionKind: "suggest_tasks"');
     const resumed = buildPaperclipTaskMarkdown({ ...input, includeDescription: false });
     expect(resumed).toContain("continue from the answers already given");
+    expect(resumed).toContain("Keep the daily-apps question optional so the card shows its Skip button");
     for (const choice of ["do_task", "show_capabilities"]) {
       const other = buildPaperclipTaskMarkdown({ ...input, onboardingStartingPoint: choice });
       expect(other).not.toContain("https://example.test/team");

@@ -4,7 +4,6 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Layers,
   Loader2,
   Maximize2,
   Minimize2,
@@ -18,6 +17,7 @@ import {
   DialogDescription,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import type { McpAppDisplayMode } from "../mcp-app/mcp-app-host";
 import { DecisionViewFrame } from "./DecisionViewFrame";
@@ -178,13 +178,13 @@ export function DecisionViewCard({
   const trustedFooter = isPending ? (
     <div
       data-testid="decision-view-footer"
-      className="flex flex-col gap-2.5 border-t border-border bg-muted/25 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between"
+      className="flex flex-col gap-3 border-t border-border/60 bg-muted/15 px-5 py-3 sm:flex-row sm:items-center sm:justify-between"
     >
       <div className="min-w-0 flex-1">
         {draft?.summary ? (
           <p
             data-testid="decision-view-summary"
-            className="text-xs font-medium text-foreground leading-snug"
+            className="text-xs font-medium text-foreground/90 leading-snug"
           >
             {draft.summary}
           </p>
@@ -203,6 +203,7 @@ export function DecisionViewCard({
             type="button"
             variant="ghost"
             size="sm"
+            className="text-muted-foreground hover:text-foreground"
             onClick={() => void handleCancel()}
             disabled={submitting || cancelling}
           >
@@ -250,6 +251,7 @@ export function DecisionViewCard({
         data-status={interaction.status}
         className={cn(
           "min-w-0 overflow-hidden rounded-lg border border-border bg-card",
+          ANALYTICS_MASK_CLASS,
           className,
         )}
       >
@@ -294,7 +296,7 @@ export function DecisionViewCard({
           <span data-testid="decision-view-resolved-summary">{resolvedSummary}</span>
         </div>
         {resolvedExpanded && !unsupported ? (
-          <div className="border-t border-border p-3">
+          <div className="border-t border-border/60">
             {fullscreen ? (
               <div className="flex items-center justify-between gap-2 py-2 text-xs text-muted-foreground">
                 <span>Inspecting read-only review in full screen</span>
@@ -322,7 +324,10 @@ export function DecisionViewCard({
             <DialogContent
               data-testid="decision-view-fullscreen"
               showCloseButton={false}
-              className="inset-4 top-4 left-4 flex h-auto w-auto max-w-none translate-x-0 translate-y-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-none md:top-4 md:translate-y-0"
+              className={cn(
+                "inset-4 top-4 left-4 flex h-auto w-auto max-w-none translate-x-0 translate-y-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-none md:top-4 md:translate-y-0",
+                ANALYTICS_MASK_CLASS,
+              )}
             >
               <div className="flex min-w-0 items-center justify-between gap-2 border-b border-border px-4 py-2.5">
                 <div className="flex min-w-0 items-center gap-2">
@@ -361,34 +366,31 @@ export function DecisionViewCard({
       data-status={interaction.status}
       className={cn(
         "min-w-0 overflow-hidden rounded-lg border border-border bg-card shadow-xs",
+        ANALYTICS_MASK_CLASS,
         className,
       )}
     >
-      <div className="flex items-start justify-between gap-2 border-b border-border/70 px-3.5 py-2.5">
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <Layers className="h-4 w-4 shrink-0 text-muted-foreground" />
-            <h3 className="truncate text-sm font-medium text-foreground">{title}</h3>
-            <Badge variant="secondary" className="shrink-0 text-xs font-normal">
-              Interactive review
-            </Badge>
-          </div>
+      <div className="flex items-start justify-between gap-3 border-b border-border/60 px-5 pt-4 pb-3.5">
+        <div className="min-w-0 space-y-0.5">
+          <h3 className="truncate text-sm font-semibold tracking-tight text-foreground">
+            {title}
+          </h3>
           {showPromptSubtitle ? (
-            <p className="mt-1 text-xs text-muted-foreground">{prompt}</p>
+            <p className="text-xs leading-relaxed text-muted-foreground">{prompt}</p>
           ) : null}
         </div>
         {!unsupported ? (
           <Button
             type="button"
             variant="ghost"
-            size="sm"
-            className="h-7 shrink-0 px-2 text-xs text-muted-foreground hover:text-foreground"
+            size="icon"
+            className="-mr-1.5 -mt-0.5 h-7 w-7 shrink-0 text-muted-foreground/75 hover:text-foreground"
             onClick={() => setDisplayMode(fullscreen ? "inline" : "fullscreen")}
             data-testid="decision-view-expand"
             title="Expand to full screen"
+            aria-label="Expand to full screen"
           >
-            <Maximize2 className="mr-1.5 h-3.5 w-3.5" />
-            Expand
+            <Maximize2 className="h-3.5 w-3.5" />
           </Button>
         ) : null}
       </div>
@@ -397,7 +399,7 @@ export function DecisionViewCard({
         <div
           role="status"
           data-testid="decision-view-unsupported"
-          className="px-3.5 py-4 text-xs text-muted-foreground"
+          className="px-5 py-4 text-xs text-muted-foreground"
         >
           {UNSUPPORTED_BROWSER_MESSAGE}
         </div>
@@ -405,9 +407,9 @@ export function DecisionViewCard({
         <div
           role="status"
           data-testid="decision-view-fullscreen-placeholder"
-          className="flex items-center justify-between gap-2 px-3.5 py-4 text-xs text-muted-foreground"
+          className="flex items-center justify-between gap-2 px-5 py-4 text-xs text-muted-foreground"
         >
-          <span>Showing interactive review in full screen</span>
+          <span>Showing review in full screen</span>
           <Button
             type="button"
             variant="ghost"
@@ -418,14 +420,14 @@ export function DecisionViewCard({
           </Button>
         </div>
       ) : (
-        <div className="p-3">{renderFrame("inline")}</div>
+        <div>{renderFrame("inline")}</div>
       )}
 
       {effectiveError ? (
         <div
           role="alert"
           data-testid="decision-view-error"
-          className="border-t border-destructive/40 bg-destructive/10 px-3.5 py-2 text-xs text-destructive"
+          className="border-t border-destructive/40 bg-destructive/10 px-5 py-2.5 text-xs text-destructive"
         >
           {effectiveError}
         </div>
@@ -443,16 +445,16 @@ export function DecisionViewCard({
           <DialogContent
             data-testid="decision-view-fullscreen"
             showCloseButton={false}
-            className="inset-4 top-4 left-4 flex h-auto w-auto max-w-none translate-x-0 translate-y-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-none md:top-4 md:translate-y-0"
+            className={cn(
+              "inset-4 top-4 left-4 flex h-auto w-auto max-w-none translate-x-0 translate-y-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-none md:top-4 md:translate-y-0",
+              ANALYTICS_MASK_CLASS,
+            )}
           >
-            <div className="flex min-w-0 items-center justify-between gap-2 border-b border-border px-4 py-2.5">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <DialogTitle className="truncate text-sm font-medium">{title}</DialogTitle>
-                  <Badge variant="secondary" className="shrink-0 text-xs font-normal">
-                    Interactive review
-                  </Badge>
-                </div>
+            <div className="flex min-w-0 items-center justify-between gap-3 border-b border-border/60 px-5 py-3.5">
+              <div className="min-w-0 space-y-0.5">
+                <DialogTitle className="truncate text-sm font-semibold tracking-tight">
+                  {title}
+                </DialogTitle>
                 <DialogDescription className="truncate text-xs">
                   {showPromptSubtitle ? prompt : "Review, tweak, and submit your decision below."}
                 </DialogDescription>
@@ -461,6 +463,7 @@ export function DecisionViewCard({
                 type="button"
                 variant="ghost"
                 size="sm"
+                className="text-muted-foreground hover:text-foreground"
                 onClick={() => setDisplayMode("inline")}
                 data-testid="decision-view-exit-fullscreen"
               >
@@ -468,7 +471,7 @@ export function DecisionViewCard({
                 Exit full screen
               </Button>
             </div>
-            <div className="flex min-h-0 flex-1 flex-col p-3">{renderFrame("fullscreen")}</div>
+            <div className="flex min-h-0 flex-1 flex-col">{renderFrame("fullscreen")}</div>
             {effectiveError ? (
               <div
                 role="alert"

@@ -22,12 +22,10 @@ vi.mock("../services/agent-runner-selection.js", async (importOriginal) => {
   };
 });
 
-const mockAgentService = vi.hoisted(() => ({
-  getById: vi.fn(),
-  update: vi.fn(),
-  create: vi.fn(),
-  resolveByReference: vi.fn(),
-}));
+const mockAgentService = vi.hoisted(() => {
+  const getById = vi.fn();
+  return { getById, getSkillConfigById: getById, getRuntimeScopeById: getById, getScopeById: getById, update: vi.fn(), create: vi.fn(), resolveByReference: vi.fn() };
+});
 
 const mockAccessService = vi.hoisted(() => ({
   canUser: vi.fn(),
@@ -1856,6 +1854,28 @@ describe("agent skill routes", () => {
     expect(res.body.error).toContain("New agents must use instructionsBundle/AGENTS.md");
     expect(mockAgentService.create).not.toHaveBeenCalled();
     expect(mockAgentInstructionsService.materializeManagedBundle).not.toHaveBeenCalled();
+  });
+
+  it("includes assigned connector resources in the Cursor Cloud inline byte budget", async () => {
+    mockAgentService.getById.mockResolvedValue({
+      ...makeAgent("paperclip_runner"), adapterConfig: { provider: "cursor_cloud" },
+    });
+    mockConnectorRuntime.resolveConnectorAssignments.mockResolvedValue([{
+      key: "slack", skillKey: "paperclipai/paperclip/slack", label: "Slack", tools: [],
+      resources: [{ id: "channel", connectionId: "fixture", label: "x".repeat(1024 * 1024) }],
+    }]);
+    mockCompanySkillService.resolveRequestedSkillEntries.mockImplementation(async (_companyId, requested) => ({
+      resolved: requested, unresolved: [],
+    }));
+    mockCompanySkillService.listRuntimeSkillEntries.mockResolvedValue([]);
+    const res = await requestApp(await createApp(), (baseUrl) =>
+      request(baseUrl)
+        .post("/api/agents/11111111-1111-4111-8111-111111111111/skills/sync?companyId=company-1")
+        .send({ desiredSkills: ["company-1/skill"], mode: "replace" }),
+    );
+    expect(res.status).toBe(422);
+    expect(res.body).toMatchObject({ code: "agent_skill_limit_exceeded", provider: "cursor_cloud" });
+    expect(mockAgentService.update).not.toHaveBeenCalled();
   });
 
   it("returns 422 agent_skill_limit_exceeded when aws_agentcore exceeds 49 skills without saving", async () => {

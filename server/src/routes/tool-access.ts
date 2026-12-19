@@ -4,14 +4,14 @@ import { withFreshAuthorizationReads } from "../services/authorization-read-scop
 import { assertSupportSessionMayUseConnections, googleConnectionIdsAmong, isCloudSupportSession } from "../services/cloud-support-session.js";
 import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
 import { normalizeOAuthProviderError } from "../services/tool-access/oauth/provider-errors.js";
-import { aiConnectionRouterPluginKey, isSamePaperclipInstance, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
+import { aiConnectionMetadataSchema, aiConnectionRouterPluginKey, aiProviderPluginSlug, isSamePaperclipInstance, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { aiProviderPluginService } from "../services/ai-provider-plugin.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { loadPluginAppCatalog } from "../services/plugin-app-catalog.js";
 import { composioAppSetupSchema, composioAppsRefreshSchema, composioAppsSyncSchema, composioAppAccountSchema } from "@paperclipai/shared";
 import { aggregatorAppsSyncSchema, aggregatorAppsRefreshSchema, arcadeDiscoverySetupSchema } from "@paperclipai/shared/aggregator-apps";
-import { Router, type Request, type Response } from "express";
+import { Router, type NextFunction, type Request, type RequestHandler, type Response } from "express";
 import type { Db } from "@paperclipai/db";
 import { agents, companies, connectionGrants, issues, issueThreadInteractions, toolConnectionInstalls, toolMcpAppViews } from "@paperclipai/db";
 import { and, eq, or } from "drizzle-orm";
@@ -77,11 +77,21 @@ import {
   updateToolProfileEntrySchema,
   updateToolProfileWithEntriesSchema,
 } from "@paperclipai/shared";
-import { filterConnectionManagementRows, filterConnectionManagementPolicies, connectionManagementGuard, requiredConnectionUserAction, connectionRequestActor, connectionRequestContext, connectionRequestUserId } from "./connection-management-authz.js";
+import { authorizeAndLoadConnectionRead, filterConnectionManagementRows, filterConnectionManagementPolicies, connectionManagementGuard, requiredConnectionUserAction, connectionRequestActor, connectionRequestContext, connectionRequestUserId } from "./connection-management-authz.js";
+import {
+  describeConnectionCapabilitiesRead,
+  listAuthorizedConnectionInstalls,
+  loadAuthorizedConnectionCatalog,
+  loadConnectionGrantsPayload,
+  resolveAuthorizedConnectionRef,
+  type ConcurrencyScheduler,
+} from "./tool-access-read-helpers.js";
 import { assertAgentConnectionInstallAccess, connectionManagementService } from "../services/connection-management.js";
 import { validate } from "../middleware/validate.js";
 import { getActorInfo, assertBoard, assertBoardOrAgent, assertCompanyAccess, assertInstanceAdmin, getAccessibleResource, hasCompanyAccess } from "./authz.js";
-import { badRequest, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
+import { badRequest, forbidden, HttpError, notFound, tooManyRequests, unprocessable } from "../errors.js";
+import { createInviteRateLimiter, type InviteRateLimiter } from "../services/invite-rate-limit.js";
+import { buildStandaloneHtmlContentSecurityPolicy } from "../ui-content-security-policy.js";
 import { accessService, logActivity, toolAccessPolicyService, toolAccessService, vercelConnectIntegrationStatus } from "../services/index.js";
 import { filterPoliciesForAgent } from "../services/tool-access-policy.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
@@ -123,7 +133,7 @@ import { trustedBoardMutationOrigin } from "../middleware/board-mutation-guard.j
 import { connectionIntentService } from "../services/connection-intents.js";
 import { redactRemoteUrlCredential } from "../services/remote-url-credentials.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
-import { createAgentGrantStore, dedicatedIdentityAgentIds } from "../services/tool-access/connections/agent-grant.js";
+import { createAgentGrantStore } from "../services/tool-access/connections/agent-grant.js";
 import type { heartbeatService } from "../services/heartbeat.js";
 
 const COMPANY_INSTALL_DENIAL_REASON =
@@ -360,6 +370,7 @@ export function toolAccessRoutes(
     paperclipCloudConnector?: PaperclipCloudConnector | null;
     connectionIntentHeartbeat?: Pick<Heartbeat, "wakeup">;
     pluginWorkerManager?: PluginWorkerManager;
+    oauthCallbackRateLimiter?: InviteRateLimiter;
   } = {},
 ) {
   const router = Router();
@@ -367,6 +378,76 @@ export function toolAccessRoutes(
   const policySvc = toolAccessPolicyService(db);
   const connectionIntents = connectionIntentService(db);
   const aiProviderPlugins = aiProviderPluginService(db, options.pluginWorkerManager);
+  function isHiddenManagedAiConnection(
+    connection: { connectionPurpose?: string | null; config?: unknown },
+    hiddenKeys: ReadonlySet<string>,
+    hiddenSlugs: ReadonlySet<string>,
+  ): boolean {
+    if (hiddenKeys.size === 0 && hiddenSlugs.size === 0) return false;
+    if (connection.connectionPurpose !== "ai") return false;
+    const rawConfig = connection.config;
+    if (!rawConfig || typeof rawConfig !== "object") return false;
+    const config = rawConfig as Record<string, unknown>;
+    const sourceTemplateKey = config.sourceTemplateKey;
+    if (typeof sourceTemplateKey === "string" && hiddenSlugs.has(sourceTemplateKey)) {
+      return true;
+    }
+    const aiMeta = aiConnectionMetadataSchema.safeParse(config.ai);
+    return Boolean(
+      aiMeta.success
+      && aiMeta.data.routing?.kind === "plugin"
+      && aiMeta.data.routing.pluginKey
+      && hiddenKeys.has(aiMeta.data.routing.pluginKey),
+    );
+  }
+  function isHiddenManagedAiApplication(
+    application: { applicationKey?: string | null; metadata?: Record<string, unknown> | null },
+    hiddenSlugs: ReadonlySet<string>,
+  ): boolean {
+    if (hiddenSlugs.size === 0) return false;
+    if (typeof application.applicationKey === "string") {
+      for (const slug of hiddenSlugs) {
+        if (application.applicationKey === `app-gallery:${slug}`) return true;
+      }
+    }
+    const sourceTemplateKey = application.metadata?.sourceTemplateKey;
+    return typeof sourceTemplateKey === "string" && hiddenSlugs.has(sourceTemplateKey);
+  }
+
+  const oauthCallbackRateLimiter =
+    options.oauthCallbackRateLimiter ?? createInviteRateLimiter({ maxRequests: 30 });
+  const limitOAuthCallback: RequestHandler = (
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ) => {
+    const result = oauthCallbackRateLimiter.consume(
+      req.ip || req.socket?.remoteAddress || "unknown",
+    );
+    res.setHeader("X-RateLimit-Limit", String(result.limit));
+    res.setHeader("X-RateLimit-Remaining", String(result.remaining));
+    if (!result.allowed) {
+      res.setHeader("Retry-After", String(result.retryAfterSeconds));
+      next(
+        tooManyRequests("Too many OAuth callback requests", {
+          retryAfterSeconds: result.retryAfterSeconds,
+        }),
+      );
+      return;
+    }
+    next();
+  };
+
+  function sendHardenedOAuthHtml(res: Response, html: string) {
+    res
+      .set("Content-Security-Policy", buildStandaloneHtmlContentSecurityPolicy(html))
+      .set("X-Frame-Options", "DENY")
+      .set("X-Content-Type-Options", "nosniff")
+      .set("Referrer-Policy", "no-referrer")
+      .set("Cache-Control", "no-store")
+      .type("html")
+      .send(html);
+  }
 
   async function isConnectionIntent(interactionId: string | null | undefined) {
     if (!interactionId) return false;
@@ -423,7 +504,7 @@ export function toolAccessRoutes(
       recovery?: { installationUrl: string | null; managementUrl: string | null } | null;
     },
   ) {
-    res.type("html").send(connectionIntentOAuthOutcomeHtml(input));
+    sendHardenedOAuthHtml(res, connectionIntentOAuthOutcomeHtml(input));
   }
 
   function configuredPublicBaseUrl() {
@@ -581,6 +662,33 @@ export function toolAccessRoutes(
     } catch {
       return null;
     }
+  }
+
+  function sanitizeOAuthReturnTo(req: Request, rawReturnTo: unknown): string | undefined {
+    const browserOrigin = oauthBrowserOrigin(req);
+    if (typeof rawReturnTo !== "string") return browserOrigin ?? undefined;
+    const trimmed = rawReturnTo.trim();
+    if (!trimmed || trimmed.length > 2_048 || !browserOrigin) return browserOrigin ?? undefined;
+    if (
+      trimmed.startsWith("//")
+      || trimmed.includes("\\")
+      || (!trimmed.startsWith("/") && !/^https?:\/\//i.test(trimmed))
+    ) {
+      return browserOrigin;
+    }
+    try {
+      const parsed = new URL(trimmed, browserOrigin);
+      if (
+        parsed.origin === browserOrigin
+        && !parsed.username
+        && !parsed.password
+      ) {
+        return parsed.toString();
+      }
+    } catch {
+      return browserOrigin;
+    }
+    return browserOrigin;
   }
 
   async function oauthAppPath(
@@ -819,51 +927,18 @@ function connectorEnrollmentPrincipal(req: Request): string {
    */
   async function describeConnectionCapabilities(
     req: Request,
-    connection: { id: string; companyId: string; createdByUserId?: string | null },
+    connection: { id: string; companyId: string },
+    readOptions?: { knownIsManagerPromise?: Promise<boolean>; schedule?: ConcurrencyScheduler },
   ) {
-    return withFreshAuthorizationReads(async () => {
-      const membership = toolMembershipRole(req, connection.companyId);
-      const mutationCapable = membership.unrestricted || (membership.isActive && !membership.isViewer);
-      const management = connectionManagementService(db);
-      const resource = { ...connectionRequestContext(req)?.resource, type: "connection_management" as const,
-        companyId: connection.companyId, connectionId: connection.id, operation: "configure",
-        readOnly: false, selfServiceUserId: connection.createdByUserId };
-      const [isManager, manage, use, toolAccess, companyAgents] = await Promise.all([
-        isToolConnectionManagerQuiet(req, connection.companyId),
-        management.capability(req.actor, "connections:configure", resource, { readContext: connectionRequestContext(req) }),
-        management.capability(req.actor, "connections:test", { ...resource, operation: "use" }, { mutation: false, readContext: connectionRequestContext(req) }),
-        req.actor.type === "agent" && req.actor.agentId && options.toolGateway
-          ? options.toolGateway.summarizeConnectionAccessForAgent({ companyId: connection.companyId, connectionId: connection.id,
-            agentId: req.actor.agentId, heartbeatRunId: req.actor.runId, issueId: resource.issueId, projectId: resource.projectId }) : null,
-        mutationCapable
-          ? db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, connection.companyId))
-          : [],
-      ]);
-      const usage = toolAccess ? { ...use, allowed: use.allowed && toolAccess.allowedCount > 0,
-        reason: !use.allowed ? use.reason : toolAccess.allowedCount > 0 ? "Configured actions are allowed; each call reauthorizes."
-          : toolAccess.askFirstCount > 0 ? "Configured actions require approval." : "No configured actions are available.",
-        requiresApproval: toolAccess.askFirstCount > 0, allowedCount: toolAccess.allowedCount, askFirstCount: toolAccess.askFirstCount } : use;
-      const canConfigure = manage.allowed;
-      const editableAgentIds: string[] = [];
-      if (mutationCapable && companyAgents.length > 0) {
-        const capabilities = await management.describeAgentInstallCapabilities(req.actor, resource, companyAgents.map(agent => agent.id), { readContext: connectionRequestContext(req) });
-        for (let i = 0; i < companyAgents.length; i++) {
-          if (capabilities[i].allowed) editableAgentIds.push(companyAgents[i].id);
-        }
-      }
-      return {
-        canConfigure,
-        management: manage,
-        usage,
-        canCreateOrganizationGrant: canConfigure,
-        canSetCompanyInstall: canConfigure,
-        // Personal consent belongs to the person: it needs a named board user, and
-        // it is never available to a viewer or to an unauthenticated principal.
-        canConnectAsCurrentUser: Boolean(connectionRequestUserId(req)) && mutationCapable,
-        canManageAgentInstalls: mutationCapable && editableAgentIds.length > 0,
-        canViewOtherPersonalIdentities: req.actor.type === "board" && isManager,
-        editableAgentIds,
-      };
+    return describeConnectionCapabilitiesRead({
+      db,
+      req,
+      connection,
+      membership: toolMembershipRole(req, connection.companyId),
+      isToolConnectionManagerQuiet,
+      toolGateway: options.toolGateway,
+      knownIsManagerPromise: readOptions?.knownIsManagerPromise,
+      schedule: readOptions?.schedule,
     });
   }
 
@@ -959,7 +1034,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       runId: req.actor.runId,
       subjectUserId: req.body.subjectUserId,
       scopes: req.body.scopes,
-      returnTo: req.body.returnTo,
+      returnTo: sanitizeOAuthReturnTo(req, req.body.returnTo),
       redirectUri: oauthRedirectUri(req),
       managementContext: connectionRequestContext(req),
     });
@@ -1343,7 +1418,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
         actor: connectionRequestActor(req),
         subjectUserId: req.body.subjectUserId,
         scopes: req.body.scopes,
-        returnTo: req.body.returnTo,
+        returnTo: sanitizeOAuthReturnTo(req, req.body.returnTo),
       });
       res.json({ ...requiredConnectionUserAction(req, { type: "connection", id: existing.id, companyId: existing.companyId }, result.authorizationUrl, "Authenticate the selected account and consent to the requested provider access."), url: result.authorizationUrl, ...(result.handoff ? { handoff: result.handoff } : {}) });
     },
@@ -1425,7 +1500,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     res.status(201).json(status);
   });
 
-  router.get("/tools/oauth/cloud-connector/enrollment-callback", async (req, res) => {
+  router.get("/tools/oauth/cloud-connector/enrollment-callback", limitOAuthCallback, async (req, res) => {
     assertInstanceAdmin(req);
     const enrollmentId = typeof req.query.enrollment_id === "string" ? req.query.enrollment_id : "";
     const approvalCode = typeof req.query.approval_code === "string" ? req.query.approval_code : "";
@@ -1490,9 +1565,11 @@ function connectorEnrollmentPrincipal(req: Request): string {
           eq(issueThreadInteractions.addresseeUserId, req.actor.userId ?? ""),
           eq(issueThreadInteractions.kind, "connection_intent"),
         )).limit(1) : [];
-      res.type("html").send(cloudConnectorEnrollmentOutcomeHtml(company.issuePrefix, returnTo, interaction?.issueId));
+      sendHardenedOAuthHtml(res, cloudConnectorEnrollmentOutcomeHtml(company.issuePrefix, returnTo, interaction?.issueId));
       return;
     }
+    res.set("Cache-Control", "no-store");
+    res.set("Referrer-Policy", "no-referrer");
     res.redirect(303, cloudConnectorEnrollmentReturnPath(company.issuePrefix, returnTo));
   });
 
@@ -1503,7 +1580,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const error = typeof req.query.error === "string" ? req.query.error : null;
     const pendingState = state ? await svc.peekOAuthState(state) : null;
     if (!pendingState && req.get("accept")?.includes("text/html") === true) {
-      res.type("html").send(connectionIntentOAuthOutcomeHtml({
+      sendHardenedOAuthHtml(res, connectionIntentOAuthOutcomeHtml({
         interactionId: null,
         issueId: null,
         outcome: "failed",
@@ -1649,16 +1726,16 @@ function connectorEnrollmentPrincipal(req: Request): string {
       ));
     }
   };
-  router.get("/tools/oauth/cloud-connector/callback", handlePaperclipCloudConnectorCallback);
-  router.get("/tools/oauth/paperclip-id/callback", handlePaperclipCloudConnectorCallback);
+  router.get("/tools/oauth/cloud-connector/callback", limitOAuthCallback, handlePaperclipCloudConnectorCallback);
+  router.get("/tools/oauth/paperclip-id/callback", limitOAuthCallback, handlePaperclipCloudConnectorCallback);
 
-  router.get("/tools/vercel-connect/callback", async (req, res) => {
+  router.get("/tools/vercel-connect/callback", limitOAuthCallback, async (req, res) => {
     assertBoard(req);
     const state = typeof req.query.state === "string" ? req.query.state : "";
     const error = typeof req.query.error === "string" ? req.query.error : null;
     const pendingState = state ? await svc.peekOAuthState(state) : null;
     if (!pendingState && req.get("accept")?.includes("text/html") === true) {
-      res.type("html").send(connectionIntentOAuthOutcomeHtml({
+      sendHardenedOAuthHtml(res, connectionIntentOAuthOutcomeHtml({
         interactionId: null,
         issueId: null,
         outcome: "failed",
@@ -1756,7 +1833,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     }
   });
 
-  router.get("/tools/oauth/callback", async (req, res) => {
+  router.get("/tools/oauth/callback", limitOAuthCallback, async (req, res) => {
     assertBoard(req);
     const state = typeof req.query.state === "string" ? req.query.state : "";
     const code = typeof req.query.code === "string" ? req.query.code : null;
@@ -1768,7 +1845,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const relayClaimId = typeof req.query.relay_claim_id === "string" ? req.query.relay_claim_id : null;
     const pendingState = state ? await svc.peekOAuthState(state) : null;
     if (!pendingState && req.get("accept")?.includes("text/html") === true) {
-      res.type("html").send(connectionIntentOAuthOutcomeHtml({
+      sendHardenedOAuthHtml(res, connectionIntentOAuthOutcomeHtml({
         interactionId: null,
         issueId: null,
         outcome: "failed",
@@ -1794,9 +1871,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const acceptsHtml = req.get("accept")?.includes("text/html") === true;
     if (acceptsHtml && isCrossSiteOAuthCallbackNavigation(req)) {
       // State is only peeked above, so the same-origin repeat still owns it.
-      res.set("Cache-Control", "no-store");
-      res.set("Referrer-Policy", "no-referrer");
-      res.type("html").send(oauthCallbackInterstitialHtml(req.originalUrl));
+      sendHardenedOAuthHtml(res, oauthCallbackInterstitialHtml(req.originalUrl));
       return;
     }
     let result: Awaited<ReturnType<typeof svc.completeOAuthCallback>>;
@@ -1923,6 +1998,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
 
   router.post(
     "/tools/oauth/:connectionId/complete-code",
+    limitOAuthCallback,
     validate(completeToolOAuthCodeSchema),
     async (req, res) => {
       assertBoard(req);
@@ -2103,8 +2179,15 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const result = await svc.listAppsNeedingAttention(companyId);
-    const apps = await filterConnectionManagementRows(db, req, "connections:read", result.apps, row => ({ connectionId: row.connection.id }));
+    const [result, hiddenKeys] = await Promise.all([
+      svc.listAppsNeedingAttention(companyId),
+      aiProviderPlugins.hiddenPluginKeys(),
+    ]);
+    const hiddenSlugs = new Set(Array.from(hiddenKeys, aiProviderPluginSlug));
+    const filteredApps = result.apps.filter(
+      (row) => !isHiddenManagedAiConnection(row.connection, hiddenKeys, hiddenSlugs),
+    );
+    const apps = await filterConnectionManagementRows(db, req, "connections:read", filteredApps, row => ({ connectionId: row.connection.id }));
     res.json({ ...result, apps, totals: {
       connections: apps.length, health: apps.filter(app => app.healthNeedsAttention).length,
       quarantinedCatalogEntries: apps.reduce((sum, app) => sum + app.quarantinedCatalogEntryCount, 0),
@@ -2179,7 +2262,13 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    res.json({ applications: await svc.listApplications(companyId) });
+    const [applications, hiddenSlugs] = await Promise.all([
+      svc.listApplications(companyId),
+      aiProviderPlugins.hiddenPluginSlugs(),
+    ]);
+    res.json({
+      applications: applications.filter((application) => !isHiddenManagedAiApplication(application, hiddenSlugs)),
+    });
   });
 
   router.post("/companies/:companyId/tools/applications", managementGuard("connections:configure", "POST /companies/:companyId/tools/applications", { personal: true }), validate(createToolApplicationSchema), async (req, res) => {
@@ -2246,14 +2335,21 @@ function connectorEnrollmentPrincipal(req: Request): string {
       throw badRequest("Unsupported connections view");
     }
     const permissionsView = rawView === "permissions";
-    const [{ connections, total }, canManageConnections] = await Promise.all([
+    const [{ connections, total }, canManageConnections, hiddenKeys] = await Promise.all([
       permissionsView
         ? svc.listConnectionsPermissionsWithTotal(companyId)
         : svc.listConnectionsWithTotal(companyId, connectionRequestUserId(req) ?? undefined),
       isToolConnectionManagerQuiet(req, companyId),
+      aiProviderPlugins.hiddenPluginKeys(),
     ]);
+    const hiddenSlugs = new Set(Array.from(hiddenKeys, aiProviderPluginSlug));
+    const unhiddenManagedConnections = connections.filter(
+      (connection) => !isHiddenManagedAiConnection(connection, hiddenKeys, hiddenSlugs),
+    );
+    const hiddenManagedAiCount = connections.length - unhiddenManagedConnections.length;
+    const effectiveTotal = Math.max(0, total - hiddenManagedAiCount);
     let visible = filterVisibleToolConnections<ToolConnection | ToolConnectionPermissionsView>(
-      connections,
+      unhiddenManagedConnections,
       { userId: connectionRequestUserId(req), canManageConnections },
     );
     if (req.actor.type === "agent") {
@@ -2278,7 +2374,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     // person's draft, or a connector whose plugin is unavailable. A board
     // reader that must know every source (the session replay privacy check)
     // treats any hidden row as unknown.
-    res.json({ connections: visible, hiddenCount: Math.max(0, total - visible.length) });
+    res.json({ connections: visible, hiddenCount: Math.max(0, effectiveTotal - visible.length) });
   });
 
   router.post("/companies/:companyId/tools/connections", managementGuard("connections:configure", "POST /companies/:companyId/tools/connections", { personal: true }), validate(createToolConnectionSchema), async (req, res) => {
@@ -2333,48 +2429,19 @@ function connectorEnrollmentPrincipal(req: Request): string {
 
   router.get("/tool-connections/:connectionId/grants", managementGuard("connections:read", "GET /tool-connections/:connectionId/grants", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
-    const connection = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
-    if (!connection) return;
-    const membership = toolMembershipRole(req, connection.companyId);
-    const likelyCanConfigure =
-      membership.unrestricted
-      || (membership.isActive && (membership.role === "owner" || membership.role === "admin"));
-    const [listed, capabilities, isManager, prefetchedAudienceMembers] = await Promise.all([
-      svc.listConnectionGrants(connection.id, connection.companyId, connection),
-      describeConnectionCapabilities(req, connection),
-      isToolConnectionManagerQuiet(req, connection.companyId),
-      likelyCanConfigure
-        ? svc.listConnectionAudienceMembers(connection.companyId)
-        : Promise.resolve<Awaited<ReturnType<typeof svc.listConnectionAudienceMembers>> | null>(null),
-    ]);
-    const grantContext = {
-      userId: connectionRequestUserId(req) ?? null,
-      isManager,
-      mutationCapable: membership.unrestricted || (membership.isActive && !membership.isViewer),
-    };
-    const members = capabilities.canConfigure
-      ? (prefetchedAudienceMembers ?? await svc.listConnectionAudienceMembers(connection.companyId))
-      : [];
-    // A regular member has no reason to browse coworkers' personal identities;
-    // the manager kill switch does. Filtering here rather than in the UI keeps
-    // the list itself — not just its controls — under server policy.
-    const visibleGrants = listed.grants.filter((grant) =>
-      grant.kind === "organization"
-      || capabilities.canViewOtherPersonalIdentities
-      || (grantContext.userId !== null && grant.subjectUserId === grantContext.userId));
-    res.json({
-      ...listed,
-      grants: visibleGrants.map((grant) => ({
-        ...grant,
-        capabilities: describeGrantCapabilities(grant, grantContext),
-      })),
-      capabilities,
-      currentUserId: grantContext.userId,
-      members,
-      dedicatedAgentIds: dedicatedIdentityAgentIds(connection, listed.grants),
-      canShareDedicatedIdentity: listed.grants.some((grant) => grant.kind === "agent" && grant.status === "active"
-        && canShareDedicatedAccount(req, connection.companyId, grant)),
-    });
+    const ref = resolveAuthorizedConnectionRef(req);
+    res.json(await loadConnectionGrantsPayload({
+      db,
+      req,
+      ref,
+      membership: toolMembershipRole(req, ref.companyId),
+      getConnectionRow: (id, cid) => svc.getConnectionRow(id, cid),
+      listConnectionAudienceMembers: (cid) => svc.listConnectionAudienceMembers(cid),
+      isToolConnectionManagerQuiet,
+      describeConnectionCapabilities,
+      describeGrantCapabilities,
+      canShareDedicatedAccount,
+    }));
   });
 
   router.put(
@@ -2555,10 +2622,9 @@ function connectorEnrollmentPrincipal(req: Request): string {
 
   router.get("/tool-connections/:connectionId/installs", managementGuard("connections:profiles", "GET /tool-connections/:connectionId/installs", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
-    const connection = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
-    if (!connection) return;
-    const installs = await svc.listConnectionInstalls(connection.id, connection.companyId, connection);
-    res.json({ connectionId: connection.id, installs });
+    const ref = resolveAuthorizedConnectionRef(req);
+    const installs = await listAuthorizedConnectionInstalls(db, ref);
+    res.json({ connectionId: ref.connectionId, installs });
   });
 
   router.put(
@@ -3072,11 +3138,16 @@ function connectorEnrollmentPrincipal(req: Request): string {
 
   router.get("/tool-connections/:connectionId/catalog", managementGuard("connections:read", "GET /tool-connections/:connectionId/catalog", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
-    const existing = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
-    if (!existing) return;
+    const ref = resolveAuthorizedConnectionRef(req);
     res.json({
-      catalog: await svc.listCatalog(existing.id, existing.companyId, getActorInfo(req), existing, {
-        staleWhileRevalidate: true,
+      catalog: await loadAuthorizedConnectionCatalog({
+        db,
+        ref,
+        getConnectionRow: (id, cid) => svc.getConnectionRow(id, cid),
+        listCatalog: (connection, prefetchedRows) => svc.listCatalog(connection.id, connection.companyId, getActorInfo(req), connection, {
+          staleWhileRevalidate: true,
+          prefetchedRows,
+        }),
       }),
     });
   });
@@ -3132,9 +3203,8 @@ function connectorEnrollmentPrincipal(req: Request): string {
 
   router.get("/tool-connections/:connectionId/profile-configuration", managementGuard("connections:profiles", "GET /tool-connections/:connectionId/profile-configuration", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
-    const existing = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
-    if (!existing) return;
-    const profiles = await svc.listConnectionProfileConfiguration(existing.companyId, existing.id,
+    const ref = resolveAuthorizedConnectionRef(req);
+    const profiles = await svc.listConnectionProfileConfiguration(ref.companyId, ref.connectionId,
       rows => filterConnectionManagementRows(db, req, "connections:profiles", rows, row => ({ profileId: row.id })));
     res.json({ profiles });
   });
@@ -3400,27 +3470,19 @@ function connectorEnrollmentPrincipal(req: Request): string {
     res.json({ trustRules: await filterConnectionManagementPolicies(db, req, await policySvc.listTrustRules(companyId)) });
   });
 
-  router.get(
-    "/companies/:companyId/tools/policies",
-    (req, _res, next) => {
-      const rawAgentId = req.query.agentId;
-      if (rawAgentId !== undefined) {
-        if (typeof rawAgentId !== "string" || rawAgentId !== rawAgentId.trim() || !isUuidLike(rawAgentId)) {
-          throw badRequest("Invalid agentId");
-        }
-      }
-      next();
-    },
-    managementGuard("connections:profiles", "GET /companies/:companyId/tools/policies", { personal: true }),
-    async (req, res) => {
-      assertBoardOrAgent(req);
-      const companyId = req.params.companyId as string;
-      assertCompanyAccess(req, companyId);
-      const agentId = typeof req.query.agentId === "string" ? req.query.agentId.toLowerCase() : undefined;
-      const visible = await filterConnectionManagementPolicies(db, req, await policySvc.listPolicies(companyId));
-      res.json({ policies: agentId ? filterPoliciesForAgent(visible, agentId) : visible });
-    },
-  );
+  const listPoliciesGuard = managementGuard("connections:profiles", "GET /companies/:companyId/tools/policies", { personal: true });
+  router.get("/companies/:companyId/tools/policies", async (req, res) => {
+    const rawAgentId = req.query.agentId;
+    if (rawAgentId !== undefined && (typeof rawAgentId !== "string" || rawAgentId !== rawAgentId.trim() || !isUuidLike(rawAgentId))) {
+      throw badRequest("Invalid agentId");
+    }
+    const companyId = req.params.companyId as string;
+    const policies = await authorizeAndLoadConnectionRead(listPoliciesGuard, req, res, companyId, () => policySvc.listPolicies(companyId));
+    assertBoardOrAgent(req);
+    const agentId = typeof rawAgentId === "string" ? rawAgentId.toLowerCase() : undefined;
+    const visible = await filterConnectionManagementPolicies(db, req, policies);
+    res.json({ policies: agentId ? filterPoliciesForAgent(visible, agentId) : visible });
+  });
 
   // Rules UI sentence slots map exactly onto policy selectors:
   // capability -> riskLevel, app -> applicationId, actions -> toolNames.

@@ -291,7 +291,13 @@ jobs:
             shard_index: 1
             shard_count: 2
           - group: general-workspaces-b
-            group_label: workspaces-b
+            group_label: workspaces-b (1/2)
+            shard_index: 0
+            shard_count: 2
+          - group: general-workspaces-b
+            group_label: workspaces-b (2/2)
+            shard_index: 1
+            shard_count: 2
           # Keep parity with pr.yml: the db project runs as its own lane.
           - group: general-workspaces-c
             group_label: workspaces-c

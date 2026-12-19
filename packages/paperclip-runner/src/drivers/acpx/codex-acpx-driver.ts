@@ -63,6 +63,9 @@ import {
   createGrokMessageNormalizer,
 } from "../../provider-events.js";
 import { createClaudeSubagentLineageTracker } from "../../claude-subagent-lineage.js";
+import { createAntigravitySubagentLineageTracker } from "./antigravity-subagent-lineage.js";
+import { createGrokSubagentLineageTracker } from "../../grok-subagent-lineage.js";
+import { createCursorTaskSubagentTracker } from "./cursor-extensions.js";
 import {
   canonicalRunnerToolName,
   type RunnerToolCall,
@@ -840,6 +843,7 @@ class CodexAcpxSession implements HarnessSession {
   } | null = null;
   #runtimeRequestSequence = 0;
   readonly #turnControls = new AcpxTurnControlLedger();
+  readonly #grokSubagents: ReturnType<typeof createGrokSubagentLineageTracker<AcpRuntimeEvent>> | null;
 
   constructor(input: {
     host: CodexAcpxHost;
@@ -862,6 +866,10 @@ class CodexAcpxSession implements HarnessSession {
     }
     this.#host = input.host;
     this.#agent = input.agent;
+    const grokActivity = acpxProfileActivity(input.agent);
+    this.#grokSubagents = input.agent === "grok"
+      ? createGrokSubagentLineageTracker<AcpRuntimeEvent>(grokActivity.toolExecutionId ?? ((id) => id))
+      : null;
     this.#input = structuredClone(input.input);
     this.#harnessStateDirectory = input.harnessStateDirectory;
     this.#dynamicToolHandler = input.dynamicToolHandler;
@@ -1554,20 +1562,44 @@ class CodexAcpxSession implements HarnessSession {
         : this.#agent === "antigravity"
           ? createAcpxToolBoundaryMessageNormalizer<AcpRuntimeEvent>("antigravity")
           : (event: AcpRuntimeEvent) => event;
+      const antigravitySubagents = this.#agent === "antigravity"
+        ? createAntigravitySubagentLineageTracker<AcpRuntimeEvent>()
+        : null;
       const trackSubagents = this.#agent === "claude"
         ? createClaudeSubagentLineageTracker<AcpRuntimeEvent>(activity.toolExecutionId ?? ((id) => id))
-        : (event: AcpRuntimeEvent) => event;
+        : this.#grokSubagents ?? antigravitySubagents ?? ((event: AcpRuntimeEvent) => event);
+      const trackCursorTaskSubagents = this.#agent === "cursor"
+        ? createCursorTaskSubagentTracker()
+        : null;
       const projectToolEvent = activity.createToolEventProjection?.() ?? ((event: AcpRuntimeEvent) => event);
       for await (const raw of turn.events) {
         toolEvidence?.tool(raw);
         const event = projectToolEvent(raw);
         if (!event) continue;
+        const cursorDelegation = trackCursorTaskSubagents?.(event) ?? null;
+        if (cursorDelegation) {
+          try {
+            validateAcpxRichEvent(cursorDelegation);
+            this.#emit(cursorDelegation.eventType, cursorDelegation.payload, { turnId, itemId: cursorDelegation.itemId });
+          } catch {
+            // Display-only delegation projection must never fail the provider turn.
+          }
+          continue;
+        }
         const projected = activity.toolExecutionId && event.type === "tool_call" && typeof event.toolCallId === "string"
           ? { ...event, toolCallId: activity.toolExecutionId(event.toolCallId) } : event;
         this.#mapRuntimeEvent(normalizeMessage(trackSubagents(normalizeToolEvent(projected))), turnId, ++index);
       }
       const result = await turn.result;
-      if (result.status === "completed") { piMessages?.settle(); kimiMessages?.settle(); }
+      if (result.status === "completed") {
+        piMessages?.settle();
+        kimiMessages?.settle();
+        if (antigravitySubagents) {
+          for (const settled of antigravitySubagents.settle()) {
+            this.#mapRuntimeEvent(settled as AcpRuntimeEvent, turnId, ++index);
+          }
+        }
+      }
       await drainExtensions();
       const usageAfter = await readUsageStatus(this.#host);
       // Diagnostic projection failures cannot replace the provider's terminal result.
@@ -1889,7 +1921,10 @@ class CodexAcpxSession implements HarnessSession {
       if (kimiCommentary) this.#emit("item.completed", { kind: "agentMessage", channel: "progress", providerPhase: "commentary", text: kimiCommentary.text },
         { turnId, itemId: kimiCommentary.itemId });
     }
-    if (event.type === "tool_call") {
+    if (
+      event.type === "tool_call" &&
+      (event as { paperclipSuppressToolExecution?: unknown }).paperclipSuppressToolExecution !== true
+    ) {
       this.#flushProgress(turnId);
     }
     if (event.type === "status" && event.tag === "usage_update") {

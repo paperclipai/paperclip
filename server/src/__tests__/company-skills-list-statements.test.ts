@@ -1,3 +1,4 @@
+import { companySkillService } from "../services/company-skills.js";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import request from "supertest";
@@ -24,6 +25,7 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills statements per re
     const statements = meter();
     try {
       const company = await seedCompanyWithBoardAccess(ctx.db, "Skills list");
+      await companySkillService(ctx.db).syncBundledSkills(company.companyId);
       const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
       const first = await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
       expect(first.body.length).toBeGreaterThan(0);
@@ -49,6 +51,7 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills statements per re
     const statements = meter();
     try {
       const company = await seedCompanyWithBoardAccess(ctx.db, "Skills scale");
+      await companySkillService(ctx.db).syncBundledSkills(company.companyId);
       const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
       await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
 
@@ -133,6 +136,8 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills statements per re
       expect(coreFolder).toBeTruthy();
       await ctx.db.update(folders).set({ name: "Renamed Core" }).where(eq(folders.id, coreFolder!.id));
       await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
+      expect((await bundledFolders(company.companyId)).find((row) => row.id === coreFolder!.id)?.name).toBe("Renamed Core");
+      await companySkillService(ctx.db).syncBundledSkills(company.companyId);
       expect((await bundledFolders(company.companyId)).find((row) => row.id === coreFolder!.id)?.name).toBe("Paperclip Core");
     } finally {
       statements.uninstall();
@@ -221,11 +226,14 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills statements per re
     }) as typeof fs.readFile);
 
     try {
+      const svc = companySkillService(ctx.db);
+      await expect(svc.syncBundledSkills(company.companyId)).rejects.toThrow("permission denied");
       const degraded = await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
-      expect(degraded.body.map((item: { key: string }) => item.key)).toEqual(["paperclipai/paperclip/first-task"]);
+      expect(degraded.body.map((item: { key: string }) => item.key)).toEqual([]);
 
       statSpy.mockRestore();
       readFileSpy.mockRestore();
+      await svc.syncBundledSkills(company.companyId);
 
       const recovered = await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
       const keys = recovered.body.map((item: { key: string }) => item.key);
@@ -371,10 +379,11 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills statements per re
     }
   }, 60_000);
 
-  it("overlaps warm release verification and unfiltered lastEditor queries into a single DB round-trip wave", async () => {
+  it("combines skill list and unfiltered lastEditor queries into a single DB round-trip wave", async () => {
     const statements = meter();
     try {
       const company = await seedCompanyWithBoardAccess(ctx.db, "Skills single wave");
+      await companySkillService(ctx.db).syncBundledSkills(company.companyId);
       const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
 
       const created = await request(app)
@@ -423,6 +432,9 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills statements per re
       expect(coreSkill?.id).toBeTruthy();
       await ctx.db.delete(companySkills).where(eq(companySkills.id, coreSkill.id));
 
+      const unchanged = await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
+      expect(unchanged.body.some((item: { id: string }) => item.id === coreSkill.id)).toBe(false);
+      await companySkillService(ctx.db).syncBundledSkills(company.companyId);
       const recovered = await request(app)
         .get(`/api/companies/${company.companyId}/skills`)
         .expect(200);

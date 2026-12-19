@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronDown,
@@ -24,6 +24,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Skeleton } from "@/components/ui/skeleton";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useNavigate } from "@/lib/router";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import { recordDatabaseQueryOptions } from "@/pages/records/records-queries";
 import { RecordColumnIcon, RecordHorizontalScrollArea } from "./RecordPrimitives";
@@ -33,6 +34,10 @@ import {
   normalizeRecordViewSettings,
   resolveVisibleColumnsForView,
 } from "./record-utils";
+import {
+  extractRelatedRecordImageCandidates,
+  type RecordMarkdownImageCandidate,
+} from "./record-markdown-images";
 
 export interface RecordRelationTableSectionProps {
   companyId: string;
@@ -45,6 +50,11 @@ export interface RecordRelationTableSectionProps {
   fullBleed?: boolean;
   onLink: (columnKey: string, targetRecordId: string) => void;
   onOpenRecord?: (recordId: string) => void;
+  /** Surfaces image attachments from viewer-authorized 1-hop related records for markdown preview resolution. */
+  onRelatedImageCandidatesChange?: (
+    columnId: string,
+    candidates: readonly RecordMarkdownImageCandidate[],
+  ) => void;
   /** Optional deterministic instrumentation callbacks for render-cost testing. */
   onOptionIndexEntry?: () => void;
   onRowRender?: (recordId: string) => void;
@@ -90,6 +100,7 @@ export function RecordRelationTableSection({
   fullBleed = false,
   onLink,
   onOpenRecord,
+  onRelatedImageCandidatesChange,
   onOptionIndexEntry,
   onRowRender,
 }: RecordRelationTableSectionProps) {
@@ -468,6 +479,23 @@ export function RecordRelationTableSection({
   const hasLoadedRecords = loadedRecords.length > 0;
   const resolvedRecords = hasLoadedRecords ? loadedRecords : fallbackRecords;
 
+  const relatedImageCandidates = useMemo(
+    () => extractRelatedRecordImageCandidates(loadedRecords),
+    [loadedRecords],
+  );
+
+  useEffect(() => {
+    if (!onRelatedImageCandidatesChange) return;
+    onRelatedImageCandidatesChange(column.id, relatedImageCandidates);
+  }, [column.id, onRelatedImageCandidatesChange, relatedImageCandidates]);
+
+  useEffect(() => {
+    if (!onRelatedImageCandidatesChange) return;
+    return () => {
+      onRelatedImageCandidatesChange(column.id, []);
+    };
+  }, [column.id, onRelatedImageCandidatesChange]);
+
   const isTableLoading =
     visibleItems.length > 0 &&
     !hasOnlyRedactedItems &&
@@ -617,7 +645,7 @@ export function RecordRelationTableSection({
                 <span>Link</span>
               </Button>
             </PopoverTrigger>
-            <PopoverContent align="end" className="w-64 space-y-2 p-2">
+            <PopoverContent align="end" className={cn("w-64 space-y-2 p-2", ANALYTICS_WORK_CONTENT_CLASS)}>
               <div className="relative">
                 <Search
                   className="pointer-events-none absolute top-2 left-2 size-3.5 text-muted-foreground"

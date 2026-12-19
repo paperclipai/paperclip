@@ -636,6 +636,14 @@ export const listRecordHistoryQuerySchema = z.object({
   cursor: z.string().trim().min(1).max(200).optional(),
 });
 
+export const batchHydrateCompanyRecordsSchema = z
+  .object({
+    recordIds: z.array(z.string().uuid()).max(50).default([]),
+    databaseIds: z.array(z.string().uuid()).max(50).default([]),
+    includeArchived: z.boolean().default(false),
+  })
+  .strict();
+
 export type ListRecordDatabasesQueryInput = z.infer<typeof listRecordDatabasesQuerySchema>;
 export type GetRecordDatabaseQueryInput = z.infer<typeof getRecordDatabaseQuerySchema>;
 export type CreateRecordDatabaseInput = z.infer<typeof createRecordDatabaseSchema>;
@@ -658,3 +666,4 @@ export type LinkRecordIssueInput = z.infer<typeof linkRecordIssueSchema>;
 export type ListRecordDocumentRevisionsQueryInput = z.infer<typeof listRecordDocumentRevisionsQuerySchema>;
 export type RestoreRecordDocumentRevisionInput = z.infer<typeof restoreRecordDocumentRevisionSchema>;
 export type ListRecordHistoryQueryInput = z.infer<typeof listRecordHistoryQuerySchema>;
+export type BatchHydrateCompanyRecordsInput = z.infer<typeof batchHydrateCompanyRecordsSchema>;

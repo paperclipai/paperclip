@@ -16,7 +16,6 @@ import {
 } from "../services/cloud-trial-inference.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { cloudInferenceInternalProxyRoutes } from "../routes/cloud-inference.js";
-import { resolveBrowserAnalyticsConfig } from "../services/cloud-posthog-browser.js";
 import {
   resetResolvedCloudTrialInferenceEnabledForTests,
   setResolvedCloudTrialInferenceEnabled,
@@ -380,20 +379,6 @@ describe("cloud-trial-inference", () => {
     await transport.captureCloudEvent({ event: "cloud_trial.started", properties: { source: "test" } });
     expect(captured[0]?.properties?.cloud_trial_inference_enabled).toBe(true);
     expect(captured[0]?.properties?.["$feature/cloud-trial-inference"]).toBe("treatment");
-
-    const browserCfg = resolveBrowserAnalyticsConfig(
-      {
-        PAPERCLIP_CLOUD_STACK_ID: "stack-staging-1",
-        PAPERCLIP_CLOUD_HOSTED: "1",
-        PAPERCLIP_POSTHOG_PROJECT_TOKEN: "phc_test",
-        PAPERCLIP_POSTHOG_BROWSER_ENABLED: "1",
-        PAPERCLIP_MANAGED_CONFIG: JSON.stringify({ features: { enableCloudTrialInference: false } }),
-      },
-      {},
-      { cloudTrialInferenceEnabled: true, onboardingVariant: "free_inference_1" },
-    );
-    expect(browserCfg?.cloudTrialInferenceEnabled).toBe(true);
-    expect(browserCfg?.onboardingVariant).toBe("free_inference_1");
   });
 
   it("resolves multi-variant onboarding config from Cloud control plane with Ed25519 signing and safe fallbacks", async () => {

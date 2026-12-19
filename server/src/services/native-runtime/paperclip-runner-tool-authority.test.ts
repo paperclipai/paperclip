@@ -485,6 +485,44 @@ describe("PaperclipRunnerToolAuthority", () => {
     }
   });
 
+  it("binds each call with one company read, fresh page links, and the original refusal order", async () => {
+    vi.stubEnv("PAPERCLIP_RUNNER_API_TOOLS_ENABLED", "true");
+    const observed = createDb(temporary!.connectionString);
+    const statements: string[] = [];
+    (observed.$client as unknown as { options: { debug: unknown } }).options.debug =
+      (_connection: number, text: string) => statements.push(text);
+    const call = () => ({ tool: "search_api", callId: randomUUID(), arguments: { query: "list issues" } });
+    try {
+      const authority = new PaperclipRunnerToolAuthority(observed, { companyId, agentId, issueId, runId, apiToolsEnabled: true });
+      const first = JSON.stringify(await authority.execute(call()));
+      expect(first).toContain("/RNT/");
+      const companyReads = statements.filter(text => /from "companies"/.test(text));
+      // The binding read joins the company, and budget admission reuses that row.
+      expect(companyReads.filter(text => !/join "companies"/.test(text))).toHaveLength(0);
+      expect(statements.some(text => /select "issue_prefix" from "companies"/.test(text))).toBe(false);
+
+      // A renamed prefix reaches the very next call's links.
+      await db.update(companies).set({ issuePrefix: "RNX" }).where(eq(companies.id, companyId));
+      const renamed = JSON.stringify(await authority.execute(call()));
+      expect(renamed).toContain("/RNX/");
+      expect(renamed).not.toContain("/RNT/");
+
+      // An inactive company is refused before privacy or budget can decide.
+      await db.update(companies).set({ status: "archived" }).where(eq(companies.id, companyId));
+      await expect(authority.execute(call())).rejects.toThrow("Company or budget authority unavailable");
+      await db.update(companies).set({ status: "active" }).where(eq(companies.id, companyId));
+
+      // A revoked binding is still refused first.
+      await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+      await db.update(companies).set({ status: "archived" }).where(eq(companies.id, companyId));
+      await expect(authority.execute(call())).rejects.toThrow("paperclip_runner_tool_binding_not_authorized");
+    } finally {
+      await db.update(agents).set({ status: "active" }).where(eq(agents.id, agentId));
+      await db.update(companies).set({ status: "active", issuePrefix: "RNT" }).where(eq(companies.id, companyId));
+      await observed.$client.end();
+    }
+  });
+
   it("checks the current full wake before mail actions while ordinary tools omit its payload", async () => {
     const connectorAssignments = connectorRuntime.connectorToolDefinitionsForSkills(new Set(["paperclipai/paperclip/agentmail"]));
     const name = connectorAssignments.flatMap(assignment => assignment.tools).find(tool => tool.name.startsWith("agentmail_"))!.name;
@@ -3662,25 +3700,50 @@ describe("PaperclipRunnerToolAuthority", () => {
       await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, scriptIssueId));
       await expect(authority.execute(pendingCall)).rejects.toThrow("did not finish");
 
-      // Read-only scripts permit reads (including read MCP tools + call_api GET) and reject writes + connectors before dispatch.
-      const readOnlyAllowed = (await authority.execute({
-        tool: "run_paperclip_script",
-        callId: "script-ro-reads",
-        arguments: {
-          readOnly: true,
-          code: `
-            const ctx = await paperclip.get_task_context({});
-            const crm = await paperclip[args.crmReadTool]({ name: "ReadOnlyCo" });
-            const apiGet = await paperclip.call_api({
-              operationId: "GET /api/issues/{id}/work-products",
-              pathParams: { id: args.issueId },
-            });
-            return { identifier: ctx.activeTask.identifier, crm: crm.account, apiStatus: apiGet.status };
-          `,
-          args: { issueId: scriptIssueId, crmReadTool },
-        },
-      })) as { result: Record<string, unknown> };
-      expect(readOnlyAllowed.result).toEqual({ identifier: "SCR-1", crm: "ReadOnlyCo", apiStatus: 200 });
+      // Read-only scripts permit reads (including read MCP tools + read-only Slack connector tools + call_api GET)
+      // and reject writes + non-read connectors before dispatch.
+      const slackReadSpy = vi
+        .spyOn(connectorRuntime, "executeConnectorTool")
+        .mockImplementation(async (_db, _binding, toolName, toolArgs) => ({
+          mockedConnectorTool: toolName,
+          args: toolArgs,
+        }));
+      try {
+        const readOnlyAllowed = (await authority.execute({
+          tool: "run_paperclip_script",
+          callId: "script-ro-reads",
+          arguments: {
+            readOnly: true,
+            code: `
+              const ctx = await paperclip.get_task_context({});
+              const crm = await paperclip[args.crmReadTool]({ name: "ReadOnlyCo" });
+              const slackChannels = await paperclip.slack_channels({ limit: 50 });
+              const slackHistory = await paperclip.slack_history({ channel: "C123" });
+              const apiGet = await paperclip.call_api({
+                operationId: "GET /api/issues/{id}/work-products",
+                pathParams: { id: args.issueId },
+              });
+              return {
+                identifier: ctx.activeTask.identifier,
+                crm: crm.account,
+                slackChannels: slackChannels.mockedConnectorTool,
+                slackHistory: slackHistory.mockedConnectorTool,
+                apiStatus: apiGet.status,
+              };
+            `,
+            args: { issueId: scriptIssueId, crmReadTool },
+          },
+        })) as { result: Record<string, unknown> };
+        expect(readOnlyAllowed.result).toEqual({
+          identifier: "SCR-1",
+          crm: "ReadOnlyCo",
+          slackChannels: "slack_channels",
+          slackHistory: "slack_history",
+          apiStatus: 200,
+        });
+      } finally {
+        slackReadSpy.mockRestore();
+      }
 
       // Recovering an interrupted readOnly script safely replays it.
       const recoveredReadOnly = await authority.recover({
@@ -3692,20 +3755,28 @@ describe("PaperclipRunnerToolAuthority", () => {
 
       const callsBeforeDenials = assignedCalls.length;
       const hitsBeforeDenials = apiHits.length;
-      for (const writeAttempt of [
-        'return await paperclip.create_task({ idempotencyKey: "ro-denied", title: "Nope" });',
-        'return await paperclip.upsert_record({ database: "ops/triage", recordKey: "x", title: "X" });',
-        `return await paperclip[${JSON.stringify(crmWriteTool)}]({ name: "Acme" });`,
-        `return await paperclip.paperclip_call_assigned_tool({ name: ${JSON.stringify(crmWriteTool)}, arguments: { name: "Acme" } });`,
-        'return await paperclip.slack_history({ channel: "C123" });',
-        `return await paperclip.call_api({ operationId: "POST /api/issues/{id}/comments", pathParams: { id: "${scriptIssueId}" }, body: { body: "hi" } });`,
-      ]) {
-        const denied = await authority.execute({
-          tool: "run_paperclip_script",
-          callId: randomUUID(),
-          arguments: { readOnly: true, code: writeAttempt },
-        }).then(() => null, (err: Error) => err);
-        expect(denied?.message).toMatch(/^paperclip_runner_script_readonly_denied:/);
+      const slackWriteSpy = vi.spyOn(connectorRuntime, "executeConnectorTool");
+      try {
+        for (const writeAttempt of [
+          'return await paperclip.create_task({ idempotencyKey: "ro-denied", title: "Nope" });',
+          'return await paperclip.upsert_record({ database: "ops/triage", recordKey: "x", title: "X" });',
+          `return await paperclip[${JSON.stringify(crmWriteTool)}]({ name: "Acme" });`,
+          `return await paperclip.paperclip_call_assigned_tool({ name: ${JSON.stringify(crmWriteTool)}, arguments: { name: "Acme" } });`,
+          'return await paperclip.slack_post_message({ channel: "C123", text: "hi", idempotencyKey: "ro-slack-write" });',
+          'return await paperclip.slack_add_reaction({ channel: "C123", ts: "1.1", name: "thumbsup", idempotencyKey: "ro-slack-react" });',
+          'return await paperclip.slack_delete_message({ channel: "C123", ts: "1.1", idempotencyKey: "ro-slack-delete" });',
+          `return await paperclip.call_api({ operationId: "POST /api/issues/{id}/comments", pathParams: { id: "${scriptIssueId}" }, body: { body: "hi" } });`,
+        ]) {
+          const denied = await authority.execute({
+            tool: "run_paperclip_script",
+            callId: randomUUID(),
+            arguments: { readOnly: true, code: writeAttempt },
+          }).then(() => null, (err: Error) => err);
+          expect(denied?.message).toMatch(/^paperclip_runner_script_readonly_denied:/);
+        }
+        expect(slackWriteSpy).not.toHaveBeenCalled();
+      } finally {
+        slackWriteSpy.mockRestore();
       }
       expect(assignedCalls.length).toBe(callsBeforeDenials);
       expect(apiHits.length).toBe(hitsBeforeDenials);

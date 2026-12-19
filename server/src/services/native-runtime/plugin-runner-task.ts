@@ -114,6 +114,8 @@ export function pluginRunnerHarnessSupportsReleaseResume(
 /** Adapts a lease-bound task provider to the existing native process owner.
  * No provider pid is treated as a local pid. Only executionStopped settles it.
  */
+const DEFAULT_STATUS_POLL_BACKOFF_MS = [50, 100, 200, 350, 500] as const;
+
 export function createPluginRunnerTaskOwner(input: {
   executionContext?: NativeExecutionContext;
   taskId: string;
@@ -153,7 +155,9 @@ export function createPluginRunnerTaskOwner(input: {
 }) {
   const taskId = input.taskId;
   if (!taskId) throw new Error("Plugin Runner physical task unavailable");
-  const pollMs = input.pollMs ?? 500;
+  const explicitPollMs = input.pollMs;
+  const pollDelayMs = (attempt: number) =>
+    explicitPollMs ?? DEFAULT_STATUS_POLL_BACKOFF_MS[Math.min(attempt, DEFAULT_STATUS_POLL_BACKOFF_MS.length - 1)]!;
   let registrationGeneration = 0;
   let registeredAuthority: DurablePrpControlPlane | null = null;
   let relaunchProgress: "none" | "sent" | "refused" = "none";
@@ -253,16 +257,22 @@ export function createPluginRunnerTaskOwner(input: {
       throw new Error("Update the environment plugin to support the GitHub credential broker v1");
     }
     const preparationDigest = input.launchDigestVersion === 1 ? runnerLaunchPreparationDigest(requirements) : undefined;
-    const result = await call(environmentTaskOperationSchema.parse({ kind: "prepare", requirements,
-      ...(preparationDigest ? { preparationDigest, runDigest: runnerLaunchRunDigest(preparationDigest, requirements) } : {}),
-      ...(input.githubBroker ? { githubBroker: input.githubBroker } : {}),
-      projectIds: [...input.projectIds], ...(recovery ? { recovery } : {}),
-      ...(input.resumeFrom && (!authorityRunId || !launchIdentity || launchIdentity.runId === authorityRunId)
-        ? { resumeFrom: input.resumeFrom } : {}),
-      ...(input.accountIdentity ? { accountIdentity: input.accountIdentity } : {}),
-      ...(launched && preparedIdentity && requirements.identity.runId !== preparedIdentity.runId
-        ? { priorIdentity: preparedIdentity } : {}),
-    }));
+    let result: PluginEnvironmentTaskResult;
+    try {
+      result = await call(environmentTaskOperationSchema.parse({ kind: "prepare", requirements,
+        ...(preparationDigest ? { preparationDigest, runDigest: runnerLaunchRunDigest(preparationDigest, requirements) } : {}),
+        ...(input.githubBroker ? { githubBroker: input.githubBroker } : {}),
+        projectIds: [...input.projectIds], ...(recovery ? { recovery } : {}),
+        ...(input.resumeFrom && (!authorityRunId || !launchIdentity || launchIdentity.runId === authorityRunId)
+          ? { resumeFrom: input.resumeFrom } : {}),
+        ...(input.accountIdentity ? { accountIdentity: input.accountIdentity } : {}),
+        ...(launched && preparedIdentity && requirements.identity.runId !== preparedIdentity.runId
+          ? { priorIdentity: preparedIdentity } : {}),
+      }));
+    } catch (error) {
+      if (released || stopRequested) throw new Error("Plugin Runner preparation cancelled");
+      throw error;
+    }
     if (released || stopRequested) throw new Error("Plugin Runner preparation cancelled");
     if (result.kind !== "prepared") throw new Error("Plugin Runner preparation unavailable");
     if (input.projectAuthCheckVersion !== 1) throw new Error("Plugin Runner managed project authentication validation unavailable");
@@ -296,21 +306,23 @@ export function createPluginRunnerTaskOwner(input: {
     return stoppedState;
   };
   const readStatus = async (deadline = Date.now() + 15_000) => {
+    let attempt = 0;
     for (;;) {
       const state = await probeStatusOnce();
       if (state) return state;
       if (Date.now() >= deadline) throw new Error("Plugin Runner status unavailable; reconcile the saved task");
-      await delay(pollMs);
+      await delay(pollDelayMs(attempt++));
     }
   };
   const pollUntilStopped = async (deadline: number, shouldContinue = () => true) => {
     let observedStatus = Boolean(stoppedState);
+    let attempt = 0;
     while (!stoppedState && shouldContinue()) {
       const state = await probeStatusOnce(shouldContinue);
       if (state) observedStatus = true;
       if (state?.executionStopped === true) return { stopped: true, observedStatus };
       if (!shouldContinue() || Date.now() >= deadline) break;
-      await delay(pollMs);
+      await delay(pollDelayMs(attempt++));
     }
     return { stopped: Boolean(stoppedState), observedStatus };
   };
@@ -460,6 +472,7 @@ export function createPluginRunnerTaskOwner(input: {
         confirmStopped(1, error);
         return;
       }
+      let pollAttempt = 0;
       while (child.exitCode === null) {
         if (detached) return;
         if (stopRequested) { await stopAndConfirm(); return; }
@@ -470,7 +483,8 @@ export function createPluginRunnerTaskOwner(input: {
           return;
         }
         if (state.executionStopped === true) return;
-        await delay(pollMs);
+        const waitMs = pollDelayMs(pollAttempt++);
+        await delay(waitMs);
       }
     })().catch(error => {
       if (stoppedState) return;

@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
-import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, type HeartbeatRun } from "@paperclipai/shared";
+import type { HeartbeatRun } from "@paperclipai/shared";
+import { aiConnectionsApi } from "@/api/ai-connections";
 import { queryKeys } from "../lib/queryKeys";
 import { readSourceResolvedWatchdogFold } from "../lib/source-resolved-watchdog-fold";
-import { runMetrics } from "./AgentDetail";
+import { agentDetailHeaderAiAccountsQueryOptions, runMetrics } from "./AgentDetail";
 import { formatWindowCount } from "./agent-detail/overview-counts";
 import {
+  AGENT_DETAIL_HEARTBEATS_LIMIT,
   OVERVIEW_ACTIVITY_LIMIT,
   OVERVIEW_RECENT_TASKS_LIMIT,
   agentDetailHeartbeatsQueryOptions,
@@ -107,9 +109,10 @@ describe("AgentDetail overview query bounds", () => {
     expect(listHeartbeats).toHaveBeenCalledWith(
       "company-1",
       "agent-1",
-      HEARTBEAT_RUN_LIST_DEFAULT_LIMIT,
+      AGENT_DETAIL_HEARTBEATS_LIMIT,
       { summary: true },
     );
+    expect(AGENT_DETAIL_HEARTBEATS_LIMIT).toBe(50);
     expect(getRunDetail).toHaveBeenCalledTimes(1);
     expect(getRunDetail).toHaveBeenCalledWith("run-1");
     expect(hydratedRun.logRef).toBe("log-1");
@@ -461,5 +464,100 @@ describe("AgentDetail overview query bounds", () => {
     expect(formatWindowCount({ count: 17, atLeast: false })).toBe("17");
     expect(formatWindowCount({ count: 200, atLeast: false })).toBe("200");
     expect(formatWindowCount({ count: 200, atLeast: true })).toBe("200+");
+  });
+
+  it("shares the company-wide ai-connections cache key for AgentDetail header and skips fetches during redirect or for non-plugin bindings", async () => {
+    const listAiConnections = vi.spyOn(aiConnectionsApi, "list").mockResolvedValue({
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: [],
+      pools: [],
+      pluginProviders: [],
+    });
+
+    try {
+      const sharedApiKeyBinding = {
+        mode: "shared" as const,
+        provider: "openai" as const,
+        method: "api_key" as const,
+        connectionId: "00000000-0000-4000-8000-000000000001",
+        grantId: "00000000-0000-4000-8000-000000000002",
+      };
+
+      expect(
+        agentDetailHeaderAiAccountsQueryOptions({
+          companyId: "company-1",
+          agentId: "agent-1",
+          adapterType: "opencode_local",
+          aiBinding: sharedApiKeyBinding,
+          isRedirectingToDefaultTab: true,
+        }).enabled,
+      ).toBe(false);
+      expect(
+        agentDetailHeaderAiAccountsQueryOptions({
+          companyId: "company-1",
+          agentId: null,
+          adapterType: "opencode_local",
+          aiBinding: sharedApiKeyBinding,
+          isRedirectingToDefaultTab: false,
+        }).enabled,
+      ).toBe(false);
+
+      expect(
+        agentDetailHeaderAiAccountsQueryOptions({
+          companyId: "company-1",
+          agentId: "agent-1",
+          adapterType: "claude_local",
+          aiBinding: { ...sharedApiKeyBinding, provider: "anthropic", method: "subscription" },
+          isRedirectingToDefaultTab: false,
+        }).enabled,
+      ).toBe(false);
+      expect(
+        agentDetailHeaderAiAccountsQueryOptions({
+          companyId: "company-1",
+          agentId: "agent-1",
+          adapterType: "gemini_local",
+          aiBinding: sharedApiKeyBinding,
+          isRedirectingToDefaultTab: false,
+        }).enabled,
+      ).toBe(false);
+      expect(
+        agentDetailHeaderAiAccountsQueryOptions({
+          companyId: "company-1",
+          agentId: "agent-1",
+          adapterType: "opencode_local",
+          aiBinding: { mode: "responsible_user", provider: "openai", method: "api_key" },
+          isRedirectingToDefaultTab: false,
+        }).enabled,
+      ).toBe(false);
+
+      const agentAOptions = agentDetailHeaderAiAccountsQueryOptions({
+        companyId: "company-1",
+        agentId: "agent-1",
+        adapterType: "opencode_local",
+        aiBinding: sharedApiKeyBinding,
+        isRedirectingToDefaultTab: false,
+      });
+      const agentBOptions = agentDetailHeaderAiAccountsQueryOptions({
+        companyId: "company-1",
+        agentId: "agent-2",
+        adapterType: "claude_local",
+        aiBinding: { ...sharedApiKeyBinding, mode: "delegated", provider: "anthropic" },
+        isRedirectingToDefaultTab: false,
+      });
+
+      expect(agentAOptions.enabled).toBe(true);
+      expect(agentBOptions.enabled).toBe(true);
+      expect(agentAOptions.queryKey).toEqual(queryKeys.aiConnections.all("company-1"));
+      expect(agentBOptions.queryKey).toEqual(queryKeys.aiConnections.all("company-1"));
+
+      const queryClient = new QueryClient();
+      await queryClient.ensureQueryData(agentAOptions);
+      await queryClient.ensureQueryData(agentBOptions);
+      expect(listAiConnections).toHaveBeenCalledTimes(1);
+      expect(listAiConnections).toHaveBeenCalledWith("company-1", undefined, { signal: expect.any(AbortSignal) });
+    } finally {
+      listAiConnections.mockRestore();
+    }
   });
 });

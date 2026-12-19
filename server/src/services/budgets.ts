@@ -363,7 +363,21 @@ type AdmissionContext = { issueId?: string | null; projectId?: string | null; ru
    * recovery owner, or a running run's own tool mutations. It reuses its
    * original reservation, so other runs' holds filling the budget never
    * refuse it. Hard stops and pauses still apply. */
-  admittedRecovery?: boolean };
+  admittedRecovery?: boolean;
+  /** Company and agent rows the caller read in this request, so admission does not re-read them. */
+  retainedScopeRows?: {
+    company?: Parameters<typeof companyScopeRecord>[0];
+    agent?: Parameters<typeof agentScopeRecord>[0] & { id: string };
+  } };
+
+function admissionScopeRecord(db: Db, companyId: string, scope: { scopeType: BudgetScopeType; scopeId: string },
+  retained: AdmissionContext["retainedScopeRows"]): Promise<ScopeRecord> | ScopeRecord {
+  if (scope.scopeType === "company" && retained?.company?.companyId === scope.scopeId) return companyScopeRecord(retained.company);
+  if (scope.scopeType === "agent" && retained?.agent?.id === scope.scopeId && retained.agent.companyId === companyId) {
+    return agentScopeRecord(retained.agent);
+  }
+  return resolveScopeRecord(db, scope.scopeType, scope.scopeId);
+}
 
 async function readAdmissionScopes(db: Db, companyId: string, agentId: string | null, context?: AdmissionContext) {
   const scopes: Array<{ scopeType: BudgetScopeType; scopeId: string }> = [
@@ -371,7 +385,7 @@ async function readAdmissionScopes(db: Db, companyId: string, agentId: string | 
     ...(context?.projectId ? [{ scopeType: "project" as const, scopeId: context.projectId }] : []),
   ];
   const [records, policies] = await Promise.all([
-    Promise.all(scopes.map(scope => resolveScopeRecord(db, scope.scopeType, scope.scopeId))),
+    Promise.all(scopes.map(scope => admissionScopeRecord(db, companyId, scope, context?.retainedScopeRows))),
     db.select().from(budgetPolicies).where(and(eq(budgetPolicies.companyId, companyId),
       budgetPoliciesForRun(companyId, agentId, context?.projectId ?? null))),
   ]);
@@ -999,23 +1013,33 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
   async function evaluateAdmissionInTransaction(companyId: string, agentId: string | null,
     context?: AdmissionContext) {
     const { scopes, records, policies } = await readAdmissionScopes(db, companyId, agentId, context);
-    const observations = await computeObservedSpends(db, policies, now, 128, { excludeRunId: context?.runId ?? null });
-    const reservationIndexes = policies.map((policy, i) => policy.isActive && policy.hardStopEnabled && policy.metric === "billed_cents" && policy.amount > 0 ? i : -1).filter(i => i >= 0);
+    const enforcedPolicies = policies.filter(
+      (policy) => policy.isActive && policy.hardStopEnabled && policy.amount > 0,
+    );
+    const enforcedObservations = enforcedPolicies.length > 0
+      ? await computeObservedSpends(db, enforcedPolicies, now, 128, { excludeRunId: context?.runId ?? null })
+      : [];
+    const reservationIndexes = enforcedPolicies
+      .map((policy, i) => (policy.metric === "billed_cents" ? i : -1))
+      .filter((i) => i >= 0);
     const admission = (block: Awaited<ReturnType<typeof reconcileScope>>) => ({ block,
-      policies: reservationIndexes.map(i => policies[i]), observations: reservationIndexes.map(i => observations[i]) });
+      policies: reservationIndexes.map(i => enforcedPolicies[i]), observations: reservationIndexes.map(i => enforcedObservations[i]) });
     for (const [index, { scopeType, scopeId }] of scopes.entries()) {
       const scope = records[index];
       const cause: InvocationBlockCause = scopeType === "company" && scope.paused ? "company_paused" : "budget_exhausted";
-      const scoped = policies.map((policy, i) => ({ policy, observed: observations[i] }))
-        .filter(({ policy }) => policy.scopeType === scopeType && policy.scopeId === scopeId);
-      const pause = scopePauseBlock(scopeType, scopeId, scope, scoped.length > 0);
+      const hasAnyScopePolicy = policies.some(
+        (policy) => policy.scopeType === scopeType && policy.scopeId === scopeId,
+      );
+      const pause = scopePauseBlock(scopeType, scopeId, scope, hasAnyScopePolicy);
       if (pause) return admission(pause);
       // Admission is independent of cleanup (SPEC 11.6, invariant 3): only a
       // reached hard stop or an explicit pause refuses work. Unfinished
       // accounting adds its bounded estimate to exposure, never a gate, and a
       // budget-owned scope hold with no reached hard stop is stale: the budget
       // worker releases it, admission does not wait for that.
-      for (const { policy, observed } of scoped) {
+      for (const [enforcedIndex, policy] of enforcedPolicies.entries()) {
+        if (policy.scopeType !== scopeType || policy.scopeId !== scopeId) continue;
+        const observed = enforcedObservations[enforcedIndex];
         const title = scopeType === "company" ? "Company" : scopeType === "agent" ? "Agent" : "Project";
         if (hardStopReached(policy, observed)) return admission({ scopeType, scopeId, scopeName: scope.name, cause,
           reason: unpricedUsageBlocks(policy, observed) ? `${title} cannot start work because recorded usage has no reliable price.`

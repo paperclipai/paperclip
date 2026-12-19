@@ -12,8 +12,9 @@ import type {
 } from "@paperclipai/shared";
 import { experimentalSettingKey } from "@paperclipai/shared";
 import { instanceSettingsApi } from "@/api/instanceSettings";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { getWorktreeInstanceId, isWorktreeRuntime } from "../lib/worktree-branding";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -145,6 +146,9 @@ export function InstanceExperimentalSettings() {
     queryFn: () => instanceSettingsApi.getExperimental(),
   });
   const experimentalView = useQueryView(experimentalQuery);
+  const isWaitingForExperimental =
+    experimentalQuery.isLoading || !isQueryViewSettled(experimentalView.kind);
+  usePageContentReady(!isWaitingForExperimental);
 
   const toggleMutation = useMutation<
     InstanceExperimentalSettingsWithManaged,
@@ -186,7 +190,7 @@ export function InstanceExperimentalSettings() {
     },
   });
 
-  if (experimentalQuery.isLoading || experimentalView.kind === "reconnecting") {
+  if (isWaitingForExperimental) {
     return (
       <div className="max-w-6xl space-y-6">
         <UiRefreshSetting key="ui-refresh" />
@@ -264,7 +268,6 @@ export function InstanceExperimentalSettings() {
   const enableCloudTrialInference =
     experimentalQuery.data?.enableCloudTrialInference === true;
   const enableCodeMode = experimentalQuery.data?.enableCodeMode === true;
-  const enableSmokeLab = experimentalQuery.data?.enableSmokeLab === true;
   const autoRestartDevServerWhenIdle = experimentalQuery.data?.autoRestartDevServerWhenIdle === true;
   const isVisible = (key: InstanceFeatureKey) => !hiddenSettings.has(experimentalSettingKey(key));
   const showWorktreeRunExecution = inWorktree && isVisible("enableWorktreeRunExecution");
@@ -273,7 +276,6 @@ export function InstanceExperimentalSettings() {
     "enableManagedSandboxOnly",
     "enablePaperclipDeveloperMode",
     "enableServerInfoDebugView",
-    "enableSmokeLab",
     "enableIssuePlanDecompositions",
   ] satisfies InstanceFeatureKey[]).some(isVisible);
   const showLegacySection = isVisible("enableClassicTaskInterface") || isVisible("enableGoalsSidebarLink");
@@ -533,6 +535,18 @@ export function InstanceExperimentalSettings() {
           settingKey="enableFirstTaskPlanProposal"
           managed={managedKeys.enableFirstTaskPlanProposal}
           ariaLabel="Toggle first task plan proposal experimental setting"
+        />
+
+        <ExperimentalToggleCard
+          title="Dreamdata connector"
+          description="Show the built-in Dreamdata MCP connector while Dreamdata OAuth client allowlist approval is pending."
+          footnote="Off by default. While off, Dreamdata is hidden from Apps and cannot be set up or run."
+          checked={experimentalQuery.data?.enableDreamdataConnector === true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableDreamdataConnector: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableDreamdataConnector"
+          managed={managedKeys.enableDreamdataConnector}
+          ariaLabel="Toggle Dreamdata connector experimental setting"
         />
 
         <ExperimentalToggleCard
@@ -853,17 +867,6 @@ export function InstanceExperimentalSettings() {
             settingKey="enableServerInfoDebugView"
             managed={managedKeys.enableServerInfoDebugView}
             ariaLabel="Toggle server info debug view experimental setting"
-          />
-
-          <ExperimentalToggleCard
-            title="Smoke Lab"
-            description='Add a "Smoke Lab" tab under Apps → Developer and an "Integration smoke" card on the dashboard for exercising every integration path against deterministic local fixtures (fake OAuth provider + loopback MCP servers). Private (non-public) deployments only.'
-            checked={enableSmokeLab}
-            onCheckedChange={(checked) => toggleMutation.mutate({ enableSmokeLab: checked })}
-            disabled={toggleMutation.isPending}
-            settingKey="enableSmokeLab"
-            managed={managedKeys.enableSmokeLab}
-            ariaLabel="Toggle smoke lab experimental setting"
           />
 
           <ExperimentalToggleCard

@@ -13,26 +13,17 @@ import type {
   RoutineVariable,
   SecretVersionSelector,
 } from "@paperclipai/shared";
-import {
-  routinesApi,
-  type RestoreRoutineRevisionResponse,
-} from "../api/routines";
+import { routinesApi, type RestoreRoutineRevisionResponse } from "../api/routines";
 import { ApiError } from "../api/client";
 import { describeError } from "../api/errors";
-import { QueryErrorState, useQueryView } from "./QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "./QueryView";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { queryKeys } from "../lib/queryKeys";
 import { buildLineDiff, type DiffRow } from "../lib/line-diff";
 import { relativeTime } from "../lib/utils";
 import { useToastActions } from "../context/ToastContext";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -94,6 +85,7 @@ export function RoutineHistoryTab({
     queryFn: () => routinesApi.listRevisions(routine.id),
   });
   const revisionsView = useQueryView(revisionsQuery);
+  usePageContentReady(isQueryViewSettled(revisionsView.kind), null, { enabled: Boolean(routine.id) });
 
   const revisions = useMemo(() => revisionsQuery.data ?? [], [revisionsQuery.data]);
   const sortedRevisions = useMemo(
