@@ -231,7 +231,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   const assignmentPrompt = input.taskPrompt;
   // The envelope copies these beside the task prompt; they get their own share.
   const interactionResponses = boundInteractionResponsesForRunnerTurn(input.interactionResponses ?? []);
-  // The bounded continuation the bootstrap prompt actually renders.
+  // The projected continuation the bootstrap prompt actually renders.
   let renderedContinuation: ExecutionContinuationEnvelope | null = null;
   const promptContext = {
     paperclipTaskMarkdownAssignment: assignmentPrompt,

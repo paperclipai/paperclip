@@ -2333,7 +2333,7 @@ export function selectPaperclipPromptSections(
     nativeWakeReaderAvailable?: boolean;
     /** Native runner turns travel in one PRP command; bound the history to fit,
      * optionally within the bytes that remain after the task text. onBound
-     * receives the bounded continuation the prompt renders. */
+     * receives the projected continuation the prompt renders. */
     boundContinuationForRunnerTurn?: boolean | RunnerTurnContinuationBound;
   } = {},
 ): { taskContextNote: string; wakePrompt: string } {
@@ -2712,7 +2712,6 @@ function renderPaperclipWakePromptBody(
     const continuation = runnerBound
       ? boundExecutionContinuationForPrompt(selected, typeof runnerBound === "object" ? runnerBound : {})
       : selected;
-    if (typeof runnerBound === "object") runnerBound.onBound?.(continuation);
     renderedContinuationMessages = continuation.messages ?? null;
     const omitted = continuation.coverage?.omitted;
     lines.push("", "## Current request and continuation context",
@@ -2749,6 +2748,7 @@ function renderPaperclipWakePromptBody(
       continuation,
       { bodyShownAboveIds: shownAbove },
     );
+    if (typeof runnerBound === "object") runnerBound.onBound?.(projectedContinuation);
     const {
       interactionOutcomes: projectedInteractionOutcomes,
       completedActions: projectedCompletedActions,
