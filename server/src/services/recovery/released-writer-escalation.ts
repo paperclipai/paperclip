@@ -51,7 +51,7 @@ export async function continueTasksAfterWorkspaceWriterReleased(db: Db, wake: Re
         scope.companyId ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
         scope.issueId ? eq(issueRecoveryActions.sourceIssueId, scope.issueId) : undefined,
         cursor ? gt(issueRecoveryActions.id, cursor) : undefined,
-        eq(issueRecoveryActions.kind, STRANDED_KIND), inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        eq(issueRecoveryActions.kind, STRANDED_KIND), sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
         sql`${issueRecoveryActions.evidence}->>'routingPolicy' = ${BOARD_ESCALATION_POLICY}`,
         sql`${issueRecoveryActions.evidence}->>'latestRunErrorCode' = 'setup_failed'`,
         eq(issues.status, "blocked"), isNull(issues.hiddenAt), isNull(issues.assigneeUserId),

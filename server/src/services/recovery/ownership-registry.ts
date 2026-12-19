@@ -902,7 +902,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
       const rows = await db.select({ id: sandboxCreationOperations.id, companyId: sandboxCreationOperations.companyId,
         runId: sandboxCreationOperations.runId, issueId: sandboxCreationOperations.issueId,
         metadata: sandboxCreationOperations.metadata, updatedAt: sandboxCreationOperations.updatedAt })
-        .from(sandboxCreationOperations).where(and(eq(sandboxCreationOperations.state, "pending"),
+        .from(sandboxCreationOperations).where(and(sql`${sandboxCreationOperations.state} = 'pending'`,
           sql`coalesce(${sandboxCreationOperations.metadata}->>'creationControllerLost', '') <> 'true'`))
         .orderBy(asc(sandboxCreationOperations.id)).limit(limit + 1).offset(offset);
       const result = page(rows, limit);
@@ -1217,7 +1217,7 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
     },
   },
   recoveryActionKind("execution_reconciliation_hold", "Execution reconciliation hold", "ownership",
-    and(inArray(issueRecoveryActions.status, ["active", "escalated"]),
+    and(sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
       inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES])),
     row => ({ kind: "operator", ownerType: row.ownerType }), [3, 7]),
   // Work-intent outbox (section E). Each pending intent is owned by the event
