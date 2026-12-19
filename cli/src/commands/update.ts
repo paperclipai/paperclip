@@ -75,8 +75,17 @@ async function restartActiveManagedService(expectedVersion: string): Promise<boo
   return true;
 }
 
-export function detectInstallMode(executablePath = process.argv[1] ?? "", paths = resolveInstallStorePaths()): InstallMode {
+function resolveExecutablePath(executablePath: string): string {
   const resolved = path.resolve(executablePath || ".");
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+export function detectInstallMode(executablePath = process.argv[1] ?? "", paths = resolveInstallStorePaths()): InstallMode {
+  const resolved = resolveExecutablePath(executablePath);
   const manifest = readInstallManifest(paths);
   if (manifest && isManagedExecutable(resolved, manifest, paths)) return "managed";
   const normalized = resolved.split(path.sep).join("/");
