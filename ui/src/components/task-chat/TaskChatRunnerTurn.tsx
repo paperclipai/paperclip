@@ -4,9 +4,8 @@ import { AgentQueueWait } from "@/components/AgentQueueWait";
 import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
 import { WAITING_TO_START_LABEL, useWaitingToStart } from "./useWaitingToStart";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
-import { PluginChatTurnEmbeds } from "@/components/plugin-chat-embed/PluginChatTurnEmbeds";
 import { ToolCallProgressRunProvider } from "./tool-call-progress";
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { lazy, Suspense, useLayoutEffect, useRef, type ReactNode } from "react";
 import type { ExecutionProjection, RunStartupStage } from "@paperclipai/shared";
 import { RUN_STARTUP_STAGE_LABELS, runStartupStageLabel, useHeldLabel } from "./run-startup-stage";
 import { useSecondTick } from "@/hooks/useSecondTick";
@@ -24,10 +23,24 @@ import { formatTaskChatTimestamp, replyCopyText } from "./task-chat-adapter";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
 import { TaskChatRunHealthBanner, partitionRunHealthItems } from "./TaskChatRunHealthBanner";
-import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
-import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { TaskChatMarker } from "./TaskChatMarker";
 import { TaskChatShimmerScope, useTaskChatShimmer } from "./TaskChatShimmer";
+
+const LazyPluginChatTurnEmbeds = lazy(() =>
+  import("@/components/plugin-chat-embed/PluginChatTurnEmbeds").then((m) => ({
+    default: m.PluginChatTurnEmbeds,
+  })),
+);
+const LazyTaskChatProtocolCard = lazy(() =>
+  import("./TaskChatProtocolCard").then((m) => ({
+    default: m.TaskChatProtocolCard,
+  })),
+);
+const LazyTaskChatPlanPreviewCard = lazy(() =>
+  import("./TaskChatPlanPreviewCard").then((m) => ({
+    default: m.TaskChatPlanPreviewCard,
+  })),
+);
 import {
   buildTurnTimelineRows,
   isTerminalRunStatus,
@@ -347,23 +360,27 @@ export function TaskChatRunnerTurn({
     renderChild={row => row.kind === "activity_phase" ? (
       <TaskChatRunnerActivityGroup item={row} />
     ) : row.kind === "plan_document" ? (
-      <TaskChatPlanPreviewCard
-        source={{ kind: "saved", document: row.document }}
-        testId={
-          row.placement === "fallback"
-            ? "task-chat-plan-preview-fallback"
-            : "task-chat-plan-preview"
-        }
-      />
+      <Suspense fallback={null}>
+        <LazyTaskChatPlanPreviewCard
+          source={{ kind: "saved", document: row.document }}
+          testId={
+            row.placement === "fallback"
+              ? "task-chat-plan-preview-fallback"
+              : "task-chat-plan-preview"
+          }
+        />
+      </Suspense>
     ) : row.kind === "marker" ? (
       <TaskChatMarker item={row} />
     ) : row.kind === "subagent_group" ? (
       <TaskChatSubagentTree subagents={row.subagents} />
     ) : row.kind === "protocol" ? (
-      <TaskChatProtocolCard
-        item={row}
-        onRuntimeRequestDecision={onRuntimeRequestDecision}
-      />
+      <Suspense fallback={null}>
+        <LazyTaskChatProtocolCard
+          item={row}
+          onRuntimeRequestDecision={onRuntimeRequestDecision}
+        />
+      </Suspense>
     ) : null} />;
 
   return (
@@ -393,7 +410,9 @@ export function TaskChatRunnerTurn({
           streaming={!terminal && final.streaming && remainingItems.length === timelineItems.length}
           showIdentity={!fastReplyText && continuedAfterSteering} />
       ) : null}
-      <PluginChatTurnEmbeds runId={runId} />
+      <Suspense fallback={null}>
+        <LazyPluginChatTurnEmbeds runId={runId} />
+      </Suspense>
       {!final && currentActivityItems.length === 0 && !(status === "queued" && (waitingLabel || agentQueueWaitFor({ status, execution })))
         ? <RunnerCurrentActivityTail status={status} waitingLabel={waitingLabel}
           startupLabel={runnerStartupLabel(status, startupStage, startupSessionResumed)} /> : null}
