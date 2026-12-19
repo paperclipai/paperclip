@@ -104,7 +104,10 @@ vi.mock("@/hooks/useTailscaleConnections", () => ({
   useTailscaleConnections: () => ({ canManage: false, data: [] }),
 }));
 vi.mock("@/hooks/useInboxBadge", () => ({ useInboxDismissals: () => ({ dismiss: vi.fn(), snooze: vi.fn() }) }));
-vi.mock("@/api/companies-query", () => ({ useAccountIdentity: () => ({ userId: "user-1", settled: true }) }));
+vi.mock("@/api/companies-query", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/api/companies-query")>();
+  return { ...actual, useAccountIdentity: () => ({ userId: "user-1", settled: true }) };
+});
 vi.mock("@/pages/apps/AssistantConnection", () => ({
   AssistantConnectionTile: () => null,
   useAssistantConnections: () => ({ loaded: true, rows: [] }),
@@ -155,7 +158,10 @@ vi.mock("@/api/decisionQueues", () => ({
   decisionQueuesApi: { list: (...args: unknown[]) => state.api.queues(...args), update: vi.fn(), removeItem: vi.fn() },
 }));
 vi.mock("@/api/auth", () => ({ authApi: { getSession: () => state.api.session() } }));
-vi.mock("@/components/DecisionQueueRail", () => ({ DecisionQueueRail: () => null }));
+vi.mock("@/components/DecisionQueueRail", async () => ({
+  ...(await vi.importActual<typeof import("@/components/DecisionQueueRail")>("@/components/DecisionQueueRail")),
+  DecisionQueueRail: () => null,
+}));
 vi.mock("@/components/DecisionsToolbar", () => ({ DecisionsToolbar: () => null }));
 vi.mock("@/components/DecisionDateChips", () => ({ DecisionDateChips: () => null }));
 

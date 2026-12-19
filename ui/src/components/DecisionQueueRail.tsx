@@ -24,10 +24,18 @@ interface DecisionQueueRailProps {
  * the only fixed chip. A dot marks a queue with recent activity; the count is
  * the queue's pending items.
  */
-export function DecisionQueueRail({ companyId, activeQueueKey = null }: DecisionQueueRailProps) {
-  const { data: queues } = useQuery({
+export function decisionQueuesListQueryOptions(companyId: string) {
+  return {
     queryKey: queryKeys.decisionQueues.list(companyId),
     queryFn: () => decisionQueuesApi.list(companyId),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  } as const;
+}
+
+export function DecisionQueueRail({ companyId, activeQueueKey = null }: DecisionQueueRailProps) {
+  const { data: queues } = useQuery({
+    ...decisionQueuesListQueryOptions(companyId),
     enabled: !!companyId,
   });
 
