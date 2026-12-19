@@ -389,4 +389,37 @@ describe("useRecentTasks summary dedupe and delta reuse", () => {
     expect(summaries.mock.calls[2]?.[1]).toEqual(["issue-d"]);
     expect(container.textContent).toBe("Task D,Task C,Task B,Task A");
   });
+
+  it("refetches full batch when invalidation arrives mid-flight during a delta fetch", async () => {
+    const aInitial = makeTask("issue-a", "Task A", 10, { isUnreadForMe: false });
+    const aUpdated = makeTask("issue-a", "Task A", 50, { isUnreadForMe: true });
+    const b = makeTask("issue-b", "Task B", 20, { isUnreadForMe: false });
+    let resolveDelta!: (rows: typeof b[]) => void;
+    summaries
+      .mockResolvedValueOnce([aInitial])
+      .mockReturnValueOnce(new Promise((resolve) => { resolveDelta = resolve; }))
+      .mockResolvedValueOnce([aUpdated, b]);
+
+    recordRecentTask(aInitial, "user-1", 10);
+    await act(async () => root.render(<QueryClientProvider client={cache}><Harness /></QueryClientProvider>));
+    await flush();
+    expect(summaries).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("[data-unread]")?.getAttribute("data-unread")).toBe("issue-a:0");
+
+    await act(async () => { recordRecentTask(b, "user-1", 20); });
+    await flush();
+    expect(summaries).toHaveBeenCalledTimes(2);
+    expect(summaries.mock.calls[1]?.[1]).toEqual(["issue-b"]);
+
+    const invalidatePromise = cache.invalidateQueries({ queryKey: queryKeys.issues.summaries("company-1") });
+    await act(async () => {
+      resolveDelta([b]);
+      await invalidatePromise;
+    });
+    await flush();
+
+    expect(summaries).toHaveBeenCalledTimes(3);
+    expect(summaries.mock.calls[2]?.[1]).toEqual(["issue-a", "issue-b"]);
+    expect(container.querySelector("[data-unread]")?.getAttribute("data-unread")).toBe("issue-b:0,issue-a:1");
+  });
 });

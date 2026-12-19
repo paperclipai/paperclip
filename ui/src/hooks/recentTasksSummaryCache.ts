@@ -76,6 +76,45 @@ export function readWarmNavigationSummaries(
   return warmById;
 }
 
+async function fetchNavigationSummaryChunks(
+  companyId: string,
+  ids: readonly string[],
+  concurrency: number,
+  signal?: AbortSignal,
+): Promise<IssueSummary[]> {
+  const chunks: string[][] = [];
+  for (let offset = 0; offset < ids.length; offset += ISSUE_SUMMARIES_MAX_IDS) {
+    chunks.push(ids.slice(offset, offset + ISSUE_SUMMARIES_MAX_IDS));
+  }
+  const results: IssueSummary[][] = new Array(chunks.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < chunks.length) {
+      const index = next++;
+      results[index] = await issuesApi.summaries(companyId, chunks[index]!, { signal, navigation: true });
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, chunks.length) }, worker));
+  return results.flat();
+}
+
+function writeWarmNavigationSummaries(
+  queryClient: QueryClient,
+  companyId: string,
+  scopeUserId: string,
+  rows: readonly IssueSummary[],
+  fetchedAt: number,
+) {
+  for (const row of rows) {
+    if (row.companyId !== companyId) continue;
+    queryClient.setQueryData(
+      navigationSummaryKey(companyId, scopeUserId, row.id),
+      row,
+      { updatedAt: fetchedAt },
+    );
+  }
+}
+
 export async function fetchRecentTaskSummariesWithDelta({
   queryClient,
   companyId,
@@ -105,31 +144,17 @@ export async function fetchRecentTaskSummariesWithDelta({
   const missingIds = queryIds.filter((id) => !warmById.has(id));
   let fetched: IssueSummary[] = [];
   if (missingIds.length > 0) {
-    const chunks: string[][] = [];
-    for (let offset = 0; offset < missingIds.length; offset += ISSUE_SUMMARIES_MAX_IDS) {
-      chunks.push(missingIds.slice(offset, offset + ISSUE_SUMMARIES_MAX_IDS));
-    }
-    const results: IssueSummary[][] = new Array(chunks.length);
-    let next = 0;
-    const worker = async () => {
-      while (next < chunks.length) {
-        const index = next++;
-        results[index] = await issuesApi.summaries(companyId, chunks[index]!, { signal, navigation: true });
+    fetched = await fetchNavigationSummaryChunks(companyId, missingIds, concurrency, signal);
+    const postFetchEpoch = tracker.epochs.get(companyId) ?? 0;
+    if (postFetchEpoch !== startEpoch) {
+      if (signal?.aborted) return [];
+      const refreshed = await fetchNavigationSummaryChunks(companyId, queryIds, concurrency, signal);
+      if ((tracker.epochs.get(companyId) ?? 0) === postFetchEpoch) {
+        writeWarmNavigationSummaries(queryClient, companyId, scopeUserId, refreshed, Date.now());
       }
-    };
-    await Promise.all(Array.from({ length: Math.min(concurrency, chunks.length) }, worker));
-    fetched = results.flat();
-    if ((tracker.epochs.get(companyId) ?? 0) === startEpoch) {
-      const fetchedAt = Date.now();
-      for (const row of fetched) {
-        if (row.companyId !== companyId) continue;
-        queryClient.setQueryData(
-          navigationSummaryKey(companyId, scopeUserId, row.id),
-          row,
-          { updatedAt: fetchedAt },
-        );
-      }
+      return refreshed;
     }
+    writeWarmNavigationSummaries(queryClient, companyId, scopeUserId, fetched, Date.now());
   }
   if (warmById.size === 0) return fetched;
   const merged = new Map<string, IssueSummary>();
