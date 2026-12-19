@@ -23,6 +23,7 @@ import { assertCompanyAiBillingPolicyAllowsConnection } from "../ai-billing-poli
 import { getDefaultCloudTrialInferenceController } from "../cloud-trial-inference.js";
 import { isAgentUsingCloudTrialInference } from "@paperclipai/shared";
 import { managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
+import { preparedSkillBundle } from "../native-runtime/skill-asset-cache.js";
 import type { companySkillService } from "../company-skills.js";
 import { connectionIntentService } from "../connection-intents.js";
 import {
@@ -32,7 +33,6 @@ import {
   requiresPluginRunnerAiConnection,
 } from "../plugin-runner-ai-connection.js";
 import { prepareConnectionInstructionDelivery } from "../connection-instructions.js";
-import { preparedSkillBundle } from "../native-runtime/skill-asset-cache.js";
 import { publishSkillVersion } from "../native-runtime/runtime-context.js";
 import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments, withConnectorResources } from "../connector-runtime.js";
 import { withSlackPreparationScope } from "../connectors/slack-authority.js";

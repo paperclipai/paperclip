@@ -3119,6 +3119,11 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     if (!directory) return null;
     const sourceKind = asString(skill.metadata?.sourceKind);
     if (skill.sourceType !== "local_path" || sourceKind === "managed_local" || sourceKind === "paperclip_bundled") return { directory, project: null };
+    const canonical = await fs.realpath(directory).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+      return directory;
+    });
+    await assertLocalImportOutsideSkillPackageCache(canonical, resolveManagedSkillsRoot(skill.companyId));
     if (sourceKind === "project_scan") return skillFolderInProject(directory, await roots(), { links: "none", mustBeKnown: true });
     return localSkillFolder(skill.companyId, directory, roots, true);
   }
@@ -5452,6 +5457,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
 
         let nextSkill: ImportedSkill;
         try {
+          await assertLocalImportOutsideSkillPackageCache(await fs.realpath(directory.skillDir), resolveManagedSkillsRoot(companyId));
           nextSkill = await readLocalSkillImportFromDirectory(companyId, directory.skillDir, {
             inventoryMode: directory.inventoryMode,
             metadata: {

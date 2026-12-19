@@ -910,19 +910,16 @@ export function skillPackageStore(
     }
     return result;
   }
-  async function materialize(row: Descriptor, manifest: SkillPackageManifest, allowTimeoutRetry = true): Promise<{ directory: string; created: boolean }> {
+  async function materialize(row: Descriptor, manifest: SkillPackageManifest, allowTimeoutRetry = true): Promise<boolean> {
     const paths = skillPackagePaths(row.companyId, row.id);
     const joinedAt = Date.now();
     const work = flight(db, `files:${paths.directory}`, async () => {
-      await ensureSkillCacheDirectory(paths.parent, true);
-      if (await verifySkillPackageDirectory(paths.directory, manifest.files)) return { directory: paths.directory, created: false };
       return withPackageIo(async signal => {
         const staging = await fs.mkdtemp(path.join(paths.parent, ".package-"));
         const archivePath = `${staging}.tar.gz`;
         try {
           await restoreInto(row, manifest, staging, archivePath, signal);
-          const published = await publishPackage(staging, paths.directory, manifest);
-          return { directory: paths.directory, created: published };
+          return await publishPackage(staging, paths.directory, manifest);
         } finally { await fs.rm(staging, { recursive: true, force: true }); await fs.rm(archivePath, { force: true }); }
       }, undefined, storageIo, PACKAGE_IO_DEADLINE_MS);
     });
@@ -944,11 +941,10 @@ export function skillPackageStore(
   async function withPackage<T>(companyId: string, id: string, consume: (root: string, manifest: SkillPackageManifest) => Promise<T>) {
     const row = await descriptor(companyId, id);
     const manifest = await manifestFor(row);
-    const { directory } = skillPackagePaths(companyId, id);
+    const { parent, directory } = skillPackagePaths(companyId, id);
+    await ensureSkillCacheDirectory(parent, true);
     return withActiveSkillPackage(directory, async () => {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const restored = await materialize(row, manifest);
-        if (restored.created) scheduleCacheTrim(companyId, directory);
+      for (let attempt = 0; ; attempt++) {
         // A different process may have evicted the cache between the fill
         // and this reader. Never expose a missing or unverified directory.
         const result = await withDirectoryPublicationLock(directory, async () => {
@@ -957,8 +953,9 @@ export function skillPackageStore(
           return { value: await consume(directory, manifest) };
         });
         if (result) return result.value;
+        if (attempt === 2) throw new Error("Skill package changed during preparation");
+        if (await materialize(row, manifest)) scheduleCacheTrim(companyId, directory);
       }
-      throw new Error("Skill package changed during preparation");
     });
   }
   async function files(companyId: string, id: string, isolated = false): Promise<CompanySkillVersionFileInventoryEntry[]> {

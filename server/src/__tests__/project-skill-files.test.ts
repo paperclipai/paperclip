@@ -148,6 +148,17 @@ describe.skipIf(!support.supported)("project skill files", () => {
     expect(checked).toEqual([]);
   });
 
+  it("does not turn another company's installation into a workspace skill", async () => {
+    const { source } = await runSkill();
+    const [other] = await db.update(projectWorkspaces).set({ cwd: source })
+      .where(eq(projectWorkspaces.cwd, otherWorkspace)).returning();
+    const scan = await companySkillService(db).scanProjectWorkspaces(other!.companyId, { mode: "import" });
+    expect(scan.candidates).toMatchObject([{ status: "skipped" }]);
+    expect(scan.imported).toEqual([]);
+    expect(scan.updated).toEqual([]);
+    expect(await fs.readFile(path.join(source, "SKILL.md"), "utf8")).toBe(publishedFiles["SKILL.md"]);
+  });
+
   const replace = async (target: string, link: string) => {
     await fs.rm(target, { recursive: true, force: true });
     await fs.symlink(link, target);

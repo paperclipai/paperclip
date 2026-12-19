@@ -276,7 +276,8 @@ try {
     await provider.forceFlush();
     if (exportOtlp) assert.ok(exportResults.length > 0 && exportResults.every(code => code === 0), "OTLP export failed");
     const spans = exporter.getFinishedSpans();
-    assert.ok(spans.some(span => span.name === "skills.version.verify" && span.attributes["paperclip.execution.fileCount"] === projected.length));
+    assert.ok(spans.some(span => span.name === "skills.version.materialize"));
+    assert.ok(spans.some(span => span.name === "runtime_context.asset_manifest"));
     assert.equal(new Set(spans.map(span => span.spanContext().traceId)).size, 1);
     assert.ok(spans.every(span => Object.keys(span.attributes).every(key => ["paperclip.task.run.run_id", "paperclip.execution.fileCount", "paperclip.execution.bytes"].includes(key))));
     samples.push({ label, elapsedMs, ...measuredIo, rootPoolQueries: queryCount, traceId: spans[0]!.spanContext().traceId,
