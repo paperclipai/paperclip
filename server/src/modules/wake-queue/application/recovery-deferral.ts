@@ -3,7 +3,7 @@ import {
   queuedCommentIdsFromRunContext,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
-import { hasInteractionContinuationWakeContext } from "../domain/context.js";
+import { hasExecutionStageWakeContext, hasInteractionContinuationWakeContext } from "../domain/context.js";
 import { readNonEmptyString } from "../domain/values.js";
 import type { DurableWakeAdmissionReceipt, WakeReceiptSeed } from "./ports.js";
 
@@ -37,7 +37,10 @@ export function createWakeRecoveryDeferral<Publication>(
       const saved = await store.updateWait({ requestId: existingRequestId, agentId: request.agentId, condition, publications });
       return saved ? { kind: "deferred", admitted: true } : { kind: "deferred" };
     }
+    // Saved work and one-shot workflow handoffs wait on a durable receipt that
+    // resumes once the hold clears. Other signals are re-sent by their producer.
     if (durableChat || commentId || hasInteractionContinuationWakeContext(contextSnapshot) ||
+      hasExecutionStageWakeContext(contextSnapshot) ||
       readNonEmptyString(contextSnapshot.nativeStatusWakeIntentId)) {
       const commentIds = [...new Set([...queuedCommentIdsFromRunContext(contextSnapshot), ...(commentId ? [commentId] : [])])];
       await store.insertDeferred({

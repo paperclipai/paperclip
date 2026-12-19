@@ -168,6 +168,12 @@ export type QueuedRunFacts = {
   continuationParkApplies: boolean;
   /** The pre-classified verdict on whatever continuation summary body applies; only meaningful when continuationParkApplies is true. */
   continuationParksExecutor: boolean;
+  /**
+   * The run carries the reviewer's changes-requested handoff to the author. A
+   * continuation wake coalesced into it must not park it on a summary written
+   * before that decision: the decision is the feedback the summary waited for.
+   */
+  carriesChangesRequestedHandoff?: boolean;
   continuationSummaryBody: string | null;
   wakeReason: string | null;
   retryReason: string | null;
@@ -566,7 +572,7 @@ export function decideQueuedRunStaleness(
       details: { issueId: facts.issueId, pendingResponse: facts.pendingResponse } };
   }
 
-  if (facts.continuationParkApplies && facts.continuationParksExecutor) {
+  if (facts.continuationParkApplies && facts.continuationParksExecutor && facts.carriesChangesRequestedHandoff !== true) {
     return {
       stale: true,
       errorCode: "issue_continuation_waiting_on_review",

@@ -70,6 +70,16 @@ export function hasInteractionContinuationWakeContext(contextSnapshot: Record<st
 }
 
 /**
+ * Whether a wake hands an execution-policy stage to an agent: the reviewer or
+ * approver whose stage just started, or the author whose work came back with
+ * changes requested. The workflow emits this wake once, so it must survive a
+ * temporary execution hold instead of being dropped.
+ */
+export function hasExecutionStageWakeContext(contextSnapshot: Record<string, unknown>): boolean {
+  return readNonEmptyString(parseObject(contextSnapshot.executionStage).wakeRole) !== null;
+}
+
+/**
  * Whether a wake must stay out of the active issue run. Each resolved card has
  * its own immutable decision and continuation, so it never merges with
  * comments or another card, in either arrival order. A reviewed chat run

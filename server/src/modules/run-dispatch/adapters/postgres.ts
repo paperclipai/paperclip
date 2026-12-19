@@ -163,6 +163,13 @@ async function readNativeReviewParticipantFacts(db: Db, input: {
   } : null;
 }
 
+/** The task's current decision returned it to this agent with changes requested. */
+function isChangesRequestedFor(executionState: unknown, agentId: string): boolean {
+  const state = parseIssueExecutionState(executionState);
+  return state?.status === "changes_requested" &&
+    state.returnAssignee?.type === "agent" && state.returnAssignee.agentId === agentId;
+}
+
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
@@ -778,6 +785,9 @@ export function createPostgresRunDispatchAdapter(
       isCompletedOnboardingHandoffWake: completedOnboardingHandoffWake,
       continuationParkApplies,
       continuationParksExecutor,
+      carriesChangesRequestedHandoff: continuationParkApplies &&
+        parseObject(context.executionStage).wakeRole === "executor" &&
+        isChangesRequestedFor(issue?.executionState, input.agentId),
       continuationSummaryBody,
       wakeReason,
       retryReason,

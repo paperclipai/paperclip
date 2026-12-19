@@ -457,6 +457,21 @@ describe("decideQueuedRunStaleness", () => {
     }, NOW)).toEqual({ stale: false });
   });
 
+  // A continuation wake coalesced into the author's changes-requested
+  // run. The author's older summary said to wait for review, but this run
+  // carries the reviewer's decision that the summary was waiting for.
+  it("does not park a run that carries a changes-requested handoff", () => {
+    const facts: QueuedRunFacts = {
+      ...baseStalenessFacts(),
+      continuationParkApplies: true,
+      continuationParksExecutor: true,
+      continuationSummaryBody: "Waiting for reviewer approval before continuing.",
+      wakeReason: "issue_continuation_needed",
+      carriesChangesRequestedHandoff: true,
+    };
+    expect(decideQueuedRunStaleness(facts, NOW)).toEqual({ stale: false });
+  });
+
   it("does not cancel a parked continuation summary when the classifier says it does not park the executor", () => {
     const facts: QueuedRunFacts = {
       ...baseStalenessFacts(),
