@@ -11,9 +11,13 @@ import { Link, Navigate, useNavigate, useSearchParams } from "@/lib/router";
 import { Plus, Repeat } from "lucide-react";
 import { routinesApi } from "../api/routines";
 import { foldersApi } from "../api/folders";
-import { accessApi } from "../api/access";
-import { issuesApi } from "../api/issues";
-import { heartbeatsApi } from "../api/heartbeats";
+import {
+  routineFoldersQueryOptions,
+  routineListQueryOptions,
+  routineLiveRunsQueryOptions,
+  routineRecentRunsQueryOptions,
+  routineUserDirectoryQueryOptions,
+} from "../components/routine-page/routine-query-options";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useToastActions } from "../context/ToastContext";
@@ -254,30 +258,21 @@ export function Routines() {
     return () => window.clearTimeout(timer);
   }, [trimmedQuery]);
   const routinesQuery = useQuery({
-    queryKey: [...queryKeys.routines.list(selectedCompanyId!), "list"],
-    queryFn: () => routinesApi.list(selectedCompanyId!, { view: "list" }),
+    ...routineListQueryOptions(selectedCompanyId!, { view: "list" }),
     enabled: !!selectedCompanyId,
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
   });
   const searchRoutinesQuery = useQuery({
-    queryKey: [...queryKeys.routines.list(selectedCompanyId!), "list", "search", debouncedQuery],
-    queryFn: () => routinesApi.list(selectedCompanyId!, { view: "list", q: debouncedQuery }),
+    ...routineListQueryOptions(selectedCompanyId!, { view: "list", q: debouncedQuery }),
     enabled: !!selectedCompanyId && debouncedQuery.length > 0,
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
   });
   const searchRoutinesView = useQueryView(searchRoutinesQuery);
   const { data: routines, isLoading } = routinesQuery;
   const routinesView = useQueryView(routinesQuery);
   const foldersQuery = useQuery({
-    queryKey: queryKeys.folders.list(selectedCompanyId!, "routine"),
-    queryFn: ({ signal }) => foldersApi.list(selectedCompanyId!, "routine", { signal, timeoutMs: 15_000 }),
+    ...routineFoldersQueryOptions(selectedCompanyId!, { timeoutMs: 15_000 }),
     // Keep first reveal bounded by the request deadline; the page offers Retry.
     retry: retryTransientOnly(0),
     enabled: !!selectedCompanyId,
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
   });
   const { data: routineFolders, isLoading: foldersLoading } = foldersQuery;
   const foldersView = useQueryView(foldersQuery);
@@ -290,20 +285,14 @@ export function Routines() {
     enabled: !!selectedCompanyId,
   });
   const companyMembersQuery = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId!),
-    queryFn: ({ signal }) => accessApi.listUserDirectory(selectedCompanyId!, { signal }),
+    ...routineUserDirectoryQueryOptions(selectedCompanyId!),
     enabled: !!selectedCompanyId,
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
   });
   const { data: companyMembers } = companyMembersQuery;
   const companyMembersView = useQueryView(companyMembersQuery);
   const recentRunsQuery = useQuery({
-    queryKey: [...queryKeys.issues.list(selectedCompanyId!), "routine-executions"],
-    queryFn: ({ signal }) => issuesApi.list(selectedCompanyId!, { originKind: "routine_execution" }, { signal }),
+    ...routineRecentRunsQueryOptions(selectedCompanyId!),
     enabled: !!selectedCompanyId && !streamlinedUiEnabled && activeTab === "runs",
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
   });
   const { data: routineExecutionIssues, isLoading: recentRunsLoading } = recentRunsQuery;
   const recentRunsView = useQueryView(recentRunsQuery);
@@ -335,11 +324,8 @@ export function Routines() {
     leaderOnly: true,
   });
   const { data: liveRuns, dataUpdatedAt: liveRunsUpdatedAt } = useQuery({
-    queryKey: liveRunsQueryKey,
-    queryFn: () => heartbeatsApi.liveRunsForCompany(selectedCompanyId!),
+    ...routineLiveRunsQueryOptions(selectedCompanyId!),
     enabled: sharedLiveRuns.enabled,
-    staleTime: 15_000,
-    refetchOnWindowFocus: false,
     refetchInterval: sharedLiveRuns.refetchInterval,
   });
   usePublishSharedQueryData(sharedLiveRuns, liveRuns, liveRunsUpdatedAt);

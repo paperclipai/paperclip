@@ -192,11 +192,7 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
   const taskRunsQuery = useQuery({
     queryKey: [...queryKeys.liveRuns(selectedCompanyId!), "org-chart-tasks"],
     queryFn: () => heartbeatsApi.liveRunsForCompany(selectedCompanyId!, { limit: 100 }),
-    enabled: Boolean(selectedCompanyId && showTasks && !simulateTasks),
-    staleTime: 15_000,
-    refetchOnWindowFocus: false,
-    refetchInterval: showTasks && !simulateTasks ? 15000 : false,
-    refetchIntervalInBackground: false,
+    enabled: Boolean(selectedCompanyId && showTasks && !simulateTasks), refetchInterval: showTasks && !simulateTasks ? 15000 : false,
   });
   const taskIds = useMemo(() => [...new Set((taskRunsQuery.data ?? []).filter(run => run.status === "running" && run.issueId).map(run => run.issueId!))].sort(), [taskRunsQuery.data]);
   const taskTitlesQuery = useQuery({
