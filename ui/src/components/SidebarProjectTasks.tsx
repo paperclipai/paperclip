@@ -25,6 +25,7 @@ export function SidebarProjectTasks({ project, userId, renderRow, className, ren
       projectId: project.id, includeReadState: true, limit: 12, sortField: "updated", sortDir: "desc",
     }, { signal }),
     enabled: expanded,
+    staleTime: 30_000,
   });
   const FolderIcon = expanded ? FolderOpen : Folder;
   return <div className="design-sidebar-primary">

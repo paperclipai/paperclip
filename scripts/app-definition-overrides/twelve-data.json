@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "slug": "twelve-data",
+  "name": "Twelve Data",
+  "description": "Fetch live stock, ETF, forex, and crypto quotes, real-time prices, OHLCV time series, symbol search, market state, and API credit usage via the Twelve Data API.",
+  "categories": [
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/twelve-data.png"
+  },
+  "urlPatterns": [
+    "https://twelvedata.com/*",
+    "https://api.twelvedata.com/*"
+  ],
+  "docsUrl": "https://twelvedata.com/docs",
+  "agentInstructions": {
+    "id": "twelve-data-default-v1",
+    "version": 1,
+    "summary": "Guide agents on discovering symbols, querying quotes and OHLCV time series, and respecting Twelve Data credit limits.",
+    "text": "Use Twelve Data to look up real-time prices, full OHLCV quotes, historical time series, symbol search results, exchange market state, and API credit usage.\n\n- Start with `twelvedata_symbol_search` if you are unsure of the exact ticker symbol or exchange MIC code, then call `twelvedata_get_quote`, `twelvedata_get_price`, or `twelvedata_get_time_series`.\n- Keep `outputsize` small (e.g. 5-30 bars) and check `twelvedata_get_api_usage` if you encounter rate limits (`twelvedata_rate_limited`).\n- All Twelve Data tools are strictly read-only market data queries."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Use an API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Twelve Data using a vaulted API key from your Twelve Data Dashboard.",
+      "defaults": {
+        "serverUrl": "https://api.twelvedata.com"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Twelve Data API Key",
+          "type": "password",
+          "secret": true,
+          "required": true,
+          "placeholder": "Paste your Twelve Data API key",
+          "helperMd": "Copy your API key from the Twelve Data Dashboard under API Keys. Paperclip stores it in the vault and sends it in the Authorization header."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "apikey "
+      },
+      "guidanceMd": "In Twelve Data, open your Dashboard -> API Keys, copy your API key, and paste it below.",
+      "riskTier": "S1",
+      "consoleLinks": {
+        "keys": "https://twelvedata.com/account/api-keys",
+        "docs": "https://twelvedata.com/docs"
+      }
+    }
+  ]
+}

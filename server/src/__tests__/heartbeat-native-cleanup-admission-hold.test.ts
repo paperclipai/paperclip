@@ -14,6 +14,8 @@ import {
   type NativeSession,
 } from "../vendor/paperclip-runner/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { hasPendingRunCleanup } from "../services/execution-blocker.js";
+import { executionProjectionForRun } from "../services/execution-projection.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { registerNativeCleanupReleaseWake } from "../services/native-runtime/native-cleanup-release-wake.js";
@@ -129,6 +131,10 @@ describeEmbeddedPostgres("queued native run behind the task's previous session c
       const run = await queueNextAssigneeRun(f);
       await heartbeatService(db).resumeQueuedRuns();
       expect(await readRun(run.id)).toMatchObject({ status: "queued", startedAt: null });
+      expect(await executionProjectionForRun(db, f.companyId, run.id)).toMatchObject({
+        phase: "queued",
+        cause: "previous_run_settling",
+      });
 
       settle();
       await expect.poll(async () => (await readRun(run.id)).status, { timeout: 15_000 }).not.toBe("queued");
@@ -167,6 +173,11 @@ describeEmbeddedPostgres("queued native run behind the task's previous session c
     const run = await queueNextAssigneeRun(f);
     await heartbeatService(db).resumeQueuedRuns();
     expect(await readRun(run.id)).toMatchObject({ status: "queued", startedAt: null, errorCode: null });
+    expect(await executionProjectionForRun(db, f.companyId, run.id)).toMatchObject({
+      phase: "recovery_needed",
+      cause: "previous_run_cleanup_required",
+      recoveryOwner: "board",
+    });
   });
 
   async function recordSandboxLease(f: Awaited<ReturnType<typeof seed>>, providerLeaseId: string, terminated: boolean) {
@@ -224,6 +235,100 @@ describeEmbeddedPostgres("queued native run behind the task's previous session c
     await heartbeatService(db).resumeQueuedRuns();
     expect(await readRun(run.id)).toMatchObject({ status: "queued", startedAt: null });
     expect(nativeSessionCleanupBlock({ companyId: f.companyId, issueId: f.issueId })).toBe("operator_required");
+  });
+
+  it("starts a queued run when an ephemeral plugin-task lease in pending_cleanup has a bound stop receipt", async () => {
+    const worker = dispatchWorker();
+    try {
+      const f = await seed();
+      const provider = "plugin:fake-agent-computer:tasks";
+      const providerLeaseId = `task-${randomUUID()}`;
+      await retainPreviousSessionClose(f, async () => {
+        throw new NativeSessionCloseUnrecoverableError({ runnerSuspended: false, providerDrained: false });
+      }, undefined, JSON.stringify([provider, providerLeaseId]));
+      expect(nativeSessionCleanupBlock({ companyId: f.companyId, issueId: f.issueId })).toBe("operator_required");
+      const [succeeded] = await db.insert(heartbeatRuns).values({
+        companyId: f.companyId, agentId: f.nextId, invocationSource: "assignment", status: "succeeded",
+        runtimeMode: "native", nativeIssueId: f.issueId, startedAt: new Date(Date.now() - 60_000),
+        finishedAt: new Date(), contextSnapshot: { issueId: f.issueId },
+      }).returning();
+      const leaseId = randomUUID();
+      await db.insert(environmentLeases).values({
+        id: leaseId, companyId: f.companyId, issueId: f.issueId, heartbeatRunId: succeeded!.id,
+        provider, providerLeaseId, leasePolicy: "ephemeral", status: "pending_cleanup",
+        releasedAt: new Date(), cleanupStatus: "failed", failureReason: "pending_cleanup_retry",
+        metadata: { runnerTaskLease: true, runnerTaskExecutionStopped: false },
+      });
+
+      const run = await queueNextAssigneeRun(f);
+      await heartbeatService(db).resumeQueuedRuns();
+      expect(await readRun(run.id)).toMatchObject({ status: "queued", startedAt: null });
+      expect(await hasPendingRunCleanup(db, f.companyId, succeeded!.id)).toBe(true);
+
+      await db.update(environmentLeases).set({
+        metadata: {
+          runnerTaskLease: true,
+          runnerTaskExecutionStopped: true,
+          remoteExecutionTermination: {
+            schema: "paperclip.remote-termination.v1",
+            companyId: f.companyId,
+            runId: succeeded!.id,
+            leaseId,
+            provider,
+            providerLeaseId,
+            state: "stopped",
+            confirmedAt: new Date().toISOString(),
+          },
+        },
+      }).where(eq(environmentLeases.id, leaseId));
+      expect(await hasPendingRunCleanup(db, f.companyId, succeeded!.id)).toBe(false);
+      await heartbeatService(db).resumeQueuedRuns();
+      await expect.poll(async () => (await readRun(run.id)).status, { timeout: 15_000 }).not.toBe("queued");
+      expect(nativeSessionCleanupBlock({ companyId: f.companyId, issueId: f.issueId })).toBeNull();
+    } finally {
+      worker.stop();
+    }
+  });
+
+  it("keeps pending_cleanup leases blocked for reusable leases or missing/unstopped receipts", async () => {
+    const f = await seed();
+    const provider = "plugin:fake-agent-computer:tasks";
+    const [predecessor] = await db.insert(heartbeatRuns).values({
+      companyId: f.companyId, agentId: f.nextId, invocationSource: "assignment", status: "succeeded",
+      runtimeMode: "native", nativeIssueId: f.issueId, startedAt: new Date(Date.now() - 60_000),
+      finishedAt: new Date(), contextSnapshot: { issueId: f.issueId },
+    }).returning();
+    const makeReceipt = (leaseId: string, providerLeaseId: string) => ({
+      schema: "paperclip.remote-termination.v1",
+      companyId: f.companyId,
+      runId: predecessor!.id,
+      leaseId,
+      provider,
+      providerLeaseId,
+      state: "stopped",
+      confirmedAt: new Date().toISOString(),
+    });
+    const cases = [
+      { leasePolicy: "reuse_by_environment", stopped: true, withReceipt: true },
+      { leasePolicy: "ephemeral", stopped: true, withReceipt: false },
+      { leasePolicy: "ephemeral", stopped: false, withReceipt: true },
+    ] as const;
+    for (const c of cases) {
+      const leaseId = randomUUID();
+      const providerLeaseId = `task-${randomUUID()}`;
+      await db.insert(environmentLeases).values({
+        id: leaseId, companyId: f.companyId, issueId: f.issueId, heartbeatRunId: predecessor!.id,
+        provider, providerLeaseId, leasePolicy: c.leasePolicy, status: "pending_cleanup",
+        releasedAt: new Date(), cleanupStatus: "failed", failureReason: "pending_cleanup_retry",
+        metadata: {
+          runnerTaskLease: true,
+          runnerTaskExecutionStopped: c.stopped,
+          ...(c.withReceipt ? { remoteExecutionTermination: makeReceipt(leaseId, providerLeaseId) } : {}),
+        },
+      });
+      expect(await hasPendingRunCleanup(db, f.companyId, predecessor!.id)).toBe(true);
+      await db.delete(environmentLeases).where(eq(environmentLeases.id, leaseId));
+    }
   });
 
   it("does not hold a run for a different task", async () => {

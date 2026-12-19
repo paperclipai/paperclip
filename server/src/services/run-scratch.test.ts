@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -123,6 +124,33 @@ describe("heartbeat run scratch cleanup", () => {
     expect(result.env.TEMP).toBe(scratch.dir);
     expect(result.env.TMP).toBe(scratch.dir);
     expect(result.tempKeysApplied).toEqual(["TEMP", "TMP"]);
+  });
+
+  it("keeps a Chromium singleton socket under the scratch dir within sun_path for a 40-byte temp root", async () => {
+    const scratch = await trackScratch(await prepareHeartbeatRunScratch({
+      companyId: "company-1",
+      agentId: "agent-1",
+      runId: "935e7da6-046b-4c1d-9f00-0123456789ab",
+      issueId: "issue-1",
+      issueIdentifier: "EKU-3054",
+    }));
+    const tmpRoot = "/home/user/.cache/paperclip/default/tmp";
+    const socketPath = path.posix.join(tmpRoot, path.basename(scratch.dir), "org.chromium.Chromium.8HVkOk", "SingletonSocket");
+
+    expect(Buffer.byteLength(socketPath)).toBeLessThanOrEqual(107);
+    expect(scratch.metadata.issueIdentifier).toBe("EKU-3054");
+  });
+
+  it("lets a per-run sweep find the run's scratch dir", async () => {
+    const runId = randomUUID();
+    const scratch = await trackScratch(await prepareHeartbeatRunScratch({ companyId: "c", agentId: "a", runId }));
+
+    const result = await sweepOrphanedRunScratch({
+      runId,
+      resolveRunStates: async (ids) => new Map(ids.map((id) => [id, "terminal" as const])),
+    });
+
+    expect(result.removed).toEqual([scratch.dir]);
   });
 });
 

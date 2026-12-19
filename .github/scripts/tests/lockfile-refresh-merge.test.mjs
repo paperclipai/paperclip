@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { LOCKFILES } from "../lockfile-trust.mjs";
@@ -22,21 +22,23 @@ test("the bot key is only reachable from the master-only lockfile-refresh enviro
   assert.match(step("Create lockfile bot token"), /private-key: \$\{\{ secrets\.LOCKFILE_BOT_PRIVATE_KEY \}\}/);
 });
 
-test("the bot token is minted only after resolution and the release-age gate", () => {
+test("the app token is minted after local generation and before publishing the PR", () => {
   const order = (name) => {
     const index = stepNames.indexOf(name);
     assert.notEqual(index, -1, `missing step "${name}"`);
     return index;
   };
-  assert.ok(order("Refresh pnpm lockfile") < order("Check release age of added package versions"));
-  assert.ok(order("Check release age of added package versions") < order("Create lockfile bot token"));
+  assert.ok(order("Refresh pnpm lockfile") < order("Prepare lockfile commit"));
+  assert.ok(order("Prepare lockfile commit") < order("Create lockfile bot token"));
+  assert.ok(order("Create lockfile bot token") < order("Create or update pull request"));
+  assert.ok(order("Check release age of added package versions") < order("Merge lockfile PR"));
   assert.ok(order("Create lockfile bot token") < order("Merge lockfile PR"));
 });
 
 test("the gate runs only for an open PR, and the bot acts only when the gate passes", () => {
   assert.equal(condition("Check release age of added package versions"), "steps.upsert-pr.outputs.pr_url != ''");
   assert.equal(condition("Hold lockfile PR for review"), "steps.release-age.outputs.eligible == 'false'");
-  assert.equal(condition("Create lockfile bot token"), "steps.release-age.outputs.eligible == 'true'");
+  assert.equal(condition("Create lockfile bot token"), undefined);
   assert.equal(condition("Merge lockfile PR"), "steps.release-age.outputs.eligible == 'true'");
 });
 
@@ -64,16 +66,27 @@ test("a held refresh keeps its versions through the next master run's artifact",
   assert.match(save, /path: \$\{\{ runner\.temp \}\}\/held-upload\//);
 });
 
-test("the bot merges only the commit this job pushed", () => {
-  assert.match(step("Create or update pull request"), /echo "head_sha=\$\(git rev-parse HEAD\)" >> "\$GITHUB_OUTPUT"/);
+test("the bot requests ordinary auto-merge for the published head without bypass", () => {
+  assert.match(step("Prepare lockfile commit"), /echo "head_sha=\$\(git rev-parse HEAD\)" >> "\$GITHUB_OUTPUT"/);
   const merge = step("Merge lockfile PR");
   assert.match(merge, /HEAD_SHA: \$\{\{ steps\.upsert-pr\.outputs\.head_sha \}\}/);
   assert.match(merge, /GH_TOKEN: \$\{\{ steps\.bot-token\.outputs\.token \}\}/);
   assert.match(merge, /gh pr merge "\$PR_URL" .*--match-head-commit "\$HEAD_SHA"/);
+  assert.match(merge, /--auto/);
+  assert.doesNotMatch(merge, /--admin|--delete-branch/);
+});
+
+test("an eligible reused head retries its age-policy failure before auto-merge", () => {
+  const retry = step("Retry eligible refresh policy");
+  assert.equal(condition("Retry eligible refresh policy"), "steps.release-age.outputs.eligible == 'true' && steps.upsert-pr.outputs.reused == 'true'");
+  assert.match(retry, /GH_TOKEN: \$\{\{ github\.token \}\}/);
+  assert.match(retry, /HEAD_SHA: \$\{\{ steps\.upsert-pr\.outputs\.head_sha \}\}/);
+  assert.match(workflow, /^      actions: write$/m);
+  assert.ok(stepNames.indexOf("Retry eligible refresh policy") < stepNames.indexOf("Merge lockfile PR"));
 });
 
 test("a refresh that renews only the reporting-lock proof still opens a pull request", () => {
-  const upsert = step("Create or update pull request");
+  const upsert = step("Prepare lockfile commit");
   const check = upsert.match(/^          if (git diff --quiet -- [^;]+); then$/m)?.[1];
   assert.ok(check, "the PR step must check for changes with git diff --quiet");
   const added = upsert.match(/^          git add (.+)$/m)?.[1].split(" ");
@@ -169,19 +182,44 @@ test("a held refresh round-trips every managed lockfile", () => {
   }
 });
 
-// The SDK public source proof pins the lock too. The bot merges without CI, so
-// a refresh that left those pins stale turned master red (#20615).
-test("the refresh commit resyncs and checks the SDK public source pins before pushing", () => {
-  const upsert = step("Create or update pull request");
+test("the refresh commit resyncs and checks the SDK public source pins before publishing", () => {
+  const upsert = step("Prepare lockfile commit");
   const order = [
     'git commit -m "chore(lockfile): refresh pnpm lockfiles"',
     'node tests/runner-e2e/source-sdk-public-inputs.mjs "$(git rev-parse HEAD)" --write',
     "git add tests/runner-e2e/source-sdk-public-inputs.json",
     "git commit --amend --no-edit",
     'node tests/runner-e2e/source-sdk-public-inputs.mjs "$(git rev-parse HEAD)" --check',
-    'git push --force origin "$BRANCH"',
     'echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"',
   ].map((line) => upsert.indexOf(line));
   assert.ok(order.every((index) => index !== -1), `missing resync command: ${order}`);
   assert.deepEqual([...order].sort((a, b) => a - b), order, "resync must follow the lock commit and precede the push and head_sha");
+});
+
+test("publishing uses the app token and no persisted checkout credentials", () => {
+  assert.match(step("Checkout repository"), /persist-credentials: false/);
+  assert.match(workflow, /^      contents: read$/m);
+  const publish = step("Create or update pull request");
+  assert.match(publish, /GH_TOKEN: \$\{\{ steps\.bot-token\.outputs\.token \}\}/);
+  assert.match(publish, /PREPARED_HEAD_SHA: \$\{\{ steps\.prepare\.outputs\.head_sha \}\}/);
+  assert.match(publish, /run: node \.github\/scripts\/lockfile-refresh-pr\.mjs/);
+  const script = readFileSync(new URL("../lockfile-refresh-pr.mjs", import.meta.url), "utf8");
+  assert.match(script, /'credential.helper=', '-c', 'credential.helper=!gh auth git-credential'/);
+  assert.match(step("Create lockfile bot token"), /repositories: \$\{\{ github\.event\.repository\.name \}\}/);
+});
+
+test("the merge step sends normal auto-merge and exact-head arguments to gh", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "refresh-auto-merge-"));
+  try {
+    const gh = path.join(root, "gh");
+    const record = path.join(root, "args");
+    writeFileSync(gh, '#!/bin/sh\nprintf "%s\\n" "$@" > "$GH_RECORD"\nexit "${GH_EXIT:-0}"\n');
+    chmodSync(gh, 0o755);
+    const env = { PATH: `${root}:${process.env.PATH}`, GH_RECORD: record, PR_URL: "https://github.com/paperclipai/paperclip/pull/123", HEAD_SHA: "a".repeat(40) };
+    assert.equal(runStep("Merge lockfile PR", root, env).status, 0);
+    assert.deepEqual(readFileSync(record, "utf8").trim().split("\n"), ["pr", "merge", env.PR_URL, "--squash", "--auto", "--match-head-commit", env.HEAD_SHA]);
+    assert.equal(runStep("Merge lockfile PR", root, { ...env, GH_EXIT: "1" }).status, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

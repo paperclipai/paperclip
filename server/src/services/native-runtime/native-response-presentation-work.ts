@@ -1,5 +1,4 @@
-import { nativeResponsePresentationCandidates } from "./native-response-presentation-query.js";
-import { asc } from "drizzle-orm";
+import { nativeResponsePresentationCandidates, readNativeResponsePresentationCandidates } from "./native-response-presentation-query.js";
 import type { Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
@@ -24,10 +23,6 @@ function dueAt(row: Candidate) {
 }
 
 export function nativeResponsePresentationWork(db: Db) {
-  const candidates = (scope?: NativeResponsePresentationScope, after?: string, runId?: string) => {
-    const query = nativeResponsePresentationCandidates(scope, after, runId).as("pending_native_response");
-    return db.select().from(query).orderBy(asc(query.id));
-  };
   function load(scope?: NativeResponsePresentationScope, signal?: AbortSignal, canRun = () => true): Promise<Entry[]> {
     const work = () => loadWithinTrace(scope, signal, canRun);
     return scope?.runId ? withRunResponsePresentationTiming(scope.runId, work) : work();
@@ -37,7 +32,7 @@ export function nativeResponsePresentationWork(db: Db) {
     const entries: Entry[] = [];
     let after: string | undefined;
     while (canRun() && !signal?.aborted) {
-      const rows = await measureRunPhase("response.resolve", () => candidates(scope, after));
+      const rows = await measureRunPhase("response.resolve", () => readNativeResponsePresentationCandidates(db, scope, after));
       for (const row of rows) entries.push({ id: row.id, companyId: row.companyId, issueId: row.issueId, agentId: row.agentId, endpointId: row.endpointId, principalId: row.principalId, dueAt: dueAt(row) });
       if (rows.length < 100) return entries;
       after = rows[rows.length - 1].id;
@@ -49,22 +44,24 @@ export function nativeResponsePresentationWork(db: Db) {
   }
   async function checkWithinTrace(entry: Entry, signal?: AbortSignal): Promise<Entry | null> {
     if (signal?.aborted) throw new Error("Native response presentation recovery stopped");
-    const scope = { companyId: entry.companyId, issueId: entry.issueId };
-    const [current] = await measureRunPhase("response.resolve", () => candidates(scope, undefined, entry.id));
+    const scope = { companyId: entry.companyId, issueId: entry.issueId, runId: entry.id };
+    // This entry passed discovery. Recheck current evidence and deadlines in one read.
+    const [current] = await measureRunPhase("response.resolve", () => nativeResponsePresentationCandidates(db, scope));
     if (!current) return null;
     if (dueAt(current) > Date.now()) return { ...entry, dueAt: dueAt(current) };
     if (signal?.aborted) throw new Error("Native response presentation recovery stopped");
     const recoveryStartedAt = Date.now();
     let failure: unknown = null;
     try {
-      await recoverCommittedNativeChatResponse(db, { ...scope, runId: entry.id, onlyWhenDue: true });
+      // A successful publication commits the run’s reply receipt with its comment.
+      if (await recoverCommittedNativeChatResponse(db, { ...scope, onlyWhenDue: true })) return null;
     } catch (error) {
       // Ordinary task replies own a durable, bounded retry below. Other
       // presentation classes keep the coordinator's in-memory backoff.
       if (!current.taskReply) throw error;
       failure = error;
     }
-    const [remaining] = await measureRunPhase("response.resolve", () => candidates(scope, undefined, entry.id));
+    const [remaining] = await measureRunPhase("response.resolve", () => readNativeResponsePresentationCandidates(db, scope));
     // A published reply settles its retry receipt in the same write that
     // records the comment, so a vanished candidate needs no cleanup here.
     if (!remaining) return null;

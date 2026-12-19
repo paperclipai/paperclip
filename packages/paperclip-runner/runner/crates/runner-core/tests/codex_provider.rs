@@ -3831,10 +3831,45 @@ fn codex_rejects_a_tool_call_that_was_not_advertised() {
     provider
         .start_turn("Attempt an unavailable tool.", &config.cwd)
         .expect("start provider turn");
-    let error = (0..32)
-        .find_map(|_| provider.poll().err())
-        .expect("unauthorized provider tool call is rejected");
-    assert!(error.to_string().contains("unauthorized tool"));
+
+    let deadline = event_deadline();
+    let mut saw_warning = false;
+    let mut saw_turn_failed = false;
+    while std::time::Instant::now() < deadline {
+        match provider
+            .poll()
+            .expect("unauthorized provider tool call must not crash CodexProvider")
+        {
+            Some(CodexProviderEvent::ToolCall { .. }) => {
+                panic!("unauthorized provider tool call must not be dispatched");
+            }
+            Some(CodexProviderEvent::Notification { method, params }) if method == "warning" => {
+                if params["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("unauthorized tool"))
+                    && params["operationId"] == "get_task_context"
+                {
+                    saw_warning = true;
+                }
+            }
+            Some(CodexProviderEvent::Notification { method, params })
+                if method == "turn/completed"
+                    && params.pointer("/turn/status") == Some(&json!("failed")) =>
+            {
+                saw_turn_failed = true;
+                break;
+            }
+            _ => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+    }
+    assert!(
+        saw_warning,
+        "expected warning notification for rejected unauthorized tool"
+    );
+    assert!(
+        saw_turn_failed,
+        "expected Codex turn to settle after receiving the courtesy tool error"
+    );
     let _ = provider.shutdown();
     fs::remove_dir_all(directory).expect("remove Codex integration-test directory");
 }
@@ -4458,6 +4493,185 @@ fn interrupted_tool_accepts_one_authoritative_result_across_restart_and_lost_ack
 }
 
 #[test]
+fn codex_tool_burst_admits_waiting_calls_as_results_settle() {
+    let directory = temporary_directory("codex-tool-burst");
+    let finish_input = directory.join("finish-input.json");
+    fs::write(
+        &finish_input,
+        br#"{"reportedWorkDisposition":"done","summary":"Work completed."}"#,
+    )
+    .unwrap();
+    let config = provider_config(
+        &directory,
+        &[
+            "--tool-burst-count",
+            "18",
+            "--terminal-result-file",
+            finish_input.to_str().unwrap(),
+        ],
+    );
+    let mut authorized = task_context_tool_set();
+    authorized.operations.push(AuthorizedTool {
+        operation_id: "paperclip_finish".to_owned(),
+        version: 1,
+        description: "Report completed work.".to_owned(),
+        input_schema: json!({"type": "object"}),
+        response_schema: json!({"type": "object"}),
+    });
+    authorized.catalog_digest = authorized_tool_catalog_digest(&authorized.operations).unwrap();
+    let mut executor =
+        CodexCommandExecutor::with_runner_config(&directory, &durable_config(&directory));
+    executor
+        .execute(&command(
+            "prepare",
+            1,
+            "run.prepare",
+            json!({"provider": config, "authorizedTools": authorized}),
+        ))
+        .unwrap();
+    executor
+        .execute(&command("open", 2, "session.open", json!({})))
+        .unwrap();
+    executor
+        .execute(&command(
+            "turn",
+            3,
+            "turn.start",
+            json!({"text":"Read task context."}),
+        ))
+        .unwrap();
+
+    // Ten worst-case results fit in the reserve. Do not settle any call
+    // until the last request has crossed the app-server boundary.
+    let mut inputs = Vec::new();
+    let mut rejected = Vec::new();
+    let deadline = event_deadline();
+    while std::time::Instant::now() < deadline {
+        for event in poll_and_ack(&mut executor).unwrap() {
+            if event.event_type == "semantic_tool.input" {
+                inputs.push(event.payload["semantic_tool"]["callId"].clone());
+            } else if event.payload["code"] == "semantic_tool_denied" {
+                rejected.push((
+                    event.payload["callId"].clone(),
+                    event.payload["operationId"].clone(),
+                ));
+            }
+        }
+        if rejected
+            .iter()
+            .any(|(call_id, _)| call_id == "tool-burst-18")
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(
+        inputs,
+        (0..10)
+            .map(|i| json!(format!("tool-burst-{i}")))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        rejected,
+        vec![(json!("tool-burst-18"), json!("paperclip_finish"))]
+    );
+    let saved: Value =
+        serde_json::from_slice(&fs::read(directory.join("codex-provider-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        saved["activeTerminalToolRejected"], true,
+        "an explicit finish rejection must still prevent a success fallback"
+    );
+    assert_eq!(
+        saved["activeTerminalToolRejectionRetryable"], true,
+        "a retryable reservation rejection must not suppress turn recovery"
+    );
+
+    let result_command = |sequence, settled| {
+        command(
+            &format!("result-{settled}"),
+            sequence,
+            "semantic_tool.result",
+            json!({
+                "callId": format!("tool-burst-{settled}"),
+                "operationId": "get_task_context",
+                "result": {"ok": true, "task": {"id": "task-1"}},
+                "isError": false,
+            }),
+        )
+    };
+    for (sequence, settled, waiting) in [(4, 0, 10), (5, 1, 11), (6, 10, 12)] {
+        let result = executor
+            .execute(&result_command(sequence, settled))
+            .unwrap();
+        assert_eq!(result.result["status"], "delivered");
+        let next = wait_for_executor_event(&mut executor, "semantic_tool.input");
+        assert_eq!(
+            next.payload["semantic_tool"]["callId"],
+            format!("tool-burst-{waiting}")
+        );
+    }
+    // Interrupt with a wake armed but before it can dispatch another request.
+    executor.execute(&result_command(7, 2)).unwrap();
+    let stopped = executor
+        .execute(&command("interrupt", 8, "turn.interrupt", json!({})))
+        .unwrap();
+    assert_eq!(stopped.result["status"], "interrupt_requested");
+
+    let delivered = "tool-burst-10:success=true:retryable=false";
+    let overflow = "tool-burst-18:success=false:retryable=true";
+    let cancelled = "tool-burst-13:success=false:retryable=false";
+    let deadline = event_deadline();
+    while std::time::Instant::now() < deadline
+        && [delivered, overflow, cancelled]
+            .iter()
+            .any(|receipt| call_count(&directory, receipt) == 0)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    for receipt in [delivered, overflow, cancelled] {
+        assert_eq!(call_count(&directory, receipt), 1, "{receipt}");
+    }
+    wait_for_executor_event(&mut executor, "turn.interrupted");
+    // The admitted calls still require their authoritative receipts. The
+    // deferred calls were never admitted and have nothing to settle.
+    for (sequence, settled) in (9..18).zip((3..10).chain([11, 12])) {
+        let result = executor
+            .execute(&result_command(sequence, settled))
+            .unwrap();
+        assert_eq!(result.result["status"], "settled_after_turn");
+    }
+    executor
+        .execute(&command(
+            "next-turn",
+            18,
+            "turn.start",
+            json!({"text": "Start a new turn."}),
+        ))
+        .unwrap();
+    let deadline = event_deadline();
+    loop {
+        let events = poll_and_ack(&mut executor).unwrap();
+        assert!(events
+            .iter()
+            .all(|event| event.event_type != "semantic_tool.input"));
+        if events
+            .iter()
+            .any(|event| event.event_type == "turn.completed")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "next turn did not complete"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    executor.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn durable_backend_routes_a_semantic_tool_result_back_to_codex() {
     let directory = temporary_directory("durable-dynamic-tool");
     let config = provider_config(&directory, &["--require-dynamic-tool", "--emit-tool-call"]);
@@ -4784,7 +4998,7 @@ fn durable_backend_replays_pending_tool_calls_without_mutating_the_event_queue()
 
 #[test]
 fn restart_lost_turn_preserves_rejected_completion_without_changing_ordinary_recovery() {
-    for rejected in [false, true] {
+    for (rejected, retryable) in [(false, false), (true, false), (true, true)] {
         let directory = temporary_directory("restart-lost-turn");
         let config = provider_config(
             &directory,
@@ -4823,6 +5037,9 @@ fn restart_lost_turn_preserves_rejected_completion_without_changing_ordinary_rec
             let state_path = directory.join("codex-provider-state.json");
             let mut saved: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
             saved["activeTerminalToolRejected"] = json!(true);
+            if retryable {
+                saved["activeTerminalToolRejectionRetryable"] = json!(true);
+            }
             fs::write(state_path, serde_json::to_vec(&saved).unwrap()).unwrap();
         }
         fs::write(
@@ -4849,7 +5066,7 @@ fn restart_lost_turn_preserves_rejected_completion_without_changing_ordinary_rec
         assert!(!events
             .iter()
             .any(|event| event.event_type == "run.result.proposed"));
-        if rejected {
+        if rejected && !retryable {
             let failure = events
                 .iter()
                 .position(|event| event.event_type == "session.failed")
@@ -5404,30 +5621,48 @@ fn durable_backend_rotates_tool_authority_for_fresh_run_attach() {
         ))
         .expect("start the second provider turn");
     let deadline = event_deadline();
-    let rejection = loop {
+    let mut saw_unauthorized_notice = false;
+    let mut saw_turn_failed = false;
+    while std::time::Instant::now() < deadline {
+        let events = executor
+            .poll_events()
+            .expect("rejected replay of a prior run's tool must not crash runnerd");
         assert!(
-            std::time::Instant::now() < deadline,
-            "the prior run's operation must be rejected before the deadline"
+            events
+                .iter()
+                .all(|event| event.event_type != "semantic_tool.input"),
+            "the prior run's operation must not be dispatched under new authority"
         );
-        match executor.poll_events() {
-            Ok(events) => {
-                assert!(
-                    events
-                        .iter()
-                        .all(|event| event.event_type != "semantic_tool.input"),
-                    "the prior run's operation must not be dispatched under new authority"
-                );
-                executor
-                    .acknowledge_events(events.len())
-                    .expect("acknowledge events before the rejected replay");
-                std::thread::sleep(std::time::Duration::from_millis(1));
+        for event in &events {
+            if event.event_type == "provider.notice.recorded"
+                && event.payload["severity"] == "warning"
+                && event.payload["summary"]
+                    .as_str()
+                    .is_some_and(|summary| summary.contains("unauthorized tool"))
+            {
+                saw_unauthorized_notice = true;
             }
-            Err(error) => break error,
+            if event.event_type == "turn.failed" {
+                saw_turn_failed = true;
+            }
         }
-    };
+        if !events.is_empty() {
+            executor
+                .acknowledge_events(events.len())
+                .expect("acknowledge events after the rejected replay");
+        }
+        if saw_unauthorized_notice && saw_turn_failed {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     assert!(
-        rejection.to_string().contains("unauthorized tool"),
-        "unexpected replay rejection: {rejection}"
+        saw_unauthorized_notice,
+        "expected warning notice for rejected prior-run tool replay"
+    );
+    assert!(
+        saw_turn_failed,
+        "expected second turn to settle cleanly after the courtesy tool error"
     );
 
     executor
@@ -8414,30 +8649,28 @@ fn durable_descendant_lineage_survives_capacity_and_provider_restoration() {
         .unwrap();
     let deadline = event_deadline();
     let mut completed = false;
-    let mut children = std::collections::BTreeSet::new();
     while std::time::Instant::now() < deadline && !completed {
         for event in poll_and_ack(&mut first).unwrap() {
             assert_ne!(event.event_type, "turn.failed");
-            if event.payload["classification"] == "descendant" {
-                children.insert(
-                    event.payload["receivedThreadId"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned(),
-                );
-            }
+            assert_ne!(
+                event.payload["classification"], "descendant",
+                "expected descendant notifications must not flood harness.diagnostic"
+            );
             completed |= event.event_type == "run.terminal";
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert!(
-        completed,
-        "descendant run did not complete; observed {} of 300 children",
-        children.len()
-    );
-    assert_eq!(children.len(), 300);
+    assert!(completed, "descendant run did not complete");
     first.shutdown().unwrap();
     drop(first);
+
+    let state_path = directory.join("codex-provider-state.json");
+    let persisted_before_restore: Value =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    let persisted_children = persisted_before_restore["descendantThreadIds"]
+        .as_array()
+        .expect("persisted descendantThreadIds");
+    assert_eq!(persisted_children.len(), 300);
 
     let mut restored = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
     let deadline = event_deadline();
@@ -8449,21 +8682,25 @@ fn durable_descendant_lineage_survives_capacity_and_provider_restoration() {
                 event.event_type, "run.terminal",
                 "child completion cannot complete the root"
             );
-            child_seen |= event.payload["classification"] == "descendant"
-                && event.payload["receivedThreadId"] == "descendant-299";
+            assert_ne!(
+                event.payload["classification"], "descendant",
+                "expected descendant notifications must not flood harness.diagnostic"
+            );
+            child_seen |= event.event_type == "delegation.completed"
+                && event.payload["delegationId"] == "descendant-299"
+                && event.payload["children"][0]["result"] == "restored descendant-299 result";
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert!(
         child_seen,
-        "restoration must recognize an existing child's terminal without rediscovery"
+        "restoration must recognize an existing child's frames without rediscovery"
     );
     restored.shutdown().unwrap();
     drop(restored);
 
     // Seed the bounded persisted inventory instead of performing thousands of
     // redundant disk writes, then exercise the real overflow event and fencing.
-    let state_path = directory.join("codex-provider-state.json");
     let mut persisted: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     persisted["descendantThreadIds"] = json!((0..4096)
         .map(|index| format!("descendant-{index}"))

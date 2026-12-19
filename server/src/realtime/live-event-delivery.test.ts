@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { LiveEvent } from "@paperclipai/shared";
 import { createLiveEventDelivery, LIVE_DELIVERY_MAX_BYTES, LIVE_DELIVERY_MAX_ITEMS, sharedDeliveryRead, type LiveDeliveryReads } from "./live-event-delivery.js";
+import { ingestCompanyResyncSignal } from "../services/live-events.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
 
 const event = (seq = 1, runId = "run-1"): LiveEvent => ({ id: seq, companyId: "company", type: "heartbeat.run.log",
@@ -314,4 +315,78 @@ it("sends tool call progress only to clients watching that run", async () => {
   expect(JSON.stringify(f.frames)).not.toContain("call-2");
   expect(f.decorate).not.toHaveBeenCalled();
   f.delivery.dispose();
+});
+
+it("forwards explicit requestResync reasons, defaults to controller_change, and ignores closed sockets", async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  try {
+    f.subscribe(["run-1"], 1);
+    f.delivery.requestResync("peer_sequence_gap");
+    expect(f.frames.at(-1)).toMatchObject({ type: "live.resync", version: 1, revision: 1, reason: "peer_sequence_gap" });
+    expect(f.delivery.metrics().needsResync).toBe(true);
+
+    f.subscribe(["run-1"], 2);
+    expect(f.delivery.metrics().needsResync).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+
+    f.delivery.requestResync();
+    expect(f.frames.at(-1)).toMatchObject({ type: "live.resync", version: 1, revision: 2, reason: "controller_change" });
+
+    f.subscribe(["run-1"], 3);
+    expect(vi.getTimerCount()).toBe(0);
+
+    f.socket.readyState = 3;
+    f.delivery.requestResync("oversized_peer_event");
+    expect(vi.getTimerCount()).toBe(0);
+    expect(f.socket.close).not.toHaveBeenCalled();
+  } finally {
+    f.delivery.dispose();
+  }
+});
+
+it("subscribes to company resync signals when companyId is provided and cleans up on dispose", async () => {
+  vi.useFakeTimers();
+  const frames: any[] = [];
+  const socket = {
+    readyState: 1,
+    bufferedAmount: 0,
+    send: vi.fn((text: string, callback?: (error?: Error) => void) => {
+      frames.push(JSON.parse(text));
+      callback?.();
+    }),
+    close: vi.fn(),
+  };
+  const delivery = createLiveEventDelivery({
+    socket,
+    companyId: "company-resync-test",
+    authorize: async (value) => value,
+    decorate: async (value) => value,
+    onError: vi.fn(),
+  });
+  try {
+    delivery.receive(JSON.stringify({ type: "live.interests", version: 1, revision: 1, runIds: ["run-1"] }));
+    // Unrelated company resync signal does not affect this delivery.
+    ingestCompanyResyncSignal({ companyId: "other-company", reason: "oversized_peer_event" });
+    expect(frames.some(frame => frame.type === "live.resync")).toBe(false);
+
+    // Targeted company resync signal emits live.resync with matching reason.
+    ingestCompanyResyncSignal({ companyId: "company-resync-test", reason: "oversized_peer_event" });
+    expect(frames.at(-1)).toMatchObject({ type: "live.resync", version: 1, revision: 1, reason: "oversized_peer_event" });
+
+    delivery.receive(JSON.stringify({ type: "live.interests", version: 1, revision: 2, runIds: ["run-1"] }));
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Wildcard resync signal also reaches this company delivery.
+    ingestCompanyResyncSignal({ companyId: "*", reason: "peer_sequence_gap" });
+    expect(frames.at(-1)).toMatchObject({ type: "live.resync", version: 1, revision: 2, reason: "peer_sequence_gap" });
+
+    delivery.dispose();
+    const sentBefore = frames.length;
+    ingestCompanyResyncSignal({ companyId: "company-resync-test", reason: "oversized_peer_event" });
+    expect(frames.length).toBe(sentBefore);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    delivery.dispose();
+  }
 });

@@ -5,7 +5,13 @@ import { InMemorySpanExporter } from "@opentelemetry/sdk-trace-web";
 import type { BrowserTracingConfig } from "@paperclipai/shared";
 import { createPageLoadRecorder, type PageLoadRecorder } from "./page-load-recorder";
 import { honeycombSampleRate, nonApiUrlPattern, pageLoadAttributes, startTracingSdk } from "./sdk";
-import { apiAreaFromUrl } from "./span-sanitizer";
+import {
+  apiAreaFromUrl,
+  apiRouteFromUrl,
+  sanitizeSpan,
+  serverTimingMsFromHeader,
+  serverTimingMsFromResource,
+} from "./span-sanitizer";
 import type { TracingSdkHandle } from "./controller";
 
 const config: BrowserTracingConfig = {
@@ -86,6 +92,13 @@ describe("startTracingSdk", () => {
   });
 
   it("propagates trace context only to this origin's API and strips URLs from fetch spans", async () => {
+    fetchMock.mockImplementationOnce(async () => new Response("{}", {
+      status: 200,
+      headers: {
+        "content-type": "application/json",
+        "server-timing": "paperclip_issue;dur=19.2, paperclip_api;dur=24.6",
+      },
+    }));
     const recorder = idleRecorder();
     recorder.begin({ routeTemplate: "/:companyPrefix/issues/:issueId", loadType: "client", startTime: performance.now() });
     handle = startTracingSdk(config, recorder, { exporter });
@@ -111,6 +124,8 @@ describe("startTracingSdk", () => {
       "http.request.method": "GET",
       "http.response.status_code": 200,
       "paperclip.api.area": "issues",
+      "paperclip.api.route": "/issues/:id",
+      "paperclip.api.server_ms": 24.6,
       "paperclip.page.route": "/:companyPrefix/issues/:issueId",
     });
     const serialized = JSON.stringify(span!.attributes);
@@ -220,9 +235,22 @@ describe("hard-load API spans from Resource Timing", () => {
     const loadEnd = performance.now();
     let stopped = false;
     const entries = [
-      resource(`${origin()}/api/auth/get-session`, 0.5, 1, { responseStatus: 200 }),
-      resource(`${origin()}/api/companies/0f6b6d1e-2c4f-4b5e/issues?view=mine&q=secret`, 1, 2, { responseStatus: 404 }),
-      // Before the browser exposes a status, none is invented.
+      resource(`${origin()}/api/auth/get-session`, 0.5, 1, {
+        responseStatus: 200,
+        serverTiming: [{ name: "paperclip_api", duration: 12.34, description: "" }],
+      }),
+      resource(`${origin()}/api/companies/0f6b6d1e-2c4f-4b5e/inbox/mine`, 0.8, 1.8, {
+        responseStatus: 200,
+        serverTiming: [
+          { name: "paperclip_inbox", duration: 118.2, description: "" },
+          { name: "paperclip_api", duration: 124.8, description: "" },
+        ],
+      }),
+      resource(`${origin()}/api/companies/0f6b6d1e-2c4f-4b5e/issues?view=mine&q=secret`, 1, 2, {
+        responseStatus: 404,
+        serverTiming: [{ name: "paperclip_inbox", duration: 88.45, description: "" }],
+      }),
+      // Before the browser exposes a status or serverTiming, neither is invented.
       resource(`${origin()}/api/issues/PAP-77`, 1.5, 3),
       // Started after the load ended: not part of it.
       resource(`${origin()}/api/issues`, loadEnd + 1, loadEnd + 2),
@@ -237,7 +265,7 @@ describe("hard-load API spans from Resource Timing", () => {
     const spans = exporter.getFinishedSpans();
     const pageSpan = spans.find((span) => span.name === "page.load")!;
     const children = spans.filter((span) => span.name !== "page.load");
-    expect(children.map((span) => span.name)).toEqual(["HTTP", "HTTP", "HTTP"]);
+    expect(children.map((span) => span.name)).toEqual(["HTTP", "HTTP", "HTTP", "HTTP"]);
     for (const child of children) {
       expect(child.parentSpanContext?.spanId).toBe(pageSpan.spanContext().spanId);
       expect(child.spanContext().traceId).toBe(pageSpan.spanContext().traceId);
@@ -249,9 +277,40 @@ describe("hard-load API spans from Resource Timing", () => {
       expect(child.attributes["url.full"]).toBeUndefined();
     }
     expect(children.map((span) => span.attributes)).toEqual([
-      { "paperclip.api.area": "auth", "paperclip.api.timing_source": "resource_timing", "http.response.status_code": 200, "paperclip.page.route": "/:companyPrefix/issues", SampleRate: 4 },
-      { "paperclip.api.area": "companies", "paperclip.api.timing_source": "resource_timing", "http.response.status_code": 404, "paperclip.page.route": "/:companyPrefix/issues", SampleRate: 4 },
-      { "paperclip.api.area": "issues", "paperclip.api.timing_source": "resource_timing", "paperclip.page.route": "/:companyPrefix/issues", SampleRate: 4 },
+      {
+        "paperclip.api.area": "auth",
+        "paperclip.api.route": "/auth/get-session",
+        "paperclip.api.server_ms": 12.3,
+        "paperclip.api.timing_source": "resource_timing",
+        "http.response.status_code": 200,
+        "paperclip.page.route": "/:companyPrefix/issues",
+        SampleRate: 4,
+      },
+      {
+        "paperclip.api.area": "companies",
+        "paperclip.api.route": "/companies/:id/inbox/mine",
+        "paperclip.api.server_ms": 124.8,
+        "paperclip.api.timing_source": "resource_timing",
+        "http.response.status_code": 200,
+        "paperclip.page.route": "/:companyPrefix/issues",
+        SampleRate: 4,
+      },
+      {
+        "paperclip.api.area": "companies",
+        "paperclip.api.route": "/companies/:id/issues",
+        "paperclip.api.server_ms": 88.5,
+        "paperclip.api.timing_source": "resource_timing",
+        "http.response.status_code": 404,
+        "paperclip.page.route": "/:companyPrefix/issues",
+        SampleRate: 4,
+      },
+      {
+        "paperclip.api.area": "issues",
+        "paperclip.api.route": "/issues/:id",
+        "paperclip.api.timing_source": "resource_timing",
+        "paperclip.page.route": "/:companyPrefix/issues",
+        SampleRate: 4,
+      },
     ]);
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(stopped).toBe(true);
@@ -388,6 +447,99 @@ describe("browser tracing helpers", () => {
     expect(apiAreaFromUrl("https://x.test/api/issues/PAP-1/comments?q=secret")).toBe("issues");
     expect(apiAreaFromUrl("https://x.test/api/0f6b6d1e-2c4f/thing")).toBe("other");
     expect(apiAreaFromUrl("https://x.test/assets/a.js")).toBeNull();
+  });
+
+  it("maps API URLs to a closed low-cardinality route allowlist without leaking ids, slugs, or queries", () => {
+    const companyUuid = "0f6b6d1e-2c4f-4b5e-9a1b-1234567890ab";
+    const cases: Array<[string, string | null]> = [
+      [`https://x.test/api/companies/${companyUuid}/inbox/mine`, "/companies/:id/inbox/mine"],
+      [`https://x.test/api/companies/${companyUuid}/attention/summary`, "/companies/:id/attention/summary"],
+      [`https://x.test/api/companies/${companyUuid}/attention?all=true&view=mine`, "/companies/:id/attention"],
+      [`https://x.test/api/companies/${companyUuid}/issues?view=rows&ids=a,b`, "/companies/:id/issues"],
+      [`https://x.test/api/companies/${companyUuid}/issues/summaries?ids=a,b`, "/companies/:id/issues/summaries"],
+      [`https://x.test/api/companies/${companyUuid}/issues/chat-bootstrap?ids=DEMO-1`, "/companies/:id/issues/chat-bootstrap"],
+      [`https://x.test/api/companies/${companyUuid}/live-runs`, "/companies/:id/live-runs"],
+      [`https://x.test/api/companies/${companyUuid}/agents`, "/companies/:id/agents"],
+      [`https://x.test/api/companies/${companyUuid}/recent-tasks/me`, "/companies/:id/recent-tasks/me"],
+      [`https://x.test/api/companies/${companyUuid}/sidebar-badges`, "/companies/:id/sidebar-badges"],
+      [`https://x.test/api/companies/${companyUuid}/inbox-dismissals/approval%3A123`, "/companies/:id/inbox-dismissals/:id"],
+      [`https://x.test/api/companies/${companyUuid}/unknown-secret-slug/deep`, "/companies/:id/other"],
+      ["https://x.test/api/companies/stats", "/companies/stats"],
+      ["https://x.test/api/companies", "/companies"],
+      ["https://x.test/api/issues/DEMO-42", "/issues/:id"],
+      ["https://x.test/api/issues/DEMO-42/chat-bootstrap", "/issues/:id/chat-bootstrap"],
+      ["https://x.test/api/issues/DEMO-42/documents/secret-doc-key", "/issues/:id/documents/:id"],
+      ["https://x.test/api/issues/DEMO-42/unmapped-action/secret", "/issues/:id/other"],
+      ["https://x.test/api/auth/get-session", "/auth/get-session"],
+      ["https://x.test/api/instance/settings/experimental", "/instance/settings/experimental"],
+      ["https://x.test/api/cloud/stacks", "/cloud/stacks"],
+      ["https://x.test/api/plugins/ui-contributions", "/plugins/ui-contributions"],
+      ["https://x.test/api/heartbeat-runs/run-uuid-999/events?afterSeq=4", "/heartbeat-runs/:id/events"],
+      ["https://x.test/api/0f6b6d1e-2c4f/secret-slug?token=xyz", "/other"],
+      ["https://x.test/api/", "/other"],
+      ["https://x.test/assets/index.js", null],
+      ["not-a-url", null],
+    ];
+    for (const [url, expected] of cases) {
+      const actual = apiRouteFromUrl(url);
+      expect(actual, url).toBe(expected);
+      if (actual !== null) {
+        expect(actual).not.toContain(companyUuid);
+        expect(actual).not.toContain("DEMO-42");
+        expect(actual).not.toContain("secret");
+        expect(actual).not.toContain("?");
+      }
+    }
+  });
+
+  it("extracts paperclip.api.server_ms from Resource Timing and Server-Timing headers", () => {
+    expect(serverTimingMsFromResource({
+      serverTiming: [
+        { name: "db", duration: 10, description: "" },
+        { name: "paperclip_inbox", duration: 92.34, description: "" },
+        { name: "paperclip_api", duration: 104.56, description: "" },
+      ],
+    } as unknown as PerformanceResourceTiming)).toBe(104.6);
+    expect(serverTimingMsFromResource({
+      serverTiming: [{ name: "paperclip_inbox", duration: 81.24, description: "" }],
+    } as unknown as PerformanceResourceTiming)).toBe(81.2);
+    expect(serverTimingMsFromResource({
+      serverTiming: [{ name: "other", duration: 10, description: "" }],
+    } as unknown as PerformanceResourceTiming)).toBeNull();
+    expect(serverTimingMsFromResource({} as PerformanceResourceTiming)).toBeNull();
+
+    expect(serverTimingMsFromHeader('paperclip_inbox;dur=64.2, paperclip_api;dur=71.89')).toBe(71.9);
+    expect(serverTimingMsFromHeader('foo;desc="a, b;dur=999", paperclip_inbox;dur="45.14"')).toBe(45.1);
+    expect(serverTimingMsFromHeader("paperclip_api;dur=-5")).toBeNull();
+    expect(serverTimingMsFromHeader("paperclip_api;dur=nan")).toBeNull();
+    expect(serverTimingMsFromHeader(null)).toBeNull();
+  });
+
+  it("drops unallowlisted paperclip.api.route and invalid paperclip.api.server_ms in sanitizeSpan", () => {
+    const fakeSpan = {
+      name: "GET",
+      kind: 0,
+      spanContext: () => ({ traceId: "1", spanId: "2", traceFlags: 1 }),
+      startTime: [0, 0],
+      endTime: [0, 1],
+      status: { code: 0, message: "secret" },
+      attributes: {
+        "paperclip.api.route": "/companies/raw-uuid-leak/inbox/mine",
+        "paperclip.api.server_ms": -10,
+      },
+      links: [],
+      events: [],
+      duration: [0, 1],
+      ended: true,
+      resource: { attributes: {} },
+      instrumentationScope: { name: "test" },
+      droppedAttributesCount: 0,
+      droppedEventsCount: 0,
+      droppedLinksCount: 0,
+    } as unknown as Parameters<typeof sanitizeSpan>[0];
+    const sanitized = sanitizeSpan(fakeSpan);
+    expect(sanitized.attributes["paperclip.api.route"]).toBeUndefined();
+    expect(sanitized.attributes["paperclip.api.server_ms"]).toBeUndefined();
   });
 
   it("converts a sample ratio to Honeycomb's one-in-N SampleRate", () => {

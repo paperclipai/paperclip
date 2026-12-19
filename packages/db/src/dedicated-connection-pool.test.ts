@@ -126,8 +126,7 @@ describe.skipIf(!support.supported)("withDedicatedDbConnection connection reuse"
     let broken: Session | undefined;
     await expect(withDedicatedDbConnection(db, async dedicated => {
       broken = await session(dedicated);
-      await observer.execute(sql`select pg_terminate_backend(${broken.pid})`);
-      await session(dedicated);
+      await dedicated.execute(sql`select pg_terminate_backend(pg_backend_pid())`);
     })).rejects.toThrow();
     const next = await withDedicatedDbConnection(db, session);
     expect(next.pid).not.toBe(broken!.pid);
@@ -195,5 +194,20 @@ describe.skipIf(!support.supported)("withDedicatedDbConnection connection reuse"
     const reused = new Set<number>();
     for (let i = 0; i < 10; i++) reused.add((await withDedicatedDbConnection(db, session)).pid);
     expect([...reused].every(pid => pid === outer.pid || pid === inner.pid)).toBe(true);
+  });
+
+  it("never retains idle dedicated connections past dedicatedConnectionMax even when below DEDICATED_CONNECTION_IDLE_MAX", async () => {
+    const db = createDb(temporary.connectionString, {
+      maxConnections: 2,
+      dedicatedConnectionMax: 1,
+    });
+    owners.push(db);
+    const [outer, inner] = await withDedicatedDbConnection(db, async dedicated => {
+      const mine = await session(dedicated);
+      const nested = await withDedicatedDbConnection(dedicated, session);
+      return [mine, nested];
+    });
+    expect(inner.pid).not.toBe(outer.pid);
+    expect(await eventually(openDedicatedSessions, rows => rows.length <= 1)).toHaveLength(1);
   });
 });

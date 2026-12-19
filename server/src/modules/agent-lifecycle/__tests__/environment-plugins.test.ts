@@ -165,13 +165,19 @@ const support = await getEmbeddedPostgresTestSupport();
   });
 
   it.each(["idle", "running"])("automatically pauses an %s agent, prepares its new environment, and verifies before readiness", async status => {
-    const id = await agent(otherEnvironmentId, { status, lifecycleRequiredPluginIds: [] });
-    const saved = await agentConfiguration(db).update(id, { defaultEnvironmentId: boundEnvironmentId });
+    const id = await agent(otherEnvironmentId, { status, lifecycleRequiredPluginIds: [],
+      lifecycleOperation: { id: randomUUID(), hostComplete: true, completedPluginIds: [], attempts: 0, responsibleUserId: "earlier-configurer" } });
+    const saved = await agentConfiguration(db).update(id, { defaultEnvironmentId: boundEnvironmentId }, {
+      recordRevision: { createdByUserId: "current-configurer", source: "patch" },
+    });
     expect(saved).toMatchObject({ defaultEnvironmentId: boundEnvironmentId, lifecycleState: "pausing", status: "paused" });
     expect(await current(id)).toMatchObject({ lifecycleHolds: [], lifecycleOperation: { resumeState: "verifying" } });
 
     const phases: string[] = [];
-    const runHost = vi.fn(async (row: LifecycleAgent) => { phases.push(row.lifecycleState); return "complete" as const; });
+    const runHost = vi.fn(async (row: LifecycleAgent) => {
+      expect(row.lifecycleOperation?.responsibleUserId).toBe("current-configurer");
+      phases.push(row.lifecycleState); return "complete" as const;
+    });
     await worker(runHost).process(id);
     expect(phases).toEqual(["pausing", "resuming", "verifying"]);
     expect(call.mock.calls.map(args => args[2].phase)).toEqual(["resuming", "verifying"]);
@@ -186,14 +192,22 @@ const support = await getEmbeddedPostgresTestSupport();
       principalId, membershipRole: "member", status: "active" });
     await db.insert(principalPermissionGrants).values({ companyId, principalType: type === "board" ? "user" : "agent",
       principalId, permissionKey: "agents:configure" });
+    const responsibleUserId = type === "board" ? principalId : randomUUID();
+    if (type === "agent") {
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: responsibleUserId,
+        membershipRole: "member", status: "active" });
+      await db.insert(principalPermissionGrants).values({ companyId, principalType: "user", principalId: responsibleUserId, permissionKey: "agents:configure" });
+    }
     const actor: Express.Request["actor"] = type === "board"
       ? { type, source: "session", userId: principalId, companyIds: [companyId],
         memberships: [{ companyId, membershipRole: "member", status: "active" }] }
-      : { type, source: "agent_key", agentId: principalId, companyId };
+      : { type, source: "agent_key", agentId: principalId, companyId, onBehalfOfUserId: responsibleUserId,
+        onBehalfOfMemberships: [{ companyId, membershipRole: "member", status: "active" }] };
     await request(app(actor)).post(`/api/agents/${id}/pause`).send({}).expect(403);
     const response = await request(app(actor)).patch(`/api/agents/${id}`).send({ defaultEnvironmentId: boundEnvironmentId });
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     expect(await current(id)).toMatchObject({ defaultEnvironmentId: boundEnvironmentId, lifecycleState: "pausing", status: "paused" });
+    expect((await current(id)).lifecycleOperation?.responsibleUserId).toBe(responsibleUserId);
   });
 
   it.each(["board", "agent"] as const)("rejects a %s without configuration permission before saving the environment or pausing", async type => {

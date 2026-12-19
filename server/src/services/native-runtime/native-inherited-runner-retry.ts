@@ -1,10 +1,11 @@
-import { and, desc, eq, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { and, desc, eq, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
-import { hasNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { hasNativeRunnerCheckpoint, nativeRunnerNeverAuthenticated } from "./native-runner-checkpoint.js";
+import { PROCESS_IDENTITY_RECORDED } from "../native-process-start-events.js";
 import { nativeSessionProviderEvidence } from "./native-session-resume.js";
 import { hasNativeExecutionStartEvidence } from "./native-restart-recovery.js";
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
@@ -14,7 +15,9 @@ import { logger } from "../../middleware/logger.js";
  * A continuation run starts with its predecessor's saved provider session and,
  * for a warm session, the predecessor's runner process identity. When such a
  * run fails before it ever asks for its own runner (for example while staging
- * its provider pack), the recorded process identity is the predecessor's, not
+ * its provider pack), or asks for one that never connects (for example when
+ * staging the runner on a replacement sandbox fails), the recorded process
+ * identity is the predecessor's, not
  * its own. A due same-run retry used to reattach to "this run's" runner, which
  * never existed, and always failed with `native_remote_recovery_lease_mismatch`.
  *
@@ -79,7 +82,9 @@ export function readInheritedRunnerRetainedSandbox(profile: Record<string, unkno
  *   `providerEventsExist: false`, and no controller owns it;
  * - this run never requested or identified a runner, invoked the adapter,
  *   started a tool, or committed a runner event, has no controller checkpoint
- *   of its own, and has no provider event or provider session of its own;
+ *   of its own, and has no provider event or provider session of its own; or
+ *   it requested a runner, but its own controller checkpoint proves that
+ *   runner never authenticated and no runner evidence exists;
  * - its saved session has no active turn and no pending runtime request; and
  * - its exact process identity is the one a settled predecessor of the same
  *   native session recorded.
@@ -109,6 +114,30 @@ async function settledPredecessorWithRunnerIdentity(tx: Pick<Db, "select">, run:
 /** The run's recorded runner process identity is exactly a settled predecessor's, not its own. */
 export async function carriesInheritedRunnerIdentity(tx: Pick<Db, "select">, run: RunnerIdentityRun): Promise<boolean> {
   return (await settledPredecessorWithRunnerIdentity(tx, run)) !== null;
+}
+
+/**
+ * This run asked for its own runner, but that runner never connected: its
+ * controller checkpoint holds only the unsent bootstrap commands, with no
+ * connection, lease, acknowledgement or committed event, and the run has no
+ * runner-sourced event and no recorded runner process identity. For example,
+ * staging the runner on a replacement sandbox failed before the process
+ * started. No runner of this run exists to reattach to.
+ */
+async function launchedRunnerNeverAuthenticated(
+  tx: Pick<Db, "select">,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "nativeSessionId" | "runnerInstanceId">,
+  binding: { companyId: string; issueId: string; runId: string },
+): Promise<boolean> {
+  if (!run.nativeSessionId || !run.runnerInstanceId) return false;
+  const [runnerEvidence] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+    or(isNotNull(heartbeatRunEvents.sourceEventId),
+      inArray(heartbeatRunEvents.eventType, ["adapter.invoke", PROCESS_IDENTITY_RECORDED, "tool.execution.started"])),
+  )).limit(1);
+  if (runnerEvidence) return false;
+  return nativeRunnerNeverAuthenticated(tx, binding,
+    { runId: run.id, normalizedSessionId: run.nativeSessionId, runnerInstanceId: run.runnerInstanceId });
 }
 
 export async function retireInheritedRemoteRunnerIdentity(db: Db, runId: string): Promise<InheritedRunnerRetirement> {
@@ -145,9 +174,11 @@ export async function retireInheritedRemoteRunnerIdentity(db: Db, runId: string)
     const pending = checkpoint.pendingRuntimeRequests;
     if (!location || checkpoint.activeTurnId != null
       || (pending !== undefined && pending !== null && (!Array.isArray(pending) || pending.length > 0))) return "not_applicable";
-    if (await hasNativeExecutionStartEvidence(tx, run)) return "not_applicable";
     if ((await nativeSessionProviderEvidence(tx, [run.id])).has(run.id)) return "not_applicable";
-    if (await hasNativeRunnerCheckpoint(tx, { companyId: run.companyId, issueId: issue.id, runId: run.id })) return "not_applicable";
+    const binding = { companyId: run.companyId, issueId: issue.id, runId: run.id };
+    const ownCheckpoint = await hasNativeRunnerCheckpoint(tx, binding);
+    if ((ownCheckpoint || await hasNativeExecutionStartEvidence(tx, run))
+      && !(ownCheckpoint && await launchedRunnerNeverAuthenticated(tx, run, binding))) return "not_applicable";
 
     const predecessor = await settledPredecessorWithRunnerIdentity(tx, run);
     if (!predecessor) return "not_applicable";

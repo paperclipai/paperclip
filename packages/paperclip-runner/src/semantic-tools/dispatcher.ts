@@ -1,5 +1,6 @@
 import { toolInputVariantError } from "../contracts/tool-input-variants.js";
 import { Ajv2020, type ValidateFunction } from "ajv/dist/2020.js";
+import { FinishTaskInputError, normalizeFinishTaskPayload } from "../protocol-actions/finish-task-payload.js";
 import type {
   CapabilityCommandOutcome,
   CapabilityJsonValue,
@@ -157,7 +158,9 @@ export class CapabilitySemanticDispatcher {
         ok: true,
         operationId: descriptor.operationId,
         callId: call.callId,
-        result: redactSemanticValue(executed.result),
+        result: redactSemanticValue(executed.result, "", {
+          preserveTransferCapabilities: true,
+        }),
         stateRevision: executed.stateRevision,
       } as const);
       this.#record(policyContext, invocation, call.callId, call.input, result);
@@ -187,7 +190,7 @@ export class CapabilitySemanticDispatcher {
         {
           ...scenario,
           // These descriptors belong to the server's authenticated authority.
-          // This mock command port has no project, repository, or case binding;
+          // This mock command port has no project or repository binding;
           // it must neither advertise nor accept them merely for lacking claims.
           denyOperations: [...new Set([
             ...(scenario.denyOperations ?? []),
@@ -211,14 +214,19 @@ export class CapabilitySemanticDispatcher {
             "remove_from_responsibility" as const,
             "update_routine" as const,
             "update_skill_details" as const,
-            "handoff_case" as const,
-            "read_case" as const,
-            "update_case" as const,
-            "create_case" as const,
-            "list_workflows" as const,
-            "read_workflow" as const,
-            "create_workflow" as const,
-            "update_workflow" as const,
+            "list_record_databases" as const,
+            "get_record_database" as const,
+            "create_record_database" as const,
+            "update_record_database" as const,
+            "query_records" as const,
+            "get_record" as const,
+            "upsert_record" as const,
+            "update_record" as const,
+            "attach_record_file" as const,
+            "upsert_requirement" as const,
+            "set_record_requirements" as const,
+            "inspect_work_frontier" as const,
+            "create_coordinated_tasks" as const,
           ])],
         },
         this.options.explicitClaims ?? context.capabilities,
@@ -398,9 +406,19 @@ export class CapabilitySemanticDispatcher {
           title: requiredString(input.title),
         };
         break;
-      case "finish_task":
-        command = { kind: "finish_task", taskId, summary: requiredString(input.summary) };
+      case "finish_task": {
+        let structured: ReturnType<typeof normalizeFinishTaskPayload>;
+        try {
+          structured = normalizeFinishTaskPayload(input);
+        } catch (err) {
+          throw new SemanticDispatchFailure(
+            "input_invalid",
+            err instanceof Error ? err.message : "Invalid finish_task structured payload.",
+          );
+        }
+        command = { kind: "finish_task", taskId, summary: requiredString(input.summary), ...structured };
         break;
+      }
       case "block_task":
         command = { kind: "block_task", taskId, reason: requiredString(input.reason), blockedByTaskIds: optionalStringArray(input.blockedByTaskIds) };
         break;
@@ -606,7 +624,10 @@ function approvalById(
 }
 
 function readSuccess(revision: number, value: unknown): OperationSuccess {
-  return { result: redactSemanticValue(value), stateRevision: revision };
+  return {
+    result: redactSemanticValue(value, "", { preserveTransferCapabilities: true }),
+    stateRevision: revision,
+  };
 }
 
 function requiredString(value: unknown): string {

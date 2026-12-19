@@ -770,7 +770,11 @@ export function createHeartbeatScheduling(
     }
 
     try {
-      if (monitor?.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME) {
+      // A quota monitor is armed after the source run's bounded retries are
+      // spent, so its retry is usually exhausted too; it then wakes the target
+      // like any other monitor instead of being consumed with nothing queued.
+      let wakeTarget = monitor?.serviceName !== PROVIDER_QUOTA_MONITOR_SERVICE_NAME;
+      if (!wakeTarget) {
         // Normalized monitor projections redact externalRef. Read the claimed
         // persisted policy only on this server-owned quota recovery path.
         const sourceRunId = readNonEmptyString(
@@ -825,8 +829,10 @@ export function createHeartbeatScheduling(
           );
           if (scheduled.outcome === "not_scheduled")
             throw conflict(scheduled.reason);
+          if (scheduled.outcome === "retry_exhausted") wakeTarget = true;
         }
-      } else {
+      }
+      if (wakeTarget) {
         let executionDeferredCause: string | null = null;
         let executionDeferredRecoveryActionId: string | null = null;
         const wake = await enqueueWakeup(targetAgentId, {
@@ -979,7 +985,9 @@ export function createHeartbeatScheduling(
           or exists (select 1 from ${nativeRunFinalizations} monitor_finalization
             where monitor_finalization.company_id = monitor_run.company_id
               and monitor_finalization.run_id = monitor_run.id
-              and monitor_finalization.phase not in ('committed', 'terminal_failure'))))`;
+              and monitor_finalization.phase not in ('committed', 'terminal_failure')
+              and not (monitor_finalization.result_id is null
+                and coalesce(monitor_finalization.failure_detail->>'replacementDenied', '') <> ''))))`;
   }
 
   async function triggerIssueMonitor(

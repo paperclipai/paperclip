@@ -1802,4 +1802,180 @@ describe("Codex app-server Codex driver", () => {
     await recovery.session?.close({ reason: "test done" });
   });
 
+  it("preserves the original typed cause when session recovery fails", async () => {
+    const first = new FakeCodexTransport();
+    const second = new FakeCodexTransport();
+    const mismatchError = Object.assign(
+      new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+      {
+        data: { schema: "paperclip/environment-task-error-code/v1", errorCode: "runner_revision_mismatch" },
+        pluginTaskError: { operation: "prepare", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    (second as CodexAppServerTransport).prepareConversationResume = async () => {
+      throw mismatchError;
+    };
+    const original = await makeDriver([first]).openSession({
+      runId: "run-recovery-cause",
+      normalizedSessionId: "normalized-recovery-cause",
+      workingDirectory: WORKSPACE,
+    });
+    const snapshot = await original.snapshot();
+    await original.close({ reason: "interrupt before resume" });
+
+    const recovery = await makeDriver([second]).recoverSession!(snapshot);
+    expect(recovery).toEqual({
+      recovered: false,
+      reason: expect.stringContaining("Plugin-provided Runner execution operation unavailable"),
+    });
+    expect(recovery.cause).toBe(mismatchError);
+  });
+
+  it("retries boundedly when thread/read initially omits a persisted active turn and reconciles once it flushes", async () => {
+    const first = new FakeCodexTransport();
+    const second = new FakeCodexTransport();
+    const driver = makeDriver([first, second]);
+    const original = await driver.openSession({
+      runId: "run-reconcile-flush-lag",
+      normalizedSessionId: "session-reconcile-flush-lag",
+      workingDirectory: WORKSPACE,
+    });
+    await original.startTurn({ message: { role: "user", text: "Finish the task." } });
+    const checkpoint = await original.snapshot();
+    expect(checkpoint.activeTurnId).toBe("turn-1");
+    await original.close({ reason: "controller disconnected before turn flush" });
+
+    // Pre-resume read + first reconcile read both miss the un-flushed turn;
+    // the next reconcile poll observes the flushed terminal turn.
+    let turnListCalls = 0;
+    const baseRequest = second.request.bind(second);
+    vi.spyOn(second, "request").mockImplementation(async (method, params) => {
+      if (method === "thread/turns/list") {
+        turnListCalls += 1;
+        if (turnListCalls <= 2) {
+          return { data: [], nextCursor: null };
+        }
+        second.readResponse = {
+          thread: {
+            id: "thread-1",
+            sessionId: "provider-session-1",
+            cwd: WORKSPACE,
+            turns: [{ id: "turn-1", status: "completed", items: [] }],
+          },
+        };
+      }
+      return baseRequest(method, params);
+    });
+
+    const recovery = await driver.recoverSession!(checkpoint);
+    expect(recovery).toMatchObject({ recovered: true });
+    expect(turnListCalls).toBe(3);
+    expect(await recovery.session!.snapshot()).toMatchObject({ activeTurnId: null });
+    await recovery.session!.close({ reason: "test done" });
+  });
+
+  it("settles cleanly if a live turn/completed notification arrives during the missing-turn reconcile retry wait", async () => {
+    const first = new FakeCodexTransport();
+    const second = new FakeCodexTransport();
+    const driver = makeDriver([first, second]);
+    const original = await driver.openSession({
+      runId: "run-reconcile-live-complete",
+      normalizedSessionId: "session-reconcile-live-complete",
+      workingDirectory: WORKSPACE,
+    });
+    await original.startTurn({ message: { role: "user", text: "Finish the task." } });
+    const checkpoint = await original.snapshot();
+    await original.close({ reason: "controller disconnected before live terminal" });
+
+    let turnListCalls = 0;
+    const baseRequest = second.request.bind(second);
+    vi.spyOn(second, "request").mockImplementation(async (method, params) => {
+      if (method === "thread/turns/list") {
+        turnListCalls += 1;
+        if (turnListCalls === 2) {
+          setTimeout(() => {
+            second.push("turn/completed", {
+              threadId: "thread-1",
+              turn: { id: "turn-1", status: "completed", items: [] },
+            });
+          }, 20);
+        }
+        return { data: [], nextCursor: null };
+      }
+      return baseRequest(method, params);
+    });
+
+    const recovery = await driver.recoverSession!(checkpoint);
+    expect(recovery).toMatchObject({ recovered: true });
+    expect(await recovery.session!.snapshot()).toMatchObject({ activeTurnId: null });
+    await recovery.session!.close({ reason: "test done" });
+  });
+
+  it("still fails closed with HarnessReconciliationError when a persisted active turn remains missing after bounded retries", async () => {
+    const first = new FakeCodexTransport();
+    const second = new FakeCodexTransport();
+    const driver = makeDriver([first, second]);
+    const original = await driver.openSession({
+      runId: "run-reconcile-permanently-missing",
+      normalizedSessionId: "session-reconcile-permanently-missing",
+      workingDirectory: WORKSPACE,
+    });
+    await original.startTurn({ message: { role: "user", text: "Finish the task." } });
+    const checkpoint = await original.snapshot();
+    await original.close({ reason: "controller disconnected with lost turn" });
+
+    let turnListCalls = 0;
+    const baseRequest = second.request.bind(second);
+    vi.spyOn(second, "request").mockImplementation(async (method, params) => {
+      if (method === "thread/turns/list") {
+        turnListCalls += 1;
+        return { data: [], nextCursor: null };
+      }
+      return baseRequest(method, params);
+    });
+
+    const recovery = await driver.recoverSession!(checkpoint);
+    expect(recovery).toMatchObject({
+      recovered: false,
+      reason: expect.stringContaining("persisted active turn turn-1 is missing from thread/read"),
+    });
+    // 1 pre-resume read + 1 initial reconcile read + 3 bounded retries = 5 total.
+    expect(turnListCalls).toBe(5);
+  });
+
+  it("cancels the missing-turn reconcile retry wait immediately when recovery is aborted", async () => {
+    const first = new FakeCodexTransport();
+    const second = new FakeCodexTransport();
+    const driver = makeDriver([first, second]);
+    const original = await driver.openSession({
+      runId: "run-reconcile-abort-retry",
+      normalizedSessionId: "session-reconcile-abort-retry",
+      workingDirectory: WORKSPACE,
+    });
+    await original.startTurn({ message: { role: "user", text: "Finish the task." } });
+    const checkpoint = await original.snapshot();
+    await original.close({ reason: "controller disconnected before cancel" });
+
+    const abortController = new AbortController();
+    const abortReason = new Error("recovery cancelled during reconcile retry");
+    let turnListCalls = 0;
+    const baseRequest = second.request.bind(second);
+    vi.spyOn(second, "request").mockImplementation(async (method, params) => {
+      if (method === "thread/turns/list") {
+        turnListCalls += 1;
+        if (turnListCalls === 2) {
+          setTimeout(() => abortController.abort(abortReason), 10);
+        }
+        return { data: [], nextCursor: null };
+      }
+      return baseRequest(method, params);
+    });
+
+    await expect(driver.recoverSession!(checkpoint, { signal: abortController.signal }))
+      .rejects.toThrow("recovery cancelled during reconcile retry");
+    // Wait past the first retry backoff (100ms) and verify no stray read ran after abort.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(turnListCalls).toBe(2);
+  });
+
 });

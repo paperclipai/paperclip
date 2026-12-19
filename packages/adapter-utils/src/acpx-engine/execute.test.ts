@@ -32,6 +32,7 @@ import {
   buildAcpxRunSummary,
   buildSessionFingerprint,
   buildSessionKey,
+  classifyAcpxTurnFailureErrorFamily,
   createAcpxEngineExecutor,
   findAncestorBin,
   geminiVersionSupportsNativeAcpFlag,
@@ -2231,6 +2232,33 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(sameEnvNewWake.result.resultJson?.sessionReset).toBeUndefined();
   });
 
+  it("reports a named reset when a session saved under a long key resumes as a digest key", async () => {
+    const root = await makeTempRoot();
+    const config = { agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state") };
+    const taskId = `summary-slot:company-1:execution_workspace:${"a".repeat(36)}:header`;
+
+    const current = await runExecutor(config, { context: { taskId, wakeReason: "issue_assigned" } });
+    const savedParams = current.result.sessionParams as Record<string, unknown>;
+    expect(savedParams.sessionKey).toMatch(/^paperclip:sha256:[0-9a-f]{32}$/);
+
+    const previousReleaseParams = {
+      ...savedParams,
+      sessionKey: `paperclip:company-1:agent-1:${taskId}:${String(savedParams.configFingerprint)}`,
+    };
+    const upgraded = await runExecutor(config, {
+      context: { taskId, wakeReason: "comment", wakeCommentId: "c-1" },
+      runtime: { sessionParams: previousReleaseParams },
+    });
+    expect((upgraded.result.sessionParams as Record<string, unknown>).sessionKey).toBe(savedParams.sessionKey);
+    expect(upgraded.result.resultJson?.sessionReset).toMatchObject({ code: "acpx_session_identity_changed" });
+
+    const resumed = await runExecutor(config, {
+      context: { taskId, wakeReason: "comment", wakeCommentId: "c-2" },
+      runtime: { sessionParams: upgraded.result.sessionParams },
+    });
+    expect(resumed.result.resultJson?.sessionReset).toBeUndefined();
+  });
+
   it("keeps rotated run scratch paths out of session identity while retaining user temp overrides", async () => {
     const root = await makeTempRoot();
     const config = { agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state") };
@@ -3044,6 +3072,32 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(note).toBeTruthy();
   });
 
+  it.each([
+    [".claude/settings.local.json", "settings.local.json", "outside"], [".claude", "", "outside"],
+    [".claude/settings.local.json", "settings.local.json", "inside"], [".claude", "", "inside"], [".claude", "", "at the top of"],
+  ])("handles Claude settings when %s is a link (target %s, %s the workspace)", async (link, target, place) => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    const folder = place === "outside" ? path.join(root, "outside") : place === "inside" ? path.join(cwd, "shared") : cwd;
+    const contents = JSON.stringify({ theme: "MADE-UP", permissions: { defaultMode: "dontAsk" } });
+    await fs.mkdir(folder, { recursive: true });
+    await fs.writeFile(path.join(folder, "settings.local.json"), contents);
+    await fs.mkdir(path.dirname(path.join(cwd, link)), { recursive: true });
+    await fs.symlink(path.join(folder, target), path.join(cwd, link));
+
+    const { result, logs } = await runExecutor({ agent: "claude", stateDir: path.join(root, "state"), cwd }, { context: { paperclipWorkspace: { cwd } } });
+
+    expect(result.exitCode).toBe(0);
+    if (place === "outside") {
+      expect(await fs.readdir(folder)).toEqual(["settings.local.json"]);
+      expect(await fs.readFile(path.join(folder, "settings.local.json"), "utf8")).toBe(contents);
+    }
+    if (place === "outside" && link === ".claude") return expect(logs.map(({ text }) => text).join("")).toContain(".claude is a link that points outside the workspace");
+    const settings = JSON.parse(await fs.readFile(path.join(cwd, ".claude/settings.local.json"), "utf8"));
+    expect(settings.permissions.defaultMode).toBe("default");
+    expect(settings.theme).toBe(place === "outside" ? undefined : "MADE-UP");
+  });
+
   it("merges Paperclip allowlist into an existing .claude/settings.local.json without losing user entries", async () => {
     const root = await makeTempRoot();
     const stateDir = path.join(root, "state");
@@ -3614,6 +3668,47 @@ describe("ACP activity diagnostics", () => {
       context: {}, onMeta: async () => {}, onLog: async () => {} } as never);
     expect(result).toMatchObject({ errorCode: "provider_tool_definition_invalid", errorFamily: "configuration" });
     expect(JSON.stringify(result.resultJson?.terminalSessionFailure)).not.toContain("128");
+  });
+  it.each([
+    {
+      name: "falls back to transient_upstream for a stall no classifier claimed",
+      category: "connection",
+      adapter: null,
+      expected: { errorCode: "acpx_turn_failed", errorFamily: "transient_upstream" },
+    },
+    {
+      name: "keeps the adapter classification ahead of the stall fallback",
+      category: "connection",
+      adapter: { errorCode: "provider_quota", errorFamily: "provider_quota" as const },
+      expected: { errorCode: "provider_quota", errorFamily: "provider_quota" },
+    },
+    {
+      name: "does not relabel an unclaimed limit failure that mentions a stall",
+      category: "limit",
+      adapter: null,
+      expected: { errorCode: "acpx_turn_failed", errorFamily: undefined },
+    },
+  ])("$name", async ({ category, adapter, expected }) => {
+    const root = await makeTempRoot(), cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const execute = createAcpxEngineExecutor({
+      classifyTerminalSessionFailure: () => adapter,
+      createRuntime: () => ({ ...buildRuntime(), startTurn: () => ({
+        events: (async function* () {})(),
+        cancel: async () => {},
+        result: Promise.resolve({
+          status: "completed",
+          stopReason: "end_turn",
+          _meta: { jetbrains: { air: { version: 1, sessionFailure: { severity: "error", category, details: "Response stalled mid-stream" } } } },
+        }),
+      }) }) as never,
+    });
+    const result = await execute({ runId: `stall-${category}`, agent: { id: "agent-1", companyId: "company-1" }, runtime: {},
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), cwd },
+      context: {}, onMeta: async () => {}, onLog: async () => {} } as never);
+    expect(result.errorCode).toBe(expected.errorCode);
+    expect(result.errorFamily).toBe(expected.errorFamily);
+    expect(result.resultJson?.errorFamily).toBe(expected.errorFamily);
   });
   it.each(["terminal", "relay_error", "no_events"])(
     "snapshots %s activity before usage reads, failure logging, and cleanup", async (outcome) => {
@@ -8553,6 +8648,73 @@ describe("ACPX engine sandbox bridge run-disposition seam (fail-closed)", () => 
     expect(result.resultJson).toMatchObject({ status: "failed" });
   });
 
+  it("tags a mid-stream transport-stall terminal with errorFamily transient_upstream", async () => {
+    const sandbox = await setupRemoteSandbox();
+    const fake = createFakeBridgeHandle();
+    // The turn ends with a failed terminal whose error is the observed
+    // transport stall — the class the bounded transient-retry ladder exists for.
+    const runtime = {
+      ensureSession: async () => ({
+        backendSessionId: "backend-session",
+        agentSessionId: "agent-session",
+        runtimeSessionName: "runtime-session",
+      }),
+      startTurn: () => ({
+        events: (async function* () {
+          yield { type: "done", stopReason: "end_turn" };
+        })(),
+        result: Promise.resolve({
+          status: "failed" as const,
+          error: { message: "Response stalled mid-stream", retryable: true },
+        }),
+        cancel: async () => {},
+      }),
+      setConfigOption: async () => {},
+      close: async () => {},
+    };
+
+    const result = await runRemote(fake.handle, runtime, sandbox);
+
+    expect(result.errorCode).toBe("acpx_turn_failed");
+    // The engine emits the family both at the top level (which the server
+    // merges into resultJson) and inside resultJson, so the heartbeat
+    // classifier reads it and arms the bounded retry ladder.
+    expect(result.errorFamily).toBe("transient_upstream");
+    expect(result.resultJson?.errorFamily).toBe("transient_upstream");
+  });
+
+  it("leaves a capacity/session-cap terminal unclassified so it keeps its own quota path", async () => {
+    const sandbox = await setupRemoteSandbox();
+    const fake = createFakeBridgeHandle();
+    // A hard session cap shares the acpx_turn_failed code but must NOT become
+    // transient_upstream — it belongs on the provider_quota wait path (#10344).
+    const runtime = {
+      ensureSession: async () => ({
+        backendSessionId: "backend-session",
+        agentSessionId: "agent-session",
+        runtimeSessionName: "runtime-session",
+      }),
+      startTurn: () => ({
+        events: (async function* () {
+          yield { type: "done", stopReason: "end_turn" };
+        })(),
+        result: Promise.resolve({
+          status: "failed" as const,
+          error: { message: "You've hit your session limit · resets 11pm" },
+        }),
+        cancel: async () => {},
+      }),
+      setConfigOption: async () => {},
+      close: async () => {},
+    };
+
+    const result = await runRemote(fake.handle, runtime, sandbox);
+
+    expect(result.errorCode).toBe("acpx_turn_failed");
+    expect(result.errorFamily ?? null).toBeNull();
+    expect(result.resultJson?.errorFamily ?? null).toBeNull();
+  });
+
   it("releases the runtime locally and places no remote close call once the duplex channel is lost", async () => {
     const sandbox = await setupRemoteSandbox();
     const fake = createFakeBridgeHandle();
@@ -9396,4 +9558,452 @@ describe("ACPX startup handshake guard and late-completion fence", () => {
       vi.useRealTimers();
     }
   }, 10000);
+});
+
+describe("classifyAcpxTurnFailureErrorFamily", () => {
+  it("tags the observed mid-stream transport stall as transient_upstream", () => {
+    expect(
+      classifyAcpxTurnFailureErrorFamily({ message: "Response stalled mid-stream" }),
+    ).toBe("transient_upstream");
+  });
+
+  it("tags idle-timeout / connection-reset transport stalls as transient_upstream", () => {
+    for (const message of [
+      "Stream idle timeout - partial response received",
+      "The response stream stalled before completion",
+      "connection reset by peer",
+      "socket hang up",
+      "HTTP/2 bridge session stalled: no PING ack within the stall bound.",
+    ]) {
+      expect(classifyAcpxTurnFailureErrorFamily({ message })).toBe("transient_upstream");
+    }
+  });
+
+  it("tags a connection closed mid-response as transient_upstream (bare and API-error-prefixed forms)", () => {
+    for (const message of [
+      "Connection closed mid-response. The response above may be incomplete.",
+      "API Error: Connection closed mid-response. The response above may be incomplete.",
+      "Internal error: API Error: Connection closed mid-response. The response above may be incomplete.",
+      "ACP agent disconnected during request (connection_close, exit=null, signal=null)",
+    ]) {
+      expect(classifyAcpxTurnFailureErrorFamily({ message })).toBe("transient_upstream");
+    }
+  });
+
+  it("leaves pre-stream connect failures and auth/context failures unset", () => {
+    // ConnectionRefused / ENOTFOUND fail before any stream exists; they are a
+    // different subclass (#6731) and stay out of the mid-stream signature.
+    for (const message of [
+      "Internal error: API Error: Unable to connect to API (ConnectionRefused)",
+      "Internal error: API Error: Unable to connect to API (ENOTFOUND)",
+      "Prompt is too long",
+      "API Error: 401 authentication_error: invalid x-api-key",
+    ]) {
+      expect(classifyAcpxTurnFailureErrorFamily({ message })).toBeNull();
+    }
+  });
+
+  it("also matches a transport-stall signal carried on the runtime error code, not the message", () => {
+    expect(
+      classifyAcpxTurnFailureErrorFamily({
+        message: "turn failed",
+        detailCode: "TRANSPORT_STALL",
+      }),
+    ).toBe("transient_upstream");
+  });
+
+  it("does NOT tag a capacity / session-cap failure — it stays on its own (provider_quota) path", () => {
+    for (const message of [
+      "You've hit your session limit · resets 11pm",
+      "You've hit your usage limit for this model.",
+      "The model is at capacity for this model",
+      "weekly limit reached",
+    ]) {
+      expect(classifyAcpxTurnFailureErrorFamily({ message })).toBeNull();
+    }
+  });
+
+  it("keeps the capacity guard winning even when a cap message also mentions a stall word", () => {
+    // The two subclasses must never be lumped: a cap message is vetoed first,
+    // regardless of any stall-ish wording it happens to carry.
+    expect(
+      classifyAcpxTurnFailureErrorFamily({
+        message: "You've hit your session limit; the stream stalled. resets 11pm",
+      }),
+    ).toBeNull();
+  });
+
+  it("reads typed AIR terminalSessionFailure title/details when the turn error message is generic", () => {
+    expect(
+      classifyAcpxTurnFailureErrorFamily(
+        { message: "ACP agent reported a terminal connection failure.", code: "RUNTIME" },
+        { category: "connection", details: "Response stalled mid-stream" },
+      ),
+    ).toBe("transient_upstream");
+    expect(
+      classifyAcpxTurnFailureErrorFamily(
+        { message: "ACP agent reported a terminal connection failure.", code: "RUNTIME" },
+        { category: "connection", title: "Session limit reached", details: "Response stalled mid-stream" },
+      ),
+    ).toBeNull();
+  });
+
+  it("returns null for an unrelated failure and for an empty error", () => {
+    expect(
+      classifyAcpxTurnFailureErrorFamily({ message: "tool call raised a TypeError" }),
+    ).toBeNull();
+    expect(classifyAcpxTurnFailureErrorFamily({ message: "" })).toBeNull();
+  });
+
+  it("classifies Connection dropped without an explicit errno as transient_upstream", () => {
+    expect(
+      classifyAcpxTurnFailureErrorFamily({ message: "API Error: Connection dropped" }),
+    ).toBe("transient_upstream");
+  });
+});
+
+describe("ACPX issue #26122 regressions", () => {
+  it("prepares a fresh persistent session when sessionParams are cleared so acpx does not silently reuse a stale record", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const callOrder: string[] = [];
+    const staleHandle = {
+      sessionKey: "stale-key",
+      backend: "acpx",
+      runtimeSessionName: "stale-name",
+      backendSessionId: "old-session-id",
+    };
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({
+        ...buildRuntime(),
+        findSession: async () => {
+          callOrder.push("findSession");
+          return staleHandle;
+        },
+        prepareFreshSession: async ({ handle }: { handle: unknown }) => {
+          expect(handle).toBe(staleHandle);
+          callOrder.push("prepareFreshSession");
+        },
+        ensureSession: async (input: { sessionKey: string }) => {
+          callOrder.push("ensureSession");
+          return {
+            sessionKey: input.sessionKey,
+            backend: "acpx",
+            runtimeSessionName: input.sessionKey,
+            backendSessionId: "fresh-session-id",
+          };
+        },
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "fresh-after-reset",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: { sessionParams: null },
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+
+    expect(result.exitCode).toBe(0);
+    expect(callOrder).toEqual(["findSession", "prepareFreshSession", "ensureSession"]);
+  });
+
+  it("prepares a fresh persistent session before retrying when resume fails", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const callOrder: string[] = [];
+    const staleHandle = {
+      sessionKey: "stale-key",
+      backend: "acpx",
+      runtimeSessionName: "stale-name",
+      backendSessionId: "broken-session-id",
+    };
+    let failNextResume = false;
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({
+        ...buildRuntime(),
+        findSession: async () => {
+          callOrder.push("findSession");
+          return staleHandle;
+        },
+        prepareFreshSession: async () => {
+          callOrder.push("prepareFreshSession");
+        },
+        ensureSession: async (input: { sessionKey: string; resumeSessionId?: string }) => {
+          callOrder.push(`ensureSession:${input.resumeSessionId ?? "fresh"}`);
+          if (failNextResume) {
+            failNextResume = false;
+            throw new Error("Session not found: broken-session-id");
+          }
+          return {
+            sessionKey: input.sessionKey,
+            backend: "acpx",
+            runtimeSessionName: input.sessionKey,
+            backendSessionId: "fresh-after-retry",
+          };
+        },
+      }) as never,
+    });
+
+    const first = await execute({
+      runId: "seed-for-resume-retry",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+    callOrder.length = 0;
+    failNextResume = true;
+
+    const second = await execute({
+      runId: "resume-retry",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: { sessionParams: first.sessionParams },
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+
+    expect(second.exitCode).toBe(0);
+    expect(second.clearSession).toBe(true);
+    expect(callOrder).toEqual([
+      `ensureSession:${first.sessionId}`,
+      "findSession",
+      "prepareFreshSession",
+      "ensureSession:fresh",
+    ]);
+  });
+
+  it("acknowledges a graceful Stop when the local provider process exits shortly after runtime.close()", async () => {
+    const { spawn } = await import("node:child_process");
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const abort = new AbortController();
+    let child: ReturnType<typeof spawn> | null = null;
+    const killChild = () => {
+      try { child?.kill("SIGKILL"); } catch { /* already exited */ }
+    };
+
+    const execute = createAcpxEngineExecutor({
+      createRuntime: (options: { onAgentSpawn?: (meta: { pid: number; startedAt: string }) => Promise<void> }) => ({
+        ...buildRuntime(),
+        ensureSession: async (input: { sessionKey: string }) => {
+          const spawned = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { stdio: "ignore" });
+          child = spawned;
+          await new Promise<void>((resolve, reject) => {
+            spawned.once("spawn", resolve);
+            spawned.once("error", reject);
+          });
+          await options.onAgentSpawn?.({ pid: spawned.pid!, startedAt: new Date().toISOString() });
+          return {
+            sessionKey: input.sessionKey,
+            backend: "acpx",
+            runtimeSessionName: input.sessionKey,
+            backendSessionId: "graceful-stop-session",
+          };
+        },
+        startTurn: () => ({
+          events: (async function* () {
+            abort.abort(new Error("Operator Stop"));
+          })(),
+          cancel: async () => {},
+          result: Promise.resolve({ status: "cancelled", stopReason: "cancelled" }),
+        }),
+        close: async () => {
+          // Simulate a child process that finishes exiting ~80ms after runtime.close() resolves.
+          setTimeout(killChild, 80);
+        },
+      }) as never,
+    });
+
+    try {
+      const result = await execute({
+        runId: "graceful-delayed-exit",
+        agent: { id: "agent-1", companyId: "company-1" },
+        runtime: {},
+        config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), cwd, graceSec: 5 },
+        context: {},
+        signal: abort.signal,
+        onMeta: async () => {},
+        onLog: async () => {},
+      } as never);
+
+      expect(result.resultJson?.executionCancellation).toMatchObject({
+        state: "acknowledged",
+        forced: false,
+      });
+    } finally {
+      killChild();
+    }
+  });
+
+  it("surfaces compaction and API error lines from output when typed AIR sessionFailure only has a generic fallback title", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({
+        ...buildRuntime(),
+        startTurn: () => ({
+          events: (async function* () {
+            yield { type: "text_delta", text: "Compacting...", tag: "agent_message_chunk" };
+            yield { type: "text_delta", text: "\n\nCompacting failed: aborted", tag: "agent_message_chunk" };
+            yield {
+              type: "text_delta",
+              text: "\nAPI Error: Connection dropped (ECONNRESET). A VPN, firewall, or security software can cause this.",
+              tag: "agent_message_chunk",
+            };
+          })(),
+          cancel: async () => {},
+          result: Promise.resolve({
+            status: "completed",
+            stopReason: "end_turn",
+            _meta: {
+              jetbrains: {
+                air: {
+                  version: 1,
+                  sessionFailure: {
+                    severity: "error",
+                    category: "service",
+                    title: "The model provider reported an error.",
+                  },
+                },
+              },
+            },
+          }),
+        }),
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "generic-service-failure",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), cwd },
+      context: {},
+      onMeta: async () => {},
+      onLog: async () => {},
+    } as never);
+
+    expect(result.errorCode).toBe("acpx_turn_failed");
+    expect(result.errorFamily).toBe("transient_upstream");
+    expect(result.errorMessage).toContain("API Error: Connection dropped (ECONNRESET)");
+    expect(result.errorMessage).toContain("Compacting failed: aborted");
+    expect(result.resultJson?.terminalSessionFailure).toMatchObject({
+      category: "service",
+      details: expect.stringContaining("API Error: Connection dropped (ECONNRESET)"),
+    });
+  });
+
+  it("bounds stalled findSession and prepareFreshSession calls under the handshake timeout and ignores late completions", async () => {
+    const root = await makeTempRoot();
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const staleHandle = {
+      sessionKey: "stale-key",
+      backend: "acpx",
+      runtimeSessionName: "stale-name",
+      backendSessionId: "stale-session-id",
+    };
+
+    try {
+      vi.useFakeTimers();
+
+      // Case 1: findSession stalls past ACPX_HANDSHAKE_TIMEOUT_MS
+      {
+        let resolveFind!: (handle: typeof staleHandle | undefined) => void;
+        let findStarted!: () => void;
+        const findStartedPromise = new Promise<void>((resolve) => { findStarted = resolve; });
+        const prepareSpy = vi.fn(async () => {});
+        const ensureSpy = vi.fn(async () => staleHandle);
+        const execute = createAcpxEngineExecutor({
+          createRuntime: () => ({
+            ...buildRuntime(),
+            findSession: () => {
+              findStarted();
+              return new Promise<typeof staleHandle | undefined>((resolve) => {
+                resolveFind = resolve;
+              });
+            },
+            prepareFreshSession: prepareSpy,
+            ensureSession: ensureSpy,
+          }) as never,
+        });
+
+        const resultPromise = execute({
+          runId: "stalled-find-session",
+          agent: { id: "agent-1", companyId: "company-1" },
+          runtime: { sessionParams: null },
+          config: { agent: "custom", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+          context: {},
+          onMeta: async () => {},
+          onLog: async () => {},
+        } as never);
+
+        await findStartedPromise;
+        await vi.advanceTimersByTimeAsync(ACPX_HANDSHAKE_TIMEOUT_MS + 1);
+        const result = await resultPromise;
+        expect(result.errorCode).toBe("acpx_handshake_timeout");
+
+        // Late resolution must not invoke prepareFreshSession or ensureSession.
+        resolveFind(staleHandle);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(prepareSpy).not.toHaveBeenCalled();
+        expect(ensureSpy).not.toHaveBeenCalled();
+      }
+
+      // Case 2: prepareFreshSession stalls past ACPX_HANDSHAKE_TIMEOUT_MS
+      {
+        let resolvePrepare!: () => void;
+        let prepareStarted!: () => void;
+        const prepareStartedPromise = new Promise<void>((resolve) => { prepareStarted = resolve; });
+        const ensureSpy = vi.fn(async () => staleHandle);
+        const execute = createAcpxEngineExecutor({
+          createRuntime: () => ({
+            ...buildRuntime(),
+            findSession: async () => staleHandle,
+            prepareFreshSession: () => {
+              prepareStarted();
+              return new Promise<void>((resolve) => {
+                resolvePrepare = resolve;
+              });
+            },
+            ensureSession: ensureSpy,
+          }) as never,
+        });
+
+        const resultPromise = execute({
+          runId: "stalled-prepare-fresh-session",
+          agent: { id: "agent-1", companyId: "company-1" },
+          runtime: { sessionParams: null },
+          config: { agent: "custom", agentCommand: "node ./fake-acp.js", mode: "persistent", stateDir: path.join(root, "state"), cwd },
+          context: {},
+          onMeta: async () => {},
+          onLog: async () => {},
+        } as never);
+
+        await prepareStartedPromise;
+        await vi.advanceTimersByTimeAsync(ACPX_HANDSHAKE_TIMEOUT_MS + 1);
+        const result = await resultPromise;
+        expect(result.errorCode).toBe("acpx_handshake_timeout");
+
+        // Late resolution must not invoke ensureSession.
+        resolvePrepare();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(ensureSpy).not.toHaveBeenCalled();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
