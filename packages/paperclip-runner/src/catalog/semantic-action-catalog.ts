@@ -1,4 +1,5 @@
 import { getTaskHistoryAction } from "../protocol-actions/get-task-history.js";
+import { createTaskAction } from "../protocol-actions/create-task.js";
 import { taskDocumentKeySchema } from "../protocol-actions/task-document-key-schema.js";
 import { getWorkspaceAction } from "../protocol-actions/get-workspace.js";
 import { listWorkspacesAction } from "../protocol-actions/list-workspaces.js";
@@ -632,18 +633,7 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
         status: { enum: ["backlog", "todo"], description: "Initial status. Use backlog to save work without execution. Defaults to todo (blocked when dependencies are unresolved)." },
         priority: { enum: ["critical", "high", "medium", "low"] },
         blockedByTaskIds: stringArray("Initial blocker task identifiers."),
-        kvLabels: {
-          type: "array",
-          description: "Optional key-value metadata attached to the created task (max 64 entries). Keys must match ^[a-z0-9][a-z0-9_.-]{0,63}$ and cannot start with 'paperclip.'.",
-          maxItems: 64,
-          items: object(
-            {
-              key: { type: "string", pattern: "^[a-z0-9][a-z0-9_.-]{0,63}$", minLength: 1, maxLength: 64 },
-              value: { type: "string", minLength: 1, maxLength: 256 },
-            },
-            ["key", "value"],
-          ),
-        },
+        kvLabels: createTaskAction.live.descriptor.inputSchema.properties.kvLabels,
         resultSchemaRef: {
           type: ["string", "null"],
           pattern: "^[a-z0-9][a-z0-9_-]{0,63}@[1-9][0-9]*$",

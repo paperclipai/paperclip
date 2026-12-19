@@ -41,7 +41,8 @@ export const createTaskAction = {
         "description": "Implement the agreed API change in this project. Run the relevant tests and report the result.",
         "assigneeActorId": "example-agent",
         "projectId": "example-project",
-        "initialPlan": "1. Implement the agreed change.\n2. Run the relevant tests.\n3. Report the verified result."
+        "initialPlan": "1. Implement the agreed change.\n2. Run the relevant tests.\n3. Report the verified result.",
+        "kvLabels": [{ "key": "stage", "value": "implement" }]
       }
     },
     "scenarioCall": {
@@ -170,7 +171,7 @@ export const createTaskAction = {
           },
           "kvLabels": {
             "type": "array",
-            "description": "Optional key-value metadata attached to the created task (max 64 entries). Keys must match ^[a-z0-9][a-z0-9_.-]{0,63}$ and cannot start with 'paperclip.'.",
+            "description": "Optional array of up to 64 label entries, for example [{\"key\":\"stage\",\"value\":\"implement\"}]. Each entry has a string key and value. Keys must match ^[a-z0-9][a-z0-9_.-]{0,63}$ and cannot start with 'paperclip.'.",
             "maxItems": 64,
             "items": {
               "type": "object",
