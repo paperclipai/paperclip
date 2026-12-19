@@ -501,6 +501,12 @@ function recommendedManagedConnectorMethod(
   );
 }
 
+function enrollmentExpired(expiresAt: string | undefined): boolean {
+  if (!expiresAt) return false;
+  const time = Date.parse(expiresAt);
+  return Number.isFinite(time) && time <= Date.now();
+}
+
 function automaticOAuthMethod(entry: AppDefinition | null | undefined): ConnectionMethodDef | null {
   if (!entry) return null;
   const methods = availableToolConnectionMethods(entry);
@@ -1356,10 +1362,33 @@ function StandardConnectionSetupFlow({
   });
   const connectorEnrollmentView = useQueryView(connectorEnrollmentQuery);
   const [connectorEnrollmentError, setConnectorEnrollmentError] = useState<string | null>(null);
+  const [enrollmentPopupOpened, setEnrollmentPopupOpened] = useState(false);
+  const [, setEnrollmentExpiryCheck] = useState(0);
+  const pendingEnrollmentExpiresAt = connectorEnrollmentQuery.data?.status === "pending"
+    ? connectorEnrollmentQuery.data.expiresAt
+    : undefined;
+  useEffect(() => {
+    if (!pendingEnrollmentExpiresAt) return;
+    const remaining = Date.parse(pendingEnrollmentExpiresAt) - Date.now();
+    if (!Number.isFinite(remaining) || remaining <= 0) return;
+    const timer = window.setTimeout(() => setEnrollmentExpiryCheck((check) => check + 1), remaining);
+    return () => window.clearTimeout(timer);
+  }, [pendingEnrollmentExpiresAt]);
+  const pendingEnrollmentVerificationUrl = connectorEnrollmentQuery.data?.status === "pending"
+    && connectorEnrollmentQuery.data.verificationUrl
+    && !enrollmentExpired(connectorEnrollmentQuery.data.expiresAt)
+    ? connectorEnrollmentQuery.data.verificationUrl
+    : null;
+  const enrollmentBrowserCandidate = enrollmentAuthorizationUrl ?? pendingEnrollmentVerificationUrl;
+  const enrollmentBrowserTarget = enrollmentBrowserCandidate
+    ? resolveAuthorizationTarget(enrollmentBrowserCandidate)
+    : null;
+  const enrollmentBrowserUrl = enrollmentBrowserTarget?.ok ? enrollmentBrowserTarget.url : null;
   const closeEnrollmentPopup = useCallback(() => {
     oauthPopupRef.current?.close();
     oauthPopupRef.current = null;
     setEnrollmentAuthorizationUrl(null);
+    setEnrollmentPopupOpened(false);
   }, []);
   const preserveEnrollmentAccess = useCallback(() => {
     if (!selectedCompanyId || !requestedAppKey) return;
@@ -1381,8 +1410,10 @@ function StandardConnectionSetupFlow({
     if (popup && !popup.closed) {
       popup.location.assign(target.url);
       popup.focus();
+      setEnrollmentPopupOpened(true);
     } else {
-      setConnectorEnrollmentError("Open authorization in a new tab to continue.");
+      oauthPopupRef.current = null;
+      setEnrollmentPopupOpened(false);
     }
   }, [host, closeEnrollmentPopup]);
   useEffect(() => {
@@ -3233,13 +3264,32 @@ function StandardConnectionSetupFlow({
               </InlineBanner>
             ) : null}
 
-            {enrollmentAuthorizationUrl ? (
-              <p className="mt-4 text-sm text-muted-foreground">
-                Finish authorization in the opened window.{' '}
-                <a className="underline" href={enrollmentAuthorizationUrl} target="_blank" rel="noopener noreferrer">
-                  Open authorization in a new tab
-                </a>
-              </p>
+            {enrollmentBrowserUrl ? (
+              <div className="mt-4 space-y-2">
+                <p className="text-sm text-muted-foreground">
+                  {enrollmentPopupOpened
+                    ? "Finish authorization in the opened window."
+                    : "Open the sign-in page to continue."}
+                </p>
+                <Button type="button" variant="outline" size="sm" asChild>
+                  <a
+                    href={enrollmentBrowserUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(event) => {
+                      if (!enrollmentAuthorizationUrl && enrollmentExpired(pendingEnrollmentExpiresAt)) {
+                        event.preventDefault();
+                        setEnrollmentExpiryCheck((check) => check + 1);
+                        return;
+                      }
+                      setConnectorEnrollmentError(null);
+                      setEnrollmentAuthorizationUrl(enrollmentBrowserUrl);
+                    }}
+                  >
+                    Open sign-in in a new tab
+                  </a>
+                </Button>
+              </div>
             ) : null}
             {connectionDefaults}
             <div className="mt-6 flex items-center justify-between gap-3">
