@@ -883,6 +883,10 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     await flushAnimationFrameWithPerCallbackMicrotasks();
     await act(async () => { await vi.advanceTimersByTimeAsync(250); });
     await flushAnimationFrameWithPerCallbackMicrotasks();
+    // Background conversation preload stays deferred during the initial chat load window.
+    expect(mocks.chatBootstrap).not.toHaveBeenCalled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_600); });
+    await flushAnimationFrameWithPerCallbackMicrotasks();
     expect(mocks.chatBootstrap).toHaveBeenCalledTimes(1);
     expect(mocks.chatBootstrap).toHaveBeenCalledWith(COMPANY_ID, expect.arrayContaining([firstChat.id, secondChat.id, thirdChat.id]));
 
@@ -978,6 +982,9 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     await act(async () => { renderSidebar(0); });
     await flushAnimationFrameWithPerCallbackMicrotasks();
     await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+    expect(mocks.chatBootstrap).not.toHaveBeenCalled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_600); });
     await flushAnimationFrameWithPerCallbackMicrotasks();
 
     const expectedIds = [

@@ -87,11 +87,14 @@ describe("LiveUpdatesProvider issue invalidation", () => {
       ["issue.updated", "chat-1", { chatTaskPanelsUnchanged: true }, false],
       ["issue.updated", "linked-task", {}, true],
       ["issue.status_decision_recorded", "linked-task", {}, true],
+      ["issue.updated", "unrelated-task", {}, false],
       ["issue.status_decision_recorded", "chat-1", {}, true],
       ["issue.updated", "chat-1", {}, true],
       ["issue.conversation_session_started", "chat-1", {}, true],
     ] as const) {
-      keys.forEach(key => client.setQueryData(key, []));
+      client.setQueryData(keys[0]!, { pages: [{ items: [{ id: "linked-task" }], nextCursor: null }], pageParams: [null] });
+      client.setQueryData(keys[1]!, []);
+      client.setQueryData(keys[2]!, []);
       event(action, entityId, hint);
       expect(keys.map(key => client.getQueryState(key)?.isInvalidated)).toEqual(keys.map(() => refreshed));
     }
