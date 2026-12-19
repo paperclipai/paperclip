@@ -16,9 +16,6 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
 export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Promise<string | null> {
   if (!agentIds.length) return null;
   const now = new Date();
-  // Stop checks only need the columns their proof helpers read. Historical
-  // runs without any stop evidence are filtered out so the query and the
-  // projection stay bounded by active/provable evidence, not run history.
   const leaseStillBlocksRun = or(
     and(isNull(environmentLeases.releasedAt),
       sql`not (coalesce(${environmentLeases.status}, '') = 'retained' and coalesce(${environmentLeases.cleanupStatus}, '') = 'success')`),
