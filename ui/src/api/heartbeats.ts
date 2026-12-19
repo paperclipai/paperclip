@@ -126,113 +126,6 @@ export interface ProviderTraceInspection {
   entries: Array<Record<string, unknown>>;
 }
 
-interface HeartbeatRunLogResponse {
-  runId: string;
-  store: string;
-  logRef: string;
-  content: string;
-  nextOffset?: number;
-}
-
-interface InFlightLogEntry {
-  promise: Promise<HeartbeatRunLogResponse>;
-  controller: AbortController;
-  subscribers: number;
-}
-
-const inFlightLogRequests = new Map<string, InFlightLogEntry>();
-
-function toLogAbortError(signal?: AbortSignal): unknown {
-  if (signal?.reason !== undefined) return signal.reason;
-  return new DOMException("Aborted", "AbortError");
-}
-
-function coalesceHeartbeatRunLog(
-  runId: string,
-  offset = 0,
-  limitBytes = 256000,
-  options?: RequestOptions & { alignStartToRecord?: boolean },
-): Promise<HeartbeatRunLogResponse> {
-  const callerSignal = options?.signal;
-  if (callerSignal?.aborted) {
-    return Promise.reject(toLogAbortError(callerSignal));
-  }
-
-  const alignStartToRecord = Boolean(options?.alignStartToRecord && offset > 0);
-  const path = `/heartbeat-runs/${runId}/log?offset=${encodeURIComponent(String(offset))}&limitBytes=${encodeURIComponent(String(limitBytes))}${alignStartToRecord ? "&alignStartToRecord=true" : ""}`;
-  if (options?.fresh || options?.timeoutMs !== undefined) {
-    return api.get<HeartbeatRunLogResponse>(path, options);
-  }
-
-  const key = `${runId}:${offset ?? ""}:${limitBytes ?? ""}${alignStartToRecord ? ":align" : ""}`;
-  let entry = inFlightLogRequests.get(key);
-  if (!entry) {
-    const controller = new AbortController();
-    const forwardedOptions: RequestOptions = {
-      signal: controller.signal,
-      ...(options?.cache ? { cache: options.cache } : {}),
-      ...(options?.headers ? { headers: options.headers } : {}),
-    };
-    const promise = api.get<HeartbeatRunLogResponse>(path, forwardedOptions);
-    const created: InFlightLogEntry = {
-      promise,
-      controller,
-      subscribers: 0,
-    };
-    inFlightLogRequests.set(key, created);
-    void promise
-      .finally(() => {
-        if (inFlightLogRequests.get(key) === created) {
-          inFlightLogRequests.delete(key);
-        }
-      })
-      .catch(() => {});
-    entry = created;
-  }
-
-  const activeEntry = entry;
-  activeEntry.subscribers += 1;
-
-  return new Promise<HeartbeatRunLogResponse>((resolve, reject) => {
-    let settled = false;
-    const cleanup = () => {
-      callerSignal?.removeEventListener("abort", onAbort);
-    };
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      activeEntry.subscribers -= 1;
-      if (activeEntry.subscribers <= 0) {
-        if (inFlightLogRequests.get(key) === activeEntry) {
-          inFlightLogRequests.delete(key);
-        }
-        activeEntry.controller.abort();
-      }
-      reject(toLogAbortError(callerSignal));
-    };
-    if (callerSignal) {
-      callerSignal.addEventListener("abort", onAbort, { once: true });
-    }
-    activeEntry.promise.then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        activeEntry.subscribers -= 1;
-        resolve(value);
-      },
-      (error) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        activeEntry.subscribers -= 1;
-        reject(error);
-      },
-    );
-  });
-}
-
 export const heartbeatsApi = {
   executionForIssue: (issueId: string) => api.get<{ runId: string; agentId: string; recoveryAction: IssueRecoveryAction | null; execution: HeartbeatRun["execution"] } | null>(`/issues/${issueId}/execution`),
   list: (
@@ -272,7 +165,16 @@ export const heartbeatsApi = {
       options,
     ),
   log: (runId: string, offset = 0, limitBytes = 256000, options?: RequestOptions & { alignStartToRecord?: boolean }) =>
-    coalesceHeartbeatRunLog(runId, offset, limitBytes, options),
+    api.get<{
+      runId: string;
+      store: string;
+      logRef: string;
+      content: string;
+      nextOffset?: number;
+    }>(
+      `/heartbeat-runs/${runId}/log?offset=${encodeURIComponent(String(offset))}&limitBytes=${encodeURIComponent(String(limitBytes))}${options?.alignStartToRecord && offset > 0 ? "&alignStartToRecord=true" : ""}`,
+      options,
+    ),
   workspaceOperations: (runId: string, options?: RequestOptions) =>
     options
       ? api.get<WorkspaceOperation[]>(`/heartbeat-runs/${runId}/workspace-operations`, options)

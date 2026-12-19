@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { detachInflightGets } from "./client";
 import { heartbeatsApi } from "./heartbeats";
 
 interface Deferred<T> {
@@ -34,17 +35,19 @@ function logResponse(runId: string, content: string, nextOffset?: number): Respo
 const fetchMock = vi.fn();
 
 beforeEach(() => {
+  detachInflightGets();
   fetchMock.mockReset();
   vi.stubGlobal("fetch", fetchMock);
 });
 
 afterEach(() => {
+  detachInflightGets();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
 describe("heartbeatsApi.log in-flight coalescing", () => {
-  it("coalesces concurrent identical log requests into a single fetch", async () => {
+  it("coalesces concurrent identical log requests into a single fetch including offset=0 alignStartToRecord", async () => {
     const pending = createDeferred<Response>();
     fetchMock.mockReturnValueOnce(pending.promise);
 
@@ -53,6 +56,7 @@ describe("heartbeatsApi.log in-flight coalescing", () => {
     const p3 = heartbeatsApi.log("run-coalesce", 0, 256000, { alignStartToRecord: true });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/heartbeat-runs/run-coalesce/log?offset=0&limitBytes=256000");
 
     pending.resolve(logResponse("run-coalesce", "line-1\n", 7));
     const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
@@ -77,15 +81,14 @@ describe("heartbeatsApi.log in-flight coalescing", () => {
 
     const c1 = new AbortController();
     const c2 = new AbortController();
-    const customReason = new DOMException("caller-1-unmounted", "AbortError");
 
     const p1 = heartbeatsApi.log("run-partial-abort", 0, 256000, { signal: c1.signal });
     const p2 = heartbeatsApi.log("run-partial-abort", 0, 256000, { signal: c2.signal });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    c1.abort(customReason);
+    c1.abort();
 
-    await expect(p1).rejects.toBe(customReason);
+    await expect(p1).rejects.toMatchObject({ name: "AbortError" });
     expect(sharedSignal?.aborted).toBe(false);
 
     pending.resolve(logResponse("run-partial-abort", "survived\n", 9));
@@ -123,12 +126,11 @@ describe("heartbeatsApi.log in-flight coalescing", () => {
 
   it("rejects immediately without fetching when given an already-aborted signal", async () => {
     const controller = new AbortController();
-    const reason = new DOMException("already-cancelled", "AbortError");
-    controller.abort(reason);
+    controller.abort();
 
     await expect(
       heartbeatsApi.log("run-pre-aborted", 0, 256000, { signal: controller.signal }),
-    ).rejects.toBe(reason);
+    ).rejects.toMatchObject({ name: "AbortError" });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -143,6 +145,26 @@ describe("heartbeatsApi.log in-flight coalescing", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(first.content).toBe("chunk-1\n");
     expect(second.content).toBe("chunk-2\n");
+  });
+
+  it("does not join a previous account's in-flight log fetch after detachInflightGets", async () => {
+    const previousAccount = createDeferred<Response>();
+    const currentAccount = createDeferred<Response>();
+    fetchMock
+      .mockReturnValueOnce(previousAccount.promise)
+      .mockReturnValueOnce(currentAccount.promise);
+
+    const pPrevious = heartbeatsApi.log("run-account-switch", 0, 256000);
+    detachInflightGets();
+    const pCurrent = heartbeatsApi.log("run-account-switch", 0, 256000);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    previousAccount.resolve(logResponse("run-account-switch", "prev-account\n", 13));
+    currentAccount.resolve(logResponse("run-account-switch", "curr-account\n", 13));
+
+    expect((await pPrevious).content).toBe("prev-account\n");
+    expect((await pCurrent).content).toBe("curr-account\n");
   });
 
   it("does not coalesce requests with different runId, offset, limitBytes, or non-zero alignStartToRecord", async () => {

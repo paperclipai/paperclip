@@ -154,4 +154,150 @@ describe("useLiveRunTranscripts abort lifecycle", () => {
     container.remove();
     queryClient.clear();
   });
+
+  it("defers reconnect catch-up until stream.healthy is true and queues a follow-up when a read is in flight", async () => {
+    vi.spyOn(instanceSettingsApi, "getGeneral").mockResolvedValue({
+      censorUsernameInLogs: false,
+    } as Awaited<ReturnType<typeof instanceSettingsApi.getGeneral>>);
+
+    const logCalls: Array<{
+      runId: string;
+      offset: number;
+      signal: AbortSignal | undefined;
+      resolve: (value: Awaited<ReturnType<typeof heartbeatsApi.log>>) => void;
+    }> = [];
+    vi.spyOn(heartbeatsApi, "log").mockImplementation((runId, offset = 0, _limit, options) => {
+      return new Promise((resolve) => {
+        logCalls.push({ runId, offset, signal: options?.signal, resolve });
+      });
+    });
+
+    streamState.healthy = true;
+    streamState.epoch = 1;
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+
+    const runs: RunTranscriptSource[] = [
+      { id: "run-live", status: "running", adapterType: "codex_local" },
+      { id: "run-done", status: "succeeded", adapterType: "codex_local" },
+    ];
+
+    const renderHarness = () =>
+      act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <TranscriptHarness runs={runs} enableRealtimeUpdates />
+          </QueryClientProvider>,
+        );
+      });
+
+    await renderHarness();
+    await vi.waitFor(() => {
+      expect(logCalls).toHaveLength(2);
+    });
+
+    await act(async () => {
+      logCalls[1]!.resolve({ runId: "run-done", store: "local_file", logRef: "done.log", content: "" });
+    });
+
+    streamState.healthy = false;
+    streamState.epoch = 2;
+    await renderHarness();
+
+    expect(logCalls[0]!.signal?.aborted).toBe(false);
+    expect(logCalls).toHaveLength(2);
+
+    streamState.healthy = true;
+    await renderHarness();
+
+    expect(logCalls[0]!.signal?.aborted).toBe(false);
+    expect(logCalls).toHaveLength(2);
+
+    await act(async () => {
+      logCalls[0]!.resolve({
+        runId: "run-live",
+        store: "local_file",
+        logRef: "live.log",
+        content: "",
+        nextOffset: 128,
+      });
+    });
+
+    await vi.waitFor(() => {
+      expect(logCalls).toHaveLength(3);
+    });
+    expect(logCalls[2]!.runId).toBe("run-live");
+    expect(logCalls[2]!.offset).toBe(128);
+    expect(logCalls.filter((call) => call.runId === "run-done")).toHaveLength(1);
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    queryClient.clear();
+  });
+
+  it("retries failed terminal run reads when stream.healthy recovers without refetching succeeded terminal runs", async () => {
+    vi.spyOn(instanceSettingsApi, "getGeneral").mockResolvedValue({
+      censorUsernameInLogs: false,
+    } as Awaited<ReturnType<typeof instanceSettingsApi.getGeneral>>);
+
+    let failedRunAttempts = 0;
+    let okRunAttempts = 0;
+    vi.spyOn(heartbeatsApi, "log").mockImplementation(async (runId) => {
+      if (runId === "run-done-failed") {
+        failedRunAttempts += 1;
+        if (failedRunAttempts === 1) {
+          throw new Error("temporary failure");
+        }
+        return { runId, store: "local_file", logRef: "failed.log", content: "" };
+      }
+      okRunAttempts += 1;
+      return { runId, store: "local_file", logRef: "ok.log", content: "" };
+    });
+
+    streamState.healthy = false;
+    streamState.epoch = 0;
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+
+    const runs: RunTranscriptSource[] = [
+      { id: "run-done-failed", status: "succeeded", adapterType: "codex_local" },
+      { id: "run-done-ok", status: "succeeded", adapterType: "codex_local" },
+    ];
+
+    const renderHarness = () =>
+      act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <TranscriptHarness runs={runs} enableRealtimeUpdates />
+          </QueryClientProvider>,
+        );
+      });
+
+    await renderHarness();
+    await vi.waitFor(() => {
+      expect(failedRunAttempts).toBe(1);
+      expect(okRunAttempts).toBe(1);
+    });
+
+    streamState.healthy = true;
+    streamState.epoch = 1;
+    await renderHarness();
+
+    await vi.waitFor(() => {
+      expect(failedRunAttempts).toBe(2);
+    });
+    expect(okRunAttempts).toBe(1);
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    queryClient.clear();
+  });
 });

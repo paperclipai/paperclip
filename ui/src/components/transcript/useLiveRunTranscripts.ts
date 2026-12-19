@@ -128,6 +128,7 @@ export function useLiveRunTranscripts({
   const [retryGeneration, setRetryGeneration] = useState(0);
   const retry = useCallback(() => {
     missingTerminalLogRunIdsRef.current.clear();
+    failedRunIdsRef.current.clear();
     setRetryGeneration((value) => value + 1);
   }, []);
   const seenChunkKeysRef = useRef(new Set<string>());
@@ -179,6 +180,7 @@ export function useLiveRunTranscripts({
 
   const [truncatedRunIds, setTruncatedRunIds] = useState<ReadonlySet<string>>(new Set());
   const missingTerminalLogRunIdsRef = useRef(new Set<string>());
+  const failedRunIdsRef = useRef(new Set<string>());
   // PAP-462 B3: buffered runs that dropped out of the `runs` list, mapped to the
   // wall-clock deadline (ms) after which their buffer may be pruned. A run still
   // inside its grace window is retained across the empty poll; `pruneTick` fires
@@ -202,7 +204,7 @@ export function useLiveRunTranscripts({
     seenChunkKeysRef.current.clear(); trimmedSeqFloorByRunRef.current.clear();
     pendingLogRowsByRunRef.current.clear(); logOffsetByRunRef.current.clear(); logReadLimitByRunRef.current.clear();
     logIdentityRef.current.clear(); retiredLogIdentitiesRef.current.clear(); sequencesRef.current.clear();
-    gapPendingRef.current.clear(); missingTerminalLogRunIdsRef.current.clear();
+    gapPendingRef.current.clear(); missingTerminalLogRunIdsRef.current.clear(); failedRunIdsRef.current.clear();
     absenceDeadlineByRunRef.current.clear(); prevKnownRunIdsRef.current.clear(); transcriptCacheRef.current.clear();
   }, [companyId]);
 
@@ -327,6 +329,11 @@ export function useLiveRunTranscripts({
     for (const runId of missingTerminalLogRunIdsRef.current.keys()) {
       if (!retainedRunIds.has(runId)) {
         missingTerminalLogRunIdsRef.current.delete(runId);
+      }
+    }
+    for (const runId of failedRunIdsRef.current.keys()) {
+      if (!retainedRunIds.has(runId)) {
+        failedRunIdsRef.current.delete(runId);
       }
     }
     for (const runId of transcriptCacheRef.current.keys()) {
@@ -513,6 +520,8 @@ export function useLiveRunTranscripts({
       } finally {
         inFlightRunIds.delete(run.id);
         if (!cancelled) {
+          if (failed) failedRunIdsRef.current.add(run.id);
+          else failedRunIdsRef.current.delete(run.id);
           if (pendingRefresh.has(run.id)) {
             missingTerminalLogRunIdsRef.current.delete(run.id);
             void readRunLog(run);
@@ -561,17 +570,39 @@ export function useLiveRunTranscripts({
     return () => window.clearInterval(interval);
   }, [visible, enabled, stream.healthy, enableRealtimeUpdates, logPollIntervalMs, normalizedRuns]);
 
-  const previousStreamEpochRef = useRef(stream.epoch);
+  const pendingReconnectCatchupRef = useRef(false);
+  const previousStreamRef = useRef({
+    healthy: stream.healthy,
+    epoch: stream.epoch,
+    hasBeenHealthy: stream.healthy,
+  });
   useEffect(() => {
-    const previousEpoch = previousStreamEpochRef.current;
-    previousStreamEpochRef.current = stream.epoch;
-    if (!visible || !enabled || previousEpoch === stream.epoch) return;
+    const previous = previousStreamRef.current;
+    const becameHealthy = !previous.healthy && stream.healthy;
+    const lostHealth = previous.healthy && !stream.healthy;
+    const epochAdvancedAfterConnect =
+      stream.epoch !== previous.epoch && (previous.hasBeenHealthy || previous.epoch > 0);
+    if (lostHealth || epochAdvancedAfterConnect) {
+      pendingReconnectCatchupRef.current = true;
+    }
+    previousStreamRef.current = {
+      healthy: stream.healthy,
+      epoch: stream.epoch,
+      hasBeenHealthy: previous.hasBeenHealthy || stream.healthy,
+    };
+    if (!visible || !enabled || !stream.healthy) return;
+
+    const shouldCatchUpActive = pendingReconnectCatchupRef.current;
+    pendingReconnectCatchupRef.current = false;
+
     for (const run of normalizedRuns) {
-      if (run.status === "running") {
-        refreshByRunRef.current.get(run.id)?.();
+      if (shouldCatchUpActive && run.status === "running") {
+        refreshByRunRef.current.get(run.id)?.(true);
+      } else if (becameHealthy && failedRunIdsRef.current.has(run.id)) {
+        refreshByRunRef.current.get(run.id)?.(true);
       }
     }
-  }, [visible, enabled, stream.epoch, normalizedRuns]);
+  }, [visible, enabled, stream.healthy, stream.epoch, normalizedRuns]);
 
 
   const transcriptByRun = useMemo(() => {
