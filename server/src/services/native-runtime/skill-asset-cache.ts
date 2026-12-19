@@ -11,8 +11,9 @@ import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 // A server-only receipt accompanies the directory through this preparation.
 // JSON adapter configuration and persisted run snapshots keep their existing shape.
 const prepared = Symbol("preparedSkill");
-export function preparedSkillSource(bundle: NativeRuntimeAssetReference) {
-  return { source: bundle.rootPath, [prepared]: bundle };
+const remote = Symbol("remoteSkill");
+export function preparedSkillSource(bundle: NativeRuntimeAssetReference, destination: "local" | "runner" = "local") {
+  return { source: bundle.rootPath, [prepared]: bundle, [remote]: destination === "runner" };
 }
 
 export function preparedSkillBundle(entry: { source: string; [prepared]?: NativeRuntimeAssetReference }) {
@@ -20,7 +21,10 @@ export function preparedSkillBundle(entry: { source: string; [prepared]?: Native
   return bundle?.rootPath === entry.source ? bundle : undefined;
 }
 
-export async function preparedSkillAvailable(entry: { source: string }) {
+export async function preparedSkillAvailable(entry: { source: string; [remote]?: boolean }) {
+  // A remote receipt is reauthorized and resolved by the launch transport.
+  // It deliberately has no Core-side installation to check in a warm turn.
+  if (entry[remote]) return true;
   const bundle = preparedSkillBundle(entry);
   if (!bundle) return true;
   return withRuntimeAssetUse(bundle.digest, () => installedSkillAvailable(bundle));

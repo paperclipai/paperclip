@@ -10,7 +10,7 @@ type Upload = NonNullable<RuntimeSkillDelivery["uploads"]>[number];
 export type AuthorizedSkillPackage = {
   reference: RuntimeSkillPackage;
   projection: Upload["projections"][number];
-  stage: (consume: (archive: string) => Promise<void>) => Promise<void>;
+  stage: (consume: (archive: string, signal?: AbortSignal) => Promise<void>) => Promise<void>;
 };
 
 // Called inside the existing run/actor/version read scope. Do not delegate
@@ -52,7 +52,8 @@ export async function deliverSkillPackages(
   delivery: RemoteSkillDelivery,
   filesystemRoot: string,
   runner: CommandManagedRuntimeRunner,
-  stageFile: (asset: { sourcePath: string; targetPath: string; mode: number }) => Promise<void>,
+  stageFile: (asset: { sourcePath: string; targetPath: string; mode: number; signal?: AbortSignal }) => Promise<void>,
+  stageBatch: (jobs: Array<() => Promise<void>>) => Promise<void>,
 ): Promise<void> {
   const { binary, workspace, packages } = delivery;
   if (!packages.size) return;
@@ -64,7 +65,9 @@ export async function deliverSkillPackages(
     const result = await runner.execute({ command: binary, args: ["runtime-skill-packages"],
       stdin: JSON.stringify(payload), bypassSession: true, timeoutMs: 300_000 });
     if (result.exitCode !== 0 || result.timedOut) throw new Error("runner_skill_delivery_failed");
-    const { missing } = JSON.parse(result.stdout);
+    let missing: unknown;
+    try { missing = JSON.parse(result.stdout)?.missing; }
+    catch { throw new Error("runner_skill_delivery_invalid_response"); }
     if (!Array.isArray(missing) || missing.length > packages.size || new Set(missing).size !== missing.length
       || missing.some(index => !Number.isSafeInteger(index) || !packages.has(index))) {
       throw new Error("runner_skill_delivery_invalid_response");
@@ -82,10 +85,9 @@ export async function deliverSkillPackages(
     uploads.set(archiveSha256, item);
   }
   try {
-    for (const { stage, upload } of uploads.values()) {
-      await stage(sourcePath => stageFile({ sourcePath,
-        targetPath: posix.join(filesystemRoot, "context", "skill-uploads", upload.id), mode: 0o600 }));
-    }
+    await stageBatch([...uploads.values()].map(({ stage, upload }) => () =>
+      stage((sourcePath, signal) => stageFile({ sourcePath, signal,
+        targetPath: posix.join(filesystemRoot, "context", "skill-uploads", upload.id), mode: 0o600 }))));
     const outstanding = await exchange({ ...request, uploads: [...uploads.values()].map(item => item.upload) });
     if (outstanding.length) throw new Error("runner_skill_delivery_incomplete");
   } catch (error) {

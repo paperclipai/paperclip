@@ -17,6 +17,7 @@ type StageAsset = {
   sourcePath: string;
   targetPath: string;
   mode: number;
+  signal?: AbortSignal;
 };
 
 type LaunchAssetsInput = {
@@ -559,7 +560,10 @@ process.stdout.write(JSON.stringify(JSON.parse(process.argv[2]).map(digest)));`;
 
 async function retainedSkillDigests(input: LaunchAssetsInput, context: NonNullable<LaunchAssetsInput["runtimeContext"]>) {
   if (!input.retainedSession || !context.source.skills.length) return [];
-  const targets = context.target.skills.map(({ bundle }) =>
+  const remaining = context.target.skills.flatMap(({ bundle }, index) =>
+    context.skillDelivery?.packages.has(index) ? [] : [{ index, bundle }]);
+  if (!remaining.length) return [];
+  const targets = remaining.map(({ bundle }) =>
     [posix.relative(context.filesystemRoot, bundle.rootPath), bundle.fileCount, bundle.totalBytes] as const);
   if (targets.some(([relative]) => !/^context\/skills\/\d+-[a-f0-9]{12}$/.test(relative))) return [];
   const request = JSON.stringify(targets);
@@ -569,7 +573,11 @@ async function retainedSkillDigests(input: LaunchAssetsInput, context: NonNullab
       args: ["-e", readRetainedSkills, context.filesystemRoot, request], bypassSession: true, timeoutMs: 5000 });
     if (result.exitCode === 0 && !result.timedOut) {
       const digests: unknown = JSON.parse(result.stdout);
-      if (Array.isArray(digests) && digests.length === targets.length) return digests;
+      if (Array.isArray(digests) && digests.length === targets.length) {
+        const retained: unknown[] = [];
+        remaining.forEach(({ index }, i) => { retained[index] = digests[i]; });
+        return retained;
+      }
     }
   } catch { /* A provider without a usable probe uses the normal transfer. */ }
   return [];
@@ -686,8 +694,14 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
         targetPath: context.target.instructions.bundle.rootPath,
         mode: 0o555,
       });
-      if (delivery) await deliverSkillPackages(delivery, context.filesystemRoot, input.runner, input.stageFile);
-      const retained = usePackages ? [] : await retainedSkillDigests(input, context);
+      if (delivery) {
+        // The fallback buffers an entire base64 file. Only overlap native
+        // uploads on transports that explicitly allow concurrent sync.
+        const limit = allowConcurrent && input.runner.syncIn ? RUNTIME_CONTEXT_STAGE_CONCURRENCY : 1;
+        await deliverSkillPackages(delivery, context.filesystemRoot, input.runner, input.stageFile,
+          jobs => runWithConcurrency(jobs, limit, job => job()));
+      }
+      const retained = await retainedSkillDigests(input, context);
       await runWithConcurrency(
         context.source.skills,
         allowConcurrent ? RUNTIME_CONTEXT_STAGE_CONCURRENCY : 1,

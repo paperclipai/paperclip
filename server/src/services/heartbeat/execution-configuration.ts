@@ -596,7 +596,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
         environmentRows,
         publishVersion: agent.adapterType !== "paperclip_runner" ? undefined
           : selectedEnvironmentForConfig && selectedEnvironmentForConfig.driver !== "local"
-            ? async (database, version) => preparedSkillSource(await describeSkillVersion(database, version))
+            ? async (database, version) => preparedSkillSource(await describeSkillVersion(database, version), "runner")
             : publishSkillVersion,
         versionSelections, ...(reuseAdmittedSkills ? { admittedVersionsOnly: true } : { snapshotLatest: true }),
         ...(hasStoredVersions
