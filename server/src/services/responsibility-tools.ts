@@ -228,20 +228,34 @@ async function getResponsibility(call: ApiCall, args: unknown, prefix: string | 
   };
 }
 
+function itemLookupPath(kind: z.infer<typeof itemKind>, id: string, companyId: string): string | null {
+  if (kind === "task") return `/issues/${encodeURIComponent(id)}`;
+  if (kind === "record_database") return `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(id)}`;
+  return null;
+}
+
+function resolveAliasPath(item: z.infer<typeof toolItem>, companyId: string): string | null {
+  if (uuid.safeParse(item.id).success) return null;
+  const path = itemLookupPath(item.kind, item.id, companyId);
+  if (!path) throw new HttpError(422, `A ${item.kind} id must be a UUID`);
+  return path;
+}
+
 async function findResponsibilitiesFor(call: ApiCall, companyId: string, args: unknown, prefix: string | null | undefined) {
   const input = findResponsibilitiesForToolInput.parse(args);
   let id = input.id;
   let identifier: string | null = null;
   if (input.kind === "task") {
     // The issue route accepts an identifier and applies the same read rules.
-    const issue = await call("GET", `/issues/${encodeURIComponent(input.id)}`) as { id: string; identifier: string | null };
+    const issue = await call("GET", itemLookupPath(input.kind, input.id, companyId)!) as { id: string; identifier: string | null };
     id = issue.id;
     identifier = issue.identifier;
-  } else if (input.kind === "record_database" && !uuid.safeParse(id).success) {
-    const db = await call("GET", `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(input.id)}`) as { id: string };
-    id = db.id;
-  } else if (!uuid.safeParse(id).success) {
-    throw new HttpError(422, `A ${input.kind} id must be a UUID`);
+  } else {
+    const aliasPath = resolveAliasPath(input, companyId);
+    if (aliasPath) {
+      const resolved = await call("GET", aliasPath) as { id: string };
+      id = resolved.id;
+    }
   }
   const param = input.kind === "task" ? "issueId" : input.kind === "record_database" ? "recordDatabaseId" : `${input.kind}Id`;
   const result = await call("GET", `/companies/${encodeURIComponent(companyId)}/responsibility-links/lookup?${new URLSearchParams({ [param]: id })}`) as {
@@ -368,29 +382,20 @@ function barPatch(input: z.infer<typeof barInput> | null) {
   };
 }
 
-function assertResolvableItems(items: ReadonlyArray<z.infer<typeof toolItem>>) {
-  for (const item of items) {
-    if (item.kind !== "task" && item.kind !== "record_database" && !uuid.safeParse(item.id).success) {
-      throw new HttpError(422, `A ${item.kind} id must be a UUID`);
-    }
-  }
+function assertResolvableItems(companyId: string, items: ReadonlyArray<z.infer<typeof toolItem>>) {
+  for (const item of items) resolveAliasPath(item, companyId);
 }
 
 /** Resolve tool items to the route's ids: a task may be given by identifier; a record_database may be given by slash-path. */
 async function resolveItems(call: ApiCall, companyId: string, items: ReadonlyArray<z.infer<typeof toolItem>>) {
-  assertResolvableItems(items);
+  const paths = items.map((item) => resolveAliasPath(item, companyId));
   const inFlight = new Map<string, Promise<string>>();
-  const encodedCompany = encodeURIComponent(companyId);
-  return Promise.all(items.map(async (item) => {
-    if (uuid.safeParse(item.id).success) {
-      return { kind: item.kind, id: item.id };
-    }
+  return Promise.all(items.map(async (item, index) => {
+    const path = paths[index];
+    if (!path) return { kind: item.kind, id: item.id };
     const cacheKey = `${item.kind}:${item.id}`;
     let pending = inFlight.get(cacheKey);
     if (!pending) {
-      const path = item.kind === "task"
-        ? `/issues/${encodeURIComponent(item.id)}`
-        : `/companies/${encodedCompany}/record-databases/${encodeURIComponent(item.id)}`;
       pending = (call("GET", path) as Promise<{ id: string }>).then((resolved) => resolved.id);
       inFlight.set(cacheKey, pending);
     }
@@ -506,7 +511,7 @@ async function deleteArea(call: ApiCall, companyId: string, issueId: string, age
 
 async function createResponsibility(call: ApiCall, companyId: string, args: unknown, prefix: string | null | undefined) {
   const input = createResponsibilityToolInput.parse(args);
-  if (input.fileItems?.length) assertResolvableItems(input.fileItems);
+  if (input.fileItems?.length) assertResolvableItems(companyId, input.fileItems);
   const company = encodeURIComponent(companyId);
   // Not idempotent by itself: a live responsibility of the same owner with the same title is reused.
   const [overview, resolvedItems] = await Promise.all([
