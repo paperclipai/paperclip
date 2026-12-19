@@ -2231,13 +2231,16 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     const watches = await svc.listLocalSkillSources(companyId);
     expect(watches).toHaveLength(1);
     expect(watches[0]).toMatchObject({ companyId, skillId: result.imported[0]!.id });
-    expect(watches[0]!.watchPaths?.map(file => path.basename(file))).toEqual(
-      expect.arrayContaining(["SKILL.md", "references"]));
-    expect(watches[0]!.watchPaths?.map(file => path.basename(file))).not.toContain("server");
+    const observe = vi.fn(async (_location: { directory: string | null; watchPaths?: readonly string[] }) => {});
+    await watches[0]!.refresh(undefined, observe);
+    const paths = observe.mock.calls[0]![0].watchPaths?.map(file => path.basename(file));
+    expect(paths).toEqual(expect.arrayContaining(["SKILL.md", "references"]));
+    expect(paths).not.toContain("server");
     expect(await svc.listLocalSkillSources(randomUUID())).toEqual([]);
-    expect(await svc.listLocalSkillSources()).toContainEqual(watches[0]);
+    expect(await svc.listLocalSkillSources()).toContainEqual(expect.objectContaining({ skillId: result.imported[0]!.id }));
     await fs.rm(repoDir, { recursive: true });
-    expect(await svc.listLocalSkillSources(companyId)).toEqual([expect.objectContaining({ directory: null })]);
+    await watches[0]!.refresh(undefined, observe);
+    expect(observe).toHaveBeenLastCalledWith(expect.objectContaining({ directory: null }));
 
     expect(result.imported).toHaveLength(1);
     expect(result.imported[0]?.fileInventory.map((entry) => entry.path).sort()).toEqual([
@@ -3485,6 +3488,67 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(persisted?.markdown).toBe(renamedMarkdown);
     const versions = await svc.listVersions(companyId, skill.id);
     expect(versions).toHaveLength(2);
+  });
+
+  it("publishes a legacy managed rename atomically and keeps pinned instructions", async () => {
+    const companyId = randomUUID();
+    await seedCompany(companyId);
+    const markdown = "---\nname: Before\n---\n# Usage\n";
+    const skill = await svc.createLocalSkill(companyId, { name: "Before", markdown });
+    const { versionId } = await svc.updateFile(companyId, skill.id, "scripts/run.sh", "echo ready", null, { executable: true });
+    const oldDir = await createManagedSkillDir(companyId, "before-");
+    const newDir = path.join(path.dirname(oldDir), "after");
+    await fs.mkdir(path.join(oldDir, "scripts"));
+    await fs.writeFile(path.join(oldDir, "SKILL.md"), markdown);
+    await fs.writeFile(path.join(oldDir, "scripts/run.sh"), "echo ready", { mode: 0o755 });
+    await db.update(companySkills).set({ sourceType: "local_path", sourceLocator: oldDir, metadata: { sourceKind: "managed_local" } })
+      .where(eq(companySkills.id, skill.id));
+
+    const rename = { name: "After", expectedVersionId: versionId };
+    await expect(svc.renameSkill(companyId, skill.id, { ...rename, expectedVersionId: skill.currentVersionId }))
+      .rejects.toMatchObject({ status: 409 });
+    await expect(svc.renameSkill(companyId, skill.id, rename, {
+      afterPublish: async () => { throw new Error("Publication failed"); },
+    })).rejects.toThrow("Publication failed");
+    expect(await fs.readFile(path.join(oldDir, "SKILL.md"), "utf8")).toBe(markdown);
+    await expect(fs.lstat(newDir)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await svc.getById(companyId, skill.id)).toMatchObject({ name: "Before", currentVersionId: versionId, sourceLocator: oldDir });
+    expect(await svc.listVersions(companyId, skill.id)).toHaveLength(2);
+
+    const { skill: renamed } = await svc.renameSkill(companyId, skill.id, rename);
+    const updated = markdown.replace("Before", "After");
+    expect(renamed).toMatchObject({ name: "After", markdown: updated, sourceType: "local_path", sourceLocator: newDir });
+    expect(renamed.currentVersionId).not.toBe(versionId);
+    expect(await fs.readFile(path.join(newDir, "SKILL.md"), "utf8")).toBe(updated);
+    expect((await svc.readFile(companyId, skill.id, "SKILL.md"))!.content).toBe(updated);
+    const [current] = await svc.listRuntimeSkillEntries(companyId, { onlyKeys: new Set([renamed.key]) });
+    expect(current!.versionId).toBe(renamed.currentVersionId);
+    expect(await fs.readFile(path.join(current!.source, "SKILL.md"), "utf8")).toBe(updated);
+    expect((await fs.stat(path.join(current!.source, "scripts/run.sh"))).mode & 0o111).toBeTruthy();
+    const [pinned] = await svc.listRuntimeSkillEntries(companyId, {
+      onlyKeys: new Set([skill.key]), versionSelections: new Map([[skill.key, versionId!]]),
+    });
+    expect(await fs.readFile(path.join(pinned!.source, "SKILL.md"), "utf8")).toBe(markdown);
+    expect(await svc.listVersions(companyId, skill.id)).toHaveLength(3);
+  });
+
+  it("rejects a legacy managed rename through a symlink without changing its target", async () => {
+    const companyId = randomUUID();
+    await seedCompany(companyId);
+    const skill = await svc.createLocalSkill(companyId, { name: "Original" });
+    const folder = await createManagedSkillDir(companyId, "original-");
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), "skill-rename-"));
+    cleanupDirs.add(outside);
+    await fs.writeFile(path.join(outside, "SKILL.md"), skill.markdown);
+    await fs.rmdir(folder);
+    await fs.symlink(outside, folder);
+    await db.update(companySkills).set({ sourceType: "local_path", sourceLocator: folder, metadata: { sourceKind: "managed_local" } })
+      .where(eq(companySkills.id, skill.id));
+
+    await expect(svc.renameSkill(companyId, skill.id, { name: "Changed" })).rejects.toMatchObject({ status: 422 });
+    expect(await fs.readFile(path.join(outside, "SKILL.md"), "utf8")).toBe(skill.markdown);
+    expect((await fs.lstat(folder)).isSymbolicLink()).toBe(true);
+    expect((await svc.getById(companyId, skill.id))!.currentVersionId).toBe(skill.currentVersionId);
   });
 
   it("quotes YAML-special names in both the version and metadata projection", async () => {
