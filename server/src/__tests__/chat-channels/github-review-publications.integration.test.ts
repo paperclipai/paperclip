@@ -490,6 +490,123 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       });
     });
 
+    it("accepts a complete empty-PR assessment only when PR metadata and file listing agree on zero files", async () => {
+      const f = await publicationRetryFixture();
+      let pullChangedFiles: number[] = [0];
+      let pullReadCount = 0;
+      let filesResponse: Array<Record<string, unknown>> = [{ filename: "src/math.ts", status: "modified", patch: "@@ -1 +1 @@\n-old\n+new" }];
+      const checks: Array<Record<string, unknown>> = [];
+      f.setSupplementalProviderFetch(async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/pulls/418")) {
+          const changedFiles = pullChangedFiles[Math.min(pullReadCount, pullChangedFiles.length - 1)];
+          pullReadCount += 1;
+          return Response.json({
+            number: 418,
+            state: "open",
+            draft: false,
+            changed_files: changedFiles,
+            head: { sha: f.head },
+            base: { sha: "a".repeat(40), ref: "master" },
+            user: { id: 42, login: "octocat", type: "User" },
+            labels: [],
+          });
+        }
+        if (url.includes("/files?")) return Response.json(filesResponse);
+        if (url.includes("/pulls/418/comments?")) return Response.json([]);
+        if (url.includes("/check-runs?")) return Response.json({ check_runs: checks });
+        if (url.includes("/check-runs") && init?.method) {
+          const body = JSON.parse(String(init.body));
+          const check = checks[0] ?? {
+            id: 419,
+            external_id: body.external_id,
+            app: { id: Number(f.endpoint.botExternalId) },
+            html_url: "https://github.com/checks/419",
+          };
+          if (!checks.length) checks.push(check);
+          return Response.json(check);
+        }
+        return undefined;
+      });
+      const service = githubChatReviewService(db, f.providerFetch);
+      const emptyAssessment = {
+        ...f.assessment,
+        complete: true,
+        coverage: { reviewedPaths: [], omittedPaths: [], limitations: [] },
+        findings: [],
+      };
+
+      // 1. Metadata says changed_files: 0, but /files is non-empty -> refused.
+      await expect(service.execute(f.session, "submit_review", emptyAssessment))
+        .rejects.toMatchObject({
+          status: 400,
+          message: "Invalid review assessment: coverage: A complete assessment must identify reviewed files.",
+          details: { reasonCode: "github_review_assessment_invalid" },
+        });
+      expect(checks).toHaveLength(0);
+
+      // 2. Preflight sees changed_files: 0 and /files [], then publication read sees changed_files: 1 -> refused.
+      filesResponse = [];
+      pullChangedFiles = [0, 1];
+      pullReadCount = 0;
+      const revalidated = await service.execute(f.session, "submit_review", emptyAssessment);
+      expect(revalidated).toMatchObject({
+        status: "failed",
+        receipt: {
+          code: "publication_failed",
+          retryable: false,
+        },
+      });
+      expect(pullReadCount).toBe(2);
+      expect(checks).toHaveLength(0);
+
+      // 3. Both reads agree on zero changed files -> accepted and published.
+      const fSuccess = await publicationRetryFixture();
+      const successChecks: Array<Record<string, unknown>> = [];
+      fSuccess.setSupplementalProviderFetch(async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/pulls/418")) {
+          return Response.json({
+            number: 418,
+            state: "open",
+            draft: false,
+            changed_files: 0,
+            head: { sha: fSuccess.head },
+            base: { sha: "a".repeat(40), ref: "master" },
+            user: { id: 42, login: "octocat", type: "User" },
+            labels: [],
+          });
+        }
+        if (url.includes("/files?")) return Response.json([]);
+        if (url.includes("/pulls/418/comments?")) return Response.json([]);
+        if (url.includes("/check-runs?")) return Response.json({ check_runs: successChecks });
+        if (url.includes("/check-runs") && init?.method) {
+          const body = JSON.parse(String(init.body));
+          const check = successChecks[0] ?? {
+            id: 420,
+            external_id: body.external_id,
+            app: { id: Number(fSuccess.endpoint.botExternalId) },
+            html_url: "https://github.com/checks/420",
+          };
+          if (!successChecks.length) successChecks.push(check);
+          return Response.json(check);
+        }
+        return undefined;
+      });
+      const published = await githubChatReviewService(db, fSuccess.providerFetch).execute(
+        fSuccess.session,
+        "submit_review",
+        {
+          ...fSuccess.assessment,
+          complete: true,
+          coverage: { reviewedPaths: [], omittedPaths: [], limitations: [] },
+          findings: [],
+        },
+      );
+      expect(published).toMatchObject({ status: "processed", score: 3 });
+      expect(successChecks).toHaveLength(1);
+    });
+
     it("serves updated canonical submit_review guidance during discovery for pre-existing catalog entries without mutating permissions or quarantine", async () => {
       const f = await publicationRetryFixture();
       const [existing] = await db
