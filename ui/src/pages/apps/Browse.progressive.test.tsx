@@ -924,4 +924,55 @@ describe("Browse progressive render and aggregator poll stability", () => {
       vi.useRealTimers();
     }
   });
+
+  it("does not auto-POST aggregator/apps/sync on passive /apps visits when cached apps are already populated", async () => {
+    vi.mocked(toolsApi.listConnections).mockResolvedValue({
+      connections: [activeComposioGateway()],
+    } as never);
+    vi.mocked(toolsApi.listAggregatorApps).mockResolvedValue({
+      provider: "composio",
+      apps: [
+        {
+          provider: "composio",
+          connectionId: "conn-composio-1",
+          connectionName: "Work Composio",
+          toolkit: "github",
+          appSlug: "github",
+          appName: "GitHub",
+          accounts: [
+            {
+              id: "acct-gh-1",
+              alias: "octocat-work",
+              status: "ACTIVE",
+              externalId: "ext-gh-1",
+              isDefault: true,
+              connectedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+            },
+          ],
+          freshness: "stale",
+        },
+      ],
+      discovery: { availability: "available", message: null },
+      sync: {
+        status: "ready",
+        coverage: "supported_catalog",
+        checked: 10,
+        total: 10,
+        failed: 0,
+        lastCompletedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+        error: null,
+      },
+    } as unknown as AggregatorAppsResponse);
+
+    await renderBrowse("/APP/apps");
+
+    await vi.waitFor(() => {
+      expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(1);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    expect(toolsApi.syncAggregatorApps).not.toHaveBeenCalled();
+  });
 });
