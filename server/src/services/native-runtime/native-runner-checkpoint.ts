@@ -136,18 +136,21 @@ export async function encryptNativeRunnerCheckpointParts(binding: Binding, recor
       entries.map(([part, contents]) => ({ part, contents })),
       item => item.contents.length,
     );
-    let jobs: Array<ReturnType<typeof encryptCheckpointPartsOffThread>>;
     try {
-      jobs = batches.map(parts => encryptCheckpointPartsOffThread({
-        key,
-        binding,
-        parts,
-        minDeflateBytes: MIN_CHECKPOINT_DEFLATE_BYTES,
-      }));
+      const results = await mapWithConcurrency(
+        batches,
+        CHECKPOINT_CRYPTO_WORKER_LIMIT,
+        parts => encryptCheckpointPartsOffThread({
+          key,
+          binding,
+          parts,
+          minDeflateBytes: MIN_CHECKPOINT_DEFLATE_BYTES,
+        }),
+      );
+      return results.flat();
     } finally {
       key.fill(0);
     }
-    return (await Promise.all(jobs)).flat();
   }
   return mapWithConcurrency(entries, CHECKPOINT_COMPRESS_CONCURRENCY, async ([part, contents]) => {
     const encoded = await encodeCheckpointEnvelopeBytes(
@@ -222,18 +225,21 @@ export async function decryptNativeRunnerCheckpointParts(
       rows,
       row => (typeof row.material?.ciphertext === "string" ? row.material.ciphertext.length : 0),
     );
-    let jobs: Array<ReturnType<typeof decryptCheckpointPartsOffThread>>;
     try {
-      jobs = batches.map(parts => decryptCheckpointPartsOffThread({
-        key,
-        binding,
-        parts,
-        maxOutputLength: MAX_CHECKPOINT_PART_PLAINTEXT_BYTES,
-      }));
+      const results = await mapWithConcurrency(
+        batches,
+        CHECKPOINT_CRYPTO_WORKER_LIMIT,
+        parts => decryptCheckpointPartsOffThread({
+          key,
+          binding,
+          parts,
+          maxOutputLength: MAX_CHECKPOINT_PART_PLAINTEXT_BYTES,
+        }),
+      );
+      return new Map(results.flat());
     } finally {
       key.fill(0);
     }
-    return new Map((await Promise.all(jobs)).flat());
   }
   const entries = await mapWithConcurrency(rows, CHECKPOINT_DECOMPRESS_CONCURRENCY, async row => [
     row.part,

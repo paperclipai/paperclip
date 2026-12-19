@@ -14,7 +14,6 @@ import {
 import {
   checkpointCryptoPoolLoad,
   decryptCheckpointPartsOffThread,
-  encryptCheckpointPartsOffThread,
 } from "./native-runner-checkpoint-crypto-pool.js";
 
 const DEFLATE_MAGIC = Buffer.from([0x50, 0x43, 0x5a, 0x01]);
@@ -216,42 +215,41 @@ describe("native runner checkpoint off-thread crypto pool", () => {
     expect(result.get("header")).toBe("{\"fallback\":true}");
   });
 
-  it("keeps the main event loop responsive across multi-megabyte multi-part encrypt and decrypt batches", async () => {
+  it("keeps the main event loop responsive separately during public encrypt and decrypt calls", async () => {
     const binding = makeBinding();
     const records = new Map<string, string>();
     for (let i = 0; i < 40; i += 1) {
       records.set(`event:${i}`, JSON.stringify({ i, body: `segment-${i}-`.repeat(6_000) }));
     }
 
-    const key = copyLocalEncryptedCipherKey(createLocalEncryptedCipher("write"))!;
-    let immediateTicks = 0;
-    let active = true;
-    const tick = () => {
-      if (!active) return;
-      immediateTicks += 1;
+    const countImmediatesDuring = async <T>(fn: () => Promise<T>): Promise<{ result: T; ticks: number }> => {
+      let ticks = 0;
+      let active = true;
+      const tick = () => {
+        if (!active) return;
+        ticks += 1;
+        setImmediate(tick);
+      };
       setImmediate(tick);
+      try {
+        const result = await fn();
+        return { result, ticks };
+      } finally {
+        active = false;
+      }
     };
-    setImmediate(tick);
 
-    try {
-      const encrypted = await encryptCheckpointPartsOffThread({
-        key,
-        binding,
-        parts: [...records].map(([part, contents]) => ({ part, contents })),
-        minDeflateBytes: 128,
-      });
-      const decrypted = await decryptNativeRunnerCheckpointParts(
-        createLocalEncryptedCipher("read"),
-        binding,
-        encrypted,
-      );
-      expect(decrypted.size).toBe(40);
-      expect(decrypted.get("event:39")).toBe(records.get("event:39"));
-    } finally {
-      active = false;
-      key.fill(0);
-    }
+    const { result: encrypted, ticks: encryptTicks } = await countImmediatesDuring(() =>
+      encryptNativeRunnerCheckpointParts(binding, records),
+    );
+    expect(encrypted).toHaveLength(40);
+    expect(encryptTicks).toBeGreaterThanOrEqual(2);
 
-    expect(immediateTicks).toBeGreaterThanOrEqual(2);
+    const { result: decrypted, ticks: decryptTicks } = await countImmediatesDuring(() =>
+      decryptNativeRunnerCheckpointParts(createLocalEncryptedCipher("read"), binding, encrypted),
+    );
+    expect(decrypted.size).toBe(40);
+    expect(decrypted.get("event:39")).toBe(records.get("event:39"));
+    expect(decryptTicks).toBeGreaterThanOrEqual(2);
   });
 });
