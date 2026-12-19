@@ -3933,11 +3933,16 @@ async function resolveSpawnTarget(
         `Local process confinement requires Bubblewrap, but "${requestedSandboxCommand}" was not found in PATH. Install bwrap or configure filesystemSandboxCommand.`,
       );
     }
+    const companionCommands: string[] = [];
+    for (const companion of options.localProcessSandbox.companionCommands ?? []) {
+      const resolvedCompanion = await resolveCommandPath(companion, cwd, env);
+      if (resolvedCompanion) companionCommands.push(resolvedCompanion);
+    }
     const sandboxTarget = await buildLocalProcessSandboxSpawnTarget({
       executable,
       args,
       cwd,
-      options: options.localProcessSandbox,
+      options: { ...options.localProcessSandbox, companionCommands },
     });
     return { ...sandboxTarget, command: sandboxCommand };
   }

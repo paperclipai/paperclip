@@ -64,6 +64,11 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { buildSkillLibraryManifestMarkdown } from "@paperclipai/adapter-utils/skill-library-manifest";
 import {
+  SKILL_LISTING_HIDDEN_ENV,
+  probeClaudeSkillListing,
+  renderSkillListingSection,
+} from "./skill-listing-probe.js";
+import {
   parseLocalProcessFilesystemScope,
   parseLocalProcessSandboxExtraPaths,
   parseLocalProcessNetworkAllowlist,
@@ -810,6 +815,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const runtimeRemoteExecution = parseObject(runtimeSessionParams.remoteExecution);
     const runtimePromptBundleKey = asString(runtimeSessionParams.promptBundleKey, "");
     const runtimeMcpServerIdentity = asString(runtimeSessionParams.mcpServerIdentity, "");
+    const resumedSkillListingInSystemPrompt = runtimeSessionParams.skillListingInSystemPrompt === true;
     const hasMatchingPromptBundle =
       runtimePromptBundleKey.length === 0 || runtimePromptBundleKey === promptBundle.bundleKey;
     const hasMatchingMcpServers =
@@ -885,9 +891,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       model && (!isBedrockAuth(modelEnv) || isBedrockModelId(model)),
     );
 
+    // Set per attempt: whether this session's skill listing lives in the
+    // system prompt, so Claude Code's own listing must stay name-only.
+    let attemptSkillListingInSystemPrompt = false;
     const buildClaudeArgs = (
       resumeSessionId: string | null,
       attemptInstructionsFilePath: string | undefined,
+      options: { probe?: boolean; skillListingSection?: string | null } = {},
     ) => {
       const args = ["--print", "--output-format", "stream-json", "--verbose"];
       if (config.managedAiConnection) args.push("--setting-sources", "user");
@@ -912,7 +922,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       if (attemptInstructionsFilePath && !resumeSessionId) {
         args.push("--append-system-prompt-file", attemptInstructionsFilePath);
       }
-      if (runtimeMcpServers.length > 0) {
+      if (options.skillListingSection && !resumeSessionId) {
+        args.push("--append-system-prompt", options.skillListingSection);
+      }
+      if (runtimeMcpServers.length > 0 && !options.probe) {
         args.push("--mcp-config", effectiveMcpConfigPath, "--strict-mcp-config");
       }
       args.push("--add-dir", effectivePromptBundleAddDir);
@@ -969,8 +982,33 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         heartbeatPromptChars: renderedPrompt.length,
       };
       const attemptInstructionsFilePath = resumeSessionId ? undefined : effectiveInstructionsFilePath;
-      const args = buildClaudeArgs(resumeSessionId, attemptInstructionsFilePath);
+      // A fresh session reads Claude Code's exact skill listing with a
+      // no-token probe and carries it in the cached system prompt. If the
+      // probe fails, the run starts with Claude Code's own listing as before.
+      const skillListing = resumeSessionId
+        ? null
+        : await probeClaudeSkillListing({
+            runId,
+            target: runtimeExecutionTarget,
+            command,
+            args: buildClaudeArgs(null, undefined, { probe: true }),
+            cwd,
+            executionCwd: effectiveExecutionCwd,
+            env,
+            localProcessSandbox,
+          });
+      const skillListingSection = skillListing ? renderSkillListingSection(skillListing) : null;
+      attemptSkillListingInSystemPrompt = resumeSessionId
+        ? resumedSkillListingInSystemPrompt
+        : skillListingSection !== null;
+      const attemptEnv = attemptSkillListingInSystemPrompt ? { ...env, ...SKILL_LISTING_HIDDEN_ENV } : env;
+      const args = buildClaudeArgs(resumeSessionId, attemptInstructionsFilePath, { skillListingSection });
       const commandNotes: string[] = [];
+      if (skillListingSection) {
+        commandNotes.push("Moved the skill listing into the system prompt; Claude Code lists skills by name only.");
+      } else if (!resumeSessionId) {
+        commandNotes.push("Skill listing probe found no listing; Claude Code lists skills as usual.");
+      }
       if (!resumeSessionId) {
         commandNotes.push(`Using stable Claude prompt bundle ${promptBundle.bundleKey}.`);
       }
@@ -1014,7 +1052,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
         onProcessStopped: providerStop.beginInvocation(),
         cwd,
-        env,
+        env: attemptEnv,
         stdin: prompt,
         timeoutSec,
         graceSec,
@@ -1213,6 +1251,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           cwd,
           promptBundleKey: promptBundle.bundleKey,
           mcpServerIdentity: runtimeMcpIdentity,
+          ...(attemptSkillListingInSystemPrompt ? { skillListingInSystemPrompt: true } : {}),
           ...(executionTargetIsRemote
             ? {
                 remoteExecution: adapterExecutionTargetSessionIdentity(runtimeExecutionTarget),
