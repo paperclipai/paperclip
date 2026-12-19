@@ -6060,6 +6060,49 @@ describe("Daytona sandbox provider plugin", () => {
       expect(sandbox.state).toBe("stopped");
     });
 
+    it("keeps a resume out until a timed-out compensating stop settles", async () => {
+      process.env.DAYTONA_API_KEY = "host-key";
+      const sandbox = createMockSandbox({ id: "lease-a", state: "started" });
+      mockGet.mockResolvedValue(sandbox);
+      sandbox.process.executeCommand.mockImplementationOnce(async () => {
+        sandbox.state = "stopped";
+        throw stoppedSandboxError();
+      });
+      let finishStart: (() => void) | undefined;
+      sandbox.start.mockImplementationOnce(() => new Promise<void>(resolve => {
+        finishStart = () => { sandbox.state = "started"; resolve(); };
+      }));
+      let settleStop: (() => void) | undefined;
+      sandbox.stop.mockImplementationOnce(() => new Promise<void>(resolve => {
+        settleStop = () => { sandbox.state = "stopped"; resolve(); };
+      }));
+      const leaseParams = {
+        driverKey: "daytona", companyId: "company-1", environmentId: "env-1",
+        providerLeaseId: "lease-a", config: { timeoutMs: 300000, reuseLease: true },
+      };
+
+      const execute = plugin.definition.onEnvironmentExecute!(execParams("lease-a"));
+      // Recovery is restarting the sandbox when cancellation closes the lease.
+      await vi.waitFor(() => expect(finishStart).toBeTypeOf("function"));
+      await expect(plugin.definition.onEnvironmentReleaseLease!({ ...leaseParams, cancelActiveWork: true }))
+        .resolves.toEqual({ providerLeaseId: "lease-a", state: "stopped" });
+      finishStart!();
+      // The compensating stop outlives its liveness bound, so execute returns
+      // while the stop request is still open at the provider.
+      await expect(execute).rejects.toThrow("Is the Sandbox started?");
+      expect(sandbox.stop).toHaveBeenCalledTimes(1);
+      expect(sandbox.process.executeCommand).toHaveBeenCalledTimes(1);
+
+      await expect(plugin.definition.onEnvironmentResumeLease!(leaseParams))
+        .rejects.toThrow(/still settling cancelled work/);
+      expect(sandbox.start).toHaveBeenCalledTimes(1);
+
+      settleStop!();
+      await vi.waitFor(async () => {
+        await expect(plugin.definition.onEnvironmentResumeLease!(leaseParams)).resolves.toBeDefined();
+      });
+    }, 30_000);
+
     it("does not retry when the provider still reports the sandbox started", async () => {
       process.env.DAYTONA_API_KEY = "host-key";
       const sandbox = createMockSandbox({ id: "lease-a", state: "started" });

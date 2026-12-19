@@ -723,7 +723,9 @@ export const FORCED_STOP_COOLDOWN_MS = 10 * 60_000;
 // caller has just restarted. The entry outlives its liveness timeout until
 // the SDK request itself settles.
 const MAX_FORCED_SANDBOX_STOPS = 512;
-const forcedSandboxStops = new Map<string, { issuedAt: number; pending: Promise<void> | null }>();
+// `compensating` marks a stop that recovery sent after the lease closed (see
+// `sendCompensatingStop`); resume refuses to reopen the lease until it settles.
+const forcedSandboxStops = new Map<string, { issuedAt: number; pending: Promise<void> | null; compensating?: true }>();
 
 function forcedStopInFlight(key: string): Promise<void> | null {
   return forcedSandboxStops.get(key)?.pending ?? null;
@@ -2188,11 +2190,34 @@ async function restartAfterProviderStop(
     // The lease closed while the start was in flight. Its teardown has already
     // reported the sandbox stopped, so put it back in that state and do not
     // resend the command.
-    await withLivenessTimeout("sandbox.stop", Math.min(scope.config.livenessTimeoutMs, 30_000),
-      () => sandbox.stop(Math.min(timeoutSeconds, 30))).catch(() => undefined);
+    await sendCompensatingStop(sandbox, scope, Math.min(timeoutSeconds, 30));
     return false;
   }
   return true;
+}
+
+// Stop a sandbox that recovery restarted after its lease closed. The stop is
+// registered with the forced-stop registry until the SDK request itself
+// settles, even past the liveness bound. Every start path waits on that
+// registry, so a later resume cannot start the sandbox and then lose it to this
+// late stop. The entry is removed when the request settles, so it does not
+// start a forced-stop cooldown.
+async function sendCompensatingStop(sandbox: Sandbox, scope: SandboxScope, stopSeconds: number): Promise<void> {
+  const key = sandboxHandleCacheKey(scope);
+  const inFlight = forcedStopInFlight(key);
+  if (inFlight) {
+    await inFlight;
+    return;
+  }
+  const entry: { issuedAt: number; pending: Promise<void> | null; compensating: true } = {
+    issuedAt: Date.now(), pending: null, compensating: true,
+  };
+  forcedSandboxStops.set(key, entry);
+  const request = Promise.resolve().then(() => sandbox.stop(stopSeconds));
+  entry.pending = request.then(() => undefined, () => undefined)
+    .finally(() => { if (forcedSandboxStops.get(key) === entry) forcedSandboxStops.delete(key); });
+  await withLivenessTimeout("sandbox.stop", stopSeconds * 1_000 + LIVENESS_START_TIMEOUT_MARGIN_MS, () => request)
+    .catch(() => undefined);
 }
 
 // Return the persistent session id for a lease, and open one session on a cache
@@ -3508,6 +3533,12 @@ const plugin = definePlugin(trackDaytonaHooks({
     // A confirmed stop may precede completion of an old SDK request. Do not
     // restart its sandbox under that request; it could still write or execute.
     if (sandboxHandleLeaseAdmissionStates.isClosed(scope) && sandboxHandleActivityGates.isActive(scope)) {
+      throw new Error("The stopped Daytona sandbox is still settling cancelled work. Retry shortly.");
+    }
+    // A compensating stop whose request outlived its liveness bound can still
+    // land. Do not reopen the lease until that request settles.
+    const pendingStop = forcedSandboxStops.get(sandboxHandleCacheKey(scope));
+    if (pendingStop?.compensating && pendingStop.pending) {
       throw new Error("The stopped Daytona sandbox is still settling cancelled work. Retry shortly.");
     }
     return await withSandboxActivityGate(scope, async () => {
