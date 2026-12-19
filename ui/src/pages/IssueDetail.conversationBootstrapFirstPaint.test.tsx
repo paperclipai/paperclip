@@ -18,8 +18,6 @@ import {
   type EarlyAgentChatBootstrapPayload,
 } from "@/lib/issue-chat-bootstrap";
 import { EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
-import { INITIAL_HEALTHY_OPEN_FRESH_MS, shouldReconcileOnInitialHealthyOpen } from "@/lib/live-invalidation-policy";
-import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 import { TaskDetailSurface } from "./IssueDetail";
 
@@ -434,6 +432,115 @@ describe("TaskDetailSurface conversationMode hard-load bootstrap first paint and
     });
     requests.length = 0;
 
+    let observedSkeletonCommits = 0;
+    const checkForSkeleton = () => {
+      if (
+        container.querySelector('[data-testid="task-chat-history-loading"]') !== null ||
+        container.querySelector('[data-testid="task-chat-loading-frame"]') !== null
+      ) {
+        observedSkeletonCommits += 1;
+      }
+    };
+    const observer = new MutationObserver(checkForSkeleton);
+    observer.observe(container, { childList: true, subtree: true });
+
+    try {
+      await act(async () => {
+        root.render(
+          <Providers client={client}>
+            <Routes>
+              <Route
+                path="/:companyPrefix/chats/:agentRef"
+                element={
+                  <TaskDetailSurface
+                    conversation={{
+                      agent: AGENT,
+                      issue: CHAT_ISSUE,
+                      userId: USER_ID,
+                      ensureIssue: async () => CHAT_ISSUE,
+                    }}
+                  />
+                }
+              />
+            </Routes>
+          </Providers>,
+        );
+      });
+      checkForSkeleton();
+
+      // 1. Frame-0 render: Conversation messages visible immediately with ZERO skeleton shimmers
+      // across every committed render, even on hard load (location.key === "default"),
+      // while document.fonts.status === "loading", and while a settled run's transcript has not yet hydrated.
+      expect(observedSkeletonCommits).toBe(0);
+      expect(container.querySelector('[data-testid="task-chat-history-loading"]')).toBeNull();
+      expect(container.querySelector('[data-testid="task-chat-loading-frame"]')).toBeNull();
+      expect(container.querySelector('[aria-label="Conversation messages"]')).not.toBeNull();
+      expect(container.textContent).toContain("Bootstrapped conversation message ready on frame 0.");
+      expect(container.querySelector('[data-testid="chat-composer-input"]')).not.toBeNull();
+
+      // Advance past post-paint settle while remaining inside the fresh bootstrap window.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_500);
+      });
+      checkForSkeleton();
+      expect(observedSkeletonCommits).toBe(0);
+
+      // 2. Zero redundant requests for issue detail/core, recent-comments, activity, or runs
+      // during the fresh bootstrap window.
+      const redundantRequests = requests.filter((req) =>
+        req.includes(`/api/issues/${CHAT_ID}?view=core`) ||
+        req === `GET /api/issues/${CHAT_ID}` ||
+        req === `GET /api/issues/${CHAT_KEY}` ||
+        req.includes(`/api/issues/${CHAT_ID}/recent-comments`) ||
+        req.includes(`/api/issues/${CHAT_ID}/activity`) ||
+        req.includes(`/api/issues/${CHAT_ID}/runs`),
+      );
+      expect(redundantRequests).toEqual([]);
+    } finally {
+      observer.disconnect();
+    }
+  });
+
+  it("still fetches full issue detail after first paint for blocked bootstrapped conversations so recovery controls are never hidden", async () => {
+    const blockedIssue: Issue = {
+      ...CHAT_ISSUE,
+      status: "blocked",
+    };
+    const payload: EarlyAgentChatBootstrapPayload = {
+      ...buildEarlyPayload(),
+      chat: blockedIssue,
+      bootstrap: {
+        ...buildEarlyPayload().bootstrap!,
+        issue: blockedIssue,
+      },
+    };
+    client.setQueryData(queryKeys.agents.list(COMPANY_ID), [AGENT]);
+    client.setQueryData(queryKeys.auth.session, {
+      session: { id: "s1", userId: USER_ID },
+      user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
+      sentryDsn: null,
+    });
+    client.setQueryData(queryKeys.access.currentBoardAccess, {
+      source: "session",
+      userId: USER_ID,
+      isInstanceAdmin: false,
+      companyIds: [COMPANY_ID],
+      memberships: [{ companyId: COMPANY_ID, status: "active", membershipRole: "owner" }],
+    });
+
+    (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] = {
+      prefix: "ACME",
+      agentRef: "builder",
+      startedAt: Date.now(),
+      promise: Promise.resolve(payload),
+    };
+    adoptHardLoadChatBootstrap(client);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    requests.length = 0;
+
     await act(async () => {
       root.render(
         <Providers client={client}>
@@ -444,9 +551,9 @@ describe("TaskDetailSurface conversationMode hard-load bootstrap first paint and
                 <TaskDetailSurface
                   conversation={{
                     agent: AGENT,
-                    issue: CHAT_ISSUE,
+                    issue: blockedIssue,
                     userId: USER_ID,
-                    ensureIssue: async () => CHAT_ISSUE,
+                    ensureIssue: async () => blockedIssue,
                   }}
                 />
               }
@@ -455,75 +562,10 @@ describe("TaskDetailSurface conversationMode hard-load bootstrap first paint and
         </Providers>,
       );
     });
-
-    // 1. Frame-0 render: Conversation messages visible immediately with ZERO skeleton shimmers,
-    // even on hard load (location.key === "default"), while document.fonts.status === "loading",
-    // and while a settled run's transcript has not yet hydrated.
-    expect(container.querySelector('[data-testid="task-chat-history-loading"]')).toBeNull();
-    expect(container.querySelector('[data-testid="task-chat-loading-frame"]')).toBeNull();
-    expect(container.querySelector('[aria-label="Conversation messages"]')).not.toBeNull();
-    expect(container.textContent).toContain("Bootstrapped conversation message ready on frame 0.");
-    expect(container.querySelector('[data-testid="chat-composer-input"]')).not.toBeNull();
-
-    // Simulate initial healthy WebSocket open right after mount (~500ms after bootstrap).
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(500);
-      const openAt = Date.now();
-      await client.invalidateQueries({
-        type: "active",
-        predicate: (query) =>
-          shouldReconcileOnInitialHealthyOpen(COMPANY_ID, query, {
-            now: openAt,
-            isRestoredSavedRead: isRestoredSavedRead(client, query.queryKey),
-            onAttentionSurface: false,
-          }),
-      }, { cancelRefetch: false });
       await vi.advanceTimersByTimeAsync(2_000);
     });
 
-    // 2. Zero redundant requests for issue detail/core, recent-comments, activity, or runs
-    // during the fresh bootstrap window.
-    const redundantRequests = requests.filter((req) =>
-      req.includes(`/api/issues/${CHAT_ID}?view=core`) ||
-      req === `GET /api/issues/${CHAT_ID}` ||
-      req === `GET /api/issues/${CHAT_KEY}` ||
-      req.includes(`/api/issues/${CHAT_ID}/recent-comments`) ||
-      req.includes(`/api/issues/${CHAT_ID}/activity`) ||
-      req.includes(`/api/issues/${CHAT_ID}/runs`),
-    );
-    expect(redundantRequests).toEqual([]);
-  });
-
-  it("still reconciles bootstrapped chat queries on explicit invalidation and when stale on initial WebSocket open", () => {
-    const now = 200_000;
-    const freshState = { data: [], dataUpdatedAt: now - 1_000, fetchStatus: "idle" };
-    const staleState = { data: [], dataUpdatedAt: now - INITIAL_HEALTHY_OPEN_FRESH_MS - 1, fetchStatus: "idle" };
-
-    const chatBootstrapKeys = [
-      [...queryKeys.issues.detail(CHAT_ID), "core"],
-      [...queryKeys.issues.comments(CHAT_ID), "recent"],
-      [...queryKeys.issues.activity(CHAT_ID), "recent"],
-      [...queryKeys.issues.runs(CHAT_ID), "recent-window"],
-      ["issues", "comment-inputs", CHAT_ID, "batch", [COMMENT_ID]],
-      queryKeys.issues.interactions(CHAT_ID),
-      queryKeys.issues.attachments(CHAT_ID),
-      queryKeys.issues.workProducts(CHAT_ID),
-      [...queryKeys.issues.documents(CHAT_ID), "plan"],
-    ];
-
-    for (const key of chatBootstrapKeys) {
-      expect(
-        shouldReconcileOnInitialHealthyOpen(COMPANY_ID, { queryKey: key, state: freshState }, { now, isRestoredSavedRead: false }),
-        `fresh ${JSON.stringify(key)}`,
-      ).toBe(false);
-      expect(
-        shouldReconcileOnInitialHealthyOpen(COMPANY_ID, { queryKey: key, state: staleState }, { now, isRestoredSavedRead: false }),
-        `stale ${JSON.stringify(key)}`,
-      ).toBe(true);
-      expect(
-        shouldReconcileOnInitialHealthyOpen(COMPANY_ID, { queryKey: key, state: freshState }, { now, isRestoredSavedRead: true }),
-        `restored ${JSON.stringify(key)}`,
-      ).toBe(true);
-    }
+    expect(requests.filter((req) => req === `GET /api/issues/${CHAT_ID}`)).toHaveLength(1);
   });
 });

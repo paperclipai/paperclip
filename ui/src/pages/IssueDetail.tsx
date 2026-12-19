@@ -3623,11 +3623,24 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const conversationSecondaryReady =
     !paginatedConversation || (Boolean(issueId) && conversationSecondaryReadyIssueId === issueId);
   const secondaryQueriesReady = postPaintReady && conversationSecondaryReady;
+  const cachedRecentRunWindow = issueId
+    ? queryClient.getQueryData<RecentIssueRunWindow>(recentIssueRunWindowQueryKey(issueId))
+    : undefined;
+  const recentRunMayNeedRecovery = knownRecentIssueRuns(cachedRecentRunWindow).some(
+    (run) =>
+      run.status === "failed" ||
+      run.status === "timed_out" ||
+      run.status === "cancelled" ||
+      run.status === "scheduled_retry" ||
+      Boolean(run.errorCode || run.scheduledRetryAt),
+  );
   const skipFullDetailForFreshConversation =
     paginatedConversation &&
     Boolean(issueId) &&
     coreIssueQuery.isFetched &&
     !coreIssueQuery.isStale &&
+    coreIssueQuery.data?.status !== "blocked" &&
+    !recentRunMayNeedRecovery &&
     !queryClient.getQueryState(queryKeys.issues.detail(issueId!))?.isInvalidated;
   const issueQuery = useQuery({
     ...getIssueDetailQueryOptions(queryClient, issueId!, {

@@ -919,20 +919,6 @@ function isInitialOpenFreshSkippableQuery(
     startsWithQueryKey(queryKey, ["tools", "gateways", companyId]) ||
     startsWithQueryKey(queryKey, ["issues", "live-runs"]) ||
     startsWithQueryKey(queryKey, ["issues", "active-run"]) ||
-    // Freshly bootstrapped first-frame chat reads (seeded by chat-bootstrap or
-    // by-prefix/.../bootstrap) do not need an immediate redundant refetch when
-    // the initial WebSocket opens milliseconds later. Reconnects, tab returns,
-    // restored saved reads, stale reads (>= INITIAL_HEALTHY_OPEN_FRESH_MS), and
-    // full issue detail (`["issues", "detail", ref]`) still reconcile.
-    (queryKey[0] === "issues" && queryKey[1] === "detail" && queryKey.length === 4 && queryKey[3] === "core") ||
-    (queryKey[0] === "issues" && queryKey[1] === "comments" && queryKey.length === 4 && queryKey[3] === "recent") ||
-    (queryKey[0] === "issues" && queryKey[1] === "activity" && queryKey.length === 4 && queryKey[3] === "recent") ||
-    (queryKey[0] === "issues" && queryKey[1] === "runs" && queryKey.length === 4 && queryKey[3] === "recent-window") ||
-    startsWithQueryKey(queryKey, ["issues", "comment-inputs"]) ||
-    startsWithQueryKey(queryKey, ["issues", "interactions"]) ||
-    startsWithQueryKey(queryKey, ["issues", "attachments"]) ||
-    startsWithQueryKey(queryKey, ["issues", "work-products"]) ||
-    (queryKey[0] === "issues" && queryKey[1] === "documents" && queryKey.length === 4 && queryKey[3] === "plan") ||
     startsWithQueryKey(queryKey, ["issues", "decision-receipts"]) ||
     startsWithQueryKey(queryKey, ["issues", "chat-handoffs"]) ||
     startsWithQueryKey(queryKey, ["issues", "pending-questions"]) ||
