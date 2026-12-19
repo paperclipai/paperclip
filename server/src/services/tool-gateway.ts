@@ -4267,6 +4267,7 @@ export function createToolGatewayService(
     candidateConnectionIds?: ReadonlySet<string>,
     candidateConnections?: ReadonlyArray<typeof toolConnections.$inferSelect>,
     runCandidates?: readonly RunCatalogCandidate[],
+    preloadedGuestBotConnection?: Promise<string | null>,
   ): Promise<ToolGatewayDescriptor[]> {
     if (candidateConnectionIds?.size === 0) return [];
     // Only guidance and skill authorization supply connection rows. Their schema-free
@@ -4293,7 +4294,7 @@ export function createToolGatewayService(
           return [];
         }
         const [guestBotConnection, catalogResult] = await Promise.all([
-          measureRunPhase("connectors.discovery.github", () =>
+          preloadedGuestBotConnection ?? measureRunPhase("connectors.discovery.github", () =>
             cachedInToolDiscoveryScope(
               scope,
               scope?.guestBotConnection ?? null,
@@ -4337,6 +4338,7 @@ export function createToolGatewayService(
           ]);
           const signInRequired = new Set(signInRows.map((row) => row.connectionId));
           connectedTools = connectedTools.filter((tool) => !tool.connectionId || !signInRequired.has(tool.connectionId));
+          const resolvedGrants = new Map<string, Awaited<ReturnType<typeof resolveConnectionGrant>>>();
           if (runCandidates) {
             const eligible = session.identityContextId ? connections : await filterResolvedGitHubConnectionsForRun({
               db, companyId: session.companyId, agentId: session.agentId!, responsibleUserId: session.responsibleUserId, connections,
@@ -4345,6 +4347,7 @@ export function createToolGatewayService(
             await Promise.all(eligible.map(async (connection) => {
               try {
                 const grant = await resolveConnectionGrant(session, connection, false);
+                resolvedGrants.set(connection.id, grant);
                 authorized.set(connection.id, connectionInstructionBlock({ connection, grantId: grant.id }));
               } catch (error) {
                 if (!(error instanceof ToolGatewayHttpError) || error.status >= 500) throw error;
@@ -4360,7 +4363,10 @@ export function createToolGatewayService(
           if (googleWorkspaceConnections.length) {
             const scopesByConnectionId = new Map(await Promise.all(googleWorkspaceConnections.map(async (connection) => {
               let scopes: string[] = [];
-              try { scopes = googleWorkspaceGrantedScopes(await resolveConnectionGrant(session, connection, false)); }
+              try {
+                const grant = resolvedGrants.get(connection.id) ?? await resolveConnectionGrant(session, connection, false);
+                scopes = googleWorkspaceGrantedScopes(grant);
+              }
               catch { /* Missing identity or consent never contributes tools. */ }
               return [connection.id, scopes] as const;
             })));
@@ -4393,19 +4399,24 @@ export function createToolGatewayService(
         session.agentId !== binding.agentId || session.runId !== binding.runId || session.issueId !== binding.issueId) {
       throw new ToolGatewayHttpError(403, "Invalid tool session for this run", "run_tool_scope_mismatch");
     }
-    const [run] = await db.select({
-      issueId: boundRunIssueIdSql(), responsibleUserId: heartbeatRuns.responsibleUserId,
-      workMode: issues.workMode, projectId: issues.projectId,
-    }).from(heartbeatRuns).leftJoin(issues, and(
-      eq(issues.companyId, heartbeatRuns.companyId), sql`${issues.id}::text = ${boundRunIssueIdSql()}`,
-    )).where(and(
-      eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
-    ));
+    const [runResult, agentResult] = await Promise.allSettled([
+      db.select({
+        issueId: boundRunIssueIdSql(), responsibleUserId: heartbeatRuns.responsibleUserId,
+        workMode: issues.workMode, projectId: issues.projectId,
+      }).from(heartbeatRuns).leftJoin(issues, and(
+        eq(issues.companyId, heartbeatRuns.companyId), sql`${issues.id}::text = ${boundRunIssueIdSql()}`,
+      )).where(and(
+        eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
+      )),
+      assertAgentInCompany(binding.companyId, binding.agentId, binding.runId),
+    ]);
+    if (runResult.status === "rejected") throw runResult.reason;
+    const [run] = runResult.value;
     if (!run || run.issueId !== session.issueId || (run.issueId && (!run.workMode || run.projectId !== session.projectId))) {
       throw new ToolGatewayHttpError(403, "Run task changed", "run_tool_scope_mismatch");
     }
     if (!session.identityContextId) session.responsibleUserId = run.responsibleUserId;
-    await assertAgentInCompany(binding.companyId, binding.agentId, binding.runId);
+    if (agentResult.status === "rejected") throw agentResult.reason;
     return run.workMode ?? "standard";
   }
 
@@ -4415,7 +4426,7 @@ export function createToolGatewayService(
   ) {
     signal?.throwIfAborted();
     const mode = verifiedMode ?? await verifyRunToolBinding(session, binding);
-    if (catalogEntryIds.length > 20 || catalogEntryIds.some(id => !uuidPattern.test(id))) {
+    if (catalogEntryIds.length > 256 || catalogEntryIds.some(id => !uuidPattern.test(id))) {
       throw new ToolGatewayHttpError(400, "Invalid tool candidate batch", "run_tool_candidates_invalid");
     }
     if (mode === "skill_test" || !catalogEntryIds.length) return [];
@@ -4436,13 +4447,16 @@ export function createToolGatewayService(
     const channelIds = new Set(channels.map(row => row.connectionId));
     const ordinary = rows.filter(row => !channelIds.has(row.connectionId));
     const candidates = await measureToolDiscovery(work => toolDiscoveryScheduler.run(work, signal), async () => {
-      const [tools, github, slack, voice] = await Promise.all([
-        ordinary.length ? connectionToolsForContext(session, undefined, undefined, ordinary) : Array<ToolGatewayDescriptor>(),
-        githubBotToolsForSession(db, session, channelIds, catalogEntryIds),
-        slackToolsForSession(db, session, channelIds, catalogEntryIds),
-        spekoToolsForSession(db, session, channelIds, catalogEntryIds),
+      const guestBotPromise = (ordinary.length || channelIds.size)
+        ? measureRunPhase("connectors.discovery.github", () => githubGuestBotConnectionForSession(db, session))
+        : Promise.resolve(null);
+      const [tools, github, slack, voice, guestBot] = await Promise.all([
+        ordinary.length ? connectionToolsForContext(session, undefined, undefined, ordinary, guestBotPromise) : Array<ToolGatewayDescriptor>(),
+        channelIds.size ? githubBotToolsForSession(db, session, channelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
+        channelIds.size ? slackToolsForSession(db, session, channelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
+        channelIds.size ? spekoToolsForSession(db, session, channelIds, catalogEntryIds) : Array<ToolGatewayDescriptor>(),
+        guestBotPromise,
       ]);
-      const guestBot = channelIds.size ? await githubGuestBotConnectionForSession(db, session) : null;
       const channelEntries = new Map(channels.map(row => [row.id, row]));
       for (const tool of [...github, ...slack, ...voice]) {
         const entry = tool.catalogEntryId && channelEntries.get(tool.catalogEntryId);
@@ -4454,7 +4468,7 @@ export function createToolGatewayService(
     });
     const visible = candidates.filter(tool => mode === "standard" || tool.risk === "read");
     if (purpose === "invocation") return visible;
-    return buildToolsForContext(session, signal, new Set(visible.map(t => t.name)), visible, true);
+    return buildToolsForContext(session, signal, new Set(visible.map(t => t.name)), visible, true, true);
   }
 
   function referenceCodec(session: ToolGatewaySession) {
@@ -4488,10 +4502,11 @@ export function createToolGatewayService(
     candidateToolNames?: ReadonlySet<string>,
     preloadedConnectionTools?: ToolGatewayDescriptor[],
     connectionsOnly = false,
+    agentVerified = false,
   ): Promise<ToolGatewayDescriptor[]> {
     signal?.throwIfAborted();
     const [, connectionTools, agentTools] = await Promise.all([
-      session.agentId
+      session.agentId && !agentVerified
         ? measureRunPhase("connectors.discovery.agent", () => assertAgentInCompany(session.companyId, session.agentId!, session.runId))
         : Promise.resolve(),
       preloadedConnectionTools ?? connectionToolsForContext(session),
@@ -13110,8 +13125,13 @@ export function createToolGatewayService(
       actorId?: string;
       createdByUserId?: string | null;
     }): Promise<ToolGatewaySession> {
-      await assertAgentInCompany(input.companyId, input.agentId);
-      const { issueId, projectId } = await resolveRunContext(input);
+      const [agentCheck, runContextResult] = await Promise.allSettled([
+        assertAgentInCompany(input.companyId, input.agentId),
+        resolveRunContext(input),
+      ]);
+      if (agentCheck.status === "rejected") throw agentCheck.reason;
+      if (runContextResult.status === "rejected") throw runContextResult.reason;
+      const { issueId, projectId } = runContextResult.value;
       const now = new Date();
       const sessionId = randomUUID();
       const token = generateGatewayToken(sessionId);
