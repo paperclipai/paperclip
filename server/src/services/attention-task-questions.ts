@@ -129,22 +129,54 @@ export async function loadTaskQuestions(
     summaryStubs,
   );
 
+  const companyAgentRowsPromise = needsCompanyAgents
+    ? loadCompanyAgents(readDb, companyId)
+    : Promise.resolve([]);
+  // Start audience context lookup as soon as readable issues and agent
+  // invokability are known, overlapping with company config, dismissals,
+  // retention, and triage while never passing unreadable issue IDs.
+  const readableContextPromise = Promise.all([fetchedIssuesPromise, companyAgentRowsPromise]).then(
+    async ([fetchedIssues, companyAgentRows]) => {
+      const companyAgentMap = new Map(companyAgentRows.map((agent) => [agent.id, agent]));
+      const invokabilityCache = new Map<string, boolean>();
+      const isAgentInvokable = (agentId: string) => {
+        const cached = invokabilityCache.get(agentId);
+        if (cached !== undefined) return cached;
+        const result = evaluateAgentInvokability(companyAgentMap.get(agentId), companyAgentRows).invokable;
+        invokabilityCache.set(agentId, result);
+        return result;
+      };
+      const readableInteractionRows = feedInteractionRows.filter(
+        (row) =>
+          (row.addresseeAgentId === null || !isAgentInvokable(row.addresseeAgentId))
+          && fetchedIssues.has(row.issueId),
+      );
+      if (readableInteractionRows.length === 0) {
+        return {
+          fetchedIssues,
+          companyAgentMap,
+          readableInteractionRows,
+          audienceContext: new Map<string, IssueAudienceContext>(),
+        };
+      }
+      const readableIssueIds = [...new Set(readableInteractionRows.map((row) => row.issueId))];
+      const audienceContext = await deps.resolveIssueAudienceContextMap(readDb, companyId, readableIssueIds);
+      return { fetchedIssues, companyAgentMap, readableInteractionRows, audienceContext };
+    },
+  );
+
   const [
     readCondition,
     companyConfig,
     dismissals,
-    companyAgentRows,
-    fetchedIssues,
-    audienceContext,
+    readableContext,
     archivedRows,
     allTriageRows,
   ] = await Promise.all([
     readConditionPromise,
     deps.loadCompanyAttentionConfig(readDb, companyId),
     deps.dismissalByKey(readDb, companyId, options.userId),
-    needsCompanyAgents ? loadCompanyAgents(readDb, companyId) : Promise.resolve([]),
-    fetchedIssuesPromise,
-    deps.resolveIssueAudienceContextMap(readDb, companyId, candidateIssueIds),
+    readableContextPromise,
     retentionPredicate
       ? readDb
           .select({
@@ -167,19 +199,7 @@ export async function loadTaskQuestions(
       : Promise.resolve([]),
   ]);
 
-  const companyAgentMap = new Map(companyAgentRows.map((agent) => [agent.id, agent]));
-  const invokabilityCache = new Map<string, boolean>();
-  const isAgentInvokable = (agentId: string) => {
-    const cached = invokabilityCache.get(agentId);
-    if (cached !== undefined) return cached;
-    const result = evaluateAgentInvokability(companyAgentMap.get(agentId), companyAgentRows).invokable;
-    invokabilityCache.set(agentId, result);
-    return result;
-  };
-  const readableInteractionRows = feedInteractionRows.filter((row) =>
-    (row.addresseeAgentId === null || !isAgentInvokable(row.addresseeAgentId))
-    && fetchedIssues.has(row.issueId),
-  );
+  const { fetchedIssues, companyAgentMap, readableInteractionRows, audienceContext } = readableContext;
   if (readableInteractionRows.length === 0) return [];
 
   const archivedAtByKey = new Map<string, string>();
