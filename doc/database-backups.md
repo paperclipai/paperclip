@@ -43,6 +43,22 @@ Environment overrides:
   stale-backup warning threshold
 - `PAPERCLIP_DB_BACKUP_ALERT_FILE=/path/to/failure-marker` lets external cron
   wrappers surface the last failed backup in `/api/health`
+- Backup resource limits. Each one is off until you set it. A zero, empty or
+  non-numeric value leaves it off. They apply to automatic backups and to
+  `db:backup`:
+  - `PAPERCLIP_BACKUP_MIN_FREE_BYTES=<bytes>` refuses to start a backup when free
+    space in the backup directory is below this floor, and stops a running
+    backup that takes free space below it.
+  - `PAPERCLIP_BACKUP_FREE_SPACE_MULTIPLIER=<n>` refuses to start a backup unless
+    free space is at least `n` times the database size (for example `3`).
+  - `PAPERCLIP_BACKUP_MAX_BYTES=<bytes>` stops a backup when the compressed
+    archive grows past this size.
+  - `PAPERCLIP_BACKUP_MAX_SECONDS=<seconds>` stops a backup that runs longer
+    than this.
+
+  A stopped backup leaves no archive. When any limit is set, a stopped backup
+  or a full disk during `pg_dump` does not start the slower JavaScript backup
+  engine. Without limits, a failed `pg_dump` falls back to the JavaScript engine.
 - `PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS=<days>` sets how long the
   terminal-workspace reaper waits after an issue tree becomes terminal before it
   archives the execution workspace and deletes the worktree. A person can reopen
