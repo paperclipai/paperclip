@@ -6,6 +6,7 @@ import { TaskAttachmentPanel } from "./TaskAttachmentPanel";
 import { focusPlanPane, scheduleTaskPaneScroll } from "./task-pane-focus";
 import { useQueryView } from "@/components/QueryView";
 import { useTaskBrowsers } from "@/hooks/useTaskBrowsers";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { notifyTaskPluginPanelClosed, taskPluginPanelActivationKey, taskPluginPanelId, type TaskPluginPanel } from "@/hooks/useTaskPluginPanels";
 import { PluginSlotMount } from "@/plugins/slots";
 import { TaskBrowserPanel } from "./TaskBrowserPanel";
@@ -693,8 +694,9 @@ function TaskSidePanelForScope({
     onTaskOpened?.();
   }, [controller.openTab, openTask, onTaskOpened]);
 
-  const launcherTasksQuery = useTaskPanelAllTasks(issue.companyId, tasksBrowsable && (launcherOpen || !activeTab));
-  const { assigneeName } = useTaskPanelPeople(tasksBrowsable ? issue.companyId : "");
+  const chatChromeReady = useChatInitialLoadSettled();
+  const launcherTasksQuery = useTaskPanelAllTasks(issue.companyId, chatChromeReady && tasksBrowsable && (launcherOpen || !activeTab));
+  const { assigneeName } = useTaskPanelPeople(chatChromeReady && tasksBrowsable ? issue.companyId : "");
 
   const recentFilesQuery = useQuery({
     queryKey: queryKeys.issues.fileResources(issue.id, {
@@ -704,7 +706,7 @@ function TaskSidePanelForScope({
       offset: 0,
     }),
     queryFn: () => fileResourcesApi.list(issue.id, { workspace: "auto", mode: "recent", limit: 5, offset: 0 }),
-    enabled: fileTabsEnabled && (launcherOpen || !activeTab),
+    enabled: chatChromeReady && fileTabsEnabled && (launcherOpen || !activeTab),
     staleTime: 15_000,
   });
 
