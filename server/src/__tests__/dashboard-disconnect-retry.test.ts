@@ -280,7 +280,7 @@ describe("dashboard read connection recovery", () => {
     expect(test.reads.filter((entry) => entry === "approvals")).toHaveLength(1);
   });
 
-  it("bounds wave retry rounds to two retries per failed read during a pool outage", async () => {
+  it("bounds persistent transient disconnects to two shared wave retry rounds without replaying budgetCounts", async () => {
     const outage = () => [disconnected(), disconnected(), disconnected()];
     const test = fixture(outage(), {
       readFailures: {
