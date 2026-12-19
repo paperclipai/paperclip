@@ -34,6 +34,10 @@ import {
   type DbOrTx,
   type RecordServiceActor,
 } from "./common.js";
+import {
+  isHigherTrustAgentForQuarantineRedaction,
+  resolveRecordWriteSourceTrust,
+} from "./trust-policy.js";
 import { resolveDatabaseOrThrow } from "./databases.js";
 import {
   hydrateCompanyRecordDetailInTx,
@@ -278,6 +282,7 @@ async function insertAndFinalizeRecordInTx(params: {
   }
   const position = params.position ?? (await computeNextRecordPosition(tx, companyId, database.id));
   const now = new Date();
+  const writeSourceTrust = resolveRecordWriteSourceTrust(actor);
   let recordRow: CompanyRecordRow;
   try {
     const [inserted] = await tx
@@ -297,6 +302,7 @@ async function insertAndFinalizeRecordInTx(params: {
         createdByAgentId: actor?.agentId ?? null,
         updatedByUserId: actor?.userId ?? null,
         updatedByAgentId: actor?.agentId ?? null,
+        sourceTrust: writeSourceTrust,
         createdAt: now,
         updatedAt: now,
       })
@@ -625,6 +631,7 @@ async function applyRecordPatchToExistingInTx(params: {
     });
   }
 
+  const writeSourceTrust = resolveRecordWriteSourceTrust(actor);
   let updatedRow: CompanyRecordRow;
   try {
     const [saved] = await tx
@@ -638,6 +645,7 @@ async function applyRecordPatchToExistingInTx(params: {
         ...(patch.externalRef !== undefined ? externalRefColumns(patch.externalRef) : {}),
         ...(patch.position !== undefined ? { position: patch.position } : {}),
         archivedAt: nextArchivedAt,
+        ...(writeSourceTrust ? { sourceTrust: writeSourceTrust } : {}),
         generation: existingRecord.generation + 1,
         updatedByUserId: actor?.userId ?? null,
         updatedByAgentId: actor?.agentId ?? null,
@@ -845,8 +853,12 @@ async function findExistingRecordForUpsertInTx(params: {
   database: RecordDatabaseRow;
   input: UpsertCompanyRecordInput;
   candidateNaturalKeyHash: string | null;
+  actor?: RecordServiceActor;
 }): Promise<CompanyRecordRow | null> {
-  const { tx, companyId, database, input, candidateNaturalKeyHash } = params;
+  const { tx, companyId, database, input, candidateNaturalKeyHash, actor } = params;
+  const nonQuarantinedLookup = isHigherTrustAgentForQuarantineRedaction(actor)
+    ? [sql`coalesce(${records.sourceTrust}->>'disposition', '') <> 'quarantined'`]
+    : [];
 
   // Tier 1: explicit id (strictly scoped to caller's company and target database)
   if (input.id) {
@@ -880,6 +892,7 @@ async function findExistingRecordForUpsertInTx(params: {
           eq(records.databaseId, database.id),
           eq(records.recordKey, input.recordKey),
           isNull(records.archivedAt),
+          ...nonQuarantinedLookup,
         ),
       )
       .for("update")
@@ -906,6 +919,7 @@ async function findExistingRecordForUpsertInTx(params: {
             : isNull(records.externalObjectType),
           eq(records.externalId, externalId),
           isNull(records.archivedAt),
+          ...nonQuarantinedLookup,
         ),
       )
       .for("update")
@@ -924,6 +938,7 @@ async function findExistingRecordForUpsertInTx(params: {
           eq(records.databaseId, database.id),
           eq(records.naturalKeyHash, candidateNaturalKeyHash),
           isNull(records.archivedAt),
+          ...nonQuarantinedLookup,
         ),
       )
       .for("update")
@@ -1018,6 +1033,7 @@ export async function upsertRecord(
       database,
       input,
       candidateNaturalKeyHash,
+      actor,
     });
     if (existing) {
       return updateMatchedRecord(existing);
@@ -1048,6 +1064,7 @@ export async function upsertRecord(
         database,
         input: { ...input, id: undefined, recordKey: undefined, externalRef: undefined },
         candidateNaturalKeyHash: precomputedCreateNaturalKeyHash,
+        actor,
       });
       if (existingByDefaultedNaturalKey) {
         return updateMatchedRecord(existingByDefaultedNaturalKey);
@@ -1104,6 +1121,7 @@ export async function upsertRecord(
         database,
         input,
         candidateNaturalKeyHash: createNaturalKeyHash ?? candidateNaturalKeyHash,
+        actor,
       });
       if (!racedRecord) {
         translateRecordUniqueViolation(err, database.path);
