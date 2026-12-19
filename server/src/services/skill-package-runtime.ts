@@ -93,7 +93,7 @@ export function skillPackageRuntime(db: Db) {
 
   // Resolve the committed file list before opening the package. Only a publisher
   // that actually needs to fill a staging directory pays for the file bodies.
-  async function prepare(version: StoredSkillVersion, markdown?: string) {
+  async function prepare(version: StoredSkillVersion) {
     const packageId = version.repositorySnapshotId ?? version.packageSnapshotId;
     let direct: { manifest: SkillPackageManifest; archive: Buffer } | undefined;
     const projected = await measureRunPhase("skills.repository.read", async (): Promise<ProjectedFile[]> => {
@@ -106,19 +106,8 @@ export function skillPackageRuntime(db: Db) {
           const manifest = direct?.manifest ?? await store.manifest(version.companyId, packageId);
           return repositoryRuntimeFiles(manifest, version.repositorySkillPath, await wrapper(version));
         }
-        // Catalog Markdown can replace the entire package only when its
-        // bytes, paths and mode reproduce the immutable receipt.
-        if (markdown !== undefined) {
-          const receipt = await store.descriptor(version.companyId, packageId);
-          if (receipt.storage?.fileCount === 1 && receipt.storage.totalBytes === Buffer.byteLength(markdown)) {
-            const candidate = skillPackageManifest([{ path: "SKILL.md", kind: "skill", content: markdown }]);
-            if (candidate.contentHash === receipt.contentHash && skillVersionUsesWholePackage(version, candidate)) {
-              return [{ ...candidate.files[0]!, generated: Buffer.from(markdown) }];
-            }
-          }
-          const candidate = await store.publication(version, receipt);
-          if (candidate && skillVersionUsesWholePackage(version, candidate.manifest)) direct = candidate;
-        }
+        const candidate = await store.publication(version, await store.descriptor(version.companyId, packageId));
+        if (candidate && skillVersionUsesWholePackage(version, candidate.manifest)) direct = candidate;
         return mappedFiles(version, direct?.manifest ?? await store.manifest(version.companyId, packageId));
       }
       const inline = await store.versionFiles(version);

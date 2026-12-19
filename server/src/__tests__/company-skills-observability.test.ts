@@ -102,7 +102,6 @@ describeDatabase("runtime skill observability", () => {
       ["heartbeat.prepare.configuration_skills", "task.execution_attempt"],
       ["skills.cache.acquire", "heartbeat.prepare.configuration_skills"],
       ["skills.rows", "heartbeat.prepare.configuration_skills"],
-      ["skills.version.read", "heartbeat.prepare.configuration_skills"],
       ["skills.version.materialize", "heartbeat.prepare.configuration_skills"],
       ["skills.repository.read", "skills.version.materialize"],
       ["skills.version.verify", "skills.version.materialize"],
@@ -113,7 +112,9 @@ describeDatabase("runtime skill observability", () => {
     expect(acquisition.status.code).not.toBe(SpanStatusCode.ERROR);
     // SDK timestamps can differ by less than a millisecond at this boundary.
     // Observe actual lifecycle order instead of comparing rounded wall clocks.
-    expect(lifecycle.indexOf("end:skills.cache.acquire")).toBeLessThan(lifecycle.indexOf("start:skills.rows"));
+    expect(lifecycle.indexOf("end:skills.rows")).toBeLessThan(lifecycle.indexOf("start:skills.cache.acquire"));
+    expect(lifecycle.indexOf("end:skills.cache.acquire")).toBeLessThan(lifecycle.indexOf("start:skills.version.materialize"));
+    expect(spans.some(value => value.name === "skills.version.read")).toBe(false);
     expect(new Set(spans.map(value => value.spanContext().traceId)).size).toBe(1);
     expect(spans.every(value => Object.keys(value.attributes).every(key => [
       "paperclip.task.run.run_id", "paperclip.execution.fileCount", "paperclip.execution.bytes",
@@ -142,7 +143,8 @@ describeDatabase("runtime skill observability", () => {
       expect(acquisitions[0]!.status.code).toBe(SpanStatusCode.ERROR);
       const configuration = spans.find(span => span.name === "heartbeat.prepare.configuration_skills");
       expect(acquisitions[0]!.parentSpanContext?.spanId).toBe(configuration?.spanContext().spanId);
-      expect(spans.some(span => span.name === "skills.rows")).toBe(false);
+      expect(spans.filter(span => span.name === "skills.rows")).toHaveLength(1);
+      expect(spans.some(span => span.name === "skills.version.materialize")).toBe(false);
     } finally { release.resolve(); await holder; }
     expect(await f.service.listRuntimeSkillEntries(f.companyId, f.options)).toMatchObject([{ sourceStatus: "available" }]);
   }, 30_000);

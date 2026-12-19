@@ -101,13 +101,14 @@ describeDatabase("environment managed skills", () => {
     const updated = { ...manifest, skills: [...manifest.skills!, extra], environmentDrivers:
       manifest.environmentDrivers!.map(driver => ({ ...driver, skillKeys: ["computer-use", extra.skillKey] })) };
     await db.update(plugins).set({ manifestJson: updated }).where(eq(plugins.id, pluginId));
+    await expect(environmentSkillConfig(db, companyId, environment, {}, false, true)).rejects.toMatchObject({ status: 422 });
     await environmentSkillConfig(db, companyId, environment, {});
     const empty = path.join(home, randomUUID());
     vi.stubEnv("PAPERCLIP_HOME", empty);
     const reads = vi.spyOn(getStorageService(), "getObject");
     const selects = vi.spyOn(db, "select");
     const prepare = async () => {
-      const selection = await environmentSkillConfig(db, companyId, environment, {}, true, true);
+      const selection = await environmentSkillConfig(db, companyId, environment, {}, false, true);
       return companySkillService(db).listRuntimeSkillEntries(companyId, {
         selectionConfig: selection.config, environmentRows: selection.environmentRows,
         snapshotLatest: true, publishVersion: publishSkillVersion,
@@ -118,21 +119,21 @@ describeDatabase("environment managed skills", () => {
       expect(selects).toHaveBeenCalledTimes(1);
       expect(entries).toHaveLength(2);
       expect(entries.every(entry => entry.sourceStatus === "available" && entry.versionId)).toBe(true);
-      expect(reads).toHaveBeenCalledTimes(2);
+      expect(reads).toHaveBeenCalledTimes(4);
       const desktop = entries.find(entry => entry.key.endsWith("/computer-use"))!;
       expect(await fs.readFile(path.join(desktop.source, "references/linux.md"), "utf8")).toBe("Use the installed cua-driver.");
       const handbook = entries.find(entry => entry.key.endsWith("/handbook"))!;
       const original = await fs.readFile(path.join(handbook.source, "SKILL.md"), "utf8");
       expect(original).toContain("# A handbook");
       expect(await prepare()).toEqual(entries);
-      expect(reads).toHaveBeenCalledTimes(2);
+      expect(reads).toHaveBeenCalledTimes(4);
       // A mutable copy with the right length must never override pinned bytes.
       await db.update(companySkills).set({ markdown: original.replace("handbook", "handboox") })
         .where(and(eq(companySkills.companyId, companyId), eq(companySkills.key, handbook.key)));
       await removeRuntimeAssetTree(handbook.source);
       const repaired = (await prepare()).find(entry => entry.key === handbook.key)!;
       expect(await fs.readFile(path.join(repaired.source, "SKILL.md"), "utf8")).toEqual(original);
-      expect(reads).toHaveBeenCalledTimes(4);
+      expect(reads).toHaveBeenCalledTimes(5);
       await db.update(plugins).set({ status: "disabled" }).where(eq(plugins.id, pluginId));
       await expect(prepare()).rejects.toMatchObject({ status: 422 });
     } finally {
