@@ -104,8 +104,14 @@ describeEmbeddedPostgres("routine suggestions recursive lineage performance and 
     const planNodes = await explainGenericPlan(ctx.db, cteQuery, { disableSeqScan: true });
     const issueScans = planNodes.filter((node) => node.relation === "issues");
     expect(issueScans).toHaveLength(2);
-    expect(issueScans.every((node) => node.type === "Index Scan" || node.type === "Bitmap Index Scan")).toBe(true);
-    expect(issueScans.some((node) => node.index === "issues_company_id_uq" || node.index === "issues_pkey")).toBe(true);
+    expect(issueScans.every((node) => node.type === "Index Scan" || node.type === "Bitmap Heap Scan")).toBe(true);
+    expect(
+      planNodes.some(
+        (node) =>
+          (node.type === "Index Scan" || node.type === "Bitmap Index Scan") &&
+          (node.index === "issues_company_id_uq" || node.index === "issues_pkey"),
+      ),
+    ).toBe(true);
     expect(planNodes.some((node) => node.type === "Seq Scan")).toBe(false);
 
     const batchRes = await captureClientQueries(ctx.db, () =>
