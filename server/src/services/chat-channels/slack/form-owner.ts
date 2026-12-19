@@ -6,6 +6,7 @@ import { HttpError } from "../../../errors.js";
 import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv, PaperclipCloudConnectorError } from "../../paperclip-cloud-connector.js";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { type AnyPgColumn } from "drizzle-orm/pg-core";
 import { chatActions, chatEndpoints, chatPublications, issueThreadInteractions, toolConnections, type Db } from "@paperclipai/db";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "../../delivery-work-notifications.js";
 import { resolveChatQuestionFormOpen, type ResolvedChatQuestionFormOpen } from "../../chat-question-forms.js";
@@ -18,6 +19,19 @@ import { slackFormConnectorIdentity, type SlackFormConnectorIdentity } from "./c
 
 type Tx = Pick<Db, "select" | "insert" | "update">;
 export const SLACK_FORM_ENROLLMENT_PENDING_REASON = "form_publication_enrollment_pending";
+export function isDeferredSlackFormEnrollmentPublication(table: {
+  state: AnyPgColumn;
+  redactedError: AnyPgColumn;
+  nextAttemptAt: AnyPgColumn;
+  payload: AnyPgColumn;
+}) {
+  return and(
+    eq(table.state, "retry"),
+    eq(table.redactedError, SLACK_FORM_ENROLLMENT_PENDING_REASON),
+    isNotNull(table.nextAttemptAt),
+    sql`${table.payload}->>'interactionId' is not null`,
+  );
+}
 export async function clearWaitingSlackFormPublicationDeadlines(
   tx: Pick<Db, "update">,
   endpoint: { companyId: string; id: string },
