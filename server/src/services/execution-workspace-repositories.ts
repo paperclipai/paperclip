@@ -124,20 +124,35 @@ export function executionWorkspaceRepositoryService(db: Db) {
     return measureRunPhase("workspace.repository.current_policy", async () => {
       const { issue, workspace } = input;
       const agentId = input.agentId ?? issue.assigneeAgentId;
-      const [agent] = agentId ? await measureRunPhase("workspace.repository.db.agent", () => reader.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, issue.companyId)))) : [];
-      if (agentId && !agent) throw forbidden("Task repository agent is unavailable");
-      const [project] = issue.projectId ? await measureRunPhase("workspace.repository.db.project", () => reader.select().from(projects).where(and(eq(projects.id, issue.projectId!), eq(projects.companyId, issue.companyId)))) : [];
-      const [workspaceSourceProject] = workspace?.projectId ? await measureRunPhase("workspace.repository.db.project", () => reader.select().from(projects).where(and(eq(projects.id, workspace.projectId!), eq(projects.companyId, issue.companyId)))) : [];
       const runId = input.runId ?? issue.executionRunId;
-      const [run] = runId ? await measureRunPhase("workspace.repository.db.run", () => reader.select(taskRepositoryRunColumns).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, issue.companyId)))) : [];
+      const workspaceProjectId = workspace?.projectId ?? null;
+      const shareProject = Boolean(issue.projectId && workspaceProjectId && workspaceProjectId === issue.projectId);
+      const [[agent], [project], [distinctWorkspaceSourceProject], [run]] = await Promise.all([
+        agentId
+          ? measureRunPhase("workspace.repository.db.agent", () => reader.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, issue.companyId))))
+          : Promise.resolve([]),
+        issue.projectId
+          ? measureRunPhase("workspace.repository.db.project", () => reader.select().from(projects).where(and(eq(projects.id, issue.projectId!), eq(projects.companyId, issue.companyId))))
+          : Promise.resolve([]),
+        workspaceProjectId && !shareProject
+          ? measureRunPhase("workspace.repository.db.project", () => reader.select().from(projects).where(and(eq(projects.id, workspaceProjectId), eq(projects.companyId, issue.companyId))))
+          : Promise.resolve([]),
+        runId
+          ? measureRunPhase("workspace.repository.db.run", () => reader.select(taskRepositoryRunColumns).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, issue.companyId))))
+          : Promise.resolve([]),
+      ]);
+      if (agentId && !agent) throw forbidden("Task repository agent is unavailable");
+      const workspaceSourceProject = shareProject ? project : distinctWorkspaceSourceProject;
       return requiresAnonymousRepositoryAcquisition({ companyId: issue.companyId, issue, agent, project,
         workspaceSourceProject, run, agentId, runId, explicitRunId: input.runId });
     });
   }
   async function assertCurrentControllerAcquisition(input: { companyId: string; issueId: string; workspaceId: string; agentId: string; runId: string }) {
     return measureRunPhase("workspace.repository.acquisition", async () => {
-      const [issue] = await measureRunPhase("workspace.repository.db.issue", () => db.select().from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))));
-      const [workspace] = await measureRunPhase("workspace.repository.db.workspace", () => db.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, input.workspaceId), eq(executionWorkspaces.companyId, input.companyId))));
+      const [[issue], [workspace]] = await Promise.all([
+        measureRunPhase("workspace.repository.db.issue", () => db.select().from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)))),
+        measureRunPhase("workspace.repository.db.workspace", () => db.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, input.workspaceId), eq(executionWorkspaces.companyId, input.companyId)))),
+      ]);
       if (!issue || !workspace || issue.executionWorkspaceId !== workspace.id) throw forbidden("Task repository workspace binding is unavailable");
       if (await requiresAnonymousAcquisition(db, { issue, workspace, agentId: input.agentId, runId: input.runId })) throw forbidden(controllerAcquisitionMessage);
     });
@@ -218,17 +233,19 @@ export function executionWorkspaceRepositoryService(db: Db) {
    */
   async function inheritSelections(input: { companyId: string; issueId: string; workspaceId: string }) {
     return db.transaction(async tx => {
-      const [workspace] = await tx.select({ id: executionWorkspaces.id, sourceIssueId: executionWorkspaces.sourceIssueId })
-        .from(executionWorkspaces).where(and(eq(executionWorkspaces.id, input.workspaceId),
-          eq(executionWorkspaces.companyId, input.companyId))).for("update");
+      const [[workspace], [existing], [task]] = await Promise.all([
+        tx.select({ id: executionWorkspaces.id, sourceIssueId: executionWorkspaces.sourceIssueId })
+          .from(executionWorkspaces).where(and(eq(executionWorkspaces.id, input.workspaceId),
+            eq(executionWorkspaces.companyId, input.companyId))).for("update"),
+        tx.select({ id: executionWorkspaceRepositories.id }).from(executionWorkspaceRepositories)
+          .where(and(eq(executionWorkspaceRepositories.companyId, input.companyId),
+            eq(executionWorkspaceRepositories.executionWorkspaceId, input.workspaceId))).limit(1),
+        tx.select({ parentId: issues.parentId, privacyParentIssueId: issues.privacyParentIssueId,
+          projectId: issues.projectId })
+          .from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))),
+      ]);
       if (!workspace || workspace.sourceIssueId !== input.issueId) return 0;
-      const [existing] = await tx.select({ id: executionWorkspaceRepositories.id }).from(executionWorkspaceRepositories)
-        .where(and(eq(executionWorkspaceRepositories.companyId, input.companyId),
-          eq(executionWorkspaceRepositories.executionWorkspaceId, input.workspaceId))).limit(1);
       if (existing) return 0;
-      const [task] = await tx.select({ parentId: issues.parentId, privacyParentIssueId: issues.privacyParentIssueId,
-        projectId: issues.projectId })
-        .from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)));
       const sourceIssueId = task?.privacyParentIssueId ?? task?.parentId;
       if (!sourceIssueId) return 0;
       const [source] = await tx.select({ executionWorkspaceId: issues.executionWorkspaceId, projectId: issues.projectId })
@@ -272,8 +289,10 @@ export function executionWorkspaceRepositoryService(db: Db) {
   }
   async function publicationBinding(reader: Db | DbTransaction, input: PublicationInput, verifyDirectory = true) {
     return measureRunPhase("workspace.repository.binding", async () => {
-      const [issue] = await measureRunPhase("workspace.repository.db.issue", () => reader.select().from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))));
-      const [workspace] = await measureRunPhase("workspace.repository.db.workspace", () => reader.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, input.workspaceId), eq(executionWorkspaces.companyId, input.companyId))));
+      const [[issue], [workspace]] = await Promise.all([
+        measureRunPhase("workspace.repository.db.issue", () => reader.select().from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)))),
+        measureRunPhase("workspace.repository.db.workspace", () => reader.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, input.workspaceId), eq(executionWorkspaces.companyId, input.companyId)))),
+      ]);
       const remoteAuthority = readRemoteWorkspaceAuthority(workspace?.metadata);
       if (!issue || !workspace || issue.executionWorkspaceId !== workspace.id || !workspace.cwd
         || (verifyDirectory && (remoteAuthority
