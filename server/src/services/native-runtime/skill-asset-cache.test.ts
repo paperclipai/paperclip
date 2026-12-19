@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as locks from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { materializeAsset, materializeSelectedSkills } from "./runtime-context.js";
-import { runtimeAssetPaths, runtimeAssetRetention, withRuntimeAssetUse } from "./runtime-asset-retention.js";
+import { removeRuntimeAssetTree, runtimeAssetPaths, runtimeAssetRetention, withRuntimeAssetUse } from "./runtime-asset-retention.js";
 import { cachedSkillAsset, forgetPublishedAsset, installedSkillAvailable, verifyCachedPublishedAsset } from "./skill-asset-cache.js";
 
 const temporaryRoots: string[] = [];
@@ -83,8 +83,7 @@ describe("skill-asset-cache", () => {
   it("shares one publication lock when concurrent readers lose a leased installation", async () => {
     const files = [{ path: "SKILL.md", content: Buffer.from("recover"), mode: 0o444 }];
     const bundle = await materializeAsset(files, "skill");
-    await makeTreeWritable(bundle.rootPath);
-    await rm(bundle.rootPath, { recursive: true });
+    await removeRuntimeAssetTree(bundle.rootPath);
     const publish = vi.spyOn(locks, "withDirectoryPublicationLock");
     const copies = await Promise.all(Array.from({ length: 8 }, () => materializeAsset(files, "skill")));
     expect(copies).toEqual(Array(8).fill(bundle));
@@ -125,6 +124,7 @@ describe("skill-asset-cache", () => {
     await fs.rename(bundle.rootPath, outside);
     await symlink(outside, bundle.rootPath);
     expect(await installedSkillAvailable(bundle)).toBe(false);
+    await expect(removeRuntimeAssetTree(bundle.rootPath)).rejects.toThrow("Unsafe runtime asset directory");
     await expect(materializeAsset([file], "skill")).rejects.toThrow("not a plain directory");
     expect(await fs.readFile(path.join(outside, file.path), "utf8")).toBe("skill");
   });
