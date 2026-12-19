@@ -5,6 +5,7 @@
 // building the release half's promoted-run snapshot.
 
 import { extractWakeCommentIds, WAKE_COMMENT_IDS_KEY, wakeChatConversationsConflict } from "../../run-dispatch/index.js";
+import { EXECUTION_STAGE_FOLLOW_UP_AGENT_ID_KEY } from "../../../lib/queued-comment-context.js";
 import { parseObject, readNonEmptyString } from "./values.js";
 
 const PAPERCLIP_WAKE_PAYLOAD_KEY = "paperclipWake";
@@ -67,6 +68,14 @@ function mergeWakeCommentIds(...values: Array<unknown>): string[] {
 
 export function hasInteractionContinuationWakeContext(contextSnapshot: Record<string, unknown>): boolean {
   return INTERACTION_CONTINUATION_CONTEXT_KEYS.some((key) => readNonEmptyString(contextSnapshot[key]));
+}
+
+export function hasExecutionStageFollowUpWakeContext(
+  contextSnapshot: Record<string, unknown>,
+  agentId: string,
+): boolean {
+  const followUpAgentId = readNonEmptyString(contextSnapshot[EXECUTION_STAGE_FOLLOW_UP_AGENT_ID_KEY]);
+  return followUpAgentId !== null && followUpAgentId === agentId;
 }
 
 /**

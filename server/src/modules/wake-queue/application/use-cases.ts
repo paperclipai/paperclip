@@ -371,6 +371,7 @@ async function promoteDeferredWake(
   const freshDeferredCommentIds = workingCandidate.deferredCommentIds.filter(id => !bindingOnlyCommentIds.has(id));
   const freshQueuedCommentIds = workingCandidate.queuedCommentIds.filter(id => !bindingOnlyCommentIds.has(id));
   if (
+    !workingCandidate.executionStageFollowUp &&
     !workingCandidate.authorizedFailedChatRetry &&
     freshDeferredCommentIds.length > 0 &&
     (currentIssue.status === "done" || currentIssue.status === "cancelled")
@@ -413,6 +414,7 @@ async function promoteDeferredWake(
   let reopenForAnswer = false;
   if (
     !shouldReopen &&
+    !workingCandidate.executionStageFollowUp &&
     currentIssue.status === "done" &&
     workingCandidate.requestedByActorType === "user" &&
     workingCandidate.agentId === currentIssue.assigneeAgentId
@@ -440,6 +442,7 @@ async function promoteDeferredWake(
   if (
     !shouldReopen &&
     !onboardingResultReport &&
+    !workingCandidate.executionStageFollowUp &&
     (currentIssue.status === "done" || currentIssue.status === "cancelled") &&
     workingCandidate.agentId === currentIssue.assigneeAgentId
   ) {

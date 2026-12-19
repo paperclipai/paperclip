@@ -75,7 +75,7 @@ import {
 } from "../../../lib/queued-comment-context.js";
 import { CHAT_CONVERSATION_ID_KEY, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { deferredWakeHoldsNoOtherConversation, otherConversationCommentIds, splitOtherConversationMessages } from "./chat-conversation-batch.js";
-import { hasInteractionContinuationWakeContext } from "../domain/context.js";
+import { hasExecutionStageFollowUpWakeContext, hasInteractionContinuationWakeContext } from "../domain/context.js";
 import { decidePreDrain, type PreDrainFacts } from "../domain/policy.js";
 import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
@@ -225,9 +225,11 @@ function toDeferredWakeCandidate(row: typeof agentWakeupRequests.$inferSelect): 
     // completed run already received them, nothing is left to start, and a
     // reviewed chat run with no message cannot be attested.
     (queuedReason === EXTERNAL_CHAT_MESSAGE_WAKE_REASON && payload.mutation === EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION);
+  const executionStageFollowUp = hasExecutionStageFollowUpWakeContext(deferredContextSeed, row.agentId);
   const preservesIndependentContinuation =
     hasInteractionContinuationWakeContext(deferredContextSeed) ||
     deferredContextSeed.resumeIntent === true ||
+    executionStageFollowUp ||
     !queuedWakeIsCommentOnly;
 
   return {
@@ -242,6 +244,7 @@ function toDeferredWakeCandidate(row: typeof agentWakeupRequests.$inferSelect): 
     payload,
     queuedCommentIds,
     preservesIndependentContinuation,
+    executionStageFollowUp,
     deferredContextSeed,
     deferredCommentIds,
     wakeReason,
