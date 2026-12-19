@@ -229,8 +229,7 @@ function buildMatchedRunsUnionSql(input: {
       recent_activity_rows as (
         select al.run_id
         from ${activityLog} al
-        cross join direct_bounds db
-        where db.direct_count < ${limitLiteral}
+        where (select direct_count from direct_bounds) < ${limitLiteral}
           and al.company_id = ${companyId}::uuid
           and al.entity_type = 'issue'
           and al.entity_id = ${issueIdTextExpr}
@@ -241,13 +240,12 @@ function buildMatchedRunsUnionSql(input: {
       activity_candidate_runs as (
         select distinct al.run_id
         from ${activityLog} al
-        cross join direct_bounds db
-        where db.direct_count >= ${limitLiteral}
+        where (select direct_count from direct_bounds) >= ${limitLiteral}
           and al.company_id = ${companyId}::uuid
           and al.entity_type = 'issue'
           and al.entity_id = ${issueIdTextExpr}
           and al.run_id is not null
-          and al.created_at >= db.min_created_at
+          and al.created_at >= (select min_created_at from direct_bounds)
         union
         select distinct rar.run_id
         from recent_activity_rows rar

@@ -186,8 +186,14 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     const selected = ids.slice(0, 97);
     expect(await read(selected, [unrelated!.id, ...selected, selected[0]!, foreign!.id])).toEqual(single);
     const full = await read(ids);
-    expect(single).toHaveLength(full.length + 1);
-    for (const table of ["heartbeat_runs", "heartbeat_run_events", "native_run_finalizations", "environment_leases"]) {
+    // `single` (with selectedRunIds) runs 3 extra `= any($::uuid[])` queries:
+    // the selected-ID filter in `matched_runs` plus the eager parallel
+    // `executionProjectionsForRuns` pre-read (`heartbeat_runs` +
+    // `native_run_finalizations`). `full` reuses the single-pass `heartbeat_runs`
+    // projection directly and skips `native_run_finalizations` for legacy runs.
+    expect(single).toHaveLength(full.length + 3);
+    expect(full.filter(({ query }) => query.includes('from "heartbeat_runs"'))).toHaveLength(0);
+    for (const table of ["heartbeat_run_events", "environment_leases"]) {
       const fromTable = ({ query }: { query: string }) => query.includes(`from "${table}"`);
       const matches = full.filter(fromTable);
       expect(matches.length, table).toBeGreaterThan(0);
