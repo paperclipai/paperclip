@@ -1,3 +1,4 @@
+import { mapWithConcurrency } from "../lib/map-with-concurrency.js";
 import { once } from "node:events";
 import path from "node:path";
 import chokidar, { type FSWatcher } from "chokidar";
@@ -5,11 +6,14 @@ import { logger } from "../middleware/logger.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 
-type Source = { companyId: string; skillId: string; directory: string | null; watchPaths?: readonly string[] };
-type LocalSkills = {
-  listLocalSkillSources(companyId?: string): Promise<readonly Source[]>;
-  refreshLocalSkills(companyId: string, skillIds: readonly string[], signal: AbortSignal): Promise<unknown>;
+type Location = { directory: string | null; watchPaths?: readonly string[] };
+export type LocalSkillSource = {
+  companyId: string;
+  skillId: string;
+  refresh(signal?: AbortSignal, watch?: (location: Location) => Promise<void>): Promise<void>;
 };
+type LocalSkills = { listLocalSkillSources(companyId?: string): Promise<LocalSkillSource[]> };
+const SOURCE_TIMEOUT_MS = 30_000;
 const RETRY_MS = 5_000;
 
 function pollInterval() {
@@ -20,7 +24,7 @@ function pollInterval() {
 
 // Only the service determines what this host may watch. Events carry no
 // authority: the publisher resolves and checks the source again by ID.
-async function watchSource(source: Source, changed: () => void, signal: AbortSignal) {
+async function watchSource(source: Location, changed: () => void, signal: AbortSignal) {
   const root = path.resolve(source.directory!);
   const watcher = chokidar.watch(root, {
     ignoreInitial: true, followSymlinks: false, atomic: false,
@@ -57,13 +61,46 @@ export function registerLocalSkillWork(
 ) {
   const pollMs = pollInterval();
   const watches = new Map<string, { companyId: string; key: string; watcher?: FSWatcher }>();
+  // A syscall can outlive its deadline. Do not accumulate more reads on
+  // that mount while it is still blocked.
+  const running = new Set<string>();
   // A null selection refreshes the company after a topology notification.
   let pending = new Map<string, Set<string> | null>([["*", null]]);
   let pollAt: number | null = null;
 
-  async function reconcile(companyId: string | undefined, selected: Set<string> | null, signal: AbortSignal) {
+  async function refresh(source: LocalSkillSource, parent: AbortSignal) {
+    const { skillId, companyId } = source;
+    if (parent.aborted || running.has(skillId)) return;
+    running.add(skillId);
+    if (!watches.has(skillId)) watches.set(skillId, { companyId, key: "" });
+    const deadline = new AbortController();
+    const signal = AbortSignal.any([parent, deadline.signal]);
+    const timeout = setTimeout(() => deadline.abort(), SOURCE_TIMEOUT_MS);
+    const work = source.refresh(signal, async location => {
+      signal.throwIfAborted();
+      const previous = watches.get(skillId);
+      const key = JSON.stringify(location);
+      if (previous?.key === key && !previous.watcher?.closed) return;
+      await previous?.watcher?.close();
+      const watcher = location.directory ? await watchSource(location, () => {
+        if (!pending.has(companyId)) pending.set(companyId, new Set());
+        pending.get(companyId)?.add(skillId);
+        worker.wake();
+      }, signal) : undefined;
+      if (signal.aborted) return watcher?.close();
+      watches.set(skillId, { companyId, key, watcher });
+    }).finally(() => running.delete(skillId));
+    try {
+      await Promise.race([work, once(signal, "abort").then(() => signal.throwIfAborted())]);
+    } catch {
+      if (!parent.aborted) logger.warn("Local skill refresh failed. Waiting for a source event, poll or explicit refresh.");
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async function discover(companyId: string | undefined, selected: Set<string> | null) {
     const sources = await skills.listLocalSkillSources(companyId);
-    signal.throwIfAborted();
     const remaining = new Set(sources.map(source => source.skillId));
     for (const [id, entry] of watches) {
       if ((companyId === undefined || companyId === entry.companyId) && !remaining.has(id)) {
@@ -71,37 +108,7 @@ export function registerLocalSkillWork(
         watches.delete(id);
       }
     }
-    const batches = new Map<string, string[]>();
-    for (const source of sources) {
-      signal.throwIfAborted();
-      const { skillId, companyId } = source;
-      const previous = watches.get(skillId);
-      const key = JSON.stringify([companyId, source.directory, source.watchPaths]);
-      if (previous?.key !== key || previous.watcher?.closed) {
-        await previous?.watcher?.close();
-        const watcher = source.directory ? await watchSource(source, () => {
-          if (!pending.has(companyId)) pending.set(companyId, new Set());
-          pending.get(companyId)?.add(skillId);
-          worker.wake();
-        }, signal) : undefined;
-        if (signal.aborted) return watcher?.close();
-        watches.set(skillId, { companyId, key, watcher });
-      }
-      if (selected && !selected.has(skillId)) continue;
-      const batch = batches.get(companyId) ?? [];
-      batch.push(skillId);
-      batches.set(companyId, batch);
-    }
-    for (const [company, ids] of batches) {
-      signal.throwIfAborted();
-      try {
-        await skills.refreshLocalSkills(company, ids, signal);
-      } catch {
-        if (signal.aborted) return;
-        // A persistent permission failure must not hold the host awake.
-        logger.warn("Local skill refresh failed. Waiting for a source event, poll or explicit refresh.");
-      }
-    }
+    return selected ? sources.filter(source => selected.has(source.skillId)) : sources;
   }
 
   const worker = coordinator.register(DELIVERY_QUEUES.localSkills, {
@@ -118,8 +125,9 @@ export function registerLocalSkillWork(
       pending = new Map();
       const all = batch.has("*") || (pollAt !== null && pollAt <= Date.now());
       try {
-        if (all) await reconcile(undefined, null, signal);
-        else for (const [company, selected] of batch) await reconcile(company, selected, signal);
+        const sources = all ? await discover(undefined, null)
+          : (await mapWithConcurrency([...batch], 4, ([company, ids]) => discover(company, ids))).flat();
+        await mapWithConcurrency(sources, 4, source => refresh(source, signal));
       } catch {
         if (signal.aborted) return;
         pending.set("*", null);

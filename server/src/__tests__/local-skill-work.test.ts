@@ -7,9 +7,9 @@ import { installDatabaseWorkSignals } from "@paperclipai/db/work-signals";
 import { logger } from "../middleware/logger.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
-import { registerLocalSkillWork } from "../services/local-skill-work.js";
+import { registerLocalSkillWork, type LocalSkillSource } from "../services/local-skill-work.js";
 
-type Source = Awaited<ReturnType<Parameters<typeof registerLocalSkillWork>[1]["listLocalSkillSources"]>>[number];
+type Source = { companyId: string; skillId: string; directory: string | null; watchPaths?: readonly string[] };
 const linked = { companyId: "one", skillId: "skill", directory: "/one/skill" };
 const other = { companyId: "two", skillId: "other", directory: "/two/other" };
 
@@ -43,9 +43,17 @@ function start(sources: Source[], options: { native?: boolean; seconds?: string 
   let active = true;
   const coordinator = createDeliveryWorkCoordinator({ owner, canRun: () => active, canReconcile: () => true, onError });
   stop.push(() => coordinator.stop());
-  const list = vi.fn(async (id?: string) => sources.filter(s => !id || s.companyId === id));
   const refresh = vi.fn(async (_id: string, _skills: readonly string[], _signal: AbortSignal) => {});
-  const worker = registerLocalSkillWork(coordinator, { listLocalSkillSources: list, refreshLocalSkills: refresh });
+  const list = vi.fn(async (id?: string): Promise<LocalSkillSource[]> => sources
+    .filter(s => !id || s.companyId === id)
+    .map(({ companyId, skillId, ...location }) => ({
+      companyId, skillId,
+      async refresh(signal, watch) {
+        await watch!(location);
+        await refresh(companyId, [skillId], signal!);
+      },
+    })));
+  const worker = registerLocalSkillWork(coordinator, { listLocalSkillSources: list });
   return { worker, watchers, notify, list, refresh, onError, next: coordinator.nextWakeAt, setActive: (value: boolean) => { active = value; } };
 }
 
@@ -105,6 +113,26 @@ it("isolates failures without logging paths or retrying an inaccessible folder u
   expect(work.refresh).toHaveBeenNthCalledWith(3, "one", ["skill"], expect.any(AbortSignal));
   await work.worker.stop();
   expect(work.next()).toBeNull();
+});
+
+it("publishes other folders while one mount stalls and keeps later events flowing", async () => {
+  vi.spyOn(logger, "warn").mockImplementation(() => {});
+  const work = start([linked, other], { seconds: "60" });
+  const blocked = Promise.withResolvers<void>();
+  let stalled!: AbortSignal;
+  work.refresh.mockImplementation(async (companyId, _, signal) => {
+    if (companyId === linked.companyId) { stalled = signal; await blocked.promise; }
+  });
+  await vi.advanceTimersByTimeAsync(1);
+  expect(work.refresh).toHaveBeenCalledWith("two", ["other"], expect.any(AbortSignal));
+  expect(stalled.aborted).toBe(false);
+  await vi.advanceTimersByTimeAsync(30_000);
+  await work.worker.ready;
+  expect(stalled.aborted).toBe(true);
+  for (const watcher of work.watchers) watcher.emit("all", "change", "SKILL.md");
+  await vi.advanceTimersByTimeAsync(200);
+  expect(work.refresh.mock.calls.map(([id]) => id).sort()).toEqual(["one", "two", "two"]);
+  blocked.resolve();
 });
 
 it("retries discovery through the coordinator even with polling disabled", async () => {

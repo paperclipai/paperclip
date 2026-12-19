@@ -25,7 +25,11 @@ The Core host reconciles linked folders at startup, when links change and
 after native filesystem events settle for 200 ms. A periodic scan covers
 missed events and unavailable watches. Set `PAPERCLIP_LOCAL_SKILL_POLL_SECONDS`
 to change the default of 60 seconds. At `0`, polling is off and a missed
-event requires another event, an explicit refresh or a restart. Project roots
+event requires another event, an explicit refresh or a restart. The worker
+processes up to four links concurrently and stops waiting after 30 seconds
+per link. A blocked filesystem call can outlive that deadline. Core skips
+that link until the call settles, then retries on the next event or poll.
+Explicit refreshes have no background deadline. Project roots
 and permissions are resolved again on refresh. Only link directories on the
 host that owns them. Servers sharing a database must agree on the contents
 of any linked paths they can access.

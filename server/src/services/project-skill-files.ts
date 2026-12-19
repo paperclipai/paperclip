@@ -118,13 +118,6 @@ export async function isSkillPathOutside(folder: SkillFolder, relative = ""): Pr
   return folder.project !== null && await findInProject(folder, relative).then(() => false, isOutsideFolderError);
 }
 
-export async function assertSkillPathInside(folder: SkillFolder, relative: string): Promise<void> {
-  if (!folder.project) return;
-  await findInProject(folder, relative).catch((error) => {
-    if (isOutsideFolderError(error)) throw skillFileLinkError(error);
-  });
-}
-
 async function kindOf(folder: SkillFolder, relative: string): Promise<FolderEntry["kind"] | null> {
   try {
     if (folder.project) return (await findInProject(folder, relative)).kind;

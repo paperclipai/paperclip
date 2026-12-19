@@ -250,10 +250,10 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     expect(second.id).not.toBe(first.id);
   });
 
-  it("forks live linked-local content even when an older saved version exists", async () => {
+  it("forks the committed linked-local content before and after refresh", async () => {
     const companyId = await company();
-    const directory = path.join(root, `linked-${randomUUID()}`);
-    await fs.mkdir(directory);
+    const directory = path.join(home, "instances/default/skills", companyId, "linked");
+    await fs.mkdir(directory, { recursive: true });
     await fs.writeFile(path.join(directory, "SKILL.md"), "# Linked\n");
     await fs.writeFile(path.join(directory, "support.txt"), "old saved content");
     const [linked] = await db.insert(companySkills).values({ companyId, key: "linked", slug: "linked", name: "Linked",
@@ -263,7 +263,11 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     const saved = await service.createVersion(companyId, linked!.id);
     await fs.writeFile(path.join(directory, "support.txt"), "current local content");
     await fs.writeFile(path.join(directory, "added.txt"), "new local file");
-    const forked = await service.createLocalSkill(companyId, { name: "Live fork", forkedFromSkillId: linked!.id });
+    const before = await service.createLocalSkill(companyId, { name: "Previous fork", forkedFromSkillId: linked!.id });
+    expect(await service.readFile(companyId, before.id, "support.txt")).toMatchObject({ content: "old saved content" });
+    await expect(service.readFile(companyId, before.id, "added.txt")).rejects.toMatchObject({ status: 404 });
+    await service.refreshLocalSkills(companyId);
+    const forked = await service.createLocalSkill(companyId, { name: "Updated fork", forkedFromSkillId: linked!.id });
     expect(await service.readFile(companyId, forked.id, "support.txt")).toMatchObject({ content: "current local content" });
     expect(await service.readFile(companyId, forked.id, "added.txt")).toMatchObject({ content: "new local file" });
     expect((await service.getVersion(companyId, linked!.id, saved.id))?.fileInventory)
@@ -272,8 +276,8 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
 
   it("carries committed version preconditions through a multi-file linked-local restore", async () => {
     const companyId = await company();
-    const directory = path.join(root, `restore-${randomUUID()}`);
-    await fs.mkdir(directory);
+    const directory = path.join(home, "instances/default/skills", companyId, "restore");
+    await fs.mkdir(directory, { recursive: true });
     await fs.writeFile(path.join(directory, "SKILL.md"), "# Original\n");
     await fs.writeFile(path.join(directory, "support.txt"), "original support");
     const [linked] = await db.insert(companySkills).values({ companyId, key: "linked", slug: "linked", name: "Linked",
