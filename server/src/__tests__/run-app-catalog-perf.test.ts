@@ -2,14 +2,19 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  companyMemberships,
+  connectionGrantMembers,
   connectionGrants,
   createDb,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  heartbeatRuns,
   issues,
   toolConnectionInstalls,
+  toolConnections,
   toolPolicies,
   toolProfiles,
 } from "@paperclipai/db";
+import { sql } from "drizzle-orm";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { runAppCatalog } from "../services/native-runtime/run-app-catalog.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -127,5 +132,171 @@ describe.skipIf(!support.supported)("runAppCatalog direct-tool batching and quer
     catalog.close();
     planningCatalog.close();
     uninstalledCatalog.close();
+  });
+
+  it("profiles 20 connections x 120 tools x 50 policies without N+1 queries", async () => {
+    const f = await createListingFixture(db, 120, { connectionCount: 20 });
+    const companyId = f.company.id;
+    const agentId = f.agent.id;
+    const userId = `user-${randomUUID()}`;
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      status: "active",
+      membershipRole: "member",
+    });
+    await db.update(heartbeatRuns).set({ responsibleUserId: userId }).where(eq(heartbeatRuns.id, f.run.id));
+    const allConnections = await db
+      .select()
+      .from(toolConnections)
+      .where(eq(toolConnections.companyId, companyId));
+    expect(allConnections).toHaveLength(20);
+
+    for (let idx = 0; idx < allConnections.length; idx += 1) {
+      if (idx % 2 === 1) {
+        await db
+          .update(toolConnections)
+          .set({ credentialPolicy: "per_user" })
+          .where(eq(toolConnections.id, allConnections[idx]!.id));
+      }
+    }
+
+    await db.insert(toolConnectionInstalls).values(
+      allConnections.map((conn) => ({
+        companyId,
+        connectionId: conn.id,
+        targetType: "agent" as const,
+        targetId: agentId,
+      })),
+    );
+    await db.insert(connectionGrants).values(
+      allConnections.map((conn, idx) => ({
+        companyId,
+        connectionId: conn.id,
+        kind: idx % 2 === 0 ? ("organization" as const) : ("user" as const),
+        subjectUserId: idx % 2 === 0 ? null : userId,
+        isDefault: idx % 2 === 0,
+        status: "active" as const,
+      })),
+    );
+    await db.update(toolProfiles).set({ defaultAction: "allow" }).where(eq(toolProfiles.companyId, companyId));
+    await db.delete(toolPolicies).where(eq(toolPolicies.companyId, companyId));
+    await db.insert(toolPolicies).values(
+      Array.from({ length: 50 }, (_, idx) => ({
+        companyId,
+        name: `Policy ${idx}`,
+        policyType: "allow" as const,
+        priority: 100 + idx,
+        enabled: true,
+        selectors: { connectionId: allConnections[idx % allConnections.length]!.id },
+      })),
+    );
+
+    const gateway = createToolGatewayService(db);
+    const binding = { companyId, agentId, runId: f.run.id, issueId: f.issue.id };
+    const catalog = runAppCatalog(db, gateway, binding);
+
+    const { result, queries } = await captureClientQueries(db, () =>
+      catalog.select(
+        {
+          toolCatalog: {
+            maxOperations: 200,
+            maxBytes: 512 * 1024,
+          },
+        },
+        [],
+      ),
+    );
+
+    expect(result.definitions).toHaveLength(120);
+    expect(queries.length).toBeLessThanOrEqual(32);
+
+    const connectionGrantReads = queries.filter((q) =>
+      q.query.includes('from "connection_grants"'),
+    );
+    const grantMemberReads = queries.filter((q) =>
+      q.query.includes('from "connection_grant_members"'),
+    );
+    const membershipReads = queries.filter((q) =>
+      q.query.includes('from "company_memberships"'),
+    );
+    const runGrantReads = queries.filter((q) =>
+      q.query.includes('select "responsible_user_id", "invocation_source" from "heartbeat_runs"'),
+    );
+    const splitPartQueries = queries.filter((q) =>
+      q.query.includes('from "tool_catalog_entries"') && q.query.includes("split_part("),
+    );
+    expect(connectionGrantReads).toHaveLength(1);
+    expect(grantMemberReads).toHaveLength(1);
+    expect(membershipReads).toHaveLength(1);
+    expect(runGrantReads).toHaveLength(0);
+    expect(splitPartQueries).toHaveLength(0);
+
+    await db.execute(sql`analyze tool_catalog_entries`);
+    const samplePrefix = allConnections[0]!.id.slice(0, 8).toLowerCase();
+    const explainRows = await db.execute<{ "QUERY PLAN": unknown }>(sql`
+      explain (analyze, format json)
+      select id from tool_catalog_entries
+      where company_id = ${companyId}
+        and entry_kind = 'tool'
+        and status = 'active'
+        and quarantined_at is null
+        and connection_id >= ${`${samplePrefix}-0000-0000-0000-000000000000`}::uuid
+        and connection_id <= ${`${samplePrefix}-ffff-ffff-ffff-ffffffffffff`}::uuid
+    `);
+    const planText = JSON.stringify(explainRows);
+    expect(planText).toContain("Index Scan");
+    expect(planText).not.toContain("Seq Scan");
+
+    const restrictedOrgConn = allConnections[0]!;
+    const [restrictedOrgGrant] = await db
+      .select()
+      .from(connectionGrants)
+      .where(eq(connectionGrants.connectionId, restrictedOrgConn.id));
+    await db.insert(connectionGrantMembers).values({
+      companyId,
+      grantId: restrictedOrgGrant!.id,
+      subjectType: "user",
+      subjectId: `other-user-${randomUUID()}`,
+    });
+
+    const reauthConn = allConnections[2]!;
+    await db
+      .update(connectionGrants)
+      .set({ status: "needs_reauthorization" })
+      .where(eq(connectionGrants.connectionId, reauthConn.id));
+
+    const restrictedCatalog = runAppCatalog(db, gateway, binding);
+    const restrictedResult = await restrictedCatalog.select(
+      {
+        toolCatalog: {
+          maxOperations: 200,
+          maxBytes: 512 * 1024,
+        },
+      },
+      [],
+    );
+    expect(restrictedResult.definitions).toHaveLength(108);
+
+    await db
+      .update(companyMemberships)
+      .set({ status: "suspended" })
+      .where(eq(companyMemberships.principalId, userId));
+    const inactiveMemberCatalog = runAppCatalog(db, gateway, binding);
+    const inactiveMemberResult = await inactiveMemberCatalog.select(
+      {
+        toolCatalog: {
+          maxOperations: 200,
+          maxBytes: 512 * 1024,
+        },
+      },
+      [],
+    );
+    expect(inactiveMemberResult.definitions).toHaveLength(0);
+
+    catalog.close();
+    restrictedCatalog.close();
+    inactiveMemberCatalog.close();
   });
 });

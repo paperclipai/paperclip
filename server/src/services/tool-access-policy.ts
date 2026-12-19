@@ -382,9 +382,29 @@ export function seedToolAccessDecisionCache(cache: ToolAccessDecisionCache, rows
   run?: { id: string; companyId: string; agentId: string; issueId: string | null; projectId: string | null; routineId: string | null };
   issue?: { id: string; companyId: string; projectId: string | null };
   project?: { id: string; companyId: string };
+  connections?: ReadonlyArray<{
+    id: string;
+    companyId: string;
+    applicationId: string | null;
+    enabled: boolean;
+    status: string;
+    transport: string;
+    agentAccessConfigured: boolean;
+  }>;
+  applications?: ReadonlyArray<{
+    id: string;
+    companyId: string;
+    applicationKey: string | null;
+    status: string;
+    type: string;
+  }>;
 }) {
+  const cacheState = getDecisionCacheState(cache);
   const seed = (key: string, value: unknown) => {
-    if (!cache.has(key)) cache.set(key, Promise.resolve(value));
+    if (!cache.has(key)) {
+      cache.set(key, Promise.resolve(value));
+      cacheState?.resolved.set(key, value);
+    }
   };
   if (rows.agent) seed(`agent:${rows.agent.companyId}:${rows.agent.agentId}`, [{ id: rows.agent.agentId }]);
   if (rows.run) {
@@ -393,6 +413,28 @@ export function seedToolAccessDecisionCache(cache: ToolAccessDecisionCache, rows
   }
   if (rows.issue) seed(`issue:${rows.issue.id}`, [{ companyId: rows.issue.companyId, projectId: rows.issue.projectId }]);
   if (rows.project) seed(`project:${rows.project.id}`, [{ companyId: rows.project.companyId }]);
+  if (rows.connections) {
+    for (const connection of rows.connections) {
+      seed(`connection:${connection.id}`, [{
+        companyId: connection.companyId,
+        applicationId: connection.applicationId,
+        enabled: connection.enabled,
+        status: connection.status,
+        transport: connection.transport,
+        agentAccessConfigured: connection.agentAccessConfigured,
+      }]);
+    }
+  }
+  if (rows.applications) {
+    for (const application of rows.applications) {
+      seed(`application:${application.id}`, [{
+        companyId: application.companyId,
+        applicationKey: application.applicationKey,
+        status: application.status,
+        type: application.type,
+      }]);
+    }
+  }
 }
 
 function cachedRead<T>(
@@ -3523,9 +3565,31 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   ): Promise<void> {
     const cacheState = getDecisionCacheState(cache);
     const uniqueConnectionIds = [...new Set(input.connectionIds.filter(Boolean))];
-    const missingConnectionIds = uniqueConnectionIds.filter((id) => !cache.has(`connection:${id}`));
+    const missingConnectionIds: string[] = [];
     const knownConnections = new Map<string, { transport: string | null; agentAccessConfigured: boolean }>();
     const discoveredApplicationIds = new Set((input.applicationIds ?? []).filter(Boolean));
+
+    for (const id of uniqueConnectionIds) {
+      const key = `connection:${id}`;
+      if (!cache.has(key)) {
+        missingConnectionIds.push(id);
+        continue;
+      }
+      const cachedRows = cacheState?.resolved.get(key) as Array<{
+        companyId: string;
+        applicationId: string | null;
+        transport: string;
+        agentAccessConfigured: boolean;
+      }> | undefined;
+      const row = cachedRows?.[0];
+      if (row && row.companyId === input.companyId) {
+        knownConnections.set(id, {
+          transport: row.transport,
+          agentAccessConfigured: Boolean(row.agentAccessConfigured),
+        });
+        if (row.applicationId) discoveredApplicationIds.add(row.applicationId);
+      }
+    }
 
     if (missingConnectionIds.length > 0) {
       const connectionsPromise = readCachedToolConnectionPoliciesByIds(db, missingConnectionIds);
