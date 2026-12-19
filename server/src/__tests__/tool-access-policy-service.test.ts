@@ -958,6 +958,32 @@ describeEmbeddedPostgres("tool access policy service", () => {
     expect(explicit.invocation.id).not.toBe(first.invocation.id);
   });
 
+  it("finds a legacy row keyed by the old slice-based preview hash of a split emoji", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { connection } = await createTool(db, company.id);
+    await db.insert(principalPermissionGrants).values(sendEmailGrantRow(company, agent));
+    const svc = toolAccessPolicyService(db, { toolActionSigningSecret: "legacy-identity-fixture-key" });
+    const input = { companyId: company.id, actor: { actorType: "agent" as const, actorId: agent.id, agentId: agent.id },
+      request: { connectionId: connection.id, toolName: "send_email",
+        arguments: { body: `${"x".repeat(499)}\u{1F600}tail` }, sideEffecting: true } };
+    const decision = await svc.decide(input);
+    const first = await svc.recordInvocation(input, decision);
+    // The pre-fix preview kept the emoji's high surrogate at the 500 cut.
+    const oldHash = createHash("sha256").update(JSON.stringify({
+      body: `${"x".repeat(499)}\uD83D...[truncated]`,
+    })).digest("hex");
+    expect(oldHash).not.toBe(first.invocation.argumentsSummary!.sha256);
+    await db.update(toolInvocations).set({ argumentsHash: oldHash,
+      idempotencyKey: legacySideEffectKey(first.invocation, oldHash), status: "succeeded" })
+      .where(eq(toolInvocations.id, first.invocation.id));
+    await expect(svc.recordInvocation(input, decision))
+      .rejects.toMatchObject({ status: 409, details: {
+        reasonCode: "legacy_tool_idempotency_unverifiable", invocationId: first.invocation.id,
+      } });
+    expect(await db.select().from(toolInvocations)).toHaveLength(1);
+  });
+
   it.each(["preview", "complete"])("replays a legacy default-key result when its %s identity proves an exact match", async (identityKind) => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
