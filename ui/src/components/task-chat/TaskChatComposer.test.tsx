@@ -2559,6 +2559,28 @@ describe("TaskChatComposer", () => {
     expect(trigger().textContent).toContain("Me");
   });
 
+  it.each([
+    { pick: false, expected: undefined },
+    { pick: true, expected: { assigneeAgentId: null, assigneeUserId: null } },
+  ])("unassigns a human task only after an explicit choice (picked=$pick)", async ({ pick, expected }) => {
+    const onAdd = vi.fn().mockResolvedValue(undefined);
+    renderComposer({ onAdd, workMode: "standard", enableReassign: true,
+      currentAssigneeValue: "user:u1", suggestedAssigneeValue: "",
+      reassignOptions: [{ id: "agent:a1", label: "Alpha" }, { id: "user:u1", label: "Me" }] });
+    if (pick) {
+      flushSync(() => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-assignee"]')!.click());
+      await flushAsync();
+      const none = [...document.querySelectorAll("button")].find((button) => button.textContent?.trim() === "No assignee")!;
+      flushSync(() => none.click());
+      await flushAsync();
+    }
+    typeText("Approved");
+    pressKey("Enter", { metaKey: true });
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledOnce();
+    expect(onAdd.mock.calls[0]?.[2]).toEqual(expected);
+  });
+
   it.each(["reply", "creation"])("keeps recent assignees first on a large roster in %s mode", async (mode) => {
     vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
