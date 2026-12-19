@@ -1,3 +1,4 @@
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { type FormEvent, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -9,7 +10,6 @@ import type {
   ToolProfileWithDetails,
 } from "@paperclipai/shared";
 import { Check, ChevronDown, Copy, KeyRound, Link as LinkIcon, Plus, RotateCcw, X } from "lucide-react";
-import { agentsApi } from "@/api/agents";
 import { toolsApi } from "@/api/tools";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
@@ -133,17 +133,19 @@ export function GatewaysTab({ companyId }: { companyId: string }) {
   const gatewaysQuery = useQuery({
     queryKey: queryKeys.tools.gateways(companyId),
     queryFn: () => toolsApi.listGateways(companyId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const profilesQuery = useQuery({
     queryKey: queryKeys.tools.profiles(companyId),
     queryFn: () => toolsApi.listProfiles(companyId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
-  const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(companyId),
-    queryFn: () => agentsApi.list(companyId),
-  });
+  const agentsQuery = useQuery(companyAgentsQuery(companyId));
   const projectsQuery = useQuery({
     ...companyProjectsQuery(companyId, { includeArchived: true }),
+    refetchOnWindowFocus: false,
   });
   const gatewaysView = useQueryView(gatewaysQuery);
 

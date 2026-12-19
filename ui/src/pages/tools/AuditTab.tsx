@@ -24,7 +24,7 @@ import {
   type ToolAuditWindow,
   type ToolGatewayActivityEvent,
 } from "@/api/tools";
-import { agentsApi } from "@/api/agents";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { AgentSelect } from "@/components/AgentMultiSelect";
 import { ToolsPageHeader, LoadingState, RelativeTime } from "./shared";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -349,15 +349,16 @@ export function AuditTab({ companyId }: { companyId: string }) {
   const apps = useQuery({
     queryKey: queryKeys.tools.applications(companyId),
     queryFn: () => toolsApi.listApplications(companyId),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
-  const agents = useQuery({
-    queryKey: queryKeys.agents.list(companyId),
-    queryFn: () => agentsApi.list(companyId),
-  });
+  const agents = useQuery(companyAgentsQuery(companyId));
   // Map matched rule IDs to their humanized names for the row "why" link.
   const policies = useQuery({
     queryKey: queryKeys.tools.policies(companyId),
     queryFn: () => toolsApi.listPolicies(companyId),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const ruleNamesById = useMemo(
     () => new Map((policies.data?.policies ?? []).map((p) => [p.id, p.name])),
@@ -386,6 +387,7 @@ export function AuditTab({ companyId }: { companyId: string }) {
       toolsApi.listActivity(companyId, { ...filters, limit: PAGE_SIZE, cursor: pageParam ?? undefined }),
     initialPageParam: null as string | null,
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+    refetchOnWindowFocus: false,
   });
 
   const activityView = useQueryView(activity);
