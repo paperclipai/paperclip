@@ -158,7 +158,7 @@ describe("chat-bootstrap comment enrichment and attribution waves", () => {
           sliceKind: "conv_recent",
           ord: 1,
           comment: rawComment,
-          authorUserExists: HUMAN_USER_ID,
+          authorUserExists: true,
         },
       ],
     });
@@ -192,6 +192,84 @@ describe("chat-bootstrap comment enrichment and attribution waves", () => {
     expect(queriedTables).toEqual(["issue_comments"]);
     expect(result.commentWindowsByIssue.get(ISSUE_A)?.comments).toHaveLength(1);
     expect(result.commentWindowsByIssue.get(ISSUE_A)?.comments[0]?.body).toBe("Hello from human");
+  });
+
+  it("resolves local-board attribution even when auth_users reports authorUserExists true", async () => {
+    const sentinelComment = makeRawComment({
+      id: COMMENT_A,
+      authorUserId: "local-board",
+      createdByRunId: RUN_A,
+    });
+    const { db, queriedTables } = makeTableRoutingMockDb({
+      issue_comments: async () => [
+        {
+          targetIssueId: ISSUE_A,
+          sliceKind: "conv_recent",
+          ord: 1,
+          comment: sentinelComment,
+          authorUserExists: true,
+        },
+      ],
+      heartbeat_runs: async () => [makeAttributionRun(RUN_A, AGENT_A, "run-a.log")],
+    });
+
+    const result = await readRecentCommentWindowsWithSidecarsForIssues(
+      db,
+      COMPANY_A,
+      [{ id: ISSUE_A, companyId: COMPANY_A, conversationAgentId: AGENT_A }],
+      {
+        loadSwarmMarkers: async () => new Map(),
+        prepareRedactor: async () => (_issueId: string, payload: unknown) => payload,
+        loadInputFacts: async () => new Map(),
+      },
+    );
+
+    expect(queriedTables).toEqual(["issue_comments", "heartbeat_runs"]);
+    expect(result.commentWindowsByIssue.get(ISSUE_A)?.comments[0]).toMatchObject({
+      id: COMMENT_A,
+      derivedAuthorAgentId: AGENT_A,
+      derivedCreatedByRunId: RUN_A,
+      derivedAuthorSource: "run_id",
+    });
+  });
+
+  it("resolves non-sentinel attribution when authorUserExists is false", async () => {
+    const missingUserComment = makeRawComment({
+      id: COMMENT_B,
+      authorUserId: "deleted-user-1",
+      createdByRunId: RUN_B,
+    });
+    const { db, queriedTables } = makeTableRoutingMockDb({
+      issue_comments: async () => [
+        {
+          targetIssueId: ISSUE_A,
+          sliceKind: "conv_recent",
+          ord: 1,
+          comment: missingUserComment,
+          authorUserExists: false,
+        },
+      ],
+      heartbeat_runs: async () => [makeAttributionRun(RUN_B, AGENT_B, "run-b.log")],
+    });
+
+    const result = await readRecentCommentWindowsWithSidecarsForIssues(
+      db,
+      COMPANY_A,
+      [{ id: ISSUE_A, companyId: COMPANY_A, conversationAgentId: AGENT_A }],
+      {
+        loadSwarmMarkers: async () => new Map(),
+        prepareRedactor: async () => (_issueId: string, payload: unknown) => payload,
+        loadInputFacts: async () => new Map(),
+      },
+    );
+
+    expect(queriedTables).toEqual(["issue_comments", "heartbeat_runs"]);
+    expect(result.commentWindowsByIssue.get(ISSUE_A)?.comments[0]).toMatchObject({
+      id: COMMENT_B,
+      derivedAuthorAgentId: AGENT_B,
+      derivedCreatedByRunId: RUN_B,
+      derivedAuthorSource: "run_id",
+    });
   });
 
   it("overlaps auth_users lookup with sentinel Tier-1 heartbeat_runs lookup in one concurrent DB wave", async () => {

@@ -69,7 +69,7 @@ type RawIssueChatBootstrapCommentWindows = {
   slicesByIssue: Map<string, IssueCommentSlices>;
   rawCommentsByIssue: Map<string, RawIssueCommentRow[]>;
   uniqueComments: RawIssueCommentRow[];
-  knownGenuineUserIds?: ReadonlySet<string>;
+  knownGenuineUserIds: ReadonlySet<string>;
 };
 
 export type ChatBootstrapCommentSidecarInputs = {
@@ -100,8 +100,15 @@ async function readRawRecentCommentWindowsForIssues(
     ]),
   );
   const rawCommentsByIssue = new Map<string, RawIssueCommentRow[]>();
+  const knownGenuineUserIds = new Set<string>();
   if (uniqueIssues.length === 0) {
-    return { uniqueIssues, slicesByIssue, rawCommentsByIssue, uniqueComments: [] };
+    return {
+      uniqueIssues,
+      slicesByIssue,
+      rawCommentsByIssue,
+      uniqueComments: [],
+      knownGenuineUserIds,
+    };
   }
 
   const conversationIds: string[] = [];
@@ -183,7 +190,7 @@ async function readRawRecentCommentWindowsForIssues(
           sliceKind: sql<string>`matched.slice_kind`,
           ord: sql<number>`matched.ord`,
           comment: issueComments,
-          authorUserExists: authUsers.id,
+          authorUserExists: sql<boolean>`${authUsers.id} is not null`,
         })
         .from(issueComments)
         .innerJoin(
@@ -197,12 +204,8 @@ async function readRawRecentCommentWindowsForIssues(
         .orderBy(sql`matched.target_issue_id asc`, sql`matched.slice_kind asc`, sql`matched.ord asc`)
     : [];
 
-  const hasAuthorUserExists =
-    matchedRows.length === 0 || matchedRows.some((row) => "authorUserExists" in row);
-  const knownGenuineUserIds = hasAuthorUserExists ? new Set<string>() : undefined;
-
   for (const row of matchedRows) {
-    if (knownGenuineUserIds && row.authorUserExists && row.comment.authorUserId) {
+    if (row.authorUserExists && row.comment.authorUserId) {
       knownGenuineUserIds.add(row.comment.authorUserId);
     }
     const slices = slicesByIssue.get(row.targetIssueId);
@@ -250,13 +253,9 @@ async function enrichRawRecentCommentWindows(
   const result = new Map<string, IssueChatBootstrapCommentWindow>();
   if (rawWindows.uniqueIssues.length === 0) return result;
 
-  const enrichedList = await enrichIssueCommentsWithDb(
-    db,
-    rawWindows.uniqueComments,
-    rawWindows.knownGenuineUserIds
-      ? { knownGenuineUserIds: rawWindows.knownGenuineUserIds }
-      : undefined,
-  );
+  const enrichedList = await enrichIssueCommentsWithDb(db, rawWindows.uniqueComments, {
+    knownGenuineUserIds: rawWindows.knownGenuineUserIds,
+  });
   const enrichedById = new Map(enrichedList.map((comment) => [comment.id, comment] as const));
 
   for (const issue of rawWindows.uniqueIssues) {

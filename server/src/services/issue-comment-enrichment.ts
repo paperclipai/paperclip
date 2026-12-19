@@ -447,6 +447,225 @@ async function loadAttributionOwnRunRows(db: Db, companyId: string, ownRunIds: s
     .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, ownRunIds)));
 }
 
+type AttributionRunRow = Awaited<ReturnType<typeof loadAttributionOwnRunRows>>[number];
+
+type IssueAttributionScope<T> = {
+  companyId: string;
+  issueId: string;
+  issueCandidates: T[];
+  minCommentCreatedAtIso: string;
+  maxCommentCreatedAtIso: string;
+  ownRunIds: string[];
+};
+
+async function resolveCompanyAttribution<
+  T extends {
+    id: string;
+    createdByRunId?: string | null;
+    createdAt: Date | string;
+  },
+>(
+  db: Db,
+  companyId: string,
+  scopes: readonly IssueAttributionScope<T>[],
+  prefetchedOwnRuns: ReadonlyMap<string, AttributionRunRow> | null,
+  derivedByCommentId: Map<string, DerivedIssueCommentAttribution>,
+) {
+  const companyOwnRunIds = [...new Set(scopes.flatMap((scope) => scope.ownRunIds))];
+  const ownRunById =
+    prefetchedOwnRuns ??
+    new Map(
+      (await loadAttributionOwnRunRows(db, companyId, companyOwnRunIds)).map(
+        (run) => [run.runId, run] as const,
+      ),
+    );
+
+  const fallbackScopes: Array<{
+    scope: IssueAttributionScope<T>;
+    unresolved: T[];
+    minCommentCreatedAtIso: string;
+    maxCommentCreatedAtIso: string;
+  }> = [];
+
+  for (const scope of scopes) {
+    const unresolved: T[] = [];
+    for (const comment of scope.issueCandidates) {
+      const ownRun = comment.createdByRunId ? ownRunById.get(comment.createdByRunId) : undefined;
+      if (ownRun?.agentId) {
+        derivedByCommentId.set(comment.id, {
+          derivedAuthorAgentId: ownRun.agentId,
+          derivedCreatedByRunId: ownRun.runId,
+          derivedAuthorSource: "run_id",
+        });
+      } else {
+        unresolved.push(comment);
+      }
+    }
+    if (unresolved.length === 0) continue;
+
+    let minUnresolvedMs: number | null = null;
+    let maxUnresolvedMs: number | null = null;
+    for (const comment of unresolved) {
+      const timestamp = toTimestampMs(comment.createdAt);
+      if (timestamp === null) continue;
+      minUnresolvedMs = minUnresolvedMs === null ? timestamp : Math.min(minUnresolvedMs, timestamp);
+      maxUnresolvedMs = maxUnresolvedMs === null ? timestamp : Math.max(maxUnresolvedMs, timestamp);
+    }
+    if (minUnresolvedMs === null || maxUnresolvedMs === null) continue;
+
+    fallbackScopes.push({
+      scope,
+      unresolved,
+      minCommentCreatedAtIso: new Date(
+        minUnresolvedMs - ISSUE_COMMENT_RUN_LOG_DERIVATION_END_SLACK_MS,
+      ).toISOString(),
+      maxCommentCreatedAtIso: new Date(
+        maxUnresolvedMs + ISSUE_COMMENT_RUN_LOG_DERIVATION_END_SLACK_MS,
+      ).toISOString(),
+    });
+  }
+
+  if (fallbackScopes.length === 0) return;
+
+  const scopeIssueIds = fallbackScopes.map((entry) => entry.scope.issueId);
+  const scopeMinIsos = fallbackScopes.map((entry) => entry.minCommentCreatedAtIso);
+  const scopeMaxIsos = fallbackScopes.map((entry) => entry.maxCommentCreatedAtIso);
+
+  const windowRunBranch = sql`
+    select ti.issue_id::text as target_issue_id, window_run.run_id
+    from unnest(
+      ${sql.param(scopeIssueIds)}::uuid[],
+      ${sql.param(scopeMinIsos)}::text[],
+      ${sql.param(scopeMaxIsos)}::text[]
+    ) as ti(issue_id, min_iso, max_iso)
+    cross join lateral (
+      select hr_ctx.id as run_id
+      from ${heartbeatRuns} hr_ctx
+      where hr_ctx.company_id = ${companyId}::uuid
+        and (hr_ctx.context_snapshot ->> 'issueId') = ti.issue_id::text
+        and coalesce(hr_ctx.finished_at, hr_ctx.created_at) >= ti.min_iso::timestamptz
+        and coalesce(hr_ctx.started_at, hr_ctx.created_at) <= ti.max_iso::timestamptz
+      union
+      select al.run_id
+      from ${activityLog} al
+      inner join ${heartbeatRuns} hr_al
+        on hr_al.id = al.run_id and hr_al.company_id = ${companyId}::uuid
+      where al.company_id = ${companyId}::uuid
+        and al.entity_type = 'issue'
+        and al.entity_id = ti.issue_id::text
+        and al.run_id is not null
+        and coalesce(hr_al.finished_at, hr_al.created_at) >= ti.min_iso::timestamptz
+        and coalesce(hr_al.started_at, hr_al.created_at) <= ti.max_iso::timestamptz
+    ) window_run
+  `;
+
+  const matchedRunRows = await db
+    .select({
+      targetIssueId: sql<string>`matched_attr.target_issue_id`,
+      runId: heartbeatRuns.id,
+      agentId: heartbeatRuns.agentId,
+      createdAt: heartbeatRuns.createdAt,
+      startedAt: heartbeatRuns.startedAt,
+      finishedAt: heartbeatRuns.finishedAt,
+      logStore: heartbeatRuns.logStore,
+      logRef: heartbeatRuns.logRef,
+      logBytes: heartbeatRuns.logBytes,
+    })
+    .from(heartbeatRuns)
+    .innerJoin(
+      sql`(${windowRunBranch}) as matched_attr`,
+      sql`${heartbeatRuns.id} = matched_attr.run_id`,
+    )
+    .where(eq(heartbeatRuns.companyId, companyId))
+    .orderBy(sql`matched_attr.target_issue_id asc`, desc(heartbeatRuns.createdAt));
+
+  const runsByIssue = new Map<string, AttributionRunRow[]>();
+  for (const row of matchedRunRows) {
+    const { targetIssueId, ...run } = row;
+    let list = runsByIssue.get(targetIssueId);
+    if (!list) {
+      list = [];
+      runsByIssue.set(targetIssueId, list);
+    }
+    list.push(run);
+  }
+
+  const unresolvedScopes: Array<{
+    unresolved: T[];
+    runs: AttributionRunRow[];
+  }> = [];
+  const runByIdForLogRead = new Map<string, AttributionRunRow>();
+
+  for (const { scope, unresolved } of fallbackScopes) {
+    const windowRuns = runsByIssue.get(scope.issueId) ?? [];
+    const seenRunIds = new Set(windowRuns.map((run) => run.runId));
+    const mergedRuns = [...windowRuns];
+    for (const ownRunId of scope.ownRunIds) {
+      if (seenRunIds.has(ownRunId)) continue;
+      const ownRun = ownRunById.get(ownRunId);
+      if (ownRun) {
+        seenRunIds.add(ownRunId);
+        mergedRuns.push(ownRun);
+      }
+    }
+    if (mergedRuns.length === 0) continue;
+
+    let hasOverlap = false;
+    for (const run of mergedRuns) {
+      const runStartMs = toTimestampMs(run.startedAt ?? run.createdAt);
+      const runEndMs = toTimestampMs(run.finishedAt ?? run.createdAt);
+      if (runStartMs === null || runEndMs === null) continue;
+      for (const comment of unresolved) {
+        const commentCreatedAtMs = toTimestampMs(comment.createdAt);
+        if (commentCreatedAtMs === null) continue;
+        if (
+          commentCreatedAtMs >= runStartMs &&
+          commentCreatedAtMs <= runEndMs + ISSUE_COMMENT_RUN_LOG_DERIVATION_END_SLACK_MS
+        ) {
+          runByIdForLogRead.set(run.runId, run);
+          hasOverlap = true;
+          break;
+        }
+      }
+    }
+    if (hasOverlap) {
+      unresolvedScopes.push({ unresolved, runs: mergedRuns });
+    }
+  }
+
+  if (runByIdForLogRead.size > 0) {
+    const runsToRead = [...runByIdForLogRead.values()];
+    const logByRunId = new Map<string, string>();
+    for (
+      let index = 0;
+      index < runsToRead.length;
+      index += ISSUE_COMMENT_RUN_LOG_DERIVATION_MAX_PARALLEL_READS
+    ) {
+      const batch = runsToRead.slice(
+        index,
+        index + ISSUE_COMMENT_RUN_LOG_DERIVATION_MAX_PARALLEL_READS,
+      );
+      await Promise.all(
+        batch.map(async (run) => {
+          logByRunId.set(run.runId, await readIssueCommentRunLogText(run, db));
+        }),
+      );
+    }
+    for (const scope of unresolvedScopes) {
+      const runsWithLogs = scope.runs.map((run) => ({
+        ...run,
+        logContent: logByRunId.get(run.runId) ?? "",
+      }));
+      for (const [commentId, derived] of deriveIssueCommentRunLogAttribution(
+        scope.unresolved,
+        runsWithLogs,
+      )) {
+        derivedByCommentId.set(commentId, derived);
+      }
+    }
+  }
+}
+
 export async function enrichCommentsWithDerivedAgentAttribution<
   T extends {
     id: string;
@@ -469,10 +688,7 @@ export async function enrichCommentsWithDerivedAgentAttribution<
   );
   if (preliminary.length === 0) return comments;
 
-  type AttributionRunRow = Awaited<ReturnType<typeof loadAttributionOwnRunRows>>[number];
-  const prefetchedOwnRunsByCompany = new Map<string, Map<string, AttributionRunRow>>();
-  const prefetchedRunIdsByCompany = new Map<string, Set<string>>();
-
+  let prefetchedOwnRunsByCompany: Map<string, Map<string, AttributionRunRow>> | null = null;
   let genuineUserIds: ReadonlySet<string>;
   if (knownGenuineUserIds) {
     genuineUserIds = knownGenuineUserIds;
@@ -487,12 +703,10 @@ export async function enrichCommentsWithDerivedAgentAttribution<
           ),
       ),
     ];
-    const sentinelOwnRunIdsByCompany = new Map<string, Set<string>>();
     if (nonSentinelAuthorUserIds.length > 0) {
+      const preliminaryOwnRunIdsByCompany = new Map<string, Set<string>>();
       for (const comment of preliminary) {
         if (
-          !comment.authorUserId ||
-          !NON_HUMAN_SENTINEL_AUTHOR_USER_IDS.has(comment.authorUserId) ||
           !comment.createdByRunId ||
           !CANONICAL_UUID_PATTERN.test(comment.companyId) ||
           !CANONICAL_UUID_PATTERN.test(comment.issueId) ||
@@ -500,45 +714,43 @@ export async function enrichCommentsWithDerivedAgentAttribution<
         ) {
           continue;
         }
-        let ids = sentinelOwnRunIdsByCompany.get(comment.companyId);
+        let ids = preliminaryOwnRunIdsByCompany.get(comment.companyId);
         if (!ids) {
           ids = new Set<string>();
-          sentinelOwnRunIdsByCompany.set(comment.companyId, ids);
+          preliminaryOwnRunIdsByCompany.set(comment.companyId, ids);
         }
         ids.add(comment.createdByRunId);
       }
-    }
 
-    const loadGenuineUserIds = async () =>
-      nonSentinelAuthorUserIds.length > 0
-        ? new Set(
-            (
-              await db
-                .select({ id: authUsers.id })
-                .from(authUsers)
-                .where(inArray(authUsers.id, nonSentinelAuthorUserIds))
-            ).map((row) => row.id),
-          )
-        : new Set<string>();
+      const loadGenuineUserIds = async () =>
+        new Set(
+          (
+            await db
+              .select({ id: authUsers.id })
+              .from(authUsers)
+              .where(inArray(authUsers.id, nonSentinelAuthorUserIds))
+          ).map((row) => row.id),
+        );
 
-    const [resolvedGenuineUserIds, prefetchedEntries] = await Promise.all([
-      loadGenuineUserIds(),
-      Promise.all(
-        [...sentinelOwnRunIdsByCompany.entries()].map(async ([companyId, runIdSet]) => {
-          const runIds = [...runIdSet];
-          const rows = await loadAttributionOwnRunRows(db, companyId, runIds);
-          return { companyId, runIdSet, rows };
-        }),
-      ),
-    ]);
+      const [resolvedGenuineUserIds, prefetchedEntries] = await Promise.all([
+        loadGenuineUserIds(),
+        Promise.all(
+          [...preliminaryOwnRunIdsByCompany.entries()].map(async ([companyId, runIdSet]) => ({
+            companyId,
+            rows: await loadAttributionOwnRunRows(db, companyId, [...runIdSet]),
+          })),
+        ),
+      ]);
 
-    genuineUserIds = resolvedGenuineUserIds;
-    for (const { companyId, runIdSet, rows } of prefetchedEntries) {
-      prefetchedRunIdsByCompany.set(companyId, runIdSet);
-      prefetchedOwnRunsByCompany.set(
-        companyId,
-        new Map(rows.map((row) => [row.runId, row] as const)),
+      genuineUserIds = resolvedGenuineUserIds;
+      prefetchedOwnRunsByCompany = new Map(
+        prefetchedEntries.map(({ companyId, rows }) => [
+          companyId,
+          new Map(rows.map((row) => [row.runId, row] as const)),
+        ]),
       );
+    } else {
+      genuineUserIds = new Set<string>();
     }
   }
 
@@ -548,15 +760,6 @@ export async function enrichCommentsWithDerivedAgentAttribution<
       !genuineUserIds.has(comment.authorUserId!),
   );
   if (candidates.length === 0) return comments;
-
-  type IssueAttributionScope = {
-    companyId: string;
-    issueId: string;
-    issueCandidates: T[];
-    minCommentCreatedAtIso: string;
-    maxCommentCreatedAtIso: string;
-    ownRunIds: string[];
-  };
 
   const candidatesByCompanyIssue = new Map<string, { companyId: string; issueId: string; list: T[] }>();
   for (const candidate of candidates) {
@@ -572,7 +775,7 @@ export async function enrichCommentsWithDerivedAgentAttribution<
     bucket.list.push(candidate);
   }
 
-  const scopesByCompany = new Map<string, IssueAttributionScope[]>();
+  const scopesByCompany = new Map<string, IssueAttributionScope<T>[]>();
   for (const { companyId, issueId, list } of candidatesByCompanyIssue.values()) {
     let minCommentCreatedAtMs: number | null = null;
     let maxCommentCreatedAtMs: number | null = null;
@@ -609,205 +812,15 @@ export async function enrichCommentsWithDerivedAgentAttribution<
 
   const derivedByCommentId = new Map<string, DerivedIssueCommentAttribution>();
   await Promise.all(
-    [...scopesByCompany.entries()].map(async ([companyId, scopes]) => {
-      const companyOwnRunIds = [...new Set(scopes.flatMap((scope) => scope.ownRunIds))];
-      const prefetchedRunIds = prefetchedRunIdsByCompany.get(companyId);
-      const missingOwnRunIds = prefetchedRunIds
-        ? companyOwnRunIds.filter((id) => !prefetchedRunIds.has(id))
-        : companyOwnRunIds;
-      const fetchedOwnRunRows = await loadAttributionOwnRunRows(db, companyId, missingOwnRunIds);
-      const ownRunById = new Map<string, AttributionRunRow>(
-        prefetchedOwnRunsByCompany.get(companyId),
-      );
-      for (const run of fetchedOwnRunRows) {
-        ownRunById.set(run.runId, run);
-      }
-
-      const fallbackScopes: Array<{
-        scope: IssueAttributionScope;
-        unresolved: T[];
-        minCommentCreatedAtIso: string;
-        maxCommentCreatedAtIso: string;
-      }> = [];
-
-      for (const scope of scopes) {
-        const unresolved: T[] = [];
-        for (const comment of scope.issueCandidates) {
-          const ownRun = comment.createdByRunId ? ownRunById.get(comment.createdByRunId) : undefined;
-          if (ownRun?.agentId) {
-            derivedByCommentId.set(comment.id, {
-              derivedAuthorAgentId: ownRun.agentId,
-              derivedCreatedByRunId: ownRun.runId,
-              derivedAuthorSource: "run_id",
-            });
-          } else {
-            unresolved.push(comment);
-          }
-        }
-        if (unresolved.length === 0) continue;
-
-        let minUnresolvedMs: number | null = null;
-        let maxUnresolvedMs: number | null = null;
-        for (const comment of unresolved) {
-          const timestamp = toTimestampMs(comment.createdAt);
-          if (timestamp === null) continue;
-          minUnresolvedMs = minUnresolvedMs === null ? timestamp : Math.min(minUnresolvedMs, timestamp);
-          maxUnresolvedMs = maxUnresolvedMs === null ? timestamp : Math.max(maxUnresolvedMs, timestamp);
-        }
-        if (minUnresolvedMs === null || maxUnresolvedMs === null) continue;
-
-        fallbackScopes.push({
-          scope,
-          unresolved,
-          minCommentCreatedAtIso: new Date(
-            minUnresolvedMs - ISSUE_COMMENT_RUN_LOG_DERIVATION_END_SLACK_MS,
-          ).toISOString(),
-          maxCommentCreatedAtIso: new Date(
-            maxUnresolvedMs + ISSUE_COMMENT_RUN_LOG_DERIVATION_END_SLACK_MS,
-          ).toISOString(),
-        });
-      }
-
-      if (fallbackScopes.length === 0) return;
-
-      const scopeIssueIds = fallbackScopes.map((entry) => entry.scope.issueId);
-      const scopeMinIsos = fallbackScopes.map((entry) => entry.minCommentCreatedAtIso);
-      const scopeMaxIsos = fallbackScopes.map((entry) => entry.maxCommentCreatedAtIso);
-
-      const windowRunBranch = sql`
-        select ti.issue_id::text as target_issue_id, window_run.run_id
-        from unnest(
-          ${sql.param(scopeIssueIds)}::uuid[],
-          ${sql.param(scopeMinIsos)}::text[],
-          ${sql.param(scopeMaxIsos)}::text[]
-        ) as ti(issue_id, min_iso, max_iso)
-        cross join lateral (
-          select hr_ctx.id as run_id
-          from ${heartbeatRuns} hr_ctx
-          where hr_ctx.company_id = ${companyId}::uuid
-            and (hr_ctx.context_snapshot ->> 'issueId') = ti.issue_id::text
-            and coalesce(hr_ctx.finished_at, hr_ctx.created_at) >= ti.min_iso::timestamptz
-            and coalesce(hr_ctx.started_at, hr_ctx.created_at) <= ti.max_iso::timestamptz
-          union
-          select al.run_id
-          from ${activityLog} al
-          inner join ${heartbeatRuns} hr_al
-            on hr_al.id = al.run_id and hr_al.company_id = ${companyId}::uuid
-          where al.company_id = ${companyId}::uuid
-            and al.entity_type = 'issue'
-            and al.entity_id = ti.issue_id::text
-            and al.run_id is not null
-            and coalesce(hr_al.finished_at, hr_al.created_at) >= ti.min_iso::timestamptz
-            and coalesce(hr_al.started_at, hr_al.created_at) <= ti.max_iso::timestamptz
-        ) window_run
-      `;
-
-      const matchedRunRows = await db
-        .select({
-          targetIssueId: sql<string>`matched_attr.target_issue_id`,
-          runId: heartbeatRuns.id,
-          agentId: heartbeatRuns.agentId,
-          createdAt: heartbeatRuns.createdAt,
-          startedAt: heartbeatRuns.startedAt,
-          finishedAt: heartbeatRuns.finishedAt,
-          logStore: heartbeatRuns.logStore,
-          logRef: heartbeatRuns.logRef,
-          logBytes: heartbeatRuns.logBytes,
-        })
-        .from(heartbeatRuns)
-        .innerJoin(
-          sql`(${windowRunBranch}) as matched_attr`,
-          sql`${heartbeatRuns.id} = matched_attr.run_id`,
-        )
-        .where(eq(heartbeatRuns.companyId, companyId))
-        .orderBy(sql`matched_attr.target_issue_id asc`, desc(heartbeatRuns.createdAt));
-
-      const runsByIssue = new Map<string, AttributionRunRow[]>();
-      for (const row of matchedRunRows) {
-        const { targetIssueId, ...run } = row;
-        let list = runsByIssue.get(targetIssueId);
-        if (!list) {
-          list = [];
-          runsByIssue.set(targetIssueId, list);
-        }
-        list.push(run);
-      }
-
-      const unresolvedScopes: Array<{
-        unresolved: T[];
-        runs: AttributionRunRow[];
-      }> = [];
-      const runByIdForLogRead = new Map<string, AttributionRunRow>();
-
-      for (const { scope, unresolved } of fallbackScopes) {
-        const windowRuns = runsByIssue.get(scope.issueId) ?? [];
-        const seenRunIds = new Set(windowRuns.map((run) => run.runId));
-        const mergedRuns = [...windowRuns];
-        for (const ownRunId of scope.ownRunIds) {
-          if (seenRunIds.has(ownRunId)) continue;
-          const ownRun = ownRunById.get(ownRunId);
-          if (ownRun) {
-            seenRunIds.add(ownRunId);
-            mergedRuns.push(ownRun);
-          }
-        }
-        if (mergedRuns.length === 0) continue;
-
-        let hasOverlap = false;
-        for (const run of mergedRuns) {
-          const runStartMs = toTimestampMs(run.startedAt ?? run.createdAt);
-          const runEndMs = toTimestampMs(run.finishedAt ?? run.createdAt);
-          if (runStartMs === null || runEndMs === null) continue;
-          for (const comment of unresolved) {
-            const commentCreatedAtMs = toTimestampMs(comment.createdAt);
-            if (commentCreatedAtMs === null) continue;
-            if (
-              commentCreatedAtMs >= runStartMs &&
-              commentCreatedAtMs <= runEndMs + ISSUE_COMMENT_RUN_LOG_DERIVATION_END_SLACK_MS
-            ) {
-              runByIdForLogRead.set(run.runId, run);
-              hasOverlap = true;
-              break;
-            }
-          }
-        }
-        if (hasOverlap) {
-          unresolvedScopes.push({ unresolved, runs: mergedRuns });
-        }
-      }
-
-      if (runByIdForLogRead.size > 0) {
-        const runsToRead = [...runByIdForLogRead.values()];
-        const logByRunId = new Map<string, string>();
-        for (
-          let index = 0;
-          index < runsToRead.length;
-          index += ISSUE_COMMENT_RUN_LOG_DERIVATION_MAX_PARALLEL_READS
-        ) {
-          const batch = runsToRead.slice(
-            index,
-            index + ISSUE_COMMENT_RUN_LOG_DERIVATION_MAX_PARALLEL_READS,
-          );
-          await Promise.all(
-            batch.map(async (run) => {
-              logByRunId.set(run.runId, await readIssueCommentRunLogText(run, db));
-            }),
-          );
-        }
-        for (const scope of unresolvedScopes) {
-          const runsWithLogs = scope.runs.map((run) => ({
-            ...run,
-            logContent: logByRunId.get(run.runId) ?? "",
-          }));
-          for (const [commentId, derived] of deriveIssueCommentRunLogAttribution(
-            scope.unresolved,
-            runsWithLogs,
-          )) {
-            derivedByCommentId.set(commentId, derived);
-          }
-        }
-      }
-    }),
+    [...scopesByCompany.entries()].map(([companyId, scopes]) =>
+      resolveCompanyAttribution(
+        db,
+        companyId,
+        scopes,
+        prefetchedOwnRunsByCompany ? (prefetchedOwnRunsByCompany.get(companyId) ?? new Map()) : null,
+        derivedByCommentId,
+      ),
+    ),
   );
 
   if (derivedByCommentId.size === 0) return comments;

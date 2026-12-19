@@ -253,6 +253,7 @@ describe("readRecentCommentWindowsWithSidecarsForIssues overlap and settlement",
         sliceKind: "conv_recent",
         ord: 1,
         comment: rawComment,
+        authorUserExists: true,
       },
     ]);
 
