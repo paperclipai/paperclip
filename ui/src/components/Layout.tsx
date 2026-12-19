@@ -4,11 +4,10 @@ import { CoordinatorChatReferencesProvider } from "./coordinator/CoordinatorChat
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { useBrowserTimeZoneSync } from "@/hooks/useBrowserTimeZoneSync";
 import { useDesignSandbox } from "@/context/DesignSandboxContext";
-import { DesignSandboxSidebar } from "./DesignSandboxSidebar";
 import { BoardDialogs } from "./BoardDialogs";
 import { CloudTrialGate } from "./CloudTrialGate";
 import { ChatSetupSidebarProvider } from "@/context/ChatSetupSidebarContext";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { ArrowLeft } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { Outlet, useLocation, useNavigate, useNavigationType, useParams } from "@/lib/router";
@@ -17,13 +16,11 @@ import { CompanySettingsSidebar } from "./CompanySettingsSidebar";
 import { CompanySettingsNav } from "./access/CompanySettingsNav";
 import { AppsMobileNav, AppsSidebar, appsRouteHasMobileNav, useAppsDeveloperTabs } from "./AppsSidebar";
 import { appsRouteHasRail } from "../pages/apps/apps-rail";
-import { AppDetailMobileNav, AppDetailSidebar } from "./AppConnectionSidebar";
 import { AgentContextualMobileNav, AgentContextualSidebar } from "./AgentContextualSidebar";
 import { SkillsContextualSidebar } from "./SkillsContextualSidebar";
 import { BreadcrumbBar } from "./BreadcrumbBar";
 import { PropertiesPanel } from "./PropertiesPanel";
-import { CommandPalette } from "./CommandPalette";
-import { KeyboardShortcutsCheatsheet } from "./KeyboardShortcutsCheatsheet";
+import { DeferredCommandPalette } from "./DeferredCommandPalette";
 import { ToastViewport } from "./ToastViewport";
 import { AnnouncementWell } from "./AnnouncementWell";
 import { PluginAppShellOverlays } from "./PluginAppShellOverlays";
@@ -73,6 +70,19 @@ import { cn } from "../lib/utils";
 import { NotFoundPage } from "../pages/NotFound";
 import { PluginSlotMount, resolveRouteSidebarSlot, usePluginSlots } from "../plugins/slots";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+
+const DesignSandboxSidebar = lazy(() =>
+  import("./DesignSandboxSidebar").then((module) => ({ default: module.DesignSandboxSidebar })),
+);
+const KeyboardShortcutsCheatsheet = lazy(() =>
+  import("./KeyboardShortcutsCheatsheet").then((module) => ({ default: module.KeyboardShortcutsCheatsheet })),
+);
+const AppDetailSidebar = lazy(() =>
+  import("./AppConnectionSidebar").then((module) => ({ default: module.AppDetailSidebar })),
+);
+const AppDetailMobileNav = lazy(() =>
+  import("./AppConnectionSidebar").then((module) => ({ default: module.AppDetailMobileNav })),
+);
 
 function getCompanyRouteSegment(pathname: string, companyPrefix: string | undefined): string | null {
   return getCompanyPathSegments(pathname, companyPrefix)[0]?.toLowerCase() ?? null;
@@ -252,7 +262,9 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   ) : !streamlinedUiEnabled && shellRoute.builtInContextualSurface === "skills" ? (
     <SkillsContextualSidebar />
   ) : appDetailApplicationId ? (
-    <AppDetailSidebar kind="application" applicationId={appDetailApplicationId} />
+    <Suspense fallback={null}>
+      <AppDetailSidebar kind="application" applicationId={appDetailApplicationId} />
+    </Suspense>
   ) : appsRouteHasRail(companyPathSegments, appsDeveloperTabs.length > 0) ? (
     <AppsSidebar />
   ) : routeSidebarSlot ? (
@@ -290,7 +302,9 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   ) : shellRoute.builtInContextualSurface === "agent" && agentId ? (
     <AgentContextualMobileNav agentRef={agentId} />
   ) : appDetailApplicationId ? (
-    <AppDetailMobileNav kind="application" applicationId={appDetailApplicationId} />
+    <Suspense fallback={null}>
+      <AppDetailMobileNav kind="application" applicationId={appDetailApplicationId} />
+    </Suspense>
   ) : appsRouteHasRail(companyPathSegments, appsDeveloperTabs.length > 0)
     && appsRouteHasMobileNav(location.pathname, appsDeveloperTabs.length > 0) ? (
     <AppsMobileNav />
@@ -601,7 +615,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
             resizable
             storageKey={designSandbox ? DEVICE_STORAGE_KEYS.designSandboxSidebarWidth : coordinatorWorkspaceEnabled ? DEVICE_STORAGE_KEYS.coordinatorSidebarWidth : undefined}
           >
-            {designSandbox ? <DesignSandboxSidebar /> : <>
+            {designSandbox ? <Suspense fallback={null}><DesignSandboxSidebar /></Suspense> : <>
               <div className="flex flex-1 min-h-0 min-w-0">
                 <PrimarySidebarSlot
                   showContextual={replacesPrimarySidebar}
@@ -796,14 +810,18 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
           />
         </div>
       ) : null}
-      <CommandPalette />
+      <DeferredCommandPalette />
       <BoardDialogs />
       <CloudTrialGate />
-      <KeyboardShortcutsCheatsheet
-        open={shortcutsOpen}
-        onOpenChange={setShortcutsOpen}
-        coordinatorDecisions={coordinatorWorkspaceEnabled}
-      />
+      {shortcutsOpen ? (
+        <Suspense fallback={null}>
+          <KeyboardShortcutsCheatsheet
+            open={shortcutsOpen}
+            onOpenChange={setShortcutsOpen}
+            coordinatorDecisions={coordinatorWorkspaceEnabled}
+          />
+        </Suspense>
+      ) : null}
       <ToastViewport />
       {isMobile ? <AnnouncementWell health={health} placement="floating" /> : null}
       <PluginAppShellOverlays localTrusted={health?.deploymentMode === "local_trusted"} />
