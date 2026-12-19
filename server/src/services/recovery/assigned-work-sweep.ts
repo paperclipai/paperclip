@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, gte, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { textAsUuid } from "../../database-id-filter.js";
 import {
   activityLog,
   agentTaskSessions,
@@ -1371,7 +1372,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       .groupBy(agents.id, agents.name).orderBy(desc(sql`count(distinct ${heartbeatRuns.id})`)).limit(20);
     const queuedRows = stalledRows.length ? await db.select({ agentId: heartbeatRuns.agentId, queuedRuns: sql<number>`count(*)::int` })
       .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
-        sql`${issues.id}::text = ${heartbeatRuns.contextSnapshot}->>'issueId'`))
+        eq(issues.id, textAsUuid(sql`${heartbeatRuns.contextSnapshot}->>'issueId'`))))
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued"),
         inArray(heartbeatRuns.agentId, stalledRows.map(row => row.agentId)), options.readCondition))
       .groupBy(heartbeatRuns.agentId) : [];
