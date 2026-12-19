@@ -5533,8 +5533,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     const measureAttachStep = <T>(name: string, fn: () => Promise<T>): Promise<T> =>
       this.options.measureOperation ? this.options.measureOperation(name, fn) : fn();
-    const canOverlapReadiness = !retainingSource && !this.#releaseEpisode;
-    if (!canOverlapReadiness) {
+    const canOverlapReadinessWithRegistration =
+      !retainingSource && !this.#releaseEpisode && !this.options.prepareLaunch && Boolean(this.options.controlPlaneRegistration);
+    let overlappedRegistration: ControlPlaneRegistration | null = null;
+    if (!canOverlapReadinessWithRegistration) {
       if (this.#releaseEpisode) await this.#resumeReleasedRunner(input.runId);
       await measureAttachStep("runner.attach.readiness", () => this.#awaitWarmRunAttachmentReady());
       if (retainingSource && !core.semanticToolResultsSettled()) await this.#settleOrphanedSourceToolInputs(core);
@@ -5556,6 +5558,20 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       turnId: input.turnId,
       itemId: input.itemId,
     };
+    if (canOverlapReadinessWithRegistration) {
+      const readinessPromise = measureAttachStep("runner.attach.readiness", () => this.#awaitWarmRunAttachmentReady());
+      const registrationPromise = measureAttachStep("runner.attach.registration", () => this.#registerControlPlane(core, desired));
+      try {
+        [, overlappedRegistration] = await Promise.all([readinessPromise, registrationPromise]);
+      } catch (error) {
+        void registrationPromise.then(
+          (acquired) => Promise.resolve().then(() => acquired.release()).catch(() => undefined),
+          () => undefined,
+        );
+        void readinessPromise.catch(() => undefined);
+        throw error;
+      }
+    }
     const stagedCandidate = inspectStagedRunAttachment(core.store.state);
     const staged = stagedCandidate && recoveryIdentityMatches(stagedCandidate.targetIdentity, desired) ? stagedCandidate : undefined;
     const runAttachTemplate = staged ? structuredClone(staged.runAttachTemplate) : this.#runAttachTemplate
@@ -5607,32 +5623,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         runAttachTemplate, desired, runtimeContext, instructions, recordedRequirements,
       );
     }
-    let registration: ControlPlaneRegistration | null = null;
+    let registration: ControlPlaneRegistration | null = overlappedRegistration;
     let preparedLaunchResult: PromiseSettledResult<PreparedRunnerProviderLaunch> | undefined;
-    if (canOverlapReadiness) {
-      const [readinessResult, registrationResult, prepareResult] = await Promise.allSettled([
-        measureAttachStep("runner.attach.readiness", () => this.#awaitWarmRunAttachmentReady()),
-        this.options.controlPlaneRegistration
-          ? measureAttachStep("runner.attach.registration", () => this.#registerControlPlane(core, desired))
-          : Promise.resolve(null),
-        attachLaunchRequirements
-          ? measureAttachStep("runner.attach.prepare_provider", () => this.#prepareOwnedProviderLaunch(attachLaunchRequirements!))
-          : Promise.resolve(undefined),
-      ]);
-      if (readinessResult.status === "rejected") {
-        if (registrationResult.status === "fulfilled" && registrationResult.value !== null) {
-          await Promise.resolve().then(() => registrationResult.value!.release()).catch(() => undefined);
-        }
-        throw readinessResult.reason;
-      }
-      if (registrationResult.status === "rejected") {
-        throw registrationResult.reason;
-      }
-      registration = registrationResult.value;
-      if (attachLaunchRequirements) {
-        preparedLaunchResult = prepareResult as PromiseSettledResult<PreparedRunnerProviderLaunch>;
-      }
-    } else if (this.options.controlPlaneRegistration && attachLaunchRequirements) {
+    if (registration === null && this.options.controlPlaneRegistration && attachLaunchRequirements) {
       const [registrationResult, prepareResult] = await Promise.allSettled([
         measureAttachStep("runner.attach.registration", () => this.#registerControlPlane(core, desired)),
         measureAttachStep("runner.attach.prepare_provider", () => this.#prepareOwnedProviderLaunch(attachLaunchRequirements!)),
@@ -5642,7 +5635,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
       registration = registrationResult.value;
       preparedLaunchResult = prepareResult;
-    } else if (this.options.controlPlaneRegistration) {
+    } else if (registration === null && this.options.controlPlaneRegistration) {
       registration = await measureAttachStep("runner.attach.registration", () => this.#registerControlPlane(core, desired));
     } else if (attachLaunchRequirements) {
       const prepared = await measureAttachStep("runner.attach.prepare_provider", () => this.#prepareOwnedProviderLaunch(attachLaunchRequirements!));
