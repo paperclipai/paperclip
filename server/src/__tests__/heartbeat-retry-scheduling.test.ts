@@ -288,6 +288,21 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId))).toHaveLength(0);
   });
 
+  it("schedules one follow-up for a below-threshold sign-in failure only when asked to confirm it", async () => {
+    const runId = randomUUID(), companyId = randomUUID(), agentId = randomUUID();
+    const now = new Date("2026-04-20T12:00:00.000Z");
+    await seedRetryFixture({ runId, companyId, agentId, now, errorCode: "claude_auth_required", adapterType: "claude_local" });
+    expect(await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0 }))
+      .toMatchObject({ outcome: "not_scheduled", reason: expect.stringContaining("Sign in") });
+    const followUp = await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0, maxAttempts: 1, confirmAuthenticationFailure: true });
+    expect(followUp).toMatchObject({ outcome: "scheduled" });
+    if (followUp.outcome !== "scheduled" || !followUp.run) throw new Error("Expected one follow-up run");
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "claude_auth_required", finishedAt: now })
+      .where(eq(heartbeatRuns.id, followUp.run.id));
+    expect(await heartbeat.scheduleBoundedRetry(followUp.run.id, { now, random: () => 0, maxAttempts: 1, confirmAuthenticationFailure: true }))
+      .toMatchObject({ outcome: "retry_exhausted" });
+  });
+
   it("still retries a runner that exited for another reason", async () => {
     const runId = randomUUID(), companyId = randomUUID(), agentId = randomUUID();
     const now = new Date("2026-04-20T12:00:00.000Z");
