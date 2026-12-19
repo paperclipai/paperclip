@@ -21,6 +21,7 @@ import {
   REQUIRED_WIKI_DIRECTORIES,
   REQUIRED_WIKI_FILES,
 } from "../templates.js";
+import { indexedFrontmatter, pageLabel, searchWords, withPageStatus } from "./retrieval.js";
 
 export const DEFAULT_WIKI_ID = "default";
 export const DEFAULT_SPACE_SLUG = "default";
@@ -1805,10 +1806,11 @@ async function upsertPageMetadata(ctx: PluginContext, input: {
   await ctx.db.execute(
     `INSERT INTO ${tableName(ctx.db.namespace, "wiki_pages")}
        (id, company_id, wiki_id, space_id, path, title, page_type, frontmatter, source_refs, backlinks, content_hash, current_revision_id)
-     VALUES ($1, $2, $3, $11, $4, $5, $6, '{}'::jsonb, $7::jsonb, $8::jsonb, $9, $10)
+     VALUES ($1, $2, $3, $11, $4, $5, $6, $12::text::jsonb, $7::jsonb, $8::jsonb, $9, $10)
      ON CONFLICT (company_id, wiki_id, space_id, path)
      DO UPDATE SET title = EXCLUDED.title,
                    page_type = EXCLUDED.page_type,
+                   frontmatter = EXCLUDED.frontmatter,
                    source_refs = EXCLUDED.source_refs,
                    backlinks = EXCLUDED.backlinks,
                    content_hash = EXCLUDED.content_hash,
@@ -1826,6 +1828,7 @@ async function upsertPageMetadata(ctx: PluginContext, input: {
       hash,
       revisionId,
       input.spaceId,
+      jsonParam(indexedFrontmatter(input.contents)),
     ],
   );
 
@@ -4068,20 +4071,41 @@ export async function registerWikiTools(ctx: PluginContext) {
     const space = await resolveSpace(ctx, { companyId, wikiId, spaceSlug: input.spaceSlug as string | null | undefined });
     const query = requireString(input.query, "query");
     const limit = normalizeLimit(input.limit, 20, 50);
-    const rows = await ctx.db.query<{ kind: string; path: string; title: string | null; match_text: string | null }>(
-      `SELECT 'page' AS kind, path, title, page_type AS match_text
-         FROM ${tableName(ctx.db.namespace, "wiki_pages")}
-        WHERE company_id = $1 AND wiki_id = $2 AND space_id = $5 AND (lower(path) LIKE lower($3) OR lower(coalesce(title, '')) LIKE lower($3))
-       UNION ALL
-       SELECT 'source' AS kind, raw_path AS path, title, source_type AS match_text
-         FROM ${tableName(ctx.db.namespace, "wiki_sources")}
-        WHERE company_id = $1 AND wiki_id = $2 AND space_id = $5 AND (lower(raw_path) LIKE lower($3) OR lower(coalesce(title, '')) LIKE lower($3) OR lower(coalesce(url, '')) LIKE lower($3))
-       ORDER BY kind, path
-       LIMIT $4`,
+    type Match = { kind: string; path: string; title: string | null; match_text: string | null; status: unknown };
+    const candidates = `WITH candidates AS (
+      SELECT 'page' AS kind, path, title, page_type AS match_text, frontmatter -> 'status' AS status, NULL AS url
+        FROM ${tableName(ctx.db.namespace, "wiki_pages")}
+       WHERE company_id = $1 AND wiki_id = $2 AND space_id = $5
+      UNION ALL
+      SELECT 'source', raw_path, title, source_type, NULL, url
+        FROM ${tableName(ctx.db.namespace, "wiki_sources")}
+       WHERE company_id = $1 AND wiki_id = $2 AND space_id = $5
+    )`;
+    let matches = await ctx.db.query<Match>(
+      `${candidates}
+       SELECT kind, path, title, match_text, status FROM candidates
+        WHERE lower(path) LIKE lower($3) OR lower(coalesce(title, '')) LIKE lower($3) OR lower(url) LIKE lower($3)
+        ORDER BY kind, path LIMIT $4`,
       [companyId, wikiId, `%${query}%`, limit, space.id],
     );
+    const words = matches.length ? [] : searchWords(query);
+    if (words.length) {
+      matches = await ctx.db.query<Match>(
+        `${candidates}
+         SELECT kind, path, title, match_text, status FROM candidates
+         CROSS JOIN LATERAL (
+           SELECT count(*) AS hits FROM unnest(string_to_array($3, ' ')) AS terms(term)
+            WHERE strpos(lower(concat_ws(' ', path, title, url)), term) > 0
+         ) AS ranking
+         WHERE hits > 0 ORDER BY hits DESC, kind, path LIMIT $4`,
+        [companyId, wikiId, words.join(" "), limit, space.id],
+      );
+    }
+    const rows = matches.map(withPageStatus);
+    const lines = rows.map((row) => `${row.kind}: ${pageLabel(row)}`);
+    if (lines.length && words.length) lines.unshift(`Matched by words: ${words.join(", ")}`);
     return {
-      content: rows.length ? rows.map((row) => `${row.kind}: ${row.path}${row.title ? ` - ${row.title}` : ""}`).join("\n") : "No wiki matches found.",
+      content: lines.join("\n") || "No wiki matches found.",
       data: { companyId, wikiId, spaceSlug: space.slug, query, results: rows },
     };
   });
@@ -4264,12 +4288,15 @@ export async function registerWikiTools(ctx: PluginContext) {
     const companyId = requireString(input.companyId, "companyId");
     const wikiId = normalizeWikiId(input.wikiId);
     const space = await resolveSpace(ctx, { companyId, wikiId, spaceSlug: input.spaceSlug as string | null | undefined });
-    const rows = await ctx.db.query<{ path: string; title: string | null; page_type: string | null }>(
-      `SELECT path, title, page_type FROM ${tableName(ctx.db.namespace, "wiki_pages")} WHERE company_id = $1 AND wiki_id = $2 AND space_id = $3 ORDER BY path LIMIT 200`,
+    const pages = await ctx.db.query<{ path: string; title: string | null; page_type: string | null; status: unknown }>(
+      `SELECT path, title, page_type, frontmatter -> 'status' AS status
+         FROM ${tableName(ctx.db.namespace, "wiki_pages")}
+        WHERE company_id = $1 AND wiki_id = $2 AND space_id = $3 ORDER BY path LIMIT 200`,
       [companyId, wikiId, space.id],
     );
+    const rows = pages.map(withPageStatus);
     return {
-      content: rows.length ? rows.map((row) => `${row.path}${row.title ? ` - ${row.title}` : ""}`).join("\n") : "No pages indexed yet.",
+      content: rows.map(pageLabel).join("\n") || "No pages indexed yet.",
       data: { companyId, wikiId, spaceSlug: space.slug, pages: rows },
     };
   });
