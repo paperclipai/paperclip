@@ -292,10 +292,10 @@ export interface ToolRunContext {
  * that call only; the worker never reads the vault and never sees another
  * connection's credential.
  */
-export interface ConnectionCredential {
-  kind: "api_key";
-  value: string;
-}
+export type ConnectionCredential =
+  | { kind: "api_key"; value: string }
+  /** An OAuth access token the host obtained and keeps fresh. The worker never sees the refresh token or client secret. */
+  | { kind: "oauth"; accessToken: string };
 
 /** The connection a plugin connector tool runs on. */
 export interface ToolRunConnection {

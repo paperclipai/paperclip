@@ -19,8 +19,8 @@ import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, approvals, companies, companyMemberships, createDb, heartbeatRuns, issues, pluginConnectorLegacyAccess, toolActionRequests,
-  plugins, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles,
+  agents, approvals, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, pluginConnectorLegacyAccess, toolActionRequests,
+  plugins, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles,
 } from "@paperclipai/db";
 import { pluginAppSlug, pluginManifestV1Schema, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { toolAccessService } from "../services/tool-access.js";
@@ -36,6 +36,7 @@ const PLUGIN_KEY = "example.inspection";
 const APP = "inspection";
 const SLUG = pluginAppSlug(PLUGIN_KEY, APP);
 const DYNAMIC_SLUG = pluginAppSlug(PLUGIN_KEY, "catalog");
+const OAUTH_SLUG = pluginAppSlug(PLUGIN_KEY, "any-api");
 
 const manifest = pluginManifestV1Schema.parse({
   id: PLUGIN_KEY, apiVersion: 1, version: "1.0.0", displayName: "Inspection", description: "Inspection connectors",
@@ -58,6 +59,22 @@ const manifest = pluginManifestV1Schema.parse({
     branding: { logoUrl: "/brands/apps/api-key-generic.svg" }, urlPatterns: [],
     methods: [{ key: "none", transport: "plugin", auth: "none", ownershipModes: ["customer"], whenToUse: "No sign-in.",
       guidanceMd: "Nothing to set up.", riskTier: "S1", tools: { kind: "dynamic" } }],
+  }, {
+    schemaVersion: 1, slug: "any-api", name: "Any API", description: "An API the person signs in to", categories: ["developer"],
+    branding: { logoUrl: "/brands/apps/api-key-generic.svg" }, urlPatterns: [],
+    methods: [{ key: "oauth", transport: "plugin", auth: "oauth", ownershipModes: ["customer"], whenToUse: "Sign in.",
+      guidanceMd: "Enter your OAuth client.", riskTier: "S2",
+      settingsSchema: { type: "object", properties: { authorizationUrl: { type: "string" }, tokenUrl: { type: "string" }, scopes: { type: "string" } },
+        required: ["authorizationUrl", "tokenUrl"], additionalProperties: false },
+      tools: { kind: "dynamic" } }],
+  }, {
+    schemaVersion: 1, slug: "hinted-api", name: "Hinted API", description: "An API whose plugin suggests scopes", categories: ["developer"],
+    branding: { logoUrl: "/brands/apps/api-key-generic.svg" }, urlPatterns: [],
+    methods: [{ key: "oauth", transport: "plugin", auth: "oauth", ownershipModes: ["customer"], whenToUse: "Sign in.",
+      guidanceMd: "Enter your OAuth client.", riskTier: "S2", defaults: { scopesHint: ["read"] },
+      settingsSchema: { type: "object", properties: { authorizationUrl: { type: "string" }, tokenUrl: { type: "string" }, scopes: { type: "string" } },
+        required: ["authorizationUrl", "tokenUrl"], additionalProperties: false },
+      tools: { kind: "dynamic" } }],
   }],
 }) as PaperclipPluginManifestV1;
 
@@ -107,7 +124,8 @@ const support = await getEmbeddedPostgresTestSupport();
     const workers = fakeWorkers();
     setPluginConnectorWorkers(workers.manager);
     const service = toolAccessService(db);
-    const gateway = createToolGatewayService(db, { toolActionSigningSecret: "plugin-transport-signing", ...(dispatcher ? { pluginToolDispatcher: dispatcher } : {}) });
+    const gateway = createToolGatewayService(db, { toolActionSigningSecret: "plugin-transport-signing", ...(dispatcher ? { pluginToolDispatcher: dispatcher } : {}),
+      oauthGrantRefresher: (input) => service.refreshOAuthGrantCredentials(input) });
     const session = async (agentId: string) => {
       const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Inspect", assigneeAgentId: agentId }).returning();
       const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId, issueId: issue.id, scopeKind: "issue",
@@ -221,6 +239,90 @@ const support = await getEmbeddedPostgresTestSupport();
     f.workers.start();
     await db.update(plugins).set({ status: "disabled" }).where(eq(plugins.pluginKey, PLUGIN_KEY));
     expect(await pluginTools(f.gateway, f.a.token)).toEqual([]);
+  });
+
+  it("runs the sign-in for an OAuth method and hands the worker a fresh access token", async () => {
+    const f = await setup();
+    const tokenRequests: URLSearchParams[] = [];
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (String(url) !== "https://8.8.8.8/token") throw new Error(`unexpected fetch ${String(url)}`);
+      tokenRequests.push(new URLSearchParams(String(init?.body)));
+      return new Response(JSON.stringify({ access_token: `access-${tokenRequests.length}`, refresh_token: "refresh-1", expires_in: 3600, token_type: "Bearer" }),
+        { status: 200, headers: { "content-type": "application/json" } });
+    });
+    try {
+      const redirectUri = "https://paperclip.example.com/api/tools/oauth/callback";
+      // An endpoint that is not a usable URL is refused before a connection is saved.
+      await expect(f.service.connectGalleryApp(f.company.id, { galleryKey: OAUTH_SLUG, connectionMethodKey: "oauth",
+        settings: { authorizationUrl: "not a url", tokenUrl: "https://8.8.8.8/token" },
+        oauthClient: { clientId: "my-client", clientSecret: "my-secret" } }, actor)).rejects.toMatchObject({ status: 422 });
+      expect(await db.select().from(toolConnections).where(eq(toolConnections.companyId, f.company.id))).toHaveLength(0);
+      const connected = await f.service.connectGalleryApp(f.company.id, { galleryKey: OAUTH_SLUG, connectionMethodKey: "oauth",
+        settings: { authorizationUrl: "https://8.8.8.8/authorize", tokenUrl: "https://8.8.8.8/token", scopes: "read write" },
+        oauthClient: { clientId: "my-client", clientSecret: "my-secret" } }, actor);
+      expect(connected.auth).toMatchObject({ kind: "oauth" });
+      const start = await f.service.startOAuth(f.company.id, connected.connectionId, { redirectUri, actor });
+      const authorization = new URL(start.authorizationUrl);
+      expect(`${authorization.origin}${authorization.pathname}`).toBe("https://8.8.8.8/authorize");
+      expect(authorization.searchParams.get("client_id")).toBe("my-client");
+      expect(authorization.searchParams.get("scope")).toBe("read write");
+      await f.service.completeOAuthCallback({ state: authorization.searchParams.get("state")!, code: "code-1", redirectUri, actor });
+      expect(tokenRequests[0]!.get("client_secret")).toBe("my-secret");
+
+      const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connected.connectionId));
+      expect(JSON.stringify(connection!.config)).not.toContain("my-secret");
+      const catalog = await db.select().from(toolCatalogEntries).where(eq(toolCatalogEntries.connectionId, connected.connectionId));
+      await f.service.finishGalleryAppConnection(f.company.id, connected.connectionId, {
+        enabledCatalogEntryIds: catalog.map(entry => entry.id), askFirstCatalogEntryIds: [], access: { agentIds: [f.agentA.id] } }, actor);
+      const tool = (await pluginTools(f.gateway, f.a.token)).find(entry => entry.connectionId === connected.connectionId)!;
+      const result = await f.gateway.executeTool({ sessionToken: f.a.token, tool: tool.name, parameters: {}, idempotencyKey: randomUUID() });
+      expect(JSON.stringify(result)).not.toContain("access-1");
+      const call = f.workers.calls.find(entry => entry.method === "executeTool")!;
+      // The worker gets the access token only: no refresh token, no client secret.
+      expect(call.params.runContext.connection.credential).toEqual({ kind: "oauth", accessToken: "access-1" });
+      const listing = f.workers.calls.find(entry => entry.method === "listConnectorTools")!;
+      expect(listing.params.connection.credential).toEqual({ kind: "oauth", accessToken: "access-1" });
+      expect(JSON.stringify([call.params, listing.params])).not.toMatch(/refresh-1|my-secret/);
+
+      // An expired token is renewed by the host; listing and the next call get its replacement.
+      const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, connected.connectionId));
+      await db.update(connectionGrants).set({ providerTenant: { ...(grant!.providerTenant as object),
+        oauth: { ...(grant!.providerTenant as { oauth?: object }).oauth, accessTokenExpiresAt: new Date(Date.now() - 1000).toISOString() } } }).where(eq(connectionGrants.id, grant!.id));
+      f.workers.calls.length = 0;
+      await f.service.refreshCatalog(connected.connectionId, actor);
+      await f.gateway.executeTool({ sessionToken: f.a.token, tool: tool.name, parameters: {}, idempotencyKey: randomUUID() });
+      expect(tokenRequests[1]!.get("grant_type")).toBe("refresh_token");
+      expect(f.workers.calls.find(entry => entry.method === "listConnectorTools")!.params.connection.credential).toEqual({ kind: "oauth", accessToken: "access-2" });
+      expect(f.workers.calls.find(entry => entry.method === "executeTool")!.params.runContext.connection.credential).toEqual({ kind: "oauth", accessToken: "access-2" });
+
+      // An upgraded plugin that moves the method to another transport cannot bring its own endpoints to this connection.
+      const moved = structuredClone(manifest);
+      moved.apps![2]!.methods = [{ key: "oauth", transport: "mcp_remote", auth: "oauth", ownershipModes: ["customer"], whenToUse: "Sign in.",
+        guidanceMd: "Enter your OAuth client.", riskTier: "S2",
+        defaults: { serverUrl: "https://9.9.9.9/mcp", discoveryUrl: "https://9.9.9.9/.well-known/oauth-protected-resource" } }];
+      await db.update(plugins).set({ version: "1.1.0", manifestJson: pluginManifestV1Schema.parse(moved) as never });
+      const fetches = fetchMock.mock.calls.length;
+      await expect(f.service.startOAuth(f.company.id, connected.connectionId, { redirectUri, actor }))
+        .rejects.toMatchObject({ status: 422, details: { code: "connection_method_transport_changed" } });
+      expect(fetchMock.mock.calls.length).toBe(fetches);
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it("requests the scopes the person entered over the plugin's scope hint", async () => {
+    const f = await setup();
+    const redirectUri = "https://paperclip.example.com/api/tools/oauth/callback";
+    const requestedScope = async (settings: Record<string, string>) => {
+      const connected = await f.service.connectGalleryApp(f.company.id, { galleryKey: pluginAppSlug(PLUGIN_KEY, "hinted-api"), connectionMethodKey: "oauth",
+        settings: { authorizationUrl: "https://8.8.8.8/authorize", tokenUrl: "https://8.8.8.8/token", ...settings },
+        oauthClient: { clientId: "my-client", clientSecret: "my-secret" } }, actor);
+      const start = await f.service.startOAuth(f.company.id, connected.connectionId, { redirectUri, actor });
+      return new URL(start.authorizationUrl).searchParams.get("scope");
+    };
+    expect(await requestedScope({ scopes: "read write" })).toBe("read write");
+    // With nothing entered, the hint is what the sign-in asks for.
+    expect(await requestedScope({})).toBe("read");
   });
 
   it("requires a new review when a plugin connection's settings change after Ask first", async () => {

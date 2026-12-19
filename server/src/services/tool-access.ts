@@ -2013,6 +2013,11 @@ export function toolAccessService(
     if (!result.valid) {
       throw unprocessable("Check this connection's settings", { code: "plugin_connection_settings_invalid", errors: result.errors });
     }
+    // OAuth endpoints a person entered pass the endpoint gate before the connection is saved.
+    if (method.auth === "oauth") {
+      assertOAuthEndpointUrl("authorization", settings.authorizationUrl);
+      assertOAuthEndpointUrl("token", settings.tokenUrl);
+    }
     return settings;
   }
 

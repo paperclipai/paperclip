@@ -6100,11 +6100,16 @@ export function createToolGatewayService(
     executionTimeoutMs: number,
   ) {
     const grant = await resolveConnectionGrant(session, connection);
-    let credential: { kind: "api_key"; value: string } | undefined;
+    let credential: { kind: "api_key"; value: string } | { kind: "oauth"; accessToken: string } | undefined;
     if (connection.authKind === "api_key") {
       const ref = grant.credentialSecretRefs.find((candidate) => candidate.configPath.startsWith("credentials."));
       if (!ref) throw new ToolGatewayHttpError(409, "Reconnect this connection to add its credential.", "grant_credential_missing");
       credential = { kind: "api_key", value: await resolveGrantSecretValue(session, connection, grant, ref) };
+    } else if (connection.authKind === "oauth") {
+      // The same refresh-then-bearer path every host-run OAuth connection uses.
+      const bearer = /^Bearer (.+)$/.exec((await resolveCredentialHeaders(session, connection, grant)).Authorization ?? "");
+      if (!bearer) throw new ToolGatewayHttpError(409, "Reconnect this connection to sign in again.", "grant_credential_missing");
+      credential = { kind: "oauth", accessToken: bearer[1]! };
     }
     let result: Awaited<ReturnType<typeof executePluginConnectionWorkerTool>>;
     try {

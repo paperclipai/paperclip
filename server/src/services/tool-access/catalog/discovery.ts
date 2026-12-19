@@ -648,6 +648,10 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
    * connection's default grant, resolved for this one call only.
    */
   async function pluginListingCredential(connection: typeof toolConnections.$inferSelect, actor?: ActorInfo) {
+    if (connection.authKind === "oauth") {
+      const bearer = /^Bearer (.+)$/.exec((await resolveCredentialHeaders(connection, actor)).Authorization ?? "");
+      return bearer ? { kind: "oauth" as const, accessToken: bearer[1]! } : undefined;
+    }
     if (connection.authKind !== "api_key") return undefined;
     // The same grant selection (and owner checks) as every other credential
     // read for this connection and caller.
