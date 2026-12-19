@@ -67,8 +67,22 @@ export function createLocalDiskStorageProvider(baseDir: string): StorageProvider
       const contentLength = input.range
         ? input.range.end - input.range.start + 1
         : stat.size;
+      const stream = createReadStream(filePath, { ...streamOptions, signal: input.signal });
+      // A client disconnect can abort the signal between stream creation and
+      // the consumer attaching its own error handler; an 'error' event with no
+      // listener terminates the whole server process (upstream issue #25873).
+      // Attach a consuming handler at creation: when a consumer registers its
+      // own listener this one defers to it, an aborted read is an intentional
+      // teardown, and any other unobserved read failure degrades to a warning
+      // instead of a process exit.
+      stream.on("error", (error) => {
+        if (stream.listenerCount("error") > 1) return;
+        if (!input.signal?.aborted) {
+          console.warn(`[storage] unobserved local-disk read error for ${input.objectKey}`, error);
+        }
+      });
       return {
-        stream: createReadStream(filePath, { ...streamOptions, signal: input.signal }),
+        stream,
         contentLength,
         lastModified: stat.mtime,
       };
