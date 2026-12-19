@@ -374,6 +374,17 @@ describe("Updated filter", () => {
     expect(defaultIssueFilterState).toMatchObject({ updatedWithin: null, updatedFrom: null, updatedTo: null });
   });
 
+  it("counts a custom Updated range only when at least one date is set", () => {
+    const emptyRange = { ...defaultIssueFilterState, updatedWithin: "custom" as const };
+    const issues = [makeIssue({ id: "older" }), makeIssue({ id: "recent", updatedAt: now })];
+
+    expect(countActiveIssueFilters(emptyRange)).toBe(0);
+    expect(applyIssueFilters(issues, emptyRange)).toEqual(issues);
+    expect(countActiveIssueFilters({ ...emptyRange, updatedFrom: "2026-11-01" })).toBe(1);
+    expect(countActiveIssueFilters({ ...emptyRange, updatedTo: "2026-11-12" })).toBe(1);
+    expect(countActiveIssueFilters({ ...emptyRange, updatedFrom: "2026-11-01", updatedTo: "2026-11-12" })).toBe(1);
+  });
+
   it("sends the server only the end of a custom range", () => {
     const previousTz = process.env.TZ;
     process.env.TZ = "America/Los_Angeles";
