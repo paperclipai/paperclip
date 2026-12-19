@@ -46,15 +46,15 @@ would hide the runtime that executed the task.
 
 ## Remote Codex version window
 
-Remote native Codex runs accept stable CLI versions **`>=0.149.0 <0.157.0`**.
-The install pin remains `0.156.0`. A sandbox image can therefore use an older
+Remote native Codex runs accept stable CLI versions **`>=0.149.0 <0.178.0`**.
+The install pin is `0.177.4`. A sandbox image can therefore use an older
 compatible Codex without failing startup or installing another copy.
 
 The minimum is fixed at **`0.149.0`** until maintainers deliberately change it.
 It is not a rolling one-month support window. The official
 [`@openai/codex` publication history](https://registry.npmjs.org/@openai/codex)
-records `0.149.0` on 2026-08-20, `0.153.4` on 2026-09-04, and `0.156.0` on
-2026-09-22. See also the [Codex changelog](https://learn.chatgpt.com/docs/changelog).
+records `0.149.0` on 2026-08-20, `0.153.4` on 2026-09-04, `0.156.0` on
+2026-09-22, `0.160.0` on 2026-10-01, `0.170.0` on 2026-11-18, and `0.177.4` on 2026-12-12. See also the [Codex changelog](https://learn.chatgpt.com/docs/changelog).
 This is an explicit compatibility window, not a claim that every Codex minor
 release follows a backward-compatible protocol.
 
@@ -65,11 +65,14 @@ release follows a backward-compatible protocol.
 - The same check applies to discovered, explicitly staged, and npm-installed
   remote Codex executables, including the final executable after linking.
 - For an incompatible image, the existing
-  `PAPERCLIP_RUNNER_REMOTE_CODEX_NPM_SPEC=@openai/codex@0.156.0` configuration
+  `PAPERCLIP_RUNNER_REMOTE_CODEX_NPM_SPEC=@openai/codex@0.177.4` configuration
   allows installation of the pinned runtime. Without that configuration,
   startup reports the supported range and the remediation.
 - Runner binary contracts, required runner capabilities, artifact digests,
   provider-pack manifests, and runtime permission checks are unchanged.
+- A model whose Codex floor is above the CLI an image actually carries (for
+  example GPT-6.3 Astra, which needs `0.177.3`, on an image with `0.170.0`) falls back
+  to the newest same-class model that the CLI accepts and shows a visible message.
   This window does not relax the separate ACP provider-pack qualification.
 
 When qualifying newer Codex releases, review the upper bound in
@@ -85,6 +88,34 @@ app-server binaries with a local deterministic Responses API fixture. Both
 passed initialization, thread creation with a dynamic tool, a tool-call/result
 round trip, turn completion, and thread resume. This verifies the tested
 protocol path; it is not a live model, Linux sandbox, or exhaustive feature test.
+The 2026-10-02 refresh moved the install pin and the upper bound to `0.160.0`
+after verifying the integrity-checked Linux x64 `0.160.0` executable digest and
+the installed ACP package contract. Codex `0.157.0` through `0.160.0` add the
+GPT-6.1 Sol catalog entry and app-server pagination without a documented
+app-server protocol break; the Linux CI qualification workflow covers the real
+startup and session-resume probes for the new pin.
+The 2026-11-19 refresh moved the install pin to `0.170.0` and the upper bound
+to `<0.171.0` after verifying the integrity-checked Linux x64 `0.170.0`
+executable digest and running the opt-in paginated cleanup qualification
+(`scripts/tests/native-cleanup-paginated-codex.mjs`) against the real `0.170.0`
+app-server: initialize, thread start, and paginated thread resume passed.
+Codex `0.161.0` through `0.170.0` add the GPT-6.2 catalog entries; their release
+notes document no app-server protocol break. `0.169.0` keeps project
+configuration disabled for `codex exec` in untrusted directories, which does not
+affect Paperclip's app-server path or the `--skip-git-repo-check` CLI path. The
+Linux CI qualification workflow covers the real startup and session-resume probes.
+The 2026-12-13 refresh moved the install pin to `0.177.4` and the upper bound
+to `<0.178.0` after verifying the integrity-checked Linux x64 `0.177.4`
+executable digest and running the opt-in paginated cleanup qualification
+against the real `0.177.4` app-server. Codex `0.177.3` is the first release
+whose bundled catalog lists GPT-6.3 Astra. Codex `0.175.0` restricts `-c` and
+`--config` to a frozen list of legacy keys and rejects unknown keys; the
+`app-server` subcommand skips that check. Every key that the legacy
+`codex exec` path passes (`model_reasoning_effort`, `service_tier`,
+`features.fast_mode`, `default_permissions`, `permissions.*`,
+`sandbox_workspace_write.network_access` and `shell_environment_policy.*`) is on
+that list, and the real `0.177.4` binary parses them. The release notes for
+`0.171.0` through `0.177.4` document no app-server protocol break.
 Version-boundary and remote artifact-preparation regressions are covered by
 `codex-runtime-compatibility.test.ts` and `native-session-executor.test.ts`.
 

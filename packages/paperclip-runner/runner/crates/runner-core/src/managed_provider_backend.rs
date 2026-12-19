@@ -21,8 +21,8 @@ use crate::aws_agentcore_provider::{
 use crate::claude_managed_provider::ClaudeManagedProvider;
 use crate::durable::{
     create_private_temporary_file, open_private_regular_file, sanitize_value,
-    verify_private_directory, Command, CommandExecution, CommandExecutor, DurableRunnerConfig,
-    DurableRunnerError, EventPriority, PolledEvent,
+    validate_semantic_tool_input, verify_private_directory, Command, CommandExecution,
+    CommandExecutor, DurableRunnerConfig, DurableRunnerError, EventPriority, PolledEvent,
 };
 use crate::managed_provider::{
     AwsAgentCoreProviderConfig, ClaudeManagedProviderConfig, ClaudeManagedSkillRef, Provider,
@@ -42,6 +42,7 @@ const MAX_PROVIDER_STATE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PENDING_EVENTS: usize = 8_320;
 const MAX_EVENTS_PER_POLL: usize = 128;
 const MAX_INSTRUCTIONS_BYTES: usize = 1024 * 1024;
+const MAX_REJECTED_TOOL_CALL_IDS: usize = 1_024;
 const QUALIFIED_CLAUDE_MODEL: &str = "claude-sonnet-5";
 const QUALIFIED_CLAUDE_BETA: &str = "managed-agents-2026-04-01";
 const QUALIFIED_AGENTCORE_MODEL: &str = "global.anthropic.claude-sonnet-4-6";
@@ -254,6 +255,25 @@ impl ManagedProviderDescriptor {
             Self::AwsAgentcore(config) => config.max_estimated_session_cost_usd = value,
         }
     }
+
+    fn budget(&self) -> f64 {
+        match self {
+            Self::ClaudeManaged(config) => config.max_session_list_cost_usd,
+            Self::AwsAgentcore(config) => config.max_estimated_session_cost_usd,
+        }
+    }
+
+    fn immutable_profile(&self) -> Value {
+        let mut value = serde_json::to_value(self).expect("managed descriptor is serializable");
+        if let Some(context) = value
+            .pointer_mut("/config/runtimeContext")
+            .and_then(Value::as_object_mut)
+        {
+            context.remove("mcp");
+            context.remove("aggregateDigest");
+        }
+        value
+    }
 }
 
 #[derive(Debug)]
@@ -366,6 +386,14 @@ struct ManagedDurableState {
     model_request_count: u64,
     #[serde(default)]
     provider_usage: Option<Value>,
+    // Persisted independently of turn/retry state so warm run attachment can
+    // subtract prior runs without resetting this run during crash recovery.
+    #[serde(default)]
+    accounting_baseline: Option<Value>,
+    #[serde(default)]
+    accounting_latest: Option<Value>,
+    #[serde(default)]
+    accounting_latest_complete: bool,
     #[serde(default)]
     claude_managed_skills: Option<Vec<ClaudeManagedSkillRef>>,
     #[serde(default)]
@@ -378,6 +406,8 @@ struct ManagedDurableState {
     pending_tool_calls: BTreeMap<String, PendingToolCall>,
     #[serde(default)]
     ambiguous_tool_deliveries: BTreeMap<String, ToolResult>,
+    #[serde(default)]
+    rejected_tool_call_ids: VecDeque<String>,
     #[serde(default)]
     pending_events: VecDeque<PolledEvent>,
     #[serde(default = "initial_event_sequence")]
@@ -491,12 +521,16 @@ impl ManagedDurableState {
             durable_event_cursor: None,
             model_request_count: 0,
             provider_usage: None,
+            accounting_baseline: Some(zero_managed_usage()),
+            accounting_latest: Some(zero_managed_usage()),
+            accounting_latest_complete: true,
             claude_managed_skills: None,
             claude_managed_skill_cleanup: None,
             active_turn_id: None,
             last_agent_message: None,
             pending_tool_calls: BTreeMap::new(),
             ambiguous_tool_deliveries: BTreeMap::new(),
+            rejected_tool_call_ids: VecDeque::new(),
             pending_events: VecDeque::new(),
             next_event_sequence: initial_event_sequence(),
         }
@@ -590,6 +624,7 @@ impl ManagedDurableState {
                 .is_some_and(|value| value.is_empty() || value.len() > 1_000_000)
             || self.pending_tool_calls.len() > MAX_PENDING_CALLS
             || self.ambiguous_tool_deliveries.len() > MAX_PENDING_CALLS
+            || self.rejected_tool_call_ids.len() > MAX_REJECTED_TOOL_CALL_IDS
             || self.next_event_sequence == 0
             || self.pending_events.len() > MAX_PENDING_EVENTS
             || self.pending_events.iter().any(|event| {
@@ -635,7 +670,14 @@ impl ManagedDurableState {
             }
         }
         for (call_id, result) in &self.ambiguous_tool_deliveries {
-            if call_id != &result.call_id || !self.pending_tool_calls.contains_key(call_id) {
+            let is_rejected = self
+                .rejected_tool_call_ids
+                .iter()
+                .any(|seen| seen == call_id);
+            if call_id != &result.call_id
+                || (!self.pending_tool_calls.contains_key(call_id)
+                    && !(is_rejected && result.is_error))
+            {
                 return Err(DurableRunnerError::invalid(
                     "managed ambiguous tool delivery is inconsistent",
                 ));
@@ -957,6 +999,107 @@ impl ManagedProviderCommandExecutor {
             ))
         })?;
         Ok(())
+    }
+
+    fn attach(&mut self, payload: &Value) -> Result<CommandExecution, DurableRunnerError> {
+        if self.state.is_none() {
+            self.prepare(payload)?;
+        } else if payload.get("provider").is_some() {
+            let mut descriptor = ManagedProviderDescriptor::parse(payload["provider"].clone())?;
+            descriptor.validate()?;
+            let tool_set = authorized_tool_set(payload)?;
+            let contract = completion_contract(payload)?;
+            let state = self.state.as_ref().expect("managed state exists");
+            // Only provider.budget.raise changes the durable session ceiling.
+            // Run attachment may carry the original configured value.
+            descriptor.set_budget(state.descriptor.budget());
+            if state.descriptor.immutable_profile() != descriptor.immutable_profile() {
+                return Err(DurableRunnerError::invalid(
+                    "managed provider immutable profile changed across run attachment",
+                ));
+            }
+            if state.active_turn_id.is_some()
+                || !state.pending_tool_calls.is_empty()
+                || !state.ambiguous_tool_deliveries.is_empty()
+                || state
+                    .pending_events
+                    .iter()
+                    .any(|event| event.event_type != "session.resumed")
+                || !matches!(
+                    state.lifecycle.as_str(),
+                    "prepared" | "session_open" | "suspended"
+                )
+            {
+                return Err(DurableRunnerError::invalid(
+                    "managed run.attach requires an idle session with no pending work",
+                ));
+            }
+            let next_run_id =
+                if let Some(identity) = payload.pointer("/paperclipNextAuthority/identity") {
+                    if identity.get("normalizedSessionId").and_then(Value::as_str)
+                        != Some(self.config.normalized_session_id.as_str())
+                    {
+                        return Err(DurableRunnerError::invalid(
+                            "managed run.attach changed the session identity",
+                        ));
+                    }
+                    Some(
+                        identity
+                            .get("runId")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                            .ok_or_else(|| {
+                                DurableRunnerError::invalid("managed run.attach requires runId")
+                            })?
+                            .to_owned(),
+                    )
+                } else {
+                    None
+                };
+            if let Some(provider) = self.provider.as_mut() {
+                provider
+                    .configure_tools(tool_set.operations.clone())
+                    .map_err(|error| {
+                        DurableRunnerError::invalid(format!(
+                            "managed run.attach could not refresh tools: {error}"
+                        ))
+                    })?;
+            }
+            let state = self.state.as_mut().expect("managed state exists");
+            if let Some(run_id) = next_run_id {
+                // Checkpoint validation must use the attachment's run identity.
+                // The durable runner separately activates the external authority
+                // after this command succeeds, then rotates the full config.
+                if state.run_id != run_id {
+                    state.accounting_baseline = if state.accounting_latest_complete {
+                        state.accounting_latest.clone()
+                    } else {
+                        None
+                    };
+                }
+                state.run_id = run_id.clone();
+                self.config.run_id = run_id;
+            }
+            state.descriptor = descriptor;
+            state.tool_set = tool_set;
+            state.completion_contract = contract;
+            state.last_agent_message = None;
+            state.pending_events.clear();
+            self.save_state()?;
+        }
+        let mut execution = self.open_session()?;
+        let provider = self
+            .state
+            .as_ref()
+            .expect("managed state exists")
+            .descriptor
+            .provider_label();
+        execution.events.push((
+            "run.attached".to_owned(),
+            EventPriority::P0,
+            json!({"provider": provider}),
+        ));
+        Ok(execution)
     }
 
     fn prepare(&mut self, payload: &Value) -> Result<CommandExecution, DurableRunnerError> {
@@ -1391,12 +1534,10 @@ impl ManagedProviderCommandExecutor {
             return Ok(());
         }
         for _ in 0..MAX_EVENTS_PER_POLL {
-            let event = match self
-                .provider
-                .as_mut()
-                .expect("managed provider remains present while polling")
-                .poll()
-            {
+            let Some(provider) = self.provider.as_mut() else {
+                break;
+            };
+            let event = match provider.poll() {
                 Ok(event) => event,
                 Err(error) => {
                     self.fail_provider(format!("managed provider failed: {error}"))?;
@@ -1424,12 +1565,12 @@ impl ManagedProviderCommandExecutor {
                 operation_id,
                 input,
             } => {
-                let pending = PendingToolCall {
-                    call_id: call_id.clone(),
-                    operation_id: operation_id.clone(),
-                    input: input.clone(),
-                };
                 if let Some(existing) = state.pending_tool_calls.get(&call_id) {
+                    let pending = PendingToolCall {
+                        call_id: call_id.clone(),
+                        operation_id: operation_id.clone(),
+                        input: input.clone(),
+                    };
                     if existing != &pending {
                         return Err(DurableRunnerError::invalid(
                             "managed provider reused a tool-call ID with conflicting content",
@@ -1437,17 +1578,101 @@ impl ManagedProviderCommandExecutor {
                     }
                     return Ok(());
                 }
+                if state.ambiguous_tool_deliveries.contains_key(&call_id)
+                    || state
+                        .rejected_tool_call_ids
+                        .iter()
+                        .any(|seen| seen == &call_id)
+                {
+                    return Ok(());
+                }
+                let safe_input = match validate_semantic_tool_input(&operation_id, &input) {
+                    Ok(safe_input) => safe_input,
+                    Err(error) => {
+                        if state.ambiguous_tool_deliveries.len() >= MAX_PENDING_CALLS {
+                            return Err(DurableRunnerError::invalid(
+                                "managed provider pending tool-delivery limit reached",
+                            ));
+                        }
+                        let reason = error.to_string();
+                        let rejection = ToolResult {
+                            call_id: call_id.clone(),
+                            operation_id: operation_id.clone(),
+                            result: json!({
+                                "error": {
+                                    "code": "invalid_tool_call",
+                                    "message": reason,
+                                    "retryable": false,
+                                }
+                            }),
+                            is_error: true,
+                        };
+                        state.push(NormalizedProviderEvent {
+                            event_type: "harness.diagnostic".to_owned(),
+                            priority: EventPriority::P0,
+                            payload: json!({
+                                "provider": state.descriptor.provider_label(),
+                                "code": "semantic_tool_denied",
+                                "operationId": operation_id,
+                                "callId": call_id,
+                                "message": reason,
+                                "paperclipExecuted": false,
+                            }),
+                        })?;
+                        if state.rejected_tool_call_ids.len() >= MAX_REJECTED_TOOL_CALL_IDS {
+                            state.rejected_tool_call_ids.pop_front();
+                        }
+                        state.rejected_tool_call_ids.push_back(call_id.clone());
+                        state
+                            .ambiguous_tool_deliveries
+                            .insert(call_id.clone(), rejection.clone());
+                        self.save_state()?;
+                        match self
+                            .provider
+                            .as_mut()
+                            .ok_or_else(|| {
+                                DurableRunnerError::invalid("managed provider is unavailable")
+                            })?
+                            .deliver_tool_result(&rejection)
+                        {
+                            Ok(()) => {
+                                let state = self
+                                    .state
+                                    .as_mut()
+                                    .expect("managed state exists after delivering tool rejection");
+                                state.ambiguous_tool_deliveries.remove(&call_id);
+                                self.refresh_provider_checkpoint();
+                                self.save_state()?;
+                            }
+                            Err(delivery_error) => {
+                                // Persist ambiguous_tool_deliveries and fail closed instead of
+                                // blindly retrying remote providers whose state may already hold it.
+                                self.fail_provider(format!(
+                                    "managed tool-rejection delivery is ambiguous: {delivery_error}"
+                                ))?;
+                            }
+                        }
+                        return Ok(());
+                    }
+                };
                 if state.pending_tool_calls.len() >= MAX_PENDING_CALLS {
                     return Err(DurableRunnerError::invalid(
                         "managed provider pending tool-call limit reached",
                     ));
                 }
-                state.pending_tool_calls.insert(call_id.clone(), pending);
+                state.pending_tool_calls.insert(
+                    call_id.clone(),
+                    PendingToolCall {
+                        call_id: call_id.clone(),
+                        operation_id: operation_id.clone(),
+                        input,
+                    },
+                );
                 state.push(semantic_input_event(
                     &self.config,
                     &call_id,
                     &operation_id,
-                    &input,
+                    &safe_input,
                 ))?;
             }
             ProviderEvent::Notification { method, params } => {
@@ -1462,7 +1687,26 @@ impl ManagedProviderCommandExecutor {
                     }
                 }
                 if method == "thread/tokenUsage/updated" {
-                    state.push(managed_usage_event(&state.descriptor, &params))?;
+                    let current =
+                        complete_managed_usage(&state.descriptor, &params).filter(|current| {
+                            state.accounting_latest.as_ref().is_none_or(|previous| {
+                                managed_usage_delta(previous, current).is_some()
+                            })
+                        });
+                    let delta = current.as_ref().and_then(|current| {
+                        state
+                            .accounting_baseline
+                            .as_ref()
+                            .and_then(|baseline| managed_usage_delta(baseline, current))
+                    });
+                    let mut usage_event = managed_usage_event(&state.descriptor, &params);
+                    usage_event.payload["runDeltaAvailable"] = json!(delta.is_some());
+                    usage_event.payload["runDelta"] = delta.unwrap_or(Value::Null);
+                    state.accounting_latest_complete = current.is_some();
+                    if current.is_some() {
+                        state.accounting_latest = current;
+                    }
+                    state.push(usage_event)?;
                     state.model_request_count =
                         usage_request_count(&params).unwrap_or(state.model_request_count);
                     return Ok(());
@@ -1633,24 +1877,7 @@ impl CommandExecutor for ManagedProviderCommandExecutor {
         self.restore()?;
         match command.command_type.as_str() {
             "run.prepare" => self.prepare(&command.payload),
-            "run.attach" => {
-                if self.state.is_none() && command.payload.get("provider").is_some() {
-                    self.prepare(&command.payload)?;
-                }
-                let mut execution = self.open_session()?;
-                let provider = self
-                    .state
-                    .as_ref()
-                    .expect("managed state exists after attach")
-                    .descriptor
-                    .provider_label();
-                execution.events.push((
-                    "run.attached".to_owned(),
-                    EventPriority::P0,
-                    json!({"provider": provider}),
-                ));
-                Ok(execution)
-            }
+            "run.attach" => self.attach(&command.payload),
             "session.open" => self.open_session(),
             "turn.start" => self.start_turn(&command.payload),
             "turn.steer" => Ok(CommandExecution::result(json!({
@@ -1788,9 +2015,8 @@ fn semantic_input_event(
     config: &DurableRunnerConfig,
     call_id: &str,
     operation_id: &str,
-    input: &Value,
+    safe_input: &Value,
 ) -> NormalizedProviderEvent {
-    let safe_input = sanitize_value(input);
     NormalizedProviderEvent {
         event_type: "semantic_tool.input".to_owned(),
         priority: EventPriority::P0,
@@ -1809,7 +2035,7 @@ fn semantic_input_event(
                 },
                 "idempotencyKey": Value::Null,
                 "content": {
-                    "digest": semantic_value_digest(&safe_input),
+                    "digest": semantic_value_digest(safe_input),
                     "redactionDisposition": "digest_only",
                     "references": [],
                 },
@@ -1870,6 +2096,7 @@ fn terminal_events(state: &ManagedDurableState, event_type: &str) -> Vec<Normali
             "ownerClass": "human",
         })] },
         "artifacts": [],
+        "runnerFallback": true,
     });
     let turn_terminal_state = if succeeded {
         "completed"
@@ -1905,6 +2132,111 @@ fn usage_request_count(params: &Value) -> Option<u64> {
         .pointer("/usage/requestCount")
         .or_else(|| params.get("requestCount"))
         .and_then(Value::as_u64)
+}
+
+fn zero_managed_usage() -> Value {
+    json!({"inputTokens": 0, "outputTokens": 0, "cacheReadTokens": 0,
+        "cacheWriteTokens": 0, "activeSeconds": 0.0, "requests": 0, "providerCostUsd": 0.0})
+}
+
+fn complete_managed_usage(descriptor: &ManagedProviderDescriptor, params: &Value) -> Option<Value> {
+    let usage = params.get("usage").unwrap_or(params);
+    if descriptor.kind() == ManagedProviderKind::AwsAgentcore {
+        // An interrupted invocation may return old numeric totals while its
+        // metadata is pending, or a ceiling estimate with lower-bound tokens.
+        // Neither is a complete receipt, even when every counter is present.
+        for report in [params, usage] {
+            if report
+                .get(AGENTCORE_USAGE_RECONCILIATION_FIELD)
+                .is_some_and(|state| {
+                    state.as_str() != Some(AGENTCORE_USAGE_RECONCILIATION_OBSERVED)
+                })
+                || report
+                    .get("tokenCountsLowerBound")
+                    .is_some_and(|value| value.as_bool() != Some(false))
+                || report.get(AGENTCORE_PENDING_INVOCATION_FIELD).is_some()
+                || report.get(AGENTCORE_PENDING_CEILING_FIELD).is_some()
+            {
+                return None;
+            }
+        }
+    }
+    let count = |camel: &str, snake: &str| usage.get(camel).or_else(|| usage.get(snake));
+    for (camel, snake) in [
+        ("inputTokens", "input_tokens"),
+        ("outputTokens", "output_tokens"),
+        ("cacheReadInputTokens", "cache_read_input_tokens"),
+    ] {
+        if count(camel, snake)?.as_u64()? > 9_007_199_254_740_991 {
+            return None;
+        }
+    }
+    if let Some(cache) = usage.get("cache_creation") {
+        cache.as_object()?;
+        for key in ["ephemeral_1h_input_tokens", "ephemeral_5m_input_tokens"] {
+            if let Some(value) = cache.get(key) {
+                if value.as_u64()? > 9_007_199_254_740_991 {
+                    return None;
+                }
+            }
+        }
+    } else if let Some(value) = count("cacheWriteInputTokens", "cache_write_input_tokens") {
+        if value.as_u64()? > 9_007_199_254_740_991 {
+            return None;
+        }
+    } else if descriptor.kind() == ManagedProviderKind::AwsAgentcore {
+        return None;
+    }
+    if let Some(value) = count("activeSeconds", "active_seconds") {
+        let value = value.as_f64()?;
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
+    }
+    let price = if descriptor.kind() == ManagedProviderKind::AwsAgentcore {
+        usage.get("estimatedCostUsd")?.as_f64()?
+    } else {
+        let cost = usage.get("list_cost").or_else(|| usage.get("listCost"))?;
+        if cost.get("currency")?.as_str()? != "USD" {
+            return None;
+        }
+        cost.get("amount")?.as_str()?.parse::<f64>().ok()? / 100.0
+    };
+    if !price.is_finite() || price < 0.0 {
+        return None;
+    }
+    let mut measurement = managed_usage_event(descriptor, params).payload["cumulative"].clone();
+    measurement["providerCostUsd"] = json!(price);
+    // Also reject integer overflow or values that cannot survive JSON/JS intact.
+    managed_usage_delta(&zero_managed_usage(), &measurement)?;
+    Some(measurement)
+}
+
+fn managed_usage_delta(baseline: &Value, current: &Value) -> Option<Value> {
+    let mut delta = serde_json::Map::new();
+    for key in [
+        "inputTokens",
+        "outputTokens",
+        "cacheReadTokens",
+        "cacheWriteTokens",
+        "requests",
+    ] {
+        let prior = baseline.get(key)?.as_u64()?;
+        let next = current.get(key)?.as_u64()?;
+        if next > 9_007_199_254_740_991 || prior > 9_007_199_254_740_991 {
+            return None;
+        }
+        delta.insert(key.to_owned(), json!(next.checked_sub(prior)?));
+    }
+    for key in ["activeSeconds", "providerCostUsd"] {
+        let prior = baseline.get(key)?.as_f64()?;
+        let next = current.get(key)?.as_f64()?;
+        if !prior.is_finite() || !next.is_finite() || prior < 0.0 || next < prior {
+            return None;
+        }
+        delta.insert(key.to_owned(), json!(next - prior));
+    }
+    Some(Value::Object(delta))
 }
 
 fn managed_usage_event(
@@ -2189,6 +2521,7 @@ mod tests {
 
     struct FakeClaudeProvider {
         session_id: String,
+        tools: Vec<AuthorizedTool>,
         skills: Vec<ClaudeManagedSkillRef>,
         destroy_failures: Arc<AtomicUsize>,
     }
@@ -2250,7 +2583,15 @@ mod tests {
         }
 
         fn read(&mut self) -> Result<Value, crate::local_runner::LocalRunnerError> {
-            Ok(json!({}))
+            Ok(json!({"tools": self.tools}))
+        }
+
+        fn configure_tools(
+            &mut self,
+            tools: Vec<AuthorizedTool>,
+        ) -> Result<(), crate::local_runner::LocalRunnerError> {
+            self.tools = tools;
+            Ok(())
         }
 
         fn poll(&mut self) -> Result<Option<ProviderEvent>, crate::local_runner::LocalRunnerError> {
@@ -2294,6 +2635,7 @@ mod tests {
                 .push(resume_claude_managed_skills.map(<[_]>::to_vec));
             Ok(Box::new(FakeClaudeProvider {
                 session_id: resume_session_id.unwrap_or("claude-session-1").to_owned(),
+                tools: _tools,
                 skills: resume_claude_managed_skills
                     .map(<[_]>::to_vec)
                     .unwrap_or_else(|| self.created_skills.clone()),
@@ -2338,6 +2680,7 @@ mod tests {
                 session_id: resume_session_id
                     .unwrap_or("claude-checkpointed-session")
                     .to_owned(),
+                tools: _tools,
                 skills: resume_claude_managed_skills
                     .map(<[_]>::to_vec)
                     .unwrap_or_else(|| self.skills.clone()),
@@ -2361,12 +2704,15 @@ mod tests {
             runner_digest: "sha256:test".to_owned(),
             acpx_launch_profile: None,
             opencode_launch_profile: None,
+            cursor_cloud_launch_profile: None,
             max_outbox_bytes: 1024 * 1024,
             p0_reserve_bytes: 64 * 1024,
             max_frame_bytes: 1024 * 1024,
             reconnect_delay: Duration::from_millis(1),
             reconnect_grace: None,
             max_runtime: Duration::from_secs(60),
+            turn_scoped: false,
+            controller_silence: crate::durable::DEFAULT_CONTROLLER_SILENCE,
         }
     }
 
@@ -2448,6 +2794,226 @@ mod tests {
         })
     }
 
+    #[test]
+    fn disconnected_managed_executor_does_not_restore_or_reconcile_remote_streams() {
+        let directory =
+            std::env::temp_dir().join(format!("paperclip-managed-disconnected-{}", Uuid::new_v4()));
+        let config = test_config(&directory);
+        let mut executor = ManagedProviderCommandExecutor::with_runner_config(&directory, &config);
+        let mut payload = claude_prepare_payload();
+        payload["provider"]["runtimeContext"] = Value::Null;
+        executor
+            .execute(&test_command(1, "run.prepare", payload))
+            .unwrap();
+        let ManagedProviderDescriptor::ClaudeManaged(descriptor) =
+            executor.state.as_ref().unwrap().descriptor.clone()
+        else {
+            panic!("expected Claude managed descriptor");
+        };
+        let (provider, requests) =
+            crate::claude_managed_provider::tests::disconnected_executor_fixture(descriptor);
+        executor.provider = Some(provider);
+        executor.state.as_mut().unwrap().lifecycle = "session_open".to_owned();
+        executor.refresh_provider_checkpoint();
+        executor.save_state().unwrap();
+        let retained = fs::read(executor.state_path()).unwrap();
+        let before = requests();
+        assert_eq!(
+            before
+                .iter()
+                .filter(|path| path.contains("/events/stream"))
+                .count(),
+            1
+        );
+
+        for _ in 0..64 {
+            assert!(executor.poll_disconnected_events().unwrap().is_empty());
+        }
+        assert_eq!(requests(), before);
+        assert_eq!(fs::read(executor.state_path()).unwrap(), retained);
+
+        let mut replacement =
+            ManagedProviderCommandExecutor::with_runner_config(&directory, &config);
+        assert!(replacement.poll_disconnected_events().unwrap().is_empty());
+        assert!(!replacement.restore_checked);
+        assert_eq!(requests(), before);
+
+        // The real worker's closed stream needs history and a reopen on ordinary
+        // polling. This control proves disconnected polling left it untouched.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while requests().len() == before.len() && std::time::Instant::now() < deadline {
+            let _ = executor.poll_events();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let after = requests();
+        assert!(after.iter().any(|path| path.contains("/events?")));
+        assert_eq!(
+            after
+                .iter()
+                .filter(|path| path.contains("/events/stream"))
+                .count(),
+            2
+        );
+        executor.shutdown().unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn attach_refreshes_tools_in_the_same_session_and_preserves_profile_fences() {
+        let directory =
+            std::env::temp_dir().join(format!("paperclip-managed-refresh-{}", Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = test_config(&directory);
+        let mut executor = ManagedProviderCommandExecutor::with_factory(
+            &directory,
+            &config,
+            Box::new(FakeClaudeFactory {
+                observed_resume_skills: Arc::new(Mutex::new(Vec::new())),
+                created_skills: vec![
+                    ClaudeManagedSkillRef {
+                        skill_id: "skill_instructions".to_owned(),
+                        version: "v1".to_owned(),
+                    },
+                    ClaudeManagedSkillRef {
+                        skill_id: "skill_custom".to_owned(),
+                        version: "v1".to_owned(),
+                    },
+                ],
+                destroy_failures: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+        let mut payload = claude_prepare_payload();
+        payload["provider"]["runtimeContext"]["mcp"] = json!({"digest": "before"});
+        payload["provider"]["runtimeContext"]["aggregateDigest"] = json!("before");
+        executor.prepare(&payload).unwrap();
+        executor.open_session().unwrap();
+        let session_id = executor.state.as_ref().unwrap().provider_session_id.clone();
+        let operations = vec![AuthorizedTool {
+            operation_id: "github.search".to_owned(),
+            version: 1,
+            description: "Search repositories".to_owned(),
+            input_schema: json!({"type": "object"}),
+            response_schema: json!({"type": "object"}),
+        }];
+        payload["authorizedTools"] = json!({"schema": TOOL_SET_SCHEMA, "schemaVersion": 1,
+            "catalogDigest": authorized_tool_catalog_digest(&operations).unwrap(), "operations": operations});
+        payload["provider"]["runtimeContext"]["mcp"] = json!({"digest": "after"});
+        payload["provider"]["runtimeContext"]["aggregateDigest"] = json!("after");
+        let mut invalid = payload.clone();
+        invalid["provider"]["instructions"] = json!("different instructions");
+        assert!(executor.attach(&invalid).is_err());
+        let mut invalid_identity = payload.clone();
+        invalid_identity["paperclipNextAuthority"] = json!({"identity": {
+            "normalizedSessionId": "another-session", "runId": "next-run"
+        }});
+        assert!(executor.attach(&invalid_identity).is_err());
+        assert_eq!(
+            executor.provider.as_mut().unwrap().read().unwrap()["tools"],
+            json!([])
+        );
+        executor.state.as_mut().unwrap().active_turn_id = Some("active".to_owned());
+        assert!(executor.attach(&payload).is_err());
+        executor.state.as_mut().unwrap().active_turn_id = None;
+        let usage = |input, cents| ProviderEvent::Notification {
+            method: "thread/tokenUsage/updated".to_owned(),
+            params: json!({"usage": {"input_tokens": input, "output_tokens": 8,
+                "cache_read_input_tokens": 13, "list_cost": {"currency": "USD", "amount": cents}}}),
+        };
+        executor.project_event(usage(21, "25")).unwrap();
+        executor.state.as_mut().unwrap().pending_events.clear();
+        payload["paperclipNextAuthority"] = json!({"identity": {
+            "normalizedSessionId": config.normalized_session_id, "runId": "next-run"
+        }});
+        executor.attach(&payload).unwrap();
+        let mut next_config = config.clone();
+        next_config.run_id = "next-run".to_owned();
+        executor.rotate_authority(&next_config);
+        executor.project_event(usage(40, "50")).unwrap();
+        let state = executor.state.as_mut().unwrap();
+        let receipt = &state.pending_events.back().unwrap().payload["runDelta"];
+        assert_eq!(receipt["inputTokens"], json!(19));
+        assert_eq!(receipt["providerCostUsd"], json!(0.25));
+        state.pending_events.clear();
+        executor.save_state().unwrap();
+        assert_eq!(
+            executor.state.as_ref().unwrap().provider_session_id,
+            session_id
+        );
+        assert_eq!(
+            executor.provider.as_mut().unwrap().read().unwrap()["tools"][0]["operationId"],
+            "github.search"
+        );
+        executor
+            .state
+            .as_ref()
+            .unwrap()
+            .validate(&next_config)
+            .unwrap();
+        // Reopening the durable checkpoint keeps both the conversation and the
+        // refreshed catalog. Removing tools is a replacement, not a merge.
+        executor.suspend().unwrap();
+        executor.restore_provider_if_needed().unwrap();
+        assert_eq!(
+            executor.state.as_ref().unwrap().provider_session_id,
+            session_id
+        );
+        assert_eq!(
+            executor.provider.as_mut().unwrap().read().unwrap()["tools"][0]["operationId"],
+            "github.search"
+        );
+        payload["authorizedTools"] = claude_prepare_payload()["authorizedTools"].clone();
+        executor.attach(&payload).unwrap();
+        // Same-run reconnect is not a new billing baseline, even after recovery.
+        executor.project_event(usage(50, "75")).unwrap();
+        executor.project_event(usage(50, "75")).unwrap();
+        let state = executor.state.as_mut().unwrap();
+        let receipt = &state.pending_events.back().unwrap().payload["runDelta"];
+        assert_eq!(receipt["inputTokens"], json!(29));
+        assert_eq!(receipt["providerCostUsd"], json!(0.5));
+        state.pending_events.clear();
+        assert_eq!(
+            executor.provider.as_mut().unwrap().read().unwrap()["tools"],
+            json!([])
+        );
+        executor
+            .state
+            .as_ref()
+            .unwrap()
+            .validate(&next_config)
+            .unwrap();
+        // An incomplete last report cannot become the next run's baseline.
+        executor
+            .project_event(ProviderEvent::Notification {
+                method: "thread/tokenUsage/updated".to_owned(),
+                params: json!({"usage": {"input_tokens": 60}}),
+            })
+            .unwrap();
+        executor.state.as_mut().unwrap().pending_events.clear();
+        payload["paperclipNextAuthority"]["identity"]["runId"] = json!("third-run");
+        executor.attach(&payload).unwrap();
+        assert!(executor
+            .state
+            .as_ref()
+            .unwrap()
+            .accounting_baseline
+            .is_none());
+        executor.project_event(usage(70, "100")).unwrap();
+        assert_eq!(
+            executor
+                .state
+                .as_ref()
+                .unwrap()
+                .pending_events
+                .back()
+                .unwrap()
+                .payload["runDelta"],
+            Value::Null
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     fn managed_failure_event_types(recovery: bool) -> Vec<String> {
         let directory = std::env::temp_dir().join(format!(
             "paperclip-managed-terminal-test-{}",
@@ -2516,6 +3082,230 @@ mod tests {
             managed_failure_event_types(true),
             vec!["run.result.proposed", "turn.failed", "run.terminal",]
         );
+    }
+
+    #[test]
+    fn managed_usage_publishes_a_fresh_run_receipt_for_each_provider() {
+        for payload in [claude_prepare_payload(), agentcore_prepare_payload()] {
+            let directory =
+                std::env::temp_dir().join(format!("managed-receipt-{}", Uuid::new_v4()));
+            let config = test_config(&directory);
+            let mut executor =
+                ManagedProviderCommandExecutor::with_runner_config(&directory, &config);
+            executor.prepare(&payload).unwrap();
+            executor
+                .project_event(ProviderEvent::Notification {
+                    method: "thread/tokenUsage/updated".to_owned(),
+                    params: json!({"usage": {
+                        "inputTokens": 21, "outputTokens": 8, "cacheReadInputTokens": 13,
+                        "cacheWriteInputTokens": 5, "estimatedCostUsd": 0.25,
+                        "list_cost": {"currency": "USD", "amount": "25"}
+                    }}),
+                })
+                .unwrap();
+            let event = executor
+                .state
+                .as_ref()
+                .unwrap()
+                .pending_events
+                .back()
+                .unwrap();
+            assert_eq!(event.payload["runDeltaAvailable"], json!(true));
+            assert_eq!(event.payload["runDelta"]["inputTokens"], json!(21));
+            assert_eq!(event.payload["runDelta"]["providerCostUsd"], json!(0.25));
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[test]
+    fn agentcore_pending_or_lower_bound_usage_never_certifies_a_run() {
+        for wrapped in [false, true] {
+            for price in [0.0, 0.25] {
+                for marker in [
+                    json!({"usageReconciliation": AGENTCORE_USAGE_RECONCILIATION_PENDING}),
+                    json!({"usageReconciliation": AGENTCORE_USAGE_RECONCILIATION_CONSERVATIVE}),
+                    json!({"usageReconciliation": "unknown"}),
+                    json!({"usageReconciliation": null}),
+                    json!({"tokenCountsLowerBound": true}),
+                    json!({"tokenCountsLowerBound": "false"}),
+                    json!({"pendingInvocationId": "unresolved-invocation"}),
+                    json!({"pendingEstimatedCeilingUsd": 1.0}),
+                ] {
+                    let directory =
+                        std::env::temp_dir().join(format!("managed-pending-{}", Uuid::new_v4()));
+                    let config = test_config(&directory);
+                    let mut executor =
+                        ManagedProviderCommandExecutor::with_runner_config(&directory, &config);
+                    executor.prepare(&agentcore_prepare_payload()).unwrap();
+                    let usage = json!({"inputTokens": 10, "outputTokens": 2,
+                        "cacheReadInputTokens": 0, "cacheWriteInputTokens": 0,
+                        "estimatedCostUsd": price});
+                    let mut params = if wrapped {
+                        json!({"usage": usage})
+                    } else {
+                        usage.clone()
+                    };
+                    params
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(marker.as_object().unwrap().clone());
+                    executor
+                        .project_event(ProviderEvent::Notification {
+                            method: "thread/tokenUsage/updated".to_owned(),
+                            params,
+                        })
+                        .unwrap();
+                    let state = executor.state.as_ref().unwrap();
+                    let receipt = &state.pending_events.back().unwrap().payload;
+                    assert_eq!(receipt["runDeltaAvailable"], json!(false), "{marker}");
+                    assert_eq!(receipt["runDelta"], Value::Null, "{marker}");
+                    assert!(!state.accounting_latest_complete);
+                    executor.save_state().unwrap();
+                    executor =
+                        ManagedProviderCommandExecutor::with_runner_config(&directory, &config);
+                    executor.restore().unwrap();
+                    executor
+                        .project_event(ProviderEvent::Notification {
+                            method: "turn/completed".to_owned(),
+                            params: json!({"turn": {"id": "interrupted", "status": "interrupted"}}),
+                        })
+                        .unwrap();
+                    assert!(!executor.state.as_ref().unwrap().accounting_latest_complete);
+                    let mut observed = usage;
+                    observed["usageReconciliation"] =
+                        json!(AGENTCORE_USAGE_RECONCILIATION_OBSERVED);
+                    observed["tokenCountsLowerBound"] = json!(false);
+                    executor
+                        .project_event(ProviderEvent::Notification {
+                            method: "thread/tokenUsage/updated".to_owned(),
+                            params: observed,
+                        })
+                        .unwrap();
+                    assert_eq!(
+                        executor
+                            .state
+                            .as_ref()
+                            .unwrap()
+                            .pending_events
+                            .back()
+                            .unwrap()
+                            .payload["runDeltaAvailable"],
+                        json!(true)
+                    );
+                    fs::remove_dir_all(directory).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn managed_accounting_rejects_partial_invalid_or_regressing_totals() {
+        let descriptor =
+            ManagedProviderDescriptor::parse(claude_prepare_payload()["provider"].clone()).unwrap();
+        let good = json!({"usage": {"input_tokens": 21, "output_tokens": 8,
+            "cache_read_input_tokens": 13, "list_cost": {"currency": "USD", "amount": "25"}}});
+        for (field, value) in [
+            ("input_tokens", Value::Null),
+            ("output_tokens", json!(-1)),
+            ("cache_read_input_tokens", json!(9007199254740992_u64)),
+            ("cache_creation", json!({"ephemeral_1h_input_tokens": -1})),
+            ("list_cost", json!({"currency": "EUR", "amount": "25"})),
+            ("list_cost", json!({"currency": "USD", "amount": "NaN"})),
+            ("list_cost", Value::Null),
+        ] {
+            let mut bad = good.clone();
+            bad["usage"][field] = value;
+            assert!(
+                complete_managed_usage(&descriptor, &bad).is_none(),
+                "{field}"
+            );
+        }
+        let current = complete_managed_usage(&descriptor, &good).unwrap();
+        for field in [
+            "inputTokens",
+            "outputTokens",
+            "cacheReadTokens",
+            "cacheWriteTokens",
+            "requests",
+            "activeSeconds",
+            "providerCostUsd",
+        ] {
+            let mut baseline = current.clone();
+            baseline[field] = current[field]
+                .as_u64()
+                .map(|value| json!(value + 1))
+                .unwrap_or_else(|| json!(current[field].as_f64().unwrap() + 1.0));
+            assert!(
+                managed_usage_delta(&baseline, &current).is_none(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn managed_usage_keeps_high_water_across_partial_reports_and_recovery() {
+        let directory = std::env::temp_dir().join(format!("managed-high-water-{}", Uuid::new_v4()));
+        let config = test_config(&directory);
+        let mut executor = ManagedProviderCommandExecutor::with_runner_config(&directory, &config);
+        executor.prepare(&claude_prepare_payload()).unwrap();
+        for (input, output, price, complete) in [
+            (100, Some(8), "100", true),
+            (50, Some(8), "50", false),
+            (150, None, "150", false),
+            (75, Some(8), "75", false),
+            (200, Some(8), "200", true),
+        ] {
+            executor.project_event(ProviderEvent::Notification {
+                method: "thread/tokenUsage/updated".to_owned(),
+                params: json!({"usage": {"input_tokens": input, "output_tokens": output,
+                    "cache_read_input_tokens": 0, "list_cost": {"currency": "USD", "amount": price}}}),
+            }).unwrap();
+            let state = executor.state.as_mut().unwrap();
+            assert_eq!(
+                state.pending_events.back().unwrap().payload["runDeltaAvailable"],
+                json!(complete)
+            );
+            assert_eq!(state.accounting_latest_complete, complete);
+            assert_eq!(
+                state.accounting_latest.as_ref().unwrap()["inputTokens"],
+                json!(if input == 200 { 200 } else { 100 })
+            );
+            state.pending_events.clear();
+            executor.save_state().unwrap();
+            executor = ManagedProviderCommandExecutor::with_runner_config(&directory, &config);
+            executor.restore().unwrap();
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn restored_legacy_managed_state_never_certifies_a_session_total_as_this_run() {
+        let directory =
+            std::env::temp_dir().join(format!("managed-legacy-receipt-{}", Uuid::new_v4()));
+        let config = test_config(&directory);
+        let mut executor = ManagedProviderCommandExecutor::with_runner_config(&directory, &config);
+        executor.prepare(&claude_prepare_payload()).unwrap();
+        let mut old = serde_json::to_value(executor.state.as_ref().unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("accountingBaseline");
+        old.as_object_mut().unwrap().remove("accountingLatest");
+        executor.state = Some(serde_json::from_value(old).unwrap());
+        executor
+            .project_event(ProviderEvent::Notification {
+                method: "thread/tokenUsage/updated".to_owned(),
+                params: json!({"usage": {"input_tokens": 21, "output_tokens": 8,
+                "cache_read_input_tokens": 13, "list_cost": {"currency": "USD", "amount": "25"}}}),
+            })
+            .unwrap();
+        let event = executor
+            .state
+            .as_ref()
+            .unwrap()
+            .pending_events
+            .back()
+            .unwrap();
+        assert_eq!(event.payload["runDeltaAvailable"], json!(false));
+        assert_eq!(event.payload["runDelta"], Value::Null);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -2772,6 +3562,13 @@ mod tests {
         assert_eq!(
             raised_observed.lock().unwrap().as_slice(),
             &[Some(persisted["providerUsage"].clone())]
+        );
+        let session_id = raised.state.as_ref().unwrap().provider_session_id.clone();
+        raised.attach(&agentcore_prepare_payload()).unwrap();
+        assert_eq!(raised.state.as_ref().unwrap().descriptor.budget(), 2.0);
+        assert_eq!(
+            raised.state.as_ref().unwrap().provider_session_id,
+            session_id
         );
         raised
             .execute(&test_command(
@@ -3076,5 +3873,494 @@ mod tests {
             Some(&json!("closed"))
         );
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn managed_tool_call_over_canonical_bounds_returns_tool_error_without_crashing() {
+        struct ToolBoundaryProvider {
+            session_id: String,
+            skills: Vec<ClaudeManagedSkillRef>,
+            events: Arc<Mutex<VecDeque<ProviderEvent>>>,
+            delivered: Arc<Mutex<Vec<ToolResult>>>,
+        }
+
+        impl Provider for ToolBoundaryProvider {
+            fn kind(&self) -> crate::managed_provider::ProviderKind {
+                crate::managed_provider::ProviderKind::ClaudeManaged
+            }
+
+            fn runtime_identity(&self) -> ProviderRuntimeIdentity {
+                ProviderRuntimeIdentity::RemoteService {
+                    service: "anthropic_managed_agents".to_owned(),
+                    provider_session_id: self.session_id.clone(),
+                    process_id: None,
+                }
+            }
+
+            fn session_identity(&self) -> &str {
+                &self.session_id
+            }
+
+            fn provider_session_id(&self) -> Option<&str> {
+                Some(&self.session_id)
+            }
+
+            fn claude_managed_skills(&self) -> Option<&[ClaudeManagedSkillRef]> {
+                Some(&self.skills)
+            }
+
+            fn start_turn(
+                &mut self,
+                _message: &str,
+                _cwd: &str,
+                _turn_id: &str,
+            ) -> Result<Value, crate::local_runner::LocalRunnerError> {
+                Ok(json!({"started": true}))
+            }
+
+            fn interrupt_turn(
+                &mut self,
+                _turn_id: &str,
+            ) -> Result<Value, crate::local_runner::LocalRunnerError> {
+                Ok(json!({"interrupted": true}))
+            }
+
+            fn read(&mut self) -> Result<Value, crate::local_runner::LocalRunnerError> {
+                Ok(json!({}))
+            }
+
+            fn poll(
+                &mut self,
+            ) -> Result<Option<ProviderEvent>, crate::local_runner::LocalRunnerError> {
+                Ok(self.events.lock().unwrap().pop_front())
+            }
+
+            fn deliver_tool_result(
+                &mut self,
+                result: &ToolResult,
+            ) -> Result<(), crate::local_runner::LocalRunnerError> {
+                self.delivered.lock().unwrap().push(result.clone());
+                Ok(())
+            }
+
+            fn shutdown(&mut self) -> Result<(), crate::local_runner::LocalRunnerError> {
+                Ok(())
+            }
+        }
+
+        struct ToolBoundaryFactory {
+            events: Arc<Mutex<VecDeque<ProviderEvent>>>,
+            delivered: Arc<Mutex<Vec<ToolResult>>>,
+        }
+
+        impl ManagedProviderFactory for ToolBoundaryFactory {
+            fn start(
+                &self,
+                _descriptor: &ManagedProviderDescriptor,
+                _tools: Vec<AuthorizedTool>,
+                _ownership_scope: &str,
+                resume_session_id: Option<&str>,
+                _resume_event_cursor: Option<&str>,
+                _resume_model_request_count: u64,
+                _resume_usage: Option<&Value>,
+                _resume_claude_managed_skills: Option<&[ClaudeManagedSkillRef]>,
+                _pending_claude_skill_cleanup: Option<&[ClaudeManagedSkillRef]>,
+            ) -> Result<Box<dyn Provider>, ManagedProviderStartError> {
+                Ok(Box::new(ToolBoundaryProvider {
+                    session_id: resume_session_id
+                        .unwrap_or("managed-tool-session")
+                        .to_owned(),
+                    skills: vec![
+                        ClaudeManagedSkillRef {
+                            skill_id: "skill_instructions".to_owned(),
+                            version: "skver_instructions".to_owned(),
+                        },
+                        ClaudeManagedSkillRef {
+                            skill_id: "skill_reviewer".to_owned(),
+                            version: "skver_reviewer".to_owned(),
+                        },
+                    ],
+                    events: Arc::clone(&self.events),
+                    delivered: Arc::clone(&self.delivered),
+                }))
+            }
+        }
+
+        let directory =
+            std::env::temp_dir().join(format!("paperclip-managed-tool-bounds-{}", Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = test_config(&directory);
+        let mut depth_65 = json!({ "leaf": 1 });
+        for _ in 0..64 {
+            depth_65 = json!({ "nested": depth_65 });
+        }
+        let events = Arc::new(Mutex::new(VecDeque::from([
+            ProviderEvent::ToolCall {
+                call_id: "call-deep".to_owned(),
+                operation_id: "run_paperclip_script".to_owned(),
+                input: depth_65,
+            },
+            ProviderEvent::ToolCall {
+                call_id: "call-ok".to_owned(),
+                operation_id: "run_paperclip_script".to_owned(),
+                input: json!({ "code": "return 1;" }),
+            },
+        ])));
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let mut executor = ManagedProviderCommandExecutor::with_factory(
+            &directory,
+            &config,
+            Box::new(ToolBoundaryFactory {
+                events,
+                delivered: Arc::clone(&delivered),
+            }),
+        );
+        executor
+            .execute(&test_command(1, "run.prepare", claude_prepare_payload()))
+            .unwrap();
+        executor
+            .execute(&test_command(2, "session.open", json!({})))
+            .unwrap();
+
+        let polled = executor.poll_events().unwrap();
+        assert!(polled.iter().any(|event| {
+            event.event_type == "harness.diagnostic"
+                && event.payload["code"] == "semantic_tool_denied"
+                && event.payload["callId"] == "call-deep"
+        }));
+        assert!(!polled.iter().any(|event| {
+            event.event_type == "semantic_tool.input"
+                && event.payload["semantic_tool"]["callId"] == "call-deep"
+        }));
+        assert!(polled.iter().any(|event| {
+            event.event_type == "semantic_tool.input"
+                && event.payload["semantic_tool"]["callId"] == "call-ok"
+        }));
+
+        let delivered = delivered.lock().unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].call_id, "call-deep");
+        assert!(delivered[0].is_error);
+        assert_eq!(delivered[0].result["error"]["code"], "invalid_tool_call");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn managed_tool_rejection_fails_closed_on_ambiguous_delivery_and_dedupes_across_restarts() {
+        struct RejectionRestartProvider {
+            session_id: String,
+            skills: Vec<ClaudeManagedSkillRef>,
+            events: Arc<Mutex<VecDeque<ProviderEvent>>>,
+            delivered: Arc<Mutex<Vec<ToolResult>>>,
+            fail_delivery: Arc<AtomicUsize>,
+        }
+
+        impl Provider for RejectionRestartProvider {
+            fn kind(&self) -> crate::managed_provider::ProviderKind {
+                crate::managed_provider::ProviderKind::ClaudeManaged
+            }
+
+            fn runtime_identity(&self) -> ProviderRuntimeIdentity {
+                ProviderRuntimeIdentity::RemoteService {
+                    service: "anthropic_managed_agents".to_owned(),
+                    provider_session_id: self.session_id.clone(),
+                    process_id: None,
+                }
+            }
+
+            fn session_identity(&self) -> &str {
+                &self.session_id
+            }
+
+            fn provider_session_id(&self) -> Option<&str> {
+                Some(&self.session_id)
+            }
+
+            fn claude_managed_skills(&self) -> Option<&[ClaudeManagedSkillRef]> {
+                Some(&self.skills)
+            }
+
+            fn start_turn(
+                &mut self,
+                _message: &str,
+                _cwd: &str,
+                _turn_id: &str,
+            ) -> Result<Value, crate::local_runner::LocalRunnerError> {
+                Ok(json!({"started": true}))
+            }
+
+            fn interrupt_turn(
+                &mut self,
+                _turn_id: &str,
+            ) -> Result<Value, crate::local_runner::LocalRunnerError> {
+                Ok(json!({"interrupted": true}))
+            }
+
+            fn read(&mut self) -> Result<Value, crate::local_runner::LocalRunnerError> {
+                Ok(json!({}))
+            }
+
+            fn poll(
+                &mut self,
+            ) -> Result<Option<ProviderEvent>, crate::local_runner::LocalRunnerError> {
+                Ok(self.events.lock().unwrap().pop_front())
+            }
+
+            fn deliver_tool_result(
+                &mut self,
+                result: &ToolResult,
+            ) -> Result<(), crate::local_runner::LocalRunnerError> {
+                if self.fail_delivery.load(Ordering::SeqCst) > 0 {
+                    return Err(crate::local_runner::LocalRunnerError::invalid(
+                        "Anthropic custom tool result delivery remains ambiguous",
+                    ));
+                }
+                self.delivered.lock().unwrap().push(result.clone());
+                Ok(())
+            }
+
+            fn shutdown(&mut self) -> Result<(), crate::local_runner::LocalRunnerError> {
+                Ok(())
+            }
+        }
+
+        struct RejectionRestartFactory {
+            events: Arc<Mutex<VecDeque<ProviderEvent>>>,
+            delivered: Arc<Mutex<Vec<ToolResult>>>,
+            fail_delivery: Arc<AtomicUsize>,
+        }
+
+        impl ManagedProviderFactory for RejectionRestartFactory {
+            fn start(
+                &self,
+                _descriptor: &ManagedProviderDescriptor,
+                _tools: Vec<AuthorizedTool>,
+                _ownership_scope: &str,
+                resume_session_id: Option<&str>,
+                _resume_event_cursor: Option<&str>,
+                _resume_model_request_count: u64,
+                _resume_usage: Option<&Value>,
+                _resume_claude_managed_skills: Option<&[ClaudeManagedSkillRef]>,
+                _pending_claude_skill_cleanup: Option<&[ClaudeManagedSkillRef]>,
+            ) -> Result<Box<dyn Provider>, ManagedProviderStartError> {
+                Ok(Box::new(RejectionRestartProvider {
+                    session_id: resume_session_id
+                        .unwrap_or("managed-restart-session")
+                        .to_owned(),
+                    skills: vec![
+                        ClaudeManagedSkillRef {
+                            skill_id: "skill_instructions".to_owned(),
+                            version: "skver_instructions".to_owned(),
+                        },
+                        ClaudeManagedSkillRef {
+                            skill_id: "skill_reviewer".to_owned(),
+                            version: "skver_reviewer".to_owned(),
+                        },
+                    ],
+                    events: Arc::clone(&self.events),
+                    delivered: Arc::clone(&self.delivered),
+                    fail_delivery: Arc::clone(&self.fail_delivery),
+                }))
+            }
+        }
+
+        let mut depth_65 = json!({ "leaf": 1 });
+        for _ in 0..64 {
+            depth_65 = json!({ "nested": depth_65 });
+        }
+
+        // 1. Ambiguous rejection delivery fails closed while preserving ambiguous_tool_deliveries
+        //    and emits harness.diagnostic + session.failed without blind retries.
+        let ambiguous_dir =
+            std::env::temp_dir().join(format!("paperclip-managed-ambiguous-{}", Uuid::new_v4()));
+        fs::create_dir_all(&ambiguous_dir).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&ambiguous_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let ambiguous_config = test_config(&ambiguous_dir);
+        let ambiguous_events = Arc::new(Mutex::new(VecDeque::from([ProviderEvent::ToolCall {
+            call_id: "call-deep".to_owned(),
+            operation_id: "run_paperclip_script".to_owned(),
+            input: depth_65.clone(),
+        }])));
+        let ambiguous_delivered = Arc::new(Mutex::new(Vec::new()));
+        let mut ambiguous_executor = ManagedProviderCommandExecutor::with_factory(
+            &ambiguous_dir,
+            &ambiguous_config,
+            Box::new(RejectionRestartFactory {
+                events: Arc::clone(&ambiguous_events),
+                delivered: Arc::clone(&ambiguous_delivered),
+                fail_delivery: Arc::new(AtomicUsize::new(1)),
+            }),
+        );
+        ambiguous_executor
+            .execute(&test_command(1, "run.prepare", claude_prepare_payload()))
+            .unwrap();
+        ambiguous_executor
+            .execute(&test_command(2, "session.open", json!({})))
+            .unwrap();
+
+        let failed_poll = ambiguous_executor.poll_events().unwrap();
+        assert_eq!(
+            failed_poll
+                .iter()
+                .filter(|event| event.event_type == "harness.diagnostic")
+                .count(),
+            1
+        );
+        assert!(failed_poll
+            .iter()
+            .any(|event| event.event_type == "session.failed"));
+        assert!(ambiguous_delivered.lock().unwrap().is_empty());
+        drop(ambiguous_executor);
+
+        let persisted: Value = serde_json::from_slice(
+            &fs::read(ambiguous_dir.join(MANAGED_PROVIDER_STATE_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert!(persisted["ambiguousToolDeliveries"]["call-deep"].is_object());
+
+        let mut reopened_failed = ManagedProviderCommandExecutor::with_factory(
+            &ambiguous_dir,
+            &ambiguous_config,
+            Box::new(RejectionRestartFactory {
+                events: Arc::clone(&ambiguous_events),
+                delivered: Arc::clone(&ambiguous_delivered),
+                fail_delivery: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+        assert_eq!(
+            reopened_failed
+                .poll_events()
+                .unwrap()
+                .iter()
+                .filter(|event| event.event_type == "harness.diagnostic")
+                .count(),
+            1
+        );
+        assert!(ambiguous_delivered.lock().unwrap().is_empty());
+        fs::remove_dir_all(ambiguous_dir).unwrap();
+
+        // 2. Previous-release saved state (without rejectedToolCallIds) resumes cleanly,
+        //    and rejection deduplication survives a mid-run restart.
+        let resume_dir =
+            std::env::temp_dir().join(format!("paperclip-managed-resume-{}", Uuid::new_v4()));
+        fs::create_dir_all(&resume_dir).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&resume_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let resume_config = test_config(&resume_dir);
+        let resume_events = Arc::new(Mutex::new(VecDeque::new()));
+        let resume_delivered = Arc::new(Mutex::new(Vec::new()));
+        let mut initial_executor = ManagedProviderCommandExecutor::with_factory(
+            &resume_dir,
+            &resume_config,
+            Box::new(RejectionRestartFactory {
+                events: Arc::clone(&resume_events),
+                delivered: Arc::clone(&resume_delivered),
+                fail_delivery: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+        initial_executor
+            .execute(&test_command(1, "run.prepare", claude_prepare_payload()))
+            .unwrap();
+        initial_executor
+            .execute(&test_command(2, "session.open", json!({})))
+            .unwrap();
+        drop(initial_executor);
+
+        let state_path = resume_dir.join(MANAGED_PROVIDER_STATE_FILE);
+        let mut legacy_state: Value =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        legacy_state
+            .as_object_mut()
+            .unwrap()
+            .remove("rejectedToolCallIds");
+        legacy_state
+            .as_object_mut()
+            .unwrap()
+            .remove("rejected_tool_call_ids");
+        fs::write(&state_path, serde_json::to_vec(&legacy_state).unwrap()).unwrap();
+
+        let mut upgraded_executor = ManagedProviderCommandExecutor::with_factory(
+            &resume_dir,
+            &resume_config,
+            Box::new(RejectionRestartFactory {
+                events: Arc::clone(&resume_events),
+                delivered: Arc::clone(&resume_delivered),
+                fail_delivery: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+        let initial_events = upgraded_executor.poll_events().unwrap();
+        upgraded_executor
+            .acknowledge_events(initial_events.len())
+            .unwrap();
+
+        resume_events
+            .lock()
+            .unwrap()
+            .push_back(ProviderEvent::ToolCall {
+                call_id: "call-deep".to_owned(),
+                operation_id: "run_paperclip_script".to_owned(),
+                input: depth_65.clone(),
+            });
+        let first_poll = upgraded_executor.poll_events().unwrap();
+        assert_eq!(
+            first_poll
+                .iter()
+                .filter(|event| event.event_type == "harness.diagnostic")
+                .count(),
+            1
+        );
+        assert_eq!(resume_delivered.lock().unwrap().len(), 1);
+        drop(upgraded_executor);
+
+        // Mid-run restart before ack preserves diagnostic and deduplicates replayed call-deep.
+        let mut restarted_executor = ManagedProviderCommandExecutor::with_factory(
+            &resume_dir,
+            &resume_config,
+            Box::new(RejectionRestartFactory {
+                events: Arc::clone(&resume_events),
+                delivered: Arc::clone(&resume_delivered),
+                fail_delivery: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+        let before_ack = restarted_executor.poll_events().unwrap();
+        assert_eq!(
+            before_ack
+                .iter()
+                .filter(|event| event.event_type == "harness.diagnostic")
+                .count(),
+            1
+        );
+        restarted_executor
+            .acknowledge_events(before_ack.len())
+            .unwrap();
+
+        resume_events
+            .lock()
+            .unwrap()
+            .push_back(ProviderEvent::ToolCall {
+                call_id: "call-deep".to_owned(),
+                operation_id: "run_paperclip_script".to_owned(),
+                input: depth_65,
+            });
+        resume_events
+            .lock()
+            .unwrap()
+            .push_back(ProviderEvent::ToolCall {
+                call_id: "call-ok".to_owned(),
+                operation_id: "run_paperclip_script".to_owned(),
+                input: json!({ "code": "return 1;" }),
+            });
+        let after_restart = restarted_executor.poll_events().unwrap();
+        assert_eq!(after_restart.len(), 1);
+        assert_eq!(after_restart[0].event_type, "semantic_tool.input");
+        assert_eq!(
+            after_restart[0].payload["semantic_tool"]["callId"],
+            "call-ok"
+        );
+        assert_eq!(resume_delivered.lock().unwrap().len(), 1);
+        fs::remove_dir_all(resume_dir).unwrap();
     }
 }

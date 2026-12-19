@@ -1,7 +1,12 @@
 # First-task onboarding assets
 
+The company wizard now opens a standing chat and starts a live welcome after the
+thread is visible. It creates no task or project; see
+[`doc/onboarding-chat.md`](../../../../doc/onboarding-chat.md).
+These assets remain for existing onboarding tasks and explicit legacy fixtures.
+
 Everything the very first agent is told during onboarding lives here as plain
-markdown so the board can edit the wording without touching TypeScript. The
+markdown so users can edit the wording without touching TypeScript. The
 server loads these files (see `server/src/services/onboarding-first-task-assets.ts`
 and `server/src/services/onboarding-greeting.ts`) when it creates a new
 organization's first task and when it hires the first agent. The first agent
@@ -33,6 +38,14 @@ answer reaches the agent in its wake payload and the `first-task` skill tells it
 which path to take; when the user types a message instead, the card expires
 and the message wakes the agent as before.
 
+With the coordinator chat enabled, the agent's chat with the user mirrors the
+onboarding task's pending questions. If the agent asks a question in that chat
+(for example, the user moved onboarding there), the onboarding task's pending
+question cards expire as superseded, so only one card stays answerable. When
+that leaves the onboarding task in review with no other pending card, it is
+marked done with a comment linking to the chat, so the user is never asked to
+decide how an internal task continues.
+
 ## Placeholders
 
 - `{{agentName}}` → the agent's chosen name. When the agent has no name the
@@ -58,7 +71,7 @@ change an existing first task.
 
 The company skill service imports `skills/first-task/SKILL.md` with canonical
 key `paperclipai/paperclip/first-task` and runtime name `first-task`. The agent
-create and hire routes add it alongside the five core skills for board-created
+create and hire routes add it alongside the five core skills for user-created
 `onboardingFirstAgent` agents on skills-capable adapters, including Codex and
 Claude. Ordinary CEOs and other agents do not receive it automatically.
 

@@ -37,7 +37,7 @@ const debugOnly = (surface: string, rationale: string): TaskProtocolSurfaceRegis
 });
 
 const providerEvents = [
-  "plan.updated",
+  "plan.updated", "plan.proposed",
   "tool.execution.started", "tool.execution.progressed", "tool.execution.completed",
   "research.started", "research.progressed", "research.completed",
   "delegation.started", "delegation.updated", "delegation.completed",
@@ -107,6 +107,8 @@ export const TASK_PROTOCOL_EVENT_SURFACE_REGISTRY: Readonly<Record<string, TaskP
   ...Object.fromEntries(runnerLifecycleEvents.map((eventType) => [eventType, folded("turn", "Routine lifecycle transitions are summarized by the run turn and composer state.")])),
   ...Object.fromEntries(diagnosticEvents.map((eventType) => [eventType, folded("system_notice", "Actionable failure text is folded into the run or system notice.")])),
   ...Object.fromEntries(itemEvents.map((eventType) => [eventType, folded("conversation_or_tool", "Item payloads normalize into messages, reasoning, tools, diffs, or usage." )])),
+  "runtime.activity.recorded": folded("task_panel", "The activated plugin view appears in the task side panel."),
+  "auth.credentials.updated": debugOnly("run_debug", "Credential updates notify the host and remain in run details."),
   "sandbox.metric": debugOnly("run_debug", "Sandbox telemetry is available in run details, not the primary task thread."),
   ...Object.fromEntries(mcpLifecycleEvents.map((eventType) => [eventType, debugOnly("run_debug", "MCP application transport lifecycle remains in run details unless it produces an actionable failure.")])),
   ...Object.fromEntries(governanceEvents.map((eventType) => [eventType, folded("governance", "Authoritative task status, attention, and interaction records own this state." )])),
@@ -118,6 +120,7 @@ export const TASK_PROTOCOL_REQUEST_SURFACE_REGISTRY = Object.freeze({
   "issue_thread.request_confirmation": inline("interaction", "Task Page/Runner Protocol/Interactions", "Uses the production confirmation card."),
   "issue_thread.request_checkbox_confirmation": inline("interaction", "Task Page/Runner Protocol/Interactions", "Uses the production bounded checkbox card."),
   "issue_thread.request_item_verdicts": inline("interaction", "Task Page/Runner Protocol/Interactions", "Uses the production per-item verdict card."),
+  "issue_thread.request_decision_view": inline("interaction", "Tasks and conversations/Questions and approvals/Interactive Decision Views", "Uses the sandboxed interactive decision view card."),
   "issue_thread.ask_user_questions": inline("interaction", "Task Page/Runner Protocol/Interactions", "Uses the production typed question controls."),
   "issue_thread.suggest_tasks": inline("interaction", "Task Page/Runner Protocol/Interactions", "Uses the production task suggestion tree."),
 });

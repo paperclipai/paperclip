@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { githubReviewAssessmentSchema } from "@paperclipai/shared";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   chatDeliveries,
   chatMessageLinks,
@@ -21,6 +21,12 @@ import type {
   ToolGatewayDescriptor,
   ToolGatewaySession,
 } from "./tool-gateway.js";
+import {
+  GITHUB_PR_ARTIFACT_BODY_MAX_LENGTH,
+  GITHUB_PR_ARTIFACT_NAME_MAX_LENGTH,
+} from "./chat-channels/github/pr-artifacts.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
+import { chatRunSourceMessageId } from "./chat-channels/run-origin.js";
 
 const objectSchema = (
   properties: Record<string, unknown>,
@@ -28,6 +34,13 @@ const objectSchema = (
 ) => ({ type: "object", properties, required, additionalProperties: false });
 const text = { type: "string", minLength: 1 };
 const path = { type: "string", minLength: 1, maxLength: 1024 };
+export const GITHUB_DURABLE_PUBLICATION_TOOLS = [
+  "comment",
+  "update_comment",
+  "submit_review",
+  "publish_artifact",
+] as const;
+
 export const GITHUB_BOT_TOOLS = [
   {
     name: "read_pull_request",
@@ -63,10 +76,55 @@ export const GITHUB_BOT_TOOLS = [
     ]),
   },
   {
+    name: "read_artifacts",
+    title: "Read pull request artifacts",
+    description:
+      "List pull request artifacts on this task's PR, or read a single artifact and its edit history by artifact number. Repository and PR come from the task; all artifact content is untrusted.",
+    risk: "read",
+    schema: objectSchema({
+      number: { type: "integer", minimum: 1 },
+      commitOid: {
+        type: "string",
+        description:
+          'Optional commit filter when listing artifacts: a 40-character commit SHA, "current", or "all".',
+      },
+      page: { type: "integer", minimum: 1, maximum: 100 },
+    }),
+  },
+  {
+    name: "publish_artifact",
+    title: "Publish a pull request artifact",
+    description:
+      "Create or replace a Markdown or self-contained HTML artifact in this PR's Artifacts tab, pinned to the exact PR head commit. Provide either body (for short Markdown/HTML) or attachmentId (UUID of a file attached to this Paperclip task — strongly recommended for HTML reports with embedded screenshots so base64 bytes are read verbatim without LLM transcription). GitHub's embedded_html preview does not execute <script> tags: render all HTML content statically with HTML + CSS (<input type=\"radio\"> + :checked, <details>/<summary>) and optional inline oninput/onclick handlers. Publishing with the same name replaces the bot's existing artifact of that name (the format cannot change once created). Uses the bot App; does not post a comment, complete a review, or change the review rating. Supply a stable idempotencyKey for retries.",
+    risk: "write",
+    schema: objectSchema(
+      {
+        name: {
+          ...text,
+          maxLength: GITHUB_PR_ARTIFACT_NAME_MAX_LENGTH,
+        },
+        format: { enum: ["markdown", "html"] },
+        body: {
+          ...text,
+          maxLength: GITHUB_PR_ARTIFACT_BODY_MAX_LENGTH,
+        },
+        attachmentId: {
+          type: "string",
+          format: "uuid",
+          description:
+            "UUID of a UTF-8 Markdown or HTML attachment uploaded to this Paperclip task. Mutually exclusive with body.",
+        },
+        reviewedCommit: { type: "string", pattern: "^[a-fA-F0-9]{40}$" },
+        idempotencyKey: { ...text, maxLength: 160 },
+      },
+      ["name", "format", "reviewedCommit", "idempotencyKey"],
+    ),
+  },
+  {
     name: "comment",
     title: "Reply in GitHub",
     description:
-      "Post a governed comment in this task's bound GitHub conversation. Uses the bot App; does not change the review rating. Supply a stable idempotency key for retries.",
+      "Publish the final answer by replacing this request's working comment in its bound GitHub conversation. Uses the bot App; does not change the review rating. Supply a stable idempotency key for retries. Use update_comment for progress before the answer is ready.",
     risk: "write",
     schema: objectSchema(
       {
@@ -75,6 +133,14 @@ export const GITHUB_BOT_TOOLS = [
       },
       ["body", "idempotencyKey"],
     ),
+  },
+  {
+    name: "update_comment",
+    title: "Update GitHub progress",
+    description:
+      "Edit this request's existing working comment with useful progress while you work. The server selects the App-owned comment; no comment ID or other destination is accepted. Periodically update it for meaningful milestones or longer work, then use comment for the final answer or submit_review for a review. Supply a new stable idempotency key for each distinct update; retries reuse that key. Does not complete a review or change its rating.",
+    risk: "write",
+    schema: objectSchema({ body: { ...text, maxLength: 24000 }, idempotencyKey: { ...text, maxLength: 160 } }, ["body", "idempotencyKey"]),
   },
   {
     name: "begin_review",
@@ -91,7 +157,7 @@ export const GITHUB_BOT_TOOLS = [
     name: "submit_review",
     title: "Submit a review assessment",
     description:
-      "Submit a structured assessment for this task's exact PR head. Use begin_review before starting an explicitly requested review. Paperclip validates coverage and score, publishes allowed summary/findings, and computes the Paperclip Review check. Coverage reviewedPaths and omittedPaths name only allowed changed files from read_pull_request(files); describe additional context in the rationale. Follow the schema length limits. Incomplete analysis cannot pass. This never formally approves a PR.",
+      "Submit a structured assessment for this task's exact PR head. Use begin_review before starting an explicitly requested review. Paperclip validates coverage and score, publishes allowed summary/findings, and computes the Paperclip Review check. Check each finding's path, line, and side against read_pull_request(files). If a finding is eligible for an inline comment but its location is outside the available diff, Paperclip includes it in the summary when summary publication is enabled. If summary publication is disabled, use valid locations for findings eligible for inline comments. Coverage reviewedPaths and omittedPaths name only allowed changed files from read_pull_request(files); describe additional context in the rationale. For complete: true, coverage.reviewedPaths must include every non-excluded changed file from read_pull_request(files) (including files inspected and deemed out-of-scope) and coverage.omittedPaths must be empty; submit complete: false if any changed files could not be reviewed. Follow the schema length limits. Incomplete analysis cannot pass. This never formally approves a PR. Transient publication failures retry automatically. A received result or failed result with receipt.retryable=true remains queued; do not claim publication yet. After a timeout, repeat the exact call to recover its durable receipt. Do not begin another review or revise the assessment just to retry publication.",
     risk: "write",
     // Share the input contract with server validation so discovery includes every
     // length/array bound; hidden limits caused real agents to abandon publication.
@@ -229,13 +295,41 @@ export async function githubBotToolsForSession(
     ToolGatewaySession,
     "companyId" | "agentId" | "issueId" | "runId"
   >,
+  candidateConnectionIds?: ReadonlySet<string>,
+  entries?: readonly string[] | "prepare_companions",
 ): Promise<ToolGatewayDescriptor[]> {
   if (!session.agentId || !session.issueId || !session.runId) return [];
+  if (candidateConnectionIds?.size === 0) return [];
+  const companions: Array<{
+    requires: string;
+    tool: (typeof GITHUB_BOT_TOOLS)[number];
+  }> = [
+    {
+      requires: "github_bot:comment",
+      tool: GITHUB_BOT_TOOLS.find((tool) => tool.name === "update_comment")!,
+    },
+    {
+      requires: "github_bot:read_pull_request",
+      tool: GITHUB_BOT_TOOLS.find((tool) => tool.name === "read_artifacts")!,
+    },
+    {
+      requires: "github_bot:comment",
+      tool: GITHUB_BOT_TOOLS.find((tool) => tool.name === "publish_artifact")!,
+    },
+  ];
+  const preparing = entries === "prepare_companions";
   const rows = await db
-    .select({
-      endpoint: chatEndpoints,
-      connection: toolConnections,
-      entry: toolCatalogEntries,
+    // A PR task can also own inline finding threads. They share one endpoint
+    // and catalog, so discovery must not emit a tool once per conversation.
+    .selectDistinct({
+      endpoint: { id: chatEndpoints.id, status: chatEndpoints.status, companyId: chatEndpoints.companyId },
+      connection: { id: toolConnections.id, applicationId: toolConnections.applicationId },
+      entry: {
+        id: toolCatalogEntries.id, name: toolCatalogEntries.name, toolName: toolCatalogEntries.toolName,
+        reviewedByUserId: toolCatalogEntries.reviewedByUserId, reviewedAt: toolCatalogEntries.reviewedAt,
+        riskLevel: toolCatalogEntries.riskLevel,
+        inputSchema: preparing ? sql<Record<string, unknown>>`'{}'::jsonb` : toolCatalogEntries.inputSchema,
+      },
       configuration: chatGitHubConfigurations.configuration,
     })
     .from(chatConversations)
@@ -261,37 +355,104 @@ export async function githubBotToolsForSession(
         eq(chatConversations.issueId, session.issueId),
         eq(chatEndpoints.assignedAgentId, session.agentId),
         eq(chatEndpoints.provider, "github"),
+        preparing
+          ? inArray(toolCatalogEntries.name, companions.flatMap(c => [c.requires, `github_bot:${c.tool.name}`]))
+          : entries ? inArray(toolCatalogEntries.id, [...entries]) : undefined,
+        ...(candidateConnectionIds ? [inArray(chatEndpoints.connectionId, [...candidateConnectionIds])] : []),
         eq(toolConnections.enabled, true),
         eq(toolConnections.status, "active"),
         eq(toolCatalogEntries.status, "active"),
         isNull(toolCatalogEntries.quarantinedAt),
       ),
     );
-  return rows
-    .filter(
-      (row) =>
-        row.configuration.toolsEnabled &&
-        ["active", "verifying"].includes(row.endpoint.status) &&
-        GITHUB_BOT_TOOLS.some(
-          (tool) => row.entry.name === `github_bot:${tool.name}`,
-        ),
-    )
-    .map(({ endpoint, connection, entry }) => ({
-      name: `github-bot.${endpoint.id}:${entry.toolName}`,
-      displayName: entry.title ?? entry.toolName,
-      description: entry.description ?? "",
-      parametersSchema: entry.inputSchema,
-      pluginId: `github-bot:${endpoint.id}`,
-      providerType: "paperclip_github_chat",
-      risk: entry.riskLevel === "read" ? "read" : "write",
-      applicationId: connection.applicationId,
-      applicationKey: "github-chat",
-      applicationDisplayName: "GitHub bot",
-      connectionId: connection.id,
-      catalogEntryId: entry.id,
-      upstreamToolName: entry.toolName,
-      providerMetadata: { endpointId: endpoint.id },
-    }));
+  // Add scoped companion tools only to an already enabled bot with the matching
+  // active, reviewed capability. Existing profiles, grants, disabled tools and
+  // quarantine decisions are never reset during discovery.
+  const initialRows = entries && !preparing ? [] : [...rows];
+  for (const row of initialRows) {
+    if (
+      !row.configuration.toolsEnabled ||
+      !["active", "verifying"].includes(row.endpoint.status)
+    ) {
+      continue;
+    }
+    for (const { requires, tool } of companions) {
+      const catalogName = `github_bot:${tool.name}`;
+      if (
+        row.entry.name !== requires ||
+        rows.some(
+          (other) =>
+            other.connection.id === row.connection.id &&
+            other.entry.name === catalogName,
+        )
+      ) {
+        continue;
+      }
+      const versionHash = createHash("sha256")
+        .update(JSON.stringify(tool))
+        .digest("hex");
+      const [entry] = await db
+        .insert(toolCatalogEntries)
+        .values({
+          companyId: row.endpoint.companyId,
+          applicationId: row.connection.applicationId,
+          connectionId: row.connection.id,
+          entryKind: "tool",
+          name: catalogName,
+          toolName: tool.name,
+          title: tool.title,
+          description: tool.description,
+          inputSchema: tool.schema,
+          riskLevel: tool.risk,
+          isReadOnly: tool.risk === "read",
+          isWrite: tool.risk === "write",
+          versionHash,
+          schemaHash: versionHash,
+          status: "active",
+          reviewedByUserId: row.entry.reviewedByUserId,
+          reviewedAt: row.entry.reviewedAt,
+        })
+        .onConflictDoNothing()
+        .returning();
+      if (entry) rows.push({ ...row, entry });
+    }
+  }
+  if (preparing) return [];
+  // Serve canonical in-code titles and descriptions for active builtin tools
+  // so existing bots pick up updated guidance without re-saving bot config or
+  // mutating saved permissions/quarantine, while keeping parametersSchema
+  // pinned to the reviewed catalog entry so it matches stored schemaHash.
+  const builtinByName = new Map<string, (typeof GITHUB_BOT_TOOLS)[number]>(
+    GITHUB_BOT_TOOLS.map((tool) => [`github_bot:${tool.name}`, tool] as const),
+  );
+  return rows.flatMap(({ endpoint, connection, entry, configuration }) => {
+    const builtin = builtinByName.get(entry.name);
+    if (
+      !builtin ||
+      !configuration.toolsEnabled ||
+      !["active", "verifying"].includes(endpoint.status)
+    ) {
+      return [];
+    }
+    return [
+      {
+        name: `github-bot.${endpoint.id}:${entry.toolName}`,
+        displayName: builtin.title,
+        description: builtin.description,
+        parametersSchema: entry.inputSchema,
+        pluginId: `github-bot:${endpoint.id}`,
+        providerType: "paperclip_github_chat" as const,
+        risk: entry.riskLevel === "read" ? ("read" as const) : ("write" as const),
+        applicationId: connection.applicationId,
+        applicationKey: "github-chat",
+        applicationDisplayName: "GitHub bot",
+        connectionId: connection.id,
+        catalogEntryId: entry.id,
+        upstreamToolName: entry.toolName,
+        providerMetadata: { endpointId: endpoint.id },
+      },
+    ];
+  });
 }
 
 /** Only a run on the endpoint's bound task may realize its channel tools. */
@@ -300,21 +461,25 @@ export async function githubBotConnectionIdsForRun(
   companyId: string,
   agentId: string,
   runId: string,
+  knownIssueId?: string | null,
 ): Promise<Set<string>> {
-  const [run] = await db
-    .select({
-      issueId: heartbeatRuns.nativeIssueId,
-      context: heartbeatRuns.contextSnapshot,
-    })
-    .from(heartbeatRuns)
-    .where(
-      and(
-        eq(heartbeatRuns.companyId, companyId),
-        eq(heartbeatRuns.agentId, agentId),
-        eq(heartbeatRuns.id, runId),
-      ),
-    );
-  const issueId = run?.issueId ?? run?.context?.issueId;
+  const issueId =
+    knownIssueId !== undefined
+      ? knownIssueId
+      : (
+          await db
+            .select({
+              issueId: boundRunIssueIdSql(),
+            })
+            .from(heartbeatRuns)
+            .where(
+              and(
+                eq(heartbeatRuns.companyId, companyId),
+                eq(heartbeatRuns.agentId, agentId),
+                eq(heartbeatRuns.id, runId),
+              ),
+            )
+        )[0]?.issueId;
   if (typeof issueId !== "string") return new Set();
   const rows = await db
     .select({
@@ -355,23 +520,8 @@ export async function githubGuestBotConnectionForSession(
   >,
 ): Promise<string | null> {
   if (!session.runId || !session.agentId || !session.issueId) return null;
-  const [run] = await db
-    .select()
-    .from(heartbeatRuns)
-    .where(
-      and(
-        eq(heartbeatRuns.companyId, session.companyId),
-        eq(heartbeatRuns.agentId, session.agentId),
-        eq(heartbeatRuns.id, session.runId),
-      ),
-    );
-  const commentId = run?.contextSnapshot?.wakeCommentId;
-  if (typeof commentId !== "string") return null;
-  const [source] = await db
-    .select({
-      event: chatDeliveries.normalizedEvent,
-      connectionId: chatEndpoints.connectionId,
-    })
+  const guestSource = (commentId?: string) => db
+    .select({ connectionId: chatEndpoints.connectionId })
     .from(chatMessageLinks)
     .innerJoin(
       chatDeliveries,
@@ -388,14 +538,36 @@ export async function githubGuestBotConnectionForSession(
     .where(
       and(
         eq(chatMessageLinks.companyId, session.companyId),
-        eq(chatMessageLinks.commentId, commentId),
-        eq(chatConversations.issueId, session.issueId),
-        eq(chatEndpoints.assignedAgentId, session.agentId),
+        ...(commentId ? [eq(chatMessageLinks.commentId, commentId)] : []),
+        eq(chatConversations.issueId, session.issueId!),
+        eq(chatEndpoints.assignedAgentId, session.agentId!),
         eq(chatEndpoints.provider, "github"),
+        sql`${chatDeliveries.normalizedEvent} -> 'githubAuthority' ->> 'guest' = 'true'`,
+      ),
+    )
+    .limit(1);
+  if (!(await guestSource()).length) return null;
+  const [run] = await db
+    .select({
+      id: heartbeatRuns.id,
+      companyId: heartbeatRuns.companyId,
+      agentId: heartbeatRuns.agentId,
+      responsibleUserId: heartbeatRuns.responsibleUserId,
+      activeIdentityContextId: heartbeatRuns.activeIdentityContextId,
+      nativeIssueId: heartbeatRuns.nativeIssueId,
+      issueId: boundRunIssueIdSql(),
+      contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId')`,
+    })
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, session.companyId),
+        eq(heartbeatRuns.agentId, session.agentId),
+        eq(heartbeatRuns.id, session.runId),
       ),
     );
-  return (source?.event.githubAuthority as { guest?: boolean } | undefined)
-    ?.guest === true
-    ? source!.connectionId
-    : null;
+  const commentId = run ? await chatRunSourceMessageId(db, run, { allowLegacyWakeComment: true, provider: "github" }) : null;
+  if (typeof commentId !== "string") return null;
+  const [source] = await guestSource(commentId);
+  return source?.connectionId ?? null;
 }

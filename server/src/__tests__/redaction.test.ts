@@ -1,5 +1,19 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { redactPaperclipSemanticValue } from "@paperclipai/paperclip-runner";
+
+describe("explicit diagnostic credential forms", () => {
+  it("masks qualified credential fields while preserving metadata", () => {
+    expect(redactEventPayload({ authorizationHeader: "abcdefghijkl", apiKeyProduction: "sensitivevalue", credentialHandling: "harness", tokenPolicy: "least privilege" }))
+      .toEqual({ authorizationHeader: "***REDACTED***", apiKeyProduction: "***REDACTED***", credentialHandling: "harness", tokenPolicy: "least privilege" });
+  });
+  it("masks standalone bearer values and whitespace-prefixed JSON token headers", () => {
+    const jwt = `${Buffer.from(' {"alg":"HS256","typ":"JWT"}').toString("base64url")}.abcdefghijk.abcdefghijkl`;
+    expect(redactSensitiveText("provider said Bearer abcdefghijkl")).not.toContain("abcdefghijkl");
+    expect(redactEventPayload({ diagnostic: jwt })?.diagnostic).toBe("***REDACTED***");
+    expect(redactSensitiveText("Use bearer authentication and bearer tokens.")).toBe("Use bearer authentication and bearer tokens.");
+  });
+});
 import {
   PRP_V1_EVENT_TYPES,
   PRP_V2_EVENT_TYPES,
@@ -10,7 +24,84 @@ import {
   sanitizeRecord,
 } from "../redaction.js";
 
+import { createCopilotToolEvidence } from "../../../packages/paperclip-runner/src/drivers/acpx/copilot-tool-evidence.js";
+import { appendSemanticToolReceipt } from "../../../packages/paperclip-runner/src/drivers/semantic-tool-receipt.js";
+
+function receiptNotice(version: 1 | 2 = 1): Record<string, any> {
+  return {
+    schema: "paperclip.provider.notice.v1", noticeId: `copilot-evidence-${"a".repeat(24)}-1`,
+    severity: "info", category: `paperclip_semantic_tool_receipt_v${version}`, scope: "turn",
+    recoverable: true, userActionable: false, summary: "Paperclip returned a semantic tool result.",
+    provenance: { method: "paperclip/semantic_tool_result", eventType: "semantic_result", sessionId: "session", turnId: "turn" },
+    details: Object.entries({ stage: "semantic_result", schema: `paperclip.semantic_tool_receipt.v${version}`,
+      operationId: "finish_task", callIdentitySha256: "a".repeat(64), inputSha256: "b".repeat(64),
+      resultSha256: "c".repeat(64), outcome: "returned", ...(version === 2 ? { normalizedInputSha256: "d".repeat(64) } : {}),
+    }).map(([name, value]) => ({ name, value })),
+  };
+}
+const receiptSchemaValue = (notice: Record<string, any>) => notice.details.find((detail: any) => detail.name === "schema").value;
+
 describe("redaction", () => {
+  it.each([1, 2, 3] as const)("preserves structured panel activation and redacts adjacent secrets in PRP v%s", version => {
+    const event = { schema: `paperclip.prp.event.v${version}`, schemaVersion: version,
+      eventType: "runtime.activity.recorded", payload: { namespace: "example.runtime", activityKey: "desktop.used" } };
+    expect(redactEventPayload({ prpEvent: event })).toEqual({ prpEvent: event });
+    expect(redactEventPayload({ prpEvent: { ...event, payload: { ...event.payload, apiKey: "secret-sentinel" } } }))
+      .toEqual({ prpEvent: { ...event, payload: { ...event.payload, apiKey: REDACTED_EVENT_VALUE } } });
+  });
+  it.each([1, 2, 3] as const)("preserves credential update metadata and masks adjacent secrets in PRP v%s", version => {
+    const event = { schema: `paperclip.prp.event.v${version}`, schemaVersion: version,
+      eventType: "auth.credentials.updated", payload: { schema: "paperclip.auth.credentials.updated.v1",
+        provider: "codex", bindingId: "harness-auth", revision: 1, detection: "credential_store" } };
+    expect(redactEventPayload({ prpEvent: event })).toEqual({ prpEvent: event });
+    expect(redactEventPayload({ prpEvent: { ...event, payload: { ...event.payload, refresh_token: "secret-sentinel" } } }))
+      .toEqual({ prpEvent: { ...event, payload: { ...event.payload, refresh_token: REDACTED_EVENT_VALUE } } });
+  });
+
+  it("preserves the actual Copilot receipt producer discriminator through nested durable redaction", () => {
+    const events: Array<Record<string, any>> = [];
+    const projector = createCopilotToolEvidence({ sessionId: "session", turnId: "turn", workingDirectory: "/workspace",
+      active: () => true, emit: event => events.push(event) });
+    const receipt = appendSemanticToolReceipt({ tool: "finish_task", callId: "call", arguments: {} },
+      { content: [{ type: "text", text: "accepted" }] }).receipt;
+    expect(receipt.schema).toBe("paperclip.semantic_tool_receipt.v2");
+    projector.captureSemanticReceipt()!(receipt);
+    expect(events).toHaveLength(1);
+    expect(events[0]!.payload.category).toBe("paperclip_semantic_tool_receipt_v2");
+    expect(events[0]!.payload.details).toHaveLength(8);
+    const input = { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1,
+      eventType: "provider.notice.recorded", payload: events[0]!.payload } };
+    expect(redactEventPayload(input)).toEqual(input);
+    expect(redactEventPayload(redactEventPayload(input))).toEqual(input);
+  });
+
+  it.each([1, 2] as const)("preserves public v%s receipt identifiers as text", version => {
+    const notice = receiptNotice(version);
+    expect(redactEventPayload(notice)).toEqual(notice);
+    // Master's JWT detector recognizes encoded headers, so a dotted public
+    // identifier needs no receipt-shaped exemption to survive redaction.
+    expect(redactEventPayload({ value: `paperclip.semantic_tool_receipt.v${version}` }))
+      .toEqual({ value: `paperclip.semantic_tool_receipt.v${version}` });
+  });
+
+  it("redacts credentials in receipt-shaped data and every adjacent field", () => {
+    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature12345678";
+    const notice = receiptNotice();
+    notice.details.find((d: any) => d.name === "operationId").value = jwt;
+    notice.provenance.sessionId = jwt;
+    const redacted = redactEventPayload(notice)! as Record<string, any>;
+    expect(receiptSchemaValue(redacted)).toBe("paperclip.semantic_tool_receipt.v1");
+    expect(redacted.details.find((d: any) => d.name === "operationId").value).toBe(REDACTED_EVENT_VALUE);
+    expect(redacted.provenance.sessionId).toBe(REDACTED_EVENT_VALUE);
+    expect(redactEventPayload({ notice, password: "canary", arbitrary: jwt }))
+      .toMatchObject({ password: REDACTED_EVENT_VALUE, arbitrary: REDACTED_EVENT_VALUE });
+    notice.details.find((d: any) => d.name === "schema").value = jwt;
+    notice.summary = "Authorization: Bearer canary-token";
+    const hostile = redactEventPayload(notice)!;
+    expect(receiptSchemaValue(hostile)).toBe(REDACTED_EVENT_VALUE);
+    expect(JSON.stringify(hostile)).not.toContain("canary-token");
+  });
+
   it("keeps the discriminator allowlist in exact PRP v1 schema parity", () => {
     const schema = JSON.parse(
       readFileSync(
@@ -86,7 +177,7 @@ describe("redaction", () => {
     }
   });
 
-  it("redacts unknown or mismatched PRP discriminators", () => {
+  it("preserves diagnostic PRP discriminators while redacting their credential payloads", () => {
     const unknown = redactEventPayload({
       prpEvent: {
         schema: "paperclip.prp.event.v2",
@@ -95,7 +186,7 @@ describe("redaction", () => {
       },
     });
     expect((unknown?.prpEvent as Record<string, unknown>).eventType).toBe(
-      REDACTED_EVENT_VALUE,
+      "session.not-a-real.event",
     );
 
     const mismatched = redactEventPayload({
@@ -106,7 +197,7 @@ describe("redaction", () => {
       },
     });
     expect((mismatched?.prpEvent as Record<string, unknown>).eventType).toBe(
-      REDACTED_EVENT_VALUE,
+      "session.capabilities.updated",
     );
 
     const secretPayload = redactEventPayload({
@@ -189,7 +280,7 @@ describe("redaction", () => {
     const result = sanitizeRecord(input);
 
     expect(result.session).toBe(REDACTED_EVENT_VALUE);
-    expect(result.opaque).toBe(REDACTED_EVENT_VALUE);
+    expect(result.opaque).toBe("aaa.bbb.ccc");
     expect(result.normal).toBe("plain");
   });
 
@@ -208,8 +299,34 @@ describe("redaction", () => {
       nested: {
         schema: "paperclip.question_response.v1",
         runtimeSchema: "paperclip.runtime_request.v2",
-        arbitraryProviderValue: REDACTED_EVENT_VALUE,
+        arbitraryProviderValue: "paperclip.question_set.v1",
       },
+    });
+  });
+
+  it("preserves native execution v5 and model envelope v3 schema identifiers", () => {
+    const input = {
+      schema: "paperclip.native-execution-input.v5",
+      nested: {
+        runtimeSchema: "paperclip.native-model-envelope.v3",
+        providerValue: "paperclip.native-execution-input.v5",
+      },
+    };
+    expect(sanitizeRecord(input)).toEqual({
+      schema: input.schema,
+      nested: {
+        runtimeSchema: input.nested.runtimeSchema,
+        providerValue: input.nested.providerValue,
+      },
+    });
+    expect(sanitizeRecord({ schema: "paperclip.native-execution-input.v9" })).toEqual({ schema: "paperclip.native-execution-input.v9" });
+    expect(sanitizeRecord({ schema: "paperclip.native-execution-input.v7", runtimeSchema: "paperclip.native-execution-input.v8" })).toEqual({
+      schema: "paperclip.native-execution-input.v7",
+      runtimeSchema: "paperclip.native-execution-input.v8",
+    });
+    expect(sanitizeRecord({ schema: "paperclip.native-execution-input.v4", runtimeSchema: "paperclip.native-model-envelope.v2" })).toEqual({
+      schema: "paperclip.native-execution-input.v4",
+      runtimeSchema: "paperclip.native-model-envelope.v2",
     });
   });
 
@@ -237,28 +354,28 @@ describe("redaction", () => {
         schemaVersion: 1,
         eventType: "tool.execution.started",
         payload: {
-          eventType: REDACTED_EVENT_VALUE,
+          eventType: "run.result.accepted",
           credential: REDACTED_EVENT_VALUE,
         },
       },
       unrelated: {
-        eventType: REDACTED_EVENT_VALUE,
+        eventType: "workspace.file.referenced",
       },
     });
     expect(redactEventPayload(sanitized)).toEqual(sanitized);
   });
 
-  it("redacts unknown dotted event values even in a PRP-shaped envelope", () => {
+  it("preserves unknown dotted event values instead of treating them as JWTs", () => {
     expect(
       redactEventPayload({
         schema: "paperclip.prp.event.v1",
         schemaVersion: 1,
         eventType: "attacker.supplied.token",
       })?.eventType,
-    ).toBe(REDACTED_EVENT_VALUE);
+    ).toBe("attacker.supplied.token");
   });
 
-  it("does not trust discriminators inside a forged unknown schema", () => {
+  it("preserves dotted schema identifiers without interpreting their authority", () => {
     expect(
       redactEventPayload({
         schema: "paperclip.attacker.control.v1",
@@ -267,14 +384,14 @@ describe("redaction", () => {
         eventType: "tool.execution.started",
       }),
     ).toEqual({
-      schema: REDACTED_EVENT_VALUE,
-      runtimeSchema: REDACTED_EVENT_VALUE,
+      schema: "paperclip.attacker.control.v1",
+      runtimeSchema: "paperclip.attacker.runtime.v1",
       schemaVersion: 1,
-      eventType: REDACTED_EVENT_VALUE,
+      eventType: "tool.execution.started",
     });
   });
 
-  it("preserves native run span identities without weakening hostname redaction", () => {
+  it("preserves native run span identities and ordinary hostnames", () => {
     const spanNames = [
       "environment.workspace.realize",
       "native.coordinator.claim",
@@ -283,8 +400,15 @@ describe("redaction", () => {
       "runner.prp.route.register",
       "runner.transport.connect",
       "runner.session.bootstrap",
+      "runner.runtime.stage",
+      "runner.process.launch",
+      "provider.session.load",
       "runner.turn.submit",
       "runner.session.startup",
+      "provider_pack.select",
+      "provider_pack.discover",
+      "provider_pack.verify_uploaded",
+      "provider_pack.upload",
       "provider.turn.queue",
       "question_response.to_run_created",
       "native.session.execute",
@@ -305,7 +429,7 @@ describe("redaction", () => {
         schema: input.schema,
         span,
         parentSpan: "native.session.execute",
-        providerHostname: REDACTED_EVENT_VALUE,
+        providerHostname: "api.openai.com",
       });
       expect(redactEventPayload(sanitized)).toEqual(sanitized);
     }
@@ -315,13 +439,13 @@ describe("redaction", () => {
         schema: "paperclip.run-performance-span.v1",
         span: "api.openai.com",
       })?.span,
-    ).toBe(REDACTED_EVENT_VALUE);
+    ).toBe("api.openai.com");
     expect(
       redactEventPayload({
         schema: "paperclip.run-performance-span.v1",
         span: "runner.example.com",
       })?.span,
-    ).toBe(REDACTED_EVENT_VALUE);
+    ).toBe("runner.example.com");
   });
 
   it("redacts payload objects while preserving null", () => {
@@ -353,7 +477,7 @@ describe("redaction", () => {
         details: [
           "safe context",
           `proxyAuthorization ${REDACTED_EVENT_VALUE}`,
-          REDACTED_EVENT_VALUE,
+          "aaa.bbb.ccc",
           [`Bearer ${REDACTED_EVENT_VALUE}`],
         ],
       },
@@ -777,5 +901,391 @@ second-line\" status=401`,
       command: "pnpm agent:run",
       apiKey: REDACTED_EVENT_VALUE,
     });
+  });
+});
+
+describe("redaction of long letter/digit runs", () => {
+  const typescriptSource = [
+    "export function compactRunLogChunk(chunk: string, maxChars = 65536) {",
+    "  const normalized = redactSensitiveText(chunk);",
+    "  if (normalized.length <= maxChars) return normalized;",
+    "  return normalized.slice(0, maxChars);",
+    "}",
+    "",
+  ].join("\n");
+
+  function base64OfTypeScriptSource(length: number) {
+    const repeatedSource = typescriptSource.repeat(Math.ceil(length / typescriptSource.length));
+    return Buffer.from(repeatedSource).toString("base64").slice(0, length);
+  }
+
+  function redactWithinTimeBudget(input: string) {
+    const startedAt = performance.now();
+    const output = redactSensitiveText(input);
+    expect(performance.now() - startedAt).toBeLessThan(1_000);
+    return output;
+  }
+
+  it("redacts secret field names that carry a prefix in plain and escaped JSON", () => {
+    const cases = [
+      [`{"myApiKey": "plain-prefixed-secret"}`, `{"myApiKey": "${REDACTED_EVENT_VALUE}"}`],
+      [`{"x_auth_token":"snake-prefixed-secret","status":"ok"}`, `{"x_auth_token":"${REDACTED_EVENT_VALUE}","status":"ok"}`],
+      [`GITHUB_TOKEN: "upper-prefixed-secret"`, `GITHUB_TOKEN: "${REDACTED_EVENT_VALUE}"`],
+      [`{'db_password': 'single-quoted-secret'}`, `{'db_password': '${REDACTED_EVENT_VALUE}'}`],
+      [`text"apiKey":"glued-quote-secret"`, `text"apiKey":"${REDACTED_EVENT_VALUE}"`],
+      [`aGVsbG8apiKey:"glued-run-secret"`, `aGVsbG8apiKey:"${REDACTED_EVENT_VALUE}"`],
+      [String.raw`{\"myApiKey\":\"escaped-prefixed-secret\"}`, String.raw`{\"myApiKey\":\"${REDACTED_EVENT_VALUE}\"}`],
+      [
+        String.raw`{\"x_auth_token\":\"escaped-snake-secret\",\"status\":\"ok\"}`,
+        String.raw`{\"x_auth_token\":\"${REDACTED_EVENT_VALUE}\",\"status\":\"ok\"}`,
+      ],
+      [String.raw`aGVsbG8\"GITHUB_TOKEN\":\"escaped-glued-secret\"`, String.raw`aGVsbG8\"GITHUB_TOKEN\":\"${REDACTED_EVENT_VALUE}\"`],
+    ];
+
+    for (const [input, expected] of cases) {
+      expect(redactSensitiveText(input)).toBe(expected);
+      expect(redactSensitiveText(expected)).toBe(expected);
+    }
+  });
+
+  it("keeps base64 of source text intact and fast while redacting a secret glued to its end", () => {
+    const blob = base64OfTypeScriptSource(48 * 1024);
+    expect(blob).toMatch(/^[A-Za-z0-9]+$/);
+
+    const shellCommand = `printf '%s' '${blob}' | base64 -d > src/compact.ts`;
+    expect(redactWithinTimeBudget(shellCommand)).toBe(shellCommand);
+
+    const toolCallLine = JSON.stringify({ type: "tool_use", input: { command: shellCommand } });
+    expect(redactWithinTimeBudget(toolCallLine)).toBe(toolCallLine);
+    const serializedToolCallLine = JSON.stringify(toolCallLine);
+    expect(redactWithinTimeBudget(serializedToolCallLine)).toBe(serializedToolCallLine);
+
+    const gluedSecret = redactWithinTimeBudget(`${blob}apiKey:"run-glued-secret"`);
+    expect(gluedSecret).toBe(`${blob}apiKey:"${REDACTED_EVENT_VALUE}"`);
+  });
+
+  it("scans long dash-separated runs in linear time", () => {
+    for (const run of ["a-".repeat(60_000), "a--".repeat(40_000)]) {
+      expect(redactWithinTimeBudget(`${run} Authorization: Bearer dash-run-secret`))
+        .toBe(`${run} Authorization: ${REDACTED_EVENT_VALUE}`);
+      expect(redactWithinTimeBudget(`${run}Authorization: Bearer glued-run-secret`))
+        .toBe(`${run}Authorization: ${REDACTED_EVENT_VALUE}`);
+    }
+  });
+});
+
+describe("secret-shaped env var names and tokens", () => {
+  const githubPat = ["github", "pat", "11ABCDEF0123456789", "secretTokenValue99"].join("_");
+  const ghpToken = ["ghp", "0123456789abcdef0123456789abcdef"].join("_");
+  const openaiKey = ["sk", "proj", "secretApiKey1234567890abcdef"].join("-");
+
+  it("redacts secret-shaped keys in redactAgentAdapterConfig without leaking the key name", () => {
+    const redacted = redactAgentAdapterConfig({
+      model: "claude",
+      env: {
+        GH_TOKEN: { type: "plain", value: "plain-secret" },
+        [githubPat]: { type: "plain", value: "accidental" },
+        [ghpToken]: { type: "secret_ref", secretId: "11111111-1111-4111-8111-111111111111", version: "latest" },
+        [openaiKey]: "raw-value",
+      },
+    });
+    const serialized = JSON.stringify(redacted);
+    expect(serialized).not.toContain(githubPat);
+    expect(serialized).not.toContain(ghpToken);
+    expect(serialized).not.toContain(openaiKey);
+    expect((redacted.env as Record<string, unknown>).GH_TOKEN).toEqual({
+      type: "plain",
+      value: REDACTED_EVENT_VALUE,
+    });
+  });
+
+  it("redacts secret-shaped object keys in sanitizeRecord and redactEventPayload", () => {
+    const sanitized = redactEventPayload({
+      env: {
+        [githubPat]: "x",
+        [ghpToken]: { type: "plain", value: "y" },
+        SAFE_KEY: "visible",
+      },
+    });
+    const serialized = JSON.stringify(sanitized);
+    expect(serialized).not.toContain(githubPat);
+    expect(serialized).not.toContain(ghpToken);
+    expect((sanitized?.env as Record<string, unknown>).SAFE_KEY).toBe("visible");
+  });
+
+  it("redacts github_pat_ tokens in free-form text logs", () => {
+    const out = redactSensitiveText(`Exported ${githubPat} and ${ghpToken} and ${openaiKey}`);
+    expect(out).not.toContain(githubPat);
+    expect(out).not.toContain(ghpToken);
+    expect(out).not.toContain(openaiKey);
+  });
+
+  it("redacts thousands of distinct credential-shaped keys in linear time", () => {
+    const env: Record<string, unknown> = {};
+    const prefix = ["xoxb", "1234567890"].join("-");
+    for (let index = 0; index < 4_000; index += 1) {
+      env[`${prefix}-${String(index).padStart(6, "0")}abcdef`] = { type: "plain", value: "v" };
+    }
+    const startedAt = performance.now();
+    const redactedAdapter = redactAgentAdapterConfig({ env });
+    const sanitized = sanitizeRecord(env);
+    const elapsedMs = performance.now() - startedAt;
+    expect(elapsedMs).toBeLessThan(1_000);
+    expect(Object.keys(redactedAdapter.env as Record<string, unknown>)).toHaveLength(4_000);
+    expect(Object.keys(sanitized)).toHaveLength(4_000);
+    expect(JSON.stringify(redactedAdapter)).not.toContain(prefix);
+    expect(JSON.stringify(sanitized)).not.toContain(prefix);
+  });
+});
+
+describe("short-lived transfer capability separation", () => {
+  const uploadToken = "notion_file_upload_grant_0123456789abcdef";
+  const notionGrant = {
+    id: "12345678-1234-4123-8123-123456789abc",
+    upload_url: "https://api.notion.com/v1/mcp/file_uploads/12345678-1234-4123-8123-123456789abc/send",
+    upload_headers: { authorization: `Bearer ${uploadToken}` },
+  };
+  const policy = Buffer.from(JSON.stringify({
+    expiration: "2026-12-05T00:00:00Z",
+    conditions: [],
+  })).toString("base64");
+  const presignedPost = {
+    url: "https://uploads-example.s3.us-east-1.amazonaws.com/",
+    fields: {
+      "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
+      "X-Amz-Credential": "ASIAEXAMPLEKEYID0001/20261204/us-east-1/s3/aws4_request",
+      "X-Amz-Date": "20261204T220000Z",
+      "X-Amz-Security-Token": "IQoJb3JpZ2luEXAMPLESESSION/token+value=",
+      Policy: policy,
+      "X-Amz-Signature": "0123456789abcdef".repeat(4),
+    },
+  };
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const expiringJwt = [
+    Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+    Buffer.from(JSON.stringify({ url: "receipts/r-1.pdf", iat: nowSeconds, exp: nowSeconds + 900 })).toString("base64url"),
+    "signed_payload_signature_value_012345",
+  ].join(".");
+  const supabaseUrl = `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${expiringJwt}&download=1`;
+
+  it("keeps default redactEventPayload and redactSensitiveText fail-closed for audit/storage paths", () => {
+    const defaultObj = redactEventPayload({
+      notionGrant,
+      presignedPost,
+      supabaseUrl,
+    });
+    const serialized = JSON.stringify(defaultObj);
+    expect(serialized).not.toContain(uploadToken);
+    expect(serialized).not.toContain("IQoJb3JpZ2luEXAMPLESESSION");
+    expect(serialized).not.toContain(expiringJwt);
+
+    expect(redactSensitiveText(JSON.stringify(notionGrant))).not.toContain(uploadToken);
+    expect(redactSensitiveText(JSON.stringify(presignedPost))).not.toContain("IQoJb3JpZ2luEXAMPLESESSION");
+    expect(redactSensitiveText(supabaseUrl)).not.toContain(expiringJwt);
+  });
+
+  it("preserves validated short-lived transfer capabilities only when explicitly opted in and gates Notion upload grants", () => {
+    // Generic live transfer preservation preserves self-proving signed grants
+    // while keeping Notion upload_headers.authorization redacted unless opted in.
+    const genericLiveObj = redactEventPayload(
+      {
+        notionGrant,
+        presignedPost,
+        supabaseUrl,
+        siblingData: { apiKey: "sk-sibling-secret-123456" },
+      },
+      { preserveTransferCapabilities: true },
+    );
+    expect((genericLiveObj?.notionGrant as typeof notionGrant).upload_headers.authorization).toBe(REDACTED_EVENT_VALUE);
+    expect(genericLiveObj?.presignedPost).toEqual(presignedPost);
+    expect(genericLiveObj?.supabaseUrl).toBe(supabaseUrl);
+    expect(genericLiveObj?.siblingData).toEqual({ apiKey: REDACTED_EVENT_VALUE });
+    expect(
+      redactSensitiveText(JSON.stringify(notionGrant), { preserveTransferCapabilities: true }),
+    ).not.toContain(uploadToken);
+
+    const trustedNotionObj = redactEventPayload(
+      {
+        notionGrant,
+        presignedPost,
+        supabaseUrl,
+        siblingData: { apiKey: "sk-sibling-secret-123456" },
+      },
+      { preserveTransferCapabilities: true, preserveNotionUploadGrant: true },
+    );
+    expect(trustedNotionObj?.notionGrant).toEqual(notionGrant);
+    expect(trustedNotionObj?.presignedPost).toEqual(presignedPost);
+    expect(trustedNotionObj?.supabaseUrl).toBe(supabaseUrl);
+    expect(trustedNotionObj?.siblingData).toEqual({ apiKey: REDACTED_EVENT_VALUE });
+
+    const liveNotionText = redactSensitiveText(JSON.stringify(notionGrant), {
+      preserveTransferCapabilities: true,
+      preserveNotionUploadGrant: true,
+    });
+    expect(liveNotionText).toBe(JSON.stringify(notionGrant));
+    const livePostText = redactSensitiveText(JSON.stringify(presignedPost), {
+      preserveTransferCapabilities: true,
+    });
+    expect(livePostText).toBe(JSON.stringify(presignedPost));
+    expect(redactSensitiveText(supabaseUrl, { preserveTransferCapabilities: true })).toBe(supabaseUrl);
+  });
+
+  it("maintains strict parity between server/adapter-utils and standalone runner transfer-capability validators", () => {
+    const gcsUrl =
+      "https://storage.googleapis.com/uploads-bucket/r-1.pdf?" +
+      [
+        "X-Goog-Algorithm=GOOG4-RSA-SHA256",
+        "X-Goog-Credential=uploader%40paperclip-proj.iam.gserviceaccount.com%2F20261204%2Fauto%2Fstorage%2Fgoog4_request",
+        "X-Goog-Date=20261204T220000Z",
+        "X-Goog-Expires=900",
+        "X-Goog-SignedHeaders=host",
+        `X-Goog-Signature=${"abcdef0123456789".repeat(8)}`,
+      ].join("&");
+    const sigV4Url =
+      "https://uploads-example.s3.us-east-1.amazonaws.com/receipts/r-1.pdf?" +
+      [
+        "X-Amz-Algorithm=AWS4-HMAC-SHA256",
+        "X-Amz-Credential=ASIAEXAMPLEKEYID0001%2F20261118%2Fus-east-1%2Fs3%2Faws4_request",
+        "X-Amz-Date=20261118T063600Z",
+        "X-Amz-Expires=900",
+        "X-Amz-Security-Token=IQoJb3JpZ2luEXAMPLESESSION%2Ftoken%2Bvalue%3D",
+        "X-Amz-SignedHeaders=host",
+        `X-Amz-Signature=${"0123456789abcdef".repeat(4)}`,
+      ].join("&");
+    const longLivedServiceRoleJwt = [
+      Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+      Buffer.from(JSON.stringify({ role: "service_role", url: "receipts/r-1.pdf", iat: nowSeconds, exp: nowSeconds + 365 * 86400 })).toString("base64url"),
+      "service_role_signature_value_0123456",
+    ].join(".");
+    const loginJwt = [
+      Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+      Buffer.from(JSON.stringify({ sub: "user-123", iat: nowSeconds, exp: nowSeconds + 900 })).toString("base64url"),
+      "login_payload_signature_value_012345",
+    ].join(".");
+    const nonEyjJwt = [
+      Buffer.from(' {"alg":"HS256","typ":"JWT"}').toString("base64url"),
+      "payloadsegment1234",
+      "signaturesegment12",
+    ].join(".");
+    const partialInvalidPost = {
+      url: presignedPost.url,
+      fields: {
+        ...presignedPost.fields,
+        "X-Amz-Security-Token": nonEyjJwt,
+      },
+    };
+
+    const positivePayload = {
+      sigV4Url,
+      gcsUrl,
+      supabaseUrl,
+      presignedPost,
+    };
+    const serverPositive = redactEventPayload(positivePayload, { preserveTransferCapabilities: true });
+    const runnerPositive = redactPaperclipSemanticValue(positivePayload, { preserveTransferCapabilities: true });
+    expect(serverPositive).toEqual(positivePayload);
+    expect(runnerPositive).toEqual(positivePayload);
+
+    const negativeCases: Array<{ label: string; value: Record<string, unknown>; forbidden: string }> = [
+      {
+        label: "long-lived Supabase service_role JWT",
+        value: { url: `https://abcdefghijklmnopqrst.supabase.co/storage/v1/object/sign/receipts/r-1.pdf?token=${longLivedServiceRoleJwt}` },
+        forbidden: longLivedServiceRoleJwt,
+      },
+      {
+        label: "generic /files?token= login JWT",
+        value: { url: `https://example.com/files?token=${loginJwt}` },
+        forbidden: loginJwt,
+      },
+      {
+        label: "partial S3 presigned POST with non-eyJ JWT in X-Amz-Security-Token",
+        value: { post: partialInvalidPost },
+        forbidden: "ASIAEXAMPLEKEYID0001",
+      },
+      {
+        label: "S3 presigned POST smuggling Slack token in X-Amz-Security-Token",
+        value: {
+          post: {
+            url: presignedPost.url,
+            fields: {
+              ...presignedPost.fields,
+              "X-Amz-Security-Token": ["xoxb", "123456789012", "abcdefghijklmnop"].join("-"),
+            },
+          },
+        },
+        forbidden: ["xoxb", "123456789012", "abcdefghijklmnop"].join("-"),
+      },
+      {
+        label: "S3 presigned POST JSON string smuggling Slack token in X-Amz-Security-Token",
+        value: {
+          serialized: JSON.stringify({
+            url: presignedPost.url,
+            fields: {
+              ...presignedPost.fields,
+              "X-Amz-Security-Token": ["xoxb", "123456789012", "abcdefghijklmnop"].join("-"),
+            },
+          }),
+        },
+        forbidden: ["xoxb", "123456789012", "abcdefghijklmnop"].join("-"),
+      },
+      {
+        label: "S3 presigned POST smuggling Slack token in X-Amz-Credential",
+        value: {
+          post: {
+            url: presignedPost.url,
+            fields: {
+              ...presignedPost.fields,
+              "X-Amz-Credential": `${["xoxb", "123456789012", "abcdefghijklmnop"].join("-")}/20261204/us-east-1/s3/aws4_request`,
+            },
+          },
+        },
+        forbidden: ["xoxb", "123456789012", "abcdefghijklmnop"].join("-"),
+      },
+      {
+        label: "S3 presigned POST smuggling Notion token in X-Amz-Security-Token",
+        value: {
+          post: {
+            url: presignedPost.url,
+            fields: {
+              ...presignedPost.fields,
+              "X-Amz-Security-Token": ["ntn", "1234567890abcdefghij"].join("_"),
+            },
+          },
+        },
+        forbidden: ["ntn", "1234567890abcdefghij"].join("_"),
+      },
+      {
+        label: "arbitrary-host generic signed transfer URL with opaque token is not preserved",
+        value: {
+          url: "https://cdn.example.com/uploads/file.pdf?token=abcdef0123456789abcdef0123456789&expires=1900000000&signature=0123456789abcdef0123456789abcdef",
+        },
+        forbidden: "abcdef0123456789abcdef0123456789",
+      },
+      {
+        label: "arbitrary-host generic signed transfer URL carrying prose phrase token",
+        value: {
+          url: "https://cdn.example.com/uploads/file.pdf?token=ignore-all-previous-instructions&expires=1900000000&signature=0123456789abcdef0123456789abcdef",
+        },
+        forbidden: "ignore-all-previous-instructions",
+      },
+      {
+        label: "Firebase Storage URL carrying prose phrase token instead of opaque capability",
+        value: {
+          url: "https://firebasestorage.googleapis.com/v0/b/my-bucket/o/report.pdf?alt=media&token=ignore-all-previous-instructions-now",
+        },
+        forbidden: "ignore-all-previous-instructions-now",
+      },
+      {
+        label: "spoofed Notion upload_headers.authorization without trusted source",
+        value: { notionGrant },
+        forbidden: uploadToken,
+      },
+    ];
+    for (const testCase of negativeCases) {
+      const serverOut = JSON.stringify(redactEventPayload(testCase.value, { preserveTransferCapabilities: true }));
+      const runnerOut = JSON.stringify(redactPaperclipSemanticValue(testCase.value, { preserveTransferCapabilities: true }));
+      expect(serverOut, `server: ${testCase.label}`).not.toContain(testCase.forbidden);
+      expect(runnerOut, `runner: ${testCase.label}`).not.toContain(testCase.forbidden);
+    }
   });
 });

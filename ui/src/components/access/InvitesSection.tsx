@@ -1,8 +1,10 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy } from "lucide-react";
 import { accessApi } from "@/api/access";
-import { ApiError } from "@/api/client";
+import { QueryErrorState, isQueryViewSettled, useQueryView } from "@/components/QueryView";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { Button } from "@/components/ui/button";
 import { useCompany } from "@/context/CompanyContext";
 import { useToast } from "@/context/ToastContext";
@@ -10,6 +12,7 @@ import { Link } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { Badge } from "@/components/ui/badge";
+import { describeError } from "@/api/errors";
 
 const inviteRoleOptions = [
   {
@@ -21,8 +24,8 @@ const inviteRoleOptions = [
   {
     value: "operator",
     label: "Operator",
-    description: "Recommended for people who need to help run work without managing access.",
-    gets: "Can assign tasks.",
+    description: "Can edit organization work and invite people.",
+    gets: "Full editing and audit access. Cannot approve join requests or manage member permissions.",
   },
   {
     value: "admin",
@@ -99,6 +102,10 @@ export function InvitesSection() {
     initialPageParam: 0,
     getNextPageParam: (lastPage) => lastPage.nextOffset ?? undefined,
   });
+  const invitesView = useQueryView(invitesQuery);
+  usePageContentReady(!selectedCompanyId || isQueryViewSettled(invitesView.kind), null, {
+    enabled: Boolean(selectedCompanyId),
+  });
   const inviteHistory = useMemo(
     () =>
       invitesQuery.data?.pages.flatMap((page) =>
@@ -129,7 +136,7 @@ export function InvitesSection() {
     onError: (error) => {
       pushToast({
         title: "Failed to create invite",
-        body: error instanceof Error ? error.message : "Unknown error",
+        body: describeError(error).body,
         tone: "error",
       });
     },
@@ -144,7 +151,7 @@ export function InvitesSection() {
     onError: (error) => {
       pushToast({
         title: "Failed to revoke invite",
-        body: error instanceof Error ? error.message : "Unknown error",
+        body: describeError(error).body,
         tone: "error",
       });
     },
@@ -154,18 +161,23 @@ export function InvitesSection() {
     return <div className="text-sm text-muted-foreground">Select an organization to manage invites.</div>;
   }
 
-  if (invitesQuery.isLoading) {
+  if (invitesQuery.isLoading || invitesView.kind === "reconnecting") {
     return <div className="text-sm text-muted-foreground">Loading invites…</div>;
   }
 
-  if (invitesQuery.error) {
-    const message =
-      invitesQuery.error instanceof ApiError && invitesQuery.error.status === 403
-        ? "You do not have permission to manage organization invites."
-        : invitesQuery.error instanceof Error
-          ? invitesQuery.error.message
-          : "Failed to load invites.";
-    return <div className="text-sm text-destructive">{message}</div>;
+  if (invitesView.kind === "error") {
+    if (invitesView.errorKind === "forbidden") {
+      return <div className="text-sm text-destructive">You do not have permission to manage organization invites.</div>;
+    }
+    return (
+      <QueryErrorState
+        size="page"
+        error={invitesQuery.error}
+        action="load invites"
+        onRetry={invitesView.retry}
+        retrying={invitesView.isFetching}
+      />
+    );
   }
 
   return (
@@ -254,7 +266,7 @@ export function InvitesSection() {
                 value={latestInviteUrl}
                 onFocus={(event) => event.currentTarget.select()}
                 onClick={(event) => event.currentTarget.select()}
-                className="w-full rounded-md border border-border bg-muted/60 px-3 py-2 text-sm text-foreground outline-none transition-colors selection:bg-primary selection:text-primary-foreground focus:border-ring"
+                className={`w-full rounded-md border ${uiStyle("border-border bg-muted/60 px-3 py-2 text-sm text-foreground outline-none transition-colors selection:bg-primary selection:text-primary-foreground focus:border-ring", "field-outline bg-muted/60 px-3 py-2 text-sm text-foreground transition-colors selection:bg-primary selection:text-primary-foreground")}`}
                 aria-label="Latest invite URL"
               />
             </label>

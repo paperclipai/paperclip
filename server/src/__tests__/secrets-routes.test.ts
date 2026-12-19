@@ -19,6 +19,7 @@ const mockSecretService = vi.hoisted(() => ({
   checkProviderConfigHealth: vi.fn(),
   getById: vi.fn(),
   list: vi.fn(),
+  listCatalog: vi.fn(),
   getByKey: vi.fn(),
   create: vi.fn(),
   rotate: vi.fn(),
@@ -153,6 +154,74 @@ describe("secret routes", () => {
         },
       ],
     });
+  });
+
+  it.each([undefined, "", "agent-supplied-value"])("denies agent secret creation before validating value %j", async (value) => {
+    const res = await request(createApp({
+      type: "agent", agentId: "agent-1", companyId: "company-1", source: "agent_jwt",
+    })).post("/api/companies/company-1/secrets").send({ name: "Deployment key", value });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain("Settings → Secrets");
+    expect(res.body.error).toContain("human");
+    expect(res.body.error).toContain("Do not send secret values in chat");
+    expect(res.body).not.toHaveProperty("details");
+    expect(mockSecretService.create).not.toHaveBeenCalled();
+    expect(mockLogActivity).not.toHaveBeenCalled();
+  });
+
+  it("gives a denied agent safe response and saved-wait options without echoing the submitted value", async () => {
+    const value = "private-denial-canary-value";
+    const res = await request(createApp({
+      type: "agent", agentId: "agent-1", companyId: "company-1", source: "agent_jwt",
+    })).post("/api/companies/company-1/secrets").send({ name: "Deployment key", value });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain("finish the current conversation response");
+    expect(res.body.error).toContain("without claiming that credential setup is complete");
+    expect(res.body.error).toContain("first create a non-governing secure-save acknowledgment");
+    expect(res.body.error).toContain("request_human_input");
+    expect(res.body.error).toContain('interactionKind="confirmation"');
+    expect(res.body.error).not.toContain("using request_confirmation");
+    expect(res.body.error).toContain("never ask for the secret value in that card");
+    expect(res.body.error).toContain("Wait only on the actual saved request");
+    expect(JSON.stringify(res.body)).not.toContain(value);
+    expect(res.body).not.toHaveProperty("details");
+    expect(mockSecretService.create).not.toHaveBeenCalled();
+    expect(mockLogActivity).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, ""])("validates a board caller's missing or empty managed value %j", async (value) => {
+    const res = await request(createApp()).post("/api/companies/company-1/secrets")
+      .send({ name: "Deployment key", value });
+
+    expect(res.status).toBe(400);
+    expect(res.body.details).toEqual(expect.arrayContaining([expect.objectContaining({ path: ["value"] })]));
+    expect(mockSecretService.create).not.toHaveBeenCalled();
+    expect(mockLogActivity).not.toHaveBeenCalled();
+  });
+
+  it("keeps authorized board creation and its human activity attribution", async () => {
+    mockSecretService.create.mockResolvedValue({ id: "secret-1", name: "Deployment key", provider: "local_encrypted" });
+    const res = await request(createApp()).post("/api/companies/company-1/secrets")
+      .send({ name: "Deployment key", value: "board-supplied-value" });
+
+    expect(res.status).toBe(201);
+    expect(mockSecretService.create).toHaveBeenCalledWith("company-1",
+      expect.objectContaining({ name: "Deployment key", value: "board-supplied-value" }),
+      { userId: "user-1", agentId: null });
+    expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      companyId: "company-1", actorType: "user", actorId: "user-1", action: "secret.created", entityId: "secret-1",
+    }));
+  });
+
+  it.each([undefined, "board-supplied-value"])("denies cross-company board creation before body validation %j", async (value) => {
+    const res = await request(createApp()).post("/api/companies/company-2/secrets")
+      .send({ name: "Deployment key", value });
+
+    expect(res.status).toBe(403);
+    expect(mockSecretService.create).not.toHaveBeenCalled();
+    expect(mockLogActivity).not.toHaveBeenCalled();
   });
 
   it("rejects managed secret creation when externalRef is supplied", async () => {
@@ -301,6 +370,17 @@ describe("secret routes", () => {
         entityId: "definition-1",
       }),
     );
+  });
+
+  it("does not turn agent discovery of personal entry into human identity authority", async () => {
+    const app = createApp({ type: "agent", agentId: "agent-1", companyId: "company-1" });
+    expect((await request(app).get("/api/companies/company-1/user-secret-definitions")).status).toBe(403);
+    expect((await request(app).get("/api/companies/company-1/me/user-secrets")).status).toBe(403);
+    expect((await request(app).post("/api/companies/company-1/me/user-secrets").send({
+      definitionKey: "github_token", value: "synthetic-value",
+    })).status).toBe(403);
+    expect(mockSecretService.listUserSecretDefinitions).not.toHaveBeenCalled();
+    expect(mockSecretService.createCurrentUserSecretValue).not.toHaveBeenCalled();
   });
 
   it("creates current-user secret values for the authenticated user only", async () => {
@@ -1018,7 +1098,8 @@ describe("secret routes", () => {
       status: "deleted",
     };
     mockSecretService.getById.mockResolvedValue(secret);
-    mockSecretService.remove.mockResolvedValue(secret);
+    const removedRuntimeBindings = [{ configPath: "env.OPENAI_API_KEY", targetType: "agent", targetId: "agent-1" }];
+    mockSecretService.remove.mockResolvedValue({ ...secret, removedRuntimeBindings });
 
     const res = await request(createApp()).delete(
       "/api/secrets/33333333-3333-4333-8333-333333333333",
@@ -1028,6 +1109,11 @@ describe("secret routes", () => {
     expect(res.body).toEqual({ ok: true });
     expect(mockSecretService.remove).toHaveBeenCalledWith(
       "33333333-3333-4333-8333-333333333333",
+      {
+        authorizeRuntimeRemoval: expect.any(Function),
+        beforeDelete: expect.any(Function),
+        protectConnectionSignIn: true,
+      },
     );
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),
@@ -1035,9 +1121,39 @@ describe("secret routes", () => {
         action: "secret.deleted",
         companyId: "company-1",
         entityId: secret.id,
+        details: { name: secret.name, removedRuntimeBindings },
       }),
     );
   });
+
+  it.each(["project", "environment", "agent"] as const)(
+    "denies deletion when the caller cannot edit the bound %s",
+    async (targetType) => {
+      const secretId = "33333333-3333-4333-8333-333333333333";
+      const targetId = "44444444-4444-4444-8444-444444444444";
+      mockSecretService.getById.mockResolvedValue({ id: secretId, companyId: "company-1", scope: "company" });
+      mockAccessService.decide.mockResolvedValue({ allowed: false });
+      mockSecretService.remove.mockImplementation(async (_id, options) => {
+        await options.authorizeRuntimeRemoval?.({}, [{ targetType, targetId, configPath: "env.TEST_CREDENTIAL" }]);
+        return { id: secretId, companyId: "company-1", removedRuntimeBindings: [] };
+      });
+
+      const res = await request(createApp()).delete(`/api/secrets/${secretId}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.error).toContain("permission");
+      expect(mockLogActivity).not.toHaveBeenCalled();
+      if (targetType === "project") {
+        expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+          action: "project:read", resource: { type: "project", companyId: "company-1", projectId: targetId },
+        }));
+      } else if (targetType === "agent") {
+        expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+          action: "agent_config:update", resource: { type: "agent", companyId: "company-1", agentId: targetId },
+        }));
+      }
+    },
+  );
 
   describe("GET /companies/:companyId/secrets/catalog", () => {
     const fullSecrets = [
@@ -1064,11 +1180,13 @@ describe("secret routes", () => {
     ];
 
     it("returns id/name/key/status only for board callers", async () => {
-      mockSecretService.list.mockResolvedValue(fullSecrets);
+      mockSecretService.listCatalog.mockResolvedValue(fullSecrets);
 
       const res = await request(createApp()).get("/api/companies/company-1/secrets/catalog");
 
       expect(res.status).toBe(200);
+      expect(mockSecretService.listCatalog).toHaveBeenCalledWith("company-1");
+      expect(mockSecretService.list).not.toHaveBeenCalled();
       expect(res.body).toEqual([
         { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", name: "MY_API_KEY", key: "my_api_key", status: "active" },
         { id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", name: "DB_PASSWORD", key: "db_password", status: "active" },
@@ -1078,7 +1196,7 @@ describe("secret routes", () => {
     });
 
     it("returns id/name/key/status only for agent callers in the same company", async () => {
-      mockSecretService.list.mockResolvedValue(fullSecrets);
+      mockSecretService.listCatalog.mockResolvedValue(fullSecrets);
 
       const agentApp = createApp({
         type: "agent",
@@ -1088,6 +1206,8 @@ describe("secret routes", () => {
       const res = await request(agentApp).get("/api/companies/company-1/secrets/catalog");
 
       expect(res.status).toBe(200);
+      expect(mockSecretService.listCatalog).toHaveBeenCalledWith("company-1");
+      expect(mockSecretService.list).not.toHaveBeenCalled();
       expect(res.body).toHaveLength(2);
       expect(res.body[0]).toMatchObject({ id: expect.any(String), name: "MY_API_KEY", key: "my_api_key", status: "active" });
     });
@@ -1110,6 +1230,7 @@ describe("secret routes", () => {
         })).get("/api/companies/company-1/secrets/catalog");
 
         expect(res.status).toBe(403);
+        expect(mockSecretService.listCatalog).not.toHaveBeenCalled();
         expect(mockSecretService.list).not.toHaveBeenCalled();
         expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
           action: "secrets:read",

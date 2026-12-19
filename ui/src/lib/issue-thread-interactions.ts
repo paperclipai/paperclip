@@ -32,6 +32,10 @@ export type {
   RequestItemVerdictsResult,
   RequestItemVerdictsResultItem,
   RequestItemVerdictValue,
+  RequestDecisionViewInteraction,
+  RequestDecisionViewPayload,
+  RequestDecisionViewResult,
+  SubmitIssueThreadInteractionDecision,
   SubmitIssueThreadInteractionVerdicts,
   SuggestedTaskDraft,
   SuggestTasksInteraction,
@@ -57,6 +61,29 @@ import type {
   SuggestTasksInteraction,
   SuggestTasksResultCreatedTask,
 } from "@paperclipai/shared";
+import { safeExternalHttpUrl, safeNavigableUrl } from "./safe-url";
+
+export function isInteractionPreparingApproval(interaction: IssueThreadInteraction): boolean {
+  return interaction.status === "pending"
+    && interaction.acceptanceBlocker === "workspace_sync_pending";
+}
+
+/** Keep recovery affordances aligned with the server's deferredInteractionCondition. */
+export function isDeferredConversationInteraction(interaction: IssueThreadInteraction): boolean {
+  if (!interaction.dismissedAt || interaction.effectiveResolverPolicySource !== "requested") return false;
+  if (interaction.kind === "connection_intent") return false;
+  const payload = interaction.payload;
+  return !("toolAction" in payload || "secretProposal" in payload || "connectionAuthorization" in payload)
+    && !("target" in payload && payload.target?.type === "issue_document");
+}
+
+/** Poll only while an approval is preparing; retain each surface's idle cadence. */
+export function interactionReadinessRefetchInterval(
+  interactions: IssueThreadInteraction[] | undefined,
+  fallback: number | false = false,
+): number | false {
+  return interactions?.some(isInteractionPreparingApproval) ? 2_000 : fallback;
+}
 
 export interface SuggestedTaskTreeNode {
   task: SuggestedTaskDraft;
@@ -90,6 +117,7 @@ export function isIssueThreadInteraction(
       || candidate.kind === "request_confirmation"
       || candidate.kind === "request_checkbox_confirmation"
       || candidate.kind === "request_item_verdicts"
+      || candidate.kind === "request_decision_view"
       || candidate.kind === "connection_intent"
     );
 }
@@ -172,9 +200,9 @@ export function getCheckboxConfirmationSelectedLabels(args: {
 
 export function normalizeRequestConfirmationTargetHref(href: string) {
   const value = href.trim();
-  if (value.startsWith("#")) return value;
-  if (value.startsWith("/")) return value.startsWith("//") ? null : value;
-  return /^https?:\/\//i.test(value) ? value : null;
+  if (value.startsWith("//")) return null;
+  if (value.startsWith("#") || value.startsWith("/")) return safeNavigableUrl(value);
+  return safeExternalHttpUrl(value);
 }
 
 export function getRequestConfirmationTargetHref({
@@ -222,6 +250,11 @@ export function buildIssueThreadInteractionSummary(
   }
 
   if (interaction.kind === "request_confirmation") {
+    if (interaction.payload.projectGitAuthorization) {
+      if (interaction.status === "accepted") return "Authorized project GitHub access";
+      if (interaction.status === "rejected") return "Declined project GitHub access";
+      if (interaction.status === "pending") return "Choose GitHub access";
+    }
     if (interaction.status === "accepted") return "Confirmed request";
     if (interaction.status === "rejected") {
       const rejectLabel = interaction.payload.rejectLabel?.trim();
@@ -261,6 +294,20 @@ export function buildIssueThreadInteractionSummary(
     return buildItemVerdictsSummary(interaction);
   }
 
+  if (interaction.kind === "request_decision_view") {
+    if (interaction.status === "answered") {
+      return interaction.result?.summary?.trim() || "Submitted interactive review";
+    }
+    if (interaction.status === "cancelled") return "Cancelled interactive review";
+    if (interaction.status === "expired") {
+      const outcome = interaction.result?.outcome;
+      if (outcome === "superseded_by_comment") return "Interactive review expired after comment";
+      if (outcome === "stale_target") return "Interactive review expired after target changed";
+      return "Interactive review expired";
+    }
+    return interaction.title?.trim() || "Interactive review requested";
+  }
+
   if (interaction.kind === "connection_intent") {
     if (interaction.status === "accepted") return `${interaction.payload.serviceName} connected`;
     if (interaction.status === "rejected") return `${interaction.payload.serviceName} declined`;
@@ -270,6 +317,37 @@ export function buildIssueThreadInteractionSummary(
         : `${interaction.payload.serviceName} request expired`;
     }
     return `Connect ${interaction.payload.serviceName}`;
+  }
+
+  if (interaction.kind === "suggest_routine") {
+    if (interaction.status === "accepted") return `Routine set up: ${interaction.payload.title}`;
+    if (interaction.status === "rejected") return "Routine offer declined";
+    if (interaction.status !== "pending") return "Routine offer closed";
+    return `Repeat ${interaction.payload.title}?`;
+  }
+
+  if (interaction.kind === "propose_responsibility_bar") {
+    if (interaction.status === "accepted") return `Bar set: ${interaction.payload.bar.standard}`;
+    if (interaction.status === "rejected") return "Proposed bar: not right";
+    if (interaction.result?.outcome === "replaced") return "Proposed bar replaced";
+    if (interaction.status !== "pending") return "Proposed bar closed";
+    return `Proposed bar: ${interaction.payload.bar.standard}`;
+  }
+
+  if (interaction.kind === "propose_automation") {
+    if (interaction.status === "accepted") return `Automation set up: ${interaction.payload.title}`;
+    if (interaction.status === "rejected") return "Proposed automation: not right";
+    if (interaction.result?.outcome === "replaced") return "Proposed automation replaced";
+    if (interaction.status !== "pending") return "Proposed automation closed";
+    return `Proposed automation: ${interaction.payload.title}`;
+  }
+
+  if (interaction.kind === "propose_dashboard_changes") {
+    if (interaction.status === "accepted") return `Dashboard changed${interaction.result?.summary ? `: ${interaction.result.summary}` : ""}`;
+    if (interaction.status === "rejected") return "Proposed dashboard changes: not right";
+    if (interaction.result?.outcome === "replaced") return "Proposed dashboard changes replaced";
+    if (interaction.status !== "pending") return "Proposed dashboard changes closed";
+    return "Proposed dashboard changes";
   }
 
   const count = interaction.payload.questions.length;

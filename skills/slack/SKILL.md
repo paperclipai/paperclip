@@ -41,6 +41,14 @@ history scan is not workspace-wide search and does not automatically inspect
 thread replies. Fetch further history/thread pages when needed. Report omitted
 history, rate limits, missing scopes and unavailable Slack features accurately.
 
+When a message forwards another Slack message, inspect its included forwarded
+text, source metadata, and attached files first. If you need surrounding context
+from the forwarded source channel or thread, try reading it with `slack_message`,
+`slack_thread`, or `slack_history` (and `slack_file` for linked files) when the
+bot and requester have access; if the source is inaccessible or crosses a
+private-channel boundary, respect the boundary and report what could not be
+accessed.
+
 For example, to search the assigned channel, call `slack_search` with
 `{"channels":["C012AB3CD"],"query":"launch decision","limit":10}`, substituting
 the supplied channel ID. `channels` is an array; `limit` is at most 20 matches,
@@ -80,3 +88,13 @@ On a Slack-linked task, human messages sent from Paperclip and your final respon
 are mirrored into its Slack thread. Do not manually send the same final response
 again. Ordinary tasks and routines have no automatic Slack destination: perform the
 requested Slack send explicitly and report whether delivery was confirmed.
+
+On a Slack-linked task, when results are ready, include the outcome and accessible
+deliverable links or supported attachments in your final response to the originating
+Slack conversation.
+Do not leave the result only on the Paperclip task. When the user must review a
+plan, approve an action, or review a result, save the artifact and create the
+required review interaction through the normal Paperclip workflow. Tell the user
+what needs review and what action to take in the same Slack conversation. A saved
+plan or an `in_review` status alone is not a review request. Keep approval gates
+in place and do not claim delivery without a successful receipt.

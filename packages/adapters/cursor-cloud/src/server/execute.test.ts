@@ -1,5 +1,10 @@
+import { generateKeyPairSync, sign, verify } from "node:crypto";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
+import { createPromptContextFixture } from "@paperclipai/adapter-utils/test-fixtures/prompt-context";
 import { execute } from "./execute.js";
 
 type MockRunOptions = {
@@ -163,10 +168,42 @@ describe("cursor_cloud execute", () => {
     expect(result.exitCode).toBe(0);
     const prompt = String(sdkAgent.send.mock.calls[0]?.[0]);
     expect(prompt).toContain(directive);
-    expect(prompt).toContain(custom ? "Do the work for" : "Continue your Paperclip conversation");
+    expect(prompt).toContain(custom ? "Do the work for" : "You are agent agent-1");
     expect(prompt).not.toContain("Execution contract:");
     expect(prompt).not.toContain("Create child issues");
   });
+
+  it("sends assignment context on an ordinary cloud task turn", async () => {
+    const sdkAgent = createMockSdkAgent();
+    createMock.mockResolvedValue(sdkAgent);
+    const ctx = createContext({ context: createPromptContextFixture() });
+    delete ctx.config.promptTemplate;
+    const result = await execute(ctx);
+    expect(result.exitCode).toBe(0);
+    const prompt = String(sdkAgent.send.mock.calls[0]?.[0]);
+    expect(prompt).toContain("## Owned assignment");
+    expect(prompt).toContain("You are agent agent-1 (Cursor Cloud Agent).");
+    expect(prompt).toContain("Connection tools:");
+    expect(prompt).not.toContain("Execution contract:");
+    expect(prompt.indexOf("Append the same ledger entry.")).toBeLessThan(prompt.indexOf("Change the final scope to the launch checklist."));
+    expect(prompt.split("Append the same ledger entry.")).toHaveLength(3);
+  });
+
+  it.each(["local", "LOCAL", "process", "", "machine", "../host"])(
+    "always drives the Cursor SDK through a cloud runtime even when a saved runtimeEnvType asks otherwise (%s)", async (runtimeEnvType) => {
+      const sdkAgent = createMockSdkAgent();
+      createMock.mockResolvedValue(sdkAgent);
+      const ctx = createContext();
+      ctx.config.runtimeEnvType = runtimeEnvType;
+      const result = await execute(ctx);
+      expect(result.exitCode, JSON.stringify(result)).toBe(0);
+      const options = createMock.mock.calls[0]?.[0];
+      expect(options?.cloud, JSON.stringify(options)).toBeDefined();
+      expect(["cloud", "pool", "machine"]).toContain(options?.cloud?.env?.type);
+      expect(options).not.toHaveProperty("cwd");
+      expect(options).not.toHaveProperty("command");
+      expect(options).not.toHaveProperty("local");
+    });
 
   it("delivers a large wake through the SDK prompt without a configured JSON env copy", async () => {
     const sdkAgent = createMockSdkAgent();
@@ -182,6 +219,26 @@ describe("cursor_cloud execute", () => {
     expect(result.exitCode).toBe(0);
     expect(createMock.mock.calls[0]?.[0]?.cloud?.envVars).not.toHaveProperty("PAPERCLIP_WAKE_PAYLOAD_JSON");
     expect(sdkAgent.send.mock.calls[0]?.[0]).toContain(description);
+  });
+
+  it.each([true, false])("uses an instructions file in the workspace only if it is really there (link to another folder: %s)", async (isOutside) => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "cursor-cloud-instructions-")));
+    try {
+      const workspace = path.join(root, "workspace");
+      await fs.mkdir(workspace);
+      const source = path.join(isOutside ? root : workspace, "source.md");
+      await fs.writeFile(source, "made-up instructions");
+      await fs.symlink(source, path.join(workspace, "instructions.md"));
+      const agent = createMockSdkAgent();
+      createMock.mockResolvedValue(agent);
+      const context = createContext();
+      await execute({ ...context, config: { ...context.config, instructionsFilePath: path.join(workspace, "instructions.md") },
+        context: { ...context.context, paperclipWorkspace: { cwd: workspace } } });
+      expect(agent.send).toHaveBeenCalledTimes(1);
+      expect(String(agent.send.mock.calls[0]![0]).includes("made-up instructions")).toBe(!isOutside);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 
   it("creates a fresh Cursor agent and injects Paperclip env without CURSOR_API_KEY", async () => {
@@ -247,6 +304,39 @@ describe("cursor_cloud execute", () => {
         expect.stringContaining('"type":"cursor_cloud.result"'),
       ]),
     );
+  });
+
+  it("delivers the assigned identity to the managed cloud environment without exposing it in prompts or metadata", async () => {
+    const keys = generateKeyPairSync("ed25519");
+    const identity = {
+      keyId: "sha256:assigned-identity",
+      publicKeyPem: keys.publicKey.export({ type: "spki", format: "pem" }).toString(),
+      privateKeyPem: keys.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+    };
+    const sdkAgent = createMockSdkAgent();
+    createMock.mockResolvedValue(sdkAgent);
+    const ctx = createContext({ agentIdentity: identity });
+    ctx.config.env = {
+      CURSOR_API_KEY: "cursor-secret",
+      PAPERCLIP_AGENT_KEY_ID: "configured-override",
+      PAPERCLIP_AGENT_PRIVATE_KEY: "configured-override",
+      paperclip_agent_private_key: "configured-override",
+    };
+
+    await execute(ctx);
+
+    const env = createMock.mock.calls[0]?.[0]?.cloud?.envVars;
+    expect(env).toMatchObject({
+      PAPERCLIP_AGENT_KEY_ID: identity.keyId,
+      PAPERCLIP_AGENT_PUBLIC_KEY: identity.publicKeyPem,
+      PAPERCLIP_AGENT_PRIVATE_KEY: identity.privateKeyPem,
+    });
+    expect(env).not.toHaveProperty("paperclip_agent_private_key");
+    const challenge = Buffer.from("managed cloud identity");
+    expect(verify(null, challenge, identity.publicKeyPem,
+      sign(null, challenge, env.PAPERCLIP_AGENT_PRIVATE_KEY))).toBe(true);
+    const privateBody = identity.privateKeyPem.split("\n")[1];
+    expect(JSON.stringify([ctx.meta, ctx.logs, sdkAgent.send.mock.calls])).not.toContain(privateBody);
   });
 
   it("omits empty environment values while preserving nonempty values exactly", async () => {

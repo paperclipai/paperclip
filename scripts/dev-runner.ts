@@ -8,8 +8,18 @@ import { stdin, stdout } from "node:process";
 import { createCapturedOutputBuffer, parseJsonResponseWithLimit } from "./dev-runner-output.ts";
 import {
   paperclipRunnerBinaryNeedsBuild,
+  resolveNativeRunnerDevBinary,
   resolveNativeRunnerRequirement,
 } from "./dev-runner-native-binary.mjs";
+import {
+  describeConfiguredDevMode,
+  formatIgnoredDeploymentEnvWarning,
+  ignoredDeploymentEnvKeys,
+  pickDeploymentEnv,
+  readConfiguredDevDeployment,
+  resolveDevRunnerConfigPath,
+  resolveServerCwdEnvPath,
+} from "./dev-runner-deployment.ts";
 import { applyDevRunnerOptions } from "./dev-runner-options.ts";
 import { applyRepoRootEnvFile } from "./dev-runner-env-file.mjs";
 import { collectWatchedSnapshot as collectDevServerWatchedSnapshot, diffSnapshots } from "./dev-runner-snapshot.mjs";
@@ -43,6 +53,7 @@ try {
   process.exit(1);
 }
 
+const shellDeploymentEnv = pickDeploymentEnv(process.env);
 const worktreeEnvBootstrap = bootstrapDevRunnerWorktreeEnv(repoRoot, process.env);
 if (worktreeEnvBootstrap.missingEnv) {
   console.error(
@@ -172,6 +183,7 @@ const env: NodeJS.ProcessEnv = {
   ...process.env,
   PAPERCLIP_UI_DEV_MIDDLEWARE: explicitUiDevMiddleware ?? (serveBuiltUiForManagedRuntime ? "false" : "true"),
 };
+const configuredRunnerBinary = env.PAPERCLIP_RUNNER_BINARY;
 
 // The server runs with cwd `server/`, so it never loads a repo-root `.env`.
 // Without this, secrets like BETTER_AUTH_SECRET set only there are silently
@@ -197,6 +209,12 @@ if (mode === "watch") {
   env.PAPERCLIP_MIGRATION_AUTO_APPLY ??= "true";
 }
 
+const devRunnerConfigPath = resolveDevRunnerConfigPath(env, repoRoot);
+const configuredDevDeployment = readConfiguredDevDeployment(
+  devRunnerConfigPath,
+  resolveServerCwdEnvPath(env, repoRoot),
+);
+
 if (tailscaleAuth || bindMode) {
   const effectiveBind = bindMode ?? "lan";
   if (tailscaleAuth) {
@@ -212,7 +230,9 @@ if (tailscaleAuth || bindMode) {
     delete env.PAPERCLIP_DEPLOYMENT_MODE;
     delete env.PAPERCLIP_DEPLOYMENT_EXPOSURE;
     delete env.PAPERCLIP_AUTH_BASE_URL_MODE;
-    console.log("[paperclip] dev mode: local_trusted (bind=loopback)");
+    console.log(
+      `[paperclip] dev mode: ${describeConfiguredDevMode(configuredDevDeployment, "local_trusted (bind=loopback)")}`,
+    );
   } else {
     env.PAPERCLIP_DEPLOYMENT_MODE = "authenticated";
     env.PAPERCLIP_DEPLOYMENT_EXPOSURE = "private";
@@ -227,8 +247,14 @@ if (tailscaleAuth || bindMode) {
   delete env.PAPERCLIP_DEPLOYMENT_MODE;
   delete env.PAPERCLIP_DEPLOYMENT_EXPOSURE;
   delete env.PAPERCLIP_AUTH_BASE_URL_MODE;
-  console.log("[paperclip] dev mode: local_trusted (default)");
+  console.log(`[paperclip] dev mode: ${describeConfiguredDevMode(configuredDevDeployment)}`);
 }
+
+const ignoredDeploymentEnvWarning = formatIgnoredDeploymentEnvWarning(
+  ignoredDeploymentEnvKeys(shellDeploymentEnv, env, configuredDevDeployment),
+  devRunnerConfigPath,
+);
+if (ignoredDeploymentEnvWarning) console.warn(ignoredDeploymentEnvWarning);
 
 const serverPort = Number.parseInt(env.PORT ?? process.env.PORT ?? "3100", 10) || 3100;
 const devService = createDevServiceIdentity({
@@ -588,28 +614,32 @@ async function buildPaperclipRunner() {
     process.exit(typescriptResult.code);
   }
 
+  const nativeRunnerRequired = await getNativeRunnerRequired();
   if (
-    !paperclipRunnerBinaryNeedsBuild({
+    paperclipRunnerBinaryNeedsBuild({
       repoRoot,
-      nativeRunnerRequired: await getNativeRunnerRequired(),
-      configuredBinary: env.PAPERCLIP_RUNNER_BINARY,
+      nativeRunnerRequired,
+      configuredBinary: configuredRunnerBinary,
     })
   ) {
-    return;
+    console.log("[paperclip] building paperclip runner native binary...");
+    const binaryResult = await runPnpm(
+      ["--filter", "@paperclipai/paperclip-runner", "build:binary"],
+      { stdio: "inherit" },
+    );
+    if (binaryResult.signal) {
+      exitForSignal(binaryResult.signal);
+      return;
+    }
+    if (binaryResult.code !== 0) {
+      console.error("[paperclip] paperclip runner native binary build failed");
+      process.exit(binaryResult.code);
+    }
   }
-
-  console.log("[paperclip] building paperclip runner native binary...");
-  const binaryResult = await runPnpm(
-    ["--filter", "@paperclipai/paperclip-runner", "build:binary"],
-    { stdio: "inherit" },
-  );
-  if (binaryResult.signal) {
-    exitForSignal(binaryResult.signal);
-    return;
-  }
-  if (binaryResult.code !== 0) {
-    console.error("[paperclip] paperclip runner native binary build failed");
-    process.exit(binaryResult.code);
+  if (!configuredRunnerBinary?.trim()) {
+    const selected = nativeRunnerRequired ? resolveNativeRunnerDevBinary({ repoRoot }) : null;
+    if (selected?.sourceBuild) env.PAPERCLIP_RUNNER_BINARY = selected.binary;
+    else delete env.PAPERCLIP_RUNNER_BINARY;
   }
 }
 

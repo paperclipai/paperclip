@@ -211,6 +211,17 @@ describe("isClaudeTransientUpstreamError", () => {
     );
   });
 
+  it("classifies the hyphenated 5-hour limit wording as provider quota and extracts the retry time", () => {
+    const now = new Date("2026-10-28T16:13:00.000Z");
+    const errorMessage = "You've hit your 5-hour limit · resets 5:30pm (Europe/Bratislava)";
+
+    expect(isClaudeProviderQuotaError({ errorMessage })).toBe(true);
+    expect(isClaudeTransientUpstreamError({ errorMessage })).toBe(false);
+    expect(extractClaudeRetryNotBefore({ errorMessage }, now)?.toISOString()).toBe(
+      "2026-10-28T16:30:00.000Z",
+    );
+  });
+
   it("classifies Anthropic API rate_limit_error and overloaded_error as transient", () => {
     expect(
       isClaudeTransientUpstreamError({
@@ -565,5 +576,19 @@ describe("parseClaudeStreamJson usage extraction", () => {
       cachedInputTokens: 20,
     });
     expect(parsed.usageBasis).toBe("per_run");
+  });
+});
+
+describe("interrupted Claude accounting", () => {
+  it("retains partial usage and replaces repeated message snapshots", () => {
+    const events = [
+      { type: "assistant", message: { id: "m1", usage: { input_tokens: 10, cache_creation_input_tokens: 20, cache_read_input_tokens: 40, output_tokens: 3 } } },
+      { type: "assistant", message: { id: "m1", usage: { input_tokens: 10, cache_creation_input_tokens: 20, cache_read_input_tokens: 40, output_tokens: 7 } } },
+      { type: "assistant", message: { id: "m2", usage: { input_tokens: 5, output_tokens: 2 } } },
+    ];
+    const parsed = parseClaudeStreamJson(events.map((event) => JSON.stringify(event)).join("\n"));
+    expect(parsed.usage).toEqual({ inputTokens: 35, cachedInputTokens: 40, outputTokens: 9 });
+    expect(parsed.usageBasis).toBe("per_run");
+    expect(parsed.costUsd).toBeNull();
   });
 });

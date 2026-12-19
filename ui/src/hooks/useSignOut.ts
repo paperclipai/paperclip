@@ -2,6 +2,11 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { authApi } from "@/api/auth";
 import { navigateTopLevel } from "@/lib/browserNavigation";
 import { queryKeys } from "@/lib/queryKeys";
+import { invalidateAccountScope } from "@/lib/account-scope";
+import { clearPersistedQueryCache } from "@/lib/persisted-query-cache";
+import { clearAgentSetupHandoffs } from "@/lib/agent-setup-handoff-storage";
+import { clearBrowserDataForSignOut } from "@/lib/account-browser-data";
+import { resetProductAnalyticsIdentity } from "@/lib/analytics/product-analytics";
 import { useCloudInstance } from "./useCloudInstance";
 
 const CLOUD_SIGN_OUT_PATH = "/cloud/logout";
@@ -46,7 +51,15 @@ export function useSignOut({ onSignedOut }: UseSignOutOptions = {}) {
 
   return useMutation({
     mutationFn: async () => {
+      // Before anything leaves the page: Cloud sign-out navigates away with the
+      // session query still populated, so the analytics identity must go now.
+      resetProductAnalyticsIdentity();
       if (cloud) {
+        clearPersistedQueryCache(queryClient);
+        clearAgentSetupHandoffs();
+        // Drafts and staged files go before the page leaves for the Cloud logout.
+        await clearBrowserDataForSignOut();
+        invalidateAccountScope(queryClient);
         onSignedOut?.();
         navigateTopLevel(CLOUD_SIGN_OUT_PATH);
         return "cloud" as const;
@@ -58,6 +71,12 @@ export function useSignOut({ onSignedOut }: UseSignOutOptions = {}) {
     onSuccess: async (target) => {
       if (target === "cloud") return;
 
+      clearPersistedQueryCache(queryClient);
+      // A stored agent setup token is a write credential for one checklist: never leave it for the next account.
+      clearAgentSetupHandoffs();
+      // Unsent drafts and staged task files belong to the account that signed out.
+      await clearBrowserDataForSignOut();
+      invalidateAccountScope(queryClient);
       onSignedOut?.();
 
       // Drop every account-scoped cache entry, rather than invalidating a

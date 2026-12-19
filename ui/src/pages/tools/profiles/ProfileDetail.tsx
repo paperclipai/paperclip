@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArchiveRestore, Copy, Pencil, PlugZap, ShieldCheck, Trash2, UserMinus } from "lucide-react";
@@ -14,6 +15,7 @@ import { useNavigate, useSearchParams } from "@/lib/router";
 import { toolsApi } from "@/api/tools";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn, formatShortDate } from "@/lib/utils";
+import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -28,10 +30,11 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useToast } from "@/context/ToastContext";
-import { ErrorState, LoadingState, RelativeTime, ToolsPageHeader } from "../shared";
+import { LoadingState, RelativeTime, ToolsPageHeader } from "../shared";
 import { ProfileActionDialog, type ProfileActionDialogKind } from "./ProfileActionDialog";
 import { allowsLabel, STATUS_LABEL } from "./profile-summary";
 import { useProfilesData } from "./useProfilesData";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 type DialogKind = "edit" | "duplicate" | "archive" | "delete" | "restore" | null;
 
@@ -62,6 +65,7 @@ export function ProfileDetail({
   const queryClient = useQueryClient();
   const { pushToast } = useToast();
   const data = useProfilesData(companyId);
+  const profilesView = useQueryView(data.profiles);
   const [dialog, setDialog] = useState<DialogKind>(null);
   const [assignmentToRemove, setAssignmentToRemove] = useState<ToolProfileBinding | null>(null);
   const [reviewOpen, setReviewOpen] = useState(Boolean(initialReviewOpen));
@@ -75,6 +79,8 @@ export function ProfileDetail({
     queryFn: () => toolsApi.getProfileNewTools(profileId),
     enabled: pendingNewTools > 0,
   });
+  const newToolsView = useQueryView(newTools);
+  const newToolsLoading = newTools.isLoading || newToolsView.kind === "reconnecting";
 
   const invalidate = () => {
     queryClient.invalidateQueries({ queryKey: queryKeys.tools.profiles(companyId) });
@@ -161,8 +167,18 @@ export function ProfileDetail({
     onError: (error: unknown) => pushToast({ title: "Could not submit review", body: errorBody(error), tone: "error" }),
   });
 
-  if (data.profiles.isLoading) return <LoadingState label="Loading profile..." />;
-  if (data.profiles.isError) return <ErrorState error={data.profiles.error} onRetry={() => data.profiles.refetch()} />;
+  if (data.profiles.isLoading || profilesView.kind === "reconnecting") return <LoadingState label="Loading profile..." />;
+  if (profilesView.kind === "error") {
+    return (
+      <QueryErrorState
+        size="page"
+        error={data.profiles.error}
+        action="load the profile"
+        onRetry={profilesView.retry}
+        retrying={profilesView.isFetching}
+      />
+    );
+  }
   if (!profile) {
     return (
       <div className="space-y-4">
@@ -232,7 +248,7 @@ export function ProfileDetail({
       ) : null}
 
       {archived ? (
-        <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+        <div className={uiStyle("rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950", "rounded-lg border border-warning/30 bg-warning-surface px-4 py-3 text-sm text-warning")}>
           This profile is archived. It does not apply to agents until it is restored.
         </div>
       ) : null}
@@ -241,7 +257,7 @@ export function ProfileDetail({
         <NewToolsReviewBanner
           count={pendingNewTools}
           tools={reviewItems}
-          loading={newTools.isLoading}
+          loading={newToolsLoading}
           onReview={() => setReviewOpen(true)}
         />
       ) : null}
@@ -310,12 +326,13 @@ export function ProfileDetail({
       <NewToolsReviewDialog
         open={reviewOpen}
         tools={reviewItems}
-        loading={newTools.isLoading}
-        error={newTools.error}
+        loading={newToolsLoading}
+        error={newToolsView.kind === "error" ? newTools.error : null}
         decisions={reviewDecisions}
         pending={reviewNewTools.isPending}
         onClose={() => setReviewOpen(false)}
-        onRetry={() => newTools.refetch()}
+        onRetry={newToolsView.retry}
+        retrying={newToolsView.isFetching}
         onDecision={(catalogEntryId, decision) =>
           setReviewDecisions((current) => ({ ...current, [catalogEntryId]: decision }))
         }
@@ -338,12 +355,12 @@ function NewToolsReviewBanner({
 }) {
   const appLabel = newToolsAppLabel(tools);
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+    <div className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border ${uiStyle("border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950", "border-warning/30 bg-warning-surface px-4 py-3 text-sm text-warning")}`}>
       <div>
         <p className="font-medium">
           {loading ? "New tools need review" : `${appLabel} added ${count} new ${count === 1 ? "tool" : "tools"} since your last review`}
         </p>
-        <p className="text-amber-900/80">Choose which ones this profile should allow.</p>
+        <p className={uiStyle("text-amber-900/80", "text-warning")}>Choose which ones this profile should allow.</p>
       </div>
       <Button size="sm" onClick={onReview}>Review</Button>
     </div>
@@ -359,17 +376,20 @@ function NewToolsReviewDialog({
   pending,
   onClose,
   onRetry,
+  retrying,
   onDecision,
   onSubmit,
 }: {
   open: boolean;
   tools: ToolProfileNewToolReviewItem[];
   loading: boolean;
+  /** Set only for a real (non-transient) failure with nothing to show. */
   error: unknown;
   decisions: Record<string, ToolProfileNewToolReviewDecision>;
   pending: boolean;
   onClose: () => void;
   onRetry: () => void;
+  retrying: boolean;
   onDecision: (catalogEntryId: string, decision: ToolProfileNewToolReviewDecision) => void;
   onSubmit: () => void;
 }) {
@@ -385,7 +405,7 @@ function NewToolsReviewDialog({
         {loading ? (
           <LoadingState label="Loading new tools..." />
         ) : error ? (
-          <ErrorState error={error} onRetry={onRetry} />
+          <QueryErrorState error={error} action="load new tools" onRetry={onRetry} retrying={retrying} />
         ) : tools.length === 0 ? (
           <div className="rounded-lg border border-dashed border-border px-4 py-6 text-sm text-muted-foreground">
             There are no new tools waiting for review.
@@ -404,7 +424,7 @@ function NewToolsReviewDialog({
                   {tool.description ? (
                     <p className="mt-1 text-sm text-muted-foreground">{tool.description}</p>
                   ) : null}
-                  <p className="mt-1 text-xs text-muted-foreground">
+                  <p className={cn("mt-1 text-xs text-muted-foreground", ANALYTICS_MASK_CLASS)}>
                     {tool.applicationName ?? tool.connectionName ?? "App tool"} · added {formatShortDate(tool.addedAt)}
                   </p>
                 </div>
@@ -446,14 +466,15 @@ function NewToolsReviewDialog({
 function AllowList({ rows, total }: { rows: AllowRow[]; total: number }) {
   if (rows.length === 0) {
     return (
-      <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+      <div className={uiStyle("rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950", "rounded-lg border border-warning/30 bg-warning-surface px-4 py-3 text-sm text-warning")}>
         This profile allows 0 tools. Agents with only this profile will not be able to use app tools.
       </div>
     );
   }
   return (
     <div className="overflow-hidden rounded-lg border border-border">
-      <table className="w-full text-sm">
+      <div className="max-w-full overflow-x-auto">
+        <table className="w-full text-sm">
         <thead>
           <tr className="border-b border-border bg-muted/40 text-left text-xs font-medium text-muted-foreground">
             <th className="px-3 py-2 font-medium">Tool</th>
@@ -483,7 +504,7 @@ function AllowList({ rows, total }: { rows: AllowRow[]; total: number }) {
               <td className="px-3 py-2 text-muted-foreground">{row.capabilities}</td>
               <td className="px-3 py-2">
                 {row.source.startsWith("added by rule") ? (
-                  <span className="rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-950">{row.source}</span>
+                  <span className={uiStyle("rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-950", "rounded bg-warning-surface px-1.5 py-0.5 text-xs text-warning")}>{row.source}</span>
                 ) : (
                   <span className="text-muted-foreground">{row.source}</span>
                 )}
@@ -497,6 +518,7 @@ function AllowList({ rows, total }: { rows: AllowRow[]; total: number }) {
           ))}
         </tbody>
       </table>
+      </div>
       {rows.length > 80 ? (
         <p className="border-t border-border px-3 py-2 text-xs text-muted-foreground">
           Showing 80 of {rows.length} allowed tools.

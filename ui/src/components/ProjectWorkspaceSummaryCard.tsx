@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { Link } from "@/lib/router";
 import type { ExecutionWorkspace } from "@paperclipai/shared";
 import { Button } from "@/components/ui/button";
@@ -21,7 +22,7 @@ function truncatePath(path: string) {
 }
 
 interface ProjectWorkspaceSummaryCardProps {
-  projectRef: string;
+  projectRef: string | null;
   summary: ProjectWorkspaceSummary;
   runtimeActionKey: string | null;
   runtimeActionPending: boolean;
@@ -50,7 +51,7 @@ export function ProjectWorkspaceSummaryCard({
   const visibleIssues = summary.issues.slice(0, 4);
   const hiddenIssueCount = Math.max(summary.linkedIssueCount - visibleIssues.length, 0);
   const workspaceHref =
-    summary.kind === "project_workspace"
+    summary.kind === "project_workspace" && projectRef
       ? projectWorkspaceUrl({ id: projectRef, urlKey: projectRef }, summary.workspaceId)
       : `/execution-workspaces/${summary.workspaceId}`;
   const hasRunningServices = summary.runningServiceCount > 0;
@@ -73,14 +74,14 @@ export function ProjectWorkspaceSummaryCard({
                   className={cn(
                     "gap-1.5 px-2.5 py-1",
                     hasRunningServices
-                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                      ? uiStyle("border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300", "border-success/30 bg-success-surface text-success")
                       : "border-border/70 bg-background text-muted-foreground",
                   )}
                 >
                   <span
                     className={cn(
                       "h-1.5 w-1.5 rounded-full",
-                      hasRunningServices ? "bg-emerald-500" : "bg-muted-foreground/40",
+                      hasRunningServices ? uiStyle("bg-emerald-500", "bg-success") : "bg-muted-foreground/40",
                     )}
                   />
                   {summary.runningServiceCount}/{summary.serviceCount} services
@@ -220,7 +221,7 @@ export function ProjectWorkspaceSummaryCard({
                     className={cn(
                       "break-all font-mono text-xs hover:underline",
                       summary.primaryServiceUrlRunning
-                        ? "text-emerald-700 hover:text-emerald-800 dark:text-emerald-300 dark:hover:text-emerald-200"
+                        ? uiStyle("text-emerald-700 hover:text-emerald-800 dark:text-emerald-300 dark:hover:text-emerald-200", "text-success hover:text-foreground")
                         : "text-foreground",
                     )}
                   >

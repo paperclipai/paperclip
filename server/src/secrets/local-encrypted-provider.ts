@@ -1,5 +1,5 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { resolveDefaultSecretsKeyFilePath } from "../home-paths.js";
 import type {
@@ -10,6 +10,7 @@ import type {
   StoredSecretVersionMaterial,
 } from "./types.js";
 import { badRequest } from "../errors.js";
+import { SecretProviderClientError } from "./types.js";
 
 interface LocalEncryptedMaterial extends StoredSecretVersionMaterial {
   scheme: "local_encrypted_v1";
@@ -18,8 +19,12 @@ interface LocalEncryptedMaterial extends StoredSecretVersionMaterial {
   ciphertext: string;
 }
 
-function resolveMasterKeyFilePath() {
-  const fromEnv = process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
+export type LocalEncryptedKeyEnv = Partial<Record<
+  "PAPERCLIP_SECRETS_MASTER_KEY" | "PAPERCLIP_SECRETS_MASTER_KEY_FILE", string | undefined
+>>;
+
+function resolveMasterKeyFilePath(env: LocalEncryptedKeyEnv = process.env) {
+  const fromEnv = env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
   if (fromEnv && fromEnv.trim().length > 0) return path.resolve(fromEnv.trim());
   return resolveDefaultSecretsKeyFilePath();
 }
@@ -45,8 +50,13 @@ function decodeMasterKey(raw: string): Buffer | null {
   return null;
 }
 
-function loadOrCreateMasterKey(): Buffer {
-  const envKeyRaw = process.env.PAPERCLIP_SECRETS_MASTER_KEY;
+/** Check the configured key without reading, creating, or changing key files. */
+export function isValidLocalEncryptedMasterKey(raw: string): boolean {
+  return decodeMasterKey(raw) !== null;
+}
+
+function loadOrCreateMasterKey(allowCreate = true, env: LocalEncryptedKeyEnv = process.env, options:{readOnly?:boolean}={}): Buffer {
+  const envKeyRaw = env.PAPERCLIP_SECRETS_MASTER_KEY;
   if (envKeyRaw && envKeyRaw.trim().length > 0) {
     const fromEnv = decodeMasterKey(envKeyRaw);
     if (!fromEnv) {
@@ -57,9 +67,11 @@ function loadOrCreateMasterKey(): Buffer {
     return fromEnv;
   }
 
-  const keyPath = resolveMasterKeyFilePath();
+  const keyPath = resolveMasterKeyFilePath(env);
   if (existsSync(keyPath)) {
-    enforceKeyFilePermissionsBestEffort(keyPath);
+    if(options.readOnly){
+      if((statSync(keyPath).mode&0o077)!==0)throw new Error("Secrets master key permissions are unsafe for inspection");
+    }else enforceKeyFilePermissionsBestEffort(keyPath);
     const raw = readFileSync(keyPath, "utf8");
     const decoded = decodeMasterKey(raw);
     if (!decoded) {
@@ -68,16 +80,30 @@ function loadOrCreateMasterKey(): Buffer {
     return decoded;
   }
 
+  if (!allowCreate||options.readOnly) throw new Error(`Secrets master key file is missing: ${keyPath}`);
   const dir = path.dirname(keyPath);
   mkdirSync(dir, { recursive: true });
   const generated = randomBytes(32);
-  writeFileSync(keyPath, generated.toString("base64"), { encoding: "utf8", mode: 0o600 });
+  const temporaryPath = `${keyPath}.${process.pid}.${randomBytes(12).toString("hex")}.tmp`;
+  writeFileSync(temporaryPath, generated.toString("base64"), { encoding: "utf8", mode: 0o600, flag: "wx" });
   try {
-    chmodSync(keyPath, 0o600);
-  } catch {
-    // best effort
+    // A hard link publishes a complete file without overwriting a competitor's
+    // key. Opening the destination with wx would expose an empty/partial file.
+    try {
+      linkSync(temporaryPath, keyPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
+  } finally {
+    unlinkSync(temporaryPath);
   }
-  return generated;
+  return loadOrCreateMasterKey(false, env);
+}
+
+/** Derive a purpose-specific instance secret without exposing or reusing the vault key. */
+export function deriveLocalEncryptedInstanceSecret(purpose: string, env: LocalEncryptedKeyEnv = process.env, options: { allowCreate?: boolean;readOnly?:boolean } = {}): string {
+  return Buffer.from(hkdfSync("sha256", loadOrCreateMasterKey(options.readOnly?false:options.allowCreate ?? true, env,{readOnly:options.readOnly}), Buffer.alloc(0),
+    `paperclip:instance-secret:v1\0${purpose}`, 32)).toString("base64url");
 }
 
 function enforceKeyFilePermissionsBestEffort(keyPath: string) {
@@ -175,8 +201,10 @@ async function inspectLocalEncryptedHealth(): Promise<SecretProviderHealthCheck>
     };
   }
 
+  // Windows has no POSIX permission bits: stat() reports 0o666 for any writable
+  // file and chmod cannot restrict it, so this check would always warn there.
   const warnings =
-    mode !== null && (mode & 0o077) !== 0
+    process.platform !== "win32" && mode !== null && (mode & 0o077) !== 0
       ? [`Secrets key file permissions are ${mode.toString(8)}; run chmod 600 ${keyPath}`]
       : [];
   return {
@@ -192,10 +220,10 @@ async function inspectLocalEncryptedHealth(): Promise<SecretProviderHealthCheck>
   };
 }
 
-function encryptValue(masterKey: Buffer, value: string): LocalEncryptedMaterial {
+function encryptBytesValue(masterKey: Buffer, plain: Buffer): LocalEncryptedMaterial {
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", masterKey, iv);
-  const ciphertext = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
+  const ciphertext = Buffer.concat([cipher.update(plain), cipher.final()]);
   const tag = cipher.getAuthTag();
   return {
     scheme: "local_encrypted_v1",
@@ -205,15 +233,18 @@ function encryptValue(masterKey: Buffer, value: string): LocalEncryptedMaterial 
   };
 }
 
-function decryptValue(masterKey: Buffer, material: LocalEncryptedMaterial): string {
+function encryptValue(masterKey: Buffer, value: string): LocalEncryptedMaterial {
+  return encryptBytesValue(masterKey, Buffer.from(value, "utf8"));
+}
+
+function decryptBytesValue(masterKey: Buffer, material: LocalEncryptedMaterial): Buffer {
   const iv = Buffer.from(material.iv, "base64");
   const tag = Buffer.from(material.tag, "base64");
   const ciphertext = Buffer.from(material.ciphertext, "base64");
   const decipher = createDecipheriv("aes-256-gcm", masterKey, iv);
   decipher.setAuthTag(tag);
   try {
-    const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-    return plain.toString("utf8");
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
   } catch (err) {
     const keyFingerprint = createHash("sha256").update(masterKey).digest("hex").slice(0, 12);
     throw new Error(
@@ -222,6 +253,10 @@ function decryptValue(masterKey: Buffer, material: LocalEncryptedMaterial): stri
         `Original error: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+}
+
+function decryptValue(masterKey: Buffer, material: LocalEncryptedMaterial): string {
+  return decryptBytesValue(masterKey, material).toString("utf8");
 }
 
 function asLocalEncryptedMaterial(value: StoredSecretVersionMaterial): LocalEncryptedMaterial {
@@ -236,6 +271,41 @@ function asLocalEncryptedMaterial(value: StoredSecretVersionMaterial): LocalEncr
     return value as LocalEncryptedMaterial;
   }
   throw badRequest("Invalid local_encrypted secret material");
+}
+
+function resolveLocalEncryptedValue<T>(operation: () => T): T {
+  try {
+    return operation();
+  } catch (cause) {
+    // This boundary contains only local key I/O and decryption, never database work.
+    throw new SecretProviderClientError({
+      code: "provider_unavailable", provider: "local_encrypted", operation: "resolveVersion",
+      message: cause instanceof Error ? cause.message : "Local encrypted secret could not be resolved",
+      cause,
+    });
+  }
+}
+
+/** Reuse one resolved key within a single batch; reload it for the next operation. */
+export function createLocalEncryptedCipher(mode: "read" | "write",options:{readOnly?:boolean}={}) {
+  if(mode==="write"&&options.readOnly)throw badRequest("Read-only inspection cannot create an encryption writer");
+  const masterKey = mode === "write"
+    ? loadOrCreateMasterKey()
+    : resolveLocalEncryptedValue(() => loadOrCreateMasterKey(false,process.env,options));
+  return {
+    encrypt(value: string): StoredSecretVersionMaterial {
+      return encryptValue(masterKey, value);
+    },
+    encryptBytes(plain: Buffer): StoredSecretVersionMaterial {
+      return encryptBytesValue(masterKey, plain);
+    },
+    decrypt(material: StoredSecretVersionMaterial): string {
+      return resolveLocalEncryptedValue(() => decryptValue(masterKey, asLocalEncryptedMaterial(material)));
+    },
+    decryptBytes(material: StoredSecretVersionMaterial): Buffer {
+      return resolveLocalEncryptedValue(() => decryptBytesValue(masterKey, asLocalEncryptedMaterial(material)));
+    },
+  };
 }
 
 export const localEncryptedProvider: SecretProviderModule = {
@@ -272,8 +342,7 @@ export const localEncryptedProvider: SecretProviderModule = {
     throw badRequest("local_encrypted does not support external reference secrets");
   },
   async resolveVersion(input) {
-    const masterKey = loadOrCreateMasterKey();
-    return decryptValue(masterKey, asLocalEncryptedMaterial(input.material));
+    return createLocalEncryptedCipher("read").decrypt(input.material);
   },
   async deleteOrArchive() {
     // Secret metadata deletion is handled in Paperclip DB; the local key is shared and must remain.

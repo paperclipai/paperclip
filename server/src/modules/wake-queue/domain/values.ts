@@ -13,6 +13,7 @@ export function parseObject(value: unknown): Record<string, unknown> {
     : {};
 }
 
+export const QUEUED_MESSAGE_DISCARD_REASON = "Queued message discarded before dispatch";
 export const WORKSPACE_VALIDATION_FAILURE_CODE = "workspace_validation_failed";
 export const CONFIGURATION_INCOMPLETE_FAILURE_CODE = "configuration_incomplete";
 export const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON = "execution_review_participant_recovery";
@@ -22,5 +23,6 @@ export function isWorkspaceValidationFailedRun(run: { errorCode: string | null }
 }
 
 export function isConfigurationIncompleteFailedRun(run: { errorCode: string | null }): boolean {
-  return run.errorCode === CONFIGURATION_INCOMPLETE_FAILURE_CODE || run.errorCode === "model_not_found";
+  return run.errorCode === CONFIGURATION_INCOMPLETE_FAILURE_CODE || run.errorCode === "model_not_found" ||
+    run.errorCode === "native_provider_model_rejected" || run.errorCode === "claude_cli_version_incompatible";
 }

@@ -1,11 +1,19 @@
+import { registerActiveRunSilenceWork } from "./adapters/deadline-work.js";
 import type { Db } from "@paperclipai/db";
-import { createPostgresWatchdogAdapter } from "./adapters/postgres.js";
+import {
+  createPostgresWatchdogAdapter,
+  parsePreloadedRunOutputSilenceState,
+  singlePassRunOutputSilenceSql,
+} from "./adapters/postgres.js";
 import { createProcessAdapter } from "./adapters/process.js";
 import {
   createBuildRunOutputSilence,
+  createBuildRunOutputSilences,
   createFoldSourceResolvedRun,
   createRecordWatchdogDecision,
   createScanSilentActiveRuns,
+  type BuildRunOutputSilencesOptions,
+  type PreloadedRunOutputSilenceState,
 } from "./application/use-cases.js";
 
 export type ActiveRunWatchdogConfig = {
@@ -24,21 +32,29 @@ export function createActiveRunWatchdog(db: Db, config: ActiveRunWatchdogConfig)
   const processController = createProcessAdapter();
 
   const foldSourceResolvedRun = createFoldSourceResolvedRun({
+    reader: postgresAdapter,
     writer: postgresAdapter,
     processController,
   });
 
+  const scanSilentActiveRuns = createScanSilentActiveRuns({ reader: postgresAdapter, foldSourceResolvedRun,
+    suspicionThresholdMs: config.suspicionThresholdMs });
+
   return {
+    registerSilenceWork: (coordinator: Parameters<typeof registerActiveRunSilenceWork>[1], canRun: () => boolean,
+      scan = scanSilentActiveRuns, enabled = async () => true) => registerActiveRunSilenceWork(db, coordinator, { reader: postgresAdapter,
+        scan, enabled, suspicionThresholdMs: config.suspicionThresholdMs }, canRun),
     buildRunOutputSilence: createBuildRunOutputSilence({
       reader: postgresAdapter,
       suspicionThresholdMs: config.suspicionThresholdMs,
       criticalThresholdMs: config.criticalThresholdMs,
     }),
-    scanSilentActiveRuns: createScanSilentActiveRuns({
+    buildRunOutputSilences: createBuildRunOutputSilences({
       reader: postgresAdapter,
-      foldSourceResolvedRun,
       suspicionThresholdMs: config.suspicionThresholdMs,
+      criticalThresholdMs: config.criticalThresholdMs,
     }),
+    scanSilentActiveRuns,
     recordWatchdogDecision: createRecordWatchdogDecision({
       reader: postgresAdapter,
       writer: postgresAdapter,
@@ -56,3 +72,9 @@ export type {
   WatchdogDecisionRecord,
 } from "./application/types.js";
 export { WatchdogDecisionApplicationError } from "./application/types.js";
+export {
+  parsePreloadedRunOutputSilenceState,
+  singlePassRunOutputSilenceSql,
+  type BuildRunOutputSilencesOptions,
+  type PreloadedRunOutputSilenceState,
+};

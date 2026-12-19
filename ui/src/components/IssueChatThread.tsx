@@ -1,6 +1,21 @@
+import { uiStyle } from "@/lib/ui-refresh";
+import { createUuid } from "@/lib/uuid";
+import { ANALYTICS_MASK_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
+import { useCurrentAccountGuard } from "../hooks/useAccountBoundMutation";
+import { resolveIssueChatHumanAuthor } from "@/lib/issue-chat-human-author";
+import { useCurrentWorkspaceRetry, useWorkspaceBaseRefRecovery, useWorkspaceRetry } from "./WorkspaceBaseRefRecovery";
+import { WorkspaceBaseRefRecoveryNotice } from "./WorkspaceBaseRefRecoveryNotice";
 import { DispositionRecoveryNotice, useDispositionRecoverySnapshot } from "./DispositionRecoveryNotice";
 import { AgentAvatar } from "@/components/AgentAvatar";
+import { TaskChatRunnerTurn } from "./task-chat/TaskChatRunnerTurn";
+import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
+import type { ComposerRunSettings } from "./task-chat/composer-run-settings";
+import { ComposerRunSettingsPicker } from "./task-chat/ComposerRunSettingsPicker";
+import { ComposerStopButton } from "./task-chat/ComposerStopButton";
+import { ComposerAddMenu, ComposerModeChip } from "./task-chat/ComposerAddMenu";
 import { TaskChatPausedTakeover, type TaskComposerPause } from "./task-chat/TaskChatPausedTakeover";
+import { IssueAssigneePausedNotice } from "./IssueAssigneePausedNotice";
+export { IssueAssigneePausedNotice };
 import { useEmailComment } from "./EmailMessageCard";
 import { AssistantRuntimeProvider } from "@assistant-ui/react";
 import type {
@@ -39,6 +54,7 @@ import type {
   IssueAttachment,
   IssueDocumentSummary,
   IssueBlockerAttention,
+  IssueBlockerStalledWakeContext,
   IssueRecoveryAction,
   IssueQueuedCommentQueue,
   IssueRelationIssueSummary,
@@ -46,6 +62,7 @@ import type {
   SuccessfulRunHandoffState,
   IssueWorkMode,
   IssueWorkProduct,
+  IssueAssigneeAdapterOverrides,
 } from "@paperclipai/shared";
 import type { ActiveRunForIssue, LiveRunForIssue } from "../api/heartbeats";
 import { findUIAdapter } from "../adapters/registry";
@@ -59,17 +76,28 @@ import { useOptionalToastActions } from "../context/ToastContext";
 import { copyTextToClipboard } from "../lib/clipboard";
 import {
   loadDraft,
+  loadDraftIfAvailable,
+  loadDraftRecoveryKey,
+  preserveDraftInTab,
   saveDraft,
   clearDraft,
   loadDraftAttachments,
   saveDraftAttachments,
   loadDraftSubmission,
+  replayableRequest,
   saveDraftSubmission,
   clearDraftSubmission,
   settleDraftSubmission,
   type ComposerDraftSubmission,
+  type ComposerSendRequest,
 } from "../lib/composer-draft";
 import { CommentSubmissionUnknownError } from "../lib/comment-submit-result";
+import { classifySendFailure, type SendOutcome } from "../lib/pending-send";
+import { useAutoResend } from "../hooks/useDurableSubmit";
+import { useDraftOwner } from "../hooks/useDraftOwner";
+import { useRequestOwnerBinding } from "../hooks/useRequestOwnerBinding";
+import { PendingSendNotice } from "./PendingSendNotice";
+import { describeError } from "../api/errors";
 import {
   buildIssueChatMessages,
   formatDurationWords,
@@ -87,6 +115,7 @@ import type {
   IssueThreadInteraction,
   RequestCheckboxConfirmationInteraction,
   RequestConfirmationInteraction,
+  RequestDecisionViewInteraction,
   RequestItemVerdictsInteraction,
   RequestItemVerdictValue,
   SuggestTasksInteraction,
@@ -206,13 +235,12 @@ import {
 } from "../lib/transcriptPresentation";
 import { buildAgentMentionHref } from "@paperclipai/shared";
 import { useComposerStop } from "@/hooks/useComposerStop";
-import { cn, formatDateTime, formatShortDate } from "../lib/utils";
+import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
+import { agentUrl, cn, formatDateTime, formatShortDate } from "../lib/utils";
 import { liveBlueBadge } from "../lib/status-colors";
 import {
   nextWorkMode,
-  titleForPendingWorkMode,
   workModeMetaFor,
-  workModeMetaList,
 } from "../lib/work-mode-meta";
 import {
   Tooltip,
@@ -226,6 +254,7 @@ import {
 } from "@/components/ui/popover";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  RotateCw,
   AlertTriangle,
   ArrowRight,
   Brain,
@@ -246,6 +275,7 @@ import {
   X,
 } from "lucide-react";
 import { IssueBlockedNotice } from "./IssueBlockedNotice";
+import { StalledDependencyNotice } from "./StalledDependencyNotice";
 import { IssueAssignedBacklogNotice } from "./IssueAssignedBacklogNotice";
 import {
   IssueRecoveryActionCard,
@@ -254,7 +284,15 @@ import {
 } from "./IssueRecoveryActionCard";
 import { SourceTrustBadge } from "./SourceTrustBadge";
 import { CommentAttributionChip } from "./CommentAttributionChip";
+import {
+  ActorProfileIdentity,
+  CommentKvLabelsBar,
+  resolveActorProfileAttribution,
+} from "./CommentStructuredMeta";
+import { StandaloneSchemaBlockList } from "./SchemaBlockCard";
+import type { SchemaBlock } from "@paperclipai/shared";
 import { resolveCommentAttribution } from "../lib/comment-attribution";
+import { safeExternalHttpUrl } from "../lib/safe-url";
 
 interface IssueChatMessageContext {
   feedbackDataSharingPreference: FeedbackDataSharingPreference;
@@ -273,7 +311,7 @@ interface IssueChatMessageContext {
   stoppingRunLabel?: string;
   stopRunVariant?: "stop" | "pause";
   runFinalizationActions?: readonly IssueChatRunFinalizationAction[];
-  onInterruptQueued?: (runId: string | null) => Promise<void>;
+  onInterruptQueued?: (runId: string | null) => Promise<IssueQueuedCommentQueue | void>;
   onCancelQueued?: (commentId: string) => void;
   onDeleteComment?: (commentId: string) => Promise<void> | void;
   onImageClick?: (src: string) => void;
@@ -298,7 +336,7 @@ interface IssueChatMessageContext {
     answers: AskUserQuestionsAnswer[],
   ) => Promise<void> | void;
   onCancelInteraction?: (
-    interaction: AskUserQuestionsInteraction,
+    interaction: AskUserQuestionsInteraction | RequestDecisionViewInteraction,
   ) => Promise<void> | void;
   /** New task-view composer takeover action. The classic thread does not render it. */
   onSkipInteraction?: (
@@ -312,6 +350,10 @@ interface IssueChatMessageContext {
       reason?: string;
     }[],
   ) => Promise<void> | void;
+  onSubmitInteractionDecision?: (
+    interaction: RequestDecisionViewInteraction,
+    decision: { value: unknown; summary: string },
+  ) => Promise<void> | void;
   onUploadImage?: (file: File) => Promise<string>;
   issueStatus?: string;
   /**
@@ -321,8 +363,6 @@ interface IssueChatMessageContext {
   issueAssigneeAgentId?: string | null;
   successfulRunHandoff?: SuccessfulRunHandoffState | null;
   externalReferences?: MarkdownExternalReferenceMap;
-  /** Linkify `PAP-C7` case chips in comment bodies (experimental Cases flag). */
-  linkCaseReferences?: boolean;
 }
 
 const IssueChatCtx = createContext<IssueChatMessageContext>({
@@ -505,7 +545,6 @@ export interface IssueChatComposerHandle {
 interface IssueChatComposerProps {
   onSend: IssueChatThreadProps["onAdd"];
   confirmedSubmissionIds: ReadonlySet<string>;
-  onReviewConversation?: () => Promise<void>;
   onStop?: () => Promise<void>;
   stopPending?: boolean;
   stopScope?: "leaf" | "subtree";
@@ -515,6 +554,8 @@ interface IssueChatComposerProps {
   enableReassign?: boolean;
   reassignOptions?: InlineEntityOption[];
   currentAssigneeValue?: string;
+  companyId?: string | null;
+  assigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;
   suggestedAssigneeValue?: string;
   mentions?: MentionOption[];
   agentMap?: Map<string, Agent>;
@@ -531,8 +572,16 @@ interface IssueChatComposerProps {
 }
 
 interface IssueChatThreadProps {
+  executionBlocked?: boolean;
+  interruption?: import("@paperclipai/shared").TaskInterruptionPresentation | null;
+  retryPreparing?: boolean;
+  /** Browser sessions are placed chronologically by the default task thread. */
+  browsers?: import("@paperclipai/shared").TaskBrowser[];
+  onOpenBrowser?: (browserId: string) => void;
+  hasOlderComments?: boolean;
   comments: IssueChatComment[];
   interactions?: IssueThreadInteraction[];
+  onboardingWelcomeAnimation?: import("@/lib/onboarding-chat").WelcomeAnimation;
   /** App-authoritative resources interleaved by the default task thread. */
   documents?: IssueDocumentSummary[];
   workProducts?: IssueWorkProduct[];
@@ -556,6 +605,8 @@ interface IssueChatThreadProps {
   /** Company-wide set of issue ids with a live (queued/running) run. */
   liveIssueIds?: ReadonlySet<string>;
   blockerAttention?: IssueBlockerAttention | null;
+  /** Children and blockers stalled on the board (`stalledDependencies` on the issue). */
+  stalledDependencies?: IssueBlockerStalledWakeContext[];
   successfulRunHandoff?: SuccessfulRunHandoffState | null;
   scheduledRetry?: IssueScheduledRetry | null;
   recoveryAction?: IssueRecoveryAction | null;
@@ -606,8 +657,9 @@ interface IssueChatThreadProps {
     reassignment?: CommentReassignment,
     attachmentIds?: string[],
     clientRequestId?: string,
+    runSettings?: ComposerRunSettings,
+    nativeCommand?: "swarm",
   ) => Promise<void>;
-  onReviewConversation?: () => Promise<void>;
   onCancelRun?: () => Promise<void>;
   stopPending?: boolean;
   stopScope?: "leaf" | "subtree";
@@ -622,6 +674,7 @@ interface IssueChatThreadProps {
   enableReassign?: boolean;
   reassignOptions?: InlineEntityOption[];
   currentAssigneeValue?: string;
+  assigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;
   suggestedAssigneeValue?: string;
   mentions?: MentionOption[];
   composerPause?: TaskComposerPause | null;
@@ -652,7 +705,7 @@ interface IssueChatThreadProps {
   transcriptsByRunId?: ReadonlyMap<string, readonly IssueChatTranscriptEntry[]>;
   hasOutputForRun?: (runId: string) => boolean;
   includeSucceededRunsWithoutOutput?: boolean;
-  onInterruptQueued?: (runId: string | null) => Promise<void>;
+  onInterruptQueued?: (runId: string | null) => Promise<IssueQueuedCommentQueue | void>;
   onCancelQueued?: (commentId: string) => void;
   /** Authoritative PRP queue. The classic thread intentionally ignores it. */
   queuedCommentQueue?: IssueQueuedCommentQueue | null;
@@ -666,6 +719,8 @@ interface IssueChatThreadProps {
     revision: string,
   ) => Promise<void>;
   onSteerQueuedComment?: (commentId: string, revision: string) => Promise<void>;
+  /** Delay before an eligible queued message is steered automatically; null keeps every message queued. */
+  queuedMessageAutoSteerDelayMs?: number | null;
   onDiscardQueuedComment?: (
     commentId: string,
     revision: string,
@@ -695,7 +750,7 @@ interface IssueChatThreadProps {
     answers: AskUserQuestionsAnswer[],
   ) => Promise<void> | void;
   onCancelInteraction?: (
-    interaction: AskUserQuestionsInteraction,
+    interaction: AskUserQuestionsInteraction | RequestDecisionViewInteraction,
   ) => Promise<void> | void;
   /** New task-view composer takeover action. The classic thread does not render it. */
   onSkipInteraction?: (
@@ -709,6 +764,10 @@ interface IssueChatThreadProps {
       reason?: string;
     }[],
   ) => Promise<void> | void;
+  onSubmitInteractionDecision?: (
+    interaction: RequestDecisionViewInteraction,
+    decision: { value: unknown; summary: string },
+  ) => Promise<void> | void;
   composerRef?: Ref<IssueChatComposerHandle>;
   /** Optional node rendered inline directly above the sticky composer dock (e.g. the monitor strip). */
   composerAccessory?: ReactNode;
@@ -720,8 +779,6 @@ interface IssueChatThreadProps {
    */
   onRefreshLatestComments?: () => Promise<unknown> | void;
   externalReferences?: MarkdownExternalReferenceMap;
-  /** Linkify `PAP-C7` case chips in comment bodies (experimental Cases flag). */
-  linkCaseReferences?: boolean;
 }
 
 type IssueChatErrorBoundaryProps = {
@@ -778,60 +835,6 @@ class IssueChatErrorBoundary extends Component<
   }
 }
 
-export function IssueAssigneePausedNotice({
-  agent,
-  onResume,
-  resuming,
-}: {
-  agent: Agent | null;
-  onResume?: () => Promise<void> | void;
-  resuming?: boolean;
-}) {
-  if (!agent || agent.status !== "paused") return null;
-
-  const pauseDetail =
-    agent.pauseReason === "budget"
-      ? "It was paused by a budget hard stop."
-      : agent.pauseReason === "import"
-        ? "It arrived paused from an organization import — imported agents stay parked until you resume them."
-        : agent.pauseReason === "system"
-          ? "It was paused by the system."
-          : "It was paused manually.";
-  // Budget pauses clear on their own when the budget resets; resuming by hand
-  // would fight the hard stop, so the action is only offered for the rest.
-  const canResume = Boolean(onResume) && agent.pauseReason !== "budget";
-
-  return (
-    <div data-testid="issue-assignee-paused-notice" className="mb-3">
-      <InlineBanner
-        tone="warning"
-        icon={PauseCircle}
-        compact
-        title={
-          <>
-            <span className="font-medium">{agent.name}</span> is paused.
-          </>
-        }
-        actions={
-          canResume ? (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={onResume}
-              disabled={resuming}
-              data-testid="issue-assignee-paused-resume"
-            >
-              {resuming ? "Resuming…" : "Resume agent"}
-            </Button>
-          ) : undefined
-        }
-      >
-        New runs will not start until the agent is resumed. {pauseDetail}
-      </InlineBanner>
-    </div>
-  );
-}
-
 function fallbackAuthorLabel(message: ThreadMessage) {
   const custom = message.metadata?.custom as
     Record<string, unknown> | undefined;
@@ -884,7 +887,7 @@ function IssueChatFallbackThread({
 }) {
   return (
     <div className={cn(variant === "embedded" ? "space-y-3" : "space-y-4")}>
-      <div className="rounded-xl border border-amber-300/60 bg-amber-50/80 px-4 py-3 text-sm text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/20 dark:text-amber-200">
+      <div className={uiStyle("rounded-xl border border-amber-300/60 bg-amber-50/80 px-4 py-3 text-sm text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/20 dark:text-amber-200", "rounded-xl border border-warning/30 bg-warning-surface px-4 py-3 text-sm text-warning")}>
         <div className="flex items-start gap-2">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
           <div className="space-y-1">
@@ -967,6 +970,11 @@ type ComposerAttachmentItem = {
   inline: boolean;
   contentPath?: string;
   error?: string;
+  /**
+   * The picked file, kept after a failed upload so the chip can offer Retry.
+   * Uploads are not deduped by the server, so they never resend on their own.
+   */
+  file?: File;
 };
 
 function hasFilePayload(evt: ReactDragEvent<HTMLDivElement>) {
@@ -1040,16 +1048,28 @@ function commentDateLabel(date: Date | string | undefined): string {
   return formatShortDate(date);
 }
 
+/** Replay content of a chat message's text (see `chatReplayContent`). */
+function messageReplayContent(message: ThreadMessage) {
+  const custom = (message.metadata?.custom ?? {}) as Record<string, unknown>;
+  const commentMetadata = isIssueCommentMetadata(custom.commentMetadata) ? custom.commentMetadata : null;
+  return chatReplayContent({
+    sourceChannel: commentMetadata?.sourceChannel,
+    partial: message.role === "assistant" && message.status?.type === "running",
+  });
+}
+
 const IssueChatTextPart = memo(function IssueChatTextPart({
   text,
   recessed,
   onAccent,
+  replayContent,
 }: {
   text: string;
   recessed?: boolean;
   onAccent?: boolean;
+  replayContent: "customer" | "work";
 }) {
-  const { onImageClick, externalReferences, linkCaseReferences } =
+  const { onImageClick, externalReferences } =
     useContext(IssueChatCtx);
   if (isSuccessfulRunHandoffComment(text)) {
     return (
@@ -1062,6 +1082,7 @@ const IssueChatTextPart = memo(function IssueChatTextPart({
   }
   return (
     <WorkspaceFileMarkdownBody
+      replayContent={replayContent}
       className={cn(
         "text-sm leading-6",
         onAccent && "paperclip-markdown-on-accent",
@@ -1070,7 +1091,6 @@ const IssueChatTextPart = memo(function IssueChatTextPart({
       softBreaks
       onImageClick={onImageClick}
       externalReferences={externalReferences}
-      linkCaseReferences={linkCaseReferences}
     >
       {text}
     </WorkspaceFileMarkdownBody>
@@ -1092,8 +1112,8 @@ export function SuccessfulRunHandoffCommentCallout({
       className={cn(
         "rounded-md border px-3 py-2.5 text-sm shadow-sm",
         escalated
-          ? "border-red-500/35 bg-red-500/10 text-red-950 dark:text-red-100"
-          : "border-amber-300/70 bg-amber-50/90 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100",
+          ? uiStyle("border-red-500/35 bg-red-500/10 text-red-950 dark:text-red-100", "border-destructive/30 bg-danger-surface text-destructive")
+          : uiStyle("border-amber-300/70 bg-amber-50/90 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100", "border-warning/50 bg-warning-surface text-warning"),
       )}
       style={recessed ? { opacity: 0.55 } : undefined}
     >
@@ -1102,8 +1122,8 @@ export function SuccessfulRunHandoffCommentCallout({
           className={cn(
             "mt-1 h-4 w-4 shrink-0",
             escalated
-              ? "text-red-600 dark:text-red-300"
-              : "text-amber-600 dark:text-amber-300",
+              ? uiStyle("text-red-600 dark:text-red-300", "text-destructive")
+              : uiStyle("text-amber-600 dark:text-amber-300", "text-warning"),
           )}
         />
         <MarkdownBody
@@ -1144,36 +1164,13 @@ function formatInteractionActorLabel(args: {
     return (
       userLabelMap?.get(userId) ??
       formatAssigneeUserLabel(userId, currentUserId, userLabelMap) ??
-      "Board"
+      "User"
     );
   }
   return "System";
 }
 
-export function resolveIssueChatHumanAuthor(args: {
-  authorName?: string | null;
-  authorUserId?: string | null;
-  currentUserId?: string | null;
-  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
-}) {
-  const { authorName, authorUserId, currentUserId, userProfileMap } = args;
-  const profile = authorUserId
-    ? (userProfileMap?.get(authorUserId) ?? null)
-    : null;
-  const isCurrentUser = Boolean(
-    authorUserId && currentUserId && authorUserId === currentUserId,
-  );
-  const resolvedAuthorName =
-    profile?.label?.trim() ||
-    authorName?.trim() ||
-    (authorUserId === "local-board" ? "Board" : isCurrentUser ? "You" : "User");
-
-  return {
-    isCurrentUser,
-    authorName: resolvedAuthorName,
-    avatarUrl: profile?.image ?? null,
-  };
-}
+export { resolveIssueChatHumanAuthor } from "@/lib/issue-chat-human-author";
 
 function toolCountSummary(toolParts: ToolCallMessagePart[]): string | null {
   if (toolParts.length === 0) return null;
@@ -1296,7 +1293,7 @@ function IssueChatChainOfThought({
                 <Loader2 className="h-4 w-4 shrink-0 animate-spin text-muted-foreground" />
               ) : (
                 <span className="flex h-4 w-4 shrink-0 items-center justify-center">
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500/70" />
+                  <span className={uiStyle("h-1.5 w-1.5 rounded-full bg-emerald-500/70", "h-1.5 w-1.5 rounded-full bg-success-surface")} />
                 </span>
               )}
               {isActive ? (
@@ -1840,11 +1837,7 @@ function IssueChatProviderActivity({
                 typeof entry === "object" && entry !== null
                   ? (entry as Record<string, unknown>)
                   : {};
-              const href =
-                typeof source.url === "string" &&
-                /^https?:\/\//.test(source.url)
-                  ? source.url
-                  : null;
+              const href = safeExternalHttpUrl(source.url);
               return (
                 <div key={String(source.sourceId ?? index)}>
                   {href ? (
@@ -1902,6 +1895,7 @@ const IssueChatTextParts = memo(function IssueChatTextParts({
   recessed?: boolean;
   onAccent?: boolean;
 }) {
+  const replayContent = messageReplayContent(message);
   return (
     <>
       {message.content
@@ -1912,6 +1906,7 @@ const IssueChatTextParts = memo(function IssueChatTextParts({
             text={part.text}
             recessed={recessed}
             onAccent={onAccent}
+            replayContent={replayContent}
           />
         ))}
     </>
@@ -1969,6 +1964,7 @@ const IssueChatAssistantParts = memo(function IssueChatAssistantParts({
     () => groupAssistantParts(message.content),
     [message.content],
   );
+  const replayContent = messageReplayContent(message);
   return (
     <>
       {groupedParts.map((group) => {
@@ -1978,6 +1974,7 @@ const IssueChatAssistantParts = memo(function IssueChatAssistantParts({
               key={`${message.id}:text:${group.index}`}
               text={group.part.text}
               recessed={hasCoT}
+              replayContent={replayContent}
             />
           );
         }
@@ -2005,6 +2002,7 @@ function IssueChatUserMessage({
     onCancelQueued,
     onDeleteComment,
     currentUserId,
+    userLabelMap,
     userProfileMap,
   } = useContext(IssueChatCtx);
   const custom = message.metadata.custom as Record<string, unknown>;
@@ -2016,6 +2014,15 @@ function IssueChatUserMessage({
     typeof custom.authorName === "string" ? custom.authorName : null;
   const authorUserId =
     typeof custom.authorUserId === "string" ? custom.authorUserId : null;
+  const actorProfile =
+    typeof custom.actorProfile === "string" ? custom.actorProfile : null;
+  const commentKvLabels =
+    custom.kvLabels && typeof custom.kvLabels === "object" && !Array.isArray(custom.kvLabels)
+      ? (custom.kvLabels as Record<string, string>)
+      : null;
+  const commentSchemaBlocks = Array.isArray(custom.schemaBlocks)
+    ? (custom.schemaBlocks as SchemaBlock[])
+    : null;
   const queued =
     custom.queueState === "queued" || custom.clientStatus === "queued";
   const sourceTrust = isSourceTrustMetadata(custom.sourceTrust)
@@ -2044,7 +2051,14 @@ function IssueChatUserMessage({
   } = resolveIssueChatHumanAuthor({
     authorName,
     authorUserId,
+    actorProfile,
     currentUserId,
+    userProfileMap,
+  });
+  const profileAttribution = resolveActorProfileAttribution({
+    actorProfile,
+    authorUserId,
+    userLabelMap,
     userProfileMap,
   });
   const authorAvatar = (
@@ -2080,9 +2094,13 @@ function IssueChatUserMessage({
           isCurrentUser ? "justify-end" : "justify-start",
         )}
       >
-        <span className="text-sm font-medium text-foreground">
-          {resolvedAuthorName}
-        </span>
+        {profileAttribution ? (
+          <ActorProfileIdentity attribution={profileAttribution} showAvatar={false} />
+        ) : (
+          <span className="text-sm font-medium text-foreground">
+            {resolvedAuthorName}
+          </span>
+        )}
         <SourceTrustBadge sourceTrust={sourceTrust} artifactLabel="comment" />
         {followUpRequested ? (
           <Badge
@@ -2100,7 +2118,7 @@ function IssueChatUserMessage({
           // the bubble points at it (bottom-right for the right-aligned human).
           isCurrentUser ? "rounded-br-(--rad-4)" : "rounded-bl-(--rad-4)",
           queued
-            ? "bg-amber-50/80 dark:bg-amber-500/10"
+            ? uiStyle("bg-amber-50/80 dark:bg-amber-500/10", "bg-warning-surface")
             : deleted
               ? "bg-muted/50 text-muted-foreground"
               : isCurrentUser
@@ -2115,7 +2133,7 @@ function IssueChatUserMessage({
           <div className="mb-1.5 flex items-center gap-2">
             <Badge
               variant="outline"
-              className="border-amber-400/60 bg-amber-100/70 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-amber-800 dark:border-amber-400/40 dark:bg-amber-500/20 dark:text-amber-200"
+              className={uiStyle("border-amber-400/60 bg-amber-100/70 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-amber-800 dark:border-amber-400/40 dark:bg-amber-500/20 dark:text-amber-200", "border-warning/30 bg-warning-surface text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-warning")}
             >
               {queueBadgeLabel}
             </Badge>
@@ -2123,7 +2141,7 @@ function IssueChatUserMessage({
               <Button
                 size="sm"
                 variant="outline"
-                className="h-6 border-red-300 px-2 text-(length:--text-micro) text-red-700 hover:bg-red-50 hover:text-red-800 dark:border-red-500/40 dark:text-red-300 dark:hover:bg-red-500/10"
+                className={uiStyle("h-6 border-red-300 px-2 text-(length:--text-micro) text-red-700 hover:bg-red-50 hover:text-red-800 dark:border-red-500/40 dark:text-red-300 dark:hover:bg-red-500/10", "h-6 border-destructive/30 px-2 text-(length:--text-micro) text-destructive hover:bg-destructive/15 hover:text-foreground")}
                 disabled={isInterruptingQueuedRun}
                 onClick={() => void onInterruptQueued(queueTargetRunId)}
               >
@@ -2134,7 +2152,7 @@ function IssueChatUserMessage({
               <Button
                 size="sm"
                 variant="outline"
-                className="h-6 border-amber-300 px-2 text-(length:--text-micro) text-amber-900 hover:bg-amber-100/80 hover:text-amber-950 dark:border-amber-500/40 dark:text-amber-100 dark:hover:bg-amber-500/10"
+                className={uiStyle("h-6 border-amber-300 px-2 text-(length:--text-micro) text-amber-900 hover:bg-amber-100/80 hover:text-amber-950 dark:border-amber-500/40 dark:text-amber-100 dark:hover:bg-amber-500/10", "h-6 border-warning/30 px-2 text-(length:--text-micro) text-warning hover:bg-warning/15 hover:text-foreground")}
                 onClick={() => onCancelQueued(commentId)}
               >
                 Cancel
@@ -2152,6 +2170,11 @@ function IssueChatUserMessage({
               message={message}
               onAccent={isCurrentUser && !queued}
             />
+            <StandaloneSchemaBlockList
+              markdown={getThreadMessageCopyText(message)}
+              schemaBlocks={commentSchemaBlocks}
+            />
+            <CommentKvLabelsBar kvLabels={commentKvLabels} />
           </div>
         )}
       </div>
@@ -2335,6 +2358,13 @@ function IssueChatAssistantMessage({
   const agentIcon = agentId ? agentMap?.get(agentId)?.icon : undefined;
   const commentId =
     typeof custom.commentId === "string" ? custom.commentId : null;
+  const commentKvLabels =
+    custom.kvLabels && typeof custom.kvLabels === "object" && !Array.isArray(custom.kvLabels)
+      ? (custom.kvLabels as Record<string, string>)
+      : null;
+  const commentSchemaBlocks = Array.isArray(custom.schemaBlocks)
+    ? (custom.schemaBlocks as SchemaBlock[])
+    : null;
   const sourceTrust = isSourceTrustMetadata(custom.sourceTrust)
     ? custom.sourceTrust
     : null;
@@ -2494,6 +2524,7 @@ function IssueChatAssistantMessage({
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
+          {custom.origin === "fast_response" && <div className="max-w-xs px-2 py-2 text-xs text-muted-foreground">Platform-generated acknowledgement. The agent’s substantive response follows separately.</div>}
           <DropdownMenuItem
             onClick={() => {
               void copyTextToClipboard(copyText).catch((error) => {
@@ -2516,8 +2547,8 @@ function IssueChatAssistantMessage({
               disabled={isStoppingRun}
               className={cn(
                 stopRunVariant === "pause"
-                  ? "text-amber-700 focus:text-amber-800 dark:text-amber-300 dark:focus:text-amber-200"
-                  : "text-red-700 focus:text-red-800 dark:text-red-300 dark:focus:text-red-200",
+                  ? uiStyle("text-amber-700 focus:text-amber-800 dark:text-amber-300 dark:focus:text-amber-200", "text-warning focus:text-warning")
+                  : uiStyle("text-red-700 focus:text-red-800 dark:text-red-300 dark:focus:text-red-200", "text-destructive focus:text-destructive"),
               )}
               onSelect={() => {
                 void onStopRun(runId);
@@ -2603,6 +2634,11 @@ function IssueChatAssistantMessage({
             ) : (
               <div className="min-w-0 max-w-full space-y-3">
                 <IssueChatAssistantParts message={message} hasCoT={false} />
+                <StandaloneSchemaBlockList
+                  markdown={copyText}
+                  schemaBlocks={commentSchemaBlocks}
+                />
+                <CommentKvLabelsBar kvLabels={commentKvLabels} />
                 {notices.length > 0 ? (
                   <div className="space-y-2">
                     {notices.map((notice, index) => (
@@ -2646,19 +2682,18 @@ function IssueChatAssistantMessage({
               <span className="text-xs text-muted-foreground/60">
                 {chainOfThoughtLabel?.toLowerCase()}
               </span>
-              <span className="ml-auto flex items-center gap-1.5">
-                {message.createdAt ? (
-                  <span className="text-(length:--text-micro) text-muted-foreground/50">
-                    {commentDateLabel(message.createdAt)}
-                  </span>
-                ) : null}
-                <ChevronDown
-                  className={cn(
-                    "h-3.5 w-3.5 text-muted-foreground/40 transition-transform",
-                    !folded && "rotate-180",
-                  )}
-                />
-              </span>
+              <ChevronDown
+                aria-hidden="true"
+                className={cn(
+                  "h-3.5 w-3.5 shrink-0 text-muted-foreground/40 opacity-0 transition-[opacity,transform] group-hover:opacity-100 group-focus-visible:opacity-100",
+                  !folded && "rotate-180",
+                )}
+              />
+              {message.createdAt ? (
+                <span className="ml-auto text-(length:--text-micro) text-muted-foreground/50">
+                  {commentDateLabel(message.createdAt)}
+                </span>
+              ) : null}
             </button>
           ) : (
             <div className="mb-1.5 flex items-center gap-2">
@@ -2836,7 +2871,7 @@ function IssueChatFeedbackButtons({
         className={cn(
           "inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors",
           visibleVote === "up"
-            ? "text-green-600 dark:text-green-400"
+            ? uiStyle("text-green-600 dark:text-green-400", "text-success")
             : "text-muted-foreground hover:bg-accent hover:text-foreground",
         )}
         title="Helpful"
@@ -2853,7 +2888,7 @@ function IssueChatFeedbackButtons({
             className={cn(
               "inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors",
               visibleVote === "down"
-                ? "text-amber-600 dark:text-amber-400"
+                ? uiStyle("text-amber-600 dark:text-amber-400", "text-warning")
                 : "text-muted-foreground hover:bg-accent hover:text-foreground",
             )}
             title="Needs work"
@@ -3398,10 +3433,10 @@ function StaleDispositionWarningRow({
 // conveyed by color alone — the adjacent title text names the notice.
 const COMPACT_TONE_DOT: Record<SystemNoticeTone, string> = {
   neutral: "bg-muted-foreground/40",
-  info: "bg-sky-500 dark:bg-sky-400",
-  success: "bg-emerald-500 dark:bg-emerald-400",
-  warning: "bg-amber-500 dark:bg-amber-400",
-  danger: "bg-red-500 dark:bg-red-400",
+  info: uiStyle("bg-sky-500 dark:bg-sky-400", "bg-info"),
+  success: uiStyle("bg-emerald-500 dark:bg-emerald-400", "bg-success"),
+  warning: uiStyle("bg-amber-500 dark:bg-amber-400", "bg-warning"),
+  danger: uiStyle("bg-red-500 dark:bg-red-400", "bg-destructive"),
 };
 
 // A system notice whose presentation opts into `density: "compact"` collapses to
@@ -3506,6 +3541,8 @@ function SystemNoticeCommentContent({
     ? custom.commentMetadata
     : null;
   const recoverySnapshot = useDispositionRecoverySnapshot(commentMetadata);
+  const branchRecovery = useWorkspaceBaseRefRecovery(commentMetadata);
+  const workspaceRetry = useWorkspaceRetry(commentMetadata);
   const runAgentId =
     typeof custom.runAgentId === "string" ? custom.runAgentId : null;
   const runId = typeof custom.runId === "string" ? custom.runId : null;
@@ -3601,6 +3638,9 @@ function SystemNoticeCommentContent({
         });
       });
   };
+
+  if (authorType === "system" && workspaceRetry) return null;
+  if (authorType === "system" && branchRecovery) return <div id={anchorId}><WorkspaceBaseRefRecoveryNotice key={`${branchRecovery.actionId}:${branchRecovery.runId}`} {...branchRecovery.props} /></div>;
 
   if (authorType === "system" && recoverySnapshot) {
     return <div id={anchorId}><DispositionRecoveryNotice snapshot={recoverySnapshot} createdAt={toValidIsoString(message.createdAt)} defaultExpanded={presentation?.detailsDefaultOpen} /></div>;
@@ -3725,6 +3765,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
     onSubmitInteractionAnswers,
     onCancelInteraction,
     onSubmitInteractionVerdicts,
+    onSubmitInteractionDecision,
     onUploadImage,
     externalReferences,
   } = useContext(IssueChatCtx);
@@ -3793,6 +3834,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
             onSubmitInteractionAnswers={onSubmitInteractionAnswers}
             onCancelInteraction={onCancelInteraction}
             onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
+            onSubmitInteractionDecision={onSubmitInteractionDecision}
             onUploadImage={onUploadImage}
             externalReferences={externalReferences}
           />
@@ -4646,16 +4688,17 @@ const IssueChatComposer = forwardRef<
   {
     onSend,
     confirmedSubmissionIds,
-    onReviewConversation,
     onStop,
     stopPending,
     stopScope = "leaf",
     onImageUpload,
     onAttachImage,
-    draftKey,
+    draftKey: sharedDraftKey,
     enableReassign = false,
     reassignOptions = [],
     currentAssigneeValue = "",
+    companyId,
+    assigneeAdapterOverrides,
     suggestedAssigneeValue,
     mentions = [],
     agentMap,
@@ -4672,15 +4715,29 @@ const IssueChatComposer = forwardRef<
   forwardedRef,
 ) {
   const stopControl = useComposerStop(onStop, stopPending);
+  const submitKey = useComposerSubmitKey();
+  const restoredRecovery = useMemo(() => {
+    const key = sharedDraftKey && loadDraftRecoveryKey(sharedDraftKey);
+    return key ? { sourceKey: sharedDraftKey!, key, persisted: true } : null;
+  }, [sharedDraftKey]);
+  const [newRecovery, setDraftRecovery] = useState<{ sourceKey: string; key: string; persisted: boolean } | null>(null);
+  const draftRecovery = newRecovery?.sourceKey === sharedDraftKey ? newRecovery : restoredRecovery;
+  const draftKey = draftRecovery?.key ?? sharedDraftKey;
+  // Keep the active buffer through send completion. Re-entering a task may
+  // return to its shared draft after an empty recovery has been retired.
+  useEffect(() => setDraftRecovery(restoredRecovery), [sharedDraftKey, restoredRecovery]);
+  const retiredDraftKeyRef = useRef<string | undefined>(undefined);
   // Initialize before StrictMode's mount cleanup can flush an empty value over
   // the stored draft. The effect below handles subsequent task-key changes.
   const [body, setBody] = useState(() => (draftKey ? loadDraft(draftKey) : ""));
   const [submitting, setSubmitting] = useState(false);
-  const [reviewError, setReviewError] = useState(false);
   const [uncertainSubmission, setUncertainSubmission] =
     useState<ComposerDraftSubmission | null>(() =>
       draftKey ? loadDraftSubmission(draftKey) : null,
     );
+  // Attempts this composer resent and saw confirmed; they settle exactly like
+  // a receipt that arrives through the thread.
+  const [resentSubmissionIds, setResentSubmissionIds] = useState<ReadonlySet<string>>(() => new Set());
   const mountedTaskKey = useRef(draftKey);
   useEffect(() => {
     mountedTaskKey.current = draftKey;
@@ -4691,12 +4748,21 @@ const IssueChatComposer = forwardRef<
   }, [draftKey]);
   const bodyRef = useRef(body);
   bodyRef.current = body;
+  const reconciledSubmissionRef = useRef<{ draftKey: string | undefined; attemptId: string } | null>(null);
+  // Only the account that made a request may replay it.
+  const draftOwner = useDraftOwner();
+  const isCurrentAccount = useCurrentAccountGuard();
   const pendingDraftRef = useRef<{
     draftKey: string;
     attemptId: string;
     submittedBody: string;
     submittedAttachmentIds: string[];
+    request: ComposerSendRequest;
+    requestOwner?: string;
   } | null>(null);
+  const markRequestUnbound = useRequestOwnerBinding({
+    draftKey, owner: draftOwner, uncertainSubmission, setUncertainSubmission, pendingDraftRef,
+  });
   function changeBody(update: string | ((current: string) => string)) {
     const value = typeof update === "function" ? update(bodyRef.current) : update;
     bodyRef.current = value;
@@ -4713,6 +4779,8 @@ const IssueChatComposer = forwardRef<
       attemptId: pending.attemptId, reviewed: false,
       nextDraftOffset: pending.submittedBody.length + (value ? 2 : 0),
       submittedAttachmentIds: pending.submittedAttachmentIds,
+      request: pending.request,
+      requestOwner: pending.requestOwner,
     });
   }
   const submittingRef = useRef(submitting);
@@ -4753,9 +4821,17 @@ const IssueChatComposer = forwardRef<
   const dragDepthRef = useRef(0);
   const effectiveSuggestedAssigneeValue =
     suggestedAssigneeValue ?? currentAssigneeValue;
+  const manualAssigneeRef = useRef(false);
+  const assigneeDraftKeyRef = useRef(draftKey);
+  const selectAssignee = (value: string) => {
+    manualAssigneeRef.current = true;
+    setReassignTarget(value);
+  };
   const [reassignTarget, setReassignTarget] = useState(
     effectiveSuggestedAssigneeValue,
   );
+  const [runSettings, setRunSettings] = useState<ComposerRunSettings | null>(null);
+  useEffect(() => setRunSettings(null), [draftKey, currentAssigneeValue]);
   const [noAssigneeDialogOpen, setNoAssigneeDialogOpen] = useState(false);
   const [dismissedCoachToken, setDismissedCoachToken] = useState<string | null>(
     null,
@@ -4764,7 +4840,6 @@ const IssueChatComposer = forwardRef<
   const [pendingWorkMode, setPendingWorkMode] = useState<IssueWorkMode>(
     resolvedIssueWorkMode,
   );
-  const [workModeMenuOpen, setWorkModeMenuOpen] = useState(false);
   const canToggleWorkMode = typeof onWorkModeChange === "function";
   const attachInputRef = useRef<HTMLInputElement | null>(null);
   const reassignTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -4806,7 +4881,7 @@ const IssueChatComposer = forwardRef<
   }
 
   useEffect(() => {
-    if (!draftKey) return;
+    if (!draftKey || (draftRecovery?.key === draftKey && !draftRecovery.persisted)) return;
     setBody(loadDraft(draftKey));
     setComposerAttachments(
       loadDraftAttachments(draftKey).map((item) => ({
@@ -4821,22 +4896,99 @@ const IssueChatComposer = forwardRef<
   // A server receipt for this exact request settles a restored submission.
   // Text equality is not delivery proof: users may intentionally repeat text.
   useEffect(() => {
-    if (!uncertainSubmission || !confirmedSubmissionIds.has(uncertainSubmission.attemptId)) return;
+    if (
+      !uncertainSubmission ||
+      !(confirmedSubmissionIds.has(uncertainSubmission.attemptId) || resentSubmissionIds.has(uncertainSubmission.attemptId))
+    ) return;
+    const { attemptId } = uncertainSubmission;
+    const reconciled = reconciledSubmissionRef.current;
+    if (reconciled && reconciled.draftKey === draftKey && reconciled.attemptId === attemptId) return;
     const nextDraft = uncertainSubmission.nextDraftOffset === undefined
       ? "" : bodyRef.current.slice(uncertainSubmission.nextDraftOffset);
-    if (draftKey) settleDraftSubmission(draftKey, uncertainSubmission.attemptId, nextDraft);
+    const submittedIds = uncertainSubmission.submittedAttachmentIds;
+    let nextAttachments = submittedIds
+      ? composerAttachmentsRef.current.filter(item => !item.attachmentId || !submittedIds.includes(item.attachmentId))
+      : [];
+    if (draftKey) {
+      const retained = loadDraftSubmission(draftKey);
+      // Settle storage from its own snapshot, never from this tab's stale copy.
+      // A different retained attempt is owned by its original tab.
+      if (retained?.attemptId === attemptId) settleDraftSubmission(draftKey, attemptId);
+      const storedDraft = loadDraftIfAvailable(draftKey);
+      const storedAttachments = loadDraftAttachments(draftKey).filter(item => !submittedIds?.includes(item.attachmentId));
+      const foreignAttempt = retained && retained.attemptId !== attemptId;
+      const differentAttachments = JSON.stringify(nextAttachments.map(item => item.attachmentId).sort()) !==
+        JSON.stringify(storedAttachments.map(item => item.attachmentId).sort());
+      if (storedDraft !== null && (foreignAttempt || !retained || storedDraft !== nextDraft || differentAttachments)) {
+        // Text has no cross-tab ordering. Preserve each buffer separately. When
+        // both snapshots describe the same text, retain all attachment receipts.
+        if (!foreignAttempt && (storedDraft === nextDraft || storedDraft === bodyRef.current)) {
+          const ids = new Set(nextAttachments.map(item => item.attachmentId));
+          const combined = [...nextAttachments, ...storedAttachments.filter(item => !ids.has(item.attachmentId)).map(item => ({
+            ...item, size: item.size ?? 0, id: `receipt:${item.attachmentId}`, status: "attached" as const,
+          }))];
+          // Each draft is limited to 20 receipts. If their union exceeds that,
+          // keep the local selection here and the other selection in shared storage.
+          if (combined.length <= 20) nextAttachments = combined;
+        }
+        const recovered = preserveDraftInTab(sharedDraftKey!, nextDraft, nextAttachments);
+        // Fence old effect cleanups before switching keys or updating bodyRef.
+        retiredDraftKeyRef.current = draftKey;
+        setDraftRecovery({ sourceKey: sharedDraftKey!, ...recovered });
+      }
+      // With unavailable storage, the confirmed in-memory attempt still settles.
+    }
+    reconciledSubmissionRef.current = { draftKey, attemptId };
     setUncertainSubmission(null);
     setBody(nextDraft);
     bodyRef.current = nextDraft;
-    const submittedIds = uncertainSubmission.submittedAttachmentIds;
-    setComposerAttachments(current => submittedIds
-      ? current.filter(item => !item.attachmentId || !submittedIds.includes(item.attachmentId))
-      : []);
-  }, [confirmedSubmissionIds, draftKey, uncertainSubmission]);
+    setComposerAttachments(nextAttachments);
+  }, [confirmedSubmissionIds, draftKey, resentSubmissionIds, sharedDraftKey, uncertainSubmission]);
+
+  async function resendUncertainSubmission(): Promise<SendOutcome> {
+    if (!isCurrentAccount()) return "pending";
+    const submission = uncertainSubmission;
+    const request = replayableRequest(submission, draftOwner);
+    if (!submission || !request) return "rejected";
+    const taskKey = draftKey;
+    const args = [
+      request.body,
+      request.reopen,
+      request.reassignment,
+      request.attachmentIds,
+      submission.attemptId,
+    ] as const;
+    try {
+      if (request.runSettings) await onSend(...args, request.runSettings as unknown as ComposerRunSettings);
+      else await onSend(...args);
+    } catch (error) {
+      if (!isCurrentAccount()) return "pending";
+      const failure = classifySendFailure(error);
+      if (failure === "rejected") {
+        // A definitive answer: the text is already back in the editor.
+        if (taskKey) clearDraftSubmission(taskKey, submission.attemptId);
+        if (mountedTaskKey.current === taskKey) setUncertainSubmission(null);
+      }
+      return failure;
+    }
+    if (mountedTaskKey.current === taskKey) {
+      setResentSubmissionIds((current) => new Set([...current, submission.attemptId]));
+    } else if (taskKey) {
+      settleDraftSubmission(taskKey, submission.attemptId);
+    }
+    return "sent";
+  }
+
+  const resendSourceId = useId();
+  const autoResend = useAutoResend({
+    sourceId: `issue-chat-composer:${resendSourceId}`,
+    active: Boolean(replayableRequest(uncertainSubmission, draftOwner)) && !submitting,
+    resend: resendUncertainSubmission,
+  });
 
   useEffect(() => {
     if (
-      !draftKey ||
+      !draftKey || retiredDraftKeyRef.current === draftKey ||
       submitting ||
       composerAttachments !== composerAttachmentsRef.current
     )
@@ -4853,14 +5005,14 @@ const IssueChatComposer = forwardRef<
     if (!draftKey || submitting) return;
     if (draftTimer.current) clearTimeout(draftTimer.current);
     draftTimer.current = setTimeout(() => {
-      saveDraft(draftKey, body);
+      if (retiredDraftKeyRef.current !== draftKey) saveDraft(draftKey, body);
     }, DRAFT_DEBOUNCE_MS);
   }, [body, draftKey, submitting]);
 
   useEffect(() => {
     return () => {
       if (draftTimer.current) clearTimeout(draftTimer.current);
-      if (draftKey && !submittingRef.current)
+      if (draftKey && retiredDraftKeyRef.current !== draftKey && !submittingRef.current)
         saveDraft(draftKey, bodyRef.current);
     };
   }, [draftKey]);
@@ -4868,15 +5020,19 @@ const IssueChatComposer = forwardRef<
   useEffect(() => {
     if (!draftKey) return;
     const flushDraft = () => {
-      if (!submittingRef.current) saveDraft(draftKey, bodyRef.current);
+      if (retiredDraftKeyRef.current !== draftKey && !submittingRef.current) saveDraft(draftKey, bodyRef.current);
     };
     window.addEventListener("beforeunload", flushDraft);
     return () => window.removeEventListener("beforeunload", flushDraft);
   }, [draftKey]);
 
   useEffect(() => {
-    setReassignTarget(effectiveSuggestedAssigneeValue);
-  }, [effectiveSuggestedAssigneeValue]);
+    if (assigneeDraftKeyRef.current !== draftKey) {
+      assigneeDraftKeyRef.current = draftKey;
+      manualAssigneeRef.current = false;
+    }
+    if (!manualAssigneeRef.current) setReassignTarget(effectiveSuggestedAssigneeValue);
+  }, [draftKey, effectiveSuggestedAssigneeValue]);
 
   useEffect(() => {
     setPendingWorkMode(resolvedIssueWorkMode);
@@ -4899,12 +5055,14 @@ const IssueChatComposer = forwardRef<
     [],
   );
 
+  const canShowStop = Boolean(onStop || stopControl.stopping);
   const showStop =
     !submitting &&
     !attaching &&
     body.trim().length === 0 &&
     composerAttachments.length === 0 &&
-    Boolean(onStop || stopControl.stopping);
+    canShowStop;
+  const showSecondaryStop = canShowStop && !showStop;
 
   async function handleSubmit() {
     if (composerPause) return;
@@ -4987,6 +5145,8 @@ const IssueChatComposer = forwardRef<
     bodyRef.current = "";
     setBody("");
     let attemptId: string | null = null;
+    let request: ComposerSendRequest | null = null;
+    const requestOwner = draftOwner;
     try {
       if (workModeChanged && onWorkModeChange) {
         await onWorkModeChange(pendingWorkMode);
@@ -4997,19 +5157,30 @@ const IssueChatComposer = forwardRef<
         setBody(trimmed);
         return;
       }
-      attemptId = crypto.randomUUID();
+      attemptId = createUuid();
+      if (requestOwner === undefined) markRequestUnbound(attemptId);
+      // The exact request is stored before it is sent, so a lost response or
+      // an outage can resend it with the same ID instead of losing it.
+      request = {
+        body: submittedBody,
+        ...(reopen === undefined ? {} : { reopen }),
+        ...(reassignment ? { reassignment } : {}),
+        ...(attachmentIds.length ? { attachmentIds } : {}),
+        ...(runSettings ? { runSettings: runSettings as unknown as Record<string, unknown> } : {}),
+      };
       if (draftKey) {
         saveDraft(draftKey, trimmed);
-        saveDraftSubmission(draftKey, { attemptId, reviewed: false });
-        pendingDraftRef.current = { draftKey, attemptId, submittedBody: trimmed, submittedAttachmentIds: attachmentIds };
+        saveDraftSubmission(draftKey, { attemptId, reviewed: false, request, requestOwner });
+        pendingDraftRef.current = { draftKey, attemptId, submittedBody: trimmed, submittedAttachmentIds: attachmentIds, request, requestOwner };
         changeBody(bodyRef.current);
       }
       // assistant-ui thread.append is fire-and-forget. Await the actual Board
       // mutation; it already owns optimistic echo and durable error handling.
-      const sendPromise = onSend(
-        submittedBody, reopen, reassignment,
-        attachmentIds.length ? attachmentIds : undefined, attemptId,
-      );
+      const sendPromise = runSettings
+        ? onSend(submittedBody, reopen, reassignment,
+            attachmentIds.length ? attachmentIds : undefined, attemptId, runSettings)
+        : onSend(submittedBody, reopen, reassignment,
+            attachmentIds.length ? attachmentIds : undefined, attemptId);
       queueViewportRestore(viewportSnapshot);
       await sendPromise;
       // Settle the captured task even if the user navigated away. The exact
@@ -5020,15 +5191,21 @@ const IssueChatComposer = forwardRef<
       setComposerAttachments((current) =>
         current.filter((item) => !submittedAttachmentKeys.has(item.id)),
       );
+      manualAssigneeRef.current = false;
       setReassignTarget(effectiveSuggestedAssigneeValue);
+      setRunSettings(null);
     } catch (error) {
       if (mountedTaskKey.current !== draftKey) return;
       const nextDraft = bodyRef.current;
-      if (attemptId && error instanceof CommentSubmissionUnknownError) {
+      // Not delivered, or not known to be: keep it and resend with the same
+      // ID when the connection allows. The server dedupes by that ID.
+      if (attemptId && request && classifySendFailure(error) === "pending") {
         const uncertain = {
           attemptId, reviewed: false,
           nextDraftOffset: trimmed.length + (nextDraft ? 2 : 0),
           submittedAttachmentIds: attachmentIds,
+          request,
+          requestOwner,
         };
         setUncertainSubmission(uncertain);
         if (draftKey && loadDraftSubmission(draftKey)?.attemptId === attemptId)
@@ -5131,12 +5308,21 @@ const IssueChatComposer = forwardRef<
             ? {
                 ...item,
                 status: "error",
-                error: err instanceof Error ? err.message : "Upload failed",
+                error: describeError(err, { action: "upload the file" }).body,
+                file,
               }
             : item,
         ),
       );
     }
+  }
+
+  /** Retry a failed upload from its kept file; only ever on an explicit click. */
+  function retryUpload(attachment: ComposerAttachmentItem) {
+    const file = attachment.file;
+    if (!file) return;
+    setComposerAttachments((current) => current.filter((item) => item.id !== attachment.id));
+    void attachFile(file);
   }
 
   async function handleAttachFile(evt: ChangeEvent<HTMLInputElement>) {
@@ -5290,15 +5476,13 @@ const IssueChatComposer = forwardRef<
 
   if (composerDisabledReason) {
     return (
-      <div className="rounded-md border border-amber-300/70 bg-amber-50/80 px-3 py-2 text-sm text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100">
+      <div className={uiStyle("rounded-md border border-amber-300/70 bg-amber-50/80 px-3 py-2 text-sm text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100", "rounded-md border border-warning/50 bg-warning-surface px-3 py-2 text-sm text-warning")}>
         {composerDisabledReason}
       </div>
     );
   }
 
-  const workModeOptions = workModeMetaList();
   const pendingWorkModeMeta = workModeMetaFor(pendingWorkMode);
-  const PendingWorkModeIcon = pendingWorkModeMeta.icon;
 
   function handleComposerKeyDown(evt: ReactKeyboardEvent<HTMLDivElement>) {
     // Match the period via both `code` and `key`: iOS Safari with a hardware
@@ -5351,68 +5535,26 @@ const IssueChatComposer = forwardRef<
         </div>
       ) : null}
 
+      {draftRecovery && draftRecovery.sourceKey === sharedDraftKey ? (
+        <p role="status" className="mb-3 text-sm text-muted-foreground">
+          Another tab changed the saved draft. This draft is kept separately in this tab.
+          {!draftRecovery.persisted ? " Browser storage is unavailable; copy your text before leaving." : " It will be restored if you reload this tab."}
+        </p>
+      ) : null}
       {uncertainSubmission ? (
-        <div
-          role="alert"
-          className="mb-3 space-y-2 rounded-md border border-border bg-muted p-3 text-sm"
-        >
-          <p>
-            We couldn’t confirm whether this comment was saved. It may already
-            be in the conversation. Review it before starting another draft.
-          </p>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={async () => {
-              setReviewError(false);
-              try {
-                if (!onReviewConversation)
-                  throw new Error("Review unavailable");
-                await onReviewConversation();
-                if (mountedTaskKey.current !== draftKey) return;
-                const reviewed = { ...uncertainSubmission, reviewed: true };
-                setUncertainSubmission(reviewed);
-                if (
-                  draftKey &&
-                  loadDraftSubmission(draftKey)?.attemptId ===
-                    reviewed.attemptId
-                )
-                  saveDraftSubmission(draftKey, reviewed);
-              } catch {
-                setReviewError(true);
-              }
-            }}
-          >
-            Review conversation
-          </Button>
-          {reviewError ? (
-            <p>Couldn’t refresh the conversation. Try reviewing it again.</p>
-          ) : null}
-          {uncertainSubmission.reviewed ? (
-            <>
-              <p>
-                Discarding this draft does not remove any saved comment or
-                uploaded file.
-              </p>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  if (draftKey)
-                    clearDraft(draftKey, uncertainSubmission.attemptId);
-                  bodyRef.current = "";
-                  setBody("");
-                  setComposerAttachments([]);
-                  setUncertainSubmission(null);
-                }}
-              >
-                Discard draft and start new
-              </Button>
-            </>
-          ) : null}
-        </div>
+        <PendingSendNotice
+          className="mb-3"
+          noun="comment"
+          persisted={Boolean(draftKey && loadDraftSubmission(draftKey)?.attemptId === uncertainSubmission.attemptId && replayableRequest(loadDraftSubmission(draftKey), draftOwner))}
+          resending={autoResend.resending}
+          stalled={autoResend.stalled}
+          onResendNow={replayableRequest(uncertainSubmission, draftOwner) ? autoResend.resendNow : undefined}
+          onCancel={() => {
+            // Stop resending; the text stays in the editor to edit or send again.
+            if (draftKey) clearDraftSubmission(draftKey, uncertainSubmission.attemptId);
+            setUncertainSubmission(null);
+          }}
+        />
       ) : null}
       <MarkdownEditor
         ref={editorRef}
@@ -5422,6 +5564,7 @@ const IssueChatComposer = forwardRef<
         placeholder="Reply"
         mentions={mentions}
         onSubmit={handleSubmit}
+        submitKey={submitKey}
         imageUploadHandler={
           canAcceptFiles
             ? async (file) => {
@@ -5483,7 +5626,7 @@ const IssueChatComposer = forwardRef<
                 {attachment.status === "uploading" ? (
                   <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
                 ) : attachment.status === "attached" ? (
-                  <Check className="h-3.5 w-3.5 shrink-0 text-green-600 dark:text-green-400" />
+                  <Check className={uiStyle("h-3.5 w-3.5 shrink-0 text-green-600 dark:text-green-400", "h-3.5 w-3.5 shrink-0 text-success")} />
                 ) : (
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 )}
@@ -5498,6 +5641,18 @@ const IssueChatComposer = forwardRef<
                 <span className="shrink-0 text-muted-foreground">
                   {statusLabel}
                 </span>
+                {attachment.status === "error" && attachment.file ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label={`Retry ${attachment.name}`}
+                    disabled={!!uncertainSubmission}
+                    onClick={() => retryUpload(attachment)}
+                  >
+                    <RotateCw className="h-3.5 w-3.5" aria-hidden />
+                  </Button>
+                ) : null}
                 {!attachment.inline || attachment.status !== "attached" ? (
                   <Button
                     type="button"
@@ -5532,89 +5687,38 @@ const IssueChatComposer = forwardRef<
       <div className="flex flex-wrap items-center justify-end gap-3">
         <div className="mr-auto flex items-center gap-2">
           {canAcceptFiles ? (
-            <>
-              <input
-                ref={attachInputRef}
-                type="file"
-                className="hidden"
-                onChange={handleAttachFile}
-              />
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                onClick={() => attachInputRef.current?.click()}
-                disabled={attaching}
-                title="Attach file"
-              >
-                <Paperclip className="h-4 w-4" />
-              </Button>
-            </>
+            <input ref={attachInputRef} type="file" className="hidden" onChange={handleAttachFile} />
           ) : null}
-          {canToggleWorkMode ? (
-            <Popover open={workModeMenuOpen} onOpenChange={setWorkModeMenuOpen}>
-              <PopoverTrigger asChild>
-                {/* Single persistent mode chip (PAP-95b mockup rev 5): yellow in
-                    planning, neutral in standard, caret opens the switch menu. */}
-                <button
-                  type="button"
-                  data-testid="issue-chat-composer-work-mode-toggle"
-                  data-pending-work-mode={pendingWorkMode}
-                  aria-haspopup="menu"
-                  aria-expanded={workModeMenuOpen}
-                  aria-pressed={pendingWorkMode !== "standard"}
-                  aria-keyshortcuts="Meta+Period Control+Period"
-                  title={titleForPendingWorkMode(pendingWorkMode)}
-                  className={cn(
-                    "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-(length:--text-micro) font-semibold transition-colors",
-                    pendingWorkModeMeta.classes.chip,
-                  )}
-                >
-                  <PendingWorkModeIcon className="h-3.5 w-3.5" aria-hidden />
-                  <span>{pendingWorkModeMeta.label}</span>
-                  <ChevronDown className="h-3 w-3 opacity-60" aria-hidden />
-                </button>
-              </PopoverTrigger>
-              <PopoverContent
-                className="w-44 p-1"
-                align="start"
-                data-testid="issue-chat-composer-work-mode-menu"
-              >
-                {workModeOptions.map((option) => {
-                  const Icon = option.icon;
-                  const active = option.value === pendingWorkMode;
-                  return (
-                    <button
-                      key={option.value}
-                      type="button"
-                      data-testid={`issue-chat-composer-work-mode-menu-${option.value}`}
-                      data-pending-work-mode={pendingWorkMode}
-                      className={cn(
-                        "flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/50",
-                        active && "bg-accent",
-                        option.classes.menuItem,
-                      )}
-                      onClick={() => {
-                        setPendingWorkMode(option.value);
-                        setWorkModeMenuOpen(false);
-                      }}
-                    >
-                      <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden />
-                      <span>{option.label}</span>
-                      {active ? (
-                        <Check className="h-3.5 w-3.5 shrink-0" aria-hidden />
-                      ) : null}
-                    </button>
-                  );
-                })}
-                <div className="mt-1 border-t px-2 py-1.5 text-(length:--text-nano) text-muted-foreground">
-                  Cmd/Ctrl+. cycles modes
-                </div>
-              </PopoverContent>
-            </Popover>
-          ) : null}
+          <ComposerAddMenu mode={pendingWorkMode}
+            onModeChange={canToggleWorkMode ? setPendingWorkMode : undefined}
+            onAttachFile={canAcceptFiles ? () => attachInputRef.current?.click() : undefined}
+            attachDisabled={attaching}
+            disabled={!!uncertainSubmission}
+            triggerTestId="issue-chat-composer-add" menuTestId="issue-chat-composer-add-menu" />
+          <ComposerModeChip mode={pendingWorkMode}
+            onRemove={canToggleWorkMode ? () => setPendingWorkMode("standard") : undefined}
+            disabled={!!uncertainSubmission}
+            testId="issue-chat-composer-work-mode-chip" />
         </div>
 
-        {enableReassign && reassignOptions.length > 0 ? (
+        {enableReassign && reassignOptions.length > 0 && companyId && agentMap ? (
+          <ComposerRunSettingsPicker
+            companyId={companyId}
+            assigneeValue={reassignTarget}
+            currentAssigneeValue={currentAssigneeValue}
+            options={reassignOptions}
+            agents={agentMap}
+            overrides={assigneeAdapterOverrides}
+            settings={runSettings}
+            onSettingsChange={setRunSettings}
+            onAssigneeChange={selectAssignee}
+            triggerRef={reassignTriggerRef}
+            renderAssigneeIdentity={(value) => {
+              const selected = value.startsWith("agent:") ? agentMap.get(value.slice(6)) : null;
+              return selected ? <AgentAvatar agent={selected} size={16} className="size-4 shrink-0" /> : null;
+            }}
+          />
+        ) : enableReassign && reassignOptions.length > 0 ? (
           <InlineEntitySelector
             ref={reassignTriggerRef}
             value={reassignTarget}
@@ -5623,7 +5727,7 @@ const IssueChatComposer = forwardRef<
             noneLabel="No responsible"
             searchPlaceholder="Search responsible..."
             emptyMessage="No responsible found."
-            onChange={setReassignTarget}
+            onChange={selectAssignee}
             className="h-8 text-xs"
             renderTriggerValue={(option) => {
               if (!option)
@@ -5663,27 +5767,28 @@ const IssueChatComposer = forwardRef<
         ) : null}
 
         {showStop ? (
-          <Button
-            size="icon-sm"
-            disabled={stopControl.stopping}
-            onClick={() => void stopControl.stop()}
-            aria-label={stopControl.stopping ? "Stopping…" : "Stop"}
-            title="Stop response"
-          >
-            {stopControl.stopping ? (
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-            ) : (
-              <Square className="h-4 w-4 fill-current" aria-hidden />
-            )}
-          </Button>
+          <ComposerStopButton
+            stopping={stopControl.stopping}
+            onStop={() => void stopControl.stop()}
+            variant="primary"
+          />
         ) : (
-          <Button
-            size="sm"
-            disabled={!canSubmit}
-            onClick={() => void handleSubmit()}
-          >
-            {submitting ? "Posting..." : "Send"}
-          </Button>
+          <>
+            {showSecondaryStop ? (
+              <ComposerStopButton
+                stopping={stopControl.stopping}
+                onStop={() => void stopControl.stop()}
+                variant="secondary"
+              />
+            ) : null}
+            <Button
+              size="sm"
+              disabled={!canSubmit}
+              onClick={() => void handleSubmit()}
+            >
+              {submitting ? "Posting..." : "Send"}
+            </Button>
+          </>
         )}
       </div>
 
@@ -5753,9 +5858,12 @@ export function IssueChatThread({
   blockedBy = [],
   liveIssueIds,
   blockerAttention = null,
+  stalledDependencies,
   successfulRunHandoff = null,
   scheduledRetry = null,
   recoveryAction = null,
+  interruption,
+  retryPreparing = false,
   onResolveRecoveryAction,
   onReissueIsolatedRecoveryAction,
   reissueIsolatedRecoveryActionPending = false,
@@ -5768,6 +5876,7 @@ export function IssueChatThread({
   canFalsePositiveRecoveryAction = false,
   legacyRecoverySourceIssue = null,
   companyId,
+  assigneeAdapterOverrides,
   projectId,
   issueStatus,
   issueAssigneeAgentId = null,
@@ -5777,7 +5886,6 @@ export function IssueChatThread({
   userProfileMap,
   onVote,
   onAdd,
-  onReviewConversation,
   onCancelRun,
   stopPending,
   stopScope,
@@ -5819,6 +5927,7 @@ export function IssueChatThread({
   onSubmitInteractionAnswers,
   onCancelInteraction,
   onSubmitInteractionVerdicts,
+  onSubmitInteractionDecision,
   composerRef,
   composerAccessory,
   issueWorkMode,
@@ -5834,8 +5943,8 @@ export function IssueChatThread({
   onRetryFailedRun: _onRetryFailedRun,
   retryFailedRunId: _retryFailedRunId,
   externalReferences,
-  linkCaseReferences = false,
 }: IssueChatThreadProps) {
+  const workspaceRetry = useCurrentWorkspaceRetry();
   const location = useLocation();
   const lastScrolledHashRef = useRef<string | null>(null);
   const didInitialHashScrollDecisionRef = useRef(false);
@@ -6075,12 +6184,44 @@ export function IssueChatThread({
     return true;
   }
 
+  const {
+    pending: submissionPending,
+    preparing: runnerPreparing,
+    attemptId: submissionAttemptId,
+    takingLonger: submissionTakingLonger,
+    begin: beginSubmission,
+    reject: rejectSubmission,
+    cancel: cancelSubmission,
+    blocked: startupBlocked,
+  } = useRunnerSubmission({
+    issueId,
+    agentId: issueAssigneeAgentId,
+    agent: agentMap?.get(issueAssigneeAgentId ?? ""),
+    blocked: Boolean(composerPause),
+    comments,
+    issueStatus,
+    runId: displayLiveRuns[0]?.id ?? null,
+    linkedRuns,
+    interruption,
+    onRefresh: onRefreshLatestComments,
+  });
   const sendComposerComment = useCallback<IssueChatThreadProps["onAdd"]>(
-    (body, reopen, reassignment, attachmentIds, clientRequestId) => {
+    async (body, reopen, reassignment, attachmentIds, clientRequestId, runSettings, nativeCommand) => {
       pendingSubmitScrollRef.current = true;
-      return onAdd(body, reopen, reassignment, attachmentIds, clientRequestId);
+      clientRequestId ??= createUuid();
+      const attempt = beginSubmission(clientRequestId, undefined, reopen);
+      try {
+        await (nativeCommand
+          ? onAdd(body, reopen, reassignment, attachmentIds, clientRequestId, runSettings, nativeCommand)
+          : runSettings
+          ? onAdd(body, reopen, reassignment, attachmentIds, clientRequestId, runSettings)
+          : onAdd(body, reopen, reassignment, attachmentIds, clientRequestId));
+      } catch (error) {
+        rejectSubmission(attempt, error);
+        throw error;
+      }
     },
-    [onAdd],
+    [onAdd, beginSubmission, rejectSubmission],
   );
   const runtime = usePaperclipIssueRuntime({
     messages,
@@ -6465,6 +6606,9 @@ export function IssueChatThread({
   const stableOnSubmitInteractionVerdicts = useStableEvent(
     onSubmitInteractionVerdicts,
   );
+  const stableOnSubmitInteractionDecision = useStableEvent(
+    onSubmitInteractionDecision,
+  );
   const stableOnUploadImage = useStableEvent(imageUploadHandler);
 
   const chatCtx = useMemo<IssueChatMessageContext>(
@@ -6490,12 +6634,12 @@ export function IssueChatThread({
       onSubmitInteractionAnswers: stableOnSubmitInteractionAnswers,
       onCancelInteraction: stableOnCancelInteraction,
       onSubmitInteractionVerdicts: stableOnSubmitInteractionVerdicts,
+      onSubmitInteractionDecision: stableOnSubmitInteractionDecision,
       onUploadImage: stableOnUploadImage,
       issueStatus,
       issueAssigneeAgentId,
       successfulRunHandoff: successfulRunHandoffWithLiveness,
       externalReferences,
-      linkCaseReferences,
     }),
     [
       feedbackDataSharingPreference,
@@ -6525,7 +6669,6 @@ export function IssueChatThread({
       issueAssigneeAgentId,
       successfulRunHandoffWithLiveness,
       externalReferences,
-      linkCaseReferences,
     ],
   );
 
@@ -6548,7 +6691,7 @@ export function IssueChatThread({
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <IssueChatCtx.Provider value={chatCtx}>
-        <div className={cn(variant === "embedded" ? "space-y-3" : "space-y-4")}>
+        <div className={cn(variant === "embedded" ? "space-y-3" : "space-y-4", ANALYTICS_MASK_CLASS)}>
           {resolvedShowJumpToLatest ? (
             <div className="flex justify-end">
               <button
@@ -6609,6 +6752,12 @@ export function IssueChatThread({
                     />
                   ))
                 )}
+                {!isRunning && !startupBlocked && issueAssigneeAgentId && (runnerPreparing || retryPreparing) ? (
+                  <TaskChatRunnerTurn items={[]} status="queued" startedAtMs={null}
+                    agent={agentMap?.get(issueAssigneeAgentId)}
+                    agentName={agentMap?.get(issueAssigneeAgentId)?.name}
+                    preparationLabel={submissionTakingLonger ? "Taking longer than usual…" : undefined} />
+                ) : null}
                 {showComposer ? (
                   <div
                     data-testid="issue-chat-thread-notices"
@@ -6621,7 +6770,7 @@ export function IssueChatThread({
                       onResume={onResumeFromBacklog}
                       resuming={resumeFromBacklogPending}
                     />
-                    {recoveryAction ? (
+                    {recoveryAction && !workspaceRetry ? (
                       <IssueRecoveryActionCard
                         action={recoveryAction}
                         agentMap={agentMap}
@@ -6691,8 +6840,10 @@ export function IssueChatThread({
                           : null
                       }
                     />
+                    <StalledDependencyNotice stalled={stalledDependencies} />
                     <IssueAssigneePausedNotice
                       agent={assignedAgent}
+                      issueStatus={issueStatus}
                       onResume={onResumeAssignee}
                       resuming={resumeAssigneePending}
                     />
@@ -6705,6 +6856,7 @@ export function IssueChatThread({
                   >
                     <IssueAssigneePausedNotice
                       agent={assignedAgent}
+                      issueStatus={issueStatus}
                       onResume={onResumeAssignee}
                       resuming={resumeAssigneePending}
                     />
@@ -6740,7 +6892,6 @@ export function IssueChatThread({
               <IssueChatComposer
                 ref={composerRef}
                 onSend={sendComposerComment}
-                onReviewConversation={onReviewConversation}
                 onImageUpload={imageUploadHandler}
                 onAttachImage={onAttachImage}
                 draftKey={draftKey}
@@ -6751,11 +6902,23 @@ export function IssueChatThread({
                 enableReassign={enableReassign}
                 reassignOptions={reassignOptions}
                 currentAssigneeValue={currentAssigneeValue}
+                companyId={companyId}
+                assigneeAdapterOverrides={assigneeAdapterOverrides}
                 suggestedAssigneeValue={suggestedAssigneeValue}
                 mentions={mentions}
                 agentMap={agentMap}
                 hasActiveRun={!!hasActiveRun}
-                onStop={hasActiveRun ? onCancelRun : undefined}
+                // A run still waiting in line or starting after submission is
+                // stoppable too: Stop cancels it before the environment boots.
+                onStop={
+                  (activeRunIds.size > 0 || (submissionPending && !startupBlocked)) && onCancelRun
+                    ? async () => {
+                        const targetedAttemptId = submissionAttemptId;
+                        await onCancelRun();
+                        cancelSubmission(targetedAttemptId);
+                      }
+                    : undefined
+                }
                 stopPending={stopPending}
                 stopScope={stopScope}
                 currentUserId={currentUserId}

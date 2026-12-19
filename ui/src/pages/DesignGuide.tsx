@@ -1,11 +1,34 @@
+import { ToolbarSearch } from "@/components/ToolbarSearch";
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
+import { SpekoPhoneLineForm } from "@/components/voice/SpekoPhoneLine";
+import { SpekoIncomingCallCard } from "@/components/voice/SpekoIncomingCalls";
+import { SpekoCallHistoryView, SpekoCallActivityItem, SpekoUnapprovedCallActivityItem } from "@/components/voice/SpekoCallHistory";
+import { SpekoPhoneCallbackForm } from "@/components/voice/SpekoPhoneCallback";
+import { SpekoProviderSetup } from "@/components/voice/SpekoProviderSetup";
+import { VoiceControls } from "@/components/voice/VoiceControls";
+import { VoiceTranscript } from "@/components/voice/VoiceTranscript";
+import { AnimatedDialogContent } from "@/components/AnimatedDialogContent";
+import { MuseConnectionDetails } from "@/components/MuseRunnerConnection";
+import { ExternalAgentPresetPicker, DotConnectionChecks, MuseConnectionChecks } from "@/components/new-agent/ExternalAgentInviteContent";
+import { AgentMailApiKeyField } from "@/features/connections/AgentMailApiKeyField";
+import { TaskBrowserFooter } from "@/components/task-side-panel/TaskBrowserFooter";
+import { TaskBrowserActivity } from "@/components/task-side-panel/TaskBrowserActivity";
+import type { TaskBrowser } from "@paperclipai/shared";
 import { DispositionRecoveryNotice } from "../components/DispositionRecoveryNotice";
+import { CloudSignIn } from "../components/CloudSignIn";
+import { CloudAccessError } from "../components/CloudAccessGate";
 import { SetupPrompt } from "./apps/chat/SetupPrompt";
 import { MediaArtifactCard } from "@/components/artifacts/MediaArtifactCard";
+
+import { SkillSourceTree } from "./skills/SkillSourceTree";
+import { SkillBinaryFile } from "../components/SkillBinaryFile";
 import { WebhookUrlWarning } from "@/components/routine-triggers/WebhookUrlWarning";
 import { SetupWizardNavigation, SetupWizardFooter } from "../components/SetupWizard";
 import { RemoteMcpDesignExample } from "@/features/connections/remote-mcp/RemoteMcpDesignExample";
+import { AgentConversationSidebar } from "@/components/AgentConversationSidebar";
 import { AgentChatPicker } from "@/components/AgentChatPicker";
 import { TaskChatProjectCreatedCard } from "@/components/task-chat/TaskChatProjectCreatedCard";
+import { TextAttachmentPreview } from "@/components/task-side-panel/TaskAttachmentPanel";
 import { AnnouncementCard } from "@/components/AnnouncementCard";
 import { announcementPreview, announcementAnimationPreview, announcementAnimationPreviewSrc } from "@/lib/announcement-preview";
 import { TaskDetailTasksPanel } from "@/components/task-detail/TaskDetailTasksPanel";
@@ -18,7 +41,11 @@ import { RepositoryEditor } from "@/components/RepositoryEditor";
 import { TaskChatRunnerActivityGroup } from "@/components/task-chat/TaskChatRunnerActivityGroup";
 import { TaskChatMarker } from "@/components/task-chat/TaskChatMarker";
 import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
+import { ComposerAddMenu, ComposerModeChip } from "@/components/task-chat/ComposerAddMenu";
+import type { IssueWorkMode } from "@paperclipai/shared";
 import { TaskTreeControlDialog, TaskTreeControlMenuItems } from "@/components/TaskTreeControls";
+import { AsanaLabelSwatchPicker, UnifiedLabelPill } from "@/components/UnifiedLabels";
+import type { AsanaLabelSwatchId, IssueLabel } from "@paperclipai/shared";
 import { useState } from "react";
 import {
   BookOpen,
@@ -47,6 +74,7 @@ import { Button } from "@/components/ui/button";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { Badge } from "@/components/ui/badge";
 import { InlineBanner } from "@/components/InlineBanner";
+import { RecoveredAttemptNotice, RecoveredRetryDisclosure } from "@/components/RecoveredRetryDisclosure";
 import { BuiltInLifecycleChip } from "@/components/BuiltInAgentBadges";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -149,16 +177,18 @@ import { EnforcementBanner } from "@/components/EnforcementBanner";
 import { ActionCard, ActionCardMobile, BindingsTable } from "@/components/actions/ActionCard";
 import { PriorityIcon } from "@/components/PriorityIcon";
 import { SHOW_TASK_PRIORITY_UI } from "@/lib/ui-flags";
-import { agentStatusDot, agentStatusDotDefault } from "@/lib/status-colors";
+import { agentStatusDot, agentStatusDotDefault, brandChipBadge } from "@/lib/status-colors";
 import { EntityRow } from "@/components/EntityRow";
 import { EmptyState } from "@/components/EmptyState";
 import { MetricCard } from "@/components/MetricCard";
 import { FilterBar, type FilterValue } from "@/components/FilterBar";
 import { InlineEditor } from "@/components/InlineEditor";
 import { PageSkeleton } from "@/components/PageSkeleton";
+import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import { Identity } from "@/components/Identity";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { IssueReferencePill } from "@/components/IssueReferencePill";
+import { LockedIssueChip } from "@/components/LockedIssueChip";
 import { MembershipAction } from "@/components/MembershipAction";
 import { IssueOutputSection } from "@/components/issue-output/IssueOutputSection";
 import { EnvironmentVariablesEditor } from "@/components/environment-variables-editor";
@@ -371,7 +401,7 @@ function EnvironmentVariablesEditorShowcase() {
     NODE_ENV: { type: "plain", value: "production" },
     GH_TOKEN: { type: "secret_ref", secretId: "dg-github", version: "latest" },
     DB_URL: { type: "secret_ref", secretId: "dg-db", version: 3 },
-    STRIPE_API_KEY: { type: "plain", value: "sk-live-51H8xL0aBcDeFgHiJkLmNoPq" },
+    STRIPE_API_KEY: { type: "plain", value: "demo-value-not-a-credential" },
   });
   return (
     <div className="max-w-(--sz-640px) rounded-md border border-border p-4">
@@ -435,6 +465,32 @@ function TaskExecutionControlsExample() {
   </div>;
 }
 
+function TaskPendingInputExample() {
+  const [open, setOpen] = useState(true);
+  const [pending, setPending] = useState(true);
+  return <div className="max-w-xl">
+    <TaskChatComposer
+      onAdd={async () => {}}
+      workMode="standard"
+      takeover={pending && open ? {
+        id: "design-question",
+        label: "Question",
+        pendingCount: 1,
+        content: <div className="space-y-3 text-sm">
+          <p>Should the agent use the existing draft?</p>
+          <div className="flex gap-2">
+            <Button size="sm" onClick={() => setPending(false)}>Use draft</Button>
+            <Button size="sm" variant="outline" onClick={() => setPending(false)}>Start fresh</Button>
+          </div>
+        </div>,
+        onDismiss: () => setOpen(false),
+        onSkip: () => setPending(false),
+      } : null}
+      pendingTakeover={pending ? { count: 1, label: "Question", onOpen: () => setOpen(true) } : null}
+    />
+  </div>;
+}
+
 function AgentChatPickerExample() {
   const [state, setState] = useState<"closed" | "empty" | "loading" | "error">("closed");
   return <div className="flex flex-wrap gap-2">
@@ -446,9 +502,20 @@ function AgentChatPickerExample() {
   </div>;
 }
 
+function ComposerActionsExample() {
+  const [mode, setMode] = useState<IssueWorkMode>("standard");
+  return <div className="flex max-w-xl items-center gap-2 rounded-xl border border-border bg-card p-3">
+    <ComposerAddMenu mode={mode} onModeChange={setMode} onAttachFile={() => {}} onGoal={() => {}} />
+    <ComposerModeChip mode={mode} onRemove={() => setMode("standard")} />
+    <span className="ml-auto text-xs text-muted-foreground">Plus menu · removable mode chip</span>
+  </div>;
+}
+
 export function DesignGuide() {
+  const [agentmailDemoKey, setAgentmailDemoKey] = useState("");
   const [wizardStep, setWizardStep] = useState(0);
   const [status, setStatus] = useState("todo");
+  const [taskQuery, setTaskQuery] = useState("");
   const [priority, setPriority] = useState("medium");
   const [selectValue, setSelectValue] = useState("in_progress");
   const [menuChecked, setMenuChecked] = useState(true);
@@ -530,6 +597,10 @@ export function DesignGuide() {
         <TaskExecutionControlsExample />
       </Section>
 
+      <Section title="Composer actions">
+        <ComposerActionsExample />
+      </Section>
+
       <Section title="Task Collection">
         <p className="max-w-prose text-sm text-muted-foreground">
           CollectionToolbar owns shared geometry while each page owns its state and behavior.
@@ -538,9 +609,11 @@ export function DesignGuide() {
         </p>
         <CollectionToolbar
           context={<span className="text-sm font-medium">Recent tasks</span>}
-          search={<Input aria-label="Search task collection example" placeholder="Search tasks..." />}
+          search={uiRefresh
+            ? <ToolbarSearch query={taskQuery} onQueryChange={setTaskQuery} label="Search task collection example" placeholder="Search tasks…" />
+            : <Input aria-label="Search task collection example" placeholder="Search tasks..." />}
           controls={<Button variant="outline" size="sm">Filter</Button>}
-          actions={<Button size="sm">New task</Button>}
+          actions={<Button size="sm" data-toolbar-primary={uiRefresh || undefined}>New task</Button>}
           feedback={<span className="text-xs text-muted-foreground">1 task · Updated newest first</span>}
         />
         <div className="overflow-hidden rounded-lg border border-border">
@@ -585,6 +658,27 @@ export function DesignGuide() {
           </div>
         </SubSection>
 
+        {uiRefresh && (
+          <SubSection title="Selection and feedback">
+            <p className="text-sm text-muted-foreground">
+              Use gray for hover, keyboard highlights and selection in both themes. Keep focus rings blue.
+              Only the viewer’s own messages use the solid chat blue.
+              Primary actions use the foreground and background pair.
+            </p>
+            <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
+              <Swatch name="Row hover" cssVar="--muted" />
+              <Swatch name="Selected item" cssVar="--selected" />
+              <Swatch name="Text selection and matches" cssVar="--selection" />
+              <Swatch name="Interactive" cssVar="--interactive" />
+              <Swatch name="Your message" cssVar="--liveness-blue" />
+              <Swatch name="Information" cssVar="--info" />
+              <Swatch name="Success" cssVar="--success" />
+              <Swatch name="Warning" cssVar="--warning" />
+              <Swatch name="Review" cssVar="--review" />
+            </div>
+          </SubSection>
+        )}
+
         <SubSection title="Sidebar">
           <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
             <Swatch name="Sidebar" cssVar="--sidebar" />
@@ -619,7 +713,11 @@ export function DesignGuide() {
 
       <Section title="Typography">
         <div className="space-y-3">
-          <h2 className="text-xl font-bold">Page Title — text-xl font-bold</h2>
+          {uiRefresh ? <>
+            <h2 className="text-section font-semibold tracking-title">Page title</h2>
+            <p className="text-copy">Conversation text</p>
+            <p className="text-label font-label">Control label</p>
+          </> : <h2 className="text-xl font-bold">Page Title — text-xl font-bold</h2>}
           <h2 className="text-lg font-semibold">Section Title — text-lg font-semibold</h2>
           <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">
             Section Heading — text-sm font-semibold uppercase tracking-wide
@@ -718,6 +816,16 @@ export function DesignGuide() {
       {/*  BADGES                                                       */}
       {/* ============================================================ */}
       <Section title="Badges">
+        {uiRefresh && (
+          <SubSection title="Counts">
+            <div className="flex flex-wrap items-center gap-2">
+              {[0, 1, 9, 16, "99+"].map(count => <Badge key={count} variant="secondary">{count}</Badge>)}
+              <Badge className="count-unread">1</Badge>
+              <Badge className="count-unread">16</Badge>
+              <Badge className="count-filter count-compact">2</Badge>
+            </div>
+          </SubSection>
+        )}
         <SubSection title="Variants">
           <div className="flex items-center gap-2 flex-wrap">
             <Badge variant="default">Default</Badge>
@@ -757,6 +865,10 @@ export function DesignGuide() {
           </div>
         </SubSection>
 
+        <SubSection title="Monitoring task">
+          <StatusIcon status="in_progress" displayStatus="monitoring" showLabel />
+          <IssueStatusBadge status="in_progress" displayStatus="monitoring" />
+        </SubSection>
         <SubSection title="Idle Slack conversation">
           <StatusIcon status="in_review" externalConversationState="waiting" showLabel />
           <IssueStatusBadge status="in_review" externalConversationState="waiting" />
@@ -812,10 +924,10 @@ export function DesignGuide() {
         <SubSection title="Run invocation badges">
           <div className="flex items-center gap-2 flex-wrap">
             {[
-              ["timer", "bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300"],
-              ["assignment", "bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300"],
-              ["on_demand", "bg-cyan-100 text-cyan-700 dark:bg-cyan-900/50 dark:text-cyan-300"],
-              ["automation", "bg-muted text-muted-foreground"],
+              ["timer", uiStyle("bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300", brandChipBadge.blue)],
+              ["assignment", uiStyle("bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300", brandChipBadge.violet)],
+              ["on_demand", uiStyle("bg-cyan-100 text-cyan-700 dark:bg-cyan-900/50 dark:text-cyan-300", brandChipBadge.blue)],
+              ["automation", uiStyle("bg-muted text-muted-foreground", brandChipBadge.gray)],
             ].map(([label, cls]) => (
               <Badge variant="ghost" key={label} className={`px-1.5 text-(length:--text-nano) ${cls}`}>
                 {label}
@@ -839,6 +951,19 @@ export function DesignGuide() {
             <IssueReferencePill issue={{ id: "demo-4", identifier: "PAP-101", title: "Blocked status", status: "blocked" }} />
             <IssueReferencePill onRemove={() => window.alert("Blocker removed")} issue={{ id: "demo-blocker", identifier: "PAP-303", title: "Hover or focus to remove blocker", status: "in_review" }} />
             <IssueReferencePill strikethrough issue={{ id: "demo-5", identifier: "PAP-202", title: "Removed (strikethrough)", status: "todo" }} />
+          </div>
+        </SubSection>
+
+        <SubSection title="LockedIssueChip">
+          <p className="text-xs text-muted-foreground">
+            Existence-only reference to a private task shown from a surface the viewer can see
+            (a blocker edge, a mention). Mono id + lock, dashed muted border,{" "}
+            <strong>no title, never a link</strong>. Falls back to &quot;Private&quot; when even the
+            identifier is withheld.
+          </p>
+          <div className="flex items-center gap-2 flex-wrap">
+            <LockedIssueChip identifier="PAP-1234" />
+            <LockedIssueChip identifier={null} />
           </div>
         </SubSection>
       </Section>
@@ -977,6 +1102,7 @@ export function DesignGuide() {
       {/*  SELECT                                                       */}
       {/* ============================================================ */}
       <Section title="Select">
+        <p className="mb-4 text-sm text-muted-foreground">Native single-value dropdowns share an inset, theme-aware caret and reserve room for it in the base stylesheet. Multiple-selection lists and controls with a custom icon keep their own appearance.</p>
         <div className="grid gap-6 md:grid-cols-2">
           <SubSection title="Default size">
             <Select value={selectValue} onValueChange={setSelectValue}>
@@ -1467,11 +1593,22 @@ export function DesignGuide() {
       {/*  IDENTITY                                                     */}
       {/* ============================================================ */}
       <Section title="Agent personas">
+        {uiRefresh && (
+          <SubSection title="Compact 3D portraits">
+            <div className="flex flex-wrap gap-3">
+              {AGENT_PALETTE_IDS.map(palette => (
+                <AgentAvatar key={palette} agent={{ appearance: appearanceForPalette(palette) }} size={32} label={palette} />
+              ))}
+            </div>
+          </SubSection>
+        )}
         <SubSection title="Stable palette identities">
           <div className="flex flex-wrap gap-3">{AGENT_PALETTE_IDS.map(palette => <AgentAvatar key={palette} appearance={appearanceForPalette(palette)} size={48} label={palette} />)}</div>
         </SubSection>
         <SubSection title="Onboarding and live character">
-          <p className="text-sm text-muted-foreground">Place one live character beside the agent name. Onboarding uses a larger padded frame. Onboarding and agent headers follow the pointer across the page; other placements track within their region. Full-page examples are in Storybook under Agents / Personas / Full pages.</p>
+          <p className="text-sm text-muted-foreground">Place one live character beside the agent name. Onboarding uses a larger padded frame. {uiRefresh
+            ? "Onboarding, agent headers and the selected chat contact follow the pointer across the page. Other chat contacts stay still."
+            : "Onboarding and agent headers follow the pointer across the page; other placements track within their region."} Full-page examples are in Storybook under Agents / Personas / Full pages.</p>
           <div className="flex gap-4"><AgentCharacter muted state="sleepy" motion="still" size={128} /><AgentCharacter size={128} /></div>
         </SubSection>
       </Section>
@@ -1659,6 +1796,13 @@ export function DesignGuide() {
         </SubSection>
         <SubSection title="Agent chat picker">
           <AgentChatPickerExample />
+          <SubSection title="Agent conversation sidebar">
+            <div className="flex flex-wrap gap-4">
+              <div className="h-96 w-60"><AgentConversationSidebar agents={[]} onSelect={() => {}} onBrowse={() => {}} /></div>
+              <div className="h-96 w-60"><AgentConversationSidebar agents={[]} loading /></div>
+              <div className="h-96 w-60"><AgentConversationSidebar agents={[]} error={new Error("Unavailable")} onRetry={() => {}} /></div>
+            </div>
+          </SubSection>
         </SubSection>
         <SubSection title="Sidebar nav items">
           <p className="text-sm text-muted-foreground">
@@ -1817,6 +1961,16 @@ export function DesignGuide() {
             <PageSkeleton variant="detail" />
           </div>
         </SubSection>
+        <SubSection title="Task conversation loading">
+          <div className="grid gap-6 md:grid-cols-2">
+            <div className="relative h-96 overflow-hidden rounded-md border border-border">
+              <TaskChatLoadingShell mobile={false} streamlined coordinator={false} />
+            </div>
+            <div className="coordinator-workspace relative h-96 overflow-hidden rounded-md border border-border">
+              <TaskChatLoadingShell mobile streamlined coordinator />
+            </div>
+          </div>
+        </SubSection>
       </Section>
 
       {/* ============================================================ */}
@@ -1968,7 +2122,7 @@ export function DesignGuide() {
             ["[", "Toggle Sidebar"],
             ["]", "Toggle Properties Panel"],
 
-            ["Cmd+Enter / Ctrl+Enter", "Submit markdown comment"],
+            ["Enter / Shift+Enter", "Submit task message / add a new line (Command/Ctrl+Enter is available in Experimental settings)"],
           ].map(([key, desc]) => (
             <div key={key} className="flex items-center justify-between px-4 py-2">
               <span className="text-muted-foreground">{desc}</span>
@@ -2147,6 +2301,12 @@ export function DesignGuide() {
         </SubSection>
       </Section>
 
+      <Section title="GitHub skill sources">
+        <p className="text-sm text-muted-foreground">The shared FileTree explorer layout puts disclosure controls beside selection, with compact folder chains, equal-height rows, inline skill descriptions, and trailing status badges. Folders select descendant packages; package checkboxes select only that package, independently of nested skills. Included files use aligned rows without individual checkboxes (`getCheckboxState` returns null); package rows use `renderNodeExtra` for file counts and inspection. Use arrow keys to navigate and Space to select.</p>
+        <SkillSourceTreeShowcase />
+        <SkillBinaryFile file={{ skillId: "example", path: "assets/example.bin", kind: "asset", content: "AAECAw==", encoding: "base64", language: null, markdown: false, editable: false }} />
+      </Section>
+
       <Section title="Source Repositories">
         <SubSection title="Empty and disconnected">
           <RepositoryEditor selected={[]} onChange={() => {}} state="disconnected" onConnect={() => {}} onRetry={() => {}} />
@@ -2176,7 +2336,7 @@ export function DesignGuide() {
             <TaskDetailTasksPanel
               subtasks={[DESIGN_GUIDE_TASK]}
               createdTasks={[
-                { ...DESIGN_GUIDE_TASK, projectId: "design-board", project: { id: "design-board", name: "Board UI" } as Issue["project"] },
+                { ...DESIGN_GUIDE_TASK, projectId: "design-board", project: { id: "design-board", name: "Web app" } as Issue["project"] },
                 { ...DESIGN_GUIDE_TASK, id: "design-followup", identifier: "PAP-428", title: "Write release notes", status: "todo", projectId: null },
               ]}
               projects={[]}
@@ -2197,6 +2357,11 @@ export function DesignGuide() {
         <p className="text-sm text-muted-foreground">Storybook’s Recovery notice stories show the actionable, pending, acknowledged, unavailable, failed, and mobile states using this production component.</p>
       </Section>
 
+      <Section title="Pending task input above composer">
+        <p className="mb-3 text-sm text-muted-foreground">A decision card sits above the ordinary message composer. Dismiss the card to keep a reopen control, or resolve it to clear the pending state.</p>
+        <TaskPendingInputExample />
+      </Section>
+
       <Section title="Execution recovery">
         <p className="text-sm text-muted-foreground">
           Recovery runs in the background. Task lists keep their ordinary status without
@@ -2204,6 +2369,16 @@ export function DesignGuide() {
           recovery. Recovery decisions and attempts belong in the run log;
           there is no execution status card or reconciliation form.
         </p>
+        <p className="text-sm text-muted-foreground">
+          When retained-file recovery needs another authorized request, the source task and
+          run inspector offer Recover saved files. This queues the existing file-preservation
+          worker. Work remains held until the server verifies the saved files; a queued
+          acknowledgement does not mean that recovery finished.
+        </p>
+      </Section>
+
+      <Section title="Cloud sign-in unavailable">
+        <CloudSignIn cloud={{ managed: true, managedBy: "paperclip-cloud", cloudBaseUrl: null, stackSlug: null }} returnTo="/" />
       </Section>
 
       <Section title="Saved provider API keys">
@@ -2212,9 +2387,48 @@ export function DesignGuide() {
         <SavedProviderKeySelect options={[]} value="" onChange={() => {}} loading={false} error />
       </Section>
 
+      <Section title="Voice conversations">
+        <div className="flex flex-col gap-6">
+          <VoiceControls state="working" agentName="Company Phone Agent" onStart={() => {}} onMute={() => {}} onEnd={() => {}} onResumeAudio={() => {}} />
+          <VoiceControls state="failed" agentName="Company Phone Agent" error="Microphone access was denied. Allow access in your browser, then try again." onStart={() => {}} onMute={() => {}} onEnd={() => {}} onResumeAudio={() => {}} />
+          <VoiceTranscript agentName="Company Phone Agent" entries={[
+            { id: "ack", source: "agent", text: "I’m checking that now.", final: true },
+            { id: "followup", source: "user", text: "Include the revised delivery address too.", final: true },
+          ]} />
+        </div>
+      </Section>
+
+      <Section title="Speko provider setup">
+        <SpekoPhoneCallbackForm onSave={() => {}} />
+        <SpekoCallHistoryView onRetry={() => {}} />
+        <div className="divide-y divide-border border-y border-border">
+          <SpekoCallActivityItem presentation="activity" entry={{session: {id: "demo-call", companyId: "demo", endpointId: "demo", issueId: "demo-task", assignedAgentId: "demo-agent", state: "ended", mode: "browser", generation: 1, callerAuthority: "member", replyCursor: 0, createdAt: "2026-10-07T17:00:00Z", expiresAt: "2026-10-07T17:10:00Z", endedAt: "2026-10-07T17:02:00Z", errorCode: null}, report: {status: "pending", costMicroUsd: null, durationSeconds: null, updatedAt: null, transcript: []}}} />
+          <SpekoUnapprovedCallActivityItem presentation="activity" call={{id: "demo-missed", state: "expired", createdAt: "2026-10-07T17:00:00Z", updatedAt: "2026-10-07T17:02:00Z"}} />
+        </div>
+        <SpekoPhoneLineForm onRefresh={() => {}} onSave={() => {}} />
+        <SpekoIncomingCallCard call={{id: "demo", state: "awaiting_approval", approvalCode: "123456", createdAt: "2026-10-07T17:00:00Z", expiresAt: "2026-10-07T17:02:00Z", sessionId: null}} onDecide={() => {}} />
+        <SpekoProviderSetup agentName="Company Phone Agent" callbackUrl="https://paperclip.example/api/voice-webhooks/example/tools" credentials={{}} onChange={() => {}} onConnect={() => {}} />
+      </Section>
+
+      <Section title="External agent invitation">
+        <p className="text-sm text-muted-foreground">Match the harness picker with provider cards. Connection checks reflect confirmed server evidence. AnimatedDialogContent resizes to its content using motion tokens and respects reduced motion.</p>
+        <ExternalAgentPresetPicker onSelect={() => {}} />
+        <DotConnectionChecks state={{ phase: "testing" }} />
+        <ExternalAgentPresetPicker museEnabled onSelect={() => {}} />
+        <MuseConnectionChecks state={{ paired: true, receiverDetected: true, backgroundReplyVerified: false, ready: false }} />
+        <MuseConnectionChecks state={{ paired: true, receiverDetected: true, backgroundReplyVerified: true, ready: false, problem: "agent_unavailable" }} />
+        <MuseConnectionChecks state={{ paired: true, receiverDetected: true, backgroundReplyVerified: true, ready: true }} />
+        <MuseConnectionDetails connection={{ enabled: false, publicOrigin: null, agentStatus: "idle", agentLifecycleState: "ready", canConfigureConnection: true, binding: null, usage: null, cost: null }} onTest={() => {}} onRepair={() => {}} onPause={() => {}} onDisconnect={() => {}} onRefresh={() => {}} onAttest={() => {}} />
+        <Dialog><DialogTrigger asChild><Button variant="outline">Preview invitation modal</Button></DialogTrigger>
+          <AnimatedDialogContent><div className="space-y-4 p-6"><DialogTitle>Invite an external agent</DialogTitle><DialogDescription>Choose an agent you already use.</DialogDescription><ExternalAgentPresetPicker onSelect={() => {}} /></div></AnimatedDialogContent>
+        </Dialog>
+      </Section>
+
       <Section title="Browser setup prompt">
-        <p className="text-sm text-muted-foreground">A shared copy action for provider setup instructions. Confirms success inline and offers selectable text if clipboard access fails.</p>
+        <p className="text-sm text-muted-foreground">Use AgentSetupPrompt for prompts handed to an external agent: connections, webhook setup, onboarding, and task handoffs. One click copies the complete prompt, opens its preview, and confirms success inline; clipboard failures offer selectable text.</p>
         <SetupPrompt prompt="Design guide example. This is a preview, not a real provider setup request." />
+        <p className="text-sm text-muted-foreground">For a named recipient, pass the optional agent name and logo. The same copy feedback, preview, and manual clipboard recovery apply.</p>
+        <SetupPrompt prompt="Design guide example for Dot. No live pairing code." label="Copy setup prompt" title="Connect your Dot" agent={{ name: "Dot", src: "/brands/adapters/openai-dot.svg" }} />
       </Section>
 
       <Section title="Connection Intent">
@@ -2224,7 +2438,8 @@ export function DesignGuide() {
           the full-page Apps setup; this card owns only audience, dialog, and task refresh behavior.
           Pending connections stay in the timeline beside a usable composer. The independently
           addressable Connections/In-task connections stories cover access, OAuth recovery, narrow
-          layouts, completion, and historical outcomes.
+          layouts, completion, and historical outcomes. AgentMail uses an inline API-key field
+          with fixed access defaults; its field and direct key-page link are shared with Apps setup.
         </p>
         <div className="grid gap-4 xl:grid-cols-3">
           <IssueThreadInteractionCard
@@ -2239,6 +2454,14 @@ export function DesignGuide() {
             interaction={connectedConnectionIntentInteraction}
             currentUserId={issueThreadInteractionFixtureMeta.currentUserId}
           />
+        </div>
+      </Section>
+
+      <Section title="AgentMail API key">
+        <p className="text-sm text-muted-foreground">AgentMail setup has two steps: pick an agent, then pick an email address. Ask for the API key alongside the agent only when needed. Keep address errors beside the field and additional settings under Advanced options.</p>
+        <p className="text-sm text-muted-foreground">Preview only. This field does not save or submit a credential.</p>
+        <div className="max-w-md">
+          <AgentMailApiKeyField value={agentmailDemoKey} onChange={setAgentmailDemoKey} />
         </div>
       </Section>
 
@@ -2320,7 +2543,63 @@ export function DesignGuide() {
           <InlineBanner tone="info" compact>
             Compact variant for embedding inside dialogs and modals.
           </InlineBanner>
+          <RecoveredRetryDisclosure count={1} expanded={false} onToggle={() => {}} />
+          <RecoveredAttemptNotice winnerRunId="8f4a21c9-0000-0000-0000-000000000000" agentRouteId="codie" />
         </div>
+      </Section>
+
+      <Section title="Text attachment tabs">
+        <p className="text-sm text-muted-foreground">Uploaded text opens in a named task tab. Markdown offers Rendered and Raw icon controls; every text file has a download action.</p>
+        <div className="grid gap-4 md:grid-cols-2">
+          <TextAttachmentPreview title="README.md" text={"# Project notes\n\nReview the **original** file."} markdown downloadUrl="data:text/markdown,%23%20Project%20notes" />
+          <TextAttachmentPreview title="notes.txt" text="Plain text stays literal: <example>" markdown={false} downloadUrl="data:text/plain,Plain%20text" />
+        </div>
+      </Section>
+
+      <Section title="Connection recovery">
+        <SubSection title="Waiting for server">
+          <CloudAccessError temporary retrying={false} onRetry={() => undefined} />
+        </SubSection>
+        <SubSection title="Checking connection">
+          <CloudAccessError temporary retrying onRetry={() => undefined} />
+        </SubSection>
+        <SubSection title="Access check failed">
+          <CloudAccessError temporary={false} retrying={false} onRetry={() => undefined} />
+        </SubSection>
+      </Section>
+
+      <Section title="Browser session footer">
+        <p className="text-sm text-muted-foreground">Fit to pane follows the visible panel. Fixed viewport presets and session actions live in the footer menu. Costs stay in task reporting. The idle countdown appears only in the final five minutes. Full panel, activity, and settings states are in Storybook under Browser Use.</p>
+        {(["running", "idle", "closing-soon", "closed"] as const).map((state) => (
+          <SubSection key={state} title={state === "closing-soon" ? "Closing soon" : state}>
+            <TaskBrowserFooter
+              browser={{
+                id: "design-browser", sessionId: "design-session", issueId: "design-task",
+                status: state === "closing-soon" ? "idle" : state,
+                runStatus: "completed", progress: null, error: null, costCents: 15,
+                idleDeadline: new Date(state === "closing-soon" ? 282000 : 600000).toISOString(),
+                expiresAt: null, createdAt: new Date(0).toISOString(),
+              } satisfies TaskBrowser}
+              now={0}
+              onControl={() => {}}
+              onReconnect={() => {}}
+              onResize={() => {}}
+            />
+          </SubSection>
+        ))}
+      </Section>
+
+      <Section title="Browser activity in the task feed">
+        <p className="text-sm text-muted-foreground">Each browser appears once at its opening time among the task messages. Its status updates in place; the action opens its side-panel tab.</p>
+        {(["starting", "running", "idle", "closed", "failed"] as const).map((status) => (
+          <SubSection key={status} title={status}>
+            <TaskBrowserActivity browser={{
+              id: `design-${status}`, sessionId: `design-${status}`, issueId: "design-task", status,
+              runStatus: "completed", progress: null, error: null, costCents: 0,
+              idleDeadline: null, expiresAt: null, createdAt: new Date(0).toISOString(),
+            }} onOpen={() => {}} />
+          </SubSection>
+        ))}
       </Section>
 
       <Section title="Media artifacts">
@@ -2333,6 +2612,10 @@ export function DesignGuide() {
 
       <Section title="AI Connections">
         <AiConnectionDesignExamples />
+      </Section>
+
+      <Section title="Unified Labels & Asana Swatch Picker">
+        <UnifiedLabelsDesignShowcase />
       </Section>
 
       <Section title="Built-in Agent Lifecycle Chips">
@@ -2353,6 +2636,48 @@ export function DesignGuide() {
           pending-approval / paused / ready states of a feature that depends on a built-in agent.
         </p>
       </Section>
+    </div>
+  );
+}
+
+function SkillSourceTreeShowcase() {
+  const candidates = [
+    { path: ".agents/review/SKILL.md", name: "Review", description: "Review changes before release.", error: null, inspection: { requirements: null, references: [], warnings: [], files: [
+      { path: "SKILL.md", kind: "skill", sizeBytes: 120, encoding: "utf8" as const, executable: false },
+      { path: "scripts/check.sh", kind: "script", sizeBytes: 45, encoding: "utf8" as const, executable: true },
+    ] } },
+    { path: ".agents/review/nested/SKILL.md", name: "Nested skill", description: "An independently selected package.", error: null, note: "New skill" },
+    { path: "broken/SKILL.md", name: "Needs attention", description: null, error: "Missing required description." },
+  ];
+  const [selected, setSelected] = useState(new Set(candidates.map(skill => skill.path)));
+  const [excluded, setExcluded] = useState<string[]>([]);
+  return <SkillSourceTree candidates={candidates} selected={selected} excludedFolders={excluded} onChange={(paths, folders) => { setSelected(paths); setExcluded(folders); }} />;
+}
+
+function UnifiedLabelsDesignShowcase() {
+  const [swatch, setSwatch] = useState<AsanaLabelSwatchId>("emerald");
+  const sampleCatalog: IssueLabel[] = [
+    { id: "dg-bug", companyId: "dg", name: "Bug", labelKey: "bug", labelValue: null, color: "coral", createdAt: new Date(0), updatedAt: new Date(0) },
+    { id: "dg-review", companyId: "dg", name: "Needs Review", labelKey: "needs-review", labelValue: null, color: "amber", createdAt: new Date(0), updatedAt: new Date(0) },
+    { id: "dg-stage", companyId: "dg", name: "stage=verified", labelKey: "stage", labelValue: "verified", color: swatch, createdAt: new Date(0), updatedAt: new Date(0) },
+  ];
+  return (
+    <div className="space-y-4">
+      <p className="text-sm text-muted-foreground">
+        Tags are stored as empty-string values in <span className="font-mono">issues.kv_labels</span> alongside structured key-values. Both tags and individual <span className="font-mono">key=value</span> options can carry an Asana-style 16-swatch color.
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <UnifiedLabelPill labelKey="bug" value="" catalog={sampleCatalog} />
+        <UnifiedLabelPill labelKey="needs-review" value="" catalog={sampleCatalog} />
+        <UnifiedLabelPill labelKey="smoke-tested" value="" catalog={sampleCatalog} />
+        <UnifiedLabelPill labelKey="stage" value="verified" catalog={sampleCatalog} />
+        <UnifiedLabelPill labelKey="worker" value="codex-2" catalog={sampleCatalog} />
+        <UnifiedLabelPill labelKey="paperclip.source" value="sentry" catalog={sampleCatalog} />
+        <UnifiedLabelPill labelKey="stage" value="verified" catalog={sampleCatalog} size="compact" />
+      </div>
+      <div className="max-w-xs rounded-md border border-border bg-popover p-3">
+        <AsanaLabelSwatchPicker value={swatch} onChange={setSwatch} targetLabel="stage=verified" scopeHint="Option color" />
+      </div>
     </div>
   );
 }

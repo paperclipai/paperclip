@@ -1,17 +1,20 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Loader2, Settings2, X } from "lucide-react";
 import type { Agent, AttentionItem } from "@paperclipai/shared";
 import { useParams } from "@/lib/router";
 import { attentionApi } from "../api/attention";
-import { agentsApi } from "../api/agents";
 import { authApi } from "../api/auth";
 import { decisionQueuesApi } from "../api/decisionQueues";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useToastActions } from "../context/ToastContext";
 import { useInboxDismissals } from "../hooks/useInboxBadge";
+import { usePageContentReady } from "../hooks/usePageContentReady";
+import { companyAgentsQuery } from "../lib/company-agents-query";
 import { queryKeys } from "../lib/queryKeys";
+import { attentionObligationEvidence, foldAttentionObligations } from "../lib/attention-obligations";
 import {
   ATTENTION_AGING_DAYS,
   attentionIsAging,
@@ -38,6 +41,8 @@ import {
 } from "../lib/attention";
 import { cn } from "../lib/utils";
 import { PageSkeleton } from "../components/PageSkeleton";
+import { QueryErrorState, isQueryViewSettled, useQueryView } from "../components/QueryView";
+import { describeError } from "../api/errors";
 import { AttentionQueueRow } from "../components/AttentionQueueRow";
 import { DecisionsToolbar } from "../components/DecisionsToolbar";
 import { Curtain, AgingItemRow } from "../components/DecisionShelf";
@@ -68,9 +73,14 @@ export function DecisionQueuePage() {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const { dismiss, snooze } = useInboxDismissals(selectedCompanyId);
 
+  const [searchQuery, setSearchQuery] = useState("");
+
   // Toolbar preferences (persisted to localStorage, shared with the desk).
   const [groupBy, setGroupBy] = useState<AttentionGroupBy>(() => loadAttentionGroupBy());
-  const [sortOrder, setSortOrder] = useState<AttentionSortOrder>(() => loadAttentionSortOrder());
+  const [sortOrder, setSortOrder] = useState<AttentionSortOrder>(() => {
+    const saved = loadAttentionSortOrder();
+    return saved === "priority" ? "newest" : saved;
+  });
   const [filters, setFilters] = useState<AttentionFilterState>(() => defaultAttentionFilterState);
   const [collapsedGroupKeys, setCollapsedGroupKeys] = useState<Set<string>>(() => new Set());
   const [agingOpen, setAgingOpen] = useState(false);
@@ -91,11 +101,7 @@ export function DecisionQueuePage() {
   });
   const queue = useMemo(() => queues?.find((q) => q.key === queueKey) ?? null, [queues, queueKey]);
 
-  const {
-    data: feed,
-    isLoading,
-    error,
-  } = useQuery({
+  const feedQuery = useQuery({
     queryKey: [
       ...queryKeys.attention(selectedCompanyId!),
       "queue",
@@ -107,10 +113,14 @@ export function DecisionQueuePage() {
     enabled: !!selectedCompanyId && !!queueKey,
     refetchOnWindowFocus: true,
   });
+  const { data: feed, isLoading } = feedQuery;
+  const feedView = useQueryView(feedQuery);
+  usePageContentReady(!selectedCompanyId || !queueKey || isQueryViewSettled(feedView.kind), null, {
+    enabled: Boolean(selectedCompanyId && queueKey),
+  });
 
   const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId ?? ""),
     enabled: !!selectedCompanyId,
   });
   const { data: session } = useQuery({
@@ -142,9 +152,11 @@ export function DecisionQueuePage() {
     [feed?.generatedAt],
   );
 
+  // One card for each obligation (PAP-749 Rule 11): evidence folds into its lead.
+  const obligations = useMemo(() => foldAttentionObligations(feed?.items ?? []), [feed]);
   const activeItems = useMemo(
-    () => (feed?.items ?? []).filter((item) => !(item.dismissal?.isActive ?? false)),
-    [feed],
+    () => obligations.cards.filter((item) => !(item.dismissal?.isActive ?? false)),
+    [obligations],
   );
 
   // Aging shelf (§4.4): items the server flags as idle past retention leave the
@@ -159,13 +171,13 @@ export function DecisionQueuePage() {
   // when something carries an explicit due decide-by); any explicit group-by keeps
   // the Inbox-style activity grouping.
   const groups = useMemo<AttentionGroup[]>(() => {
-    const filtered = filterAttentionItems(listItems, filters);
+    const filtered = filterAttentionItems(listItems, filters, searchQuery);
     if (groupBy === "none") {
       return buildDeskShelves(filtered, now);
     }
     const sorted = sortAttentionItems(filtered, sortOrder);
     return groupAttentionItems(sorted, groupBy);
-  }, [listItems, filters, sortOrder, groupBy, now]);
+  }, [listItems, filters, searchQuery, sortOrder, groupBy, now]);
 
   const visibleCount = useMemo(() => groups.reduce((sum, group) => sum + group.items.length, 0), [groups]);
 
@@ -206,7 +218,7 @@ export function DecisionQueuePage() {
     onError: (err) =>
       pushToast({
         title: "Could not update seeding",
-        body: err instanceof Error ? err.message : "Please try again.",
+        body: describeError(err).body,
         tone: "error",
       }),
   });
@@ -214,20 +226,35 @@ export function DecisionQueuePage() {
   if (!selectedCompanyId) {
     return <p className="text-sm text-muted-foreground">Select an organization first.</p>;
   }
-  if (isLoading) {
+  // Keep a loaded queue on screen through a failed refetch; only a real
+  // failure, or an outage before the first load, replaces the page.
+  if (isLoading || feedView.kind === "reconnecting") {
     return <PageSkeleton variant="approvals" />;
+  }
+  if (feedView.kind === "error") {
+    return (
+      <QueryErrorState
+        size="page"
+        error={feedView.error}
+        action="load this queue"
+        onRetry={feedView.retry}
+        retrying={feedView.isFetching}
+      />
+    );
   }
 
   const isEmpty = activeItems.length === 0;
 
   return (
     <div className="max-w-3xl space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="space-y-4">
         <div className="min-w-0">
           <h1 className="text-xl font-bold">{queue?.title ?? queueKey}</h1>
           {queue?.description && <p className="mt-0.5 text-sm text-muted-foreground">{queue.description}</p>}
         </div>
         <DecisionsToolbar
+          query={searchQuery}
+          onQueryChange={setSearchQuery}
           visibleCount={visibleCount}
           filterOptions={filterOptions}
           filters={filters}
@@ -260,8 +287,6 @@ export function DecisionQueuePage() {
         />
       )}
 
-      {error && <p className="text-sm text-destructive">{(error as Error).message}</p>}
-
       {isEmpty ? (
         <div className="rounded-xl border border-dashed border-border py-14 text-center">
           <p className="text-sm font-medium text-foreground">This queue is empty.</p>
@@ -273,8 +298,8 @@ export function DecisionQueuePage() {
         <div className="space-y-4">
           {visibleCount === 0 ? (
             <div className="rounded-xl border border-dashed border-border py-10 text-center">
-              <p className="text-sm font-medium text-foreground">No decisions match your filters.</p>
-              <p className="mt-1 text-xs text-muted-foreground">Adjust or clear the filters to see the rest.</p>
+              <p className="text-sm font-medium text-foreground">No decisions match your search or filters.</p>
+              <p className="mt-1 text-xs text-muted-foreground">Adjust or clear your search and filters to see the rest.</p>
             </div>
           ) : (
             groups.map((group) => {
@@ -289,7 +314,7 @@ export function DecisionQueuePage() {
                       collapsed={collapsed}
                       onToggle={() => toggleGroupCollapse(group.key)}
                       trailing={
-                        <span className="text-xs tabular-nums text-muted-foreground">{group.items.length}</span>
+                        <span className="count-badge text-xs tabular-nums text-muted-foreground">{group.items.length}</span>
                       }
                     />
                   )}
@@ -306,9 +331,10 @@ export function DecisionQueuePage() {
                           currentUserId={currentUserId}
                           expanded={expandedId === item.id}
                           onToggleExpand={handleToggleExpand}
-                          onDismiss={(next) => dismiss(next.dismissalKey)}
-                          onSnooze={(next, until) => snooze(next.dismissalKey, until)}
+                          onDismiss={(next) => dismiss(next.dismissalKey, next.changeFingerprint)}
+                          onSnooze={(next, until) => snooze(next.dismissalKey, until, next.changeFingerprint)}
                           onExcluded={invalidate}
+                          evidence={attentionObligationEvidence(obligations, item)}
                         />
                       ))}
                     </div>
@@ -339,8 +365,9 @@ export function DecisionQueuePage() {
                   currentUserId={currentUserId}
                   expanded={expandedId === item.id}
                   onToggleExpand={handleToggleExpand}
-                  onDismiss={(next) => dismiss(next.dismissalKey)}
-                  onSnooze={(next, until) => snooze(next.dismissalKey, until)}
+                  onDismiss={(next) => dismiss(next.dismissalKey, next.changeFingerprint)}
+                  onSnooze={(next, until) => snooze(next.dismissalKey, until, next.changeFingerprint)}
+                  evidence={attentionObligationEvidence(obligations, item)}
                 />
               ))}
             </Curtain>
@@ -416,6 +443,7 @@ function QueueItemRow({
   onDismiss,
   onSnooze,
   onExcluded,
+  evidence,
 }: {
   item: AttentionItem;
   companyId: string;
@@ -428,6 +456,7 @@ function QueueItemRow({
   onDismiss: (item: AttentionItem) => void;
   onSnooze: (item: AttentionItem, snoozedUntil: string) => void;
   onExcluded: () => void;
+  evidence: readonly AttentionItem[];
 }) {
   const { pushToast } = useToastActions();
   const [open, setOpen] = useState(false);
@@ -451,7 +480,7 @@ function QueueItemRow({
     onError: (err) =>
       pushToast({
         title: "Could not exclude",
-        body: err instanceof Error ? err.message : "Please try again.",
+        body: describeError(err).body,
         tone: "error",
       }),
   });
@@ -472,7 +501,7 @@ function QueueItemRow({
               value={reason}
               onChange={(event) => setReason(event.target.value)}
               placeholder="Reason (optional)…"
-              className="min-h-16 w-full rounded-sm border border-border bg-background px-2 py-1 text-xs"
+              className={`min-h-16 w-full rounded-sm border ${uiStyle("border-border", "field-outline")} bg-background px-2 py-1 text-xs`}
             />
             <div className="flex justify-end gap-1">
               <Button type="button" variant="ghost" size="xs" onClick={() => setOpen(false)}>
@@ -503,6 +532,7 @@ function QueueItemRow({
         agents={agents}
         showTriage
         currentUserId={currentUserId}
+        evidence={evidence}
       />
     </div>
   );

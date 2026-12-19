@@ -1,5 +1,4 @@
-import { createHash } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   chatEndpointResources,
   chatIdentityLinks,
@@ -21,7 +20,22 @@ export async function slackAuthorizationRevision(
   agentId: string,
   userId: string,
 ) {
-  const values = await Promise.all([
+  const bindingAppliesToAgent = sql`(${toolProfileBindings.targetType} <> 'agent' or ${toolProfileBindings.targetId} = ${agentId})`;
+  const profileBoundToAgent = (profileId: typeof toolProfiles.id | typeof toolProfileEntries.profileId) => sql`exists (
+    select 1 from ${toolProfileBindings}
+    where ${toolProfileBindings.companyId} = ${companyId}
+      and ${toolProfileBindings.profileId} = ${profileId}
+      and ${bindingAppliesToAgent}
+  )`;
+  const selectorAppliesTo = (key: "connectionId" | "agentId", expected: string) => {
+    const field = sql.raw(`'${key}'`);
+    return sql`(
+      coalesce(jsonb_typeof(${toolPolicies.selectors}->${field}), '') <> 'string'
+      or ${toolPolicies.selectors}->>${field} = ''
+      or ${toolPolicies.selectors}->>${field} = ${expected}
+    )`;
+  };
+  const queries = [
     db
       .select({
         id: chatEndpointResources.id,
@@ -34,14 +48,12 @@ export async function slackAuthorizationRevision(
           eq(chatEndpointResources.companyId, companyId),
           eq(chatEndpointResources.endpointId, endpointId),
         ),
-      )
-      .orderBy(chatEndpointResources.id),
+      ),
     db
       .select({
         id: chatIdentityLinks.id,
         status: chatIdentityLinks.status,
         user: chatIdentityLinks.paperclipUserId,
-        updatedAt: chatIdentityLinks.updatedAt,
       })
       .from(chatIdentityLinks)
       .where(
@@ -50,13 +62,12 @@ export async function slackAuthorizationRevision(
           eq(chatIdentityLinks.endpointId, endpointId),
           eq(chatIdentityLinks.paperclipUserId, userId),
         ),
-      )
-      .orderBy(chatIdentityLinks.id),
+      ),
     db
       .select({
         id: connectionGrants.id,
         status: connectionGrants.status,
-        updatedAt: connectionGrants.updatedAt,
+        kind: connectionGrants.kind,
       })
       .from(connectionGrants)
       .where(
@@ -65,8 +76,7 @@ export async function slackAuthorizationRevision(
           eq(connectionGrants.connectionId, connectionId),
           eq(connectionGrants.subjectUserId, userId),
         ),
-      )
-      .orderBy(connectionGrants.id),
+      ),
     db
       .select({
         id: toolCatalogEntries.id,
@@ -80,33 +90,91 @@ export async function slackAuthorizationRevision(
           eq(toolCatalogEntries.companyId, companyId),
           eq(toolCatalogEntries.connectionId, connectionId),
         ),
-      )
-      .orderBy(toolCatalogEntries.id),
+      ),
     db
-      .select()
+      .select({
+        id: toolPolicies.id,
+        policyType: toolPolicies.policyType,
+        priority: toolPolicies.priority,
+        enabled: toolPolicies.enabled,
+        selectors: toolPolicies.selectors,
+        conditions: toolPolicies.conditions,
+        config: toolPolicies.config,
+      })
       .from(toolPolicies)
-      .where(eq(toolPolicies.companyId, companyId))
-      .orderBy(toolPolicies.id),
+      .where(
+        and(
+          eq(toolPolicies.companyId, companyId),
+          selectorAppliesTo("connectionId", connectionId),
+          selectorAppliesTo("agentId", agentId),
+        ),
+      ),
     db
-      .select()
+      .select({
+        id: toolProfiles.id,
+        profileKey: toolProfiles.profileKey,
+        status: toolProfiles.status,
+        defaultAction: toolProfiles.defaultAction,
+        metadataSource: sql<unknown>`${toolProfiles.metadata}->'source'`,
+        metadataConnectionId: sql<unknown>`${toolProfiles.metadata}->'connectionId'`,
+        metadataAgentId: sql<unknown>`${toolProfiles.metadata}->'agentId'`,
+      })
       .from(toolProfiles)
-      .where(eq(toolProfiles.companyId, companyId))
-      .orderBy(toolProfiles.id),
+      .where(
+        and(
+          eq(toolProfiles.companyId, companyId),
+          profileBoundToAgent(toolProfiles.id),
+        ),
+      ),
     db
-      .select()
+      .select({
+        id: toolProfileEntries.id,
+        profileId: toolProfileEntries.profileId,
+        selectorType: toolProfileEntries.selectorType,
+        effect: toolProfileEntries.effect,
+        applicationId: toolProfileEntries.applicationId,
+        connectionId: toolProfileEntries.connectionId,
+        catalogEntryId: toolProfileEntries.catalogEntryId,
+        toolName: toolProfileEntries.toolName,
+        riskLevel: toolProfileEntries.riskLevel,
+        conditions: toolProfileEntries.conditions,
+      })
       .from(toolProfileEntries)
-      .where(eq(toolProfileEntries.companyId, companyId))
-      .orderBy(toolProfileEntries.id),
+      .where(
+        and(
+          eq(toolProfileEntries.companyId, companyId),
+          sql`(${toolProfileEntries.selectorType} <> 'connection' or ${toolProfileEntries.connectionId} is null or ${toolProfileEntries.connectionId} = ${connectionId})`,
+          profileBoundToAgent(toolProfileEntries.profileId),
+        ),
+      ),
     db
-      .select()
+      .select({
+        id: toolProfileBindings.id,
+        profileId: toolProfileBindings.profileId,
+        targetType: toolProfileBindings.targetType,
+        targetId: toolProfileBindings.targetId,
+        priority: toolProfileBindings.priority,
+      })
       .from(toolProfileBindings)
       .where(
         and(
           eq(toolProfileBindings.companyId, companyId),
-          eq(toolProfileBindings.targetId, agentId),
+          bindingAppliesToAgent,
         ),
-      )
-      .orderBy(toolProfileBindings.id),
-  ]);
-  return createHash("sha256").update(JSON.stringify(values)).digest("hex");
+      ),
+  ];
+  const digests = queries.map(query => sql`(
+    select concat_ws('|',
+      count(*),
+      coalesce(bit_xor(hash_record_extended(revision_row, 1)), 0),
+      coalesce(sum(hash_record_extended(revision_row, 2)), 0)
+    )
+    from (${query.getSQL()}) as revision_row
+  )`);
+  const [result] = await db.select({
+    revision: sql<string>`encode(sha256(convert_to(
+      concat_ws(',', ${sql.join(digests, sql`, `)}), 'UTF8'
+    )), 'hex')`,
+  }).from(sql`(values (1)) as revision_scope(value)`);
+  return result!.revision;
 }

@@ -1,13 +1,15 @@
+import { uiStyle } from "@/lib/ui-refresh";
+import { useState } from "react";
 import { Clock, RotateCcw, AlertCircle, Loader2, CheckCircle2 } from "lucide-react";
 import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { cn, formatDateTime } from "@/lib/utils";
-import { formatMonitorOffset } from "@/lib/issue-monitor";
+import { deriveMonitorState, formatMonitorOffset, useMonitorCountdown } from "@/lib/issue-monitor";
 import { formatRetryReason } from "@/lib/runRetryState";
 import type { IssueScheduledRetry } from "@paperclipai/shared";
 import { useRetryNowMutation, type RetryNowError } from "../hooks/useRetryNowMutation";
 import { Badge } from "@/components/ui/badge";
-import { InlineBanner } from "@/components/InlineBanner";
+import { describeError } from "@/api/errors";
 
 const MAX_TURN_CONTINUATION = "max_turns_continuation";
 
@@ -24,27 +26,46 @@ interface IssueScheduledRetryCardProps {
   scheduledRetry: IssueScheduledRetry | null | undefined;
 }
 
+const ALWAYS_QUIET_RESOURCE_WAIT_REASONS = new Set([
+  "workspace_busy",
+  "environment_provider_wait",
+  "runtime_update_wait",
+  "runner_revision_wait",
+]);
+
+const ON_SCHEDULE_QUIET_SYSTEM_WAIT_REASONS = new Set([
+  "storage_unavailable_wait",
+  "ai_connection_busy",
+  "agent_directory_wait",
+  "interrupted_preparation",
+  "server_restart",
+]);
+
 export function IssueScheduledRetryCard({
   issueId,
   scheduledRetry,
 }: IssueScheduledRetryCardProps) {
   const retryNow = useRetryNowMutation(issueId);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const dueAtIso = scheduledRetry?.scheduledRetryAt
+    ? new Date(scheduledRetry.scheduledRetryAt).toISOString()
+    : null;
+  const now = useMonitorCountdown(scheduledRetry?.status === "scheduled_retry" ? dueAtIso : null);
 
   if (!scheduledRetry || !issueId) return null;
   if (scheduledRetry.status !== "scheduled_retry") return null;
 
-  if (scheduledRetry.scheduledRetryReason === "workspace_busy") {
-    return (
-      <InlineBanner tone="info" icon={Clock} title="Waiting for workspace" className="mb-3">
-        Another task is using this workspace. Work starts automatically when it is available.
-      </InlineBanner>
-    );
+  const reasonCode = scheduledRetry.scheduledRetryReason ?? "";
+  if (ALWAYS_QUIET_RESOURCE_WAIT_REASONS.has(reasonCode)) {
+    return null;
+  }
+  const isOverdue = deriveMonitorState({ scheduledRetry }, now).state === "overdue";
+  // On-schedule infrastructure retries stay quiet; once overdue, surface the card so Retry now is available.
+  if (!isOverdue && ON_SCHEDULE_QUIET_SYSTEM_WAIT_REASONS.has(reasonCode)) {
+    return null;
   }
 
   const continuation = isContinuationReason(scheduledRetry.scheduledRetryReason);
-  const dueAtIso = scheduledRetry.scheduledRetryAt
-    ? new Date(scheduledRetry.scheduledRetryAt).toISOString()
-    : null;
   const relative = dueAtIso ? formatMonitorOffset(dueAtIso) : null;
   const absolute = scheduledRetry.scheduledRetryAt
     ? formatDateTime(scheduledRetry.scheduledRetryAt)
@@ -79,12 +100,12 @@ export function IssueScheduledRetryCard({
   return (
     <div
       data-testid="issue-scheduled-retry-card"
-      className="mb-3 rounded-lg border border-blue-500/30 bg-blue-500/5 px-3 py-3"
+      className={`mb-3 rounded-lg border ${uiStyle("border-blue-500/30 bg-blue-500/5", "border-info/30 bg-info-surface")} px-3 py-3`}
     >
       <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <Badge variant="outline" className="border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300">
+            <Badge variant="outline" className={uiStyle("border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300", "border-info/30 bg-info-surface text-info")}>
               <Clock className="h-3 w-3" aria-hidden="true" />
               {badgeLabel}
             </Badge>
@@ -115,10 +136,24 @@ export function IssueScheduledRetryCard({
           ) : null}
           {scheduledRetry.error ? (
             <div className="mt-1 text-xs text-muted-foreground">
-              Last attempt failed: {scheduledRetry.error}. Paperclip will retry automatically.
+              <span>Paperclip will retry automatically.</span>
+              {" "}
+              <button
+                type="button"
+                onClick={() => setDetailsOpen((prev) => !prev)}
+                className="text-foreground underline-offset-2 hover:underline"
+              >
+                {detailsOpen ? "Hide technical details" : "Show technical details"}
+              </button>
+              {detailsOpen ? (
+                <div className="mt-1 rounded-md border border-border bg-muted/40 px-2 py-1.5 font-mono text-xs text-muted-foreground break-words">
+                  {scheduledRetry.error}
+                </div>
+              ) : null}
             </div>
           ) : null}
-          {isError ? (
+          {isError ? ( // query-error-ok: mutation result
+
             <RetryErrorBand
               error={retryNow.lastError}
               onRetry={() => {
@@ -162,7 +197,10 @@ export function IssueScheduledRetryCard({
                 ? retryNow.data?.outcome === "already_promoted"
                   ? "Already promoted — run starting"
                   : "Promoted — run starting"
-                : helperIdle}
+                : (retryNow.data?.outcome === "waiting" && retryNow.data.scheduledRetry?.runId === scheduledRetry.runId)
+                    || retryNow.data?.outcome === "no_scheduled_retry"
+                  ? retryNow.data.message
+                  : helperIdle}
           </span>
         </div>
       </div>
@@ -190,7 +228,7 @@ export function RetryErrorBand({ error, onRetry, className }: RetryErrorBandProp
       <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
       <div className="min-w-0 flex-1">
         <div className="font-medium">Couldn't retry now</div>
-        <div className="mt-0.5 text-muted-foreground">{error.message}</div>
+        <div className="mt-0.5 text-muted-foreground">{describeError({ status: error.status, body: { message: error.message } }).body}</div>
       </div>
       <button
         type="button"

@@ -1,65 +1,88 @@
 import { EmailMessageCard } from "./EmailMessageCard";
 import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { emailApi } from "@/api/email";
+import { useEmailThread } from "@/hooks/useEmailThread";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import type { EmailPublicationSummary } from "@paperclipai/shared";
+import { describeError } from "@/api/errors";
+import { QueryErrorState, useQueryView } from "./QueryView";
+import type { EmailPublicationSummary, ExternalChannelBindingSummary } from "@paperclipai/shared";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 
 // Email actions belong to the agent's task conversation. Only surface mail
 // without a task comment yet and delivery outcomes that need attention here.
 export function EmailTaskActivity({
   companyId,
   issueId,
+  externalChannelBinding,
+  disabled = false,
 }: {
   companyId: string;
   issueId: string;
+  externalChannelBinding?: ExternalChannelBindingSummary | null;
+  disabled?: boolean;
 }) {
   const cache = useQueryClient();
   const threadKey = ["email-thread", companyId, issueId];
-  const queryEnabled = Boolean(companyId && issueId) && !issueId.startsWith("chat:");
-  const thread = useQuery({
-    queryKey: threadKey,
-    queryFn: () => emailApi.thread(companyId, issueId),
-    enabled: queryEnabled,
-    refetchInterval: 3000,
-  });
+  const nonEmailChannelBound =
+    externalChannelBinding != null && externalChannelBinding.provider !== "agentmail";
+  const queryEnabled =
+    !disabled &&
+    Boolean(companyId && issueId) &&
+    !issueId.startsWith("chat:") &&
+    !nonEmailChannelBound;
+  const thread = useEmailThread(companyId, queryEnabled ? issueId : "");
+  const threadView = useQueryView(thread);
   if (!queryEnabled) return null;
-  const data = thread.data;
-  const messages = data?.messages.filter((m) => !m.commentId) ?? [];
-  const publications = data?.publications.filter(
-    (p) => !p.providerMessageId || p.outcome === "uncertain",
-  ) ?? [];
-  if (!thread.error && !messages.length && !publications.length) return null;
-  return (
-    <div className="space-y-3">
-      {thread.error && (
-        <p role="alert" className="text-sm text-destructive">
-          {thread.error.message}
-        </p>
-      )}
-      {messages.map((m) => (
-        <EmailMessageCard
-          key={m.id}
-          issueId={issueId}
-          message={m}
-          publication={data?.publications.find(
-            (p) => p.providerMessageId === m.providerMessageId,
-          )}
-        />
-      ))}
-      {publications.map((p) => (
-        <EmailDelivery
-          key={p.id}
-          companyId={companyId}
-          publication={p}
-          onResolved={() => {
-            void cache.invalidateQueries({ queryKey: threadKey });
-          }}
-        />
-      ))}
-    </div>
-  );
+  if (threadView.kind === "stale" || threadView.kind === "ready") {
+    const data = threadView.data;
+    const messages = data?.messages.filter((m) => !m.commentId) ?? [];
+    const publications = data?.publications.filter(
+      (p) => !p.providerMessageId || p.outcome === "uncertain",
+    ) ?? [];
+    if (!messages.length && !publications.length) return null;
+    return (
+      <div className="space-y-3">
+        {messages.map((m) => (
+          <EmailMessageCard
+            contextNotice
+            key={m.id}
+            issueId={issueId}
+            message={m}
+            publication={data?.publications.find(
+              (p) => p.providerMessageId === m.providerMessageId,
+            )}
+          />
+        ))}
+        {publications.map((p) => (
+          <EmailDelivery
+            key={p.id}
+            companyId={companyId}
+            publication={p}
+            onResolved={() => {
+              void cache.invalidateQueries({ queryKey: threadKey });
+            }}
+          />
+        ))}
+      </div>
+    );
+  }
+  // A quiet section while the initial read is still settling;a no-data read
+  // failure gets readable copy with Retry instead of a raw error line.
+  if (threadView.kind === "error") {
+    return (
+      <QueryErrorState
+        size="inline"
+        error={threadView.error}
+        action="load email activity"
+        onRetry={threadView.retry}
+        retrying={threadView.isFetching}
+      />
+    );
+  }
+  return null;
 }
 
 function EmailDelivery({
@@ -82,7 +105,7 @@ function EmailDelivery({
       {p.request && !p.providerMessageId && (
         <article
           aria-label="Email send intent"
-          className="space-y-3 rounded-lg border border-border p-4"
+          className={cn("task-context-notice space-y-3", ANALYTICS_MASK_CLASS)}
         >
           <p className="font-semibold">{p.request.subject ?? "Email reply"}</p>
           {p.request.to && <p>To: {p.request.to.join(", ")}</p>}
@@ -129,9 +152,9 @@ function EmailDelivery({
                 Confirm not sent
               </Button>
             </div>
-            {resolve.error && (
+            {resolve.isError && ( // query-error-ok: mutation result
               <p role="alert" className="text-destructive">
-                {resolve.error.message}
+                {describeError(resolve.error).body}
               </p>
             )}
           </div>

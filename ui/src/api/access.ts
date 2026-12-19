@@ -1,5 +1,5 @@
 import type { AgentAdapterType, JoinRequest, PermissionKey } from "@paperclipai/shared";
-import { api } from "./client";
+import { api, type RequestOptions } from "./client";
 
 export type HumanCompanyRole = "owner" | "admin" | "operator" | "viewer";
 
@@ -149,6 +149,7 @@ export type CompanyMembersResponse = {
 export type CompanyUserDirectoryEntry = {
   principalId: string;
   status: "active";
+  membershipRole: string | null;
   user: { id: string; email: string | null; name: string | null; image: string | null } | null;
 };
 
@@ -241,10 +242,26 @@ export type CurrentBoardAccess = {
     companyId: string;
     membershipRole: HumanCompanyRole | "member" | null;
     status: "pending" | "active" | "suspended" | "archived";
+    permissionKeys?: PermissionKey[];
   }>;
   source: string;
   keyId: string | null;
 };
+
+export function evaluateBoardAccessPermission(
+  access: CurrentBoardAccess | Partial<Pick<CurrentBoardAccess, "source" | "isInstanceAdmin" | "memberships">> | undefined,
+  companyId: string,
+  permissionKey: PermissionKey,
+): "granted" | "denied" | "unknown" {
+  if (!access) return "unknown";
+  if (access.source === "local_implicit" || access.isInstanceAdmin) return "granted";
+  if (!Array.isArray(access.memberships)) return "unknown";
+  const membership =
+    access.memberships.find((item) => item.companyId === companyId && item.status === "active") ?? null;
+  if (!membership) return "denied";
+  if (!Array.isArray(membership.permissionKeys)) return "unknown";
+  return membership.permissionKeys.includes(permissionKey) ? "granted" : "denied";
+}
 
 function buildInviteListQuery(options: {
   state?: "active" | "revoked" | "accepted" | "expired";
@@ -310,16 +327,18 @@ export const accessApi = {
     companyId: string,
     status: "pending_approval" | "approved" | "rejected" = "pending_approval",
     requestType?: "human" | "agent",
+    options?: RequestOptions,
   ) =>
     api.get<CompanyJoinRequest[]>(
       `/companies/${companyId}/join-requests?status=${status}${requestType ? `&requestType=${requestType}` : ""}`,
+      options,
     ),
 
   listMembers: (companyId: string) =>
     api.get<CompanyMembersResponse>(`/companies/${companyId}/members`),
 
-  listUserDirectory: (companyId: string) =>
-    api.get<CompanyUserDirectoryResponse>(`/companies/${companyId}/user-directory`),
+  listUserDirectory: (companyId: string, options?: RequestOptions) =>
+    api.get<CompanyUserDirectoryResponse>(`/companies/${companyId}/user-directory`, options),
 
   updateMember: (
     companyId: string,

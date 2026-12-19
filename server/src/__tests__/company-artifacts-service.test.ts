@@ -1,8 +1,9 @@
 import { Readable } from "node:stream";
 import express from "express";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import {
   agents,
   assets,
@@ -23,10 +24,16 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import {
+  createArtifactsTestStorageService as createStorageService,
+  seedArtifactPreviewTreeFixture,
+} from "./helpers/company-artifacts-fixtures.js";
 import { errorHandler } from "../middleware/index.js";
 import { companyRoutes } from "../routes/companies.js";
-import { companyArtifactsService } from "../services/company-artifacts.js";
-import type { StorageService } from "../storage/types.js";
+import {
+  companyArtifactsService,
+  planAdaptiveTaskFirstPageTopUp,
+} from "../services/company-artifacts.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -35,25 +42,6 @@ if (!embeddedPostgresSupport.supported) {
   console.warn(
     `Skipping embedded Postgres company artifacts tests on this host: ${embeddedPostgresSupport.reason ?? "unsupported environment"}`,
   );
-}
-
-function createStorageService(files: Record<string, Buffer> = {}): StorageService {
-  return {
-    provider: "local_disk",
-    putFile: vi.fn(),
-    getObject: vi.fn(async (_companyId, objectKey, options) => {
-      const body = files[objectKey] ?? Buffer.alloc(0);
-      const range = options?.range;
-      const ranged = range ? body.subarray(range.start, range.end + 1) : body;
-      return {
-        stream: Readable.from(ranged),
-        contentType: "text/plain",
-        contentLength: ranged.length,
-      };
-    }),
-    headObject: vi.fn(),
-    deleteObject: vi.fn(),
-  };
 }
 
 describeEmbeddedPostgres("companyArtifactsService", () => {
@@ -405,6 +393,42 @@ describeEmbeddedPostgres("companyArtifactsService", () => {
     expect(incompatibleKind.body).toEqual({ artifacts: [], nextCursor: null });
   });
 
+  it("lists only artifacts on tasks the caller can read", async () => {
+    const previousMode = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+    process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce";
+    try {
+      const { companyId, issueId } = await seedArtifacts();
+      await db.update(issues).set({ visibility: "private", privacyRootIssueId: sql`${issues.id}`, responsibleUserId: "owner-user" })
+        .where(eq(issues.companyId, companyId));
+      const list = async (userId: string, search = "limit=50") => {
+        const app = express();
+        app.use((req, _res, next) => {
+          req.actor = { type: "board", userId, source: "session", companyIds: [companyId],
+            memberships: [{ companyId, membershipRole: "viewer", status: "active" }] };
+          next();
+        });
+        app.use("/api/companies", companyRoutes(db, createStorageService()));
+        app.use(errorHandler);
+        return request(app).get(`/api/companies/${companyId}/artifacts?${search}`);
+      };
+      const outsider = await list("user-1");
+      expect(outsider.status).toBe(200);
+      expect(outsider.body.artifacts).toEqual([]);
+      expect((await list("owner-user")).body.artifacts.length).toBeGreaterThan(0);
+      // A task id in the group selector reveals nothing about an unreadable task.
+      for (const groupBy of ["task", "parent_task"]) {
+        const grouped = await list("user-1", `groupBy=${groupBy}&groupIssueId=${issueId}`);
+        expect(grouped.status).toBe(200);
+        expect(grouped.body).toEqual({ artifacts: [], selectedGroup: null, nextCursor: null });
+        expect((await list("user-1", `groupBy=${groupBy}`)).body.artifacts).toEqual([]);
+      }
+      expect((await list("owner-user", `groupBy=task&groupIssueId=${issueId}`)).body.selectedGroup).toMatchObject({ issue: { id: issueId } });
+    } finally {
+      if (previousMode === undefined) delete process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+      else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = previousMode;
+    }
+  });
+
   it("returns an empty starred view for agent callers", async () => {
     const { companyId, otherRunId } = await seedArtifacts();
     await db.insert(documentMemberships).values({
@@ -498,6 +522,32 @@ describeEmbeddedPostgres("companyArtifactsService", () => {
       cursor: pageAfterPrimaryWorkProduct.nextCursor ?? undefined,
     });
     expect(afterPrimaryCursor.artifacts.map((artifact) => artifact.title)).toEqual(["notes.txt"]);
+  });
+
+  it("filters every artifact source by the agent it is attributed to", async () => {
+    const { companyId } = await seedArtifacts();
+    const writerId = "21212121-2121-4121-8121-212121212121";
+    await db.insert(agents).values({ id: writerId, companyId, name: "Writer", role: "engineer" });
+    await db.update(documents).set({ createdByAgentId: writerId })
+      .where(eq(documents.id, "cccccccc-cccc-4ccc-8ccc-cccccccccccc"));
+    const storage = createStorageService({ "notes.txt": Buffer.from("notes") });
+
+    const writer = await companyArtifactsService(db, storage).list(companyId, { agentId: writerId, limit: 20 });
+    expect(writer.artifacts.map((artifact) => artifact.title)).toEqual(["Review Notes"]);
+
+    const original = await companyArtifactsService(db, storage).list(companyId, {
+      agentId: "33333333-3333-4333-8333-333333333333",
+      limit: 20,
+    });
+    expect(original.artifacts.map((artifact) => artifact.title)).toEqual(["direct-video.mp4", "Primary Cut", "notes.txt"]);
+    expect(new Set(original.artifacts.map((artifact) => artifact.createdByAgent?.id)))
+      .toEqual(new Set(["33333333-3333-4333-8333-333333333333"]));
+
+    const foreign = await companyArtifactsService(db, storage).list(companyId, {
+      agentId: "44444444-4444-4444-8444-444444444444",
+      limit: 20,
+    });
+    expect(foreign.artifacts).toEqual([]);
   });
 
   it("deduplicates work product attachments beyond the work product fetch window", async () => {
@@ -747,6 +797,20 @@ describeEmbeddedPostgres("companyArtifactsService", () => {
     ]);
   });
 
+  it("orders task groups by their newest artifact, not by the task's own activity", async () => {
+    const { companyId, issueId } = await seedArtifacts();
+    await db.update(issues).set({ updatedAt: new Date("2026-06-01T00:00:00.000Z") }).where(eq(issues.id, issueId));
+
+    const grouped = await companyArtifactsService(db, createStorageService()).list(companyId, {
+      groupBy: "task",
+      limit: 10,
+    });
+    expect(grouped.groups?.map((group) => group.issue.identifier)).toEqual(["PAP-2", "PAP-1"]);
+    for (const group of grouped.groups ?? []) {
+      expect(group.updatedAt).toBe(group.previewArtifacts[0]?.updatedAt);
+    }
+  });
+
   it("paginates grouped task lists with the active group cursor", async () => {
     const { companyId } = await seedArtifacts();
 
@@ -868,6 +932,256 @@ describeEmbeddedPostgres("companyArtifactsService", () => {
       nextCursor: null,
     });
   });
+
+  it("hydrates text attachment and document previews only for returned pages across ungrouped, task, and parent_task modes", async () => {
+    const { companyId, files, rootIds, grandchildIds } = await seedArtifactPreviewTreeFixture(db);
+
+    const ungroupedStorage = createStorageService(files);
+    const ungrouped = await companyArtifactsService(db, ungroupedStorage).list(companyId, { limit: 3 });
+    expect(ungrouped.artifacts).toHaveLength(3);
+    expect(ungrouped.nextCursor).toEqual(expect.any(String));
+    expect(ungroupedStorage.getObject).toHaveBeenCalledTimes(
+      ungrouped.artifacts.filter((a) => a.source === "attachment").length,
+    );
+    expect(ungrouped.artifacts.find((a) => a.source === "document")?.previewText).toBe("Report 15 Summary body for document 15.");
+    expect(ungrouped.artifacts.find((a) => a.source === "attachment")?.previewText).toBe("Text body for tree 15");
+
+    const taskStorage = createStorageService(files);
+    const byTask = await companyArtifactsService(db, taskStorage).list(companyId, { groupBy: "task", limit: 2 });
+    expect(byTask.artifacts).toEqual([]);
+    expect(byTask.groups).toHaveLength(2);
+    expect(byTask.nextCursor).toEqual(expect.any(String));
+    expect(taskStorage.getObject).toHaveBeenCalledTimes(
+      (byTask.groups ?? []).flatMap((g) => g.previewArtifacts).filter((a) => a.source === "attachment").length,
+    );
+    expect(byTask.groups?.[0]?.previewArtifacts[0]?.previewText).toBe("Report 15 Summary body for document 15.");
+    expect(byTask.groups?.[1]?.previewArtifacts[0]?.previewText).toBe("Text body for tree 15");
+
+    const parentStorage = createStorageService(files);
+    const byParent = await companyArtifactsService(db, parentStorage).list(companyId, { groupBy: "parent_task", limit: 2 });
+    expect(byParent.artifacts).toEqual([]);
+    expect(byParent.groups).toHaveLength(2);
+    expect(byParent.nextCursor).toEqual(expect.any(String));
+    expect(byParent.groups?.map((group) => ({
+      id: group.issue.id,
+      count: group.count,
+      previews: group.previewArtifacts.map((artifact) => artifact.previewText),
+    }))).toEqual([
+      { id: rootIds[14], count: 2, previews: ["Report 15 Summary body for document 15.", "Text body for tree 15"] },
+      { id: rootIds[13], count: 2, previews: ["Report 14 Summary body for document 14.", "Text body for tree 14"] },
+    ]);
+    expect(parentStorage.getObject).toHaveBeenCalledTimes(2);
+
+    const selectedStorage = createStorageService(files);
+    const selectedParent = await companyArtifactsService(db, selectedStorage).list(companyId, {
+      groupBy: "parent_task",
+      groupIssueId: grandchildIds[14],
+      limit: 1,
+    });
+    expect(selectedParent.selectedGroup).toMatchObject({ id: `parent_task:${rootIds[14]}`, count: 2 });
+    expect(selectedParent.artifacts).toHaveLength(1);
+    expect(selectedParent.artifacts[0]?.previewText).toBe("Report 15 Summary body for document 15.");
+    expect(selectedParent.selectedGroup?.previewArtifacts[1]?.previewText).toBe("Text body for tree 15");
+    expect(selectedStorage.getObject).toHaveBeenCalledTimes(1);
+  });
+
+  it("slices document bodies with left() in Postgres and caches immutable text attachment previews with singleflight and concurrency bounds", async () => {
+    const { companyId, files } = await seedArtifactPreviewTreeFixture(db, 15);
+    const largeDocId = "45000000-0000-4000-8000-000000000015";
+    await db
+      .update(documents)
+      .set({ latestBody: `# Large Report\n\nLead summary paragraph. ${"detail ".repeat(25_000)}` })
+      .where(eq(documents.id, largeDocId));
+
+    const statements = meterDatabaseStatements(db, tempDb!.connectionString);
+    try {
+      let activeReads = 0;
+      let maxConcurrentReads = 0;
+      let failFirstTree15 = true;
+      const gates: Array<() => void> = [];
+      const baseStorage = createStorageService(files);
+      const storage = {
+        ...baseStorage,
+        getObject: vi.fn(async (cid: string, objectKey: string, options?: { range?: { start: number; end: number } }) => {
+          if (objectKey === "tree-note-15.txt" && failFirstTree15) {
+            failFirstTree15 = false;
+            throw new Error("transient S3 error");
+          }
+          activeReads += 1;
+          maxConcurrentReads = Math.max(maxConcurrentReads, activeReads);
+          await new Promise<void>((resolve) => {
+            gates.push(resolve);
+            queueMicrotask(() => {
+              while (gates.length > 0) gates.shift()?.();
+            });
+          });
+          try {
+            const body = files[objectKey] ?? Buffer.alloc(0);
+            const range = options?.range;
+            const ranged = range ? body.subarray(range.start, range.end + 1) : body;
+            return {
+              stream: Readable.from(ranged),
+              contentType: "text/plain",
+              contentLength: ranged.length,
+            };
+          } finally {
+            activeReads -= 1;
+          }
+        }),
+      };
+
+      const svc = companyArtifactsService(db, storage);
+
+      // Transient S3 error returns null without poisoning the cache.
+      statements.startLog();
+      const failedPreviewRes = await svc.list(companyId, { groupBy: "task", limit: 2 });
+      const groupedLog = statements.stopLog();
+      const docPreviewQueries = groupedLog.filter((entry) => /from\s+"documents"/i.test(entry.sql));
+      expect(docPreviewQueries.length).toBeGreaterThan(0);
+      expect(docPreviewQueries.every((entry) => /\bleft\s*\(/i.test(entry.sql))).toBe(true);
+      expect(failedPreviewRes.groups?.[0]?.previewArtifacts[0]?.previewText).toContain("Large Report Lead summary paragraph.");
+      expect(failedPreviewRes.groups?.[1]?.previewArtifacts[0]?.previewText).toBeNull();
+
+      statements.startLog();
+      const ungroupedRes = await svc.list(companyId, { limit: 2 });
+      const ungroupedLog = statements.stopLog();
+      const ungroupedDocQueries = ungroupedLog.filter((entry) => /from\s+"issue_documents"/i.test(entry.sql));
+      expect(ungroupedDocQueries.length).toBe(1);
+      expect(ungroupedDocQueries[0]?.sql).not.toMatch(/latest_body/i);
+      const ungroupedHydrationQueries = ungroupedLog.filter((entry) => /from\s+"documents"/i.test(entry.sql));
+      expect(ungroupedHydrationQueries.every((entry) => /\bleft\s*\(/i.test(entry.sql))).toBe(true);
+      expect(ungroupedRes.artifacts.find((a) => a.source === "attachment")?.previewText).toBe("Text body for tree 15");
+
+      // Concurrent reads across 15 text attachments coalesce duplicates and cap concurrency at <= 6.
+      vi.mocked(storage.getObject).mockClear();
+      maxConcurrentReads = 0;
+      const [batchA, batchB] = await Promise.all([
+        svc.list(companyId, { kind: "text", limit: 15 }),
+        svc.list(companyId, { kind: "text", limit: 15 }),
+      ]);
+      expect(batchA.artifacts).toHaveLength(15);
+      expect(batchB.artifacts).toHaveLength(15);
+      // tree-note-15 was already cached above, so only the remaining 14 cold keys are fetched once across both concurrent callers.
+      expect(storage.getObject).toHaveBeenCalledTimes(14);
+      expect(maxConcurrentReads).toBeLessThanOrEqual(6);
+
+      // Warm repeat performs zero S3 getObject calls.
+      vi.mocked(storage.getObject).mockClear();
+      const warmRes = await svc.list(companyId, { kind: "text", limit: 15 });
+      expect(warmRes.artifacts.every((artifact) => artifact.previewText?.startsWith("Text body for tree "))).toBe(true);
+      expect(storage.getObject).toHaveBeenCalledTimes(0);
+    } finally {
+      statements.uninstall();
+    }
+  });
+
+  it("uses adaptive initial fetch limit for first-page task grouping while preserving exact counts and noisy-task fallback", async () => {
+    const companyId = "51111111-1111-4111-8111-111111111111";
+    const agentId = "52222222-2222-4222-8222-222222222222";
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Adaptive Artifacts",
+      issuePrefix: "ADP",
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Builder", role: "engineer" });
+
+    const taskCount = 40;
+    const baseMs = Date.parse("2026-04-01T00:00:00.000Z");
+    const taskIssues = Array.from({ length: taskCount }, (_, index) => ({
+      id: `53000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`,
+      companyId,
+      identifier: `ADP-${index + 1}`,
+      title: `Task ${index + 1}`,
+      status: "done" as const,
+      priority: "medium" as const,
+    }));
+    await db.insert(issues).values(taskIssues);
+
+    // 40 tasks * 5 docs = 200 docs (> 180 initialFetchLimit), plus 2 very old docs on the newest task (task 40) below rank 198!
+    const docRows: Array<typeof documents.$inferInsert> = [];
+    const issueDocRows: Array<typeof issueDocuments.$inferInsert> = [];
+    let seq = 0;
+    for (let round = 0; round < 5; round += 1) {
+      for (let taskIdx = 0; taskIdx < taskCount; taskIdx += 1) {
+        seq += 1;
+        const docId = `54000000-0000-4000-8000-${String(seq).padStart(12, "0")}`;
+        const updatedAt = new Date(baseMs + (round * 100 + taskIdx) * 1_000 + 50_000);
+        docRows.push({
+          id: docId,
+          companyId,
+          title: `Doc ${seq}`,
+          latestBody: `Body ${seq}`,
+          createdByAgentId: agentId,
+          updatedAt,
+        });
+        issueDocRows.push({
+          companyId,
+          issueId: taskIssues[taskIdx]!.id,
+          documentId: docId,
+          key: `doc-${round}-${taskIdx}`,
+          updatedAt,
+        });
+      }
+    }
+    for (let extra = 0; extra < 2; extra += 1) {
+      seq += 1;
+      const docId = `54000000-0000-4000-8000-${String(seq).padStart(12, "0")}`;
+      const updatedAt = new Date(baseMs + extra * 1_000); // oldest in company (ranks 201 and 202)
+      docRows.push({
+        id: docId,
+        companyId,
+        title: `Archive ${extra + 1}`,
+        latestBody: `Archive body ${extra + 1}`,
+        createdByAgentId: agentId,
+        updatedAt,
+      });
+      issueDocRows.push({
+        companyId,
+        issueId: taskIssues[taskCount - 1]!.id,
+        documentId: docId,
+        key: `archive-${extra}`,
+        updatedAt,
+      });
+    }
+    await db.insert(documents).values(docRows);
+    await db.insert(issueDocuments).values(issueDocRows);
+
+    const statements = meterDatabaseStatements(db, tempDb!.connectionString);
+    try {
+      const svc = companyArtifactsService(db, createStorageService());
+      statements.startLog();
+      const page = await svc.list(companyId, { groupBy: "task", limit: 30 });
+      const adaptiveLog = statements.stopLog();
+      const issueDocSelects = adaptiveLog.filter((entry) => /from\s+"issue_documents"/i.test(entry.sql));
+      // Wave 1 fetches initialFetchLimit (180), then Wave 2 tops up only the selected 30 issue IDs (`in ($...)`).
+      expect(issueDocSelects.length).toBe(2);
+      expect(issueDocSelects[1]?.sql).toMatch(/"issues"\."id"\s+in\s*\(/i);
+      expect(page.groups).toHaveLength(30);
+      expect(page.nextCursor).toEqual(expect.any(String));
+      // Newest task (ADP-40) must include both its 5 recent docs AND its 2 archive docs sitting beyond row 180.
+      expect(page.groups?.[0]?.issue.identifier).toBe("ADP-40");
+      expect(page.groups?.[0]?.count).toBe(7);
+
+      // Noisy single-task fallback: reassign the 185 newest docs to ADP-40 so Wave 1 (180 rows) sees only 1 task,
+      // while tasks ADP-1..ADP-5 sit beyond row 185.
+      const newest185Ids = docRows
+        .slice()
+        .sort((a, b) => (b.updatedAt!.getTime() - a.updatedAt!.getTime()))
+        .slice(0, 185)
+        .map((d) => d.id!);
+      for (const docId of newest185Ids) {
+        await db
+          .update(issueDocuments)
+          .set({ issueId: taskIssues[taskCount - 1]!.id })
+          .where(eq(issueDocuments.documentId, docId));
+      }
+      const noisyFallback = await svc.list(companyId, { groupBy: "task", limit: 30 });
+      expect((noisyFallback.groups ?? []).length).toBeGreaterThan(1);
+    } finally {
+      statements.uninstall();
+    }
+  });
 });
 
 describe("company artifacts route authorization", () => {
@@ -888,5 +1202,65 @@ describe("company artifacts route authorization", () => {
 
     expect(res.status).toBe(403);
     expect(res.body.error).toBe("Agent key cannot access another company");
+  });
+
+  it("plans adaptive first-page task top-ups using the shared descending task group tie-break", () => {
+    const tieTime = new Date("2026-04-01T12:00:00.000Z");
+    const cutoffTime = new Date("2026-04-01T11:00:00.000Z");
+
+    expect(
+      planAdaptiveTaskFirstPageTopUp({
+        limit: 2,
+        sourceFetchLimit: 3,
+        includeDocuments: true,
+        includeNonDocuments: false,
+        documentRows: [
+          { issueId: "issue-a", updatedAt: tieTime },
+          { issueId: "issue-c", updatedAt: tieTime },
+        ],
+        workProductRows: [],
+        attachmentRows: [],
+      }),
+    ).toEqual({ kind: "complete" });
+
+    expect(
+      planAdaptiveTaskFirstPageTopUp({
+        limit: 2,
+        sourceFetchLimit: 4,
+        includeDocuments: true,
+        includeNonDocuments: false,
+        documentRows: [
+          { issueId: "issue-a", updatedAt: tieTime },
+          { issueId: "issue-b", updatedAt: tieTime },
+          { issueId: "issue-c", updatedAt: tieTime },
+          { issueId: "issue-z", updatedAt: cutoffTime },
+        ],
+        workProductRows: [],
+        attachmentRows: [],
+      }),
+    ).toEqual({
+      kind: "top_up_issues",
+      pageIssueIds: ["issue-c", "issue-b"],
+      saturated: { documents: true, workProducts: false, attachments: false },
+    });
+
+    expect(
+      planAdaptiveTaskFirstPageTopUp({
+        limit: 2,
+        sourceFetchLimit: 3,
+        includeDocuments: true,
+        includeNonDocuments: false,
+        documentRows: [
+          { issueId: "issue-a", updatedAt: tieTime },
+          { issueId: "issue-a", updatedAt: tieTime },
+          { issueId: "issue-b", updatedAt: cutoffTime },
+        ],
+        workProductRows: [],
+        attachmentRows: [],
+      }),
+    ).toEqual({
+      kind: "full_fallback",
+      saturated: { documents: true, workProducts: false, attachments: false },
+    });
   });
 });

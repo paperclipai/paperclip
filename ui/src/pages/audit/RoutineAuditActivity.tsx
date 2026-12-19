@@ -2,8 +2,9 @@ import { useQuery } from "@tanstack/react-query";
 import { Activity } from "lucide-react";
 import { routinesApi } from "@/api/routines";
 import { EmptyState } from "@/components/EmptyState";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { RoutineActivityRow } from "@/components/RoutineActivityRow";
-import { Button } from "@/components/ui/button";
 import { queryKeys } from "@/lib/queryKeys";
 
 export function RoutineAuditActivity({
@@ -26,8 +27,12 @@ export function RoutineAuditActivity({
       });
     },
   });
+  const activityView = useQueryView(activity);
+  usePageContentReady(isQueryViewSettled(activityView.kind), null, { enabled: Boolean(companyId && routineId) });
 
-  if (activity.isLoading) {
+  // A loaded feed stays on screen through a failed refetch; an outage before
+  // the first load reads as loading, and only a real failure shows copy.
+  if (activityView.kind === "loading" || activityView.kind === "reconnecting") {
     return (
       <div className="border-y border-border py-14 text-center text-sm text-muted-foreground">
         Loading routine activity…
@@ -35,20 +40,18 @@ export function RoutineAuditActivity({
     );
   }
 
-  if (activity.error) {
+  if (activityView.kind === "error") {
     return (
-      <div className="flex flex-col items-center gap-3 border-y border-border py-14 text-center">
-        <p className="text-sm text-muted-foreground">
-          {activity.error instanceof Error ? activity.error.message : "Failed to load routine activity."}
-        </p>
-        <Button variant="outline" size="sm" onClick={() => activity.refetch()}>
-          Try again
-        </Button>
-      </div>
+      <QueryErrorState
+        error={activityView.error}
+        action="load routine activity"
+        onRetry={activityView.retry}
+        retrying={activityView.isFetching}
+      />
     );
   }
 
-  const events = activity.data ?? [];
+  const events = activityView.data ?? [];
   if (events.length === 0) {
     return <EmptyState icon={Activity} message="No routine activity yet." />;
   }

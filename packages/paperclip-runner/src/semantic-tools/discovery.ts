@@ -20,6 +20,9 @@ export interface CapabilityDiscoveryResult {
 const MAX_DISCOVERY_RESULTS = 10;
 
 const NAMESPACE: Readonly<Record<CapabilitySemanticOperationId, string>> = Object.freeze({
+  set_task_title: "active_task",
+  send_chat_message: "active_task",
+  set_task_monitor: "continuation",
   search_api: "api_fallback",
   call_api: "api_fallback",
   get_task_context: "active_task", get_task_history: "active_task",
@@ -27,21 +30,42 @@ const NAMESPACE: Readonly<Record<CapabilitySemanticOperationId, string>> = Objec
   report_progress: "active_task", answer_status_question: "active_task", write_document: "documents",
   request_human_input: "documents", register_deliverable: "documents", finish_task: "active_task",
   block_task: "active_task", request_review: "active_task", search_tasks: "discovery",
-  list_agents: "discovery", get_agent: "discovery", create_skill: "skills", create_task: "delegation", create_project: "projects", list_project_repositories: "projects", list_projects: "projects",
+  list_agents: "discovery", get_agent: "discovery",
+  read_agent_instructions: "agent_instructions",
+  update_agent_instructions: "agent_instructions",
+  get_agent_instruction_history: "agent_instructions",
+  restore_agent_instructions: "agent_instructions",
+ create_skill: "skills", update_skill: "skills", create_task: "delegation", get_workspace: "workspace", list_workspaces: "workspace", select_workspace: "workspace", prepare_repository: "workspace", create_project: "projects", list_project_repositories: "projects", list_projects: "projects",
+  list_responsibilities: "responsibilities", get_responsibility: "responsibilities", find_responsibilities_for: "responsibilities",
+  create_area: "responsibilities", update_area: "responsibilities", delete_area: "responsibilities",
+  create_responsibility: "responsibilities", update_responsibility: "responsibilities", delete_responsibility: "responsibilities",
+  file_under_responsibility: "responsibilities", remove_from_responsibility: "responsibilities",
+  list_routines: "routines", update_routine: "routines",
+  update_skill_details: "skills",
+  list_record_databases: "records", get_record_database: "records",
+  create_record_database: "records", update_record_database: "records",
+  query_records: "records", get_record: "records",
+  upsert_record: "records", update_record: "records",
+  attach_record_file: "records",
+  upsert_requirement: "records", set_record_requirements: "records",
+  inspect_work_frontier: "records", create_coordinated_tasks: "delegation",
   set_dependencies: "delegation", reassign_task: "delegation", list_approvals: "governance", get_approval: "governance",
   get_approval_context: "governance", request_approval: "governance",
   decide_approval: "governance", comment_on_approval: "governance",
   get_workspace_runtime: "workspace", control_workspace_service: "workspace",
   schedule_wake: "continuation", generic_api_request: "test_infrastructure",
+  submit_complaint: "feedback", submit_suggestion: "feedback",
 });
 
 export const CAPABILITY_DISCOVERY_NAMESPACES = Object.freeze([
   { name: "api_fallback", description: "API escape hatch for work unsupported by available dedicated tools." },
   { name: "discovery", description: "Find company tasks and agents." },
-  { name: "delegation", description: "Create bounded child work and task dependencies." },
+  { name: "records", description: "Create, inspect, query, upsert, link, and attach files to company Record Databases." },
+  { name: "delegation", description: "Task assignment, parentage, and dependencies." },
   { name: "governance", description: "Read, request, discuss, and decide approvals." },
-  { name: "workspace", description: "Inspect and control active-task workspace services." },
+  { name: "workspace", description: "Inspect task files, prepare repositories, select workspaces, and control workspace services." },
   { name: "continuation", description: "Schedule a bounded continuation wake." },
+  { name: "feedback", description: "Submit internal complaints and improvement suggestions." },
 ]);
 
 export const CAPABILITY_DISCOVERY_GATEWAY_DEFINITIONS = Object.freeze([{
@@ -102,6 +126,9 @@ export function discoverCapabilityDefinitions(
   const tokens = normalized.split(/[^a-z0-9]+/).filter((token) => token.length > 1);
   const permitted = CAPABILITY_SEMANTIC_TOOL_CATALOG
     .filter((descriptor) => descriptor.exposure === "optional")
+    // Retain dispatch support for pre-upgrade sessions, but do not advertise
+    // revision history/restore as a capability of current agent directories.
+    .filter((descriptor) => descriptor.operationId !== "get_agent_instruction_history" && descriptor.operationId !== "restore_agent_instructions")
     .filter((descriptor) => options.namespace === undefined || capabilityToolNamespace(descriptor.operationId) === options.namespace)
     .filter((descriptor) => decideCapabilitySemanticAuthorization(descriptor, context, "exposure").allowed)
     .map((descriptor) => ({ descriptor, score: score(descriptor, tokens, normalized) }))

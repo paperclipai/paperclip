@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "slug": "miro",
   "name": "Miro",
-  "description": "Connect Miro's provider-hosted MCP server.",
+  "description": "Search and inspect Miro boards, spaces, comments, and diagrams, and create or update board content via Miro's hosted MCP server.",
   "categories": [
     "productivity"
   ],
@@ -11,10 +11,70 @@
     "logoUrl": "/brands/apps/miro.svg"
   },
   "urlPatterns": [
-    "https://mcp.miro.com/*"
+    "https://mcp.miro.com/*",
+    "https://miro.com/*"
   ],
   "docsUrl": "https://help.miro.com/hc/en-us/articles/31625301583890-How-to-enable-Miro-s-MCP-Server-user-guide",
   "redirectConstraints": "https-or-loopback-http",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-12",
+    "sourceUrl": "https://mcp.miro.com/",
+    "read": [
+      "board_get_space",
+      "canvas_get_canvas_composer_skill",
+      "canvas_get_html_upload_url",
+      "canvas_load_format_skill",
+      "canvas_read_as_svg",
+      "canvas_search",
+      "comment_get_attachment",
+      "comment_list_comments",
+      "content_item_list_roles",
+      "content_search",
+      "get_brand_context",
+      "image_get_data",
+      "image_get_upload_url",
+      "image_get_url",
+      "space_list",
+      "space_list_boards",
+      "space_list_children",
+      "table_get_latest_update_history",
+      "user_search_organization_users",
+      "user_who_am_i"
+    ],
+    "write": [
+      "board_create",
+      "board_create_format",
+      "board_move",
+      "board_move_to_team",
+      "board_restore",
+      "board_role_update",
+      "board_share",
+      "board_update_metadata",
+      "canvas_create_from_svg",
+      "comment_create",
+      "comment_reply",
+      "comment_resolve",
+      "create_boardcast",
+      "image_create",
+      "section_create",
+      "section_update_metadata",
+      "space_create",
+      "space_role_update",
+      "space_share",
+      "space_update_metadata"
+    ],
+    "destructive": [
+      "canvas_update_from_svg",
+      "section_delete"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "miro-default-v1",
+    "version": 1,
+    "text": "Use the connected Miro MCP tools to search and inspect boards, spaces, comments, and diagrams, or create and update board content. Start with user_who_am_i, space_list, or content_search to locate target boards and spaces before reading canvas details (canvas_read_as_svg, canvas_search, comment_list_comments). Confirm board IDs and permissions before sharing boards/spaces (board_share, space_share), moving boards, overwriting SVG content (canvas_update_from_svg), or deleting sections (section_delete)."
+  },
   "methods": [
     {
       "key": "mcp-oauth",
@@ -23,9 +83,16 @@
       "ownershipModes": [
         "dcr"
       ],
+      "oauthClientRegistration": "dcr",
       "whenToUse": "Use browser sign-in for the provider-hosted MCP server.",
       "defaults": {
-        "serverUrl": "https://mcp.miro.com/"
+        "serverUrl": "https://mcp.miro.com/",
+        "scopesHint": [
+          "boards:read",
+          "boards:write",
+          "openid",
+          "email"
+        ]
       },
       "guidanceMd": "Connect Miro in the browser. A Miro account; enterprise administrators may restrict third-party MCP clients.",
       "riskTier": "S3",

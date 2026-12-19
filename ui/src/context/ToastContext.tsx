@@ -1,3 +1,4 @@
+import type { AgentAppearance } from "@paperclipai/shared";
 import {
   createContext,
   useCallback,
@@ -19,14 +20,27 @@ export interface ToastAction {
   onClick?: () => void;
 }
 
+export type ToastActor = {
+  type: "user" | "agent";
+  id: string;
+  name: string;
+  image?: string | null;
+  appearance?: AgentAppearance | null;
+};
+
+export type ToastActorPosition = "left" | "top-right";
+
 export interface ToastInput {
   id?: string;
+  dedupe?: boolean;
   dedupeKey?: string;
   title: string;
   body?: string;
   tone?: ToastTone;
   ttlMs?: number;
   action?: ToastAction;
+  actor?: ToastActor;
+  actorPosition?: ToastActorPosition;
 }
 
 export interface ToastItem {
@@ -36,6 +50,8 @@ export interface ToastItem {
   tone: ToastTone;
   ttlMs: number;
   action?: ToastAction;
+  actor?: ToastActor;
+  actorPosition?: ToastActorPosition;
   createdAt: number;
 }
 
@@ -117,11 +133,18 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         }
       }
 
-      const lastSeen = dedupeRef.current.get(dedupeKey);
-      if (lastSeen && now - lastSeen < DEDUPE_WINDOW_MS) {
-        return null;
+      // Distinct events (two runs, two status changes) can render the same
+      // visible text. Showing it twice reads as a duplicate, so match on that too.
+      const contentKey = `content|${tone}|${input.title}|${input.body ?? ""}|${input.action?.href ?? ""}`;
+      const recentlyShown = [dedupeKey, contentKey].some((key) => {
+        const lastSeen = dedupeRef.current.get(key);
+        return lastSeen !== undefined && now - lastSeen < DEDUPE_WINDOW_MS;
+      });
+      if (input.dedupe !== false) {
+        if (recentlyShown) return null;
+        dedupeRef.current.set(dedupeKey, now);
+        dedupeRef.current.set(contentKey, now);
       }
-      dedupeRef.current.set(dedupeKey, now);
 
       const id = input.id ?? generateToastId();
       clearTimer(id);
@@ -134,6 +157,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           tone,
           ttlMs,
           action: input.action,
+          actor: input.actor,
+          actorPosition: input.actorPosition,
           createdAt: now,
         };
 

@@ -1,13 +1,13 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import {
   focusPageSearchShortcutTarget,
   hasBlockingShortcutDialog,
   isKeyboardShortcutTextInputTarget,
+  isMacPlatform,
   resolveIssueDetailGoKeyAction,
 } from "../lib/keyboardShortcuts";
 
 interface ShortcutHandlers {
-  enabled?: boolean;
   onNewIssue?: () => void;
   onSearch?: () => void;
   onToggleSidebar?: () => void;
@@ -17,7 +17,6 @@ interface ShortcutHandlers {
 }
 
 export function useKeyboardShortcuts({
-  enabled = true,
   onNewIssue,
   onSearch,
   onToggleSidebar,
@@ -26,8 +25,6 @@ export function useKeyboardShortcuts({
   onGoToInbox,
 }: ShortcutHandlers) {
   useEffect(() => {
-    if (!enabled) return;
-
     // g → i chord state. IssueDetail runs its own capture-phase handler with
     // extra chords (g c, g f) and stops propagation when it handles one, so
     // this bubble-phase chord only fires outside the issue detail page.
@@ -94,12 +91,14 @@ export function useKeyboardShortcuts({
         return;
       }
 
+      // Don't fire shortcuts over a modal dialog. The dialog owns the
+      // keyboard until it closes (Escape or its own controls).
+      if (hasBlockingShortcutDialog()) {
+        return;
+      }
+
       // / → Page search when available, otherwise quick search
       if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        if (hasBlockingShortcutDialog()) {
-          return;
-        }
-
         e.preventDefault();
         if (!focusPageSearchShortcutTarget()) {
           onSearch?.();
@@ -147,5 +146,52 @@ export function useKeyboardShortcuts({
       document.removeEventListener("focusin", handleFocusIn, true);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [enabled, onNewIssue, onSearch, onToggleSidebar, onTogglePanel, onShowShortcuts, onGoToInbox]);
+  }, [onNewIssue, onSearch, onToggleSidebar, onTogglePanel, onShowShortcuts, onGoToInbox]);
+}
+
+/**
+ * Tracks whether the primary command modifier (Cmd on macOS, Ctrl elsewhere)
+ * is currently held down so shortcut badges can be revealed on demand.
+ */
+export function useCommandKeyHeld(enabled: boolean): boolean {
+  const [held, setHeld] = useState(false);
+
+  useEffect(() => {
+    if (!enabled) {
+      setHeld(false);
+      return;
+    }
+
+    const modKey = isMacPlatform() ? "Meta" : "Control";
+    const clear = () => setHeld(false);
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== modKey || event.altKey) return;
+      if (hasBlockingShortcutDialog(document)) return;
+      setHeld(true);
+    };
+
+    const handleKeyUp = (event: KeyboardEvent) => {
+      if (event.key === modKey) setHeld(false);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) setHeld(false);
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("keyup", handleKeyUp);
+    window.addEventListener("blur", clear);
+    window.addEventListener("contextmenu", clear);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keyup", handleKeyUp);
+      window.removeEventListener("blur", clear);
+      window.removeEventListener("contextmenu", clear);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [enabled]);
+
+  return held;
 }

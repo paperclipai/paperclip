@@ -11,10 +11,53 @@
     "logoUrl": "/brands/apps/fireflies.svg"
   },
   "urlPatterns": [
-    "https://api.fireflies.ai/*"
+    "https://api.fireflies.ai/*",
+    "https://app.fireflies.ai/*"
   ],
   "docsUrl": "https://docs.fireflies.ai/getting-started/mcp-configuration",
   "redirectConstraints": "https-or-loopback-http",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-12",
+    "sourceUrl": "https://api.fireflies.ai/mcp",
+    "read": [
+      "fireflies_get_transcript",
+      "fireflies_get_summary",
+      "fireflies_get_transcripts",
+      "fireflies_get_active_meetings",
+      "fireflies_get_user",
+      "fireflies_get_usergroups",
+      "fireflies_get_user_contacts",
+      "fireflies_list_channels",
+      "fireflies_get_channel",
+      "fireflies_get_analytics",
+      "fireflies_get_rule_executions",
+      "fireflies_get_soundbites",
+      "fireflies_search",
+      "fireflies_fetch",
+      "fireflies_get_transcript_parts"
+    ],
+    "write": [
+      "fireflies_share_meeting",
+      "fireflies_create_soundbite",
+      "fireflies_create_upload_url",
+      "fireflies_confirm_upload",
+      "fireflies_create_meeting_from_transcript",
+      "fireflies_add_transcript_part"
+    ],
+    "destructive": [
+      "fireflies_revoke_meeting_access",
+      "fireflies_move_meeting",
+      "fireflies_update_meeting_privacy",
+      "fireflies_update_meeting_title"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "fireflies-default-v1",
+    "version": 1,
+    "text": "Use the connected Fireflies MCP tools to search and inspect meeting transcripts, summaries, action items, channels, soundbites, and analytics. Start with fireflies_get_transcripts or fireflies_search to locate relevant meetings before fetching full transcripts with fireflies_get_transcript or fireflies_fetch, or concise summaries with fireflies_get_summary. Confirm recipient emails or target channels before sharing meetings, changing privacy, moving meetings, or revoking access."
+  },
   "methods": [
     {
       "key": "mcp-oauth",
@@ -33,6 +76,7 @@
       },
       "guidanceMd": "Sign in to Fireflies to use meeting transcripts, summaries, and action items. Configure optional summary-ready webhooks separately in a routine's Triggers tab.",
       "riskTier": "S3",
+      "askFirstRiskLevels": [],
       "label": "Sign in with Fireflies",
       "consoleLinks": {
         "docs": "https://docs.fireflies.ai/getting-started/mcp-configuration"
@@ -54,6 +98,7 @@
       },
       "guidanceMd": "Open Fireflies Settings → Developer Settings, copy your API key, and paste it below. This key accesses your meeting data; routine webhooks use a separate signing secret.",
       "riskTier": "S3",
+      "askFirstRiskLevels": [],
       "label": "Use an API key",
       "credentialFields": [
         {
@@ -62,7 +107,8 @@
           "type": "password",
           "required": true,
           "placeholder": "Paste your Fireflies API key",
-          "secret": true
+          "secret": true,
+          "helperMd": "Use an API key for an account with write access to the meetings your agents need to share, rename, move or turn into soundbites. Paperclip cannot increase the key’s permissions."
         }
       ],
       "keyPlacement": {

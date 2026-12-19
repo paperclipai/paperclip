@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { History } from "lucide-react";
 import { EmptyState } from "@/components/EmptyState";
 import { PageTabBar } from "@/components/PageTabBar";
@@ -10,6 +10,7 @@ import { Costs } from "@/pages/Costs";
 import { Timeline } from "@/pages/Timeline";
 import { AuditFeed, type AuditFeedMode } from "./AuditFeed";
 import { AuditRuns } from "./AuditRuns";
+import { AgentCommentary } from "./AgentCommentary";
 import { RoutineAuditActivity } from "./RoutineAuditActivity";
 import {
   AUDIT_SECTIONS,
@@ -23,7 +24,12 @@ export function AuditHub({ section }: { section: AuditSection }) {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const [searchParams, setSearchParams] = useSearchParams();
-  const scope = auditScopeFromSearchParams(searchParams);
+  const searchKey = searchParams.toString();
+  const scope = useMemo(() => auditScopeFromSearchParams(new URLSearchParams(searchKey)), [searchKey]);
+  const lockedEntity = useMemo(
+    () => (scope.entityType && scope.entityId ? { type: scope.entityType, id: scope.entityId } : undefined),
+    [scope.entityId, scope.entityType],
+  );
   const mode: AuditFeedMode = scope.mode === "agents" ? "agents" : "all";
   const routineId = scope.entityType === "routine" ? scope.entityId ?? undefined : undefined;
   const actionParam = searchParams.get("action");
@@ -77,31 +83,55 @@ export function AuditHub({ section }: { section: AuditSection }) {
     [setSearchParams],
   );
 
+  const handleEntityTypeChange = useCallback((next: string) => {
+    setSearchParams((current) => {
+      const params = new URLSearchParams(current);
+      if (next === "__all") params.delete("entityType");
+      else params.set("entityType", next);
+      params.delete("entityId");
+      return params;
+    }, { replace: true });
+  }, [setSearchParams]);
+
+  const handleClearFilters = useCallback(() => {
+    setSearchParams((current) => {
+      const params = new URLSearchParams(current);
+      params.delete("action");
+      params.delete("entityType");
+      params.delete("entityId");
+      return params;
+    }, { replace: true });
+  }, [setSearchParams]);
+
+  const handleSectionChange = useCallback(
+    (value: string) => {
+      const next = value as AuditSection;
+      if (next === section) return;
+      navigate(auditSectionHref(next, scope));
+    },
+    [navigate, scope, section],
+  );
+
   if (!selectedCompanyId) {
     return <EmptyState icon={History} message="Select an organization to view Audit." />;
   }
 
   return (
-    <div className="space-y-6">
+    <div className="min-w-0 max-w-full space-y-6">
       <div>
         <h1 className="text-3xl font-semibold tracking-tight text-foreground">Audit</h1>
-        <p className="mt-2 max-w-3xl text-sm leading-6 text-muted-foreground">
-          Review what happened, inspect agent runs, and understand the costs and budget controls
-          behind your organization.
-        </p>
       </div>
 
       <Tabs
         value={section}
-        onValueChange={(value) => {
-          const next = value as AuditSection;
-          navigate(auditSectionHref(next, scope));
-        }}
+        onValueChange={handleSectionChange}
       >
-        <PageTabBar items={AUDIT_SECTIONS} value={section} align="start" />
+        <PageTabBar items={AUDIT_SECTIONS} value={section} onValueChange={handleSectionChange} align="start" />
       </Tabs>
 
-      {section === "activity" && routineId ? (
+      {section === "commentary" ? (
+        <AgentCommentary key={selectedCompanyId} companyId={selectedCompanyId} />
+      ) : section === "activity" && routineId ? (
         <RoutineAuditActivity companyId={selectedCompanyId} routineId={routineId} />
       ) : section === "activity" ? (
         <AuditFeed
@@ -111,22 +141,24 @@ export function AuditHub({ section }: { section: AuditSection }) {
           onModeChange={handleModeChange}
           actionDomain={actionDomain}
           onActionDomainChange={handleActionDomainChange}
+          entityType={scope.entityType ?? "__all"}
+          onEntityTypeChange={handleEntityTypeChange}
+          onClearFilters={handleClearFilters}
           lockedAgentId={scope.agentId ?? undefined}
           lockedRunId={scope.runId ?? undefined}
-          lockedEntity={
-            scope.entityType && scope.entityId
-              ? { type: scope.entityType, id: scope.entityId }
-              : undefined
-          }
+          lockedEntity={lockedEntity}
         />
       ) : section === "runs" ? (
         <AuditRuns companyId={selectedCompanyId} routineId={routineId} />
-      ) : section === "budgets" ? (
-        <Costs embedded initialTab="budgets" lockTab />
       ) : section === "timeline" ? (
         <Timeline embedded />
       ) : (
-        <Costs embedded initialTab="overview" hideBudgetsTab />
+        <Costs
+          embedded
+          initialTab={section === "budgets" ? "budgets" : "overview"}
+          lockTab={section === "budgets"}
+          hideBudgetsTab={section !== "budgets"}
+        />
       )}
     </div>
   );

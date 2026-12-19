@@ -1,0 +1,113 @@
+{
+  "schemaVersion": 1,
+  "slug": "monday",
+  "name": "monday.com",
+  "description": "Read and manage monday.com CRM boards, deals, contacts, items, column values, and updates.",
+  "categories": [
+    "productivity"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/monday.png",
+    "darkLogoUrl": "/brands/apps/monday-dark.png"
+  },
+  "urlPatterns": [
+    "https://*.monday.com/*",
+    "https://api.monday.com/*",
+    "https://mcp.monday.com/*"
+  ],
+  "docsUrl": "https://developer.monday.com/api-reference/docs/basics",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect with API token",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect directly to the monday.com GraphQL API using your Personal API Token—no account-admin MCP approval required.",
+      "defaults": {
+        "serverUrl": "https://api.monday.com/v2"
+      },
+      "guidanceMd": "In monday.com, open your profile avatar -> Developers -> My access tokens (or Admin -> Connections -> API) and copy your Personal API Token. Paperclip stores the token in its encrypted vault and connects directly to `https://api.monday.com/v2` with pinned `API-Version: 2026-10`. Read tools inspect boards, columns, items, and updates; write and archive actions stay governed by Paperclip tool policies.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "monday.com API token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your monday.com Personal API Token",
+          "secret": true,
+          "helperMd": "Generate a Personal API Token in monday.com under Avatar -> Developers -> My access tokens (or Admin -> Connections -> API). The token inherits the user's board and workspace permissions."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": ""
+      },
+      "consoleLinks": {
+        "keys": "https://developer.monday.com/api-reference/docs/authentication",
+        "docs": "https://developer.monday.com/api-reference/docs/basics"
+      }
+    },
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with monday.com (MCP)",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Connect the hosted monday.com MCP server using OAuth and dynamic client registration (requires account-admin MCP approval).",
+      "defaults": {
+        "serverUrl": "https://mcp.monday.com/mcp"
+      },
+      "guidanceMd": "Use the selected monday.com account only. Read the target board and its columns before acting, and verify the exact board and item before any change. Keep write and destructive actions Off unless the user explicitly asks for a specific change. Never send messages, publish, or trigger automations through a board action without separate authorization.",
+      "warnings": [
+        "The hosted MCP server acts as the authorizing monday.com user and inherits that user's monday.com permissions. An account admin may also restrict MCP access to selected workspaces.",
+        "An additional OAuth/DCR connection can require account-admin approval for Paperclip and its exact callback URL before user authorization completes. If approval is pending, reconnect after the account admin approves it.",
+        "monday.com personal API tokens are documented for personal use, prototyping, and testing, and the provider says they are not intended for integrations used by other people. This connector uses the OAuth/DCR route for additional MCP clients; account-level approval may be required.",
+        "The tool catalog includes actions that can send notifications (optionally email), delete or activate automations, publish workflows, and create or run monday.com platform agents; a low-level tool can execute GraphQL mutations. Keep these actions Off unless separately authorized, and never run agents or change automations during qualification.",
+        "MCP calls count toward the account's monday.com API call limits. Keep tests bounded and avoid repeated discovery or broad queries."
+      ],
+      "consoleLinks": {
+        "docs": "https://developer.monday.com/api-reference/docs/integrate-with-monday-mcp"
+      },
+      "riskTier": "S4"
+    }
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-17",
+    "quarantineNewEntries": true,
+    "unlisted": "destructive",
+    "read": [
+      "monday_get_current_user",
+      "monday_list_boards",
+      "monday_get_board",
+      "monday_list_board_items",
+      "monday_search_items_by_column",
+      "monday_get_item",
+      "monday_list_item_updates"
+    ],
+    "write": [
+      "monday_create_item",
+      "monday_update_item_columns",
+      "monday_create_update"
+    ],
+    "destructive": [
+      "monday_archive_item"
+    ]
+  },
+  "agentInstructions": {
+    "id": "monday-default-v1",
+    "version": 1,
+    "text": "Inspect board structure with monday_list_boards and monday_get_board before querying or modifying CRM items so you use exact boardId, groupId, and column IDs. Prefer monday_search_items_by_column or monday_list_board_items with specific columnIds to stay within monday.com API complexity budgets. Never archive items unless the user explicitly asks. If a request fails with 401/403, report that the monday.com API token is invalid; if a write returns monday_outcome_unknown or times out, inspect monday_get_item or monday_list_board_items before retrying."
+  }
+}

@@ -1,11 +1,54 @@
+import { readFile } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
-import { captureLoadedContinuation } from "./continuation-screenshot.js";
+import { captureLoadedContinuation, waitForTaskIdentity, waitForTaskChatRendered } from "./continuation-screenshot.js";
+import { captureProductScreenshot } from "./product-journeys/product-screenshot.js";
 
 const shell = (busy: boolean, title = "Continuation example") => `
   <main data-testid="task-chat-thread"><div aria-busy="${busy}">
     <div data-testid="issue-detail-header"><h2>${title}</h2></div>
     ${busy ? '<div data-testid="task-chat-history-loading">Loading conversation</div>' : '<p>Saved note is ready</p>'}
   </div></main>`;
+
+test("captures the authenticated task after its layout takes more than two seconds to settle", async ({ page }, testInfo) => {
+  const origin = "https://fixture.invalid";
+  await page.route(`${origin}/**`, route => route.fulfill({ contentType: "text/html", body: `
+    <main id="main-content">Write an answer</main>
+    <style>
+      main { animation: expand 3s linear both; }
+      @keyframes expand { from { width: 100px; } to { width: 500px; } }
+    </style>
+  ` }));
+  await page.goto(`${origin}/RUN/issues/RUN-1`, { waitUntil: "domcontentloaded" });
+  const screenshotPath = testInfo.outputPath("question.png");
+  await captureProductScreenshot(page, origin, screenshotPath);
+  const screenshot = await readFile(screenshotPath);
+  expect(screenshot.readUInt32BE(16)).toBe(500);
+});
+
+test("captures the pending answer when its font loads after the first capture window", async ({ page }, testInfo) => {
+  const origin = "https://fixture.invalid";
+  const font = await readFile(new URL("../../ui/public/fonts/InterVariable.woff2", import.meta.url));
+  await page.route(`${origin}/**`, route => route.fulfill({ contentType: "text/html", body: `
+    <main id="main-content"><p>Reference</p><textarea aria-label="Write an answer"></textarea></main>
+    <style>
+      @font-face { font-family: Delayed; src: url('/delayed.woff2'); }
+      main { font-family: Delayed, sans-serif; }
+    </style>
+  ` }));
+  await page.route(`${origin}/delayed.woff2`, async route => {
+    await new Promise(resolve => setTimeout(resolve, 6000));
+    await route.fulfill({ contentType: "font/woff2", body: font });
+  });
+  await page.goto(`${origin}/RUN/issues/RUN-1`, { waitUntil: "domcontentloaded" });
+  expect(await page.evaluate(() => document.fonts.check("16px Delayed"))).toBe(false);
+  const screenshotPath = testInfo.outputPath("pending-answer.png");
+  await captureProductScreenshot(page, origin, screenshotPath);
+  const screenshot = await readFile(screenshotPath);
+  expect(screenshot.subarray(1, 4).toString()).toBe("PNG");
+  expect(await page.evaluate(() => document.fonts.check("16px Delayed"))).toBe(true);
+  await page.getByRole("textbox", { name: "Write an answer" }).fill("A saved reference");
+  await expect(page.getByRole("textbox")).toHaveValue("A saved reference");
+});
 
 test("capture waits through app loading and conversation loading", async ({ page }) => {
   await page.setContent(`<p>App loading</p><script>
@@ -31,3 +74,19 @@ for (const state of ["app-loader", "history-loader", "wrong-task"] as const) {
     expect(captures).toBe(0);
   });
 }
+
+
+test("mutable titles do not change task identity, but wrong routes and identifiers fail", async ({ page }) => {
+  await page.route("https://fixture.invalid/**", route => route.fulfill({ contentType: "text/html",
+    body: `<nav aria-label="breadcrumb"><span aria-current="page"><span>Renamed task</span><span data-slot="task-title-identifier">RUN-1</span></span></nav>${shell(false, "Renamed task")}` }));
+  await page.goto("https://fixture.invalid/RUN/issues/RUN-1");
+  await waitForTaskIdentity(page, "/RUN/issues/RUN-1", "RUN-1", 500);
+  await waitForTaskChatRendered(page, undefined, 500);
+  for (const [route, identifier] of [["/RUN/issues/RUN-2", "RUN-1"], ["/RUN/issues/RUN-1", "RUN-2"], ["/RUN/issues/RUN-1", "RUN"]]) {
+    await expect(waitForTaskIdentity(page, route, identifier, 150)).rejects.toThrow();
+  }
+  await expect(waitForTaskChatRendered(page, "Original task title", 150)).rejects.toThrow();
+  // An identifier in the mutable title or outside the breadcrumb is not identity.
+  await page.setContent(`<nav aria-label="breadcrumb"><span aria-current="page"><span>RUN-1 renamed task</span><span data-slot="task-title-identifier">RUN-2</span></span></nav><span data-slot="task-title-identifier">RUN-1</span>${shell(false)}`);
+  await expect(waitForTaskIdentity(page, "/RUN/issues/RUN-1", "RUN-1", 150)).rejects.toThrow();
+});

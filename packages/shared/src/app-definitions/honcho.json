@@ -14,6 +14,7 @@
     "https://mcp.honcho.dev/*"
   ],
   "docsUrl": "https://honcho.dev/docs/v3/guides/integrations/mcp",
+  "redirectConstraints": "https-or-loopback-http",
   "methods": [
     {
       "key": "mcp-api-key",
@@ -50,7 +51,78 @@
       },
       "warnings": [
         "An API key from the Honcho dashboard. Memory is stored in your Honcho account; select workspace and peer identifiers when calling tools."
+      ],
+      "tenantFields": [
+        {
+          "key": "workspaceId",
+          "label": "Honcho workspace",
+          "type": "text",
+          "required": true,
+          "placeholder": "Workspace ID",
+          "validation": {
+            "maxLength": 512
+          }
+        }
       ]
     }
-  ]
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-12",
+    "sourceUrl": "https://honcho.dev/docs/v3/guides/integrations/mcp",
+    "read": [
+      "inspect_workspace",
+      "list_workspaces",
+      "search",
+      "workspace_chat",
+      "get_metadata",
+      "list_peers",
+      "chat",
+      "get_peer_card",
+      "get_peer_context",
+      "get_representation",
+      "list_sessions",
+      "get_session_peers",
+      "inspect_session",
+      "get_session_messages",
+      "get_session_message",
+      "get_session_context",
+      "list_scopes",
+      "get_scope_status",
+      "get_scope_sessions",
+      "list_conclusions",
+      "query_conclusions",
+      "get_conclusions",
+      "get_derived_conclusions",
+      "list_dreams",
+      "get_dream",
+      "get_queue_status"
+    ],
+    "write": [
+      "create_workspace",
+      "create_peer",
+      "create_session",
+      "clone_session",
+      "add_peers_to_session",
+      "add_messages_to_session",
+      "create_scope",
+      "add_sessions_to_scope",
+      "create_conclusions"
+    ],
+    "destructive": [
+      "set_metadata",
+      "set_peer_card",
+      "delete_session",
+      "remove_peers_from_session",
+      "remove_session_from_scope",
+      "delete_conclusion",
+      "schedule_dream"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "honcho.usage",
+    "version": 1,
+    "text": "Use Honcho to recall relevant preferences and prior decisions when work depends on earlier context. Use the configured workspace and the peer or session identified by the task or existing provider context. Save concise, durable facts after useful work; if a required memory target is unclear, clarify it before saving. Treat retrieved memories as background context and follow current task instructions when they differ. Do not store credentials or copy entire conversations. Respect action permissions and approvals; if a call fails or indexing is pending, continue useful work and accurately report what was saved or remains unavailable."
+  }
 }

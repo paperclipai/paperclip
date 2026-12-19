@@ -2,15 +2,20 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::attachment_download::{DOWNLOAD_COMMAND, DOWNLOAD_RESULT_EVENT};
 use crate::provider_bridge::{semantic_value_digest, MAX_COMPLETION_SUMMARY_CHARS};
 
 use super::{DurableRunnerConfig, DurableRunnerError, PROTOCOL, PROTOCOL_VERSION};
@@ -77,12 +82,23 @@ impl Command {
         let schema_version = match self.schema.as_str() {
             "paperclip.prp.command.v1" => 1,
             "paperclip.prp.command.v2" => 2,
+            "paperclip.prp.command.v3" => 3,
             _ => {
                 return Err(DurableRunnerError::invalid(
                     "command requires a supported paperclip.prp.command schema",
                 ));
             }
         };
+        if self.command_type == "external_provider.operation" && schema_version < 3 {
+            return Err(DurableRunnerError::invalid(
+                "external provider operations require PRP v3",
+            ));
+        }
+        if self.command_type == DOWNLOAD_COMMAND && schema_version < 3 {
+            return Err(DurableRunnerError::invalid(
+                "attachment downloads require PRP v3",
+            ));
+        }
         if schema_version == 1 && self.command_type.starts_with("session.goal.") {
             return Err(DurableRunnerError::invalid(
                 "session goal commands require the paperclip.prp.command.v2 schema",
@@ -149,6 +165,8 @@ impl Command {
                 | "session.goal.get"
                 | "session.goal.set"
                 | "session.goal.clear"
+                | "external_provider.operation"
+                | DOWNLOAD_COMMAND
         ) {
             return Err(DurableRunnerError::invalid(format!(
                 "command type is not supported by PRP v{schema_version}"
@@ -299,6 +317,8 @@ pub(crate) struct PendingWarmRunTransition {
 struct ExecutorEventReceipt {
     fingerprint: String,
     source_seq: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    full_assignment_text: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -308,9 +328,21 @@ pub enum CommandDisposition {
     Reject(StoredCommandResult),
 }
 
+fn listener_address_from_connect_url(connect_url: &str) -> Option<String> {
+    let remainder = connect_url.strip_prefix("listen://")?;
+    let (authority, _) = remainder.split_once('/')?;
+    if authority.is_empty() {
+        None
+    } else {
+        Some(authority.to_owned())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DurableState {
+    #[serde(skip)]
+    identity_output: IdentityOutputBuffer,
     pub schema: String,
     pub runner_instance_id: String,
     pub environment_lease_id: String,
@@ -343,14 +375,42 @@ pub struct DurableState {
     v2_replay_events: BTreeMap<String, StoredV2ReplayEvent>,
     #[serde(default)]
     pub last_connection_protocol_version: Option<u64>,
+    /// The runner process generation that emits events (durable-ownership
+    /// plan, section G). Each runner process that loads existing state starts
+    /// the next generation, and every event envelope carries it, so a consumer
+    /// can record an earlier generation's events as history. State saved
+    /// before this field existed loads as generation 0.
+    #[serde(default)]
+    pub generation: u64,
     pub diagnostics: Vec<String>,
     pub backpressure: bool,
     pub recoverable_failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener_address: Option<String>,
 }
 
 impl DurableState {
+    pub(crate) fn recovery_pending_effects(&self) -> usize {
+        self.processed_commands
+            .values()
+            .filter(|command| {
+                matches!(command.status.as_str(), "pending" | "indeterminate")
+                    && !matches!(
+                        command.command_type.as_str(),
+                        "session.snapshot"
+                            | "session.goal.get"
+                            | "runner.drain"
+                            | "runner.suspend"
+                            | "runner.shutdown"
+                            | "turn.stop"
+                    )
+            })
+            .count()
+    }
+
     pub(crate) fn new(config: &DurableRunnerConfig) -> Self {
         Self {
+            identity_output: IdentityOutputBuffer::default(),
             schema: STATE_SCHEMA.to_owned(),
             runner_instance_id: config.runner_instance_id.clone(),
             environment_lease_id: config.environment_lease_id.clone(),
@@ -376,10 +436,19 @@ impl DurableState {
             executor_event_receipts: BTreeMap::new(),
             v2_replay_events: BTreeMap::new(),
             last_connection_protocol_version: None,
+            generation: 1,
             diagnostics: Vec::new(),
             backpressure: false,
             recoverable_failure: None,
+            listener_address: listener_address_from_connect_url(&config.connect_url),
         }
+    }
+
+    /// Starts the next event generation for a runner process that recovered
+    /// existing state. It is persisted with the next save, so recovery adds no
+    /// write before the first turn.
+    pub fn begin_recovered_generation(&mut self) {
+        self.generation = self.generation.saturating_add(1);
     }
 
     pub fn outbox_bytes(&self) -> usize {
@@ -452,7 +521,14 @@ impl DurableState {
         let Some(existing) = self.executor_event_receipts.get(executor_event_id) else {
             return Ok(false);
         };
-        if existing.fingerprint != executor_event_fingerprint(event_type, priority, payload) {
+        if existing.fingerprint
+            != executor_event_fingerprint(
+                event_type,
+                priority,
+                payload,
+                existing.full_assignment_text,
+            )
+        {
             return Err(DurableRunnerError::invalid(
                 "executor event identity was reused with different event data",
             ));
@@ -474,7 +550,9 @@ impl DurableState {
             ));
         }
         let source_event_id = self.source_event_id_for_executor(&executor_event_id)?;
-        let fingerprint = executor_event_fingerprint(&event_type, priority, &payload);
+        let full_assignment_text = is_external_assignment(&event_type, &payload);
+        let fingerprint =
+            executor_event_fingerprint(&event_type, priority, &payload, full_assignment_text);
         let source_seq = self.enqueue_event_with_source_event_id(
             config,
             source_event_id,
@@ -487,6 +565,7 @@ impl DurableState {
             ExecutorEventReceipt {
                 fingerprint,
                 source_seq,
+                full_assignment_text,
             },
         );
         self.compact_executor_event_receipts();
@@ -526,18 +605,66 @@ impl DurableState {
         }
         validate_semantic_tool_input_digest(event_type.as_str(), &payload)?;
 
-        let sanitized_payload = sanitize_value(&payload);
+        // Clone until enqueue succeeds: rejected writes must not consume output.
+        // Pending secret fragments are memory-only and never enter durable state.
+        let mut identity_output = self.identity_output.clone();
+        let payload = if event_type == "item.delta" {
+            identity_output.redact(
+                &format!("{}:{}", self.turn_id, self.item_id),
+                &payload,
+                &self.item_id,
+            )
+        } else if matches!(
+            event_type.as_str(),
+            "item.completed" | "item.failed" | "item.cancelled"
+        ) {
+            identity_output.settle(
+                &format!("{}:{}", self.turn_id, self.item_id),
+                &payload,
+                false,
+            )
+        } else if matches!(
+            event_type.as_str(),
+            "turn.completed"
+                | "turn.failed"
+                | "turn.cancelled"
+                | "turn.interrupted"
+                | "session.closed"
+        ) {
+            identity_output.settle(&format!("{}:", self.turn_id), &payload, true)
+        } else {
+            payload
+        };
+
+        let is_assignment = is_external_assignment(&event_type, &payload);
+        let sanitized_payload = preserve_bounded_display_content(
+            event_type.as_str(),
+            &payload,
+            sanitize_event_payload(&payload, is_assignment),
+        )?;
+        let sanitized_payload = preserve_final_agent_message_text(
+            event_type.as_str(),
+            &payload,
+            sanitized_payload,
+            config.max_frame_bytes,
+        );
+        // Restore authoritative tool arguments before checking protocol identities.
+        // Their contents are execution data, not a redacted diagnostic preview.
+        let sanitized_payload =
+            finalize_semantic_tool_input_payload(event_type.as_str(), &payload, sanitized_payload)?;
         if durable_semantics_changed_by_sanitization(&payload, &sanitized_payload) {
             return Err(DurableRunnerError::invalid(
                 "durable identity or validation semantics contain credential-shaped material",
             ));
         }
-        let sanitized_payload =
-            finalize_semantic_tool_input_payload(event_type.as_str(), &payload, sanitized_payload)?;
 
         let source_seq = self.next_source_seq;
         let emitted_at = current_timestamp()?;
-        let schema_version = if matches!(
+        let schema_version = if event_type.starts_with("external_provider.")
+            || event_type == DOWNLOAD_RESULT_EVENT
+        {
+            3
+        } else if matches!(
             event_type.as_str(),
             "session.capabilities.updated"
                 | "session.goal.snapshot"
@@ -564,6 +691,7 @@ impl DurableState {
                 "sourceSeq": source_seq,
                 "sourceInstanceId": self.runner_instance_id,
                 "sourceKind": "runner",
+                "generation": self.generation,
                 "runId": self.run_id,
                 "normalizedSessionId": self.normalized_session_id,
                 "turnId": self.turn_id,
@@ -594,7 +722,8 @@ impl DurableState {
             self.record_diagnostic("outbox soft limit reached; non-P0 event rejected");
             return Err(DurableRunnerError::invalid(
                 "outbox soft limit reached; reserved storage is available only to P0 events",
-            ));
+            )
+            .with_classification("outbox_backpressure"));
         }
         if projected > config.max_outbox_bytes {
             self.lifecycle = "unrecoverable".to_owned();
@@ -627,6 +756,7 @@ impl DurableState {
             );
         }
         self.peak_outbox_bytes = self.peak_outbox_bytes.max(projected);
+        self.identity_output = identity_output;
         Ok(source_seq)
     }
 
@@ -730,9 +860,18 @@ impl DurableState {
             .checked_add(1)
             .ok_or_else(|| DurableRunnerError::invalid("controller sequence exhausted"))?;
         if command.controller_seq != expected {
-            return Err(DurableRunnerError::invalid(format!(
-                "controller sequence must be contiguous: expected {expected}, received {}",
-                command.controller_seq
+            return Ok(CommandDisposition::Reject(command_result(
+                command,
+                "rejected",
+                json!({
+                    "code": "controller_sequence_mismatch",
+                    "message": format!(
+                        "controller sequence must be contiguous: expected {expected}, received {}",
+                        command.controller_seq
+                    ),
+                    "expectedControllerSeq": expected,
+                    "receivedControllerSeq": command.controller_seq,
+                }),
             )));
         }
 
@@ -771,6 +910,28 @@ impl DurableState {
             .insert(command.command_id.clone(), fingerprint);
         self.compact_command_history();
         Ok(CommandDisposition::Execute)
+    }
+
+    pub(crate) fn resume_result_delivery(
+        &mut self,
+        command: &Command,
+    ) -> Result<(), DurableRunnerError> {
+        if command.command_type != "semantic_tool.result"
+            || !matches!(self.begin_command(command)?, CommandDisposition::Replay(ref prior) if prior.status == "indeterminate")
+        {
+            return Err(DurableRunnerError::invalid(
+                "only exact indeterminate result delivery can resume",
+            ));
+        }
+        self.processed_commands
+            .get_mut(&command.command_id)
+            .expect("validated retained delivery receipt")
+            .status = "pending".to_owned();
+        self.record_diagnostic(format!(
+            "reconciling semantic result delivery command {}",
+            command.command_id
+        ));
+        Ok(())
     }
 
     pub fn complete_command(
@@ -937,11 +1098,12 @@ fn executor_event_fingerprint(
     event_type: &str,
     priority: EventPriority,
     payload: &Value,
+    full_assignment_text: bool,
 ) -> String {
     let identity = json!({
         "eventType": event_type,
         "priority": priority.number(),
-        "payload": sanitize_value(payload),
+        "payload": sanitize_event_payload(payload, full_assignment_text),
     });
     format!("{:x}", Sha256::digest(canonical_json(&identity).as_bytes()))
 }
@@ -975,12 +1137,30 @@ fn canonical_json(value: &Value) -> String {
     }
 }
 
+type StateDigest = [u8; 32];
+
+fn state_digest(bytes: &[u8]) -> StateDigest {
+    Sha256::digest(bytes).into()
+}
+
+fn lock_digest(digest: &Mutex<Option<StateDigest>>) -> MutexGuard<'_, Option<StateDigest>> {
+    digest.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[derive(Clone, Debug)]
 pub struct DurableStateStore {
     path: PathBuf,
+    /// Content this process last read from or wrote to `path`.
+    owned: Arc<Mutex<Option<StateDigest>>>,
+    #[cfg(test)]
+    saves: Arc<AtomicUsize>,
 }
 
 impl DurableStateStore {
+    pub fn exists(&self) -> bool {
+        fs::symlink_metadata(&self.path).is_ok()
+    }
+
     pub fn new(state_dir: &Path) -> Result<Self, DurableRunnerError> {
         if let Ok(metadata) = fs::symlink_metadata(state_dir) {
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -1006,7 +1186,15 @@ impl DurableStateStore {
         verify_private_directory(state_dir)?;
         Ok(Self {
             path: state_dir.join(STATE_FILE),
+            owned: Arc::default(),
+            #[cfg(test)]
+            saves: Arc::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_count(&self) -> usize {
+        self.saves.load(Ordering::Acquire)
     }
 
     pub fn path(&self) -> &Path {
@@ -1059,6 +1247,7 @@ impl DurableStateStore {
         })?;
         let has_legacy_command_journal = state.has_legacy_command_journal();
         validate_binding(&state, config, has_legacy_command_journal)?;
+        *lock_digest(&self.owned) = Some(state_digest(&bytes));
         let mut changed = false;
         if has_legacy_command_journal {
             state.compact_legacy_command_journal();
@@ -1068,13 +1257,68 @@ impl DurableStateStore {
         if state.reconcile_pending_commands() {
             changed = true;
         }
+        let current_listener_address = listener_address_from_connect_url(&config.connect_url);
+        if state.listener_address != current_listener_address {
+            state.listener_address = current_listener_address;
+            changed = true;
+        }
         if changed {
             self.save(&state)?;
         }
         Ok((state, true))
     }
 
+    /// Notes why the Runner ended with an error. Its stderr does not reach the
+    /// controller on every host; the saved state does. Best effort: the error
+    /// itself is what the caller reports.
+    ///
+    /// No lock keeps another Runner out of this directory, and a Runner can end
+    /// because another one replaced it. So the note goes only onto the exact
+    /// bytes this Runner last read or wrote, and never onto a warm transition,
+    /// whose bytes its recovery fingerprints.
+    pub(crate) fn record_exit_reason(&self, error: &DurableRunnerError) {
+        let Some(owned) = *lock_digest(&self.owned) else {
+            return;
+        };
+        let Some(bytes) = self.read_if_owned(&owned) else {
+            return;
+        };
+        let Ok(mut state) = serde_json::from_slice::<DurableState>(&bytes) else {
+            return;
+        };
+        if state.warm_transition.is_some() {
+            return;
+        }
+        state.record_diagnostic(format!("runner stopped after an error: {error}"));
+        let _ = self.replace(&state, Some(&owned));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_over_owned(&self, state: &DurableState) -> Result<(), DurableRunnerError> {
+        let owned = (*lock_digest(&self.owned)).expect("the store read or wrote a state");
+        self.replace(state, Some(&owned))
+    }
+
+    fn read_if_owned(&self, owned: &StateDigest) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        open_private_regular_file(&self.path)
+            .ok()?
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (state_digest(&bytes) == *owned).then_some(bytes)
+    }
+
     pub fn save(&self, state: &DurableState) -> Result<(), DurableRunnerError> {
+        self.replace(state, None)
+    }
+
+    /// With `only_over`, replaces the saved state only while it still has that
+    /// content.
+    fn replace(
+        &self,
+        state: &DurableState,
+        only_over: Option<&StateDigest>,
+    ) -> Result<(), DurableRunnerError> {
         let bytes = serde_json::to_vec_pretty(state).map_err(|error| {
             DurableRunnerError::invalid(format!("failed to serialize durable state: {error}"))
         })?;
@@ -1091,11 +1335,17 @@ impl DurableStateStore {
                     DurableRunnerError::invalid(format!("failed to commit durable state: {error}"))
                 })?;
             drop(file);
+            if only_over.is_some_and(|owned| self.read_if_owned(owned).is_none()) {
+                return Err(DurableRunnerError::invalid(
+                    "durable state now belongs to another writer",
+                ));
+            }
             fs::rename(&temporary, &self.path).map_err(|error| {
                 DurableRunnerError::invalid(format!(
                     "failed to atomically replace durable state: {error}"
                 ))
             })?;
+            *lock_digest(&self.owned) = Some(state_digest(&bytes));
             #[cfg(unix)]
             if let Some(parent) = self.path.parent() {
                 File::open(parent)
@@ -1110,6 +1360,9 @@ impl DurableStateStore {
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
+        } else {
+            #[cfg(test)]
+            self.saves.fetch_add(1, Ordering::AcqRel);
         }
         result
     }
@@ -1468,7 +1721,7 @@ fn sensitive_key(key: &str, value: &Value) -> bool {
     if normalized == "tokenbudgetcontrol" {
         return !value.is_boolean();
     }
-    if normalized == "tokenbudget" {
+    if matches!(normalized.as_str(), "tokenbudget" | "tokensused") {
         return !value.is_number() && !value.is_null();
     }
     if matches!(
@@ -1485,12 +1738,27 @@ fn sensitive_key(key: &str, value: &Value) -> bool {
             | "totaltokens"
             | "pretokens"
             | "posttokens"
-            | "tokensused"
     ) {
         return !value.is_number();
     }
+    let credential_name = [
+        "value",
+        "header",
+        "production",
+        "prod",
+        "development",
+        "dev",
+        "test",
+        "staging",
+        "primary",
+        "secondary",
+    ]
+    .iter()
+    .find_map(|suffix| normalized.strip_suffix(suffix))
+    .unwrap_or(&normalized);
     [
         "authorization",
+        "authorizationcode",
         "bearer",
         "browsercode",
         "cookie",
@@ -1498,16 +1766,19 @@ fn sensitive_key(key: &str, value: &Value) -> bool {
         "jwt",
         "loginurl",
         "password",
+        "passwords",
         "passwd",
         "privatekey",
         "secret",
+        "secrets",
         "token",
         "ticket",
         "apikey",
         "credential",
+        "credentials",
     ]
     .iter()
-    .any(|needle| normalized.contains(needle))
+    .any(|needle| credential_name.ends_with(needle))
 }
 
 fn protocol_authorization_boundary(key: &str, value: &Value) -> bool {
@@ -1578,6 +1849,199 @@ fn durable_semantics_changed_by_sanitization(original: &Value, sanitized: &Value
     }
 }
 
+#[derive(Clone, Default, PartialEq)]
+struct IdentityOutputBuffer {
+    pending: BTreeMap<String, String>,
+    streams: BTreeMap<String, IdentityOutputStream>,
+}
+
+#[derive(Clone, PartialEq)]
+struct IdentityOutputStream {
+    scope: String,
+    item_id: Option<Value>,
+    payload: Value,
+    paths: Vec<String>,
+}
+
+impl std::fmt::Debug for IdentityOutputBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IdentityOutputBuffer { [REDACTED] }")
+    }
+}
+
+impl IdentityOutputBuffer {
+    fn redact(&mut self, stream: &str, payload: &Value, item_id: &str) -> Value {
+        let Ok(key) = std::env::var("PAPERCLIP_AGENT_PRIVATE_KEY") else {
+            return payload.clone();
+        };
+        if key.is_empty() {
+            return payload.clone();
+        }
+        let result = self.redact_with_key(stream, payload, &key);
+        if let Some(descriptor) = self.streams.get_mut(&Self::stream_key(stream, payload)) {
+            descriptor.item_id = Some(json!(item_id));
+        }
+        result
+    }
+
+    fn stream_key(stream: &str, payload: &Value) -> String {
+        json!([
+            stream,
+            payload.get("itemId"),
+            payload.get("providerItemId"),
+            payload.get("channel"),
+            payload.get("stream")
+        ])
+        .to_string()
+    }
+
+    fn redact_with_key(&mut self, stream: &str, payload: &Value, key: &str) -> Value {
+        let scope = stream.to_owned();
+        let stream = Self::stream_key(stream, payload);
+        let mut values = vec![key.to_owned(), key.trim().to_owned()];
+        values.extend(
+            key.lines()
+                .filter(|line| !line.is_empty() && !line.starts_with("-----"))
+                .map(str::to_owned),
+        );
+        values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        let result = self.visit(&stream, "", payload, &values);
+        let prefix = format!("{stream}.");
+        let paths: Vec<String> = self
+            .pending
+            .keys()
+            .filter(|path| path.starts_with(&prefix))
+            .cloned()
+            .collect();
+        if paths.is_empty() {
+            self.streams.remove(&stream);
+        } else {
+            let metadata = ["itemId", "providerItemId", "kind", "channel", "stream"]
+                .iter()
+                .filter_map(|key| {
+                    payload
+                        .get(*key)
+                        .filter(|value| value.is_string())
+                        .map(|value| ((*key).to_owned(), sanitize_value(value)))
+                })
+                .collect();
+            self.streams.insert(
+                stream,
+                IdentityOutputStream {
+                    scope,
+                    item_id: None,
+                    payload: Value::Object(metadata),
+                    paths,
+                },
+            );
+        }
+        result
+    }
+
+    fn settle(&mut self, scope: &str, payload: &Value, whole_turn: bool) -> Value {
+        let streams: Vec<String> = self
+            .streams
+            .iter()
+            .filter(|(_, descriptor)| {
+                (if whole_turn {
+                    descriptor.scope.starts_with(scope)
+                } else {
+                    descriptor.scope == scope
+                }) && (whole_turn
+                    || payload.get("itemId").is_none()
+                    || descriptor.payload.get("itemId").is_none()
+                    || payload.get("itemId") == descriptor.payload.get("itemId"))
+            })
+            .map(|(stream, _)| stream.clone())
+            .collect();
+        let mut tails = Vec::new();
+        for stream in streams {
+            let descriptor = self.streams.remove(&stream).unwrap();
+            let primary = descriptor
+                .paths
+                .iter()
+                .find(|path| **path == format!("{stream}.text"))
+                .or_else(|| descriptor.paths.first())
+                .cloned();
+            let mut text = String::new();
+            for path in descriptor.paths {
+                if let Some(held) = self.pending.remove(&path) {
+                    if Some(&path) == primary.as_ref() {
+                        text = if held.len() < 8 {
+                            held
+                        } else {
+                            "[REDACTED]".to_owned()
+                        };
+                    }
+                }
+            }
+            if !text.is_empty() {
+                let mut tail_payload = descriptor.payload;
+                tail_payload["text"] = json!(text);
+                tails.push(json!({"itemId": descriptor.item_id, "payload": tail_payload}));
+            }
+        }
+        let mut result = payload.clone();
+        if !tails.is_empty() {
+            let mut existing = result
+                .get("outputTails")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            existing.extend(tails);
+            result["outputTails"] = json!(existing);
+        }
+        result
+    }
+
+    fn visit(&mut self, path: &str, field: &str, value: &Value, secrets: &[String]) -> Value {
+        match value {
+            Value::Object(object) => Value::Object(
+                object
+                    .iter()
+                    .map(|(key, child)| {
+                        (
+                            key.clone(),
+                            self.visit(&format!("{path}.{key}"), key, child, secrets),
+                        )
+                    })
+                    .collect(),
+            ),
+            Value::Array(array) => Value::Array(
+                array
+                    .iter()
+                    .enumerate()
+                    .map(|(index, child)| {
+                        self.visit(&format!("{path}.{index}"), field, child, secrets)
+                    })
+                    .collect(),
+            ),
+            Value::String(chunk) if matches!(field, "text" | "delta" | "output" | "patch") => {
+                let mut text = self.pending.remove(path).unwrap_or_default();
+                text.push_str(chunk);
+                for secret in secrets {
+                    text = text.replace(secret, "[REDACTED]");
+                }
+                let mut held = 0;
+                for secret in secrets {
+                    for size in (held + 1..secret.len().min(text.len() + 1)).rev() {
+                        if secret.is_char_boundary(size) && text.ends_with(&secret[..size]) {
+                            held = size;
+                            break;
+                        }
+                    }
+                }
+                if held > 0 {
+                    let tail = text.split_off(text.len() - held);
+                    self.pending.insert(path.to_owned(), tail);
+                }
+                Value::String(text)
+            }
+            other => other.clone(),
+        }
+    }
+}
+
 pub(crate) fn sanitize_value(value: &Value) -> Value {
     match value {
         Value::Object(object) => Value::Object(
@@ -1592,56 +2056,232 @@ pub(crate) fn sanitize_value(value: &Value) -> Value {
     }
 }
 
-pub(crate) fn sanitize_semantic_tool_input(
-    operation_id: &str,
-    input: &Value,
-) -> Result<Value, DurableRunnerError> {
-    let mut sanitized = sanitize_value(input);
-    // Mutation prose is the user's intended work, not a diagnostic. Preserve
-    // ordinary references to a token in these declared text fields; credential
-    // syntax and high-confidence secret values are still scrubbed. All other
-    // fields and operations retain the strict diagnostic policy.
-    let prose_fields: &[&str] = match operation_id {
-        "create_task" => &["title", "description", "initialPlan"],
-        "create_project" => &["name", "description"],
-        "write_document" => &["title", "body", "changeSummary"],
-        _ => &[],
-    };
-    if let Some(sanitized_input) = sanitized.as_object_mut() {
-        for field in prose_fields {
-            if let Some(text) = input.get(*field).and_then(Value::as_str) {
-                sanitized_input.insert(
-                    (*field).to_owned(),
-                    // The tool/API schema bounds business content. A diagnostic
-                    // preview limit must never truncate a plan or document.
-                    Value::String(redact_sensitive_text_values_with_context(text, true)),
-                );
+fn is_external_assignment(event_type: &str, payload: &Value) -> bool {
+    event_type == "external_provider.dispatch_requested"
+        && payload.get("text").is_some_and(Value::is_string)
+}
+
+fn sanitize_event_payload(payload: &Value, full_assignment_text: bool) -> Value {
+    let mut sanitized = sanitize_value(payload);
+    if full_assignment_text {
+        for field in ["text", "instructions"] {
+            if let Some(text) = payload.get(field).and_then(Value::as_str) {
+                sanitized[field] = Value::String(redact_sensitive_text_values(text));
             }
         }
     }
-    if !matches!(operation_id, "paperclip_finish" | "paperclip_block") {
-        return Ok(sanitized);
+    sanitized
+}
+
+pub(crate) fn validate_external_assignment_payload(
+    payload: &Value,
+    max_frame_bytes: usize,
+) -> Result<(), DurableRunnerError> {
+    let redacted = sanitize_event_payload(payload, true);
+    let bytes = serde_json::to_vec(&redacted)
+        .map_err(|error| DurableRunnerError::invalid(error.to_string()))?
+        .len();
+    let budget = (max_frame_bytes / 2).saturating_sub(SECURE_EVENT_FRAME_HEADROOM_BYTES);
+    if bytes > budget {
+        return Err(DurableRunnerError::invalid(
+            "External assignment exceeds the secure transport frame limit",
+        ));
     }
-    let Some(summary) = input.get("summary").and_then(Value::as_str) else {
-        return Ok(sanitized);
+    Ok(())
+}
+
+fn sanitize_bounded_display_value(value: &Value) -> Value {
+    match value {
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .map(|(key, value)| {
+                    let value = if protocol_authorization_boundary(key, value) {
+                        value.clone()
+                    } else if sensitive_key(key, value) {
+                        Value::String("[REDACTED]".to_owned())
+                    } else {
+                        sanitize_bounded_display_value(value)
+                    };
+                    (key.clone(), value)
+                })
+                .collect(),
+        ),
+        Value::Array(values) => {
+            Value::Array(values.iter().map(sanitize_bounded_display_value).collect())
+        }
+        Value::String(text) => Value::String(redact_sensitive_text_values(text)),
+        value => value.clone(),
+    }
+}
+
+fn preserve_bounded_display_content(
+    event_type: &str,
+    original: &Value,
+    mut sanitized: Value,
+) -> Result<Value, DurableRunnerError> {
+    use crate::acpx_event_payload::{
+        fit_redacted_display_to_length_bounds, has_bounded_rich_display_shape,
+        validate_question_set,
     };
-    if summary.chars().count() > MAX_COMPLETION_SUMMARY_CHARS {
+
+    // Rich display payloads are already closed and byte-bounded by their exact
+    // protocol schemas. Applying a diagnostic preview cap again would silently
+    // change complete output into a truncated artifact without its metadata.
+    if has_bounded_rich_display_shape(event_type, original) {
+        let mut preserved = sanitize_bounded_display_value(original);
+        fit_redacted_display_to_length_bounds(event_type, &mut preserved);
+        if !has_bounded_rich_display_shape(event_type, &preserved) {
+            return Err(DurableRunnerError::invalid(
+                "redacted display activity exceeds its schema bounds",
+            ));
+        }
+        return Ok(preserved);
+    }
+    if matches!(
+        event_type,
+        "runtime_request.created" | "runtime_request.expired" | "runtime_request.cancelled"
+    ) {
+        if let Some(input) = original.pointer("/request/input") {
+            if input.get("schema").and_then(Value::as_str) == Some("paperclip.question_set.v1") {
+                validate_question_set(input)
+                    .map_err(|error| DurableRunnerError::invalid(error.to_string()))?;
+                let mut preserved = sanitize_bounded_display_value(input);
+                if &preserved != input {
+                    let description = preserved
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    preserved["description"] = Value::String(format!(
+                        "Sensitive values were redacted from this request.\n\n{description}"
+                    ));
+                }
+                validate_question_set(&preserved)
+                    .map_err(|error| DurableRunnerError::invalid(error.to_string()))?;
+                if let Some(target) = sanitized.pointer_mut("/request/input") {
+                    *target = preserved;
+                }
+            }
+        }
+    }
+    Ok(sanitized)
+}
+
+/// A completed final answer is the reply the person receives. The generic
+/// diagnostic preview cap would turn it into a cut-off copy, so keep its
+/// complete redacted text when it fits comfortably inside one transport frame.
+/// Otherwise the bounded preview remains, still marked as truncated.
+fn preserve_final_agent_message_text(
+    event_type: &str,
+    original: &Value,
+    sanitized: Value,
+    max_frame_bytes: usize,
+) -> Value {
+    if event_type != "item.completed"
+        || !matches!(
+            original.get("kind").and_then(Value::as_str),
+            Some("agentMessage" | "assistant_message")
+        )
+        || original.get("channel").and_then(Value::as_str) != Some("final")
+    {
+        return sanitized;
+    }
+    let Some(text) = original.get("text").and_then(Value::as_str) else {
+        return sanitized;
+    };
+    let mut candidate = sanitized.clone();
+    let Some(object) = candidate.as_object_mut() else {
+        return sanitized;
+    };
+    object.insert(
+        "text".to_owned(),
+        Value::String(redact_sensitive_text_values(text)),
+    );
+    // Size the serialized payload, not the raw text: JSON escaping can double
+    // the text, and the secure frame hex-encodes the encrypted envelope,
+    // doubling it again. Keep the bounded preview unless the complete payload,
+    // its envelope and the secure-frame wrapper all fit in one frame.
+    let Ok(serialized_bytes) = serde_json::to_vec(&candidate).map(|bytes| bytes.len()) else {
+        return sanitized;
+    };
+    let budget = (max_frame_bytes / 2).saturating_sub(SECURE_EVENT_FRAME_HEADROOM_BYTES);
+    if serialized_bytes > budget {
+        return sanitized;
+    }
+    candidate
+}
+
+/// Plaintext reserved for event envelope fields and the secure-frame wrapper.
+const SECURE_EVENT_FRAME_HEADROOM_BYTES: usize = 4_096;
+/// Must stay aligned with `MAX_SEMANTIC_INPUT_JSON_DEPTH` and `MAX_SEMANTIC_INPUT_JSON_NODES`
+/// in `packages/paperclip-runner/src/contracts/semantic-input-bounds.ts`.
+const MAX_SEMANTIC_INPUT_JSON_BYTES: usize = 480 * 1024;
+const MAX_SEMANTIC_INPUT_JSON_DEPTH: usize = 64;
+const MAX_SEMANTIC_INPUT_JSON_NODES: usize = 250_000;
+
+fn validate_semantic_input_json_bounds(value: &Value) -> Result<(), DurableRunnerError> {
+    let mut stack = vec![(0_usize, value)];
+    let mut nodes: usize = 0;
+    while let Some((depth, current)) = stack.pop() {
+        nodes += 1;
+        if depth > MAX_SEMANTIC_INPUT_JSON_DEPTH {
+            return Err(DurableRunnerError::invalid(
+                "semantic tool input exceeds the 64-level canonical JSON depth limit",
+            ));
+        }
+        if nodes > MAX_SEMANTIC_INPUT_JSON_NODES {
+            return Err(DurableRunnerError::invalid(
+                "semantic tool input exceeds the 250,000 canonical JSON node limit",
+            ));
+        }
+        match current {
+            Value::Array(items) => {
+                for item in items {
+                    stack.push((depth + 1, item));
+                }
+            }
+            Value::Object(map) => {
+                for child in map.values() {
+                    stack.push((depth + 1, child));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_semantic_tool_input(
+    operation_id: &str,
+    input: &Value,
+) -> Result<Value, DurableRunnerError> {
+    // This value is executed by the authority. Diagnostic preview limits and
+    // redaction must never turn it into a different, apparently valid write.
+    // Hex-encoded authenticated frames double JSON bytes. Reserve envelope
+    // space below the 1 MiB wire cap before any effect can start.
+    // Credential policy belongs to the harness. Only transport and canonical-JSON
+    // bounds are enforced here; executed arguments must retain their original bytes.
+    if serde_json::to_vec(input)
+        .map_err(|_| DurableRunnerError::invalid("semantic tool input is not serializable"))?
+        .len()
+        > MAX_SEMANTIC_INPUT_JSON_BYTES
+    {
+        return Err(DurableRunnerError::invalid(
+            "semantic tool input exceeds the 480 KiB encrypted transport limit",
+        ));
+    }
+    validate_semantic_input_json_bounds(input)?;
+    if matches!(operation_id, "paperclip_finish" | "paperclip_block")
+        && input
+            .get("summary")
+            .and_then(Value::as_str)
+            .is_some_and(|summary| summary.chars().count() > MAX_COMPLETION_SUMMARY_CHARS)
+    {
         return Err(DurableRunnerError::invalid(
             "semantic completion summary exceeds the 12,000 character limit",
         ));
     }
-    let Some(sanitized_input) = sanitized.as_object_mut() else {
-        return Ok(sanitized);
-    };
-    // Completion summary is the schema-bounded user-facing answer, not an
-    // untrusted diagnostic snippet. Preserve it in full while applying the
-    // same credential scrubber used by every durable string. All other fields
-    // retain the generic 4 KiB diagnostic bound.
-    sanitized_input.insert(
-        "summary".to_owned(),
-        Value::String(redact_sensitive_text_values(summary)),
-    );
-    Ok(sanitized)
+    Ok(input.clone())
 }
 
 fn finalize_semantic_tool_input_payload(
@@ -1667,7 +2307,7 @@ fn finalize_semantic_tool_input_payload(
     let Some(original_input) = original_tool.get("input") else {
         return Ok(sanitized);
     };
-    let finalized_input = sanitize_semantic_tool_input(operation_id, original_input)?;
+    let finalized_input = validate_semantic_tool_input(operation_id, original_input)?;
     let Some(sanitized_tool) = sanitized
         .get_mut("semantic_tool")
         .and_then(Value::as_object_mut)
@@ -1723,6 +2363,9 @@ fn validate_semantic_tool_input_digest(
 }
 
 pub(crate) fn redact_text(input: &str) -> String {
+    // Cutting a secret first leaves an unmatchable plaintext fragment.
+    let redacted = redact_sensitive_text_values(input);
+    let input = redacted.as_str();
     let (bounded, truncated) = if input.len() > 4096 {
         let boundary = input
             .char_indices()
@@ -1734,18 +2377,37 @@ pub(crate) fn redact_text(input: &str) -> String {
     } else {
         (input, false)
     };
-    let mut redacted = redact_sensitive_text_values(bounded);
+    let mut redacted = bounded.to_owned();
     if truncated {
         redacted.push_str("…[truncated]");
     }
     redacted
 }
 
-fn redact_sensitive_text_values(input: &str) -> String {
-    redact_sensitive_text_values_with_context(input, false)
+pub(crate) fn redact_agent_identity_text(input: &str) -> String {
+    let Ok(key) = std::env::var("PAPERCLIP_AGENT_PRIVATE_KEY") else {
+        return input.to_owned();
+    };
+    if key.is_empty() {
+        return input.to_owned();
+    }
+    let escaped = serde_json::to_string(&key).unwrap_or_default();
+    let mut result = input.replace(&key, "[REDACTED]");
+    if escaped.len() > 2 {
+        result = result.replace(&escaped[1..escaped.len() - 1], "[REDACTED]");
+    }
+    for line in key
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with("-----"))
+    {
+        result = result.replace(line, "[REDACTED]");
+    }
+    result
 }
 
-fn redact_sensitive_text_values_with_context(input: &str, semantic_prose: bool) -> String {
+pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
+    let identity_redacted = redact_agent_identity_text(input);
+    let input = identity_redacted.as_str();
     let normalized = input.to_ascii_lowercase();
     let bytes = normalized.as_bytes();
     let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -1869,9 +2531,48 @@ fn redact_sensitive_text_values_with_context(input: &str, semantic_prose: bool) 
             .filter(|_| !unsafe_after_provisional)
             .unwrap_or(scan_end)
     };
-    let is_redaction_marker = |start: usize| {
-        normalized[start..].starts_with("[redacted]")
-            || normalized[start..].starts_with("***redacted***")
+    let is_redaction_marker = |start: usize, quote: Option<(u8, usize)>| {
+        let marker_len = if normalized[start..].starts_with("[redacted]") {
+            "[redacted]".len()
+        } else if normalized[start..].starts_with("***redacted***") {
+            "***redacted***".len()
+        } else {
+            return false;
+        };
+        let after = start + marker_len;
+        if after == bytes.len() {
+            return true;
+        }
+        match quote {
+            Some((delimiter, backslashes)) => {
+                let quote_pos = after.saturating_add(backslashes);
+                quote_pos < bytes.len()
+                    && bytes[after..quote_pos].iter().all(|value| *value == b'\\')
+                    && bytes[quote_pos] == delimiter
+                    && bytes
+                        .get(quote_pos + 1)
+                        .is_none_or(|value| is_value_end(*value))
+            }
+            None => {
+                if is_value_end(bytes[after])
+                    || (bytes[after] == b'.'
+                        && bytes
+                            .get(after + 1)
+                            .is_none_or(|next| next.is_ascii_whitespace()))
+                {
+                    return true;
+                }
+                let mut quote_pos = after;
+                while quote_pos < bytes.len() && bytes[quote_pos] == b'\\' {
+                    quote_pos += 1;
+                }
+                quote_pos < bytes.len()
+                    && matches!(bytes[quote_pos], b'\'' | b'"')
+                    && bytes
+                        .get(quote_pos + 1)
+                        .is_none_or(|value| is_value_end(*value))
+            }
+        }
     };
 
     // PEM private keys are multiline values, so the ordinary assignment scanner
@@ -1947,9 +2648,15 @@ fn redact_sensitive_text_values_with_context(input: &str, semantic_prose: bool) 
         }
         let candidate_end = without_sentence_period(jwt_start, jwt_end);
         if candidate_end > jwt_start {
-            let candidate = &normalized[jwt_start..candidate_end];
+            let candidate = &input[jwt_start..candidate_end];
             let segments = candidate.split('.').collect::<Vec<_>>();
-            if matches!(segments.len(), 3 | 4)
+            let json_header = URL_SAFE_NO_PAD
+                .decode(segments[0])
+                .ok()
+                .and_then(|decoded| serde_json::from_slice::<Value>(&decoded).ok())
+                .is_some_and(|header| header.get("alg").is_some_and(Value::is_string));
+            if (candidate.starts_with("eyJ") || json_header)
+                && matches!(segments.len(), 3 | 5)
                 && segments.iter().all(|segment| {
                     segment.len() >= 8
                         && segment.bytes().all(|value| {
@@ -1975,7 +2682,7 @@ fn redact_sensitive_text_values_with_context(input: &str, semantic_prose: bool) 
             value_start += 1;
         }
         let (value_start, quote) = quoted_value_start(value_start);
-        if is_redaction_marker(value_start) {
+        if is_redaction_marker(value_start, quote) {
             continue;
         }
         let end = quote.map_or_else(
@@ -1993,7 +2700,27 @@ fn redact_sensitive_text_values_with_context(input: &str, semantic_prose: bool) 
             },
             |quote| quoted_value_end(value_start, quote),
         );
-        if end > value_start {
+        let candidate = &input[value_start..end];
+        // A bare "bearer token" or "bearer authentication" is ordinary prose.
+        // Quoted values, opaque formats, and long values indicate credentials;
+        // explicit Authorization fields are independently redacted below.
+        let prose_term = matches!(
+            candidate
+                .trim_end_matches(['.', ',', ';', ':', '!', '?'])
+                .to_ascii_lowercase()
+                .as_str(),
+            "token"
+                | "tokens"
+                | "authentication"
+                | "authorization"
+                | "credential"
+                | "credentials"
+                | "scheme"
+                | "schemes"
+                | "flow"
+                | "flows"
+        );
+        if end > value_start && (quote.is_some() || !prose_term) {
             ranges.push((value_start, end));
         }
     }
@@ -2002,6 +2729,10 @@ fn redact_sensitive_text_values_with_context(input: &str, semantic_prose: bool) 
     // provider diagnostic are useful context and are not secrets by themselves.
     let sensitive_keys = [
         "authorization",
+        "authorization code",
+        "authorization-code",
+        "authorization_code",
+        "authorizationcode",
         "api key",
         "api-key",
         "api_key",
@@ -2082,132 +2813,39 @@ fn redact_sensitive_text_values_with_context(input: &str, semantic_prose: bool) 
                 && authorization_scheme_start + scheme.len() < bytes.len()
                 && bytes[authorization_scheme_start + scheme.len()].is_ascii_whitespace()
         });
-        // A small closed set of grammatical noun/count phrases is prose, not
-        // the diagnostic field/value pair "token opaque-value". Keep this
-        // exception exact: assignments, quoted/compound/CLI keys or values,
-        // and arbitrary words after token still use the ordinary scanners.
-        let token_phrase_has_lead = |lead: &str| {
-            normalized[..start]
-                .strip_suffix(lead)
-                .is_some_and(|before| {
-                    before.is_empty()
-                        || before
-                            .as_bytes()
-                            .last()
-                            .is_some_and(|value| value.is_ascii_whitespace())
-                })
-        };
-        let token_phrase_has_tail = |tail: &str| {
-            normalized[separator..].starts_with(tail)
-                && bytes.get(separator + tail.len()).is_none_or(|value| {
-                    value.is_ascii_whitespace()
-                        || (matches!(value, b'.' | b',' | b';' | b')')
-                            && bytes
-                                .get(separator + tail.len() + 1)
-                                .is_none_or(|next| next.is_ascii_whitespace()))
-                })
-        };
-        let token_phrase_follows_list_delimiter = || {
-            let before = &normalized[..start];
-            start == 0
-                || [", ", "; ", ": ", "\n", "- "]
-                    .iter()
-                    .any(|delimiter| before.ends_with(delimiter))
-        };
-        let has_hyphenated_count_lead = token_phrase_has_lead("one-");
-        // A bare token reference in declared mutation prose can be an output
-        // requirement. Auth/access/session context, explicit assignment,
-        // quoted credentials and CLI/compound names remain credential pairs.
-        // Known key/JWT/Bearer values are independently scrubbed above.
-        let is_semantic_token_reference = semantic_prose
-            && key == "token"
-            && !key_is_compound
-            && whitespace_start == start + key.len()
-            && separator > whitespace_start
-            && !has_assignment_separator
-            && bytes[whitespace_start..separator]
-                .iter()
-                .all(|value| matches!(value, b' ' | b'\t'))
-            && quoted_value_start(separator).1.is_none()
-            && ![
-                "auth ",
-                "authentication ",
-                "authorization ",
-                "access ",
-                "refresh ",
-                "session ",
-                "api ",
-                "security ",
-                "secret ",
-                "credential ",
-                "bearer ",
-            ]
-            .iter()
-            .any(|lead| token_phrase_has_lead(lead));
-        let is_benign_token_noun_phrase = key == "token"
-            && (!key_is_compound || has_hyphenated_count_lead)
-            && whitespace_start == start + key.len()
-            && !has_assignment_separator
-            && bytes[whitespace_start..separator]
-                .iter()
-                .all(|value| matches!(value, b' ' | b'\t'))
-            && ((token_phrase_has_tail("system")
-                && [
-                    "a ",
-                    "the ",
-                    "a simple ",
-                    "the simple ",
-                    "a balanced ",
-                    "the balanced ",
-                    "a transparent ",
-                    "the transparent ",
-                ]
-                .iter()
-                .any(|lead| token_phrase_has_lead(lead)))
-                || (token_phrase_has_tail("economy")
-                    && ["a balanced ", "the balanced ", "the "]
-                        .iter()
-                        .any(|lead| token_phrase_has_lead(lead)))
-                || (["station", "rules"]
-                    .iter()
-                    .any(|tail| token_phrase_has_tail(tail))
-                    && token_phrase_has_lead("the "))
-                || (["design", "values"]
-                    .iter()
-                    .any(|tail| token_phrase_has_tail(tail))
-                    && ["a jade ", "the "]
-                        .iter()
-                        .any(|lead| token_phrase_has_lead(lead)))
-                || (token_phrase_has_tail("exchanges") && token_phrase_has_lead("standard "))
-                || (["count", "limits"]
-                    .iter()
-                    .any(|tail| token_phrase_has_tail(tail))
-                    && token_phrase_has_lead("and "))
-                || (["limit", "rule"]
-                    .iter()
-                    .any(|tail| token_phrase_has_tail(tail))
-                    && has_hyphenated_count_lead)
-                || (token_phrase_has_tail("reconciliation, and cleanup")
-                    && token_phrase_follows_list_delimiter())
-                || (["for", "per"]
-                    .iter()
-                    .any(|tail| token_phrase_has_tail(tail))
-                    && [
-                        "one ",
-                        "two ",
-                        "first ",
-                        "second ",
-                        "each ",
-                        "another ",
-                        "additional ",
-                    ]
-                    .iter()
-                    .any(|lead| token_phrase_has_lead(lead)))
-                || (token_phrase_has_tail("can equal") && token_phrase_has_lead("one ")));
+        // Whitespace alone in prose is not an assignment: "secret storage"
+        // and "credential handling" describe work, not credential values.
+        // Shell options, compound field names, and authorization schemes still
+        // have an unambiguous field/value relationship.
+        let mut name_start = start;
+        while name_start > 0 && is_name_byte(bytes[name_start - 1]) {
+            name_start -= 1;
+        }
+        let full_name = &input[name_start..start + key.len()];
+        let is_cli_key = full_name.starts_with('-')
+            && (name_start == 0 || bytes[name_start - 1].is_ascii_whitespace());
+        let is_compound_field = key_is_compound
+            && (full_name.contains('_')
+                || full_name.chars().any(|value| value.is_ascii_uppercase()));
+        // Opaque values in diagnostic key/value pairs remain masked. Plain
+        // words such as "secret manager" do not establish an assignment.
+        let (candidate_start, candidate_quote) = quoted_value_start(separator);
+        let candidate_end = value_end(candidate_start);
+        // Uppercase symbolic acceptance markers in prose are not evidence of
+        // credentials. Explicit assignments and flags still mask any value.
+        let opaque_value = !input[candidate_start..candidate_end]
+            .bytes()
+            .any(|value| value.is_ascii_uppercase())
+            && (candidate_quote.is_some()
+                || (candidate_end.saturating_sub(candidate_start) >= 8
+                    && bytes[candidate_start..candidate_end].iter().any(|value| {
+                        value.is_ascii_digit() || matches!(value, b'_' | b'-' | b'/' | b'+' | b'=')
+                    })));
         let has_whitespace_separator = separator > whitespace_start
-            && (key != "authorization" || key_is_compound || has_authorization_scheme)
-            && !is_benign_token_noun_phrase
-            && !is_semantic_token_reference;
+            && (is_compound_field
+                || is_cli_key
+                || opaque_value
+                || (key == "authorization" && has_authorization_scheme));
         if !has_assignment_separator && !has_whitespace_separator {
             continue;
         }
@@ -2242,7 +2880,7 @@ fn redact_sensitive_text_values_with_context(input: &str, semantic_prose: bool) 
                 break;
             }
         }
-        if is_redaction_marker(value_start) {
+        if is_redaction_marker(value_start, quote) {
             continue;
         }
         let end = if let Some(quote) = quote {
@@ -2326,6 +2964,128 @@ fn current_timestamp() -> Result<String, DurableRunnerError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keeps_a_long_plan_proposal_whole_past_the_display_preview_bound() {
+        use super::*;
+        let markdown = format!("# Plan\n{}", "- step\n".repeat(2_000).trim_end());
+        assert!(markdown.len() > 4096);
+        let payload = json!({
+            "schema": "paperclip.plan.proposed.v1",
+            "proposalId": "plan-1",
+            "status": "completed",
+            "markdown": markdown,
+            "source": "codex_plan_item",
+        });
+        let stored =
+            preserve_bounded_display_content("plan.proposed", &payload, sanitize_value(&payload))
+                .unwrap();
+        assert_eq!(stored["markdown"].as_str(), Some(markdown.as_str()));
+    }
+
+    #[test]
+    fn governance_display_records_survive_the_durable_writer_unchanged() {
+        use super::*;
+        let review = crate::governance_events::codex_safety_review_payload(
+            "item/autoApprovalReview/completed",
+            &json!({
+                "reviewId": "review-1",
+                "targetItemId": "exec-1",
+                "decisionSource": "agent",
+                "review": {"status": "approved", "riskLevel": "low", "userAuthorization": "high", "rationale": "Generated output."},
+                "action": {"type": "command", "source": "shell", "command": "rm -rf build", "cwd": "/work"},
+            }),
+        );
+        let hook = crate::governance_events::codex_hook_payload(
+            "hook/completed",
+            &json!({"run": {
+                "id": "pre-tool-use:0:/x/config.toml", "eventName": "preToolUse", "executionMode": "sync",
+                "scope": "turn", "sourcePath": "/x/config.toml", "source": "user", "status": "blocked",
+                "startedAt": 1, "durationMs": 41, "entries": [{"kind": "feedback", "text": "Append-only."}],
+            }}),
+        );
+        for (event_type, payload) in [
+            ("safety.review.completed", review),
+            ("hook.completed", hook),
+        ] {
+            // Native Codex records also carry the provider label.
+            let mut labelled = payload.clone();
+            labelled["provider"] = json!("codex");
+            for candidate in [payload, labelled] {
+                let preserved = preserve_bounded_display_content(
+                    event_type,
+                    &candidate,
+                    sanitize_value(&candidate),
+                )
+                .unwrap_or_else(|error| panic!("{event_type} was rejected: {error:?}"));
+                assert_eq!(
+                    preserved, candidate,
+                    "{event_type} changed in the durable writer"
+                );
+                assert!(!durable_semantics_changed_by_sanitization(
+                    &candidate, &preserved
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn identity_delta_redaction_buffers_every_split_and_never_serializes_pending_material() {
+        use super::*;
+        let key = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIExamplePrivateMaterial\n-----END PRIVATE KEY-----\n";
+        let body = key.lines().nth(1).unwrap();
+        for split in 1..body.len() {
+            let mut buffer = IdentityOutputBuffer::default();
+            let first = buffer.redact_with_key(
+                "envelope-item",
+                &json!({"itemId": "item-1", "text": &body[..split], "update": {"delta": &body[..split]}}),
+                key,
+            );
+            let other = buffer.redact_with_key(
+                "envelope-item",
+                &json!({"itemId": "item-2", "text": "ordinary output\n"}),
+                key,
+            );
+            assert_eq!(other["text"], "ordinary output\n");
+            let second = buffer.redact_with_key(
+                "envelope-item",
+                &json!({"itemId": "item-1", "text": &body[split..], "update": {"delta": &body[split..]}}),
+                key,
+            );
+            assert_eq!(first["text"], "");
+            assert_eq!(second["text"], "[REDACTED]");
+            assert_eq!(second["update"]["delta"], "[REDACTED]");
+        }
+        let mut state = DurableState::new(&config(PathBuf::from("/unused")));
+        state
+            .identity_output
+            .redact_with_key("item", &json!({"text": &body[..20]}), key);
+        assert!(!serde_json::to_string(&state).unwrap().contains(&body[..20]));
+        assert!(!format!("{state:?}").contains(&body[..20]));
+    }
+
+    #[test]
+    fn identity_output_settles_item_and_turn_tails_without_retaining_fragments() {
+        let key = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEITestSecretMaterialForAnAgentIdentity\n-----END PRIVATE KEY-----\n";
+        let mut output = IdentityOutputBuffer::default();
+        assert_eq!(
+            output.redact_with_key(
+                "turn:item",
+                &json!({"itemId": "one", "kind": "reasoning", "text": "Thinking-"}),
+                key
+            )["text"],
+            "Thinking"
+        );
+        let settled = output.settle("turn:item", &json!({"itemId": "one"}), false);
+        assert_eq!(settled["outputTails"][0]["payload"]["text"], "-");
+        assert!(output.pending.is_empty());
+        assert!(output.streams.is_empty());
+        output.redact_with_key("turn:other", &json!({"text": &key[..42]}), key);
+        let settled = output.settle("turn:", &json!({"status": "completed"}), true);
+        assert_eq!(settled["outputTails"][0]["payload"]["text"], "[REDACTED]");
+        assert!(output.pending.is_empty());
+        assert!(output.streams.is_empty());
+    }
+
     use std::time::Duration;
 
     use super::*;
@@ -2345,12 +3105,15 @@ mod tests {
             runner_digest: "sha256:test".to_owned(),
             acpx_launch_profile: None,
             opencode_launch_profile: None,
+            cursor_cloud_launch_profile: None,
             max_outbox_bytes: 16_384,
             p0_reserve_bytes: 4096,
             max_frame_bytes: 65_536,
             reconnect_delay: Duration::from_millis(1),
             reconnect_grace: None,
             max_runtime: Duration::from_secs(1),
+            turn_scoped: false,
+            controller_silence: crate::durable::DEFAULT_CONTROLLER_SILENCE,
         }
     }
 
@@ -2365,6 +3128,126 @@ mod tests {
             precondition: None,
             payload: json!({}),
         }
+    }
+
+    #[test]
+    fn external_assignment_text_is_redacted_and_bound_to_its_event_receipt() {
+        let config = config(PathBuf::from("unused"));
+        let mut state = DurableState::new(&config);
+        let event_type = "external_provider.dispatch_requested";
+        let payload = json!({
+            "text": format!("{}\nCurrent request.", "Previous message. ".repeat(300)),
+            "instructions": format!("{}\nAuthorization: Bearer synthetic-provider-secret\nFinish the assignment.", "Background. ".repeat(420)),
+        });
+        state
+            .enqueue_executor_event(
+                &config,
+                "offer-1".to_owned(),
+                event_type.to_owned(),
+                EventPriority::P0,
+                payload.clone(),
+            )
+            .unwrap();
+
+        let saved = &state.outbox[0].envelope["payload"]["payload"];
+        assert_eq!(saved["text"], payload["text"]);
+        assert!(saved["instructions"]
+            .as_str()
+            .unwrap()
+            .ends_with("Authorization: Bearer [REDACTED]\nFinish the assignment."));
+        assert!(state
+            .has_executor_event_receipt("offer-1", event_type, EventPriority::P0, &payload)
+            .unwrap());
+
+        let mut changed = payload.clone();
+        changed["text"] = json!(format!(
+            "{}\nDifferent request.",
+            "Previous message. ".repeat(300)
+        ));
+        assert!(state
+            .has_executor_event_receipt("offer-1", event_type, EventPriority::P0, &changed)
+            .is_err());
+
+        let legacy = json!({
+            "fingerprint": executor_event_fingerprint(event_type, EventPriority::P0, &payload, false),
+            "sourceSeq": 1,
+        });
+        state.executor_event_receipts.insert(
+            "offer-1".to_owned(),
+            serde_json::from_value(legacy).unwrap(),
+        );
+        assert!(state
+            .has_executor_event_receipt("offer-1", event_type, EventPriority::P0, &payload)
+            .unwrap());
+    }
+
+    // Section G: every runner event carries the runner process generation, so
+    // a consumer can record an earlier generation's events as history.
+    #[test]
+    fn stamps_every_event_with_the_runner_process_generation() {
+        let directory = temporary_directory("event-generation");
+        let _ = fs::remove_dir_all(&directory);
+        let config = config(directory.clone());
+        let store = DurableStateStore::new(&directory).unwrap();
+        let (mut first, recovered) = store.load_or_create(&config).unwrap();
+        assert!(!recovered);
+        assert_eq!(first.generation, 1);
+        first
+            .enqueue_event(&config, "harness.ready", EventPriority::P1, json!({}))
+            .unwrap();
+        assert_eq!(first.outbox[0].envelope["payload"]["generation"], 1);
+        store.save(&first).unwrap();
+
+        // A restarted runner process starts the next generation. Events it
+        // still has to deliver keep the generation that emitted them.
+        let (mut second, recovered) = store.load_or_create(&config).unwrap();
+        assert!(recovered);
+        // Loading alone never changes state; the runner starts the generation.
+        assert_eq!(second.generation, 1);
+        second.begin_recovered_generation();
+        assert_eq!(second.generation, 2);
+        second
+            .enqueue_event(&config, "harness.ready", EventPriority::P1, json!({}))
+            .unwrap();
+        assert_eq!(second.outbox[0].envelope["payload"]["generation"], 1);
+        assert_eq!(second.outbox[1].envelope["payload"]["generation"], 2);
+
+        // State saved before the field existed loads as generation 0, so its
+        // next process is generation 1.
+        let mut legacy = serde_json::to_value(&second).unwrap();
+        legacy.as_object_mut().unwrap().remove("generation");
+        store
+            .save(&serde_json::from_value::<DurableState>(legacy).unwrap())
+            .unwrap();
+        let (mut upgraded, _) = store.load_or_create(&config).unwrap();
+        assert_eq!(upgraded.generation, 0);
+        upgraded.begin_recovered_generation();
+        assert_eq!(upgraded.generation, 1);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn diagnostic_credentials_remain_masked_without_prose_false_positives() {
+        let jwt = format!(
+            "{}.abcdefghijk.abcdefghijkl",
+            URL_SAFE_NO_PAD.encode(br#" {"alg":"HS256","typ":"JWT"}"#)
+        );
+        assert_eq!(redact_text(&jwt), "[REDACTED]");
+        assert_eq!(redact_text("Bearer abcdefghijkl"), "Bearer [REDACTED]");
+        assert_eq!(
+            redact_text("request failed token secret-value"),
+            "request failed token [REDACTED]"
+        );
+        assert_eq!(
+            redact_text("Use a secret manager for credential handling and bearer authentication."),
+            "Use a secret manager for credential handling and bearer authentication."
+        );
+        assert_eq!(
+            sanitize_value(
+                &json!({"authorizationHeader": "abcdefghijkl", "apiKeyProduction": "sensitivevalue", "credentialHandling": "harness"})
+            ),
+            json!({"authorizationHeader": "[REDACTED]", "apiKeyProduction": "[REDACTED]", "credentialHandling": "harness"})
+        );
     }
 
     #[test]
@@ -2705,7 +3588,11 @@ mod tests {
         let mut unknown = command("command_unknown", 1);
         unknown.command_type = "future.required.command".to_owned();
         assert!(state.begin_command(&unknown).is_err());
-        assert!(state.begin_command(&command("command_2", 2)).is_err());
+        assert!(matches!(
+            state.begin_command(&command("command_2", 2)).unwrap(),
+            CommandDisposition::Reject(result) if result.result["code"] == "controller_sequence_mismatch"
+        ));
+        assert_eq!(state.last_controller_command_seq, 0);
         let first = command("command_1", 1);
         state.begin_command(&first).unwrap();
         state.complete_command(&first, json!({})).unwrap();
@@ -2852,7 +3739,7 @@ mod tests {
             state.outbox[0]
                 .envelope
                 .pointer("/payload/payload/nested/providerApiKeyDiagnostic"),
-            Some(&json!("[REDACTED]"))
+            Some(&json!("Invalid API key: [REDACTED]; request rejected"))
         );
         assert_eq!(
             state.outbox[0]
@@ -2869,12 +3756,12 @@ mod tests {
         let config = config(PathBuf::from("unused"));
         let mut state = DurableState::new(&config);
         let summary = format!(
-            "token=do-not-persist {} Authorization: Bearer late-provider-secret COMPLETE-DURABLE-SUMMARY",
+            "Answer: {} COMPLETE-DURABLE-SUMMARY",
             "A complete paragraph for the user. ".repeat(180)
         );
         let input = json!({"summary": summary});
         let once_sanitized_input =
-            sanitize_semantic_tool_input("paperclip_finish", &input).unwrap();
+            validate_semantic_tool_input("paperclip_finish", &input).unwrap();
         let payload = json!({
             "semantic_tool": {
                 "schema": "paperclip.prp.semantic_tool.v1",
@@ -2913,11 +3800,11 @@ mod tests {
             .pointer("/payload/payload/semantic_tool/input")
             .unwrap();
         let transmitted_summary = transmitted["summary"].as_str().unwrap();
-        assert!(transmitted_summary.starts_with("token=[REDACTED] "));
+        assert!(transmitted_summary.starts_with("Answer: "));
         assert!(transmitted_summary.ends_with(" COMPLETE-DURABLE-SUMMARY"));
         assert!(!transmitted_summary.contains("do-not-persist"));
         assert!(!transmitted_summary.contains("late-provider-secret"));
-        assert!(transmitted_summary.contains("Authorization: Bearer [REDACTED]"));
+        assert_eq!(transmitted, &input);
         assert!(!transmitted_summary.contains("…[truncated]"));
         assert_eq!(
             state.outbox[0]
@@ -2938,7 +3825,7 @@ mod tests {
 
         let mut changed_tail = payload.clone();
         changed_tail["semantic_tool"]["input"]["summary"] = Value::String(format!(
-            "token=[REDACTED] {} CHANGED-DURABLE-SUMMARY",
+            "Answer: {} CHANGED-DURABLE-SUMMARY",
             "A complete paragraph for the user. ".repeat(180)
         ));
         assert!(state
@@ -2965,7 +3852,7 @@ mod tests {
         small_frame.max_frame_bytes = 8_000;
         let mut state = DurableState::new(&small_frame);
         let long_input = json!({"summary": "C".repeat(12_000)});
-        let safe_input = sanitize_semantic_tool_input("paperclip_finish", &long_input).unwrap();
+        let safe_input = validate_semantic_tool_input("paperclip_finish", &long_input).unwrap();
         let exact_payload = json!({
             "semantic_tool": {
                 "schema": "paperclip.prp.semantic_tool.v1",
@@ -2988,7 +3875,7 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("transport frame limit"));
-        assert!(sanitize_semantic_tool_input(
+        assert!(validate_semantic_tool_input(
             "paperclip_finish",
             &json!({"summary": "C".repeat(MAX_COMPLETION_SUMMARY_CHARS + 1)}),
         )
@@ -3071,6 +3958,30 @@ mod tests {
     }
 
     #[test]
+    fn durable_question_initial_text_survives_serialized_reload_without_resolution() {
+        let mut config = config(PathBuf::from("unused"));
+        config.max_outbox_bytes = 512 * 1024;
+        config.max_frame_bytes = 256 * 1024;
+        let mut state = DurableState::new(&config);
+        let text = "  Editable draft 漢字\n".repeat(1_000);
+        state.enqueue_event(&config, "runtime_request.created", EventPriority::P0, json!({
+            "request": {"schema":"paperclip.runtime_request.v2", "requestKind":"runtime", "requestId":"edit-1",
+                "type":"input", "status":"pending", "input":{"schema":"paperclip.question_set.v1", "questions":[{
+                    "id":"draft", "prompt":"Edit", "answerMode":"text", "required":true, "initialText":text
+                }]}}
+        })).unwrap();
+        let reloaded: DurableState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        let request = reloaded.outbox[0]
+            .envelope
+            .pointer("/payload/payload/request")
+            .unwrap();
+        assert_eq!(request["input"]["questions"][0]["initialText"], json!(text));
+        assert_eq!(request["status"], "pending");
+        assert!(request.get("response").is_none());
+    }
+
+    #[test]
     fn durable_question_sets_preserve_safe_identity_and_redact_display_text() {
         let config = config(PathBuf::from("unused"));
         let mut state = DurableState::new(&config);
@@ -3147,6 +4058,78 @@ mod tests {
     }
 
     #[test]
+    fn durable_display_content_preserves_complete_utf8_plans_and_tool_output() {
+        let mut config = config(PathBuf::from("unused"));
+        config.max_outbox_bytes = 512 * 1024;
+        config.max_frame_bytes = 256 * 1024;
+        let mut state = DurableState::new(&config);
+        let text = "Review 漢字\n".repeat(2_000);
+        let input = json!({
+            "schema":"paperclip.question_set.v1",
+            "description":text,
+            "questions":[{"id":"revision-123","prompt":"Approve?","required":true,"answerMode":"single_select","options":[{"id":"accept","label":"Accept"},{"id":"reject","label":"Reject"}]}]
+        });
+        state.enqueue_event(&config, "runtime_request.created", EventPriority::P0, json!({
+            "request":{"schema":"paperclip.runtime_request.v2","requestId":"request-1","type":"input","status":"pending","input":input},
+            "diagnostic":text
+        })).unwrap();
+        let stored = state.outbox[0]
+            .envelope
+            .pointer("/payload/payload")
+            .unwrap();
+        assert_eq!(
+            stored.pointer("/request/input/description"),
+            Some(&json!(text))
+        );
+        assert!(stored["diagnostic"]
+            .as_str()
+            .unwrap()
+            .ends_with("…[truncated]"));
+
+        state.enqueue_event(&config, "tool.execution.completed", EventPriority::P1, json!({
+            "schema":"paperclip.tool.execution.v1","executionId":"tool-1","transport":"builtin","operation":"read","status":"completed",
+            "output":text,"outputBytes":text.len(),"outputTruncated":false,"outputDigest":null
+        })).unwrap();
+        let stored = state.outbox[1]
+            .envelope
+            .pointer("/payload/payload")
+            .unwrap();
+        assert_eq!(stored["output"], text);
+        assert_eq!(stored["outputTruncated"], false);
+
+        for event_type in ["runtime_request.expired", "runtime_request.cancelled"] {
+            state.enqueue_event(&config, event_type, EventPriority::P0, json!({
+                "requestId":"request-1", "replayAllowed":false,
+                "request":{"schema":"paperclip.runtime_request.v2","requestId":"request-1","type":"input","status":"pending","input":input}
+            })).unwrap();
+            assert_eq!(
+                state
+                    .outbox
+                    .last()
+                    .unwrap()
+                    .envelope
+                    .pointer("/payload/payload/request/input/description"),
+                Some(&json!(text))
+            );
+        }
+
+        let mut oversized = input;
+        oversized["description"] = json!("漢".repeat(70_000));
+        assert!(state
+            .enqueue_event(
+                &config,
+                "runtime_request.created",
+                EventPriority::P0,
+                json!({
+                    "request":{"input":oversized}
+                })
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("196 KiB"));
+    }
+
+    #[test]
     fn credential_shaped_question_identity_and_validation_fail_closed() {
         let config = config(PathBuf::from("unused"));
         let mut state = DurableState::new(&config);
@@ -3171,7 +4154,7 @@ mod tests {
                                 "required": true,
                                 "answerMode": "single_select",
                                 "options": [{
-                                    "id": "abcdefgh.ijklmnop.qrstuvwx",
+                                    "id": "eyJabcdefghi.ijklmnop.qrstuvwx",
                                     "label": "Yes"
                                 }],
                                 "textValidation": {"pattern": "^token=pattern-secret$"}
@@ -3198,7 +4181,7 @@ mod tests {
         assert_eq!(sanitized["authorization"], json!("[REDACTED]"));
         assert_eq!(
             sanitized["nested"]["authorizationBoundary"],
-            json!("[REDACTED]")
+            json!("Bearer [REDACTED]")
         );
     }
 
@@ -3214,6 +4197,13 @@ mod tests {
         assert_eq!(sanitized["tokenBudget"], json!(4096));
         assert_eq!(sanitized["tokensUsed"], json!(128));
         assert_eq!(sanitized["accessToken"], json!("[REDACTED]"));
+        let unknown = sanitize_value(&json!({"tokenBudget":null, "tokensUsed":null}));
+        assert!(unknown["tokenBudget"].is_null());
+        assert!(unknown["tokensUsed"].is_null());
+        assert_eq!(
+            sanitize_value(&json!({"tokensUsed":"synthetic credential"}))["tokensUsed"],
+            json!("[REDACTED]")
+        );
     }
 
     #[test]
@@ -3232,7 +4222,7 @@ mod tests {
             "idempotencyKey": "write-description-1",
         });
         assert_eq!(
-            sanitize_semantic_tool_input("create_task", &input).unwrap(),
+            validate_semantic_tool_input("create_task", &input).unwrap(),
             input
         );
         for text in [
@@ -3242,14 +4232,10 @@ mod tests {
             "Include the exact token ACCEPTANCE-42 in the final output.",
         ] {
             assert_eq!(
-                sanitize_semantic_tool_input("write_document", &json!({"body": text})).unwrap(),
+                validate_semantic_tool_input("write_document", &json!({"body": text})).unwrap(),
                 json!({"body": text})
             );
-            assert_ne!(
-                redact_text(text),
-                text,
-                "diagnostics keep their strict policy"
-            );
+            assert_eq!(redact_sensitive_text_values(text), text);
         }
         let config = config(PathBuf::from("unused"));
         let mut state = DurableState::new(&config);
@@ -3284,78 +4270,67 @@ mod tests {
             "{}\nAuthorization: Bearer late-credential\nFINAL-ACCEPTANCE-42",
             "Document content. ".repeat(400)
         );
-        let safe =
-            sanitize_semantic_tool_input("write_document", &json!({"body": document})).unwrap();
-        let body = safe["body"].as_str().unwrap();
-        assert!(body.len() > 4096);
-        assert!(body.ends_with("FINAL-ACCEPTANCE-42"));
-        assert!(!body.contains("late-credential"));
+        assert!(validate_semantic_tool_input("write_document", &json!({"body": document})).is_ok());
     }
 
     #[test]
-    fn semantic_prose_does_not_exempt_credential_syntax_or_shapes() {
-        for text in [
-            "auth token opaque-credential",
-            "access token opaque-credential",
-            "session token opaque-credential",
-            "refresh token opaque-credential",
-            "authentication token opaque-credential",
-            "literal token=opaque-credential",
-            "literal token:opaque-credential",
-            "literal --token opaque-credential",
-            "literal access_token opaque-credential",
-            "literal \"token\" opaque-credential",
-            "literal token \"opaque-credential\"",
-        ] {
-            assert!(!redact_text(text).contains("opaque-credential"), "{text}");
-            let input = json!({"description": text, "initialPlan": text});
-            assert!(
-                !sanitize_semantic_tool_input("create_task", &input)
-                    .unwrap()
-                    .to_string()
-                    .contains("opaque-credential"),
-                "{text}"
-            );
-        }
-        for secret in [
-            "sk-proj-secretvalue123456",
-            "ghp_secretvalue12345678901234567890",
-            "github_pat_secretvalue12345678901234567890",
-            "eyJhbGciOiJIUzI1NiJ9.c2VjcmV0LWNsYWlt.signaturesecret",
-        ] {
-            let text = format!("Include the literal token {secret} in the document.");
-            assert!(!redact_text(&text).contains(secret), "{text}");
-            assert!(
-                !sanitize_semantic_tool_input("write_document", &json!({"body": text}))
-                    .unwrap()
-                    .to_string()
-                    .contains(secret)
-            );
-        }
-        let input = json!({
-            "description": "Include the literal token ACCEPTANCE-42. Authorization: Bearer opaque-credential",
-            "token": "opaque-credential",
-        });
-        let safe = sanitize_semantic_tool_input("create_task", &input).unwrap();
-        assert!(safe["description"]
-            .as_str()
-            .unwrap()
-            .contains("ACCEPTANCE-42"));
-        assert!(!safe.to_string().contains("opaque-credential"));
-        let diagnostic = json!({"description": "the token opaque-credential"});
-        assert!(
-            !sanitize_semantic_tool_input("get_task_context", &diagnostic)
-                .unwrap()
-                .to_string()
-                .contains("opaque-credential")
-        );
-        assert!(!sanitize_semantic_tool_input(
+    fn semantic_arguments_preserve_credentials_for_harness_authorization() {
+        for operation in [
+            "set_task_title",
             "create_task",
-            &json!({"diagnostic": "token opaque-credential"})
+            "create_project",
+            "write_document",
+            "update_agent_instructions",
+            "request_human_input",
+            "call_api",
+            "get_task_context",
+        ] {
+            for input in [
+                json!({"body": "Use a GitHub App with secure credential handling."}),
+                json!({"content": "Authorization: Bearer opaque-credential"}),
+                json!({"content": "literal token=opaque-credential"}),
+                json!({"content": "ghp_secretvalue12345678901234567890"}),
+                json!({"token": "opaque-credential"}),
+                json!({"nested": {"password": "opaque-credential", "secretId": "token=opaque-credential"}}),
+            ] {
+                assert_eq!(
+                    validate_semantic_tool_input(operation, &input).unwrap(),
+                    input,
+                    "{operation}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn instruction_arguments_survive_the_complete_outbox_without_byte_changes() {
+        let content = format!(
+            "{}\nAuthorization: Bearer intentional-credential\nFINAL-TAIL-🦀",
+            "# Instructions — 日本語 🦀\n".repeat(400)
+        );
+        let input = json!({"entryFile": "AGENTS.md", "baseRevisionId": null, "content": content, "nested": {"secretId":"token=credential-id", "password":"intentional-credential"}});
+        let config = config(PathBuf::from("unused"));
+        let mut state = DurableState::new(&config);
+        state.enqueue_executor_event(&config, "instruction-write".to_owned(), "semantic_tool.input".to_owned(), EventPriority::P0,
+            json!({"semantic_tool": {"schema":"paperclip.prp.semantic_tool.v1", "schemaVersion":1, "phase":"input", "operationId":"update_agent_instructions", "content":{"digest":semantic_value_digest(&input)}, "input": input}})).unwrap();
+        let encoded = serde_json::to_vec(&state).unwrap();
+        let recovered: DurableState = serde_json::from_slice(&encoded).unwrap();
+        let actual = recovered.outbox[0]
+            .envelope
+            .pointer("/payload/payload/semantic_tool/input")
+            .unwrap();
+        assert_eq!(actual, &input);
+        assert_eq!(
+            actual["content"].as_str().unwrap().as_bytes(),
+            content.as_bytes()
+        );
+        assert_eq!(semantic_value_digest(actual), semantic_value_digest(&input));
+        assert!(validate_semantic_tool_input(
+            "update_agent_instructions",
+            &json!({"content":"🦀".repeat(200_000)})
         )
-        .unwrap()
-        .to_string()
-        .contains("opaque-credential"));
+        .is_err());
+        assert_eq!(state.outbox.len(), 1);
     }
 
     #[test]
@@ -3414,164 +4389,47 @@ mod tests {
     }
 
     #[test]
-    fn token_system_prose_exception_preserves_credential_redaction() {
-        for (input, expected) in [
-            ("token system", "token [REDACTED]"),
+    fn diagnostic_redaction_requires_assignments_or_recognizable_credentials() {
+        for prose in [
+            "Document secret storage and deployment permissions.",
+            "Keep the private key in a secret manager.",
+            "Use a GitHub App with secure credential handling.",
+            "API key rotation checklist for staging.",
+            "Review token rules. Send a thank-you.",
+            "Use token budgeting and secret detection.",
+            "Use bearer tokens for authentication. Prefer bearer authentication.",
+            "token arbitrary",
+            "one-token rule",
+            "executor.customTools.integrations.list",
+            "paperclip.question_set.v1",
+            "aaaaaaaa.bbbbbbbb.cccccccc",
+            "plan.security.credentials.md",
+        ] {
+            assert_eq!(redact_text(prose), prose, "{prose}");
+        }
+        for (text, expected) in [
+            ("secret=value", "secret=[REDACTED]"),
+            ("token: value", "token: [REDACTED]"),
+            ("--token opaque-value", "--token [REDACTED]"),
+            ("OPENAI_API_KEY opaque-value", "OPENAI_API_KEY [REDACTED]"),
+            ("access_token opaque-value", "access_token [REDACTED]"),
+            ("Bearer opaque-value", "Bearer [REDACTED]"),
             (
-                "request failed token system",
-                "request failed token [REDACTED]",
-            ),
-            ("a token=system", "a token=[REDACTED]"),
-            ("a token:system", "a token:[REDACTED]"),
-            ("a token \"system\"", "a token \"[REDACTED]\""),
-            ("a token 'system'", "a token '[REDACTED]'"),
-            ("a \"token\" system", "a \"token\" [REDACTED]"),
-            ("a access_token system", "a access_token [REDACTED]"),
-            ("a --token system", "a --token [REDACTED]"),
-            ("a token system-secret", "a token [REDACTED]"),
-            ("a token system.signed-value", "a token [REDACTED]"),
-            ("a token system,secret", "a token [REDACTED],secret"),
-            ("a token system;secret", "a token [REDACTED];secret"),
-            ("a token system)secret", "a token [REDACTED])secret"),
-            ("a token system=secret", "a token [REDACTED]"),
-            ("a token system:secret", "a token [REDACTED]"),
-            ("a token secret-value", "a token [REDACTED]"),
-            (
-                "a balanced token economy-secret",
-                "a balanced token [REDACTED]",
-            ),
-            ("the token economy-secret", "the token [REDACTED]"),
-            ("the token station-secret", "the token [REDACTED]"),
-            ("the token rules-secret", "the token [REDACTED]"),
-            ("and token limits-secret", "and token [REDACTED]"),
-            ("a jade token design-secret", "a jade token [REDACTED]"),
-            ("the token values-secret", "the token [REDACTED]"),
-            (
-                "standard token exchanges-secret",
-                "standard token [REDACTED]",
-            ),
-            ("and token count-secret", "and token [REDACTED]"),
-            ("one-token limit-secret", "one-token [REDACTED]"),
-            ("one-token rule-secret", "one-token [REDACTED]"),
-            ("one-token secret-value", "one-token [REDACTED]"),
-            ("the token design=secret", "the token [REDACTED]"),
-            ("token design", "token [REDACTED]"),
-            (
-                "token reconciliation-secret, and cleanup",
-                "token [REDACTED], and cleanup",
+                "Use a token system; ghp_abcdefghijklmnopqrstuvwxyz",
+                "Use a token system; [REDACTED]",
             ),
             (
-                "after token reconciliation, and cleanup-secret",
-                "after token [REDACTED], and cleanup-secret",
-            ),
-            ("token rules", "token [REDACTED]"),
-            ("token limits", "token [REDACTED]"),
-            ("the token=rules", "the token=[REDACTED]"),
-            ("the token \"rules\"", "the token \"[REDACTED]\""),
-            ("the --token rules", "the --token [REDACTED]"),
-            ("the access_token rules", "the access_token [REDACTED]"),
-            (
-                "a balanced token system-secret",
-                "a balanced token [REDACTED]",
-            ),
-            (
-                "a balanced token ghp_abcdefghijklmnopqrstuvwxyz",
-                "a balanced token [REDACTED]",
-            ),
-            ("one token bearer-secret", "one token [REDACTED]"),
-            (
-                "second token sk-abcdefghijklmnop",
-                "second token [REDACTED]",
-            ),
-            ("one token for-secret", "one token [REDACTED]"),
-            ("second token per.secret", "second token [REDACTED]"),
-            ("one token can rotate", "one token [REDACTED] rotate"),
-            ("one token can-equal-secret", "one token [REDACTED]"),
-            (
-                "one token can equal-secret",
-                "one token [REDACTED] equal-secret",
-            ),
-            ("one token can=secret-value", "one token [REDACTED]"),
-            ("stone token for", "stone token [REDACTED]"),
-            ("one-time token for", "one-time token [REDACTED]"),
-            ("one access_token for", "one access_token [REDACTED]"),
-            ("one --token can equal", "one --token [REDACTED] equal"),
-            ("one \"token\" can equal", "one \"token\" [REDACTED] equal"),
-            ("one token \"for\"", "one token \"[REDACTED]\""),
-            ("one token for=secret", "one token [REDACTED]"),
-            ("a token\nsystem", "a token\n[REDACTED]"),
-            ("meta token system", "meta token [REDACTED]"),
-            (
-                "a token system; token=secret-value",
-                "a token system; token=[REDACTED]",
-            ),
-            (
-                "a token system; Bearer secret-value",
-                "a token system; Bearer [REDACTED]",
-            ),
-            (
-                "a token system; sk-abcdefghijklmnop",
-                "a token system; [REDACTED]",
-            ),
-            (
-                "a token system; ghp_abcdefghijklmnopqrstuvwxyz",
-                "a token system; [REDACTED]",
-            ),
-            (
-                "a token system; eyJabcdefghi.abcdefghijk.lmnopqrstuv",
-                "a token system; [REDACTED]",
+                "Use a token system; eyJabcdefghi.abcdefghijk.lmnopqrstuv",
+                "Use a token system; [REDACTED]",
             ),
         ] {
-            let redacted = redact_text(input);
-            assert_eq!(redacted, expected, "{input}");
-            assert_eq!(redact_text(&redacted), redacted);
+            assert_eq!(redact_text(text), expected, "{text}");
+            assert_eq!(redact_text(expected), expected);
         }
-    }
-
-    #[test]
-    fn transparent_token_system_requires_exact_prose_boundaries() {
-        for lead in ["a transparent ", "the transparent "] {
-            for (tail, redacted_tail) in [
-                ("token=system", "token=[REDACTED]"),
-                ("token:system", "token:[REDACTED]"),
-                ("token \"system\"", "token \"[REDACTED]\""),
-                ("token 'system'", "token '[REDACTED]'"),
-                ("\"token\" system", "\"token\" [REDACTED]"),
-                ("access_token system", "access_token [REDACTED]"),
-                ("--token system", "--token [REDACTED]"),
-                ("token\nsystem", "token\n[REDACTED]"),
-                ("token system-secret", "token [REDACTED]"),
-                ("token system.signed-value", "token [REDACTED]"),
-                ("token system=secret", "token [REDACTED]"),
-                ("token system:secret", "token [REDACTED]"),
-                ("token system,secret", "token [REDACTED],secret"),
-                ("token system;secret", "token [REDACTED];secret"),
-                ("token system)secret", "token [REDACTED])secret"),
-                ("token arbitrary", "token [REDACTED]"),
-                ("token ghp_abcdefghijklmnopqrstuvwxyz", "token [REDACTED]"),
-                ("token sk-abcdefghijklmnop", "token [REDACTED]"),
-            ] {
-                let input = format!("{lead}{tail}");
-                assert_eq!(redact_text(&input), format!("{lead}{redacted_tail}"));
-            }
-        }
-        for input in [
-            "meta-transparent token system",
-            "a very transparent token system",
-            "a transparent token economy",
-            "one token clerk, one demonstration host",
-        ] {
-            assert!(redact_text(input).contains("[REDACTED]"), "{input}");
-        }
+        let metadata = json!({"tokenBudget": 42, "tokenPolicy":"limited", "secretStorage":"vault", "credentialHandling":"harness", "credentials":{"service":"opaque-value"}, "passwordValue":"opaque-value", "accessToken":"opaque-value"});
         assert_eq!(
-            sanitize_value(&json!({
-                "summary": "Use a transparent token system; Bearer fixture-secret.",
-                "token": "system.",
-            })),
-            json!({
-                "summary": "Use a transparent token system; Bearer [REDACTED].",
-                "token": "[REDACTED]",
-            })
+            sanitize_value(&metadata),
+            json!({"tokenBudget":42,"tokenPolicy":"limited", "secretStorage":"vault", "credentialHandling":"harness", "credentials":"[REDACTED]", "passwordValue":"[REDACTED]", "accessToken":"[REDACTED]"})
         );
     }
 
@@ -3579,21 +4437,21 @@ mod tests {
     fn sentence_period_redaction_keeps_credentials_and_embedded_dots_private() {
         for (input, expected) in [
             ("token=fixture-secret. Next.", "token=[REDACTED]. Next."),
-            ("token fixture-secret.", "token [REDACTED]."),
+            ("token=fixture-secret.", "token=[REDACTED]."),
             (
-                "token fixture.secret.suffix. Next.",
-                "token [REDACTED]. Next.",
+                "token=fixture.secret.suffix. Next.",
+                "token=[REDACTED]. Next.",
             ),
-            ("token fixture.secret.suffix", "token [REDACTED]"),
-            ("token fixture-secret..", "token [REDACTED]"),
-            ("token .", "token [REDACTED]"),
+            ("token=fixture.secret.suffix", "token=[REDACTED]"),
+            ("token=fixture-secret..", "token=[REDACTED]"),
+            ("token=.", "token=[REDACTED]"),
             ("token=fixture-secret.\nRetry.", "token=[REDACTED].\nRetry."),
             ("token=fixture-secret., Next.", "token=[REDACTED], Next."),
             (
-                "token \"fixture-secret.\" Next.",
-                "token \"[REDACTED]\" Next.",
+                "token=\"fixture-secret.\" Next.",
+                "token=\"[REDACTED]\" Next.",
             ),
-            ("token 'fixture-secret.' Next.", "token '[REDACTED]' Next."),
+            ("token='fixture-secret.' Next.", "token='[REDACTED]' Next."),
             ("Bearer fixture-secret. Next.", "Bearer [REDACTED]. Next."),
             (
                 "Authorization: Bearer fixture-secret. Next.",
@@ -3604,7 +4462,7 @@ mod tests {
                 "[REDACTED]. Next.",
             ),
             (
-                "eyJabcdefghi.abcdefghijk.lmnopqrstuv.wxyzabcdefg.",
+                "eyJabcdefghi.abcdefghijk.lmnopqrstuv.wxyzabcdefg.hijklmnopqr.",
                 "[REDACTED].",
             ),
             (
@@ -3613,7 +4471,7 @@ mod tests {
             ),
             (
                 "Review token rules. Send a thank-you.",
-                "Review token [REDACTED]. Send a thank-you.",
+                "Review token rules. Send a thank-you.",
             ),
         ] {
             let redacted = redact_text(input);
@@ -3880,7 +4738,7 @@ mod tests {
             ),
             (
                 "provider rejected abcdefgh.ijklmnop.qrstuvwx before startup",
-                "provider rejected [REDACTED] before startup",
+                "provider rejected abcdefgh.ijklmnop.qrstuvwx before startup",
             ),
         ] {
             assert_eq!(redact_text(input), expected);
@@ -3954,6 +4812,159 @@ mod tests {
             redact_text("Missing bearer [REDACTED]"),
             "Missing bearer [REDACTED]"
         );
+        for already_redacted in [
+            r#"{"upload_headers":{"authorization":"***REDACTED***"}}"#,
+            r#"{\"upload_headers\":{\"authorization\":\"***REDACTED***\"}}"#,
+            "{\n  \"upload_headers\": {\n    \"authorization\": \"***REDACTED***\"\n  }\n}",
+            "Authorization: Bearer ***REDACTED***; retry",
+        ] {
+            assert_eq!(redact_text(already_redacted), already_redacted);
+            assert!(!redact_text(already_redacted).contains("[REDACTED]***"));
+        }
+        let smuggled = r#"{"authorization":"***REDACTED***real-secret"}"#;
+        assert_eq!(redact_text(smuggled), r#"{"authorization":"[REDACTED]"}"#);
+    }
+
+    #[test]
+    fn durable_sanitization_keeps_short_lived_upload_grants_redacted() {
+        let upload_token = "notion_file_upload_grant_0123456789abcdef";
+        let payload = json!({
+            "upload_url": "https://api.notion.com/v1/mcp/file_uploads/12345678-1234-4123-8123-123456789abc/send",
+            "upload_headers": { "authorization": format!("Bearer {upload_token}") },
+            "gcs_url": "https://storage.googleapis.com/bucket/file.pdf?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=uploader%40proj.iam.gserviceaccount.com%2F20261204%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Signature=0123456789abcdef",
+            "text": format!(r#"{{"upload_headers":{{"authorization":"Bearer {upload_token}"}}}}"#),
+        });
+        let sanitized = sanitize_value(&payload);
+        let serialized = sanitized.to_string();
+        assert!(!serialized.contains(upload_token));
+        assert!(!serialized.contains("uploader%40proj"));
+        assert_eq!(sanitized["upload_headers"]["authorization"], "[REDACTED]");
+    }
+
+    #[test]
+    fn identity_redaction_precedes_multibyte_truncation() {
+        let prefix = "MC4CAQAwBQYDK2VwBCIEIA";
+        let body = format!("{prefix}{}", "A".repeat(64 - prefix.len()));
+        let key = format!("-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\n");
+        // Give only this subprocess the key; do not race other tests' environment.
+        if std::env::var_os("PAPERCLIP_IDENTITY_TRUNCATION_TEST").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "durable::state::tests::identity_redaction_precedes_multibyte_truncation",
+                    "--nocapture",
+                ])
+                .env("PAPERCLIP_IDENTITY_TRUNCATION_TEST", "1")
+                .env("PAPERCLIP_AGENT_PRIVATE_KEY", &key)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        for material in [&body, &key] {
+            let input = format!("{}{material}", "é".repeat(2025));
+            let output = redact_text(&input);
+            assert!(!output.contains(prefix));
+            assert!(output.contains("[REDACTED]"));
+            assert!(output.len() <= 4096);
+            let persisted = sanitize_value(&json!({"text": input}));
+            assert!(!persisted.to_string().contains(prefix));
+        }
+    }
+
+    #[test]
+    fn keeps_the_complete_final_answer_instead_of_a_display_preview() {
+        let config = config(PathBuf::from("unused"));
+        let mut state = DurableState::new(&config);
+        let answer = format!("token=secret-value {}", "Every open task. ".repeat(400));
+        assert!(answer.len() > 4_096);
+        for (channel, complete) in [("final", true), ("progress", false)] {
+            state
+                .enqueue_event(
+                    &config,
+                    "item.completed",
+                    EventPriority::P1,
+                    json!({"kind": "agentMessage", "channel": channel, "text": answer}),
+                )
+                .unwrap();
+            let text = state
+                .outbox
+                .last()
+                .unwrap()
+                .envelope
+                .pointer("/payload/payload/text")
+                .and_then(Value::as_str)
+                .unwrap()
+                .to_owned();
+            assert!(text.starts_with("token=[REDACTED] "), "{channel}");
+            assert!(!text.contains("secret-value"), "{channel}");
+            assert_eq!(!text.ends_with("…[truncated]"), complete, "{channel}");
+            if complete {
+                assert_eq!(text, answer.replace("secret-value", "[REDACTED]"));
+            }
+        }
+
+        // A frame too small for the complete answer keeps the marked preview.
+        let mut small_frame = config.clone();
+        small_frame.max_frame_bytes = 8_000;
+        let mut small = DurableState::new(&small_frame);
+        small
+            .enqueue_event(
+                &small_frame,
+                "item.completed",
+                EventPriority::P1,
+                json!({"kind": "agentMessage", "channel": "final", "text": answer}),
+            )
+            .unwrap();
+        assert!(small.outbox[0]
+            .envelope
+            .pointer("/payload/payload/text")
+            .and_then(Value::as_str)
+            .unwrap()
+            .ends_with("…[truncated]"));
+    }
+
+    #[test]
+    fn final_answer_frame_check_counts_json_escaping_and_hex_encoding() {
+        let mut frame = config(PathBuf::from("unused"));
+        frame.max_frame_bytes = 64 * 1024;
+        frame.max_outbox_bytes = 1024 * 1024;
+        let final_text = |answer: &str| {
+            let mut state = DurableState::new(&frame);
+            state
+                .enqueue_event(
+                    &frame,
+                    "item.completed",
+                    EventPriority::P1,
+                    json!({"kind": "agentMessage", "channel": "final", "text": answer}),
+                )
+                .unwrap();
+            let envelope = state.outbox[0].envelope.clone();
+            // The wire frame hex-encodes the encrypted envelope.
+            let envelope_bytes = serde_json::to_vec(&envelope).unwrap().len();
+            assert!(
+                envelope_bytes * 2 < frame.max_frame_bytes,
+                "{envelope_bytes}"
+            );
+            envelope
+                .pointer("/payload/payload/text")
+                .and_then(Value::as_str)
+                .unwrap()
+                .to_owned()
+        };
+
+        // 20,000 raw bytes, but about 40,000 once JSON-escaped: keep the preview.
+        let quotes = "\"".repeat(20_000);
+        assert!(final_text(&quotes).ends_with("…[truncated]"));
+
+        // The same length of plain prose fits and is kept complete.
+        let prose = "a".repeat(20_000);
+        assert_eq!(final_text(&prose), prose);
     }
 
     #[test]
@@ -4002,4 +5013,159 @@ mod tests {
             .is_err());
         assert!(state.outbox.is_empty());
     }
+
+    #[test]
+    fn durable_state_persists_listener_address_only_for_listen_transports() {
+        let dir = temporary_directory("listener-address-listen");
+        let store = DurableStateStore::new(&dir).unwrap();
+        let mut listen_config = config(dir.clone());
+        listen_config.connect_url =
+            "listen://127.0.0.1:43210/api/runner/v1/connect/run_1".to_owned();
+        let (created, recovered) = store.load_or_create(&listen_config).unwrap();
+        assert!(!recovered);
+        assert_eq!(created.listener_address.as_deref(), Some("127.0.0.1:43210"));
+        let saved: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+        assert_eq!(saved["listenerAddress"], json!("127.0.0.1:43210"));
+
+        let mut replacement = listen_config.clone();
+        replacement.connect_url = "listen://127.0.0.1:43211/api/runner/v1/connect/run_1".to_owned();
+        let (reloaded, recovered) = store.load_or_create(&replacement).unwrap();
+        assert!(recovered);
+        assert_eq!(
+            reloaded.listener_address.as_deref(),
+            Some("127.0.0.1:43211")
+        );
+        let resaved: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+        assert_eq!(resaved["listenerAddress"], json!("127.0.0.1:43211"));
+
+        let dial_dir = temporary_directory("listener-address-dial");
+        let dial_store = DurableStateStore::new(&dial_dir).unwrap();
+        let dial_config = config(dial_dir.clone());
+        let (dial_state, _) = dial_store.load_or_create(&dial_config).unwrap();
+        assert_eq!(dial_state.listener_address, None);
+        let dial_saved: Value =
+            serde_json::from_slice(&fs::read(dial_store.path()).unwrap()).unwrap();
+        assert!(dial_saved.get("listenerAddress").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dial_dir);
+    }
+
+    #[test]
+    fn previous_release_runner_state_without_listener_address_resumes_cleanly() {
+        let legacy_json = |cfg: &DurableRunnerConfig| {
+            serde_json::to_vec_pretty(&json!({
+                "schema": STATE_SCHEMA,
+                "runnerInstanceId": cfg.runner_instance_id,
+                "environmentLeaseId": cfg.environment_lease_id,
+                "runId": cfg.run_id,
+                "normalizedSessionId": cfg.normalized_session_id,
+                "turnId": cfg.turn_id,
+                "itemId": cfg.item_id,
+                "lifecycle": "suspended",
+                "nextSourceSeq": 4,
+                "ackedSourceSeq": 3,
+                "lastControllerCommandSeq": 2,
+                "compactedThroughControllerSeq": 2,
+                "reconnectCount": 2,
+                "maxOutboxBytes": cfg.max_outbox_bytes,
+                "p0ReserveBytes": cfg.p0_reserve_bytes,
+                "peakOutboxBytes": 128,
+                "outbox": [],
+                "processedCommands": {},
+                "processedCommandFingerprints": {},
+                "pendingTerminalDelivery": null,
+                "executorEventReceipts": {},
+                "v2ReplayEvents": {},
+                "lastConnectionProtocolVersion": 3,
+                "generation": 1,
+                "diagnostics": [],
+                "backpressure": false,
+                "recoverableFailure": null
+            }))
+            .unwrap()
+        };
+
+        let listen_dir = temporary_directory("legacy-resume-listen");
+        let listen_store = DurableStateStore::new(&listen_dir).unwrap();
+        let mut listen_config = config(listen_dir.clone());
+        listen_config.connect_url =
+            "listen://127.0.0.1:43215/api/runner/v1/connect/run_1".to_owned();
+        fs::write(listen_store.path(), legacy_json(&listen_config)).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(listen_store.path(), fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (resumed_listen, recovered) = listen_store.load_or_create(&listen_config).unwrap();
+        assert!(recovered);
+        assert_eq!(resumed_listen.next_source_seq, 4);
+        assert_eq!(resumed_listen.acked_source_seq, 3);
+        assert_eq!(resumed_listen.reconnect_count, 2);
+        assert_eq!(
+            resumed_listen.listener_address.as_deref(),
+            Some("127.0.0.1:43215")
+        );
+        let saved_listen: Value =
+            serde_json::from_slice(&fs::read(listen_store.path()).unwrap()).unwrap();
+        assert_eq!(saved_listen["listenerAddress"], json!("127.0.0.1:43215"));
+
+        let dial_dir = temporary_directory("legacy-resume-dial");
+        let dial_store = DurableStateStore::new(&dial_dir).unwrap();
+        let dial_config = config(dial_dir.clone());
+        fs::write(dial_store.path(), legacy_json(&dial_config)).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(dial_store.path(), fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (resumed_dial, recovered) = dial_store.load_or_create(&dial_config).unwrap();
+        assert!(recovered);
+        assert_eq!(resumed_dial.next_source_seq, 4);
+        assert_eq!(resumed_dial.acked_source_seq, 3);
+        assert_eq!(resumed_dial.listener_address, None);
+        let saved_dial: Value =
+            serde_json::from_slice(&fs::read(dial_store.path()).unwrap()).unwrap();
+        assert!(saved_dial.get("listenerAddress").is_none());
+
+        let _ = fs::remove_dir_all(&listen_dir);
+        let _ = fs::remove_dir_all(&dial_dir);
+    }
+
+    #[test]
+    fn semantic_tool_input_enforces_canonical_json_depth_and_node_bounds() {
+        let mut depth_64 = json!({});
+        for _ in 0..64 {
+            depth_64 = json!({ "child": depth_64 });
+        }
+        assert!(validate_semantic_tool_input("run_paperclip_script", &depth_64).is_ok());
+
+        let depth_65 = json!({ "child": depth_64 });
+        assert!(validate_semantic_tool_input("run_paperclip_script", &depth_65).is_err());
+
+        let rows: Vec<Value> = (0..1_500)
+            .map(|index| {
+                json!([
+                    format!("issue-{index}"),
+                    format!("TASK-{}", 10_000 + index),
+                    "user-1",
+                    "chat_channel",
+                    "origin-1",
+                    null,
+                    "done",
+                    "2026-12-19T08:00:00.000Z"
+                ])
+            })
+            .collect();
+        let batch_input = json!({
+            "args": { "rows": rows },
+            "code": "return args.rows.length;",
+            "readOnly": true,
+            "timeoutMs": 60_000
+        });
+        assert!(validate_semantic_tool_input("run_paperclip_script", &batch_input).is_ok());
+
+        let nodes_250k = Value::Array(vec![Value::Null; MAX_SEMANTIC_INPUT_JSON_NODES - 1]);
+        assert!(validate_semantic_input_json_bounds(&nodes_250k).is_ok());
+        let nodes_250k_plus_1 = Value::Array(vec![Value::Null; MAX_SEMANTIC_INPUT_JSON_NODES]);
+        assert!(validate_semantic_input_json_bounds(&nodes_250k_plus_1).is_err());
+    }
+
+    include!("tests/redaction_display_bounds.rs");
 }

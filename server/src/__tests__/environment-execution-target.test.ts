@@ -31,6 +31,7 @@ function createRecordingTrace() {
     parent: unknown;
     ended: boolean;
     setAttribute(key: string, value: unknown): void;
+    setStatus(status: { code: number; message?: string }): void;
     end(): void;
   }> = [];
   const tracer = {
@@ -47,6 +48,7 @@ function createRecordingTrace() {
         setAttribute(key: string, value: unknown) {
           span.attributes[key] = value;
         },
+        setStatus(_status: { code: number; message?: string }) {},
         end() {
           span.ended = true;
         },
@@ -100,6 +102,17 @@ describe("resolveEnvironmentExecutionTarget", () => {
     mockResolveEnvironmentDriverConfigForRuntime.mockReset();
     delete process.env.PAPERCLIP_API_URL;
     delete process.env.PAPERCLIP_RUNTIME_API_URL;
+  });
+
+  it("forwards the physical task binding through the plugin task target", async () => {
+    const task = vi.fn(async () => ({ kind: "accepted" as const, taskId: "physical-task" }));
+    const target = await resolveEnvironmentExecutionTarget({ db: {} as never, companyId: "company", adapterType: "paperclip_runner",
+      environment: { id: "environment", driver: "plugin", config: {} }, leaseMetadata: {},
+      lease: { id: "lease", companyId: "company", environmentId: "environment", providerLeaseId: "physical-task", metadata: {} } as never,
+      environmentRuntime: { supportsTasks: async () => true, task } as never });
+    if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runnerTask) throw new Error("Plugin task target unavailable");
+    await target.runnerTask({ kind: "stop" }, { expectedTaskId: "physical-task" });
+    expect(task).toHaveBeenCalledWith({ companyId: "company", leaseId: "lease", operation: { kind: "stop" }, expectedTaskId: "physical-task" });
   });
 
   it("uses a bounded default cwd for sandbox targets when lease metadata omits remoteCwd", async () => {
@@ -395,6 +408,34 @@ describe("resolveEnvironmentExecutionTarget", () => {
     });
   });
 
+  it.each(["/workspace/", "/workspace/./", "/workspace-link"])("preserves the acquired SSH identity for configured path %s", async remoteWorkspacePath => {
+    const config = { host: "worker.example.test", port: 22, username: "worker", remoteWorkspacePath,
+      privateKey: null, knownHosts: null, strictHostKeyChecking: true };
+    const providerLeaseId = "ssh://worker@worker.example.test:22/workspace";
+    const metadata = { ...config, driver: "ssh", remoteCwd: "/workspace/task" };
+    mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({ driver: "ssh", config });
+    const target = await resolveEnvironmentExecutionTarget({ db: {} as never, companyId: "company",
+      adapterType: "paperclip_runner", environment: { id: "environment", driver: "ssh", config },
+      leaseId: "lease", leaseMetadata: metadata,
+      lease: { id: "lease", companyId: "company", environmentId: "environment", provider: "ssh", providerLeaseId, metadata } as never });
+    expect(target).toMatchObject({ transport: "ssh", remoteCwd: "/workspace/task", sshLeaseBinding: {
+      providerLeaseId, host: config.host, port: config.port, username: config.username, remoteWorkspacePath,
+    } });
+  });
+
+  it.each(["id", "companyId", "environmentId", "provider"])("omits an SSH lease binding with a mismatched %s", async field => {
+    const config = { host: "worker.example.test", port: 22, username: "worker", remoteWorkspacePath: "/workspace/",
+      privateKey: null, knownHosts: null, strictHostKeyChecking: true };
+    const metadata = { ...config, driver: "ssh", remoteCwd: "/workspace/task" };
+    mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({ driver: "ssh", config });
+    const lease = { id: "lease", companyId: "company", environmentId: "environment", provider: "ssh",
+      providerLeaseId: "ssh://worker@worker.example.test:22/workspace", metadata, [field]: "different" };
+    const target = await resolveEnvironmentExecutionTarget({ db: {} as never, companyId: "company",
+      adapterType: "paperclip_runner", environment: { id: "environment", driver: "ssh", config },
+      leaseId: "lease", leaseMetadata: metadata, lease: lease as never });
+    expect(target).not.toHaveProperty("sshLeaseBinding");
+  });
+
   it("resolves SSH execution targets in bridge mode", async () => {
     mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({
       driver: "ssh",
@@ -624,7 +665,7 @@ describe("resolveEnvironmentExecutionTarget", () => {
   async function runnerWithExecute(input: {
     provider: string;
     tracer: unknown;
-    execute: (...args: unknown[]) => Promise<unknown>;
+    execute: (input: { onLog?: (s: string, c: string) => Promise<void> }) => Promise<unknown>;
   }) {
     mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({
       driver: "sandbox",
@@ -646,7 +687,7 @@ describe("resolveEnvironmentExecutionTarget", () => {
       tracer: input.tracer as never,
     });
     return (target as { runner?: {
-      execute(input: { command: string; args?: string[] }): Promise<unknown>;
+      execute(input: { command: string; args?: string[]; env?: Record<string, string>; cwd?: string; stdin?: string }): Promise<unknown>;
     } }).runner!;
   }
 
@@ -711,6 +752,23 @@ describe("resolveEnvironmentExecutionTarget", () => {
       runner as { execute(input: unknown): Promise<unknown> },
     );
     expect(delivered).toEqual([["stdout", "full"]]);
+  });
+
+  it("does not replay a capped provider tail after streaming more than 4 MiB", async () => {
+    const receipt = JSON.stringify({ type: "turn_end", message: { usage: { input: 20, output: 10, cost: { total: 0.004 } } } }) + "\n";
+    const output = "x".repeat(5 * 1024 * 1024) + "\n" + receipt;
+    const { tracer } = createRecordingExecTracer();
+    const runner = await runnerWithExecute({ provider: "createos", tracer,
+      execute: async (input: unknown) => {
+        const typed = input as { onLog?: (s: "stdout" | "stderr", c: string) => Promise<void> };
+        for (let offset = 0; offset < output.length; offset += 65536) await typed.onLog?.("stdout", output.slice(offset, offset + 65536));
+        await typed.onLog?.("stderr", "diagnostic prefix\nlast warning\n");
+        return { exitCode: 0, signal: null, timedOut: false, stdout: output.slice(-4 * 1024 * 1024), stderr: "last warning\n" };
+      },
+    });
+    const delivered = await runExecuteCollectingLogs(runner as { execute(input: unknown): Promise<unknown> });
+    expect(delivered.filter(([stream]) => stream === "stdout").map(([, chunk]) => chunk).join("")).toBe(output);
+    expect(delivered.filter(([stream]) => stream === "stderr")).toEqual([["stderr", "diagnostic prefix\nlast warning\n"]]);
   });
 
   it("delivers the full captured output when the provider streams nothing incrementally", async () => {
@@ -1406,5 +1464,61 @@ describe("resolveEnvironmentExecutionTarget", () => {
     // copies the stale flag.
     expect(execSpan!.parent).toBe(stepSpan);
     expect(execSpan!.attributes[A.execCriticalPath]).toBe(false);
+  });
+
+  it("uses PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS for warm sandbox environments without runnerIdleTimeoutMs", async () => {
+    const prev = process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+    process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS = "600000";
+    try {
+      mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({
+        driver: "sandbox",
+        config: {
+          provider: "daytona",
+          reuseLease: true,
+          runnerLifecycleMode: "warm",
+        },
+      });
+      const target = await resolveEnvironmentExecutionTarget({
+        db: {} as never,
+        companyId: "company-1",
+        adapterType: "paperclip_runner",
+        environment: { id: "env-1", driver: "sandbox", config: { provider: "daytona", runnerLifecycleMode: "warm" } },
+        leaseId: "lease-1",
+        leaseMetadata: { remoteCwd: "/workspace" },
+        lease: { id: "lease-1" } as never,
+      });
+      expect(target).toMatchObject({
+        runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 600_000 },
+      });
+
+      // Explicit runnerIdleTimeoutMs on the sandbox config still overrides the env default.
+      mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({
+        driver: "sandbox",
+        config: {
+          provider: "daytona",
+          reuseLease: true,
+          runnerLifecycleMode: "warm",
+          runnerIdleTimeoutMs: 900_000,
+        },
+      });
+      const explicitTarget = await resolveEnvironmentExecutionTarget({
+        db: {} as never,
+        companyId: "company-1",
+        adapterType: "paperclip_runner",
+        environment: { id: "env-1", driver: "sandbox", config: { provider: "daytona", runnerLifecycleMode: "warm", runnerIdleTimeoutMs: 900_000 } },
+        leaseId: "lease-1",
+        leaseMetadata: { remoteCwd: "/workspace" },
+        lease: { id: "lease-1" } as never,
+      });
+      expect(explicitTarget).toMatchObject({
+        runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 900_000 },
+      });
+    } finally {
+      if (prev === undefined) {
+        delete process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+      } else {
+        process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS = prev;
+      }
+    }
   });
 });

@@ -1,18 +1,23 @@
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm, mkdir, writeFile, readFile, appendFile, symlink, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
 import {
   directorySnapshotSha256,
   serializeDirectorySnapshot,
+  captureDirectorySnapshot,
+  disposeDirectorySnapshot,
 } from "@paperclipai/adapter-utils/workspace-restore-merge";
 
 import {
   classifyNativeWorkspaceInbound,
   nativeWorkspaceSyncInternals,
   readNativeWorkspaceSyncReference,
+  readNativeWorkspaceSyncLocalCwd,
   resumeNativeWorkspaceSync,
   prepareNativeWorkspaceSync,
+  cleanupNativeWorkspaceSync,
 } from "../services/native-runtime/native-workspace-sync.js";
 
 const digest = "a".repeat(64);
@@ -105,8 +110,69 @@ describe("native workspace sync durable metadata", () => {
       restartRecovery: { kind: "reattach_remote_runner", runId: "run", leaseOwner: "controller", controllerGeneration: 2,
         providerAttempt: 1, restartKind: "graceful", recoveryRequestId: null,
         remote: { providerLeaseId: "original", remoteCwd: "/workspace" } },
-    })).rejects.toThrow("native_remote_recovery_lease_mismatch");
+    })).rejects.toThrow(new Error("native_remote_recovery_lease_mismatch: stage=workspace_sync field=provider_lease_id"));
     expect(select).not.toHaveBeenCalled();
+  });
+
+  it("keeps the controller sandbox identity without staging or exporting a text-only Dot workspace", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "dot-controller-"));
+    cleanupDirs.push(home);
+    process.env.PAPERCLIP_HOME = home;
+    const run = {
+      id: "dot-run", companyId: "company", agentId: "agent", issueId: "chat", nativeIssueId: "chat",
+      runtimeMode: "native", driverKind: "openai_dot_mcp",
+      runnerProfileJson: { nativeExecutionInput: {
+        schema: "paperclip.native-execution-input.v6", provider: { kind: "openai_dot" },
+        workspace: { access: "none", cwd: null },
+        binding: { runId: "dot-run", companyId: "company", agentId: "agent", issueId: "chat" },
+      } },
+    };
+    const write = vi.fn((update: { runnerProfileJson?: typeof run.runnerProfileJson }) => ({
+      where: async () => { if (update.runnerProfileJson) run.runnerProfileJson = update.runnerProfileJson; },
+    }));
+    const rows = () => ({ from: () => ({ where: () => ({
+      for: () => ({ limit: async () => [run] }), limit: async () => [run],
+    }) }) });
+    const db = { select: rows, transaction: (callback: (tx: unknown) => unknown) => callback({
+      select: rows, update: () => ({ set: write }), execute: vi.fn(),
+    }) };
+    const execute = vi.fn();
+    const input = {
+      db: db as never, runId: run.id, companyId: run.companyId, workspaceId: run.id,
+      workspaceLocalDir: path.join(home, "workspace"), dotControllerOnly: true,
+      lease: { id: "lease", companyId: run.companyId, issueId: run.issueId,
+        heartbeatRunId: run.id, providerLeaseId: "sandbox" } as never,
+      target: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", leaseId: "lease",
+        providerKey: "daytona", runner: { execute } } as never,
+    };
+    await expect(prepareNativeWorkspaceSync(input)).resolves.toBeNull();
+    const profile = run.runnerProfileJson as Record<string, unknown>;
+    expect(readNativeWorkspaceSyncReference(profile.nativeWorkspaceSync)).toMatchObject({
+      controllerOnly: true, state: "prepared", leaseId: "lease", providerLeaseId: "sandbox", remoteCwd: "/workspace",
+    });
+    await expect(prepareNativeWorkspaceSync({
+      ...input, dotControllerOnly: false,
+      restartRecovery: { kind: "reattach_remote_runner", runId: run.id, leaseOwner: "controller", controllerGeneration: 2,
+        providerAttempt: 1, restartKind: "graceful", recoveryRequestId: null,
+        remote: { providerLeaseId: "sandbox", remoteCwd: "/workspace" } },
+    })).resolves.toBeNull();
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("records only a managed folder as the place a new run's results return to", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "sync-folder-"));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    const restore = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+    const db = { select: () => ({ from: () => ({ where: () => ({ limit: async () => [{ id: "folder-run", companyId: "company",
+      agentId: "agent", runnerProfileJson: {} }] }) }) }) };
+    try {
+      await expect(prepareNativeWorkspaceSync({
+        db: db as never, runId: "folder-run", companyId: "company", workspaceId: "workspace",
+        workspaceLocalDir: path.join(home, "elsewhere"), lease: { id: "lease", providerLeaseId: "sandbox" } as never,
+        target: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", providerKey: "daytona",
+          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "sandbox" } } as never,
+      })).rejects.toThrow("native_workspace_sync_folder_not_permitted");
+    } finally { restore(); vi.unstubAllEnvs(); await rm(home, { recursive: true, force: true }); }
   });
 
   it("reads backward-compatible references and the resource disposition", () => {
@@ -147,6 +213,58 @@ describe("native workspace sync durable metadata", () => {
     expect(() =>
       nativeWorkspaceSyncInternals.descriptorPath("run-1", "../descriptor"),
     ).toThrow("native_workspace_sync_descriptor_digest_invalid");
+  });
+
+  it.each(["corrupt", "symlink", "foreign"] as const)("persists compact v2 manifests and rejects %s recovery storage", async (tamper) => {
+    const paperclipHome = await mkdtemp(path.join(os.tmpdir(), "paperclip-native-manifest-"));
+    cleanupDirs.push(paperclipHome);
+    process.env.PAPERCLIP_HOME = paperclipHome;
+    process.env.PAPERCLIP_INSTANCE_ID = "manifest-test";
+    const workspace = path.join(paperclipHome, "workspace");
+    await mkdir(workspace);
+    await writeFile(path.join(workspace, "private-filename-雪"), "baseline");
+    const baseline = await captureDirectorySnapshot(workspace, { diskBacked: true });
+    const initial = serializeDirectorySnapshot(baseline);
+    if (initial.version !== 2) throw new Error("Expected a disk baseline");
+    const scratch = initial.entries.filePath;
+    const runId = "manifest-run";
+    const stateDir = path.dirname(nativeWorkspaceSyncInternals.durableSeedPaths(runId).workspaceArchivePath);
+    await mkdir(stateDir, { recursive: true });
+    await nativeWorkspaceSyncInternals.persistSnapshotManifests(runId, { baseline, gitSnapshot: null });
+    await expect(stat(scratch)).rejects.toMatchObject({ code: "ENOENT" });
+    const serialized = serializeDirectorySnapshot(baseline);
+    if (serialized.version !== 2) throw new Error("Expected v2");
+    const descriptor = {
+      schema: "paperclip.native-workspace-sync/v2" as const,
+      binding: { runId, companyId: "company", workspaceId: "workspace", leaseId: "lease", providerLeaseId: "sandbox", localCwd: workspace, remoteCwd: "/workspace" },
+      state: "prepared" as const, baselineSha256: directorySnapshotSha256(baseline),
+      baseline: serialized, gitSnapshot: null, seed: null,
+      createdAt: new Date().toISOString(), finalizedAt: null, finalHostSha256: null, resourceDisposition: null,
+    };
+    let reference = await nativeWorkspaceSyncInternals.writeDescriptor(descriptor);
+    const raw = await readFile(nativeWorkspaceSyncInternals.descriptorPath(runId, reference.descriptorSha256), "utf8");
+    expect(raw.length).toBeLessThan(4096);
+    expect(raw).not.toContain("private-filename");
+    const recovered = await nativeWorkspaceSyncInternals.readDescriptor({ runId, reference });
+    expect(recovered.baseline.entries.get("private-filename-雪")).toMatchObject({ kind: "file" });
+    await disposeDirectorySnapshot(recovered.baseline);
+    await expect(readNativeWorkspaceSyncLocalCwd({ runId, companyId: "company", workspaceId: "workspace", reference })).resolves.toBe(workspace);
+    await expect(readNativeWorkspaceSyncLocalCwd({ runId, companyId: "other-company", workspaceId: "workspace", reference })).rejects.toThrow(/binding_mismatch/);
+    await expect(readNativeWorkspaceSyncLocalCwd({ runId, companyId: "company", workspaceId: "other-workspace", reference })).rejects.toThrow(/binding_mismatch/);
+    if (tamper === "corrupt") {
+      await appendFile(serialized.entries.filePath, "corrupt");
+    } else if (tamper === "symlink") {
+      const copy = path.join(paperclipHome, "copied.sqlite");
+      await writeFile(copy, await readFile(serialized.entries.filePath));
+      await rm(serialized.entries.filePath);
+      await symlink(copy, serialized.entries.filePath);
+    } else {
+      descriptor.baseline.entries.filePath = path.join(paperclipHome, "foreign.sqlite");
+      reference = await nativeWorkspaceSyncInternals.writeDescriptor(descriptor);
+    }
+    await expect(nativeWorkspaceSyncInternals.readDescriptor({ runId, reference })).rejects.toThrow();
+    await cleanupNativeWorkspaceSync(runId);
+    await expect(stat(stateDir)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it.each([false, true])("writes one immutable descriptor when the same state is replayed (multiple repositories: %s)", async (multipleRepositories) => {

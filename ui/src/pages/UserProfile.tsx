@@ -1,15 +1,23 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { AlertCircle, UserRound } from "lucide-react";
-import type { UserProfileDailyPoint, UserProfileWindowStats } from "@paperclipai/shared";
+import { AlertCircle, UserRound, UserRoundPen } from "lucide-react";
+import {
+  hidesInstancePage,
+  type UserProfileDailyPoint,
+  type UserProfileWindowStats,
+} from "@paperclipai/shared";
 import { Link, useParams } from "@/lib/router";
+import { authApi } from "../api/auth";
 import { userProfilesApi } from "../api/userProfiles";
 import { Avatar, AvatarFallback, AvatarImage } from "../components/ui/avatar";
+import { Button } from "../components/ui/button";
 import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { IssueStatusBadge } from "../components/StatusBadge";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
+import { useHiddenSettings } from "../hooks/useHiddenSettings";
 import { queryKeys } from "../lib/queryKeys";
 import {
   formatCents,
@@ -21,8 +29,12 @@ import {
   providerDisplayName,
   relativeTime,
 } from "../lib/utils";
+import { taskStatusIconProps } from "@/lib/task-status-presentation";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 
 const NO_COMPANY = "__none__";
+const PROFILE_SETTINGS_PATH = "/company/settings/instance/profile";
 
 function initials(name: string | null | undefined) {
   const value = name?.trim() || "User";
@@ -120,7 +132,7 @@ function UsageChart({ points }: { points: UserProfileDailyPoint[] }) {
               />
               {completedPct > 0 ? (
                 <div
-                  className="mt-1 w-full rounded-full bg-emerald-500/80"
+                  className={uiStyle("mt-1 w-full rounded-full bg-emerald-500/80", "mt-1 w-full rounded-full bg-success")}
                   style={{ height: 2, opacity: Math.min(1, 0.35 + completedPct / 100) }}
                 />
               ) : null}
@@ -140,7 +152,7 @@ function UsageChart({ points }: { points: UserProfileDailyPoint[] }) {
           <span className="h-2 w-2 bg-foreground/80" /> tokens / day
         </span>
         <span className="inline-flex items-center gap-1.5">
-          <span className="h-(--sz-3px) w-4 rounded-full bg-emerald-500/80" /> completions
+          <span className={uiStyle("h-(--sz-3px) w-4 rounded-full bg-emerald-500/80", "h-(--sz-3px) w-4 rounded-full bg-success")} /> completions
         </span>
       </div>
     </section>
@@ -170,7 +182,7 @@ function UsageList({
     <section>
       <div className="flex items-baseline justify-between gap-3 border-b border-border pb-3">
         <h2 className="text-sm font-semibold">{title}</h2>
-        <span className="text-xs text-muted-foreground tabular-nums">{rows.length}</span>
+        <span className="count-badge text-xs text-muted-foreground tabular-nums">{rows.length}</span>
       </div>
       {rows.length === 0 ? (
         <div className="pt-4 text-sm text-muted-foreground">{empty}</div>
@@ -205,6 +217,17 @@ export function UserProfile() {
     queryFn: () => userProfilesApi.get(companyId, userSlug),
     enabled: !!selectedCompanyId && !!userSlug,
   });
+  // The edit link only belongs on the viewer's own profile, and never when the
+  // hosting operator hides the profile settings surface the link points at.
+  const { data: session } = useQuery({
+    queryKey: queryKeys.auth.session,
+    queryFn: () => authApi.getSession(),
+  });
+  const { hidden: hiddenSettings } = useHiddenSettings();
+  const canEditProfile =
+    Boolean(data?.user.id) &&
+    data?.user.id === session?.user.id &&
+    !hidesInstancePage(hiddenSettings, "instance.profile");
 
   useEffect(() => {
     setBreadcrumbs([{ label: "Users" }, { label: data?.user.name ?? userSlug }]);
@@ -218,7 +241,7 @@ export function UserProfile() {
     () =>
       (data?.topAgents ?? []).map((row) => ({
         key: row.agentId ?? "unknown",
-        label: row.agentName ?? (row.agentId ? row.agentId.slice(0, 8) : "unknown"),
+        label: row.agentName ?? (row.agentId ? row.agentId.slice(0, 8) : "Paperclip services"),
         sublabel: "Task-linked usage",
         costCents: row.costCents,
         inputTokens: row.inputTokens,
@@ -266,7 +289,7 @@ export function UserProfile() {
       <section className="flex flex-col gap-7 border-b border-border pb-8">
         <div className="flex flex-wrap items-center gap-5">
           <Avatar className="size-16 border border-border" size="lg">
-            {data.user.image ? <AvatarImage src={data.user.image} alt={displayName} /> : null}
+            {data.user.image ? <AvatarImage src={data.user.image} alt={displayName} thumbnailSize={128} /> : null}
             <AvatarFallback className="text-lg font-semibold">{initials(displayName)}</AvatarFallback>
           </Avatar>
           <div className="min-w-0 flex-1">
@@ -280,6 +303,14 @@ export function UserProfile() {
               <span>{metaParts.join(" · ")}</span>
             </div>
           </div>
+          {canEditProfile ? (
+            <Button asChild variant="outline" size="sm">
+              <Link to={PROFILE_SETTINGS_PATH}>
+                <UserRoundPen />
+                Edit profile
+              </Link>
+            </Button>
+          ) : null}
         </div>
 
         <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
@@ -300,7 +331,7 @@ export function UserProfile() {
         <section>
           <div className="flex items-baseline justify-between gap-3 border-b border-border pb-3">
             <h2 className="text-sm font-semibold">Recent tasks</h2>
-            <span className="text-xs text-muted-foreground tabular-nums">{data.recentIssues.length}</span>
+            <span className="count-badge text-xs text-muted-foreground tabular-nums">{data.recentIssues.length}</span>
           </div>
           {data.recentIssues.length === 0 ? (
             <div className="pt-4 text-sm text-muted-foreground">No touched tasks yet.</div>
@@ -313,9 +344,9 @@ export function UserProfile() {
                     className="grid gap-2 py-2.5 transition-colors hover:bg-accent/40 sm:grid-cols-(--gtc-58) sm:items-center"
                   >
                     <span className="font-mono text-xs text-muted-foreground">{issue.identifier ?? issue.id.slice(0, 8)}</span>
-                    <span className="truncate text-sm">{issue.title}</span>
+                    <span className={cn("truncate text-sm", ANALYTICS_WORK_CONTENT_CLASS)}>{issue.title}</span>
                     <span className="flex items-center gap-3 sm:justify-end">
-                      <IssueStatusBadge status={issue.status} />
+                      <IssueStatusBadge {...taskStatusIconProps(issue)} />
                       <span className="text-xs tabular-nums text-muted-foreground">{relativeTime(issue.updatedAt)}</span>
                     </span>
                   </Link>
@@ -328,7 +359,7 @@ export function UserProfile() {
         <section>
           <div className="flex items-baseline justify-between gap-3 border-b border-border pb-3">
             <h2 className="text-sm font-semibold">Recent activity</h2>
-            <span className="text-xs text-muted-foreground tabular-nums">{data.recentActivity.length}</span>
+            <span className="count-badge text-xs text-muted-foreground tabular-nums">{data.recentActivity.length}</span>
           </div>
           {data.recentActivity.length === 0 ? (
             <div className="pt-4 text-sm text-muted-foreground">No direct user actions recorded yet.</div>

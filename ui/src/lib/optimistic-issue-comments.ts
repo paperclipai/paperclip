@@ -273,8 +273,9 @@ export function applyOptimisticIssueCommentUpdate(
   if (!issue) return issue;
   const nextIssue: Issue = { ...issue };
 
-  if (params.reopen === true && (issue.status === "done" || issue.status === "cancelled" || issue.status === "blocked")) {
+  if (params.reopen === true && !issue.executionBlocker && (issue.status === "done" || issue.status === "cancelled" || issue.status === "blocked")) {
     nextIssue.status = "todo";
+    nextIssue.displayStatus = "todo";
   }
 
   if (params.reassignment) {
@@ -291,11 +292,13 @@ export function applyOptimisticIssueFieldUpdate(
 ) {
   if (!issue) return issue;
 
+  const hasOwn = (key: string) => Object.prototype.hasOwnProperty.call(data, key);
   const nextIssue: Issue = {
     ...issue,
-    updatedAt: new Date(),
+    // Recents uses this timestamp as a server revision. A local status change
+    // must not outrank its own rollback or the next confirmed status.
+    updatedAt: hasOwn("status") ? issue.updatedAt : new Date(),
   };
-  const hasOwn = (key: string) => Object.prototype.hasOwnProperty.call(data, key);
   const assign = <K extends keyof Issue>(key: K) => {
     if (hasOwn(key)) {
       nextIssue[key] = data[key] as Issue[K];
@@ -303,6 +306,7 @@ export function applyOptimisticIssueFieldUpdate(
   };
 
   assign("status");
+  if (hasOwn("status")) nextIssue.displayStatus = nextIssue.status;
   assign("priority");
   assign("assigneeAgentId");
   assign("assigneeUserId");

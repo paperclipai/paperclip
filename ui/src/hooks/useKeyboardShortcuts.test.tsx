@@ -3,7 +3,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useKeyboardShortcuts } from "./useKeyboardShortcuts";
+import { useCommandKeyHeld, useKeyboardShortcuts } from "./useKeyboardShortcuts";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -18,7 +18,6 @@ function TestHarness({
   onGoToInbox?: () => void;
 }) {
   useKeyboardShortcuts({
-    enabled: true,
     onNewIssue,
     onSearch,
     onGoToInbox,
@@ -110,6 +109,34 @@ describe("useKeyboardShortcuts", () => {
     });
   });
 
+  it("ignores bare shortcuts while a modal dialog is open", () => {
+    const root = createRoot(container);
+    const onNewIssue = vi.fn();
+    const onSearch = vi.fn();
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    document.body.appendChild(dialog);
+
+    act(() => {
+      root.render(<TestHarness onNewIssue={onNewIssue} onSearch={onSearch} />);
+    });
+
+    for (const key of ["c", "/"]) {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    }
+    expect(onNewIssue).not.toHaveBeenCalled();
+    expect(onSearch).not.toHaveBeenCalled();
+
+    dialog.remove();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "c", bubbles: true, cancelable: true }));
+    expect(onNewIssue).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
   it("does not intercept the retired Cmd/Ctrl+B collapse shortcut", () => {
     const root = createRoot(container);
 
@@ -193,6 +220,46 @@ describe("useKeyboardShortcuts", () => {
     // Bare "c" still creates.
     pressKey("c");
     expect(onNewIssue).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  it("tracks Cmd/Ctrl hold state via useCommandKeyHeld and clears on release or blur", () => {
+    Object.defineProperty(navigator, "platform", { value: "MacIntel", configurable: true });
+    function HeldProbe({ enabled }: { enabled: boolean }) {
+      const held = useCommandKeyHeld(enabled);
+      return <output data-held={held ? "yes" : "no"} />;
+    }
+
+    const root = createRoot(container);
+    act(() => {
+      root.render(<HeldProbe enabled />);
+    });
+
+    const probe = () => container.querySelector("output")!.dataset.held;
+    expect(probe()).toBe("no");
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Meta", bubbles: true }));
+    });
+    expect(probe()).toBe("yes");
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keyup", { key: "Meta", bubbles: true }));
+    });
+    expect(probe()).toBe("no");
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Meta", bubbles: true }));
+    });
+    expect(probe()).toBe("yes");
+
+    act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(probe()).toBe("no");
 
     act(() => {
       root.unmount();
