@@ -73,16 +73,19 @@ export function workflowSort<T extends WorkflowSortIssue>(issues: T[]): T[] {
     ready.splice(lo, 0, issue);
   };
 
-  const releaseSuccessors = (id: string): void => {
-    for (const succId of successors.get(id) ?? []) {
+  const releaseSuccessors = (id: string): T | undefined => {
+    const ids = successors.get(id) ?? [];
+    for (const succId of ids) {
       if (emitted.has(succId)) continue;
       const remaining = (inDegree.get(succId) ?? 0) - 1;
       inDegree.set(succId, remaining);
       if (remaining === 0) {
         const succ = byId.get(succId);
+        if (ids.length === 1) return succ;
         if (succ) insertReady(succ);
       }
     }
+    return undefined;
   };
 
   while (ready.length > 0) {
@@ -90,16 +93,9 @@ export function workflowSort<T extends WorkflowSortIssue>(issues: T[]): T[] {
     while (current && !emitted.has(current.id)) {
       output.push(current);
       emitted.add(current.id);
-      releaseSuccessors(current.id);
-
-      const succIds = successors.get(current.id) ?? [];
-      if (succIds.length !== 1) break;
-      const nextId = succIds[0];
-      if (emitted.has(nextId)) break;
-      if ((inDegree.get(nextId) ?? 0) !== 0) break;
-      const nextIndex = ready.findIndex((issue) => issue.id === nextId);
-      if (nextIndex < 0) break;
-      [current] = ready.splice(nextIndex, 1);
+      const next = releaseSuccessors(current.id);
+      if (!next) break;
+      current = next;
     }
   }
 
