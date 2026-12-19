@@ -67,3 +67,29 @@ describe("tool errors returned to agents", () => {
     expect(JSON.stringify(response.body)).not.toContain("tool-gateway.ts");
   });
 });
+
+describe("successful tool results on the MCP gateway", () => {
+  const callWith = async (result: unknown) => {
+    const gateway = { executeTool: async () => ({ result }) } as unknown as ToolGatewayService;
+    const app = express().use(express.json()).use(mcpGatewayProtocolRoutes(gateway));
+    const response = await request(app).post("/mcp/gateways/gateway-1").set("Authorization", "Bearer token")
+      .send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "plugin:ask", arguments: {} } });
+    return response.body.result;
+  };
+
+  it("omits structuredContent when the tool returned only text", async () => {
+    const result = await callWith({ content: "Asked the owner in Linear." });
+    expect(result.content).toEqual([{ type: "text", text: "Asked the owner in Linear." }]);
+    expect(result).not.toHaveProperty("structuredContent");
+  });
+
+  it("passes an object payload through as structuredContent", async () => {
+    const result = await callWith({ content: "ok", data: { cases: [1] } });
+    expect(result.structuredContent).toEqual({ cases: [1] });
+  });
+
+  it("drops a non-object payload instead of sending it as structuredContent", async () => {
+    const result = await callWith({ content: "ok", data: ["a"] });
+    expect(result).not.toHaveProperty("structuredContent");
+  });
+});
