@@ -29,7 +29,7 @@ subscription quota exhaustion merely because ACP labels them `limit`.
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `cwd` | string | Yes | Working directory for the agent process (absolute path; created automatically if missing when permissions allow) |
-| `model` | string | No | Claude model to use (default: `claude-opus-5`) |
+| `model` | string | No | Claude model to use (default: `claude-opus-5-5`) |
 | `promptTemplate` | string | No | Prompt used for all runs |
 | `env` | object | No | Environment variables (supports secret refs) |
 | `timeoutSec` | number | No | Process timeout (0 = no timeout) |
@@ -50,8 +50,8 @@ Claude Code executable, or set `engine: cli` to use a compatible local CLI.
 
 ## Default model
 
-An omitted, empty, or whitespace-only `model` uses Claude Opus 5
-(`claude-opus-5`) on both the CLI and ACP engines. This also applies to existing
+An omitted, empty, or whitespace-only `model` uses Claude Opus 5.5
+(`claude-opus-5-5`) on both the CLI and ACP engines. This also applies to existing
 agents with an unset model, including agents created through the API and agents
 running in sandboxes. No database migration is needed. The editor shows the
 Paperclip default and leaves the setting unset until you select a model.
@@ -64,6 +64,18 @@ settings apply only to local targets when resolving the model.
 
 The default does not change explicitly configured agent models or the separate
 Paperclip Runner's qualified provider profiles.
+
+## Extended context
+
+Select `claude-opus-4-6[1m]` or `claude-sonnet-4-6[1m]` to request a
+[1M context window](https://code.claude.com/docs/en/model-config#extended-context)
+in Claude Code. Opus 4.7 and later, Sonnet 5 and later, and Fable already
+default to 1M. Use their explicit `[1m]` options only if your gateway requires
+one. Haiku 5.5 uses its base ID for 1M.
+
+Paperclip passes the selected ID to Claude Code unchanged. Run the environment
+test to check access for your plan and provider. Direct Anthropic Fast Response
+connections use the base IDs without the Claude Code suffix.
 
 ## Prompt Templates
 
