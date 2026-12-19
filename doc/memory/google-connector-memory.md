@@ -432,7 +432,7 @@ nested run answers and migrated log originals.
 
 | Place | What is kept | Removed by "Delete data" | Task deleted | Company deleted |
 | --- | --- | --- | --- | --- |
-| Tool-call records (`tool_invocations`, `tool_call_events`) | About 4,000 characters of each request and result | Yes. Size and fingerprint kept. | Yes, cleared like "Delete data" | Yes, rows deleted |
+| Tool-call records (`tool_invocations`, `tool_call_events`, `tool_invocation_result_artifacts`) | About 4,000 characters of each request and result. An approved action's full redacted result, when longer, until the agent's repeated call reads it | Yes. Size and fingerprint kept; the full result is deleted. | Yes, cleared like "Delete data" | Yes, rows deleted |
 | Connection audit history (`tool_access_audit_events`) | Argument preview | Yes. Decision, IDs, size and fingerprint kept. | Yes, for the task's runs | Yes, rows deleted |
 | Approval requests and their approval cards in the task | Preview, arguments and the executed result | Yes, for settled requests. | Yes. Cards are deleted with the task; requests are cleared. | Yes, rows deleted |
 | Results passed to a later run (run context and wake payload) | Approved action results | Yes, for settled runs and wakes. | Yes | Yes, rows deleted |
