@@ -39,7 +39,6 @@ describe("deployment-independent active follow-up", () => {
     const story = activeFollowupStory("campaign-123");
     expect(story.first).toContain("sleep 90"); expect(story.first).toContain(story.reference);
     expect(story.first).not.toContain(story.marker); expect(story.first).not.toContain("Friday");
-    // A queued update cannot reach a non-steerable provider until this turn ends.
     expect(story.first).toContain("Do not poll for updates");
     expect(story.first).toContain("Launch Monday. Reference " + story.reference + ".");
     expect(story.first).toContain("Use any update you receive instead");
