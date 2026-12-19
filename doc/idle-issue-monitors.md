@@ -39,6 +39,19 @@ not a live cross-process delivery guarantee. Such integrations need an explicit
 ingress or durable notification contract before they can rely on monitor wakes.
 There is no unconditional recovery poll for unsupported writers.
 
+## Explicit clear
+
+`PATCH /api/issues/:id` with `executionPolicy.monitor: null` clears a saved
+monitor even after its one-shot trigger removed the monitor policy. The monitor
+transition in `issue-execution-policy.ts` retains attempt history and marks the
+state `cleared`. Repeating the clear retains its original timestamp. Other
+execution state and pending human interactions stay intact.
+
+The scheduler's `tickDueIssueMonitors` only admits rows with a due
+`monitorNextCheckAt`. Clearing removes that deadline and its claim. The recovery
+liveness check `hasUnconsumedIssueMonitorPath` also rejects a cleared deadline;
+a pending human interaction continues to own its separate waiting path.
+
 ## Scope of the sleep claim
 
 An idle monitor worker can stop its SQL activity. This alone does not prove that
