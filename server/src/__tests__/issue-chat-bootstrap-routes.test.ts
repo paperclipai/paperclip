@@ -1250,6 +1250,16 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     await request(anonServer)
       .get(`/api/companies/by-prefix/${companyRow!.issue_prefix}/chats/codie/bootstrap`)
       .expect(401);
+
+    // Channel/action-scoped board API keys are rejected with 403 via assertCompanyAccess.
+    const scopedKeyServer = app({
+      ...f.actor,
+      source: "board_key",
+      keyScopes: { channels: ["channel-1"], actions: ["read"] },
+    });
+    await request(scopedKeyServer)
+      .get(`/api/companies/by-prefix/${companyRow!.issue_prefix}/chats/codie/bootstrap`)
+      .expect(403);
   });
 });
 

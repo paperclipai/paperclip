@@ -21354,6 +21354,7 @@ export function issueRoutes(
       res.status(404).json({ error: "Company not found" });
       return;
     }
+    assertCompanyAccess(req, company.id);
     const [canReadCompany, readCondition, agentReadDecision] = await Promise.all([
       actorCanReadCompanyScope(req, company.id),
       issueReadSqlCondition(db, effectiveChatActor(req)),
