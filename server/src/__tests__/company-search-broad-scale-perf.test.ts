@@ -154,9 +154,6 @@ describeEmbeddedPostgres("companySearchService broad-term scale performance and 
       await db.insert(issueDocuments).values(issueDocBatch.slice(i, i + 200));
     }
 
-    // Flush GIN fastupdate pending lists and refresh visibility/stats after bulk
-    // fixture inserts so gincostestimate() reflects steady-state index cost
-    // rather than unmerged pending-list pages.
     await db.execute(
       sql.raw("VACUUM ANALYZE issues, issue_comments, documents, issue_documents, agents, projects"),
     );
