@@ -44,7 +44,7 @@ import { SecretProviderClientError } from "../../secrets/types.js";
 import { agentRunFailureCause } from "../agent-task-run-telemetry.js";
 import { logger } from "../../middleware/logger.js";
 import { conflict, forbidden, unprocessable } from "../../errors.js";
-import { continuesAutomatically } from "../continuation-cause.js";
+import { continuesAutomatically, continuesAutomaticallySql, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "../trust-preset-resolver.js";
 import { ACCOUNTING_CONTENTION_MESSAGE, AccountingContentionError } from "../accounting-transaction.js";
 import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "./run-lifecycle.js";
@@ -2389,12 +2389,18 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
   });
 
-  it.each(["context_changed", "deadline_exceeded"] as const)("keeps a retryable %s provider answer a generic setup failure", async reason => {
+  it.each(["context_changed", "deadline_exceeded"] as const)("classifies a retryable %s provider answer as workspace_storage_incomplete and schedules bounded retry", async reason => {
     const f = await fixture();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null });
     await f.completion.failRunSetup(f.setup(workspaceProviderCallFailure(new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
       message: "private provider text", data: workspaceOperationErrorData(new PluginWorkspaceOperationError(reason)) }))));
-    expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "setup_failed" });
-    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "workspace_storage_incomplete",
+      resultJson: { workspaceProviderFailure: { kind: "provider", reason, retryable: true } },
+    });
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
   });
 
   it("keeps a found project authentication conflict a configuration gap that blocks for the board", async () => {
@@ -3444,4 +3450,136 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       expect(failed?.error).toContain(`native_remote_recovery_lease_mismatch: stage=environment_acquire field=${field}`);
     },
   );
+
+  it.each([
+    {
+      label: "wrapped private project access denial",
+      buildError: (projectId: string) =>
+        new Error("Inherited workspace could not be restored", {
+          cause: new ProjectAccessDeniedError(projectId, "Project is private and the actor is not an access member.", "private_project"),
+        }),
+      expectedCode: "project_access_denied",
+      expectedResult: (projectId: string) => ({ projectAccessDenied: { projectId, reason: "private_project" } }),
+    },
+    {
+      label: "wrapped 422 github_auth_required",
+      buildError: () =>
+        new Error("Inherited workspace could not be restored", {
+          cause: unprocessable("Repository visibility is unavailable; retry discovery or refresh the GitHub repository selection before provisioning.", { code: "github_auth_required" }),
+        }),
+      expectedCode: "github_auth_required",
+      expectedResult: () => ({}),
+    },
+    {
+      label: "wrapped 422 github_repo_not_accessible",
+      buildError: () =>
+        new Error("Inherited workspace could not be restored", {
+          cause: unprocessable("Repository visibility is unavailable; retry discovery or refresh the GitHub repository selection before provisioning.", { code: "github_repo_not_accessible" }),
+        }),
+      expectedCode: "github_repo_not_accessible",
+      expectedResult: () => ({}),
+    },
+    {
+      label: "409 coded task_workspace_binding_unavailable",
+      buildError: () => conflict("Workspace storage is retired or awaiting cleanup", { code: "task_workspace_binding_unavailable" }),
+      expectedCode: "task_workspace_binding_unavailable",
+      expectedResult: () => ({}),
+    },
+    {
+      label: "wrapped ConfigurationIncompleteFailure",
+      buildError: (projectId: string) =>
+        new Error("Inherited workspace could not be restored", {
+          cause: new ConfigurationIncompleteFailure("Configure workspace storage", {
+            configurationIncomplete: { reason: "project_storage_environment_incompatible", projectId },
+          }),
+        }),
+      expectedCode: "configuration_incomplete",
+      expectedResult: (projectId: string) => ({ configurationIncomplete: { reason: "project_storage_environment_incompatible", projectId } }),
+    },
+    {
+      label: "wrapped GitConnectionFailureError",
+      buildError: () =>
+        new Error("Inherited workspace could not be restored", {
+          cause: new GitConnectionFailureError(
+            "Failed to prepare managed checkout: Authentication failed. No GitHub credential is configured.",
+            { schemaVersion: 1, provider: "git", operation: "clone", reason: "authentication_failed" },
+          ),
+        }),
+      expectedCode: "github_auth_required",
+      expectedResult: () => ({ connectionFailure: { schemaVersion: 1, provider: "git", operation: "clone", reason: "authentication_failed" } }),
+    },
+  ])("classifies $label without setup_failed loops", async ({ label, buildError, expectedCode, expectedResult }) => {
+    const projectId = randomUUID();
+    const f = await fixture();
+    await f.completion.failRunSetup(f.setup(buildError(projectId)));
+    const failed = await read(f.run.id);
+    expect(failed, label).toMatchObject({
+      status: "failed",
+      errorCode: expectedCode,
+      resultJson: expectedResult(projectId),
+    });
+    expect(continuesAutomatically(failed!), `${label}: continuesAutomatically`).toBe(false);
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+
+    const [sqlRow] = await db
+      .select({
+        continues: sql<boolean>`coalesce(${continuesAutomaticallySql("heartbeat_runs")}, false)`,
+        setupBeforeWork: sql<boolean>`coalesce(${setupFailureBeforeProviderWorkSql("heartbeat_runs")}, false)`,
+      })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, f.run.id));
+    expect(sqlRow, `${label}: sql`).toEqual({ continues: false, setupBeforeWork: false });
+  });
+
+  it("excludes persisted setup_failed rows with non-retryable workspaceProviderFailure or git auth failure in SQL and TS continuation checks", async () => {
+    const f1 = await fixture({}, "CMP1");
+    const err1 = new WorkspaceProviderFailureError({
+      kind: "provider",
+      reason: "binding_mismatch",
+      retryable: false,
+      message: "Saved workspace storage no longer matches this workspace; retrying the same workspace will not help",
+    });
+    await f1.completion.failRunSetup(f1.setup(err1));
+    const failed1 = await read(f1.run.id);
+    expect(failed1?.resultJson).toMatchObject({
+      workspaceProviderFailure: { kind: "provider", reason: "binding_mismatch", retryable: false },
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    });
+    expect(continuesAutomatically(failed1!)).toBe(false);
+
+    const f2 = await fixture({}, "CMP2");
+    await db.update(heartbeatRuns).set({
+      status: "failed",
+      errorCode: "setup_failed",
+      error: "Project storage access is unavailable or out of date; reconcile the project's storage before retrying",
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        workspaceProviderFailure: { kind: "provider", reason: "storage_grant_unavailable", retryable: false },
+      },
+    }).where(eq(heartbeatRuns.id, f2.run.id));
+    const failed2 = await read(f2.run.id);
+    expect(continuesAutomatically(failed2!)).toBe(false);
+
+    const f3 = await fixture({}, "CMP3");
+    await db.update(heartbeatRuns).set({
+      status: "failed",
+      errorCode: "setup_failed",
+      error: "No GitHub credential is configured",
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        connectionFailure: { schemaVersion: 1, provider: "git", operation: "clone", reason: "authentication_failed" },
+      },
+    }).where(eq(heartbeatRuns.id, f3.run.id));
+
+    for (const runId of [f1.run.id, f2.run.id, f3.run.id]) {
+      const [sqlRow] = await db
+        .select({
+          continues: sql<boolean>`coalesce(${continuesAutomaticallySql("heartbeat_runs")}, false)`,
+          setupBeforeWork: sql<boolean>`coalesce(${setupFailureBeforeProviderWorkSql("heartbeat_runs")}, false)`,
+        })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, runId));
+      expect(sqlRow, `run ${runId}`).toEqual({ continues: false, setupBeforeWork: false });
+    }
+  });
 });

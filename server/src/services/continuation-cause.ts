@@ -132,13 +132,28 @@ export function isSystemOwnedFailureCode(code: string | null | undefined): boole
     && !(DEDICATED_WAIT_RETRY_FAILURE_CODES as readonly string[]).includes(code);
 }
 
+function isGitAuthenticationFailure(resultJson: unknown): boolean {
+  const connectionFailure = object(object(resultJson).connectionFailure);
+  return connectionFailure.provider === "git" && connectionFailure.reason === "authentication_failed";
+}
+
+function isNonRetryableWorkspaceProviderFailure(
+  resultJson: unknown,
+  options?: { allowBindingMismatch?: boolean },
+): boolean {
+  const failure = object(object(resultJson).workspaceProviderFailure);
+  if (failure.retryable !== false) return false;
+  if (options?.allowBindingMismatch && failure.reason === "binding_mismatch") return false;
+  return true;
+}
+
 export function continuationCauseIsSystemOwned(
   run: Pick<ClassifiedRun, "status" | "errorCode" | "error" | "runnerProfileJson" | "resultJson">,
 ): boolean {
   if (!UNFINISHED_RUN_STATUSES.includes(run.status) || !isSystemOwnedFailureCode(run.errorCode)) return false;
   if (isProviderAccessActionRequired(run)) return false;
-  const connectionFailure = object(object(run.resultJson).connectionFailure);
-  if (connectionFailure.provider === "git" && connectionFailure.reason === "authentication_failed") return false;
+  if (isGitAuthenticationFailure(run.resultJson)) return false;
+  if (isNonRetryableWorkspaceProviderFailure(run.resultJson, { allowBindingMismatch: true })) return false;
   const provider = object(object(object(run.runnerProfileJson).nativeExecutionInput).provider).kind;
   if ((EXTERNAL_STOP_UNCONFIRMED_PROVIDERS as readonly unknown[]).includes(provider)) return false;
   if (run.errorCode !== REUSABLE_SANDBOX_RESUME_FAILED) return true;
@@ -168,6 +183,9 @@ export function canContinueRecoveryRunAutomatically(run: ClassifiedRun): boolean
  * allowance and the company-wide automatic run brake, not by this test.
  */
 export function isSetupFailureBeforeProviderWork(run: Pick<ClassifiedRun, "errorCode" | "resultJson">): boolean {
+  if (isProviderAccessActionRequired(run)) return false;
+  if (isGitAuthenticationFailure(run.resultJson)) return false;
+  if (isNonRetryableWorkspaceProviderFailure(run.resultJson)) return false;
   const recovery = object(object(run.resultJson).executionRecovery);
   return (SETUP_FAILURE_CODES as readonly unknown[]).includes(run.errorCode)
     && recovery.kind === "bootstrap" && recovery.providerWorkStarted === false;
@@ -187,14 +205,31 @@ export function isRestartClassFailureCode(code: string | null | undefined): bool
 
 const list = (values: readonly string[]) => sql.join(values.map(value => sql`${value}`), sql`, `);
 
+function gitAuthenticationFailureSql(alias: string): SQL {
+  const resultJson = sql.raw(`${alias}.result_json`);
+  return sql`(coalesce(${resultJson}#>>'{connectionFailure,provider}', '') = 'git'
+    and coalesce(${resultJson}#>>'{connectionFailure,reason}', '') = 'authentication_failed')`;
+}
+
+function nonRetryableWorkspaceProviderFailureSql(
+  alias: string,
+  options?: { allowBindingMismatch?: boolean },
+): SQL {
+  const resultJson = sql.raw(`${alias}.result_json`);
+  return options?.allowBindingMismatch
+    ? sql`(coalesce(${resultJson}#>>'{workspaceProviderFailure,retryable}', '') = 'false'
+      and coalesce(${resultJson}#>>'{workspaceProviderFailure,reason}', '') <> 'binding_mismatch')`
+    : sql`coalesce(${resultJson}#>>'{workspaceProviderFailure,retryable}', '') = 'false'`;
+}
+
 export function continuationCauseIsSystemOwnedSql(alias: string): SQL {
   const column = (name: string) => sql.raw(`${alias}.${name}`);
   const code = column("error_code");
   return sql`(${column("status")} in (${list(UNFINISHED_RUN_STATUSES)}) and ${code} is not null and ${code} <> ''
     and ${code} not in (${list([...PERSON_OWNED_FAILURE_CODES, ...PERMANENT_FAILURE_CODES, ...DEDICATED_WAIT_RETRY_FAILURE_CODES])})
     and not (${providerAccessFailureSql(alias)})
-    and not (coalesce(${column("result_json")}#>>'{connectionFailure,provider}', '') = 'git'
-      and coalesce(${column("result_json")}#>>'{connectionFailure,reason}', '') = 'authentication_failed')
+    and not (${gitAuthenticationFailureSql(alias)})
+    and not (${nonRetryableWorkspaceProviderFailureSql(alias, { allowBindingMismatch: true })})
     and coalesce(${column("runner_profile_json")}#>>'{nativeExecutionInput,provider,kind}', '') not in (${list(EXTERNAL_STOP_UNCONFIRMED_PROVIDERS)})
     and (${code} <> ${REUSABLE_SANDBOX_RESUME_FAILED}
       or substring(coalesce(${column("error")}, '') from '\\(cause=([a-z_]+)') in (${list(TRANSIENT_SANDBOX_CAUSES)})))`;
@@ -214,6 +249,9 @@ export function recoveryRunSql(alias: string): SQL {
 export function setupFailureBeforeProviderWorkSql(alias: string): SQL {
   const column = (name: string) => sql.raw(`${alias}.${name}`);
   return sql`(${column("error_code")} in (${list(SETUP_FAILURE_CODES)})
+    and not (${providerAccessFailureSql(alias)})
+    and not (${gitAuthenticationFailureSql(alias)})
+    and not (${nonRetryableWorkspaceProviderFailureSql(alias)})
     and ${column("result_json")}#>>'{executionRecovery,kind}' = 'bootstrap'
     and ${column("result_json")}#>>'{executionRecovery,providerWorkStarted}' = 'false')`;
 }
