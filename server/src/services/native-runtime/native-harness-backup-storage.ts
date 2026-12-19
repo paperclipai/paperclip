@@ -420,11 +420,17 @@ export async function restoreDurableNativeHarnessBackup(input: {
   onRestored?: (timings: NativeHarnessRestoreTimings) => void;
 }): Promise<boolean> {
   const progress: NativeHarnessRestoreProgress = { phase: "lookup", receivedBytes: 0, byteSize: null };
+  // A step that ignores the abort can finish and let the restore move on before
+  // it next checks the signal, so keep the step that was running when it fired.
+  let atAbort: NativeHarnessRestoreProgress | undefined;
   try {
-    return await withDownloadProgressDeadline(input,
-      (storage, signal) => restoreCurrentNativeHarnessBackup({ ...input, storage, signal, progress }));
+    return await withDownloadProgressDeadline(input, (storage, signal) => {
+      if (signal?.aborted) atAbort = { ...progress };
+      else signal?.addEventListener("abort", () => { atAbort = { ...progress }; }, { once: true });
+      return restoreCurrentNativeHarnessBackup({ ...input, storage, signal, progress });
+    });
   } catch (error) {
-    attachNativeHarnessRestoreProgress(error, progress);
+    attachNativeHarnessRestoreProgress(error, atAbort ?? progress);
     throw error;
   }
 }
