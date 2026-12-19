@@ -7156,6 +7156,7 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
     const expectOneReply = () => {
       expect(container.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
       expect(container.querySelectorAll('[data-testid="task-chat-bubble-actions"]')).toHaveLength(1);
+      expect(container.querySelectorAll('[aria-label="Message details"]')).toHaveLength(1);
       expect(container.querySelector("#comment-receipt")?.textContent).toContain(receipt.body);
       const text = container.textContent!;
       expect(text.split(receipt.body)).toHaveLength(2);
@@ -7194,6 +7195,7 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
     expect(container.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
     expect(container.querySelectorAll('[data-testid="task-chat-bubble-actions"]')).toHaveLength(1);
     expect(container.querySelector('#comment-answer [aria-label="Helpful"]')).not.toBeNull();
+    expect(container.querySelector('#comment-answer [aria-label="Message details"]')).not.toBeNull();
     expect(container.textContent).toContain(draft.body);
     expect(container.textContent!.indexOf("Activity")).toBeGreaterThan(container.textContent!.indexOf(answer.body));
   });
@@ -7238,6 +7240,7 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
     const clipboard = await import("@/lib/clipboard");
     const write = vi.spyOn(clipboard, "copyTextToClipboard").mockResolvedValue(undefined);
     renderThread({ ...props, comments: [prompt, receipt, answer], feedbackDataSharingPreference: "not_allowed" });
+    expect(container.querySelector('#comment-answer [aria-label="Message details"]')).not.toBeNull();
     await act(async () => {
       container.querySelector<HTMLButtonElement>('#comment-answer [aria-label="Copy message"]')!.click();
       container.querySelector<HTMLButtonElement>('#comment-answer [aria-label="Helpful"]')!.click();
