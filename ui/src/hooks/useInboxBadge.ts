@@ -8,6 +8,7 @@ import { queryKeys } from "../lib/queryKeys";
 import {
   useLocalInboxArchiveIssueIds,
 } from "../lib/inboxArchiveCache";
+import { useChatInitialLoadSettled } from "./useChatInitialLoadSettled";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "./useSharedPolling";
 import {
   buildInboxDismissedAtByKey,
@@ -193,17 +194,18 @@ export function useReadInboxItems() {
 
 export function useInboxBadge(companyId: string | null | undefined) {
   const locallyArchivedIssueIds = useLocalInboxArchiveIssueIds(companyId);
+  const chatChromeReady = useChatInitialLoadSettled();
   const badgeQueryKey = queryKeys.sidebarBadges(companyId ?? "__disabled__");
   const sharedBadges = useSharedPollingQuery({
     companyId,
     resourceKey: "inbox-badge",
     queryKey: badgeQueryKey,
-    enabled: !!companyId,
+    enabled: !!companyId && chatChromeReady,
   });
   const { data: badges, dataUpdatedAt } = useQuery({
     queryKey: badgeQueryKey,
     queryFn: () => sidebarBadgesApi.get(companyId!),
-    enabled: !!companyId,
+    enabled: !!companyId && chatChromeReady,
     refetchOnWindowFocus: false,
     staleTime: 30_000,
   });
