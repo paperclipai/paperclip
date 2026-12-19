@@ -13,6 +13,7 @@ import { AgentTasksPanel, filterCompactAgentTasks } from "@/components/chat/Agen
 import {
   adoptHardLoadChatBootstrap,
   CHAT_BOOTSTRAP_PRELOAD_LIMIT,
+  CHAT_BOOTSTRAP_SHARE_DEADLINE_MS,
   resetIssueChatBootstrapsForTest,
   type EarlyAgentChatBootstrapPayload,
 } from "@/lib/issue-chat-bootstrap";
@@ -80,8 +81,19 @@ vi.mock("@/hooks/useAgentChatEnabled", () => ({
 }));
 
 vi.mock("./IssueDetail", () => ({
-  TaskDetailSurface: ({ conversation }: { conversation?: { issue: Issue | null } }) => (
-    <div data-testid="chat-surface">{conversation?.issue?.id ?? "draft"}</div>
+  TaskDetailSurface: ({
+    conversation,
+  }: {
+    conversation?: { issue: Issue | null; userId?: string | null; ensureIssue?: () => Promise<Issue> };
+  }) => (
+    <>
+      <div data-testid="chat-surface" data-user-id={conversation?.userId ?? ""}>
+        {conversation?.issue?.id ?? "draft"}
+      </div>
+      <button type="button" data-testid="ensure-chat" onClick={() => void conversation?.ensureIssue?.()}>
+        Ensure
+      </button>
+    </>
   ),
 }));
 
@@ -1509,7 +1521,111 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
       await new Promise((r) => setTimeout(r, 10));
     });
 
-    expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toBe(CHAT_ID);
+    expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toContain(CHAT_ID);
     expect(mocks.getChat).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes verified early userId and exits draft mode immediately when ensureIssue creates a chat while agents/session are pending", async () => {
+    const createdIssue = {
+      id: CHAT_ID,
+      identifier: "ACME-101",
+      companyId: COMPANY_ID,
+      conversationAgentId: AGENT.id,
+      conversationUserId: USER_ID,
+    } as Issue;
+    const earlyDraftPayload: EarlyAgentChatBootstrapPayload = {
+      companyId: COMPANY_ID,
+      userId: USER_ID,
+      agentRef: "mayer",
+      agent: AGENT,
+      chat: null,
+      bootstrap: null,
+    };
+
+    mocks.listAgents.mockImplementation(() => new Promise<Agent[]>(() => {}));
+    mocks.getSession.mockImplementation(() => new Promise(() => {}));
+    mocks.ensureChat.mockResolvedValue(createdIssue);
+
+    (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] = {
+      prefix: "ACME",
+      agentRef: "mayer",
+      startedAt: Date.now(),
+      promise: Promise.resolve(earlyDraftPayload),
+    };
+    adoptHardLoadChatBootstrap(client);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/chats/mayer"]}>
+            <Routes>
+              <Route path="/:companyPrefix/chats/:agentRef" element={<AgentChat />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const surface = container.querySelector('[data-testid="chat-surface"]');
+    expect(surface?.getAttribute("data-user-id")).toBe(USER_ID);
+    expect(surface?.textContent).toContain("draft");
+
+    // Creating a conversation while agents & session are still pending immediately exits draft mode.
+    const ensureBtn = container.querySelector<HTMLButtonElement>('[data-testid="ensure-chat"]');
+    await act(async () => {
+      ensureBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toContain(CHAT_ID);
+  });
+
+  it("falls back to canonical GET /chats/:agentId when the early bootstrap request stalls past deadline", async () => {
+    vi.useFakeTimers();
+    const chatIssue = {
+      id: CHAT_ID,
+      identifier: "ACME-102",
+      companyId: COMPANY_ID,
+      conversationAgentId: AGENT.id,
+      conversationUserId: USER_ID,
+    } as Issue;
+    mocks.getChat.mockResolvedValue(chatIssue);
+
+    // Never-settling early bootstrap promise.
+    (window as unknown as Record<string, unknown>)[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] = {
+      prefix: "ACME",
+      agentRef: "mayer",
+      startedAt: Date.now(),
+      promise: new Promise<EarlyAgentChatBootstrapPayload | null>(() => {}),
+    };
+    adoptHardLoadChatBootstrap(client);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/chats/mayer"]}>
+            <Routes>
+              <Route path="/:companyPrefix/chats/:agentRef" element={<AgentChat />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Advance past the share deadline; AgentChat must fall back instead of hanging forever.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CHAT_BOOTSTRAP_SHARE_DEADLINE_MS + 50);
+    });
+
+    expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toContain(CHAT_ID);
+    expect(mocks.getChat).toHaveBeenCalled();
   });
 });

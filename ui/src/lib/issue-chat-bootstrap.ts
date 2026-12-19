@@ -1,16 +1,21 @@
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
-import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, type Agent, type Issue } from "@paperclipai/shared";
+import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS } from "@paperclipai/shared";
 import { api } from "@/api/client";
 import { issuesApi } from "@/api/issues";
+import {
+  awaitEarlyAgentChatBootstrap,
+  consumeGlobalEarlyAgentChatBootstrap,
+  readAdoptedEarlyAgentChatBootstrap,
+  resetEarlyAgentChatBootstrapForTest,
+  type AdoptedAgentChatBootstrapHandle,
+  type EarlyAgentChatBootstrapPayload,
+} from "@/lib/early-agent-chat-bootstrap";
 import {
   collectKnownBootstrapAliases,
   refKey,
   resolveCanonicalIssueId,
 } from "@/lib/issue-alias-cache";
-import {
-  EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL,
-  EARLY_CHAT_BOOTSTRAP_GLOBAL,
-} from "@/lib/issue-detail-preload-events";
+import { EARLY_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 import { whenPageSettles } from "@/lib/when-page-settles";
@@ -503,161 +508,38 @@ export async function loadIssueChatBootstraps(
 /** Set by the inline script; `startedAt` is the request's `Date.now()`. */
 type EarlyChatBootstrap = { ref: string; startedAt?: number; promise: Promise<ChatBootstrapItem | null> };
 
-/** Payload returned by `GET /api/companies/by-prefix/:prefix/chats/:agentRef/bootstrap`. */
-export type EarlyAgentChatBootstrapPayload = {
-  companyId: string;
-  userId: string;
-  agentRef: string;
-  agent: Agent;
-  chat: Issue | null;
-  bootstrap: ChatBootstrapItem | null;
+export {
+  awaitEarlyAgentChatBootstrap,
+  type AdoptedAgentChatBootstrapHandle,
+  type EarlyAgentChatBootstrapPayload,
 };
 
-/** Set by the inline script on a hard load of `/:companyPrefix/chats/:agentRef`. */
-type EarlyAgentChatBootstrap = {
-  prefix: string;
-  agentRef: string;
-  startedAt?: number;
-  promise: Promise<EarlyAgentChatBootstrapPayload | null>;
-};
-
-type AdoptedAgentChatBootstrap = {
-  prefix: string;
-  agentRef: string;
-  owner: Owner;
-  startedAt: number;
-  settledAt?: number;
-  payload: EarlyAgentChatBootstrapPayload | null;
-  promise: Promise<EarlyAgentChatBootstrapPayload | null>;
-};
-
-export type AdoptedAgentChatBootstrapHandle = {
-  payload: EarlyAgentChatBootstrapPayload | null;
-  settled: boolean;
-  promise: Promise<EarlyAgentChatBootstrapPayload | null>;
-};
-
-let adoptedAgentChatBootstrap: AdoptedAgentChatBootstrap | null = null;
-
-function agentChatBootstrapOwnerMatches(
-  adopted: AdoptedAgentChatBootstrap,
-  currentAccount: string | null | undefined,
-  payloadUserId?: string | null,
+function seedAndTrackEarlyIssueBootstrap(
+  queryClient: QueryClient,
+  companyId: string,
+  item: ChatBootstrapItem,
+  startedAt: number,
 ): boolean {
-  if (currentAccount === null) {
-    adopted.owner.revoked = true;
-    return false;
-  }
-  if (!ownerMatches(adopted.owner, currentAccount)) return false;
-  if (payloadUserId && currentAccount !== undefined && currentAccount !== payloadUserId) {
-    adopted.owner.revoked = true;
-    return false;
-  }
-  return true;
-}
-
-function isValidEarlyAgentChatPayload(value: unknown): value is EarlyAgentChatBootstrapPayload {
-  if (!value || typeof value !== "object") return false;
-  const candidate = value as Partial<EarlyAgentChatBootstrapPayload>;
-  if (
-    typeof candidate.companyId !== "string" || !candidate.companyId ||
-    typeof candidate.userId !== "string" || !candidate.userId ||
-    typeof candidate.agentRef !== "string" || !candidate.agentRef ||
-    !candidate.agent || typeof candidate.agent !== "object" ||
-    typeof candidate.agent.id !== "string" || !candidate.agent.id ||
-    candidate.agent.companyId !== candidate.companyId
-  ) {
-    return false;
-  }
-  if (candidate.chat !== null && candidate.chat !== undefined) {
-    if (
-      typeof candidate.chat !== "object" ||
-      typeof candidate.chat.id !== "string" || !candidate.chat.id ||
-      candidate.chat.companyId !== candidate.companyId ||
-      (candidate.chat.conversationUserId ?? null) !== candidate.userId
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function consumeGlobalEarlyAgentChatBootstrap(queryClient: QueryClient): AdoptedAgentChatBootstrap | null {
-  if (typeof window === "undefined") return adoptedAgentChatBootstrap;
-  const holder = window as unknown as Record<string, EarlyAgentChatBootstrap | undefined>;
-  const early = holder[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL];
-  if (!early) return adoptedAgentChatBootstrap;
-  delete holder[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL];
-  if (typeof early.prefix !== "string" || !early.prefix || typeof early.agentRef !== "string" || !early.agentRef) {
-    return adoptedAgentChatBootstrap;
-  }
-  const startedAt = typeof early.startedAt === "number" ? early.startedAt : Date.now();
-  if (Date.now() - startedAt >= ISSUE_CHAT_BOOTSTRAP_FRESH_MS) return null;
-  if (sessionAccount(queryClient) === null) return null;
   const owner = newOwner(queryClient);
-  const adopted: AdoptedAgentChatBootstrap = {
-    prefix: early.prefix.toUpperCase(),
-    agentRef: early.agentRef,
-    owner,
-    startedAt,
-    payload: null,
-    promise: Promise.resolve(null),
-  };
-  adopted.promise = Promise.resolve(early.promise).then((raw) => {
-    adopted.settledAt = Date.now();
-    if (Date.now() - startedAt >= ISSUE_CHAT_BOOTSTRAP_FRESH_MS) return null;
-    if (!isValidEarlyAgentChatPayload(raw)) return null;
-    if (!agentChatBootstrapOwnerMatches(adopted, sessionAccount(queryClient), raw.userId)) return null;
-    adopted.payload = raw;
-    const chat = raw.chat ?? null;
-    if (chat && raw.bootstrap?.issue?.id === chat.id && raw.bootstrap.issue.companyId === raw.companyId) {
-      if (seedIssueChatBootstrap(queryClient, raw.bootstrap, { companyId: raw.companyId, requestedAt: startedAt })) {
-        const aliases = [chat.id, chat.identifier].filter((r): r is string => !!r);
-        rememberBackgroundPreload(queryClient, aliases, Date.now());
-        track(queryClient, aliases, owner, startedAt, Promise.resolve(raw.bootstrap));
-      }
-    }
-    const detailKey = queryKeys.agentChats.detail(raw.companyId, raw.userId, raw.agent.id);
-    const existingDetail = queryClient.getQueryState(detailKey);
-    if (!existingDetail || (existingDetail.data === undefined && !existingDetail.isInvalidated)) {
-      queryClient.setQueryData<Issue | null>(detailKey, chat);
-    }
-    return raw;
-  }, () => {
-    adopted.settledAt = Date.now();
-    return null;
-  });
-  adoptedAgentChatBootstrap = adopted;
-  return adopted;
+  if (!ownerMatches(owner, sessionAccount(queryClient))) return false;
+  if (!seedIssueChatBootstrap(queryClient, item, { companyId, requestedAt: startedAt })) return false;
+  const aliases = [item.issue.id, item.issue.identifier].filter((r): r is string => !!r);
+  rememberBackgroundPreload(queryClient, aliases, Date.now());
+  track(queryClient, aliases, owner, startedAt, Promise.resolve(item));
+  return true;
 }
 
-/**
- * Return the in-flight or settled early agent-chat bootstrap started by the
- * inline `<head>` script for `/:companyPrefix/chats/:agentRef`, when it still
- * matches the active route and signed-in account.
- */
 export function getAdoptedEarlyAgentChatBootstrap(
   queryClient: QueryClient,
   companyPrefix: string | null | undefined,
   agentRef: string | null | undefined,
 ): AdoptedAgentChatBootstrapHandle | null {
-  const adopted = consumeGlobalEarlyAgentChatBootstrap(queryClient);
-  if (!adopted || !agentRef) return null;
-  const now = Date.now();
-  if (now - adopted.startedAt >= ISSUE_CHAT_BOOTSTRAP_FRESH_MS) {
-    if (adoptedAgentChatBootstrap === adopted) adoptedAgentChatBootstrap = null;
-    return null;
-  }
-  if (companyPrefix && adopted.prefix !== companyPrefix.toUpperCase()) return null;
-  if (refKey(adopted.agentRef) !== refKey(agentRef)) return null;
-  if (!agentChatBootstrapOwnerMatches(adopted, sessionAccount(queryClient), adopted.payload?.userId)) {
-    return null;
-  }
-  return {
-    payload: adopted.payload,
-    settled: adopted.settledAt !== undefined,
-    promise: adopted.promise,
-  };
+  return readAdoptedEarlyAgentChatBootstrap(
+    queryClient,
+    companyPrefix,
+    agentRef,
+    seedAndTrackEarlyIssueBootstrap,
+  );
 }
 
 /**
@@ -695,7 +577,7 @@ function adoptEarlyChatBootstrap(queryClient: QueryClient, companyId: string | n
  */
 export function adoptHardLoadChatBootstrap(queryClient: QueryClient) {
   if (typeof window === "undefined") return;
-  consumeGlobalEarlyAgentChatBootstrap(queryClient);
+  consumeGlobalEarlyAgentChatBootstrap(queryClient, seedAndTrackEarlyIssueBootstrap);
   const early = (window as unknown as Record<string, EarlyChatBootstrap | undefined>)[EARLY_CHAT_BOOTSTRAP_GLOBAL];
   if (!early?.ref || currentEntry(queryClient, early.ref)) return;
   const restored = queryClient.getQueryData<{ id?: unknown; identifier?: unknown; companyId?: unknown }>([...queryKeys.issues.detail(early.ref), "core"]);
@@ -1048,7 +930,7 @@ export function sameIds(a: readonly string[], b: readonly string[]) {
 /** Test seam. */
 export function resetIssueChatBootstrapsForTest() {
   entries.clear();
-  adoptedAgentChatBootstrap = null;
+  resetEarlyAgentChatBootstrapForTest();
   inFlightFallbacks = new WeakMap();
   backgroundPreloadedAt = new WeakMap();
   backgroundChains = new WeakMap();

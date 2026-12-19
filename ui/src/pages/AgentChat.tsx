@@ -8,6 +8,8 @@ import { useCompany } from "@/context/CompanyContext";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
 import { recordAgentChatVisit } from "@/lib/recent-agent-chats";
 import {
+  awaitEarlyAgentChatBootstrap,
+  CHAT_BOOTSTRAP_SHARE_DEADLINE_MS,
   getAdoptedEarlyAgentChatBootstrap,
   startIssueChatBootstrap,
   type EarlyAgentChatBootstrapPayload,
@@ -53,13 +55,20 @@ export function AgentChat() {
     }
     let cancelled = false;
     setEarlyState({ routeKey: earlyRouteKey, payload: earlyHandle.payload, settled: false });
+    const deadline = window.setTimeout(() => {
+      if (!cancelled) {
+        setEarlyState({ routeKey: earlyRouteKey, payload: null, settled: true });
+      }
+    }, CHAT_BOOTSTRAP_SHARE_DEADLINE_MS);
     void earlyHandle.promise.then((payload) => {
+      window.clearTimeout(deadline);
       if (!cancelled) {
         setEarlyState({ routeKey: earlyRouteKey, payload, settled: true });
       }
     });
     return () => {
       cancelled = true;
+      window.clearTimeout(deadline);
     };
   }, [earlyHandle?.promise, earlyHandle?.settled, earlyRouteKey]);
   const agents = useQuery({
@@ -158,28 +167,29 @@ export function AgentChat() {
       if (inFlightByRef.current?.promise === promise) inFlightByRef.current = null;
     };
   }, [enabled, selectedCompanyId, agentRef, client, earlyInFlight, Boolean(validEarlyPayload)]);
-  const chatKey = queryKeys.agentChats.detail(selectedCompanyId, userId, agent?.id);
+  const chatKey = queryKeys.agentChats.detail(effectiveCompanyId, effectiveUserId, effectiveAgent?.id);
   const chat = useQuery({
     queryKey: chatKey,
     staleTime: AGENT_CHAT_STALE_TIME_MS,
     refetchOnWindowFocus: false,
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const existingDetail = client.getQueryState(chatKey);
       const canReuseSpeculativeByRef =
         !existingDetail?.isInvalidated && existingDetail?.data === undefined;
       if (canReuseSpeculativeByRef && earlyHandle) {
-        try {
-          const resolvedEarly = await earlyHandle.promise;
-          if (
-            resolvedEarly &&
-            resolvedEarly.companyId === selectedCompanyId &&
-            resolvedEarly.agent.id === agent!.id &&
-            resolvedEarly.userId === userId
-          ) {
-            return resolvedEarly.chat;
-          }
-        } catch {
-          // Fall through to canonical detail read on error.
+        const resolvedEarly = await awaitEarlyAgentChatBootstrap(
+          earlyHandle.promise,
+          CHAT_BOOTSTRAP_SHARE_DEADLINE_MS,
+          signal,
+        );
+        if (
+          resolvedEarly &&
+          resolvedEarly !== "stalled" &&
+          resolvedEarly.companyId === selectedCompanyId &&
+          resolvedEarly.agent.id === agent!.id &&
+          resolvedEarly.userId === userId
+        ) {
+          return resolvedEarly.chat;
         }
       }
       const pending = inFlightByRef.current;
@@ -390,7 +400,13 @@ export function AgentChat() {
       } : null}>
         <TaskDetailSurface
           key={`${effectiveAgent.id}:${effectiveUserId}`}
-          conversation={{ agent: effectiveAgent, issue: effectiveChat ?? null, ensureIssue, onReady }}
+          conversation={{
+            agent: effectiveAgent,
+            issue: effectiveChat ?? null,
+            userId: effectiveUserId,
+            ensureIssue,
+            onReady,
+          }}
         />
       </OnboardingWelcomeContext.Provider>
     </>
