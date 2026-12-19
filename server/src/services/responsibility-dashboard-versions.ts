@@ -546,7 +546,9 @@ export function responsibilityDashboardVersionService(db: Db) {
       link.projectId ? `project:${link.projectId}` : link.issueId ? `issue:${link.issueId}`
         : link.routineId ? `routine:${link.routineId}` : `skill:${link.skillId}`;
     const have = new Set(current.map(keyOf));
-    const toDelete = current.filter((link) => !wanted.has(keyOf(link)));
+    const toDelete = current
+      .filter((link) => !wanted.has(keyOf(link)))
+      .sort((a, b) => keyOf(a).localeCompare(keyOf(b)));
     if (toDelete.length > 0) {
       await tx.delete(responsibilityLinks).where(inArray(responsibilityLinks.id, toDelete.map((link) => link.id)));
       for (const link of toDelete) {
