@@ -13,6 +13,7 @@ import * as nativeSshCommandRunner from "./native-ssh-command-runner.js";
 import * as adapterSsh from "@paperclipai/adapter-utils/ssh";
 import * as ownerProof from "../owner-proof.js";
 import { isSettledRemoteWarmControlState } from "./remote-warm-session-recovery.js";
+import { priceVertexGeminiReceipt } from "../vertex-gemini-pricing.js";
 import * as remoteWarmRecoveryRuntime from "./remote-warm-session-recovery.js";
 import * as pluginTaskOwnership from "../plugin-task-ownership.js";
 import { createReusableLeaseHandoff } from "../environment-lease-handoff.js";
@@ -3281,6 +3282,16 @@ describe("native provider usage normalization", () => {
       cacheWriteTokens: 0, providerCostUsd: 0.336842 } }, provider)).toBe(0.336842);
   });
 
+  it("prices OpenCode usage billed to a Vertex AI service account", () => {
+    const provider = { kind: "opencode", model: "google-vertex/gemini-4-hydrogen", permissionMode: "allow" } as NativeExecutionInput["provider"];
+    expect(resolveNativeBilling(provider)).toEqual({ provider: "google-vertex", biller: "google-vertex", billingType: "unknown" });
+    const billing = resolveNativeBilling(provider, { GOOGLE_APPLICATION_CREDENTIALS: "/fixture/service-account.json" });
+    expect(billing).toEqual({ provider: "google-vertex", biller: "google-vertex", billingType: "metered_api" });
+    const priced = priceVertexGeminiReceipt({ ...billing, complete: true, usageBasis: "per_run", model: provider.model!, costUsd: null,
+      costStatus: "unpriced", usage: { inputTokens: 11664, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 223 } },
+    new Date("2026-12-06T08:00:00Z"));
+    expect(priced).toMatchObject({ costStatus: "estimated", costUsdExact: "0.021085350" });
+  });
   it("reports the actual runtime billing identity", () => {
     expect(resolveNativeBilling({ kind: "opencode", model: "openrouter/deepseek/test", permissionMode: "allow" }))
       .toEqual({ provider: "deepseek", biller: "openrouter", billingType: "unknown" });
