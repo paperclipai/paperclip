@@ -122,6 +122,8 @@ Operators can change the policy with two variables:
   - the CLI and local assistants use a board key. Run `paperclipai auth login`, approve the request in the signed-in browser, and the CLI stores the key.
   - agent-run code running as the same OS user can still read the operator's files. Run agents with a filesystem sandbox that hides `~/.paperclip/instances/<id>/secrets`, or as a separate OS user, when you need that boundary to hold against a deliberate attempt.
 
+- On WSL 2, operators can [select one Windows client](../docs/deploy/deployment-modes.md#use-a-windows-browser-with-a-wsl-server) with `PAPERCLIP_WSL_TRUSTED_PROCESS`. Windows verification requires mirrored networking and a direct IPv4 loopback connection. Both Linux TCP tables must be readable and have no client row for this connection. The Windows socket owner must match the selected PID and creation time and belong to the same Windows user and session as the WSL interop helper. With this option set, failure to read both tables denies implicit access instead of using the unsupported-platform fallback.
+
 ## `authenticated + private`
 
 - login required
