@@ -949,6 +949,17 @@ describe("runner API request boundary", () => {
   it("preserves denials for bounded text reads", async () => {
     expect(await executeRunnerApi({ operationId: projects, responseText: {} }, context, io(async () => Response.json({ error: "denied" }, { status: 403 })))).toMatchObject({ ok: false, status: 403, data: '{"error":"denied"}' });
   });
+  it("returns parsed JSON when one responseText window holds the whole body", async () => {
+    const body = JSON.stringify({ projects: [{ id: "a" }] });
+    const whole = await executeRunnerApi({ operationId: projects, responseText: { offsetBytes: 0 } }, context,
+      io(async () => new Response(body, { headers: { "content-type": "application/json" } })));
+    expect(whole).toMatchObject({ ok: true, data: { projects: [{ id: "a" }] },
+      responseText: { offsetBytes: 0, nextOffsetBytes: null, totalBytes: Buffer.byteLength(body) } });
+    const partial = await executeRunnerApi({ operationId: projects, responseText: { offsetBytes: 0, limitBytes: 4 } }, context,
+      io(async () => new Response(body, { headers: { "content-type": "application/json" } })));
+    expect(partial).toMatchObject({ ok: true, data: body.slice(0, 4),
+      responseText: { offsetBytes: 0, nextOffsetBytes: 4, totalBytes: Buffer.byteLength(body) } });
+  });
   it("bounds streamed responses even without content-length", async () => {
     await expect(
       readBoundedResponse(new Response("too large"), 3),
