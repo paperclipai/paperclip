@@ -131,7 +131,24 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const hideArchived = view === "inbox" || view === "unread";
   const inboxArchive = userId && !needsAttention ? (archivedView ? "archived" : "include") : undefined;
   const getArchiveAction = useTaskArchiveAction(companyId, userId);
-  const query = params.get("q") ?? "";
+  const urlQuery = params.get("q") ?? "";
+  const [query, setQueryDraft] = useState(urlQuery);
+  const pendingQuerySearches = useRef(new Set<string>());
+  const latestPendingQuerySearch = useRef<string | null>(null);
+  const serializedParams = params.toString();
+  useEffect(() => {
+    const latestPending = latestPendingQuerySearch.current;
+    if (latestPending === serializedParams) {
+      pendingQuerySearches.current.clear();
+      latestPendingQuerySearch.current = null;
+      setQueryDraft(urlQuery);
+      return;
+    }
+    if (latestPending && pendingQuerySearches.current.has(serializedParams)) return;
+    pendingQuerySearches.current.clear();
+    latestPendingQuerySearch.current = null;
+    setQueryDraft(urlQuery);
+  }, [location.key, serializedParams, urlQuery]);
   const deferredQuery = useDeferredValue(query.trim());
   const useListSort = layout === "list" && !deferredQuery;
   const serverSortField = useListSort && sort?.column === "created" ? "created" : "updated";
@@ -139,11 +156,17 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const participantAgentId = params.get("participantAgentId") ?? undefined;
   const workspaces = params.getAll("workspace").filter(Boolean);
   const workspaceIds = [...new Set(workspaces.length ? workspaces : params.getAll("workspaceId").filter(Boolean))];
-  const setQuery = (value: string) => setParams(current => {
-    const next = new URLSearchParams(current);
-    if (value) next.set("q", value); else next.delete("q");
-    return next;
-  }, { replace: true });
+  const setQuery = (value: string) => {
+    setQueryDraft(value);
+    setParams(current => {
+      const next = new URLSearchParams(current);
+      if (value) next.set("q", value); else next.delete("q");
+      const pendingSearch = next.toString();
+      pendingQuerySearches.current.add(pendingSearch);
+      latestPendingQuerySearch.current = pendingSearch;
+      return next;
+    }, { replace: true });
+  };
   const setView = (nextView: TaskListView) => setParams(current => {
     const next = new URLSearchParams(current);
     next.set("view", nextView === "blocked" ? "needs_attention" : nextView);
