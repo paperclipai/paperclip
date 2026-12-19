@@ -390,6 +390,7 @@ describe.skipIf(!support.supported)("connectors.slack.resolve query budget and p
       );
       expect(revAfterOtherIssueAndProject).toBe(directRevision);
 
+      let revBeforeOwnIssueBinding = directRevision;
       if (f.issue.projectId) {
         await db.insert(toolProfileBindings).values({
           companyId: f.company.id,
@@ -407,6 +408,7 @@ describe.skipIf(!support.supported)("connectors.slack.resolve query budget and p
           issueScope,
         );
         expect(revAfterOwnProjectBinding).not.toBe(directRevision);
+        revBeforeOwnIssueBinding = revAfterOwnProjectBinding;
       }
       await db.insert(toolProfileBindings).values({
         companyId: f.company.id,
@@ -423,7 +425,7 @@ describe.skipIf(!support.supported)("connectors.slack.resolve query budget and p
         f.userId,
         issueScope,
       );
-      expect(revAfterOwnIssueBinding).not.toBe(directRevision);
+      expect(revAfterOwnIssueBinding).not.toBe(revBeforeOwnIssueBinding);
 
       const [otherAppProfile] = await db
         .insert(toolProfiles)
