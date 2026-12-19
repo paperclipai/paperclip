@@ -12,6 +12,7 @@ import {
 } from "../task-assignee-storage-compatibility.js";
 import { DOWNLOAD_ARTIFACT, DOWNLOAD_ARTIFACT_DEFINITION, downloadArtifactSchema, createArtifactInstaller, type ArtifactInstaller } from "./artifact-transfer.js";
 import { GENERATE_IMAGE, GENERATE_IMAGE_DEFINITION, GENERATE_IMAGE_MODEL, generateImageSchema, generatedImageDestination, imageChargeCostEvent, imageIdentity, ImageGenerationProviderError, priceGeneratedImage, requestOpenAiImage, uncertainImageCharge, writeGeneratedImageLocally } from "./generate-image-tool.js";
+import { PROPOSE_PULL_REQUEST, PROPOSE_PULL_REQUEST_DEFINITION, executeProposePullRequest, proposePullRequestSchema, type DraftPullRequestPublisher, type RemoteGitPatchExtractor } from "./propose-pull-request-tool.js";
 import {
   RUN_PAPERCLIP_SCRIPT,
   RUN_PAPERCLIP_SCRIPT_DEFINITION,
@@ -256,7 +257,7 @@ const TOOL_TELEMETRY_OPERATIONS: ReadonlySet<string> = new Set<string>([
   ...IMPLEMENTED_OPERATIONS, ...MUSE_NATIVE_OPERATIONS,
   ...RUNNER_BRIDGE_SCHEMAS.keys(), ...SKILL_LIBRARY_SCHEMAS.keys(), ...Object.keys(TASK_ATTACHMENT_SCHEMAS),
   ...RUNTIME_CONNECTION_TOOL_DEFINITIONS.map(tool => tool.name),
-  RUN_PAPERCLIP_SCRIPT, READ_TOOL_RESULT, DOWNLOAD_ARTIFACT, GENERATE_IMAGE,
+  RUN_PAPERCLIP_SCRIPT, READ_TOOL_RESULT, DOWNLOAD_ARTIFACT, GENERATE_IMAGE, PROPOSE_PULL_REQUEST,
   READ_CURRENT_WAKE_COMMENTS_TOOL_NAME, LIST_CHAT_ATTACHMENTS_TOOL_NAME, REUSE_CHAT_ATTACHMENT_TOOL_NAME, READ_CHAT_ATTACHMENT_TOOL_NAME,
   "resolve_review", "paperclip_finish", "paperclip_block",
   "call_assigned_tool", "search_assigned_tools", "paperclip_call_assigned_tool", "paperclip_search_assigned_tools",
@@ -355,6 +356,8 @@ type Binding = {
   readRemoteWorkspaceFile?: RemoteWorkspaceFileReader;
   readRemoteTaskFile?: RemoteWorkspaceFileReader;
   installRemoteArtifact?: ArtifactInstaller;
+  extractRemoteGitPatch?: RemoteGitPatchExtractor;
+  publishDraftPullRequest?: DraftPullRequestPublisher;
   /** Server-derived from the run's admitted OpenAI API-key connection; never tool input. */
   imageGeneration?: { connectionId: string; grantId: string };
   readRemoteApiFile?: (path: string, maxBytes: number) => Promise<Buffer>;
@@ -615,6 +618,7 @@ export class PaperclipRunnerToolAuthority {
       && this.binding.workspaceRoot && runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)
       && (this.binding.executionTargetKind === "remote" ? this.binding.installRemoteArtifact : process.platform === "linux")) definitions.push(DOWNLOAD_ARTIFACT_DEFINITION);
     if (this.#imageGenerationAdvertised(workMode)) definitions.push(GENERATE_IMAGE_DEFINITION);
+    if (this.#proposePullRequestAdvertised(workMode)) definitions.push(PROPOSE_PULL_REQUEST_DEFINITION);
     definitions.push(READ_CURRENT_WAKE_COMMENTS_TOOL_DEFINITION);
     definitions.push(LIST_CHAT_ATTACHMENTS_TOOL_DEFINITION);
     definitions.push(REUSE_CHAT_ATTACHMENT_TOOL_DEFINITION);
@@ -643,6 +647,12 @@ export class PaperclipRunnerToolAuthority {
       const receipt = record(record(run.resultJson?.imageToolReceipts)[toolCallKey(call.callId)]);
       if (!input.success || receipt.digest !== toolInputDigest(input.data)) return null;
       if (receipt.state === "charged") await this.#recordImageCharge(toolCallKey(call.callId), record(receipt.charge));
+      return receipt.state === "completed" && Object.hasOwn(receipt, "result") ? { result: receipt.result } : null;
+    }
+    if (call.tool === PROPOSE_PULL_REQUEST) {
+      const input = proposePullRequestSchema.safeParse(call.arguments);
+      const receipt = record(record(run.resultJson?.proposePullRequestReceipts)[toolCallKey(call.callId)]);
+      if (!input.success || receipt.digest !== toolInputDigest(input.data)) return null;
       return receipt.state === "completed" && Object.hasOwn(receipt, "result") ? { result: receipt.result } : null;
     }
     if (call.tool === DOWNLOAD_ARTIFACT) {
@@ -941,6 +951,7 @@ export class PaperclipRunnerToolAuthority {
       || RUNTIME_CONNECTION_TOOL_DEFINITIONS.some(tool => tool.name === call.tool))) throw forbidden("This Grok Bot connection exposes first-party Paperclip operations. Use your own provider apps under their existing permissions.");
     if (call.tool === DOWNLOAD_ARTIFACT) return this.#downloadArtifact(call.arguments);
     if (call.tool === GENERATE_IMAGE) return this.#generateImage(call.callId, call.arguments);
+    if (call.tool === PROPOSE_PULL_REQUEST) return this.#proposePullRequest(call.callId, call.arguments);
     if (call.tool === READ_TOOL_RESULT) {
       await this.#boundContext({ tool: call.tool });
       return this.#readToolResult(call.arguments);
@@ -1734,6 +1745,67 @@ export class PaperclipRunnerToolAuthority {
     return Boolean(this.binding.imageGeneration) && !this.binding.firstPartyOnly && !this.binding.museRuntime && !this.binding.dotRuntime
       && !this.binding.nativeReview && workMode === "standard" && Boolean(this.binding.workspaceRoot)
       && (this.binding.executionTargetKind !== "remote" || Boolean(this.binding.installRemoteArtifact));
+  }
+
+  #proposePullRequestAdvertised(workMode: string) {
+    return !this.binding.firstPartyOnly && !this.binding.museRuntime && !this.binding.dotRuntime
+      && !this.binding.nativeReview && workMode === "standard" && Boolean(this.binding.workspaceRoot)
+      && (this.binding.executionTargetKind !== "remote" || Boolean(this.binding.extractRemoteGitPatch));
+  }
+
+  async #proposePullRequest(callId: string, value: unknown): Promise<unknown> {
+    const input = proposePullRequestSchema.parse(value);
+    const initial = await this.#boundContext({ tool: PROPOSE_PULL_REQUEST, includeResultJson: true });
+    if (!this.#proposePullRequestAdvertised(initial.issue.workMode) || initial.issue.workMode !== "standard") {
+      throw forbidden("propose_pull_request is unavailable to this run or workspace.");
+    }
+    const key = toolCallKey(callId);
+    const digest = toolInputDigest(input);
+    const priorReceipt = (resultJson: unknown) => {
+      const receipt = record(record(record(resultJson).proposePullRequestReceipts)[key]);
+      if (!Object.keys(receipt).length) return undefined;
+      if (receipt.digest !== digest) throw badRequest("This tool call ID was already used for a different pull request proposal.");
+      if (receipt.state === "completed" && Object.hasOwn(receipt, "result")) return receipt.result;
+      if (receipt.state === "failed") throw badRequest(String(receipt.error ?? "Pull request proposal failed."));
+      throw new SemanticToolOutcomeUnknownError("An earlier attempt of this propose_pull_request call did not finish.");
+    };
+    const replay = priorReceipt(initial.run.resultJson);
+    if (replay !== undefined) return replay;
+
+    const setReceipt = (receipt: Record<string, unknown>, claim = false) => this.db.update(heartbeatRuns).set({
+      resultJson: sql`jsonb_set(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb), '{proposePullRequestReceipts}',
+        coalesce(${heartbeatRuns.resultJson} -> 'proposePullRequestReceipts', '{}'::jsonb) || ${JSON.stringify({ [key]: { digest, ...receipt } })}::jsonb)`,
+    }).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId),
+      ...(claim ? [sql`not (coalesce(${heartbeatRuns.resultJson} -> 'proposePullRequestReceipts', '{}'::jsonb) ? ${key})`] : [])))
+      .returning({ id: heartbeatRuns.id });
+
+    if (!(await setReceipt({ state: "started" }, true)).length) {
+      const [row] = await this.db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, this.binding.runId));
+      const raced = priorReceipt(row?.resultJson);
+      if (raced !== undefined) return raced;
+      throw new SemanticToolOutcomeUnknownError("This propose_pull_request call is already in progress.");
+    }
+
+    try {
+      const result = await executeProposePullRequest(this.db, {
+        companyId: this.binding.companyId,
+        issueId: this.binding.issueId,
+        runId: this.binding.runId,
+        agentId: this.binding.agentId,
+        callId,
+        args: input,
+        workspaceRoot: this.binding.workspaceRoot!,
+        executionTargetKind: this.binding.executionTargetKind ?? "local",
+        extractRemoteGitPatch: this.binding.extractRemoteGitPatch,
+        publishDraftPullRequest: this.binding.publishDraftPullRequest,
+      });
+      await setReceipt({ state: "completed", result });
+      return result;
+    } catch (error) {
+      const message = error instanceof Error ? error.message.slice(0, 500) : "Pull request proposal failed.";
+      await setReceipt({ state: "failed", error: message }).catch(() => undefined);
+      throw error;
+    }
   }
 
   /**

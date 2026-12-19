@@ -7,13 +7,29 @@ export const LOW_TRUST_REVIEW_PRESET = "low_trust_review" as const;
 export const LOW_TRUST_REVIEW_PRESET_VERSION = 1 as const;
 export const LOW_TRUST_REVIEW_RAW_OUTPUT_DISPOSITION = "quarantine" as const;
 
+export const LOW_TRUST_PR_PROPOSE_TOOL_CLASS = "git.pr.propose" as const;
+
 export const LOW_TRUST_TOOL_CLASSES = [
   "git.read",
+  LOW_TRUST_PR_PROPOSE_TOOL_CLASS,
   "github.pr.read",
   "tests.local",
 ] as const;
 
 export type LowTrustToolClass = (typeof LOW_TRUST_TOOL_CLASSES)[number] | string;
+
+/**
+ * Default `low_trust_review` preset includes `git.pr.propose` whenever a
+ * concrete project boundary is configured and `allowedToolClasses` is not
+ * explicitly narrowed to exclude it.
+ */
+export function isLowTrustPullRequestProposalToolAllowed(
+  boundary: Pick<LowTrustBoundary, "projectIds" | "allowedToolClasses">,
+): boolean {
+  if (!boundary.projectIds || boundary.projectIds.length === 0) return false;
+  if (boundary.allowedToolClasses === undefined) return true;
+  return boundary.allowedToolClasses.includes(LOW_TRUST_PR_PROPOSE_TOOL_CLASS);
+}
 
 export interface LowTrustOutputPromotionTarget {
   type: "issue";

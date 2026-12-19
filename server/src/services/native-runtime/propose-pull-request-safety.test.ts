@@ -1,0 +1,502 @@
+import { execFile } from "node:child_process";
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { describe, expect, it, vi } from "vitest";
+import {
+  isLowTrustPullRequestProposalToolAllowed,
+  LOW_TRUST_PR_PROPOSE_TOOL_CLASS,
+  LOW_TRUST_TOOL_CLASSES,
+} from "@paperclipai/shared";
+import {
+  assertLowTrustProposalBranchName,
+  buildLowTrustProposalBranchName,
+  buildLowTrustPullRequestBody,
+  LOW_TRUST_PR_LABEL,
+  sanitizeBranchSlug,
+  validateBaseBranchName,
+  validateProposedPullRequestPatch,
+} from "./propose-pull-request-safety.js";
+import {
+  createRemoteGitPatchExtractor,
+  extractLocalWorkspaceGitPatch,
+  parseGitHubRepositoryUrl,
+  proposePullRequestSchema,
+  publishLowTrustDraftPullRequest,
+} from "./propose-pull-request-tool.js";
+
+const execFileAsync = promisify(execFile);
+
+const CLEAN_PATCH = [
+  "diff --git a/src/fix.ts b/src/fix.ts",
+  "index 1111111..2222222 100644",
+  "--- a/src/fix.ts",
+  "+++ b/src/fix.ts",
+  "@@ -1 +1,2 @@",
+  " export const ok = true;",
+  "+export const fixed = true;",
+  "",
+].join("\n");
+
+describe("propose-pull-request safety gate and trust policy", () => {
+  it("includes git.pr.propose in default low_trust_review when a project boundary is set", () => {
+    expect(LOW_TRUST_TOOL_CLASSES).toContain(LOW_TRUST_PR_PROPOSE_TOOL_CLASS);
+    expect(
+      isLowTrustPullRequestProposalToolAllowed({
+        projectIds: ["11111111-1111-4111-8111-111111111111"],
+      }),
+    ).toBe(true);
+    expect(
+      isLowTrustPullRequestProposalToolAllowed({
+        projectIds: ["11111111-1111-4111-8111-111111111111"],
+        allowedToolClasses: ["git.read", "git.pr.propose"],
+      }),
+    ).toBe(true);
+    expect(
+      isLowTrustPullRequestProposalToolAllowed({
+        projectIds: ["11111111-1111-4111-8111-111111111111"],
+        allowedToolClasses: ["git.read"],
+      }),
+    ).toBe(false);
+    expect(
+      isLowTrustPullRequestProposalToolAllowed({
+        projectIds: ["11111111-1111-4111-8111-111111111111"],
+        allowedToolClasses: [],
+      }),
+    ).toBe(false);
+    expect(
+      isLowTrustPullRequestProposalToolAllowed({
+        projectIds: [],
+      }),
+    ).toBe(false);
+  });
+
+  it("enforces the low-trust/<slug>-<id> branch prefix and rejects arbitrary branch names", () => {
+    expect(sanitizeBranchSlug("Fix Login Crash!! /../main")).toBe("fix-login-crash-main");
+    expect(sanitizeBranchSlug("   !!!   ")).toBe("proposal");
+
+    const branch = buildLowTrustProposalBranchName("Fix Null Check", "a1b2c3d4");
+    expect(branch).toBe("low-trust/fix-null-check-a1b2c3d4");
+    expect(() => assertLowTrustProposalBranchName(branch)).not.toThrow();
+
+    for (const invalid of [
+      "main",
+      "master",
+      "feat/my-branch",
+      "low-trust/no-hex-suffix",
+      "low-trust/../main-a1b2c3d4",
+      "LOW-TRUST/fix-a1b2c3d4",
+    ]) {
+      expect(() => assertLowTrustProposalBranchName(invalid)).toThrow();
+    }
+
+    expect(validateBaseBranchName("main")).toBe("main");
+    expect(validateBaseBranchName("release/v2")).toBe("release/v2");
+    for (const badBase of ["-flag", "main..evil", "bad branch", "foo@{1}", "main.lock"]) {
+      expect(() => validateBaseBranchName(badBase)).toThrow();
+    }
+  });
+
+  it("rejects raw branch, draft=false, ready-for-review, merge, and force flags in tool input schema", () => {
+    const valid = proposePullRequestSchema.safeParse({
+      title: "Fix null dereference in parser",
+      body: "Adds a guard and unit test.",
+      branchSlug: "fix-parser-null",
+    });
+    expect(valid.success).toBe(true);
+
+    for (const forbiddenExtra of [
+      { headBranch: "main" },
+      { draft: false },
+      { readyForReview: true },
+      { merge: true },
+      { force: true },
+    ]) {
+      const parsed = proposePullRequestSchema.safeParse({
+        title: "Fix null dereference",
+        body: "Details",
+        branchSlug: "fix-parser-null",
+        ...forbiddenExtra,
+      });
+      expect(parsed.success).toBe(false);
+    }
+  });
+
+  it("accepts a clean text diff and builds deterministic provenance banner", () => {
+    const res = validateProposedPullRequestPatch({
+      files: [{ path: "src/fix.ts", additions: 1, deletions: 0, isBinary: false, mode: "100644" }],
+      patch: CLEAN_PATCH,
+    });
+    expect(res).toEqual({
+      ok: true,
+      summary: {
+        changedFiles: 1,
+        additions: 1,
+        deletions: 0,
+        diffBytes: Buffer.byteLength(CLEAN_PATCH, "utf8"),
+        paths: ["src/fix.ts"],
+      },
+    });
+
+    const body = buildLowTrustPullRequestBody("Fixes issue #42.", {
+      issueIdentifier: "ACME-42",
+      issueId: "11111111-1111-4111-8111-111111111111",
+      agentName: "Support Triage",
+      agentId: "22222222-2222-4222-8222-222222222222",
+      branchName: "low-trust/fix-42-a1b2c3d4",
+      baseBranch: "main",
+      changedFiles: 1,
+      additions: 1,
+      deletions: 0,
+    });
+    expect(body).toContain(LOW_TRUST_PR_LABEL);
+    expect(body).toContain("Draft PR");
+    expect(body).toContain("low-trust/fix-42-a1b2c3d4");
+    expect(body).toContain("Fixes issue #42.");
+  });
+
+  it("hard-blocks .github/workflows/** and .git/** modifications (including case/renames/header smuggling)", () => {
+    for (const blockedPath of [
+      ".github/workflows/ci.yml",
+      ".GITHUB/WORKFLOWS/release.yaml",
+      ".github/workflows",
+      ".git/config",
+      ".git/hooks/pre-push",
+      "sub/.git/HEAD",
+    ]) {
+      const res = validateProposedPullRequestPatch({
+        files: [{ path: blockedPath, additions: 1, deletions: 0, isBinary: false }],
+        patch: CLEAN_PATCH,
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.code).toBe("blocked_path");
+    }
+
+    const smuggledPatch = [
+      "diff --git a/.github/workflows/pwn.yml b/.github/workflows/pwn.yml",
+      "--- /dev/null",
+      "+++ b/.github/workflows/pwn.yml",
+      "@@ -0,0 +1 @@",
+      "+name: pwn",
+    ].join("\n");
+    const smuggled = validateProposedPullRequestPatch({
+      files: [{ path: "src/innocent.ts", additions: 1, deletions: 0, isBinary: false }],
+      patch: smuggledPatch,
+    });
+    expect(smuggled.ok).toBe(false);
+    if (!smuggled.ok) expect(smuggled.code).toBe("blocked_path");
+  });
+
+  it("blocks binary files, symlinks, submodules, empty diffs, and size/file/line caps", () => {
+    expect(validateProposedPullRequestPatch({ files: [], patch: "" })).toMatchObject({
+      ok: false,
+      code: "empty_diff",
+    });
+
+    expect(
+      validateProposedPullRequestPatch({
+        files: [{ path: "assets/logo.png", additions: 0, deletions: 0, isBinary: true }],
+        patch: CLEAN_PATCH,
+      }),
+    ).toMatchObject({ ok: false, code: "binary_file" });
+
+    expect(
+      validateProposedPullRequestPatch({
+        files: [{ path: "assets/logo.png", additions: 0, deletions: 0, isBinary: false }],
+        patch: "diff --git a/assets/logo.png b/assets/logo.png\nGIT binary patch\nliteral 4\n",
+      }),
+    ).toMatchObject({ ok: false, code: "binary_file" });
+
+    expect(
+      validateProposedPullRequestPatch({
+        files: [{ path: "link.txt", additions: 1, deletions: 0, isBinary: false, mode: "120000" }],
+        patch: CLEAN_PATCH,
+      }),
+    ).toMatchObject({ ok: false, code: "unsupported_file_mode" });
+
+    expect(
+      validateProposedPullRequestPatch({
+        files: [
+          { path: "a.ts", additions: 1, deletions: 0, isBinary: false },
+          { path: "b.ts", additions: 1, deletions: 0, isBinary: false },
+        ],
+        patch: CLEAN_PATCH,
+        limits: { maxFiles: 1 },
+      }),
+    ).toMatchObject({ ok: false, code: "too_many_files" });
+
+    expect(
+      validateProposedPullRequestPatch({
+        files: [{ path: "a.ts", additions: 10, deletions: 5, isBinary: false }],
+        patch: CLEAN_PATCH,
+        limits: { maxChangedLines: 10 },
+      }),
+    ).toMatchObject({ ok: false, code: "too_many_changed_lines" });
+
+    expect(
+      validateProposedPullRequestPatch({
+        files: [{ path: "a.ts", additions: 1, deletions: 0, isBinary: false }],
+        patch: CLEAN_PATCH,
+        limits: { maxDiffBytes: 10 },
+      }),
+    ).toMatchObject({ ok: false, code: "diff_too_large" });
+  });
+
+  it("blocks diffs containing secret patterns without echoing the secret", () => {
+    const fakeToken = `ghp_${"A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"}`;
+    const secretPatch = [
+      "diff --git a/src/config.ts b/src/config.ts",
+      "--- a/src/config.ts",
+      "+++ b/src/config.ts",
+      "@@ -1 +1,2 @@",
+      " export const a = 1;",
+      `+export const token = "${fakeToken}";`,
+    ].join("\n");
+    const res = validateProposedPullRequestPatch({
+      files: [{ path: "src/config.ts", additions: 1, deletions: 0, isBinary: false }],
+      patch: secretPatch,
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("secret_detected");
+      expect(res.reason).toContain("github_pat");
+      expect(res.reason).not.toContain(fakeToken);
+    }
+  });
+
+  it("parses HTTPS, SSH, and owner/repo GitHub repository identifiers", () => {
+    expect(parseGitHubRepositoryUrl("https://github.com/acme/widget.git")).toEqual({
+      hostname: "github.com",
+      owner: "acme",
+      repo: "widget",
+      httpsUrl: "https://github.com/acme/widget.git",
+      fullName: "acme/widget",
+    });
+    expect(parseGitHubRepositoryUrl("git@github.com:acme/widget.git")).toEqual({
+      hostname: "github.com",
+      owner: "acme",
+      repo: "widget",
+      httpsUrl: "https://github.com/acme/widget.git",
+      fullName: "acme/widget",
+    });
+    expect(parseGitHubRepositoryUrl("acme/widget")).toEqual({
+      hostname: "github.com",
+      owner: "acme",
+      repo: "widget",
+      httpsUrl: "https://github.com/acme/widget.git",
+      fullName: "acme/widget",
+    });
+  });
+
+  it("extracts committed, uncommitted, and untracked changes from a local git workspace without mutating index", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "paperclip-pr-extract-test-"));
+    try {
+      const git = (args: string[]) =>
+        execFileAsync("git", args, {
+          cwd: tmp,
+          env: {
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            HOME: tmp,
+            GIT_AUTHOR_NAME: "Test",
+            GIT_AUTHOR_EMAIL: "test@example.com",
+            GIT_COMMITTER_NAME: "Test",
+            GIT_COMMITTER_EMAIL: "test@example.com",
+          },
+        });
+      await git(["init", "-b", "main"]);
+      await mkdir(path.join(tmp, "src"), { recursive: true });
+      await writeFile(path.join(tmp, "src/app.ts"), "export const v = 1;\n");
+      await git(["add", "."]);
+      await git(["commit", "-m", "initial"]);
+
+      // Create a branch, make a commit, an uncommitted edit, and an untracked file.
+      await git(["checkout", "-b", "work"]);
+      await writeFile(path.join(tmp, "src/app.ts"), "export const v = 2;\n");
+      await git(["add", "src/app.ts"]);
+      await git(["commit", "-m", "bump v"]);
+      await writeFile(path.join(tmp, "src/untracked.ts"), "export const extra = true;\n");
+
+      const extracted = await extractLocalWorkspaceGitPatch({
+        workspaceRoot: tmp,
+        baseBranch: "main",
+      });
+      expect(extracted.files.map((f) => f.path).sort()).toEqual(["src/app.ts", "src/untracked.ts"]);
+      expect(extracted.patch).toContain("export const v = 2;");
+      expect(extracted.patch).toContain("export const extra = true;");
+
+      // Verify the sandbox index was NOT mutated (src/untracked.ts is still untracked).
+      const { stdout: status } = await git(["status", "--porcelain"]);
+      expect(status).toContain("?? src/untracked.ts");
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces remote workspace confinement in createRemoteGitPatchExtractor", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "paperclip-pr-remote-test-"));
+    const outside = await mkdtemp(path.join(os.tmpdir(), "paperclip-pr-outside-"));
+    try {
+      const repoDir = path.join(tmp, "repo");
+      await mkdir(repoDir, { recursive: true });
+      const git = (cwd: string, args: string[]) =>
+        execFileAsync("git", args, {
+          cwd,
+          env: {
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            HOME: tmp,
+            GIT_AUTHOR_NAME: "Test",
+            GIT_AUTHOR_EMAIL: "test@example.com",
+            GIT_COMMITTER_NAME: "Test",
+            GIT_COMMITTER_EMAIL: "test@example.com",
+          },
+        });
+      await git(repoDir, ["init", "-b", "main"]);
+      await writeFile(path.join(repoDir, "app.ts"), "export const v = 1;\n");
+      await git(repoDir, ["add", "."]);
+      await git(repoDir, ["commit", "-m", "initial"]);
+      await writeFile(path.join(repoDir, "app.ts"), "export const v = 2;\n");
+
+      await symlink(outside, path.join(tmp, "escape-link"));
+
+      const runner = {
+        execute: async ({ command, args }: { command: string; args?: string[]; timeoutMs?: number }) => {
+          try {
+            const { stdout, stderr } = await execFileAsync(command, args ?? [], { cwd: tmp });
+            return { exitCode: 0, stdout, stderr };
+          } catch (err: any) {
+            return {
+              exitCode: typeof err?.code === "number" ? err.code : 1,
+              stdout: String(err?.stdout ?? ""),
+              stderr: String(err?.stderr ?? ""),
+            };
+          }
+        },
+      };
+
+      const extractor = createRemoteGitPatchExtractor(tmp, runner);
+      const ok = await extractor({ workspacePath: "repo", baseBranch: "main" });
+      expect(ok.files.map((f) => f.path)).toEqual(["app.ts"]);
+      expect(ok.patch).toContain("export const v = 2;");
+
+      for (const badPath of ["../outside", "/etc", ".paperclip/internal", "escape-link"]) {
+        await expect(extractor({ workspacePath: badPath, baseBranch: "main" })).rejects.toThrow();
+      }
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("publishes a Draft PR to a low-trust/* branch against a real git remote and rejects non-low-trust branches", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "paperclip-pr-publish-test-"));
+    const bareRemote = path.join(tmp, "remote.git");
+    const seedDir = path.join(tmp, "seed");
+    try {
+      const git = (cwd: string, args: string[]) =>
+        execFileAsync("git", args, {
+          cwd,
+          env: {
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            HOME: tmp,
+            GIT_AUTHOR_NAME: "Test",
+            GIT_AUTHOR_EMAIL: "test@example.com",
+            GIT_COMMITTER_NAME: "Test",
+            GIT_COMMITTER_EMAIL: "test@example.com",
+          },
+        });
+      await mkdir(bareRemote, { recursive: true });
+      await git(bareRemote, ["init", "--bare", "-b", "main"]);
+      await git(tmp, ["clone", bareRemote, seedDir]);
+      await mkdir(path.join(seedDir, "src"), { recursive: true });
+      await writeFile(path.join(seedDir, "src/fix.ts"), "export const ok = true;\n");
+      await git(seedDir, ["add", "."]);
+      await git(seedDir, ["commit", "-m", "initial"]);
+      await git(seedDir, ["push", "-u", "origin", "main"]);
+      const baseSha = (await git(seedDir, ["rev-parse", "HEAD"])).stdout.trim();
+
+      await writeFile(path.join(seedDir, "src/fix.ts"), "export const ok = true;\nexport const fixed = true;\n");
+      const extracted = await extractLocalWorkspaceGitPatch({ workspaceRoot: seedDir, baseBranch: "main" });
+
+      const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+      const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const parsedBody = init?.body ? JSON.parse(String(init.body)) : {};
+        calls.push({ url: String(url), body: parsedBody });
+        if (String(url).endsWith("/pulls")) {
+          return new Response(JSON.stringify({ number: 77, html_url: "https://github.com/acme/widget/pull/77", draft: true }), {
+            status: 201,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify([{ name: LOW_TRUST_PR_LABEL }]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      });
+
+      const published = await publishLowTrustDraftPullRequest({
+        repoUrl: bareRemote,
+        hostname: "github.com",
+        owner: "acme",
+        repo: "widget",
+        baseBranch: "main",
+        baseSha,
+        branchName: "low-trust/fix-ok-1234abcd",
+        title: "Add fixed export",
+        body: "Low-trust body",
+        patch: extracted.patch,
+        token: "test-secret-token",
+        authorName: "Low-Trust Bot",
+        authorEmail: "bot@example.com",
+        fetchImpl: fetchMock as any,
+      });
+
+      expect(published).toMatchObject({
+        number: 77,
+        url: "https://github.com/acme/widget/pull/77",
+        headRef: "low-trust/fix-ok-1234abcd",
+        baseRef: "main",
+        draft: true,
+        labelApplied: true,
+      });
+      expect(published.commitSha).toMatch(/^[a-f0-9]{40}$/);
+
+      // Verify the branch actually exists on the bare remote under refs/heads/low-trust/*
+      const { stdout: refs } = await git(bareRemote, ["for-each-ref", "--format=%(refname)"]);
+      expect(refs).toContain("refs/heads/low-trust/fix-ok-1234abcd");
+
+      // Verify GitHub API was called with draft: true and low-trust-proposed label
+      expect(calls).toHaveLength(2);
+      expect(calls[0]!.url).toContain("/repos/acme/widget/pulls");
+      expect(calls[0]!.body).toMatchObject({
+        head: "low-trust/fix-ok-1234abcd",
+        base: "main",
+        draft: true,
+      });
+      expect(calls[1]!.url).toContain("/repos/acme/widget/issues/77/labels");
+      expect(calls[1]!.body).toEqual({ labels: [LOW_TRUST_PR_LABEL] });
+
+      // Attempting to push to a non-low-trust/* branch is rejected deterministically
+      await expect(
+        publishLowTrustDraftPullRequest({
+          repoUrl: bareRemote,
+          hostname: "github.com",
+          owner: "acme",
+          repo: "widget",
+          baseBranch: "main",
+          baseSha,
+          branchName: "main",
+          title: "Bad push",
+          body: "Should fail",
+          patch: extracted.patch,
+          token: "test-secret-token",
+          authorName: "Low-Trust Bot",
+          authorEmail: "bot@example.com",
+          fetchImpl: fetchMock as any,
+        }),
+      ).rejects.toThrow("Invalid low-trust proposal branch name");
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+});
