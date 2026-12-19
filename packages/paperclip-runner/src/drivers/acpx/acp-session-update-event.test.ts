@@ -127,6 +127,44 @@ describe("Paperclip's copy of the ACPX session update converter", () => {
     expect(acpRuntimeEventFromValidatedSessionUpdate({ method: "session/update", params: {} })).toBeNull();
     expect(acpRuntimeEventFromValidatedSessionUpdate(null)).toBeNull();
   });
+
+  it("extracts usage breakdown from _meta.antigravity.turnUsage when _meta.usage is absent", () => {
+    const event = acpRuntimeEventFromValidatedSessionUpdate({
+      method: "session/update",
+      params: {
+        sessionId: "s-agy",
+        update: {
+          sessionUpdate: "usage_update",
+          used: 4200,
+          size: 1000000,
+          _meta: {
+            antigravity: {
+              turnUsage: {
+                inputTokens: 3000,
+                outputTokens: 1200,
+                cachedReadTokens: 500,
+                thoughtTokens: 200,
+                totalTokens: 4200,
+              },
+            },
+          },
+        },
+      },
+    });
+    expect(event).toMatchObject({
+      type: "status",
+      tag: "usage_update",
+      used: 4200,
+      size: 1000000,
+      breakdown: {
+        inputTokens: 3000,
+        outputTokens: 1200,
+        cachedReadTokens: 500,
+        thoughtTokens: 200,
+        totalTokens: 4200,
+      },
+    });
+  });
 });
 
 describe("the ACP SDK the converter validates with", () => {

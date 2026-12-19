@@ -8,7 +8,20 @@ import type { Db } from "@paperclipai/db";
 import { toolCatalogEntries, toolConnections } from "@paperclipai/db";
 import type { ToolCatalogEntry } from "@paperclipai/shared";
 
+import { logger } from "../../../middleware/logger.js";
+import { isIdleTaskDrainActive, trackIdleWork } from "../../task-admission.js";
+import { isConnectionAwaitingFirstSignIn } from "../connections/first-sign-in.js";
 import type { RefreshConnectionCatalog } from "./contracts.js";
+
+export function readConnectionCatalogRows(db: Db, connectionId: string) {
+  return db
+    .select()
+    .from(toolCatalogEntries)
+    .where(eq(toolCatalogEntries.connectionId, connectionId))
+    .orderBy(desc(toolCatalogEntries.updatedAt))
+    .then((rows) => rows);
+}
+
 export function createToolCatalogReader(db: Db, options: { catalogCacheTtlMs?: number }, now: () => Date, getConnectionRow: (idOrUid: string, companyId?: string) => Promise<typeof toolConnections.$inferSelect>, refreshCatalog: RefreshConnectionCatalog, toCatalogEntryForConnection: (row: typeof toolCatalogEntries.$inferSelect, connection: typeof toolConnections.$inferSelect) => ToolCatalogEntry) {
   const catalogRefreshFlights = new Map<string, Promise<unknown>>();
   const catalogCacheTtlMs = Math.max(
@@ -20,13 +33,24 @@ export function createToolCatalogReader(db: Db, options: { catalogCacheTtlMs?: n
       connectionId: string,
       companyId?: string,
       actor?: ActorInfo,
+      existingConnection?: typeof toolConnections.$inferSelect,
+      listOptions?: {
+        staleWhileRevalidate?: boolean;
+        prefetchedRows?: Array<typeof toolCatalogEntries.$inferSelect>;
+      },
     ): Promise<ToolCatalogEntry[]> => {
-      const connection = await getConnectionRow(connectionId, companyId);
-      let rows = await db
-        .select()
-        .from(toolCatalogEntries)
-        .where(eq(toolCatalogEntries.connectionId, connection.id))
-        .orderBy(desc(toolCatalogEntries.updatedAt));
+      const connection =
+        existingConnection
+        && (existingConnection.id === connectionId || existingConnection.uid === connectionId)
+        && (companyId === undefined || existingConnection.companyId === companyId)
+          ? existingConnection
+          : await getConnectionRow(connectionId, companyId);
+      let rows =
+        listOptions?.prefetchedRows
+        && existingConnection
+        && existingConnection.id === connection.id
+          ? listOptions.prefetchedRows
+          : await readConnectionCatalogRows(db, connection.id);
       // Native provider catalogs change with the deployed code. Upgrade saved
       // connections too; an earlier catalog must not survive merely because
       // REST discovery has no remote MCP cache timer.
@@ -48,7 +72,12 @@ export function createToolCatalogReader(db: Db, options: { catalogCacheTtlMs?: n
           return !existing || !restConnector.isCurrent(existing);
         })
       );
+      const awaitingFirstSignIn =
+        connection.transport === "mcp_remote" &&
+        rows.length === 0 &&
+        (await isConnectionAwaitingFirstSignIn(db, connection));
       const cacheExpired = nativeCatalogChanged || restCatalogChanged || (
+        !awaitingFirstSignIn &&
         connection.transport === "mcp_remote" &&
         connection.status !== "archived" &&
         (rows.length === 0 ||
@@ -56,23 +85,39 @@ export function createToolCatalogReader(db: Db, options: { catalogCacheTtlMs?: n
           connection.lastCatalogRefreshAt.getTime() <=
             now().getTime() - catalogCacheTtlMs));
       if (cacheExpired) {
-        try {
-          await singleFlight(catalogRefreshFlights, connection.id, () =>
-            refreshCatalog(connection.id, nativeRest && actor ? actor : {
-              actorType: "system",
-              actorId: "tool_catalog_cache",
-            }),
+        const triggerRefresh = () =>
+          singleFlight(catalogRefreshFlights, connection.id, () =>
+            trackIdleWork(
+              refreshCatalog(connection.id, nativeRest && actor ? actor : {
+                actorType: "system",
+                actorId: "tool_catalog_cache",
+              }),
+            ),
           );
-          rows = await db
-            .select()
-            .from(toolCatalogEntries)
-            .where(eq(toolCatalogEntries.connectionId, connection.id))
-            .orderBy(desc(toolCatalogEntries.updatedAt));
-        } catch (error) {
-          // A stale catalog remains useful when the remote server is temporarily
-          // unavailable. Empty caches still fail so callers never mistake “no
-          // actions discovered” for a successful lookup.
-          if (rows.length === 0) throw error;
+        const canServeStaleWhileRevalidate =
+          Boolean(listOptions?.staleWhileRevalidate)
+          && rows.length > 0
+          && !nativeCatalogChanged
+          && !restCatalogChanged;
+        if (canServeStaleWhileRevalidate) {
+          if (!isIdleTaskDrainActive()) {
+            void triggerRefresh().catch((error) => {
+              logger.debug(
+                { err: error, connectionId: connection.id },
+                "Background tool catalog refresh failed; served stale catalog",
+              );
+            });
+          }
+        } else {
+          try {
+            await triggerRefresh();
+            rows = await readConnectionCatalogRows(db, connection.id);
+          } catch (error) {
+            // A stale catalog remains useful when the remote server is temporarily
+            // unavailable. Empty caches still fail so callers never mistake “no
+            // actions discovered” for a successful lookup.
+            if (rows.length === 0) throw error;
+          }
         }
       }
       // Even failed discovery must not keep retired native tools visible.

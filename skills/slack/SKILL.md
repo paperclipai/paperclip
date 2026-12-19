@@ -41,6 +41,14 @@ history scan is not workspace-wide search and does not automatically inspect
 thread replies. Fetch further history/thread pages when needed. Report omitted
 history, rate limits, missing scopes and unavailable Slack features accurately.
 
+When a message forwards another Slack message, inspect its included forwarded
+text, source metadata, and attached files first. If you need surrounding context
+from the forwarded source channel or thread, try reading it with `slack_message`,
+`slack_thread`, or `slack_history` (and `slack_file` for linked files) when the
+bot and requester have access; if the source is inaccessible or crosses a
+private-channel boundary, respect the boundary and report what could not be
+accessed.
+
 For example, to search the assigned channel, call `slack_search` with
 `{"channels":["C012AB3CD"],"query":"launch decision","limit":10}`, substituting
 the supplied channel ID. `channels` is an array; `limit` is at most 20 matches,

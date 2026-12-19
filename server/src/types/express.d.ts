@@ -27,6 +27,12 @@ declare global {
         isInstanceAdmin?: boolean;
         ignoreInstanceAdmin?: boolean;
         canManageExperimentalSettings?: boolean;
+        /**
+         * Paperclip staff in a Cloud workspace through an audited admin
+         * support login. Such a session never reads or uses the workspace
+         * owner's Google Workspace data.
+         */
+        supportSession?: boolean;
         keyId?: string;
         keyScope?: AgentApiKeyScope;
         keyCompanyId?: string | null;

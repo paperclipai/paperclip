@@ -95,7 +95,7 @@ pnpm paperclipai configure --section storage
 `--section secrets` updates the deployment-level provider used as the fallback
 for secrets that do not target a specific company vault. Per-company provider
 vaults (named instances, default vault selection, multiple vaults per provider,
-coming-soon GCP/Vault) live in the board UI under
+coming-soon GCP/Vault) live in the web app under
 `Company Settings → Secrets → Provider vaults` and the
 `/api/companies/{companyId}/secret-provider-configs` API.
 

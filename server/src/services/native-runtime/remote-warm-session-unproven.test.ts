@@ -1,0 +1,93 @@
+import { describe, expect, it } from "vitest";
+import {
+  NATIVE_HARNESS_STATE_MISMATCH,
+  createRemoteWarmSessionUnprovenError,
+  nativeSessionFailureDisposition,
+  nativeSessionFailureSourceCode,
+} from "./native-session-executor.js";
+import { NATIVE_PROVIDER_STATE_INCOMPATIBLE } from "./native-session-resume.js";
+import {
+  NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE,
+  NativePredecessorRetirementUnprovenError,
+  findNativePredecessorRetirementUnproven,
+} from "./predecessor-retirement.js";
+
+describe("plugin Runner identity mismatch and remote warm session unproven classification", () => {
+  const now = new Date("2026-12-18T00:00:00.000Z");
+
+  it.each([
+    ["wrapped resume identity mismatch", "native_session_recovery_failed: Error: Plugin Runner resume identity mismatch"],
+    ["direct resume identity mismatch", "Plugin Runner resume identity mismatch"],
+    ["state identity mismatch", "Plugin Runner state identity mismatch"],
+    ["unwrapped remote warm session unproven", "runner_state_identity_mismatch: remote_warm_session_unproven"],
+  ] as const)("classifies %s as permanent runner_harness_state_mismatch instead of retrying", (_label, message) => {
+    const code = nativeSessionFailureSourceCode(new Error(message));
+    expect(code).toBe(NATIVE_HARNESS_STATE_MISMATCH);
+    const disposition = nativeSessionFailureDisposition(1, now, code);
+    expect(disposition.phase).toBe("terminal_failure");
+    expect(disposition.failureCode).toBe(NATIVE_HARNESS_STATE_MISMATCH);
+    expect(disposition.nextAttemptAt).toBeNull();
+  });
+
+  it("wraps reused-sandbox remote_warm_session_unproven in NativePredecessorRetirementUnprovenError and preserves diagnostic cause", () => {
+    const err = createRemoteWarmSessionUnprovenError(
+      {
+        identity: { runId: "prior-run-1" },
+        remote: { providerLeaseId: "sandbox-lease-1", remoteCwd: "/workspace" },
+      },
+      { recovered: false, reason: "thread/read returned empty session" } as never,
+    );
+    const wrapped = findNativePredecessorRetirementUnproven(err);
+    expect(wrapped).toBeInstanceOf(NativePredecessorRetirementUnprovenError);
+    expect(wrapped?.predecessorRunId).toBe("prior-run-1");
+    expect(wrapped?.providerLeaseId).toBe("sandbox-lease-1");
+    expect(err.message).toContain("runner_state_identity_mismatch: remote_warm_session_unproven");
+    expect(((err.cause as Error)?.cause as Error)?.message).toBe("thread/read returned empty session");
+
+    const code = nativeSessionFailureSourceCode(err);
+    expect(code).toBe(NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE);
+    const disposition = nativeSessionFailureDisposition(1, now, code);
+    expect(disposition.phase).toBe("terminal_failure");
+    expect(disposition.nextAttemptAt).toBeNull();
+  });
+
+  it("does not wrap portable-move remote_warm_session_unproven as predecessor retirement and classifies it permanently", () => {
+    const plain = createRemoteWarmSessionUnprovenError(
+      {
+        identity: { runId: "prior-run-2" },
+        portableSourceTaskId: "source-task-1",
+        remote: { providerLeaseId: "fresh-sandbox-2", remoteCwd: "/workspace" },
+      },
+      { reason: "portable checkpoint rejected" },
+    );
+    expect(findNativePredecessorRetirementUnproven(plain)).toBeNull();
+    expect(nativeSessionFailureSourceCode(plain)).toBe(NATIVE_HARNESS_STATE_MISMATCH);
+    expect(nativeSessionFailureDisposition(1, now, nativeSessionFailureSourceCode(plain)).phase).toBe("terminal_failure");
+
+    const incompatible = createRemoteWarmSessionUnprovenError(
+      {
+        identity: { runId: "prior-run-2" },
+        portableSourceTaskId: "source-task-1",
+        remote: { providerLeaseId: "fresh-sandbox-2", remoteCwd: "/workspace" },
+      },
+      { reason: "provider state incompatible", failureClass: "provider_state_incompatible" },
+    );
+    expect(findNativePredecessorRetirementUnproven(incompatible)).toBeNull();
+    expect(nativeSessionFailureSourceCode(incompatible)).toBe(NATIVE_PROVIDER_STATE_INCOMPATIBLE);
+    expect(nativeSessionFailureDisposition(1, now, nativeSessionFailureSourceCode(incompatible)).phase).toBe("terminal_failure");
+  });
+
+  it("preserves retryable classification for transient recovery failures and never weakens journal_terminal_unsettled", () => {
+    const transient = nativeSessionFailureSourceCode(
+      new Error("native_session_recovery_failed: PRP command session.snapshot timed out"),
+    );
+    expect(transient).toBe("native_session_interrupted");
+    expect(nativeSessionFailureDisposition(1, now, transient).phase).toBe("retryable_failure");
+
+    const unsettled = nativeSessionFailureSourceCode(
+      new Error("runner_state_identity_mismatch: prior_owner_terminal_state_indeterminate; retirement_refused=journal_terminal_unsettled"),
+    );
+    expect(unsettled).not.toBe(NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE);
+    expect(unsettled).not.toBe(NATIVE_HARNESS_STATE_MISMATCH);
+  });
+});

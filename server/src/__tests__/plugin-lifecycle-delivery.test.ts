@@ -305,6 +305,31 @@ describePostgres("durable plugin lifecycle delivery", () => {
         await d.worker.dispose();
       }
     });
+
+    it("batches ownership checks and acknowledgments for unowned agent runtime events in constant SQL", async () => {
+      await db.update(plugins).set({ manifestJson: runtimeManifest(["agents.lifecycle.manage"]) }).where(eq(plugins.id, pluginId));
+      const owned = await agent("Owned batch", [pluginId]);
+      for (let i = 0; i < 20; i++) {
+        await agent(`Unowned ${i}`, []);
+      }
+      const d = delivery();
+      const clientOptions = (db.$client as unknown as { options: { debug?: (conn: unknown, query: string) => void } }).options;
+      const prevDebug = clientOptions.debug;
+      let queryCount = 0;
+      try {
+        await d.worker.ready;
+        clientOptions.debug = () => { queryCount++; };
+        await d.run();
+        clientOptions.debug = prevDebug;
+        expect(delivered(d)).toEqual(new Set([owned]));
+        expect(queryCount).toBeLessThanOrEqual(25);
+        await drain(d);
+        expect(await pluginLifecycleInbox(db, pluginId).list(companyId, 100, undefined, ["agent_runtime"])).toEqual([]);
+      } finally {
+        clientOptions.debug = prevDebug;
+        await d.worker.dispose();
+      }
+    });
   });
 
   it("drains creation before transitions, recovers acknowledgments across dispatcher replacement, and ignores agent events", async () => {

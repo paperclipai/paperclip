@@ -1,15 +1,16 @@
 import { useRoutineListView } from "../hooks/useRoutineListView";
 import { routineFilterKeys } from "../lib/routine-list-view";
 import { buildRoutineFilterOptions, selectRoutineRows } from "../lib/routine-list-data";
-import { RoutineTable } from "../components/RoutineTable";
+import { RoutineTable, RoutineTableGroup } from "../components/RoutineTable";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { startTransition, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Navigate, useNavigate, useSearchParams } from "@/lib/router";
-import { ChevronRight, Plus, Repeat } from "lucide-react";
+import { Plus, Repeat } from "lucide-react";
 import { routinesApi } from "../api/routines";
 import { foldersApi } from "../api/folders";
-import { agentsApi } from "../api/agents";
 import { accessApi } from "../api/access";
 import { issuesApi } from "../api/issues";
 import { heartbeatsApi } from "../api/heartbeats";
@@ -30,21 +31,20 @@ import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { describeError } from "../api/errors";
 import { PageTabBar } from "../components/PageTabBar";
 import { RoutineTableRow, nextRoutineStatus } from "../components/RoutineList";
+import { routineEditPath, routinePath } from "../components/routine-page/routine-routes";
 import {
   RoutineRunVariablesDialog,
   type RoutineRunDialogSubmitData,
 } from "../components/RoutineRunVariablesDialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { RoutinesToolbar, type RoutineGroupBy } from "@/components/RoutinesToolbar";
 import { auditSectionHref } from "./audit/audit-navigation";
 import { RoutineCreateDialog } from "../components/routine-page/RoutineCreateDialog";
-import { routinePath } from "../components/routine-page/routine-routes";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
-import type { RoutineListItem } from "@paperclipai/shared";
-import type { FolderListItem } from "@paperclipai/shared";
+import type { FolderListItem, FolderListResult, RoutineListItem } from "@paperclipai/shared";
+import type { RoutineViewState } from "../lib/routine-list-view";
 import { Tabs } from "@/components/ui/tabs";
 import {
   AllUnfiledBanner,
@@ -59,6 +59,7 @@ import {
   type FolderSelection,
 } from "../components/folders/FolderControls";
 import { useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
+import { useRecordRoutineRunInRecents } from "@/hooks/useRecordRoutineRunInRecents";
 
 type RoutinesTab = "routines" | "runs";
 
@@ -176,30 +177,41 @@ export function buildRoutineSections(
   ];
 }
 
-
-function RoutineSectionHeader({
-  label,
-  count,
-  isOpen: _isOpen,
-}: {
-  label: string;
-  count: number;
-  isOpen: boolean;
-}) {
-  return (
-    <div className="flex items-center gap-2 px-2 py-1.5">
-      <CollapsibleTrigger className="flex items-center gap-1.5">
-        <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform [[data-state=open]>&]:rotate-90" />
-        <span data-routine-section-label className="text-sm font-medium">
-          {label}
-        </span>
-      </CollapsibleTrigger>
-      <span className="text-xs text-muted-foreground">
-        {count}
-      </span>
-    </div>
+export function mergeRoutineSearchRows(
+  routines: RoutineListItem[],
+  serverMatches: readonly RoutineListItem[] | undefined,
+  routineViewState: RoutineViewState,
+  routineFolders: FolderListResult | undefined,
+  folderSelection: string,
+) {
+  const base = selectRoutineRows(routines, routineViewState, routineFolders, folderSelection);
+  if (!routineViewState.query.trim() || !serverMatches?.length) return base;
+  const baseIds = new Set(base.sortedRoutines.map((routine) => routine.id));
+  let hasExtra = false;
+  for (const match of serverMatches) {
+    if (!baseIds.has(match.id)) {
+      hasExtra = true;
+      break;
+    }
+  }
+  if (!hasExtra) return base;
+  const combinedMatchedIds = new Set(baseIds);
+  for (const match of serverMatches) {
+    combinedMatchedIds.add(match.id);
+  }
+  const merged = selectRoutineRows(
+    routines.filter((routine) => combinedMatchedIds.has(routine.id)),
+    { ...routineViewState, query: "" },
+    routineFolders,
+    folderSelection,
   );
+  return {
+    visibleRoutines: base.visibleRoutines,
+    sortedRoutines: merged.sortedRoutines,
+    railFolderResult: base.railFolderResult,
+  };
 }
+
 
 export function Routines() {
   const { selectedCompanyId } = useCompany();
@@ -229,11 +241,30 @@ export function Routines() {
     setBreadcrumbs([{ label: "Routines" }]);
   }, [setBreadcrumbs]);
 
+  const trimmedQuery = query.trim();
+  const [debouncedQuery, setDebouncedQuery] = useState(trimmedQuery);
+  useEffect(() => {
+    if (trimmedQuery === "") {
+      setDebouncedQuery("");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(trimmedQuery);
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [trimmedQuery]);
   const routinesQuery = useQuery({
-    queryKey: queryKeys.routines.list(selectedCompanyId!),
-    queryFn: () => routinesApi.list(selectedCompanyId!),
+    queryKey: [...queryKeys.routines.list(selectedCompanyId!), "list"],
+    queryFn: () => routinesApi.list(selectedCompanyId!, { view: "list" }),
     enabled: !!selectedCompanyId,
   });
+  const searchRoutinesQuery = useQuery({
+    queryKey: [...queryKeys.routines.list(selectedCompanyId!), "list", "search", debouncedQuery],
+    queryFn: () => routinesApi.list(selectedCompanyId!, { view: "list", q: debouncedQuery }),
+    enabled: !!selectedCompanyId && debouncedQuery.length > 0,
+    staleTime: 15_000,
+  });
+  const searchRoutinesView = useQueryView(searchRoutinesQuery);
   const { data: routines, isLoading } = routinesQuery;
   const routinesView = useQueryView(routinesQuery);
   const foldersQuery = useQuery({
@@ -242,12 +273,13 @@ export function Routines() {
     // Keep first reveal bounded by the request deadline; the page offers Retry.
     retry: retryTransientOnly(0),
     enabled: !!selectedCompanyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const { data: routineFolders, isLoading: foldersLoading } = foldersQuery;
   const foldersView = useQueryView(foldersQuery);
   const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
   const { data: projects } = useQuery({
@@ -256,18 +288,39 @@ export function Routines() {
   });
   const companyMembersQuery = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId!),
-    queryFn: () => accessApi.listUserDirectory(selectedCompanyId!),
+    queryFn: ({ signal }) => accessApi.listUserDirectory(selectedCompanyId!, { signal }),
     enabled: !!selectedCompanyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const { data: companyMembers } = companyMembersQuery;
   const companyMembersView = useQueryView(companyMembersQuery);
   const recentRunsQuery = useQuery({
     queryKey: [...queryKeys.issues.list(selectedCompanyId!), "routine-executions"],
-    queryFn: () => issuesApi.list(selectedCompanyId!, { originKind: "routine_execution" }),
+    queryFn: ({ signal }) => issuesApi.list(selectedCompanyId!, { originKind: "routine_execution" }, { signal }),
     enabled: !!selectedCompanyId && !streamlinedUiEnabled && activeTab === "runs",
+    staleTime: 30_000,
   });
   const { data: routineExecutionIssues, isLoading: recentRunsLoading } = recentRunsQuery;
   const recentRunsView = useQueryView(recentRunsQuery);
+  const waitingForFolders = activeTab === "routines"
+    && routineViewState.groupBy === "folder"
+    && routinesView.kind !== "error"
+    && (foldersLoading || foldersView.kind === "reconnecting");
+  const routinesPrimaryReady = !isLoading
+    && !routinesQuery.isPending
+    && routinesView.kind !== "loading"
+    && routinesView.kind !== "reconnecting"
+    && !waitingForFolders;
+  const recentRunsReady = !recentRunsLoading
+    && !recentRunsQuery.isPending
+    && recentRunsView.kind !== "loading"
+    && recentRunsView.kind !== "reconnecting";
+  usePageContentReady(
+    !selectedCompanyId || (activeTab === "runs" ? routinesPrimaryReady && recentRunsReady : routinesPrimaryReady),
+    null,
+    { enabled: Boolean(selectedCompanyId) && !(streamlinedUiEnabled && legacyRunsRequested) },
+  );
   const liveRunsQueryKey = queryKeys.liveRuns(selectedCompanyId!);
   const sharedLiveRuns = useSharedPollingQuery({
     companyId: selectedCompanyId,
@@ -399,6 +452,7 @@ export function Routines() {
     },
   });
 
+  const recordRoutineRunInRecents = useRecordRoutineRunInRecents();
   const runRoutine = useMutation({
     mutationFn: ({ id, data }: { id: string; data?: RoutineRunDialogSubmitData }) => routinesApi.run(id, {
       ...(data?.variables && Object.keys(data.variables).length > 0 ? { variables: data.variables } : {}),
@@ -415,7 +469,8 @@ export function Routines() {
     onMutate: ({ id }) => {
       setRunningRoutineId(id);
     },
-    onSuccess: async (_, { id }) => {
+    onSuccess: async (run, { id }) => {
+      recordRoutineRunInRecents(run);
       setRunDialogRoutine(null);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.routines.list(selectedCompanyId!) }),
@@ -449,8 +504,15 @@ export function Routines() {
   const userById = useMemo(() => buildCompanyUserProfileMap(companyMembers?.users), [companyMembers]);
   const filterOptions = useMemo(() => buildRoutineFilterOptions({ projects: projects ?? [], agents: agents ?? [], userById, routines: routines ?? [] }), [projects, agents, userById, routines]);
   const { visibleRoutines, sortedRoutines, railFolderResult } = useMemo(
-    () => selectRoutineRows(routines ?? [], routineViewState, routineFolders, folderSelection),
-    [routines, routineViewState, routineFolders, folderSelection],
+    () =>
+      mergeRoutineSearchRows(
+        routines ?? [],
+        debouncedQuery.length > 0 && debouncedQuery === trimmedQuery ? searchRoutinesQuery.data : undefined,
+        routineViewState,
+        routineFolders,
+        folderSelection,
+      ),
+    [routines, routineViewState, routineFolders, folderSelection, debouncedQuery, trimmedQuery, searchRoutinesQuery.data],
   );
   const liveIssueIds = useMemo(
     () => collectLiveIssueIds(liveRuns, routineExecutionIssues),
@@ -477,7 +539,8 @@ export function Routines() {
     [agentById, folderById, projectById, effectiveGroupBy, sortedRoutines],
   );
   const hasRoutineFolders = (routineFolders?.folders.length ?? 0) > 0;
-  const showFolderRail = routineViewState.groupBy === "folder" && hasRoutineFolders;
+  const canShowFolderRail = routineViewState.groupBy === "folder" && hasRoutineFolders;
+  const showFolderRail = canShowFolderRail && !routineViewState.folderRailCollapsed;
 
   function setFolderSelection(selection: FolderSelection) {
     setSearchParams((current) => {
@@ -536,8 +599,6 @@ export function Routines() {
 
   // Keep loaded routines on screen through a failed refetch; only a real
   // failure, or an outage before the first load, replaces the page.
-  const waitingForFolders = activeTab === "routines" && routineViewState.groupBy === "folder"
-    && (foldersLoading || foldersView.kind === "reconnecting");
   if (isLoading || routinesView.kind === "reconnecting" || waitingForFolders) {
     return <PageSkeleton variant="issues-list" />;
   }
@@ -598,6 +659,8 @@ export function Routines() {
         onCreateRoutine={openCreateRoutine}
         filters={routineViewState} filterOptions={filterOptions} onFiltersChange={updateRoutineView}
         columns={routineViewState.columns} onColumnsChange={columns => updateRoutineView({ columns })}
+        folderRailCollapsed={routineViewState.folderRailCollapsed}
+        onToggleFolderRail={canShowFolderRail ? () => updateRoutineView({ folderRailCollapsed: !routineViewState.folderRailCollapsed }) : undefined}
         tasksHref="/issues?view=all&originKind=routine_execution&sortField=created&sortDir=desc"
       />
 
@@ -644,6 +707,16 @@ export function Routines() {
         />
       ) : null}
 
+      {debouncedQuery.length > 0 && searchRoutinesView.kind === "error" ? (
+        <QueryErrorState
+          error={searchRoutinesView.error}
+          action="search routines"
+          size="inline"
+          onRetry={searchRoutinesView.retry}
+          retrying={searchRoutinesView.isFetching}
+        />
+      ) : null}
+
       {companyMembersView.kind === "error" ? (
         <QueryErrorState error={companyMembersView.error} action="load responsible people" size="inline"
           onRetry={companyMembersView.retry} retrying={companyMembersView.isFetching} />
@@ -670,6 +743,7 @@ export function Routines() {
                 setFolderDialogOpen(true);
               }}
               onDelete={setDeleteFolderTarget}
+              onCollapse={() => updateRoutineView({ folderRailCollapsed: true })}
             />
           ) : null}
           <div className={cn("min-w-0 max-w-full flex-1", emptyList && "flex flex-col")}>
@@ -689,13 +763,14 @@ export function Routines() {
               onAction={openCreateRoutine}
             />
           ) : (
-            <div className="flex min-w-0 max-w-full flex-col gap-3">
+            <RoutineTable columns={routineViewState.columns} label="Routines" grouped>
               {routineSections.map((group) => {
                 const isOpen = !routineViewState.collapsedGroups.includes(group.key);
                 return (
-                  <Collapsible
+                  <RoutineTableGroup
                     key={group.key}
-                    className="min-w-0 max-w-full"
+                    label={group.label}
+                    count={group.items.length}
                     open={isOpen}
                     onOpenChange={(open) => {
                       updateRoutineView({
@@ -705,61 +780,51 @@ export function Routines() {
                       });
                     }}
                   >
-                    {group.label ? (
-                      <RoutineSectionHeader
-                        label={group.label}
-                        count={group.items.length}
-                        isOpen={isOpen}
+                    {group.items.map((routine) => (
+                      <RoutineTableRow
+                        key={routine.id}
+                        routine={routine}
+                        columns={routineViewState.columns}
+                        userById={userById}
+                        projectById={projectById}
+                        agentById={agentById}
+                        runningRoutineId={runningRoutineId}
+                        statusMutationRoutineId={statusMutationRoutineId}
+                        href={routinePath(routine.id)}
+                        configureHref={routineEditPath(routine.id)}
+                        runNowButton
+                        divider={false}
+                        onRunNow={handleRunNow}
+                        onToggleEnabled={handleToggleEnabled}
+                        onToggleArchived={handleToggleArchived}
+                        extraMenuItems={
+                          <MoveToMenu
+                            folders={routineFolders?.folders ?? []}
+                            currentFolderId={routine.folderId ?? null}
+                            onMove={(folderId) => {
+                              const previousFolderId = routine.folderId ?? null;
+                              moveRoutineToFolder.mutate({ itemId: routine.id, folderId });
+                              pushToast({
+                                title: "Routine moved",
+                                body: folderId
+                                  ? `Moved "${routine.title}" to ${routineFolders?.folders.find((folder) => folder.id === folderId)?.name ?? "folder"}.`
+                                  : `Moved "${routine.title}" to Unfiled.`,
+                                tone: "success",
+                                action: {
+                                  label: "Undo",
+                                  onClick: () => moveRoutineToFolder.mutate({ itemId: routine.id, folderId: previousFolderId }),
+                                },
+                              });
+                            }}
+                            onCreateAndMove={() => openCreateFolder([routine.id])}
+                          />
+                        }
                       />
-                    ) : null}
-                    <CollapsibleContent className="min-w-0 max-w-full">
-                      <RoutineTable columns={routineViewState.columns} label={group.label ?? "Routines"}>
-                      {group.items.map((routine) => (
-                        <RoutineTableRow
-                          key={routine.id}
-                          routine={routine}
-                          columns={routineViewState.columns}
-                          userById={userById}
-                          projectById={projectById}
-                          agentById={agentById}
-                          runningRoutineId={runningRoutineId}
-                          statusMutationRoutineId={statusMutationRoutineId}
-                          href={`/routines/${routine.id}`}
-                          runNowButton
-                          divider={false}
-                          onRunNow={handleRunNow}
-                          onToggleEnabled={handleToggleEnabled}
-                          onToggleArchived={handleToggleArchived}
-                          extraMenuItems={
-                            <MoveToMenu
-                              folders={routineFolders?.folders ?? []}
-                              currentFolderId={routine.folderId ?? null}
-                              onMove={(folderId) => {
-                                const previousFolderId = routine.folderId ?? null;
-                                moveRoutineToFolder.mutate({ itemId: routine.id, folderId });
-                                pushToast({
-                                  title: "Routine moved",
-                                  body: folderId
-                                    ? `Moved "${routine.title}" to ${routineFolders?.folders.find((folder) => folder.id === folderId)?.name ?? "folder"}.`
-                                    : `Moved "${routine.title}" to Unfiled.`,
-                                  tone: "success",
-                                  action: {
-                                    label: "Undo",
-                                    onClick: () => moveRoutineToFolder.mutate({ itemId: routine.id, folderId: previousFolderId }),
-                                  },
-                                });
-                              }}
-                              onCreateAndMove={() => openCreateFolder([routine.id])}
-                            />
-                          }
-                        />
-                      ))}
-                      </RoutineTable>
-                    </CollapsibleContent>
-                  </Collapsible>
+                    ))}
+                  </RoutineTableGroup>
                 );
               })}
-            </div>
+            </RoutineTable>
           )}
           </div>
         </div>

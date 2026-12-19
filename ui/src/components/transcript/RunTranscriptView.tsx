@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { TranscriptEntry } from "../../adapters";
 import type { ToolRunDecision } from "@paperclipai/shared";
@@ -14,7 +15,7 @@ import {
   User,
 } from "lucide-react";
 import { toolTaxonomy } from "../task-chat/tool-taxonomy";
-import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 
 /** Family glyph for a tool block/row; the taxonomy falls back to Wrench. */
 function ToolFamilyIcon({ name, className }: { name: string; className?: string }) {
@@ -406,35 +407,35 @@ function summarizeToolDecision(decision: ToolRunDecision | null): { label: strin
   if (decision.pendingAction) {
     return {
       label: "Needs approval",
-      className: "text-amber-700 dark:text-amber-300",
+      className: uiStyle("text-amber-700 dark:text-amber-300", "text-warning"),
       detail: `Action request ${decision.pendingAction.actionRequestId.slice(0, 8)}`,
     };
   }
   if (decision.denialReason || decision.invocation.status === "denied" || decision.outcome === "denied") {
     return {
       label: "Denied",
-      className: "text-red-700 dark:text-red-300",
+      className: uiStyle("text-red-700 dark:text-red-300", "text-destructive"),
       detail: decision.denialReason ?? decision.reasonCode ?? undefined,
     };
   }
   if (decision.invocation.status === "failed" || decision.invocation.status === "timed_out" || decision.outcome === "failure" || decision.outcome === "timeout") {
     return {
       label: decision.invocation.status === "timed_out" || decision.outcome === "timeout" ? "Timed out" : "Failed",
-      className: "text-red-700 dark:text-red-300",
+      className: uiStyle("text-red-700 dark:text-red-300", "text-destructive"),
       detail: decision.denialReason ?? decision.reasonCode ?? undefined,
     };
   }
   if (decision.actionRequest?.status === "approved") {
-    return { label: "Approved", className: "text-emerald-700 dark:text-emerald-300" };
+    return { label: "Approved", className: uiStyle("text-emerald-700 dark:text-emerald-300", "text-success") };
   }
   if (decision.actionRequest?.status === "executed") {
-    return { label: "Executed", className: "text-emerald-700 dark:text-emerald-300" };
+    return { label: "Executed", className: uiStyle("text-emerald-700 dark:text-emerald-300", "text-success") };
   }
   if (decision.decision === "allow" || decision.invocation.status === "authorized" || decision.invocation.status === "executing" || decision.invocation.status === "succeeded") {
-    return { label: "Allowed", className: "text-emerald-700 dark:text-emerald-300" };
+    return { label: "Allowed", className: uiStyle("text-emerald-700 dark:text-emerald-300", "text-success") };
   }
   if (decision.decision === "require_approval" || decision.invocation.approvalState === "pending") {
-    return { label: "Needs approval", className: "text-amber-700 dark:text-amber-300" };
+    return { label: "Needs approval", className: uiStyle("text-amber-700 dark:text-amber-300", "text-warning") };
   }
   return {
     label: humanizeLabel(decision.invocation.status),
@@ -868,7 +869,7 @@ function TranscriptProviderActivity({ block, density }: { block: Extract<Transcr
   const children = Array.isArray(block.payload.children) ? block.payload.children.map(asRecord).filter((value): value is Record<string, unknown> => value !== null) : [];
   const sources = Array.isArray(block.payload.sources) ? block.payload.sources.map(asRecord).filter((value): value is Record<string, unknown> => value !== null) : [];
   const output = typeof block.payload.output === "string" ? block.payload.output.slice(-(8 * 1024)) : "";
-  return <div className={cn("rounded-xl border p-2", block.status === "failed" ? "border-red-500/30 bg-red-500/[0.05]" : "border-border/70 bg-muted/20")} data-provider-family={block.family}>
+  return <div className={cn("rounded-xl border p-2", block.status === "failed" ? uiStyle("border-red-500/30 bg-red-500/[0.05]", "border-destructive/30 bg-danger-surface") : "border-border/70 bg-muted/20")} data-provider-family={block.family}>
     <button type="button" className="flex min-h-8 w-full items-center gap-2 text-left" onClick={() => setOpen((value) => !value)} aria-expanded={open}>
       <span aria-hidden="true">{block.status === "running" ? "⏳" : block.status === "failed" ? "✕" : block.status === "interrupted" ? "■" : "✓"}</span>
       <strong className={cn("font-mono", density === "compact" ? "text-(length:--text-micro)" : "text-xs")}>{block.title}</strong>
@@ -922,6 +923,9 @@ function TranscriptMessageBlock({
         </div>
       )}
       <MarkdownBody
+        // The agent's reply is chat text. The user message is the run's
+        // prompt, which stays masked like the rest of the run diagnostics.
+        replayContent={isAssistant ? chatReplayContent({ partial: block.streaming }) : "customer"}
         className={cn(
           "[&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
           // Match the default view's chat message body (IssueChatThread:
@@ -958,6 +962,7 @@ function TranscriptThinkingBlock({
 }) {
   return (
     <MarkdownBody
+      replayContent={chatReplayContent({ partial: block.streaming })}
       className={cn(
         // Match the default view's chain-of-thought text (IssueChatThread:
         // `text-(length:--text-compact) italic leading-5 text-muted-foreground/70`)
@@ -1007,7 +1012,7 @@ function ToolDecisionDetails({ decision, compact }: { decision: ToolRunDecision 
         {decision.reasonCode && <span className="font-mono text-muted-foreground">{decision.reasonCode}</span>}
       </div>
       {decision.denialReason && (
-        <div className="mt-1 break-words text-red-700 dark:text-red-300">
+        <div className={uiStyle("mt-1 break-words text-red-700 dark:text-red-300", "mt-1 break-words text-destructive")}>
           {decision.denialReason}
         </div>
       )}
@@ -1046,21 +1051,21 @@ function TranscriptToolCard({
         : "Completed";
   const statusTone =
     block.status === "running"
-      ? "text-blue-700 dark:text-blue-300"
+      ? uiStyle("text-blue-700 dark:text-blue-300", "text-info")
       : block.status === "error"
-        ? "text-red-700 dark:text-red-300"
-        : "text-emerald-700 dark:text-emerald-300";
+        ? uiStyle("text-red-700 dark:text-red-300", "text-destructive")
+        : uiStyle("text-emerald-700 dark:text-emerald-300", "text-success");
   const detailsClass = cn(
     "space-y-3",
-    block.status === "error" && "rounded-xl border border-red-500/20 bg-red-500/[0.06] p-3",
+    block.status === "error" && `rounded-xl border ${uiStyle("border-red-500/20 bg-red-500/[0.06]", "border-destructive/30 bg-danger-surface")} p-3`,
   );
   const iconClass = cn(
     "mt-0.5 h-3.5 w-3.5 shrink-0",
     block.status === "error"
-      ? "text-red-600 dark:text-red-300"
+      ? uiStyle("text-red-600 dark:text-red-300", "text-destructive")
       : block.status === "completed"
-        ? "text-emerald-600 dark:text-emerald-300"
-        : "text-blue-600 dark:text-blue-300",
+        ? uiStyle("text-emerald-600 dark:text-emerald-300", "text-success")
+        : uiStyle("text-blue-600 dark:text-blue-300", "text-info"),
   );
   const summary = block.status === "running"
     ? summarizeToolInput(block.name, block.input, density)
@@ -1069,7 +1074,7 @@ function TranscriptToolCard({
       : summarizeToolResult(block.result, block.isError, density);
 
   return (
-    <div className={cn(block.status === "error" && "rounded-xl border border-red-500/20 bg-red-500/[0.04] p-3")}>
+    <div className={cn(block.status === "error" && `rounded-xl border ${uiStyle("border-red-500/20 bg-red-500/[0.04]", "border-destructive/30 bg-danger-surface")} p-3`)}>
       <div className="flex items-start gap-2">
         {block.status === "error" ? (
           <CircleAlert className={iconClass} />
@@ -1120,7 +1125,7 @@ function TranscriptToolCard({
                 </div>
                 <pre className={cn(ANALYTICS_MASK_CLASS, 
                   "overflow-x-auto whitespace-pre-wrap break-words font-mono text-(length:--text-micro)",
-                  block.status === "error" ? "text-red-700 dark:text-red-300" : "text-foreground/80",
+                  block.status === "error" ? uiStyle("text-red-700 dark:text-red-300", "text-destructive") : "text-foreground/80",
                 )}>
                   {block.result ? formatToolPayload(block.result) : "Waiting for result..."}
                 </pre>
@@ -1170,11 +1175,11 @@ function TranscriptCommandGroup({
     ? summarizeToolInput("command_execution", runningItem.input, density)
     : null;
   const statusTone = isRunning
-      ? "text-blue-700 dark:text-blue-300"
+      ? uiStyle("text-blue-700 dark:text-blue-300", "text-info")
       : "text-foreground/70";
 
   return (
-    <div className={cn(showExpandedErrorState && "rounded-xl border border-red-500/20 bg-red-500/[0.04] p-3")}>
+    <div className={cn(showExpandedErrorState && `rounded-xl border ${uiStyle("border-red-500/20 bg-red-500/[0.04]", "border-destructive/30 bg-danger-surface")} p-3`)}>
       <div
         role="button"
         tabIndex={0}
@@ -1198,7 +1203,7 @@ function TranscriptCommandGroup({
                 "inline-flex h-6 w-6 items-center justify-center rounded-full border shadow-sm",
                 index > 0 && "-ml-1.5",
                 isRunning
-                  ? "border-blue-500/25 bg-blue-500/[0.08] text-blue-600 dark:text-blue-300"
+                  ? uiStyle("border-blue-500/25 bg-blue-500/[0.08] text-blue-600 dark:text-blue-300", "border-info/30 bg-info-surface text-info")
                   : "border-border/70 bg-background text-foreground/55",
                 isRunning && "animate-pulse",
               )}
@@ -1244,16 +1249,16 @@ function TranscriptCommandGroup({
         </button>
       </div>
       {open && (
-        <div className={cn("mt-3 space-y-3", hasError && "rounded-xl border border-red-500/20 bg-red-500/[0.06] p-3")}>
+        <div className={cn("mt-3 space-y-3", hasError && `rounded-xl border ${uiStyle("border-red-500/20 bg-red-500/[0.06]", "border-destructive/30 bg-danger-surface")} p-3`)}>
           {block.items.map((item, index) => (
             <div key={`${item.ts}-${index}`} className="space-y-2">
               <div className="flex items-center gap-2">
                 <span className={cn(
                   "inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border",
                   item.status === "error"
-                    ? "border-red-500/25 bg-red-500/[0.08] text-red-600 dark:text-red-300"
+                    ? uiStyle("border-red-500/25 bg-red-500/[0.08] text-red-600 dark:text-red-300", "border-destructive/30 bg-danger-surface text-destructive")
                     : item.status === "running"
-                      ? "border-blue-500/25 bg-blue-500/[0.08] text-blue-600 dark:text-blue-300"
+                      ? uiStyle("border-blue-500/25 bg-blue-500/[0.08] text-blue-600 dark:text-blue-300", "border-info/30 bg-info-surface text-info")
                       : "border-border/70 bg-background text-foreground/55",
                 )}>
                   <TerminalSquare className="h-3 w-3" />
@@ -1265,7 +1270,7 @@ function TranscriptCommandGroup({
               {item.result && (
                 <pre className={cn(ANALYTICS_MASK_CLASS, 
                   "overflow-x-auto whitespace-pre-wrap break-words font-mono text-(length:--text-micro)",
-                  item.status === "error" ? "text-red-700 dark:text-red-300" : "text-foreground/80",
+                  item.status === "error" ? uiStyle("text-red-700 dark:text-red-300", "text-destructive") : "text-foreground/80",
                 )}>
                   {formatToolPayload(item.result)}
                 </pre>
@@ -1313,7 +1318,7 @@ function TranscriptToolGroup({
     ? summarizeToolInput(runningItem.name, runningItem.input, density)
     : null;
   const statusTone = isRunning
-    ? "text-blue-700 dark:text-blue-300"
+    ? uiStyle("text-blue-700 dark:text-blue-300", "text-info")
     : "text-foreground/70";
 
   return (
@@ -1336,9 +1341,9 @@ function TranscriptToolGroup({
                   "inline-flex h-6 w-6 items-center justify-center rounded-full border shadow-sm",
                   index > 0 && "-ml-1.5",
                   isItemRunning
-                    ? "border-blue-500/25 bg-blue-500/[0.08] text-blue-600 dark:text-blue-300"
+                    ? uiStyle("border-blue-500/25 bg-blue-500/[0.08] text-blue-600 dark:text-blue-300", "border-info/30 bg-info-surface text-info")
                     : isItemError
-                      ? "border-red-500/25 bg-red-500/[0.08] text-red-600 dark:text-red-300"
+                      ? uiStyle("border-red-500/25 bg-red-500/[0.08] text-red-600 dark:text-red-300", "border-destructive/30 bg-danger-surface text-destructive")
                       : "border-border/70 bg-background text-foreground/55",
                   isItemRunning && "animate-pulse",
                 )}
@@ -1381,9 +1386,9 @@ function TranscriptToolGroup({
                 <span className={cn(
                   "inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border",
                   item.status === "error"
-                    ? "border-red-500/25 bg-red-500/[0.08] text-red-600 dark:text-red-300"
+                    ? uiStyle("border-red-500/25 bg-red-500/[0.08] text-red-600 dark:text-red-300", "border-destructive/30 bg-danger-surface text-destructive")
                     : item.status === "running"
-                      ? "border-blue-500/25 bg-blue-500/[0.08] text-blue-600 dark:text-blue-300"
+                      ? uiStyle("border-blue-500/25 bg-blue-500/[0.08] text-blue-600 dark:text-blue-300", "border-info/30 bg-info-surface text-info")
                       : "border-border/70 bg-background text-foreground/55",
                 )}>
                   <ToolFamilyIcon name={item.name} className="h-3 w-3" />
@@ -1394,8 +1399,8 @@ function TranscriptToolGroup({
                 <span className={cn("text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow)",
                   // Gallery feedback r1: running label uses brand blue, not cyan.
                   item.status === "running" ? runningLabelText
-                  : item.status === "error" ? "text-red-700 dark:text-red-300"
-                  : "text-emerald-700 dark:text-emerald-300"
+                  : item.status === "error" ? uiStyle("text-red-700 dark:text-red-300", "text-destructive")
+                  : uiStyle("text-emerald-700 dark:text-emerald-300", "text-success")
                 )}>
                   {item.status === "running" ? "Running" : item.status === "error" ? "Errored" : "Completed"}
                 </span>
@@ -1413,7 +1418,7 @@ function TranscriptToolGroup({
                     <div className="mb-0.5 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-caps) text-muted-foreground">Result</div>
                     <pre className={cn(ANALYTICS_MASK_CLASS, 
                       "overflow-x-auto whitespace-pre-wrap break-words font-mono text-(length:--text-micro)",
-                      item.status === "error" ? "text-red-700 dark:text-red-300" : "text-foreground/80",
+                      item.status === "error" ? uiStyle("text-red-700 dark:text-red-300", "text-destructive") : "text-foreground/80",
                     )}>
                       {formatToolPayload(item.result)}
                     </pre>
@@ -1441,11 +1446,11 @@ function TranscriptActivityRow({
   return (
     <div className="flex items-start gap-2">
       {block.status === "completed" ? (
-        <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-300" />
+        <Check className={uiStyle("mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-300", "mt-0.5 h-3.5 w-3.5 shrink-0 text-success")} />
       ) : (
         <span className="relative mt-1 flex h-2.5 w-2.5 shrink-0">
-          <span className="tc-live-ping absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-70" />
-          <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-blue-500" />
+          <span className={`tc-live-ping absolute inline-flex h-full w-full rounded-full ${uiStyle("bg-blue-400", "bg-interactive")} opacity-70`} />
+          <span className={`relative inline-flex h-2.5 w-2.5 rounded-full ${uiStyle("bg-blue-500", "bg-interactive")}`} />
         </span>
       )}
       <div className={cn(
@@ -1470,11 +1475,11 @@ function TranscriptEventRow({
   const compact = density === "compact";
   const toneClasses =
     block.tone === "error"
-      ? "rounded-xl border border-red-500/20 bg-red-500/[0.06] p-3 text-red-700 dark:text-red-300"
+      ? uiStyle("rounded-xl border border-red-500/20 bg-red-500/[0.06] p-3 text-red-700 dark:text-red-300", "rounded-xl border border-destructive/30 bg-danger-surface p-3 text-destructive")
       : block.tone === "warn"
-        ? "text-amber-700 dark:text-amber-300"
+        ? uiStyle("text-amber-700 dark:text-amber-300", "text-warning")
         : block.tone === "info"
-          ? "text-sky-700 dark:text-sky-300"
+          ? uiStyle("text-sky-700 dark:text-sky-300", "text-info")
           : "text-foreground/75";
 
   return (
@@ -1490,8 +1495,9 @@ function TranscriptEventRow({
         <div className="min-w-0 flex-1">
           {block.label === "result" && block.tone !== "error" ? (
             <MarkdownBody
+              replayContent="work"
               className={cn(
-                "[&>*:first-child]:mt-0 [&>*:last-child]:mb-0 text-sky-700 dark:text-sky-300",
+                `[&>*:first-child]:mt-0 [&>*:last-child]:mb-0 ${uiStyle("text-sky-700 dark:text-sky-300", "text-info")}`,
                 compact ? "text-(length:--text-micro) leading-5" : "text-xs leading-5",
               )}
               externalReferences={externalReferences}
@@ -1538,7 +1544,7 @@ function TranscriptDiffGroup({
     : "diff";
 
   return (
-    <div className="rounded-xl border border-blue-500/20 bg-blue-500/[0.04] p-2">
+    <div className={`rounded-xl border ${uiStyle("border-blue-500/20 bg-blue-500/[0.04]", "border-info/30 bg-info-surface")} p-2`}>
       <div
         role="button"
         tabIndex={0}
@@ -1547,14 +1553,14 @@ function TranscriptDiffGroup({
         onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setOpen((v) => !v); } }}
       >
         <GitCompare className={compact ? "h-3.5 w-3.5" : "h-4 w-4"} />
-        <span className={cn("text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-blue-700 dark:text-blue-300")}>
+        <span className={cn(`text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) ${uiStyle("text-blue-700 dark:text-blue-300", "text-info")}`)}>
           {shortFile}
         </span>
         {hasChanges && (
           <span className="text-(length:--text-nano) tabular-nums">
-            <span className="text-emerald-600 dark:text-emerald-400">+{addCount}</span>
+            <span className={uiStyle("text-emerald-600 dark:text-emerald-400", "text-success")}>+{addCount}</span>
             {" "}
-            <span className="text-red-600 dark:text-red-400">-{removeCount}</span>
+            <span className={uiStyle("text-red-600 dark:text-red-400", "text-destructive")}>-{removeCount}</span>
           </span>
         )}
         {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
@@ -1569,23 +1575,23 @@ function TranscriptDiffGroup({
             switch (hunk.changeType) {
               case "remove":
                 return (
-                  <span key={key} className="block bg-red-500/[0.10] text-red-700 dark:text-red-300 -mx-2 px-2">
-                    <span className="select-none mr-2 text-red-500/60 dark:text-red-400/50">-</span>
+                  <span key={key} className={uiStyle("block bg-red-500/[0.10] text-red-700 dark:text-red-300 -mx-2 px-2", "block bg-danger-surface text-destructive -mx-2 px-2")}>
+                    <span className={uiStyle("select-none mr-2 text-red-500/60 dark:text-red-400/50", "select-none mr-2 text-destructive")}>-</span>
                     {hunk.text}
                     {"\n"}
                   </span>
                 );
               case "add":
                 return (
-                  <span key={key} className="block bg-emerald-500/[0.10] text-emerald-700 dark:text-emerald-300 -mx-2 px-2">
-                    <span className="select-none mr-2 text-emerald-500/60 dark:text-emerald-400/50">+</span>
+                  <span key={key} className={uiStyle("block bg-emerald-500/[0.10] text-emerald-700 dark:text-emerald-300 -mx-2 px-2", "block bg-success-surface text-success -mx-2 px-2")}>
+                    <span className={uiStyle("select-none mr-2 text-emerald-500/60 dark:text-emerald-400/50", "select-none mr-2 text-success")}>+</span>
                     {hunk.text}
                     {"\n"}
                   </span>
                 );
               case "file_header":
                 return (
-                  <span key={key} className="block font-semibold text-blue-600 dark:text-blue-300 mt-2 first:mt-0">
+                  <span key={key} className={`block font-semibold ${uiStyle("text-blue-600 dark:text-blue-300", "text-info")} mt-2 first:mt-0`}>
                     {hunk.text}
                     {"\n"}
                   </span>
@@ -1624,7 +1630,7 @@ function TranscriptStderrGroup({
   const [open, setOpen] = useState(false);
   const compact = density === "compact";
   return (
-    <div className="rounded-xl border border-amber-500/20 bg-amber-500/[0.06] p-2 text-amber-700 dark:text-amber-300">
+    <div className={uiStyle("rounded-xl border border-amber-500/20 bg-amber-500/[0.06] p-2 text-amber-700 dark:text-amber-300", "rounded-xl border border-warning/30 bg-warning-surface p-2 text-warning")}>
       <div
         role="button"
         tabIndex={0}
@@ -1638,10 +1644,10 @@ function TranscriptStderrGroup({
         {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
       </div>
       {open && (
-        <pre className={cn("mt-2 overflow-x-auto whitespace-pre-wrap break-words font-mono text-(length:--text-micro) text-amber-700/80 dark:text-amber-300/80 pl-5", ANALYTICS_MASK_CLASS)}>
+        <pre className={cn(`mt-2 overflow-x-auto whitespace-pre-wrap break-words font-mono text-(length:--text-micro) ${uiStyle("text-amber-700/80 dark:text-amber-300/80", "text-warning")} pl-5`, ANALYTICS_MASK_CLASS)}>
           {block.lines.map((line, i) => (
             <span key={`${line.ts}-${i}`}>
-              <span className="select-none text-amber-500/50 dark:text-amber-400/40">{i > 0 ? "\n" : ""}</span>
+              <span className={uiStyle("select-none text-amber-500/50 dark:text-amber-400/40", "select-none text-warning")}>{i > 0 ? "\n" : ""}</span>
               {line.text}
             </span>
           ))}
@@ -1660,7 +1666,7 @@ function TranscriptSystemGroup({
 }) {
   const [open, setOpen] = useState(false);
   return (
-    <div className="rounded-xl border border-blue-500/20 bg-blue-500/[0.04] p-2 text-blue-700 dark:text-blue-300">
+    <div className={uiStyle("rounded-xl border border-blue-500/20 bg-blue-500/[0.04] p-2 text-blue-700 dark:text-blue-300", "rounded-xl border border-info/30 bg-info-surface p-2 text-info")}>
       <div
         role="button"
         tabIndex={0}
@@ -1675,10 +1681,10 @@ function TranscriptSystemGroup({
         {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
       </div>
       {open && (
-        <pre className={cn("mt-2 overflow-x-auto whitespace-pre-wrap break-words font-mono text-(length:--text-micro) text-blue-700/80 dark:text-blue-300/80 pl-5", ANALYTICS_MASK_CLASS)}>
+        <pre className={cn(`mt-2 overflow-x-auto whitespace-pre-wrap break-words font-mono text-(length:--text-micro) ${uiStyle("text-blue-700/80 dark:text-blue-300/80", "text-info")} pl-5`, ANALYTICS_MASK_CLASS)}>
           {block.lines.map((line, i) => (
             <span key={`${line.ts}-${i}`}>
-              <span className="select-none text-blue-500/40 dark:text-blue-400/30">{i > 0 ? "\n" : ""}</span>
+              <span className={uiStyle("select-none text-blue-500/40 dark:text-blue-400/30", "select-none text-info")}>{i > 0 ? "\n" : ""}</span>
               {line.text}
             </span>
           ))}
