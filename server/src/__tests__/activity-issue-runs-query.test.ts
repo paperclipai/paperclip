@@ -76,7 +76,7 @@ describe("buildMatchedRunsForIssuesSubquery selectedRunIds pushdown", () => {
       expect(query.sql).toMatch(/direct_bounds\s+as\s*\(/i);
       expect(query.sql).toMatch(/recent_activity_rows\s+as\s*\(/i);
       expect(query.sql).toMatch(/order\s+by\s+al\.created_at\s+desc\s+limit\s+100/i);
-      expect(query.sql).toMatch(/al\.created_at\s*>=\s*db\.min_created_at/i);
+      expect(query.sql).toMatch(/al\.created_at\s*>=\s*\(select\s+min_created_at\s+from\s+direct_bounds\)/i);
     }
   });
 });

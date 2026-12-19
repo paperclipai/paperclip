@@ -9226,6 +9226,7 @@ export function issueRoutes(
         activitySvc.runsForIssues(companyId, issueIds, viewerUserId, 2, {
           skipLivenessBackfill: true,
           precomputedExecutionProjections: executionProjectionsPromise,
+          precomputedExecutionProjectionsLiveOnly: true,
           conversationIssueIds,
         }),
       ),
@@ -9383,6 +9384,7 @@ export function issueRoutes(
           : activitySvc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2, undefined, {
               skipLivenessBackfill: true,
               precomputedExecutionProjections: presencePromise.then((result) => result.executionProjections),
+              precomputedExecutionProjectionsLiveOnly: true,
               conversationIssueIds,
             })
         ).then((rows) => withoutGoogleRuns(rows, (run) => run.runId)),

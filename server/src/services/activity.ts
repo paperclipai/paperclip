@@ -3,8 +3,7 @@ import { dashboardActivityCondition, dashboardAuditConversationCondition, isDash
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { skillAccessService } from "./skill-access.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
-import { acceptedFirstTurnCommentIdsSql } from "./queued-comment-delivery.js";
-import { executionProjectionsForRuns } from "./execution-projection.js";
+import { executionProjectionsForRuns, type ExecutionProjectionRunInput } from "./execution-projection.js";
 import {
   buildMatchedRunsForIssuesSubquery,
   buildRankedActivityForIssuesSubquery,
@@ -138,121 +137,228 @@ export function activityService(db: Db) {
   const summarizedUsageJson = sql<Record<string, unknown> | null>`
     case
       when ${heartbeatRuns.usageJson} is null then null
-      else jsonb_strip_nulls(jsonb_build_object(
-        'inputTokens', coalesce(${heartbeatRuns.usageJson} -> 'inputTokens', ${heartbeatRuns.usageJson} -> 'input_tokens'),
-        'input_tokens', coalesce(${heartbeatRuns.usageJson} -> 'input_tokens', ${heartbeatRuns.usageJson} -> 'inputTokens'),
-        'outputTokens', coalesce(${heartbeatRuns.usageJson} -> 'outputTokens', ${heartbeatRuns.usageJson} -> 'output_tokens'),
-        'output_tokens', coalesce(${heartbeatRuns.usageJson} -> 'output_tokens', ${heartbeatRuns.usageJson} -> 'outputTokens'),
-        'cachedInputTokens', coalesce(
-          ${heartbeatRuns.usageJson} -> 'cachedInputTokens',
-          ${heartbeatRuns.usageJson} -> 'cached_input_tokens',
-          ${heartbeatRuns.usageJson} -> 'cache_read_input_tokens'
-        ),
-        'cached_input_tokens', coalesce(
-          ${heartbeatRuns.usageJson} -> 'cached_input_tokens',
-          ${heartbeatRuns.usageJson} -> 'cachedInputTokens',
-          ${heartbeatRuns.usageJson} -> 'cache_read_input_tokens'
-        ),
-        'cache_read_input_tokens', coalesce(
-          ${heartbeatRuns.usageJson} -> 'cache_read_input_tokens',
-          ${heartbeatRuns.usageJson} -> 'cached_input_tokens',
-          ${heartbeatRuns.usageJson} -> 'cachedInputTokens'
-        ),
-        'billingType', coalesce(${heartbeatRuns.usageJson} -> 'billingType', ${heartbeatRuns.usageJson} -> 'billing_type'),
-        'billing_type', coalesce(${heartbeatRuns.usageJson} -> 'billing_type', ${heartbeatRuns.usageJson} -> 'billingType'),
-        'costUsd', coalesce(
-          ${heartbeatRuns.usageJson} -> 'costUsd',
-          ${heartbeatRuns.usageJson} -> 'cost_usd',
-          ${heartbeatRuns.usageJson} -> 'total_cost_usd'
-        ),
-        'cost_usd', coalesce(
-          ${heartbeatRuns.usageJson} -> 'cost_usd',
-          ${heartbeatRuns.usageJson} -> 'costUsd',
-          ${heartbeatRuns.usageJson} -> 'total_cost_usd'
-        ),
-        'total_cost_usd', coalesce(
-          ${heartbeatRuns.usageJson} -> 'total_cost_usd',
-          ${heartbeatRuns.usageJson} -> 'cost_usd',
-          ${heartbeatRuns.usageJson} -> 'costUsd'
+      else (
+        select jsonb_strip_nulls(jsonb_build_object(
+          'inputTokens', coalesce(u."inputTokens", u."input_tokens"),
+          'input_tokens', coalesce(u."input_tokens", u."inputTokens"),
+          'outputTokens', coalesce(u."outputTokens", u."output_tokens"),
+          'output_tokens', coalesce(u."output_tokens", u."outputTokens"),
+          'cachedInputTokens', coalesce(u."cachedInputTokens", u."cached_input_tokens", u."cache_read_input_tokens"),
+          'cached_input_tokens', coalesce(u."cached_input_tokens", u."cachedInputTokens", u."cache_read_input_tokens"),
+          'cache_read_input_tokens', coalesce(u."cache_read_input_tokens", u."cached_input_tokens", u."cachedInputTokens"),
+          'billingType', coalesce(u."billingType", u."billing_type"),
+          'billing_type', coalesce(u."billing_type", u."billingType"),
+          'costUsd', coalesce(u."costUsd", u."cost_usd", u."total_cost_usd"),
+          'cost_usd', coalesce(u."cost_usd", u."costUsd", u."total_cost_usd"),
+          'total_cost_usd', coalesce(u."total_cost_usd", u."cost_usd", u."costUsd")
+        ))
+        from (select ${heartbeatRuns.usageJson} as raw offset 0) _raw,
+        lateral jsonb_to_record(
+          case when jsonb_typeof(_raw.raw) = 'object' then _raw.raw else '{}'::jsonb end
+        ) as u(
+          "inputTokens" jsonb,
+          "input_tokens" jsonb,
+          "outputTokens" jsonb,
+          "output_tokens" jsonb,
+          "cachedInputTokens" jsonb,
+          "cached_input_tokens" jsonb,
+          "cache_read_input_tokens" jsonb,
+          "billingType" jsonb,
+          "billing_type" jsonb,
+          "costUsd" jsonb,
+          "cost_usd" jsonb,
+          "total_cost_usd" jsonb
         )
-      ))
+      )
     end
   `.as("usageJson");
+  type ResultBundle = {
+    resultJson: Record<string, unknown> | null;
+    failureCause: string | null;
+    execResult: Record<string, unknown> | null;
+  };
+  type ContextBundle = {
+    wakeCommentIds: string[] | null;
+    firstTurnCommentIds: string[] | null;
+    queuedCommentSourceWakeIds: string[] | null;
+    triggeringChatInputId: string | null;
+    wakeCommentId: string | null;
+    contextCommentId: string | null;
+    contextIssueId: string | null;
+    taskRetryRequestId: string | null;
+    execCtx: Record<string, unknown>;
+  };
   // A denied user needs the selected connection's name to repair their task.
   // Other readers need the connection's existing human sharing permission.
   // A malformed present Stop receipt must stay unconfirmed, not disappear.
-  const summarizedResultJson = (viewerUserId: string | null) => sql<Record<string, unknown> | null>`
+  // Single-pass `jsonb_to_record` detoasts `result_json` once per row instead
+  // of 30+ times across separate JSONB operators and execution-projection reads.
+  const summarizedResultBundle = (viewerUserId: string | null) => sql<ResultBundle | null>`
     case
       when ${heartbeatRuns.resultJson} is null then null
-      else jsonb_strip_nulls(jsonb_build_object(
-        'conversationReset', ${heartbeatRuns.resultJson} -> 'conversationReset',
-        'executionCancellation', case when ${heartbeatRuns.resultJson} ? 'executionCancellation'
-          then jsonb_build_object('state', case
-            when jsonb_typeof(${heartbeatRuns.resultJson} -> 'executionCancellation') = 'object'
-              and ${heartbeatRuns.resultJson} #>> '{executionCancellation,state}' in ('requested', 'acknowledged')
-            then ${heartbeatRuns.resultJson} #>> '{executionCancellation,state}' else 'unknown' end) end,
-        'nativeCancellation', case
-          when jsonb_typeof(${heartbeatRuns.resultJson} -> 'nativeCancellation') = 'object'
-            and ${heartbeatRuns.resultJson} #>> '{nativeCancellation,schema}' = 'paperclip.native-cancellation.v1'
-            and ${heartbeatRuns.resultJson} #>> '{nativeCancellation,runId}' = ${heartbeatRuns.id}::text
-            and ${heartbeatRuns.resultJson} #>> '{nativeCancellation,companyId}' = ${heartbeatRuns.companyId}::text
-            and ${heartbeatRuns.resultJson} #>> '{nativeCancellation,dispatchState}' in ('pending', 'acknowledged')
-          then jsonb_build_object('schema', 'paperclip.native-cancellation.v1',
-            'runId', ${heartbeatRuns.id}, 'companyId', ${heartbeatRuns.companyId},
-            'dispatchState', ${heartbeatRuns.resultJson} #>> '{nativeCancellation,dispatchState}') end,
-        'configurationIncomplete', case
-          when ${heartbeatRuns.resultJson} -> 'configurationIncomplete' ->> 'reason' = 'workspace_base_ref_unresolved'
-          then jsonb_build_object('reason', 'workspace_base_ref_unresolved')
-          when ${heartbeatRuns.errorCode} = 'configuration_incomplete'
-          and (${heartbeatRuns.resultJson} #>> '{configurationIncomplete,selectionFailure}' = 'ai_connection_credential_not_shared'
-            or ${heartbeatRuns.error} = 'This credential is not shared with the responsible user')
-          then jsonb_build_object(
-            'selectionFailure', case when ${heartbeatRuns.resultJson} #>> '{configurationIncomplete,selectionFailure}' = 'ai_connection_credential_not_shared'
-              then 'ai_connection_credential_not_shared' end,
-            'credentialAccess', jsonb_build_object(
-              'connectionName', ${credentialAccessConnectionNameSql(viewerUserId)}
-            )
-          ) end,
-        'workspaceRestoreFailure', case when ${heartbeatRuns.resultJson} ->> 'workspaceRestoreFailure'
-          in (${workspaceRestoreFailureCodesSql})
-          then ${heartbeatRuns.resultJson} -> 'workspaceRestoreFailure' end,
-        'workspaceRestorePath', case when length(${heartbeatRuns.resultJson} ->> 'workspaceRestorePath') <= 180
-          then ${heartbeatRuns.resultJson} -> 'workspaceRestorePath' end,
-        -- A failed /swarm offers Retry unless the swarm route said the person must
-        -- change something first (task-interruption-presentation.ts decides the same).
-        'providerFailure', case when ${heartbeatRuns.errorCode} = 'antigravity_swarm_unavailable'
-          and jsonb_typeof(${heartbeatRuns.resultJson} -> 'providerFailure') = 'object'
-          then jsonb_strip_nulls(jsonb_build_object(
-            'provider', ${heartbeatRuns.resultJson} #>> '{providerFailure,provider}',
-            'retryability', ${heartbeatRuns.resultJson} #>> '{providerFailure,retryability}')) end,
-        'finalResponseRecorded', case when jsonb_typeof(${heartbeatRuns.resultJson} -> 'finalResponseRecorded') = 'boolean'
-          then ${heartbeatRuns.resultJson} -> 'finalResponseRecorded' end,
-        'billingType', coalesce(${heartbeatRuns.resultJson} -> 'billingType', ${heartbeatRuns.resultJson} -> 'billing_type'),
-        'billing_type', coalesce(${heartbeatRuns.resultJson} -> 'billing_type', ${heartbeatRuns.resultJson} -> 'billingType'),
-        'costUsd', coalesce(
-          ${heartbeatRuns.resultJson} -> 'costUsd',
-          ${heartbeatRuns.resultJson} -> 'cost_usd',
-          ${heartbeatRuns.resultJson} -> 'total_cost_usd'
-        ),
-        'cost_usd', coalesce(
-          ${heartbeatRuns.resultJson} -> 'cost_usd',
-          ${heartbeatRuns.resultJson} -> 'costUsd',
-          ${heartbeatRuns.resultJson} -> 'total_cost_usd'
-        ),
-        'total_cost_usd', coalesce(
-          ${heartbeatRuns.resultJson} -> 'total_cost_usd',
-          ${heartbeatRuns.resultJson} -> 'cost_usd',
-          ${heartbeatRuns.resultJson} -> 'costUsd'
-        ),
-        'stopReason', ${heartbeatRuns.resultJson} -> 'stopReason',
-        'effectiveTimeoutSec', ${heartbeatRuns.resultJson} -> 'effectiveTimeoutSec',
-        'effectiveTimeoutMs', ${heartbeatRuns.resultJson} -> 'effectiveTimeoutMs',
-        'timeoutConfigured', ${heartbeatRuns.resultJson} -> 'timeoutConfigured',
-        'timeoutSource', ${heartbeatRuns.resultJson} -> 'timeoutSource',
-        'timeoutFired', ${heartbeatRuns.resultJson} -> 'timeoutFired'
-      ))
+      else (
+        select jsonb_build_object(
+          'resultJson', jsonb_strip_nulls(jsonb_build_object(
+            'conversationReset', r."conversationReset",
+            'executionCancellation', case when _raw.raw ? 'executionCancellation'
+              then jsonb_build_object('state', case
+                when jsonb_typeof(r."executionCancellation") = 'object'
+                  and r."executionCancellation" ->> 'state' in ('requested', 'acknowledged')
+                then r."executionCancellation" ->> 'state' else 'unknown' end) end,
+            'nativeCancellation', case
+              when jsonb_typeof(r."nativeCancellation") = 'object'
+                and r."nativeCancellation" ->> 'schema' = 'paperclip.native-cancellation.v1'
+                and r."nativeCancellation" ->> 'runId' = ${heartbeatRuns.id}::text
+                and r."nativeCancellation" ->> 'companyId' = ${heartbeatRuns.companyId}::text
+                and r."nativeCancellation" ->> 'dispatchState' in ('pending', 'acknowledged')
+              then jsonb_build_object('schema', 'paperclip.native-cancellation.v1',
+                'runId', ${heartbeatRuns.id}, 'companyId', ${heartbeatRuns.companyId},
+                'dispatchState', r."nativeCancellation" ->> 'dispatchState') end,
+            'configurationIncomplete', case
+              when r."configurationIncomplete" ->> 'reason' = 'workspace_base_ref_unresolved'
+              then jsonb_build_object('reason', 'workspace_base_ref_unresolved')
+              when ${heartbeatRuns.errorCode} = 'configuration_incomplete'
+              and (r."configurationIncomplete" ->> 'selectionFailure' = 'ai_connection_credential_not_shared'
+                or ${heartbeatRuns.error} = 'This credential is not shared with the responsible user')
+              then jsonb_build_object(
+                'selectionFailure', case when r."configurationIncomplete" ->> 'selectionFailure' = 'ai_connection_credential_not_shared'
+                  then 'ai_connection_credential_not_shared' end,
+                'credentialAccess', jsonb_build_object(
+                  'connectionName', ${credentialAccessConnectionNameSql(viewerUserId)}
+                )
+              ) end,
+            'workspaceRestoreFailure', case when r."workspaceRestoreFailure" #>> '{}'
+              in (${workspaceRestoreFailureCodesSql})
+              then r."workspaceRestoreFailure" end,
+            'workspaceRestorePath', case when length(r."workspaceRestorePath" #>> '{}') <= 180
+              then r."workspaceRestorePath" end,
+            'providerFailure', case when ${heartbeatRuns.errorCode} = 'antigravity_swarm_unavailable'
+              and jsonb_typeof(r."providerFailure") = 'object'
+              then jsonb_strip_nulls(jsonb_build_object(
+                'provider', r."providerFailure" ->> 'provider',
+                'retryability', r."providerFailure" ->> 'retryability')) end,
+            'finalResponseRecorded', case when jsonb_typeof(r."finalResponseRecorded") = 'boolean'
+              then r."finalResponseRecorded" end,
+            'billingType', coalesce(r."billingType", r."billing_type"),
+            'billing_type', coalesce(r."billing_type", r."billingType"),
+            'costUsd', coalesce(r."costUsd", r."cost_usd", r."total_cost_usd"),
+            'cost_usd', coalesce(r."cost_usd", r."costUsd", r."total_cost_usd"),
+            'total_cost_usd', coalesce(r."total_cost_usd", r."cost_usd", r."costUsd"),
+            'stopReason', r."stopReason",
+            'effectiveTimeoutSec', r."effectiveTimeoutSec",
+            'effectiveTimeoutMs', r."effectiveTimeoutMs",
+            'timeoutConfigured', r."timeoutConfigured",
+            'timeoutSource', r."timeoutSource",
+            'timeoutFired', r."timeoutFired"
+          )),
+          'failureCause', case when jsonb_typeof(r."failureCause") = 'string'
+            then left(r."failureCause" #>> '{}', ${RUN_FAILURE_CAUSE_MAX_LENGTH + 1}) end,
+          'execResult', jsonb_build_object(
+            'cancellation', jsonb_build_object(
+              'source', left(r.cancellation ->> 'source', 32),
+              'expected', r.cancellation -> 'expected',
+              'initiator', jsonb_build_object('type', left(r.cancellation -> 'initiator' ->> 'type', 32)),
+              'reason', left(r.cancellation ->> 'reason', 512),
+              'recordedAt', left(r.cancellation ->> 'recordedAt', 64)
+            ),
+            'executionCancellation', jsonb_build_object(
+              'state', left(r."executionCancellation" ->> 'state', 32),
+              'proof', left(r."executionCancellation" ->> 'proof', 64)
+            ),
+            'finalizationPhase', r."finalizationPhase",
+            'finalizationReasonCode', r."finalizationReasonCode"
+          )
+        )
+        from (select ${heartbeatRuns.resultJson} as raw offset 0) _raw,
+        lateral jsonb_to_record(
+          case when jsonb_typeof(_raw.raw) = 'object' then _raw.raw else '{}'::jsonb end
+        ) as r(
+          "conversationReset" jsonb,
+          "executionCancellation" jsonb,
+          "nativeCancellation" jsonb,
+          "configurationIncomplete" jsonb,
+          "workspaceRestoreFailure" jsonb,
+          "workspaceRestorePath" jsonb,
+          "providerFailure" jsonb,
+          "finalResponseRecorded" jsonb,
+          "billingType" jsonb,
+          "billing_type" jsonb,
+          "costUsd" jsonb,
+          "cost_usd" jsonb,
+          "total_cost_usd" jsonb,
+          "stopReason" jsonb,
+          "effectiveTimeoutSec" jsonb,
+          "effectiveTimeoutMs" jsonb,
+          "timeoutConfigured" jsonb,
+          "timeoutSource" jsonb,
+          "timeoutFired" jsonb,
+          "failureCause" jsonb,
+          cancellation jsonb,
+          "finalizationPhase" jsonb,
+          "finalizationReasonCode" jsonb
+        )
+      )
     end
-  `.as("resultJson");
+  `.as("_resultBundle");
+  // Single-pass `jsonb_to_record` detoasts `context_snapshot` once per row.
+  const summarizedContextBundle = sql<ContextBundle | null>`
+    case
+      when ${heartbeatRuns.contextSnapshot} is null then null
+      else (
+        select jsonb_build_object(
+          'wakeCommentIds', c."wakeCommentIds",
+          'firstTurnCommentIds', case
+            when c."firstTurnQueuedInput" ->> 'schema' = 'paperclip.first-turn-queued-input.v1'
+              and c."firstTurnQueuedInput" ->> 'runId' = ${heartbeatRuns.id}::text
+              and c."firstTurnQueuedInput" ->> 'claimedAt' is not null
+              and jsonb_typeof(c."firstTurnQueuedInput" -> 'commentIds') = 'array'
+              and exists (select 1 from ${heartbeatRunEvents} accepted
+                where accepted.company_id = ${heartbeatRuns.companyId} and accepted.run_id = ${heartbeatRuns.id}
+                  and accepted.event_type in ('turn.accepted', 'turn.started'))
+            then (select jsonb_agg(sealed_comment.id::text order by sealed.position)
+              from (select case when raw.id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                  then raw.id::uuid end as id, raw.position
+                from jsonb_array_elements_text(c."firstTurnQueuedInput" -> 'commentIds')
+                  with ordinality as raw(id, position)) sealed
+              join ${issueComments} sealed_comment on sealed_comment.id = sealed.id
+                and sealed_comment.company_id = ${heartbeatRuns.companyId}
+              where (c."firstTurnQueuedInput" ->> 'claimedAt')::timestamptz
+                >= date_trunc('milliseconds', sealed_comment.updated_at)) end,
+          'queuedCommentSourceWakeIds', c."queuedCommentSourceWakeIds",
+          'triggeringChatInputId', case when c."wakeReason" #>> '{}' = 'issue_commented'
+            then coalesce(c."interactionId", c."wakeCommentId", c."commentId") end,
+          'wakeCommentId', c."wakeCommentId",
+          'contextCommentId', c."commentId",
+          'contextIssueId', c."issueId" #>> '{}',
+          'taskRetryRequestId', c."taskRetryRequestId",
+          'execCtx', jsonb_build_object(
+            'issueId', c."issueId",
+            'wakeReason', c."wakeReason",
+            'failureRetriesBeforeAiConnectionWait', c."failureRetriesBeforeAiConnectionWait",
+            'failureRetriesBeforeWorkspaceWait', c."failureRetriesBeforeWorkspaceWait",
+            'executionRetryAccounting', c."executionRetryAccounting"
+          )
+        )
+        from (select ${heartbeatRuns.contextSnapshot} as raw offset 0) _raw,
+        lateral jsonb_to_record(
+          case when jsonb_typeof(_raw.raw) = 'object' then _raw.raw else '{}'::jsonb end
+        ) as c(
+          "wakeCommentIds" jsonb,
+          "firstTurnQueuedInput" jsonb,
+          "queuedCommentSourceWakeIds" jsonb,
+          "wakeReason" jsonb,
+          "interactionId" text,
+          "wakeCommentId" text,
+          "commentId" text,
+          "issueId" jsonb,
+          "taskRetryRequestId" text,
+          "failureRetriesBeforeAiConnectionWait" jsonb,
+          "failureRetriesBeforeWorkspaceWait" jsonb,
+          "executionRetryAccounting" jsonb
+        )
+      )
+    end
+  `.as("_ctxBundle");
 
   function countValue(value: unknown) {
     const parsed = Number(value ?? 0);
@@ -461,30 +567,71 @@ export function activityService(db: Db) {
       and ${heartbeatRuns.errorCode} = 'native_provider_model_rejected' then left(${heartbeatRuns.error}, 2000)
       when ${heartbeatRuns.status} = 'failed' and ${heartbeatRuns.error} = 'This credential is not shared with the responsible user'
       then 'This credential is not shared with the responsible user' else null end`,
-    usageJson: summarizedUsageJson, resultJson: summarizedResultJson(viewerUserId),
-    failureCause: sql<string | null>`case when jsonb_typeof(${heartbeatRuns.resultJson} -> 'failureCause') = 'string'
-      then left(${heartbeatRuns.resultJson} ->> 'failureCause', ${RUN_FAILURE_CAUSE_MAX_LENGTH + 1}) end`,
+    usageJson: summarizedUsageJson,
+    _resultBundle: summarizedResultBundle(viewerUserId),
+    _ctxBundle: summarizedContextBundle,
     logBytes: heartbeatRuns.logBytes, retryOfRunId: heartbeatRuns.retryOfRunId,
     scheduledRetryAt: heartbeatRuns.scheduledRetryAt, scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,
     scheduledRetryReason: heartbeatRuns.scheduledRetryReason, livenessState: heartbeatRuns.livenessState,
     livenessReason: heartbeatRuns.livenessReason, continuationAttempt: heartbeatRuns.continuationAttempt,
     lastUsefulActionAt: heartbeatRuns.lastUsefulActionAt, nextAction: heartbeatRuns.nextAction,
-    wakeCommentIds: sql<string[] | null>`${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds'`,
-    firstTurnCommentIds: acceptedFirstTurnCommentIdsSql(heartbeatRuns),
-    queuedCommentSourceWakeIds: sql<string[] | null>`${heartbeatRuns.contextSnapshot} -> 'queuedCommentSourceWakeIds'`,
-    triggeringChatInputId: sql<string | null>`case when ${heartbeatRuns.contextSnapshot} ->> 'wakeReason' = 'issue_commented'
-      then coalesce(${heartbeatRuns.contextSnapshot} ->> 'interactionId',
-        ${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId', ${heartbeatRuns.contextSnapshot} ->> 'commentId') end`,
-    wakeCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId'`,
-    contextCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'commentId'`,
-    contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
-    taskRetryRequestId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'taskRetryRequestId'`,
+    // Extra scalar columns required by `executionProjectionsForRuns`, stripped in `formatRun`.
+    _driverKind: heartbeatRuns.driverKind,
+    _executionControlDeadlineAt: heartbeatRuns.executionControlDeadlineAt,
+    _lastOutputAt: heartbeatRuns.lastOutputAt,
+    _nativeIssueId: heartbeatRuns.nativeIssueId,
+    _processPid: heartbeatRuns.processPid,
   });
 
   const sampleProjectedRunSelect = (viewerUserId: string | null) =>
     db.select({ runId: heartbeatRuns.id, ...runProjectionRestColumns(viewerUserId) }).from(heartbeatRuns)
       .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)));
   type ProjectedRunRow = Awaited<ReturnType<typeof sampleProjectedRunSelect>>[number];
+
+  function buildPreloadedExecutionRunFromProjected(
+    companyId: string,
+    run: ProjectedRunRow,
+  ): ExecutionProjectionRunInput {
+    const execCtx = run._ctxBundle?.execCtx;
+    const execResult = run._resultBundle?.execResult ?? null;
+    return {
+      id: run.runId,
+      companyId,
+      agentId: run.agentId,
+      finishedAt: run.finishedAt,
+      lastOutputAt: run._lastOutputAt,
+      lastUsefulActionAt: run.lastUsefulActionAt,
+      nextAction: run.nextAction,
+      runtimeMode: run.runtimeMode,
+      startedAt: run.startedAt,
+      status: run.status,
+      driverKind: run._driverKind,
+      errorCode: run.errorCode,
+      executionControlDeadlineAt: run._executionControlDeadlineAt,
+      nativeIssueId: run._nativeIssueId,
+      processPid: run._processPid,
+      retryOfRunId: run.retryOfRunId,
+      scheduledRetryAt: run.scheduledRetryAt,
+      scheduledRetryAttempt: run.scheduledRetryAttempt,
+      scheduledRetryReason: run.scheduledRetryReason,
+      contextSnapshot: execCtx
+        ? {
+            issueId: execCtx.issueId ?? null,
+            wakeReason: execCtx.wakeReason ?? null,
+            failureRetriesBeforeAiConnectionWait: execCtx.failureRetriesBeforeAiConnectionWait ?? null,
+            failureRetriesBeforeWorkspaceWait: execCtx.failureRetriesBeforeWorkspaceWait ?? null,
+            executionRetryAccounting: execCtx.executionRetryAccounting ?? null,
+          }
+        : {
+            issueId: null,
+            wakeReason: null,
+            failureRetriesBeforeAiConnectionWait: null,
+            failureRetriesBeforeWorkspaceWait: null,
+            executionRetryAccounting: null,
+          },
+      resultJson: execResult,
+    };
+  }
 
   function queryEnvironmentLeasesForRuns(companyId: string, runIds: string[]) {
     return queryActivityEnvironmentLeasesForRuns(db, companyId, runIds);
@@ -497,11 +644,18 @@ export function activityService(db: Db) {
     runsByIssue: ReadonlyMap<string, ProjectedRunRow[]>,
     precomputedExecutionProjections?: PrecomputedExecutionProjections,
     precomputedLeaseRows?: PrecomputedLeaseRows,
+    precomputedExecutionProjectionsLiveOnly = false,
   ) {
     const allRuns = [...runsByIssue.values()].flat();
     const runIds = [...new Set(allRuns.map((run) => run.runId))];
     if (runIds.length === 0) {
       return new Map([...runsByIssue.keys()].map((id) => [id, [] as Array<ReturnType<typeof formatRun>>]));
+    }
+    const preloadedByRunId = new Map<string, ExecutionProjectionRunInput>();
+    for (const run of allRuns) {
+      if (!preloadedByRunId.has(run.runId)) {
+        preloadedByRunId.set(run.runId, buildPreloadedExecutionRunFromProjected(companyId, run));
+      }
     }
     const exhaustionCandidateRunIds = [...new Set(
       allRuns
@@ -527,7 +681,7 @@ export function activityService(db: Db) {
     const leaseRowsQuery = precomputedLeaseRows ?? queryEnvironmentLeasesForRuns(companyId, runIds);
 
     const restoreFailureIssueIds = [...runsByIssue.entries()]
-      .filter(([issueId, issueRuns]) => UUID_PATTERN.test(issueId) && issueRuns.some((run) => hasWorkspaceRestoreFailure(run.resultJson)))
+      .filter(([issueId, issueRuns]) => UUID_PATTERN.test(issueId) && issueRuns.some((run) => hasWorkspaceRestoreFailure(run._resultBundle?.resultJson ?? null)))
       .map(([issueId]) => issueId);
     const savedPlansQuery = restoreFailureIssueIds.length
       ? db.select({ issueId: issueDocuments.issueId, revisionId: documentRevisions.id, runId: documentRevisions.createdByRunId })
@@ -538,8 +692,14 @@ export function activityService(db: Db) {
           .where(and(eq(issueDocuments.companyId, companyId), inUuidArray(issueDocuments.issueId, restoreFailureIssueIds), eq(issueDocuments.key, "plan")))
       : Promise.resolve([]);
 
-    const retryWakeId = (run: ProjectedRunRow) => run.taskRetryRequestId && UUID_PATTERN.test(run.taskRetryRequestId)
-      ? run.taskRetryRequestId : run.retryOfRunId ? run.wakeupRequestId : null;
+    const retryWakeId = (run: ProjectedRunRow) => {
+      const taskRetryRequestId = run._ctxBundle?.taskRetryRequestId ?? null;
+      return taskRetryRequestId && UUID_PATTERN.test(taskRetryRequestId)
+        ? taskRetryRequestId
+        : run.retryOfRunId
+          ? run.wakeupRequestId
+          : null;
+    };
     const retryWakeIds = [...new Set(allRuns.flatMap((run) => { const id = retryWakeId(run); return id ? [id] : []; }))];
     const retryWakesQuery = retryWakeIds.length
       ? db.select({
@@ -560,16 +720,26 @@ export function activityService(db: Db) {
           .where(and(eq(agentWakeupRequests.companyId, companyId), inUuidArray(agentWakeupRequests.id, retryWakeIds)))
       : Promise.resolve([]);
 
-    const executionProjectionsPromise = precomputedExecutionProjections
-      ? precomputedExecutionProjections.then(async (precomputed) => {
+    const hasLiveRuns = allRuns.some((run) => run.status === "queued" || run.status === "running");
+    const usePrecomputedProjections = Boolean(
+      precomputedExecutionProjections && (!precomputedExecutionProjectionsLiveOnly || hasLiveRuns),
+    );
+    const executionProjectionsPromise = usePrecomputedProjections
+      ? precomputedExecutionProjections!.then(async (precomputed) => {
           const missingRunIds = runIds.filter((id) => !precomputed.has(id));
           if (missingRunIds.length === 0) return precomputed;
-          const fetched = await executionProjectionsForRuns(db, companyId, missingRunIds, new Date(), { retryDatabaseReads: true });
+          const fetched = await executionProjectionsForRuns(db, companyId, missingRunIds, new Date(), {
+            retryDatabaseReads: true,
+            preloadedRuns: missingRunIds.map((id) => preloadedByRunId.get(id)!),
+          });
           const merged = new Map(precomputed);
           for (const [id, value] of fetched) merged.set(id, value);
           return merged;
         })
-      : executionProjectionsForRuns(db, companyId, runIds, new Date(), { retryDatabaseReads: true });
+      : executionProjectionsForRuns(db, companyId, runIds, new Date(), {
+          retryDatabaseReads: true,
+          preloadedRuns: runIds.map((id) => preloadedByRunId.get(id)!),
+        });
 
     const [exhaustionRows, leaseRows, executionByRunId, savedPlans, retryWakes, workPreviewsByRunId] = await Promise.all([
       exhaustionRowsQuery, leaseRowsQuery, executionProjectionsPromise, savedPlansQuery, retryWakesQuery, workPreviewsQuery,
@@ -583,7 +753,15 @@ export function activityService(db: Db) {
       const personName = wake?.requestedByActorType === "user" && actorId
         ? (wake.requestedByUserName?.trim() || activityActorFallbackName("user", actorId))
         : null;
-      return describeRunRetry(run, wake, personName);
+      return describeRunRetry(
+        {
+          retryOfRunId: run.retryOfRunId,
+          taskRetryRequestId: run._ctxBundle?.taskRetryRequestId ?? null,
+          invocationSource: run.invocationSource,
+        },
+        wake,
+        personName,
+      );
     };
     const retryExhaustedReasonByRunId = new Map<string, string>();
     for (const row of exhaustionRows) {
@@ -600,14 +778,34 @@ export function activityService(db: Db) {
       const savedPlan = savedPlanByIssueId.get(issueId);
       const leaseRow = leaseByRunId.get(run.runId);
       const workspacePath = leaseRow?.lease.workspacePath ?? null;
+      const {
+        _resultBundle,
+        _ctxBundle,
+        _driverKind: _dk,
+        _executionControlDeadlineAt: _ecda,
+        _lastOutputAt: _loa,
+        _nativeIssueId: _nid,
+        _processPid: _pp,
+        ...publicRun
+      } = run;
+      const rawResultJson = _resultBundle?.resultJson ?? null;
+      const rawFailureCause = _resultBundle?.failureCause ?? null;
       return {
-        ...run,
+        ...publicRun,
+        wakeCommentIds: _ctxBundle?.wakeCommentIds ?? null,
+        firstTurnCommentIds: _ctxBundle?.firstTurnCommentIds ?? null,
+        queuedCommentSourceWakeIds: _ctxBundle?.queuedCommentSourceWakeIds ?? null,
+        triggeringChatInputId: _ctxBundle?.triggeringChatInputId ?? null,
+        wakeCommentId: _ctxBundle?.wakeCommentId ?? null,
+        contextCommentId: _ctxBundle?.contextCommentId ?? null,
+        contextIssueId: _ctxBundle?.contextIssueId ?? null,
+        taskRetryRequestId: _ctxBundle?.taskRetryRequestId ?? null,
         workPreview: run.runtimeMode === "native" ? (workPreviewsByRunId.get(run.runId) ?? []) : [],
-        failureCause: normalizeRunFailureCause(run.failureCause),
-        resultJson: run.resultJson ? {
-          ...run.resultJson,
-          ...(Object.hasOwn(run.resultJson, "workspaceRestorePath") ? { workspaceRestorePath: safeWorkspaceRestorePath(run.resultJson.workspaceRestorePath) } : {}),
-          ...(hasWorkspaceRestoreFailure(run.resultJson) && savedPlan?.runId === run.runId ? { savedPlanRevisionId: savedPlan.revisionId } : {}),
+        failureCause: normalizeRunFailureCause(rawFailureCause),
+        resultJson: rawResultJson ? {
+          ...rawResultJson,
+          ...(Object.hasOwn(rawResultJson, "workspaceRestorePath") ? { workspaceRestorePath: safeWorkspaceRestorePath(rawResultJson.workspaceRestorePath) } : {}),
+          ...(hasWorkspaceRestoreFailure(rawResultJson) && savedPlan?.runId === run.runId ? { savedPlanRevisionId: savedPlan.revisionId } : {}),
         } : null,
         execution: executionByRunId.get(run.runId) ?? null,
         environment: leaseRow ? { id: leaseRow.environment.id, name: leaseRow.environment.name, driver: leaseRow.environment.driver } : null,
@@ -869,6 +1067,7 @@ export function activityService(db: Db) {
       options: {
         skipLivenessBackfill?: boolean;
         precomputedExecutionProjections?: PrecomputedExecutionProjections;
+        precomputedExecutionProjectionsLiveOnly?: boolean;
         conversationIssueIds?: ReadonlySet<string>;
       } = {},
     ) => {
@@ -909,6 +1108,7 @@ export function activityService(db: Db) {
         new Map([[issueId, runs]]),
         precomputedExecutionProjections,
         precomputedLeaseRows,
+        Boolean(options.precomputedExecutionProjections && options.precomputedExecutionProjectionsLiveOnly),
       );
       return enriched.get(issueId) ?? [];
     },
@@ -921,6 +1121,7 @@ export function activityService(db: Db) {
       options: {
         skipLivenessBackfill?: boolean;
         precomputedExecutionProjections?: PrecomputedExecutionProjections;
+        precomputedExecutionProjectionsLiveOnly?: boolean;
         conversationIssueIds?: ReadonlySet<string>;
       } = {},
     ) => {
@@ -952,7 +1153,13 @@ export function activityService(db: Db) {
         const { targetIssueId, ...run } = row;
         runsByIssue.get(targetIssueId)?.push(run);
       }
-      return enrichRunsForIssues(companyId, runsByIssue, options.precomputedExecutionProjections);
+      return enrichRunsForIssues(
+        companyId,
+        runsByIssue,
+        options.precomputedExecutionProjections,
+        undefined,
+        Boolean(options.precomputedExecutionProjections && options.precomputedExecutionProjectionsLiveOnly),
+      );
     },
 
     issuesForRun: async (runId: string, readCondition: SQL<boolean>, knownRun?: KnownRunForIssues) => {
