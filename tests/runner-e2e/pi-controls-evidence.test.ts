@@ -203,7 +203,7 @@ describe("Pi controls catalog admission", () => {
     expect(hashes).toEqual({
       "pi-native": "03dabff0ffeb29915deb0f495df6c1d8691d9de523b37d4c00ad335be01a93d3",
       "native-active-stop": "4654a2169bff96cf8377fdd62441f5cabea5c613f447e518830f6b1efd82c051",
-      "rich-acp-warm-continuity": "22881efc16bc99eb61d0f77d7d7c36f916be33948f5751c13f36aa7db12622ee",
+      "rich-acp-warm-continuity": "68f087eb5a7e037fd27082ff5b21679b8fed35d47e494b1415d9bf0568666e12",
       "extended-harnesses": "50452ec70c01388f6571df50c1b98b8262747a7dee7520ae63087d51f5791ef6",
     });
     expect(runnerMatrix.filter(c => c.profile.qualificationCandidate === "pi" && c.suite.id !== "pi-controls")).toHaveLength(22);

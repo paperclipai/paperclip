@@ -1315,7 +1315,7 @@ describe("PaperclipRunnerToolAuthority", () => {
         "one complete payload.questionSet",
       );
       expect(advertised.description).toContain(
-        "Paperclip renders it and authenticates the response",
+        "Paperclip applies the resolver policy and authenticates the response",
       );
       expect(advertised.description).toContain(
         "Preserve existing review gates",

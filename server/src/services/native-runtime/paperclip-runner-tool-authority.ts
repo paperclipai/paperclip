@@ -4366,7 +4366,7 @@ export class PaperclipRunnerToolAuthority {
       issue: typeof issues.$inferSelect;
       actor: typeof agents.$inferSelect;
     }, requireAcceptedReplay = false) => {
-        if (Object.hasOwn(input, "resolverPolicy")) {
+        if (!requireAcceptedReplay && Object.hasOwn(input, "resolverPolicy")) {
           throw unprocessable("Omit resolverPolicy from request_human_input. Paperclip applies the resolver policy.");
         }
         const suppliedPayload = interactionKind === "project_git_authorization"
@@ -4425,6 +4425,7 @@ export class PaperclipRunnerToolAuthority {
           sourceRunId: this.binding.runId,
           title: requiredString(input.title),
           summary: prompt,
+          ...(requireAcceptedReplay && input.resolverPolicy !== undefined ? { resolverPolicy: input.resolverPolicy } : {}),
           continuationPolicy: requiredString(input.continuationPolicy),
           payload: {
             ...normalizedPayload,
