@@ -3297,6 +3297,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           id: selectedPendingInput.key,
           anchoredInteractionId: mobileComposerInteractionId ?? undefined,
           label: selectedPendingInput.label,
+          isQuestion,
           hideLabel:
             selectedPendingInput.kind === "durable" &&
             selectedPendingInput.interaction.kind === "request_confirmation" &&

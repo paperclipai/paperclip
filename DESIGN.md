@@ -63,7 +63,7 @@ Task glyphs use saturated `--status-task-icon-*` colors. Pair them with `issueSt
 
 Priority is independent of status. From low to critical, use muted, amber, orange (`--priority-high`) and destructive red.
 
-With UI Refresh, use `brandChipBadge` for semantic chips and badges. The task icon supplies the tint and 1px border, and its companion label color keeps small text readable. Use neutral gray for metadata and blue for unread counts. Use `count-badge` for single-digit circles and wider capsules.
+With UI Refresh, use `brandChipBadge` for semantic chips and badges. The task icon supplies the tint and 1px border, and its companion label color keeps small text readable. Use neutral gray for metadata and blue for unread counts. Use `--interactive` for sidebar unread dots and question-mark icons on question cards. Use `count-badge` for single-digit circles and wider capsules.
 
 Use the matching surface token behind a tinted message. Errors pair `--destructive` with `--danger-surface`. A manual budget pause uses the pause icon and warning color. Reserve the red stop indicator for a hard limit. Follow the same roles in activity logs, transcript diffs, progress segments and board columns.
 
@@ -95,13 +95,13 @@ Use 36px controls for a fine pointer and 44px controls on small or touch screens
 
 Only one tooltip should be visible. Opening a task status hint dismisses the previous hint without moving keyboard focus. Preserve the link through pointer down and click. Touch taps go straight to the task.
 
-With UI Refresh enabled, keep pending questions and confirmations anchored above the composer while the conversation scrolls independently. Fold the card into its compact header once the reader scrolls more than 48px from the bottom. Restore it within 16px of the bottom. Keep the manual controls available and never leave a partially clipped form.
-
 ## Elevation & Depth
 
 Let rows share hairlines. Reserve `--shadow-segment` for the active segment, `--shadow-task-composer` for the composer and `--shadow-menu` for floating menus. Dialogs sit on a `--scrim` with `--shadow-dialog`.
 
 Give each inbox decision one raised surface. Apply `--shadow-decision` to the outer card only. In dark mode, `--decision-surface` is a step lighter than the page and a fine edge replaces the shadow. Use `--decision-inset` for supporting questions and documents. Selected answers use `--selected` and a filled marker.
+
+With UI Refresh enabled, keep pending questions anchored above the composer while the conversation scrolls independently. Only the collapse and expand controls should toggle the card between its full form and compact header.
 
 Task and chat composers keep the production 16px corner, padding and light shadow. The dark composer uses a borderless `--composer-surface` one step above decisions. Keep the send action neutral.
 

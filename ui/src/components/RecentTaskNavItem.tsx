@@ -31,6 +31,6 @@ export function RecentTaskNavItem({
   return <SidebarNavItem {...props} to={to ?? `/issues/${pathRef}`} linkHandlers={linkHandlers}
     labelClassName={cn(uiRefresh ? "font-normal" : task.isUnreadForMe && "font-semibold", ANALYTICS_WORK_CONTENT_CLASS, labelClassName)}
     trailing={<>{trailing}{task.isUnreadForMe && <span className="flex shrink-0 items-center" aria-label="Unread">
-      <span className="size-1.5 rounded-full bg-primary" aria-hidden="true" /><span className="sr-only">Unread</span>
+      <span className={cn("size-1.5 rounded-full", uiRefresh ? "bg-interactive" : "bg-primary")} aria-hidden="true" /><span className="sr-only">Unread</span>
     </span>}</>} />;
 }

@@ -4,9 +4,6 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useTakeoverScrollScrub } from "./useTakeoverScrollScrub";
 
-const flags = vi.hoisted(() => ({ uiRefresh: false }));
-vi.mock("@/lib/ui-refresh", () => flags);
-
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 function mockGeometry(el: HTMLElement, metrics: { clientHeight?: number; scrollHeight?: number; height?: number }) {
@@ -36,6 +33,7 @@ interface HarnessProps {
   active?: boolean;
   mobile?: boolean;
   reducedMotion?: boolean;
+  resizeOnScroll?: boolean;
   manualCollapsed?: boolean;
   withThread?: boolean;
   takeoverKey?: string;
@@ -45,6 +43,7 @@ function ScrubHarness({
   active = true,
   mobile = false,
   reducedMotion = false,
+  resizeOnScroll,
   manualCollapsed = false,
   withThread = true,
   takeoverKey = "takeover-1",
@@ -56,6 +55,7 @@ function ScrubHarness({
     active,
     mobile,
     reducedMotion,
+    resizeOnScroll,
     manualCollapsed,
     takeoverKey,
     takeoverRef,
@@ -100,7 +100,6 @@ describe("useTakeoverScrollScrub", () => {
   let originalCancelRaf: typeof cancelAnimationFrame;
 
   beforeEach(() => {
-    flags.uiRefresh = false;
     container = document.createElement("div");
     document.body.appendChild(container);
     originalRaf = window.requestAnimationFrame;
@@ -145,6 +144,23 @@ describe("useTakeoverScrollScrub", () => {
     return { thread, scroller, dock, takeover, body };
   }
 
+  it.each([false, true])("keeps a fixed card docked and interactive while the conversation scrolls (mobile=%s)", (mobile) => {
+    const { thread, scroller, takeover, body } = mountWithGeometry({ mobile, resizeOnScroll: false });
+    expect(thread?.dataset.takeoverScrollScrub).toBe("true");
+
+    for (const distance of [110, 600, 0]) {
+      act(() => {
+        scroller!.scrollTop = 1200 - distance;
+        scroller!.dispatchEvent(new Event("scroll"));
+      });
+      expect(takeover.dataset.scrubbedCompact).toBe("false");
+      expect(takeover.style.padding).toBe("");
+      expect(body.style.maxHeight).toBe("");
+      expect(body.style.opacity).toBe("");
+      expect(body.inert).toBe(false);
+    }
+  });
+
   it("activates overlay mode on thread and scrubs 1:1 on desktop scroll up and back down", () => {
     const { thread, scroller, takeover, body } = mountWithGeometry();
     expect(thread?.dataset.takeoverScrollScrub).toBe("true");
@@ -180,28 +196,6 @@ describe("useTakeoverScrollScrub", () => {
     expect(body.style.opacity).toBe("");
     expect(body.inert).toBe(false);
     expect(takeover.dataset.scrubbedCompact).toBe("false");
-  });
-
-  it.each([false, true])("folds completely at a threshold and stays stable near it (mobile=%s)", (mobile) => {
-    flags.uiRefresh = true;
-    const { thread, scroller, takeover, body } = mountWithGeometry({ mobile });
-    expect(thread?.dataset.takeoverScrollScrub).toBe("true");
-    const scroll = (distance: number, compact: boolean) => {
-      act(() => {
-        scroller!.scrollTop = 1200 - distance;
-        scroller!.dispatchEvent(new Event("scroll"));
-      });
-      expect(takeover.dataset.scrubbedCompact).toBe(String(compact));
-      expect(body.style.maxHeight).toBe(compact ? "0px" : "");
-      expect(body.style.opacity).toBe(compact ? "0" : "");
-      expect(body.inert).toBe(compact);
-    };
-    scroll(32, false);
-    scroll(50, true);
-    scroll(32, true);
-    scroll(16, false);
-    scroll(600, true);
-    scroll(0, false);
   });
 
   it("lets tall scrollable desktop takeover cards scroll internally before forwarding wheel to the thread", () => {

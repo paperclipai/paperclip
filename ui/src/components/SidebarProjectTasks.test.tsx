@@ -114,7 +114,7 @@ describe("SidebarProjectTasks", () => {
     );
     expect(container.textContent).toContain("Sidebar project task");
     expect(container.querySelector("a .truncate")?.classList.contains("font-normal")).toBe(true);
-    expect(container.querySelector('[aria-label="Unread"]')).toBeTruthy();
+    expect(container.querySelector('[aria-label="Unread"] .bg-interactive')).toBeTruthy();
     await act(async () => {
       queryClient.setQueryData([...queryKeys.issues.detail("TSK-1"), "core"], {
         id: "issue-1", identifier: "TSK-1", title: "Sidebar project task", companyId: "company-1",
