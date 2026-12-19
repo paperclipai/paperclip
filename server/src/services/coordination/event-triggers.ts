@@ -396,37 +396,34 @@ export async function bufferMatchingReviewEventTriggersInTx(params: {
   recordRequirementId: string;
   reviewEventType: ReviewEventType;
   afterView: CanonicalRecordView;
+  recordSourceTrust?: SourceTrustMetadata | null;
   note?: string | null;
   now?: Date;
 }): Promise<void> {
-  const {
-    tx,
-    companyId,
-    databaseId,
-    recordId,
-    requirementId,
-    recordRequirementId,
-    reviewEventType,
-    afterView,
-  } = params;
+  const { tx, companyId, databaseId, recordId, requirementId, recordRequirementId, reviewEventType, afterView } = params;
   const now = params.now ?? new Date();
   const nowIso = now.toISOString();
-
   const triggers = await tx
-    .select({ trigger: routineEventTriggers })
+    .select({ trigger: routineEventTriggers, assigneeAgentId: routines.assigneeAgentId, projectId: routines.projectId })
     .from(routineEventTriggers)
     .innerJoin(routines, eq(routines.id, routineEventTriggers.routineId))
-    .where(
-      and(
-        eq(routineEventTriggers.companyId, companyId),
-        eq(routineEventTriggers.watchDatabaseId, databaseId),
-        eq(routineEventTriggers.kind, "review_event"),
-        eq(routineEventTriggers.enabled, true),
-        eq(routines.status, "active"),
-      ),
-    );
-
-  for (const { trigger } of triggers) {
+    .where(and(
+      eq(routineEventTriggers.companyId, companyId),
+      eq(routineEventTriggers.watchDatabaseId, databaseId),
+      eq(routineEventTriggers.kind, "review_event"),
+      eq(routineEventTriggers.enabled, true),
+      eq(routines.status, "active"),
+    ));
+  if (triggers.length === 0) return;
+  const resolvedSourceTrust = params.recordSourceTrust !== undefined
+    ? params.recordSourceTrust
+    : await tx.select({ sourceTrust: records.sourceTrust }).from(records)
+        .where(and(eq(records.companyId, companyId), eq(records.id, recordId))).limit(1)
+        .then((rows) => rows[0]?.sourceTrust ?? null);
+  const eligibleTriggers = await filterRecordEventTriggersForTrustInTx({
+    tx, companyId, triggers, recordSourceTrust: resolvedSourceTrust,
+  });
+  for (const { trigger } of eligibleTriggers) {
     if (trigger.watchRequirementId && trigger.watchRequirementId !== requirementId) continue;
     if (!(trigger.eventTypes ?? []).includes(reviewEventType)) continue;
 

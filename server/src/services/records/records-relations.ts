@@ -31,6 +31,7 @@ import {
 import {
   isLowTrustRecordActor,
   resolveRecordWriteSourceTrust,
+  shouldRedactQuarantinedRecordForActor,
 } from "./trust-policy.js";
 import {
   hydrateCompanyRecordDetailInTx,
@@ -156,8 +157,9 @@ export async function resolveTargetRecordIdsInTx(params: {
   rawTargets: readonly string[];
   col: Pick<RecordColumnRow, "id" | "key" | "name">;
   fieldPath?: string;
+  actor?: RecordServiceActor;
 }): Promise<string[]> {
-  const { tx, companyId, targetDatabaseId, rawTargets, col } = params;
+  const { tx, companyId, targetDatabaseId, rawTargets, col, actor } = params;
   if (rawTargets.length === 0) return [];
   const basePath = params.fieldPath ?? `properties.${col.key}`;
 
@@ -188,6 +190,7 @@ export async function resolveTargetRecordIdsInTx(params: {
             id: records.id,
             recordKey: records.recordKey,
             title: records.title,
+            sourceTrust: records.sourceTrust,
           })
           .from(records)
           .where(
@@ -206,6 +209,9 @@ export async function resolveTargetRecordIdsInTx(params: {
 
   for (const row of candidates) {
     byId.set(row.id.toLowerCase(), row.id);
+    if (shouldRedactQuarantinedRecordForActor(row.sourceTrust, actor)) {
+      continue;
+    }
     if (row.recordKey) {
       byRecordKey.set(row.recordKey, row.id);
     }
@@ -458,6 +464,7 @@ export async function applyRelationOperationsInTx(params: {
         targetDatabaseId: col.relationTargetDatabaseId,
         rawTargets: op.targets,
         col,
+        actor,
       });
     } else {
       const addIds =
@@ -469,6 +476,7 @@ export async function applyRelationOperationsInTx(params: {
               rawTargets: op.add,
               col,
               fieldPath: `properties.${col.key}.add`,
+              actor,
             })
           : [];
       let removeSet: Set<string>;
@@ -502,6 +510,7 @@ export async function applyRelationOperationsInTx(params: {
             rawTargets: op.remove,
             col,
             fieldPath: `properties.${col.key}.remove`,
+            actor,
           }),
         );
       }

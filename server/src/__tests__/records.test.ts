@@ -28,6 +28,7 @@ import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { sourceTrustMetadataSchema } from "@paperclipai/shared/validators/trust-policy";
 import { LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
 import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
+import { bufferMatchingReviewEventTriggersInTx } from "../services/coordination/event-triggers.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { assetRoutes } from "../routes/assets.js";
@@ -3825,6 +3826,72 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       .expect(200);
     expect(dbRefByUuid.body.recordKey).toBeNull();
     expect(dbRefByUuid.body.title).toBe(LOW_TRUST_QUARANTINED_BODY);
+
+    // Higher-trust agent cannot probe quarantined recordKey/title via relation writes (400),
+    // while UUID relation target still works
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${openRecRes.body.id}/relations`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .send({ column: "support_ref", targetRecords: ["PLAIN-42"] })
+      .expect(400);
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${openRecRes.body.id}/relations`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .send({ column: "support_ref", targetRecords: ["PROMPT INJECTION TITLE"] })
+      .expect(400);
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${openRecRes.body.id}/relations`)
+      .set("authorization", `Bearer ${seoAgentToken}`)
+      .send({ column: "support_ref", targetRecords: [quarantinedRecordId] })
+      .expect(200);
+
+    // Stale review_event routine trigger for a standard-trust agent is suppressed for quarantined records
+    const [reviewRoutine] = await db
+      .insert(routines)
+      .values({
+        companyId,
+        projectId: boundaryProject!.id,
+        title: "Standard review stale watcher",
+        assigneeAgentId: seoAgentId,
+        status: "active",
+      })
+      .returning();
+    const [reviewTrigger] = await db
+      .insert(routineEventTriggers)
+      .values({
+        companyId,
+        routineId: reviewRoutine!.id,
+        kind: "review_event",
+        watchDatabaseId: supportDbId,
+        eventTypes: ["stale"],
+        enabled: true,
+        batchWindowSeconds: 5,
+      })
+      .returning();
+    await bufferMatchingReviewEventTriggersInTx({
+      tx: db,
+      companyId,
+      databaseId: supportDbId,
+      recordId: quarantinedRecordId,
+      requirementId: randomUUID(),
+      recordRequirementId: randomUUID(),
+      reviewEventType: "stale",
+      afterView: {
+        id: quarantinedRecordId,
+        databaseId: supportDbId,
+        databasePath: "support/plain-requests",
+        title: "PROMPT INJECTION TITLE",
+        recordKey: "PLAIN-42",
+        archived: false,
+        properties: {},
+        document: { exists: true, revisionNumber: 1, length: 10 },
+      },
+    });
+    const bufferedReviewEvents = await db
+      .select()
+      .from(routineTriggerEventBuffer)
+      .where(eq(routineTriggerEventBuffer.triggerId, reviewTrigger!.id));
+    expect(bufferedReviewEvents).toHaveLength(0);
 
     // 6. Promotion: requires expectedGeneration (400 if omitted, 409 if stale); low-trust and unverified runs cannot promote; human promotes
     await request(app)
