@@ -600,7 +600,7 @@ export function useLiveRunTranscripts({
   useEffect(() => {
     const prev = streamLifecycleRef.current;
     if (!enabled || !visible) {
-      hasPausedOnceRef.current = true;
+      if (prev.wasActive) hasPausedOnceRef.current = true;
       preInitialSubscriptionRunIdsRef.current.clear();
       streamLifecycleRef.current = { wasActive: false, wasHealthy: false, lastHealthyEpoch: null };
       return;

@@ -503,4 +503,63 @@ describe("useLiveRunTranscripts abort lifecycle", () => {
     container.remove();
     queryClient.clear();
   });
+
+  it("still arms first-subscription catch-up when a tab mounts hidden before becoming visible", async () => {
+    vi.spyOn(instanceSettingsApi, "getGeneral").mockResolvedValue({
+      censorUsernameInLogs: false,
+    } as Awaited<ReturnType<typeof instanceSettingsApi.getGeneral>>);
+
+    const logSpy = vi.spyOn(heartbeatsApi, "log").mockImplementation(async (runId, offset = 0) => ({
+      runId,
+      store: "local_file",
+      logRef: `${runId}.log`,
+      content: offset === 0 ? "initial-bytes\n" : "",
+    }));
+
+    visibilityState.visible = false;
+    streamState.healthy = false;
+    streamState.epoch = 0;
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+
+    const runs: RunTranscriptSource[] = [
+      { id: "run-live", status: "running", adapterType: "codex_local" },
+    ];
+
+    const renderHarness = () =>
+      act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <TranscriptHarness runs={runs} enableRealtimeUpdates />
+          </QueryClientProvider>,
+        );
+      });
+
+    await renderHarness();
+    expect(logSpy).not.toHaveBeenCalled();
+
+    visibilityState.visible = true;
+    await renderHarness();
+    await vi.waitFor(() => {
+      expect(logSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(logSpy).toHaveBeenLastCalledWith("run-live", 0, 256_000, expect.any(Object));
+
+    streamState.healthy = true;
+    streamState.epoch = 1;
+    await renderHarness();
+
+    await vi.waitFor(() => {
+      expect(logSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(logSpy).toHaveBeenLastCalledWith("run-live", 14, 256_000, expect.any(Object));
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    queryClient.clear();
+  });
 });
