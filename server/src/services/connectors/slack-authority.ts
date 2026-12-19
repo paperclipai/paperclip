@@ -61,6 +61,8 @@ export function registerSlackTaskAuthority(
     if (authorities.get(db) === registration) authorities.delete(db);
   };
 }
+type SlackRunOriginResult = Awaited<ReturnType<typeof loadSlackRunOrigin>>;
+
 type SlackPreparationScope = {
   db: Db;
   companyId: string;
@@ -69,6 +71,7 @@ type SlackPreparationScope = {
   candidates: Map<string, Promise<Array<{ id: string; connectionId: string }>>>;
   authorities: Map<string, Promise<SlackTaskAuthority>>;
   authorizations: Map<string, Promise<SlackTaskAuthorization>>;
+  runOrigins: Map<string, Promise<SlackRunOriginResult>>;
 };
 
 const preparationScopes = new AsyncLocalStorage<SlackPreparationScope>();
@@ -101,6 +104,7 @@ export function withSlackPreparationScope<T>(
       candidates: new Map(),
       authorities: new Map(),
       authorizations: new Map(),
+      runOrigins: new Map(),
     },
     action,
   );
@@ -148,6 +152,7 @@ export function invalidateSlackPreparationAuthority(
   if (!scope) return;
   scope.authorities.clear();
   scope.authorizations.clear();
+  scope.runOrigins.clear();
 }
 
 export async function resolveSlackTaskAuthority(
@@ -211,7 +216,7 @@ export async function resolveSlackTaskAuthorization(
 
 /** Follow only immutable controller provenance, stopping at the latest human message.
  * A board-authored message must not inherit an earlier Slack user's credentials. */
-export async function slackRunOrigin(db: Db, binding: SlackTaskBinding) {
+async function loadSlackRunOrigin(db: Db, binding: SlackTaskBinding) {
   let captured;
   if (binding.approvedInvocationId) {
     const [approved] = await db
@@ -240,27 +245,29 @@ export async function slackRunOrigin(db: Db, binding: SlackTaskBinding) {
       );
     if (!approved || !binding.identityContextId)
       throw forbidden("Slack approval is not executing for this task");
-    const [run] = await db
-      .select(runIdentityTaskFields)
-      .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.companyId, binding.companyId),
-          eq(heartbeatRuns.id, binding.runId),
-          eq(heartbeatRuns.agentId, binding.agentId),
+    const [[run], [context]] = await Promise.all([
+      db
+        .select(runIdentityTaskFields)
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, binding.companyId),
+            eq(heartbeatRuns.id, binding.runId),
+            eq(heartbeatRuns.agentId, binding.agentId),
+          ),
         ),
-      );
-    const [context] = await db
-      .select()
-      .from(runIdentityContexts)
-      .where(
-        and(
-          eq(runIdentityContexts.companyId, binding.companyId),
-          eq(runIdentityContexts.id, binding.identityContextId),
-          eq(runIdentityContexts.runId, binding.runId),
-          eq(runIdentityContexts.status, "accepted"),
+      db
+        .select()
+        .from(runIdentityContexts)
+        .where(
+          and(
+            eq(runIdentityContexts.companyId, binding.companyId),
+            eq(runIdentityContexts.id, binding.identityContextId),
+            eq(runIdentityContexts.runId, binding.runId),
+            eq(runIdentityContexts.status, "accepted"),
+          ),
         ),
-      );
+    ]);
     if (
       !run ||
       !context ||
@@ -289,6 +296,26 @@ export async function slackRunOrigin(db: Db, binding: SlackTaskBinding) {
       "Slack tools require the bound task and an accepted linked user",
     );
   return { ...captured, sourceMessageId: await chatRunSourceMessageId(db, captured.run, { context: captured.context }) };
+}
+
+export async function slackRunOrigin(db: Db, binding: SlackTaskBinding): Promise<SlackRunOriginResult> {
+  const scope = !binding.approvedInvocationId ? matchingPreparationScope(db, binding) : null;
+  const originKey = scope
+    ? JSON.stringify([binding.companyId, binding.agentId, binding.runId, binding.issueId, binding.identityContextId ?? ""])
+    : null;
+  if (scope && originKey) {
+    const cached = scope.runOrigins.get(originKey);
+    if (cached) return cached;
+  }
+  if (scope && originKey) {
+    const pending = loadSlackRunOrigin(db, binding).catch((error) => {
+      if (scope.runOrigins.get(originKey) === pending) scope.runOrigins.delete(originKey);
+      throw error;
+    });
+    scope.runOrigins.set(originKey, pending);
+    return pending;
+  }
+  return loadSlackRunOrigin(db, binding);
 }
 
 /** Enumerate only this agent's connections; each still needs live run/user authority. */
