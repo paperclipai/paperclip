@@ -3,6 +3,8 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agentConfigRevisions,
+  agents,
+  chatEndpoints,
   companySecrets,
   companySkills,
   connectionGrantDelegations,
@@ -11,6 +13,7 @@ import {
   projects,
   toolApplications,
   toolCatalogEntries,
+  toolConnectionInstalls,
   toolConnections,
   toolMcpSkills,
   toolProfileBindings,
@@ -73,7 +76,7 @@ describeEmbedded("WarmTurnPrepareCache watermark fast-path and query plan", () =
       })),
     ).returning();
 
-    await db.insert(toolCatalogEntries).values(
+    const catalogRows = await db.insert(toolCatalogEntries).values(
       Array.from({ length: 1200 }, (_, i) => ({
         companyId: f.companyId,
         applicationId: appRows[i % appRows.length]!.id,
@@ -84,6 +87,53 @@ describeEmbedded("WarmTurnPrepareCache watermark fast-path and query plan", () =
         description: "Tool description ".repeat(20),
         versionHash: `vh-${i}`,
         status: "active" as const,
+      })),
+    ).returning();
+
+    const otherAgents = await db.insert(agents).values(
+      Array.from({ length: 10 }, (_, i) => ({
+        companyId: f.companyId,
+        name: `Other Bot ${i}`,
+        adapterType: "paperclip_runner" as const,
+        status: "idle" as const,
+        adapterConfig: { provider: "codex" },
+        runtimeConfig: {},
+      })),
+    ).returning();
+
+    const channelConnRows = await db.insert(toolConnections).values(
+      Array.from({ length: 40 }, (_, i) => ({
+        companyId: f.companyId,
+        applicationId: appRows[i % appRows.length]!.id,
+        name: `Channel Conn ${i}`,
+        uid: `ch-conn-${i}-${randomUUID().slice(0, 8)}`,
+        connectionPurpose: "channel" as const,
+        transport: "chat_sdk" as const,
+        status: "active" as const,
+        healthStatus: "healthy" as const,
+        enabled: true,
+        config: { provider: "discord", idx: i },
+        transportConfig: { provider: "discord", idx: i },
+      })),
+    ).returning();
+
+    await db.insert(chatEndpoints).values(
+      channelConnRows.map((c, i) => ({
+        companyId: f.companyId,
+        connectionId: c.id,
+        provider: "discord" as const,
+        publicId: `ep-${i}-${randomUUID().slice(0, 8)}`,
+        status: "active" as const,
+        assignedAgentId: otherAgents[i % otherAgents.length]!.id,
+      })),
+    );
+
+    await db.insert(toolConnectionInstalls).values(
+      connRows.slice(0, 50).map((c, i) => ({
+        companyId: f.companyId,
+        connectionId: c.id,
+        targetType: "agent" as const,
+        targetId: otherAgents[i % otherAgents.length]!.id,
       })),
     );
 
@@ -110,9 +160,10 @@ describeEmbedded("WarmTurnPrepareCache watermark fast-path and query plan", () =
       Array.from({ length: 1500 }, (_, i) => ({
         companyId: f.companyId,
         profileId: profileRows[i % profileRows.length]!.id,
-        selectorType: "connection" as const,
-        applicationId: appRows[i % appRows.length]!.id,
-        connectionId: connRows[i % connRows.length]!.id,
+        selectorType: (i % 2 === 0 ? "connection" : "catalog_entry") as "connection" | "catalog_entry",
+        applicationId: i % 2 === 0 ? appRows[i % appRows.length]!.id : null,
+        connectionId: i % 2 === 0 ? connRows[i % connRows.length]!.id : null,
+        catalogEntryId: i % 2 === 1 ? catalogRows[i % catalogRows.length]!.id : null,
         effect: "include" as const,
       })),
     );
@@ -265,8 +316,18 @@ describeEmbedded("WarmTurnPrepareCache watermark fast-path and query plan", () =
     }
     const profileBindingScans = planLines.filter((line) => line.includes("on tool_profile_bindings"));
     expect(profileBindingScans.length).toBe(1);
+    const profileEntryScans = planLines.filter((line) => line.includes("on tool_profile_entries"));
+    expect(profileEntryScans.length).toBe(1);
+    const wmStartIdx = planLines.findIndex((line) => line.includes("CTE tool_connections_wm"));
+    const wmNextCteIdx = planLines.findIndex((line, idx) => idx > wmStartIdx && line.includes("CTE "));
+    const wmPlanBlock = wmStartIdx >= 0 ? planLines.slice(wmStartIdx, wmNextCteIdx > wmStartIdx ? wmNextCteIdx : undefined) : [];
+    expect(wmPlanBlock.some((line) => line.includes("Nested Loop"))).toBe(false);
+    const planningLine = planLines.find((line) => line.startsWith("Planning Time:")) ?? "";
     const executionLine = planLines.find((line) => line.startsWith("Execution Time:")) ?? "";
-    console.log(`[warm-cache-validate-bench] warmWallMs=${warmMs.toFixed(2)} ${executionLine}`);
+    const execMatch = /Execution Time:\s*([0-9.]+)\s*ms/.exec(executionLine);
+    const execMs = execMatch ? Number(execMatch[1]) : Number.POSITIVE_INFINITY;
+    console.log(`[warm-cache-validate-bench] warmWallMs=${warmMs.toFixed(2)} ${planningLine} | ${executionLine}`);
+    expect(execMs).toBeLessThan(50);
   }, 60_000);
 
   it("detects raw updates without updated_at changes via xmin/ctid watermarks and self-heals watermarks after harmless OAuth refresh", async () => {
