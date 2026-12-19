@@ -3462,10 +3462,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     !comments.some(comment => comment.id === scrollCommentId) && expiredScrollWaitKey !== scrollWaitKey);
   const readyForImmediateReveal = Boolean(
     preferImmediateReveal &&
-    !coreHistoryPending &&
+    (conversationMode ? !savedHistoryPending : !coreHistoryPending) &&
     !scrollTargetPending &&
     !scrollNavigation.hash &&
-    document.fonts?.status !== "loading",
+    (conversationMode || document.fonts?.status !== "loading"),
   );
   const [revealedHistoryKey, setRevealedHistoryKey] = useState<string | null | undefined>(() =>
     readyForImmediateReveal ? historyKey : undefined,
