@@ -1220,17 +1220,17 @@ describe("claude execute", () => {
     expect(calls).toBe(2);
   });
 
-  it("allows remote session resumes when saved cwd is the host workspace", () => {
-    expect(claudeSessionCwdMatchesExecutionTarget({
+  it("allows remote session resumes when saved cwd is the host workspace", async () => {
+    await expect(claudeSessionCwdMatchesExecutionTarget({
       runtimeSessionCwd: "/host/workspace",
       effectiveExecutionCwd: "/remote/workspace",
       executionTargetIsRemote: true,
-    })).toBe(true);
-    expect(claudeSessionCwdMatchesExecutionTarget({
+    })).resolves.toBe(true);
+    await expect(claudeSessionCwdMatchesExecutionTarget({
       runtimeSessionCwd: "/host/workspace",
       effectiveExecutionCwd: "/remote/workspace",
       executionTargetIsRemote: false,
-    })).toBe(false);
+    })).resolves.toBe(false);
   });
 
   it.each(["unchanged", "added", "removed"])("resumes a stable Claude prompt bundle with %s MCP tools", async (change) => {
