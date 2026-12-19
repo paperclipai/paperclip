@@ -4,7 +4,6 @@ import { skillPackageStore, withSkillPackageReadScope, type StoredSkillVersion }
 import { readInstalledSkills } from "../../modules/skills/index.js";
 import { skillAccessService } from "../skill-access.js";
 import { readFileWithinFolder } from "@paperclipai/adapter-utils/folder-files";
-import { ensureSkillCacheDirectory } from "../skill-version-cache.js";
 import { runtimeAssetPaths, withRuntimeAssetUse, removeRuntimeAssetTree } from "./runtime-asset-retention.js";
 import {
   cachedSkillAsset,
@@ -106,7 +105,7 @@ async function awaitAllSettledOrThrow(promises: readonly Promise<unknown>[]): Pr
 const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const safeRelativePath = (value: string, label: string) => {
   const normalized = value.replaceAll("\\", "/");
-  if (!normalized || normalized.includes("\0") || normalized.startsWith("/") || normalized.split("/").some((part) => !part || part === "." || part === "..")) {
+  if (!normalized || /^[a-z]:/i.test(normalized) || normalized.includes("\0") || normalized.startsWith("/") || normalized.split("/").some((part) => !part || part === "." || part === "..")) {
     throw new Error(`${label} must stay within its bundle root`);
   }
   return normalized;
@@ -293,10 +292,21 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection, ki
     if (!locked) return withRuntimeAssetUse(digest, publishOrReuse, true);
     forgetPublishedAsset(digest, manifestDigest);
     await measureRunPhase("runtime_context.asset_materialize", async () => {
-      await Promise.all([ensureSkillCacheDirectory(path.dirname(staging), true), ensureSkillCacheDirectory(path.dirname(manifest), true)]);
+      // The digest lock already checked the asset root. Validate only the
+      // two child directories we use for this publication.
+      await Promise.all([path.dirname(staging), path.dirname(manifest)].map(async dir => {
+        try { await fs.mkdir(dir, { mode: 0o700 }); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !(await fs.lstat(dir)).isDirectory()) throw error;
+        }
+      }));
       // Only the lock holder owns this staging area, including crash leftovers.
-      await removeRuntimeAssetTree(staging);
-      await fs.mkdir(staging, { mode: 0o700 });
+      try { await fs.mkdir(staging, { mode: 0o700 }); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        await removeRuntimeAssetTree(staging);
+        await fs.mkdir(staging, { mode: 0o700 });
+      }
       const stagingRoot = path.join(staging, "files");
       const index = path.join(staging, "manifest.json");
       try {
@@ -304,7 +314,7 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection, ki
         if (Array.isArray(files)) {
           const digestByPath = new Map(manifestFiles.map((file) => [file.path, file.sha256]));
           const parentDirs = new Set<string>();
-          for (const file of files) {
+          for (const file of manifestFiles) {
             const dir = path.dirname(path.join(stagingRoot, file.path));
             if (dir !== stagingRoot) parentDirs.add(dir);
           }
@@ -357,8 +367,10 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection, ki
           fs.lstat(rootPath, { bigint: true }), fs.lstat(manifest, { bigint: true }),
         ]);
         rememberPublishedAsset(bundle, snapshot, fileStatSignature(manifestStat), dirStatSignature(rootStat));
-      } finally {
+        await fs.rmdir(staging);
+      } catch (error) {
         await removeRuntimeAssetTree(staging);
+        throw error;
       }
     }, { fileCount, bytes: totalBytes });
     return bundle;
@@ -376,7 +388,7 @@ export async function describeSkillVersion(db: Db, version: StoredSkillVersion, 
 
 export async function installSkillVersion(db: Db, version: StoredSkillVersion,
   admitted?: NativeRuntimeAssetReference, repairPath?: string) {
-  const projection = await skillPackageRuntime(db).prepare(version);
+  const projection = await skillPackageRuntime(db).prepare(version, true);
   return materializeAssetInternal(projection, "skill", admitted, repairPath);
 }
 

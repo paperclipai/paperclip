@@ -93,7 +93,7 @@ export function skillPackageRuntime(db: Db) {
 
   // Resolve the committed file list before opening the package. Only a publisher
   // that actually needs to fill a staging directory pays for the file bodies.
-  async function prepare(version: StoredSkillVersion) {
+  async function prepare(version: StoredSkillVersion, installing = false) {
     const packageId = version.repositorySnapshotId ?? version.packageSnapshotId;
     let manifest: SkillPackageManifest | undefined;
     const projected = await measureRunPhase("skills.repository.read", async (): Promise<ProjectedFile[]> => {
@@ -103,6 +103,8 @@ export function skillPackageRuntime(db: Db) {
           manifest = await store.manifest(version.companyId, packageId);
           return repositoryRuntimeFiles(manifest, version.repositorySkillPath, await wrapper(version));
         }
+        const single = installing && await store.installationFile(version);
+        if (single) return [single];
         manifest = await store.manifest(version.companyId, packageId);
         return mappedFiles(version, manifest);
       }
@@ -130,7 +132,9 @@ export function skillPackageRuntime(db: Db) {
       }
       if (!packageId || !manifest) return write(projected);
       const index = manifest;
-      if (!directoryAdapter) {
+      // Generating a missing legacy wrapper already opened the whole
+      // package. Reuse that verified tree instead of downloading it again.
+      if (!directoryAdapter && (!version.repositorySnapshotId || version.repositoryWrapper != null)) {
         // Each input is extracted once at its projected destination. An
         // additional alias (e.g. the adjacent policy) is copied locally.
         const destinations = new Map<string, string>();
@@ -148,7 +152,7 @@ export function skillPackageRuntime(db: Db) {
           await store.withArchive(version.companyId, packageId, async (archive, signal) => {
             extracting = true;
             await extractSkillPackageArchive(archive, staging, index, signal, destinations);
-          });
+          }, true);
           return write(extra, staging);
         } catch (error) {
           // Never overlay failed extraction with a second source. The existing

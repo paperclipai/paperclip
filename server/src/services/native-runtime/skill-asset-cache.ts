@@ -258,7 +258,6 @@ export async function installedSkillAvailable(bundle: NativeRuntimeAssetReferenc
   const target = runtimeAssetPaths(bundle.digest);
   if (bundle.rootPath !== target.bundle) return false;
   try {
-    await Promise.all([ensureSkillCacheDirectory(path.dirname(target.bundle)), ensureSkillCacheDirectory(path.dirname(target.manifest))]);
     const [root, manifest] = await Promise.all([
       fs.lstat(target.bundle, { bigint: true }), fs.lstat(target.manifest, { bigint: true }),
     ]);
@@ -268,6 +267,9 @@ export async function installedSkillAvailable(bundle: NativeRuntimeAssetReferenc
     if (cached?.manifestSignature === fileStatSignature(manifest)) {
       return (cached.rootSignature ?? cached.bundleSnapshot?.directories[0]?.signature) === rootSignature;
     }
+    // Only trust an unchanged pair of inodes. A new process or replacement
+    // also validates the parent directories before opening the manifest.
+    await Promise.all([ensureSkillCacheDirectory(path.dirname(target.bundle)), ensureSkillCacheDirectory(path.dirname(target.manifest))]);
     const signature = await verifyAndCaptureManifestSignature(target.manifest, bundle.manifestDigest);
     if (!signature) return false;
     rememberPublishedAsset(bundle, null, signature, rootSignature);
