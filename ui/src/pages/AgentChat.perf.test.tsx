@@ -14,6 +14,7 @@ import {
   adoptHardLoadChatBootstrap,
   CHAT_BOOTSTRAP_PRELOAD_LIMIT,
   CHAT_BOOTSTRAP_SHARE_DEADLINE_MS,
+  readFromIssueChatBootstrap,
   resetIssueChatBootstrapsForTest,
   type EarlyAgentChatBootstrapPayload,
 } from "@/lib/issue-chat-bootstrap";
@@ -1562,15 +1563,28 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
       );
     });
 
-    // Must NOT fire chat-bootstrap while early agent-chat bootstrap is in flight!
+    // Must NOT fire chat-bootstrap while early agent-chat bootstrap is in flight,
+    // AND downstream TaskDetailSurface readers must share the pending early request
+    // instead of firing separate per-endpoint fallbacks!
     expect(mocks.chatBootstrap).not.toHaveBeenCalled();
+    const fallbackReader = vi.fn(async () => chatIssue);
+    const sharedCorePromise = readFromIssueChatBootstrap(
+      client,
+      [...queryKeys.issues.detail(CHAT_ID), "core"],
+      CHAT_ID,
+      (item) => item.issue,
+      fallbackReader,
+    );
 
-    // Once early bootstrap resolves and seeds the cache, still 0 chat-bootstrap calls.
+    // Once early bootstrap resolves and seeds the cache, still 0 chat-bootstrap calls
+    // and the shared reader resolves from the early payload with 0 fallback calls.
     await act(async () => {
       resolveEarly(earlyPayload);
       await Promise.resolve();
       await Promise.resolve();
     });
+    await expect(sharedCorePromise).resolves.toEqual(chatIssue);
+    expect(fallbackReader).not.toHaveBeenCalled();
     expect(mocks.chatBootstrap).not.toHaveBeenCalled();
   });
 

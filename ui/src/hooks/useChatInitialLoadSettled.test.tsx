@@ -22,6 +22,7 @@ import { useTaskBrowsers } from "./useTaskBrowsers";
 import { useTaskPanelPeople } from "./useTaskPanelPeople";
 import {
   CHAT_CHROME_SETTLE_MAX_WAIT_MS,
+  hasAgentChatPainted,
   isAgentChatRoute,
   markAgentChatPainted,
   resetAgentChatPaintedForTest,
@@ -136,11 +137,18 @@ describe("useChatInitialLoadSettled", () => {
     });
     expect(states.at(-1)).toBe(false);
 
-    // Conversation messages commit -> markAgentChatPainted() fires -> flips true on the very next frame!
+    // Conversation messages commit -> markAgentChatPainted() waits for the two-frame paint boundary.
     await act(async () => {
       markAgentChatPainted();
+      await vi.advanceTimersByTimeAsync(16);
+    });
+    expect(hasAgentChatPainted()).toBe(false);
+    expect(states.at(-1)).toBe(false);
+
+    await act(async () => {
       await vi.advanceTimersByTimeAsync(20);
     });
+    expect(hasAgentChatPainted()).toBe(true);
     expect(states.at(-1)).toBe(true);
   });
 
@@ -162,7 +170,7 @@ describe("useChatInitialLoadSettled", () => {
 
     await act(async () => {
       markAgentChatPainted();
-      await vi.advanceTimersByTimeAsync(20);
+      await vi.advanceTimersByTimeAsync(40);
     });
     expect(states.at(-1)).toBe(true);
   });
@@ -290,11 +298,11 @@ describe("deferred sidebar/chrome/browsers queries on /chats/:agentRef", () => {
     // Fallback taxonomy icon renders immediately while provider icons are deferred.
     expect(container.querySelector('[data-testid="tool-icon"]')?.tagName.toLowerCase()).toBe("svg");
 
-    // Once conversation messages paint, all deferred queries load on the next frame!
+    // Once conversation messages pass the two-frame paint boundary, all deferred queries load!
     await act(async () => {
       markAgentChatPainted();
       finishBootstrap("ok");
-      await vi.advanceTimersByTimeAsync(30);
+      await vi.advanceTimersByTimeAsync(40);
     });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(20);
@@ -373,7 +381,7 @@ describe("deferred sidebar/chrome/browsers queries on /chats/:agentRef", () => {
     await act(async () => {
       markAgentChatPainted();
       finishBootstrap("ok");
-      await vi.advanceTimersByTimeAsync(30);
+      await vi.advanceTimersByTimeAsync(40);
     });
     expect(directorySpy).toHaveBeenCalledTimes(1);
   });

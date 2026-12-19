@@ -647,15 +647,16 @@ describe("TaskDetailSurface conversationMode hard-load bootstrap first paint and
       );
     });
 
-    // Conversation messages are visible immediately on frame 0 and signal paint.
+    // Conversation messages are visible immediately on frame 0; paint signal waits for two-frame paint boundary.
     expect(container.querySelector('[aria-label="Conversation messages"]')).not.toBeNull();
-    expect(hasAgentChatPainted()).toBe(true);
+    expect(hasAgentChatPainted()).toBe(false);
 
-    // Advance past two animation frames (contentPaintedAt fires -> postPaintReady = true),
+    // Advance past two animation frames (contentPaintedAt & agentChatPainted fire -> postPaintReady = true),
     // while conversationSecondaryReady is still waiting for settle.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(100);
     });
+    expect(hasAgentChatPainted()).toBe(true);
 
     // Zero GET /api/issues/:id and zero chat-bootstrap before conversationSecondaryReady settles!
     expect(requests.filter((req) => req === `GET /api/issues/${CHAT_ID}`)).toEqual([]);

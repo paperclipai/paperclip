@@ -116,11 +116,11 @@ import {
 import { getIssueActivityQueryOptions, getIssueThreadActivityQueryOptions, invalidateIssueActivity, ISSUE_DETAIL_SUBISSUE_STALE_TIME_MS } from "../lib/issue-detail-activity-query";
 import {
   readFromIssueChatBootstrap,
+  registerEarlyAgentChatBootstrapAliases,
   rememberIssueChatBackgroundWarm,
   sameIds,
   startIssueChatBootstrap,
 } from "../lib/issue-chat-bootstrap";
-import { getInFlightEarlyAgentChatBootstrapPromise } from "../lib/early-agent-chat-bootstrap";
 import { hasFreshIssueChatFirstFrame, ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
 import { recordTaskOpen } from "../lib/persisted-query-cache";
 import {
@@ -3554,7 +3554,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const bootstrapCompanyId = companies.find((company) => company.issuePrefix === companyPrefix?.toUpperCase())?.id ?? selectedCompanyId;
   const coreIssueKey = issueId ? [...queryKeys.issues.detail(issueId), "core"] : null;
   const earlyConversationBootstrapInFlight = Boolean(
-    conversation && getInFlightEarlyAgentChatBootstrapPromise(),
+    conversation &&
+      registerEarlyAgentChatBootstrapAliases(queryClient, [
+        issueId,
+        conversation.issue?.id,
+        conversation.issue?.identifier,
+        issueHeaderSeed?.id,
+        issueHeaderSeed?.identifier,
+      ]),
   );
   if (issueId && coreIssueKey && !earlyConversationBootstrapInFlight) {
     const cachedCoreIssue = queryClient.getQueryData<Issue>(coreIssueKey);

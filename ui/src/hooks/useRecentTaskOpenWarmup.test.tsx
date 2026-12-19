@@ -820,10 +820,10 @@ describe("useRecentTaskOpenWarmup", () => {
       });
       expect(chatBootstrap).not.toHaveBeenCalled();
 
-      // Once conversation messages paint, warmup schedules and completes cleanly after settle + defer.
+      // Once conversation messages pass the two-frame paint boundary, warmup schedules and completes cleanly after settle + defer.
       await act(async () => {
         markAgentChatPainted();
-        await vi.advanceTimersByTimeAsync(20);
+        await vi.advanceTimersByTimeAsync(40);
       });
       await act(async () => {
         await vi.advanceTimersByTimeAsync(3_500);
