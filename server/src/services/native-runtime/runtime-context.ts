@@ -770,8 +770,11 @@ export async function rehydratePinnedSkillAssets(
           const canonical = await describeSkillVersion(db, version);
           if (canonical.digest === skill.bundle.digest && canonical.manifestDigest === skill.bundle.manifestDigest
             && canonical.fileCount === skill.bundle.fileCount && canonical.totalBytes === skill.bundle.totalBytes) {
-            packages.set(index, authorized);
-            return skill;
+            const selected = { ...skill };
+            packages.set(index, { ...authorized, recover: async () => {
+              selected.bundle = await installSkillVersion(db, version, skill.bundle);
+            } });
+            return selected;
           }
         }
       }

@@ -40,6 +40,8 @@ struct Package {
     total_bytes: u64,
     archive_sha256: String,
     archive_bytes: u64,
+    wrapper: Option<String>,
+    policy: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -47,15 +49,6 @@ struct Package {
 struct Upload {
     id: String,
     archive_sha256: String,
-    projections: Vec<Projection>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Projection {
-    index: usize,
-    wrapper: Option<String>,
-    policy: Option<String>,
 }
 
 fn require(ok: bool) -> io::Result<()> {
@@ -125,89 +118,42 @@ fn remove(path: &Path) -> io::Result<()> {
     fs::remove_dir(path)
 }
 
-struct Slot {
-    root: PathBuf,
-    receipt: PathBuf,
+fn verified_bytes(path: &Path, package: &Package) -> io::Result<Vec<u8>> {
+    let file = regular(path)?;
+    require(file.metadata()?.len() == package.archive_bytes)?;
+    let mut bytes = Vec::new();
+    file.take(package.archive_bytes + 1)
+        .read_to_end(&mut bytes)?;
+    require(
+        bytes.len() as u64 == package.archive_bytes
+            && format!("{:x}", Sha256::digest(&bytes)) == package.archive_sha256,
+    )?;
+    Ok(bytes)
 }
 
-impl Slot {
-    fn new(root: &Path, package: &Package) -> Self {
-        let name = format!("{}-{}", package.index, &package.digest[..12]);
-        Self {
-            root: root.join(&name),
-            receipt: root.join(format!(".{name}.receipt")),
-        }
+// The agent can write to a retained session. Trust the archive digest supplied
+// by Core, never a previous installation or a receipt in that session.
+fn publish(skills: &Path, package: &Package, bytes: &[u8]) -> io::Result<()> {
+    let root = skills.join(format!("{}-{}", package.index, &package.digest[..12]));
+    let staging = root.with_extension("installing");
+    remove(&staging)?;
+    fs::DirBuilder::new().mode(0o700).create(&staging)?;
+    let result = (|| {
+        extract(package, bytes, &staging)?;
+        remove(&root)?;
+        fs::rename(&staging, &root)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555))
+    })();
+    if result.is_err() {
+        let _ = remove(&staging);
     }
-
-    fn signature(root: &Path, package: &Package) -> io::Result<String> {
-        let info = root.symlink_metadata()?;
-        require(info.is_dir() && info.mode() & 0o222 == 0)?;
-        let entry = root.join("SKILL.md").symlink_metadata()?;
-        require(entry.is_file() && entry.nlink() == 1 && entry.mode() & 0o222 == 0)?;
-        Ok(format!(
-            "{}:{}:{}:{}:{}",
-            package.digest,
-            package.archive_sha256,
-            info.dev(),
-            info.ino(),
-            entry.ino()
-        ))
-    }
-
-    fn ready(&self, package: &Package) -> bool {
-        let check = || -> io::Result<bool> {
-            let expected = Self::signature(&self.root, package)?;
-            let receipt = regular(&self.receipt)?;
-            require(receipt.metadata()?.mode() & 0o222 == 0)?;
-            let mut bytes = String::new();
-            receipt.take(512).read_to_string(&mut bytes)?;
-            Ok(bytes == expected)
-        };
-        check().unwrap_or(false)
-    }
-
-    fn publish(
-        &self,
-        package: &Package,
-        archive: &[u8],
-        projection: &Projection,
-    ) -> io::Result<()> {
-        if self.ready(package) {
-            return Ok(());
-        }
-        let staging = self.root.with_extension("installing");
-        remove(&staging)?;
-        fs::DirBuilder::new().mode(0o700).create(&staging)?;
-        let result = (|| {
-            extract(package, archive, projection, &staging)?;
-            let signature = Self::signature(&staging, package)?;
-            // Readers observe a receipt only after the complete directory is in place.
-            remove(&self.receipt)?;
-            remove(&self.root)?;
-            fs::rename(&staging, &self.root)?;
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o400)
-                .open(&self.receipt)?;
-            file.write_all(signature.as_bytes())
-        })();
-        if result.is_err() {
-            let _ = remove(&staging);
-        }
-        result
-    }
+    result
 }
 
-fn extract(
-    package: &Package,
-    bytes: &[u8],
-    projection: &Projection,
-    root: &Path,
-) -> io::Result<()> {
+fn extract(package: &Package, bytes: &[u8], root: &Path) -> io::Result<()> {
     let mut count = 0;
     let mut remaining = package.total_bytes;
-    let mut dirs = HashSet::from([root.to_owned()]);
+    let mut dirs = HashSet::new();
     let mut write = |name: &str, mode: u32, size: u64, reader: &mut dyn Read| -> io::Result<()> {
         count += 1;
         require(count <= package.file_count && size <= remaining)?;
@@ -242,7 +188,7 @@ fn extract(
             .and_then(|s| s.strip_prefix("files/"))
             .ok_or(io::ErrorKind::InvalidData)?;
         relative(name)?;
-        let dest = if projection.wrapper.is_some() {
+        let dest = if package.wrapper.is_some() {
             format!(".paperclip-repository/{name}")
         } else {
             name.to_owned()
@@ -251,14 +197,14 @@ fn extract(
         require(matches!(mode, 0o444 | 0o555))?;
         write(&dest, mode, entry.size(), &mut entry)?;
     }
-    if let Some(wrapper) = &projection.wrapper {
+    if let Some(wrapper) = &package.wrapper {
         write(
             "SKILL.md",
             0o444,
             wrapper.len() as u64,
             &mut wrapper.as_bytes(),
         )?;
-        if let Some(policy) = &projection.policy {
+        if let Some(policy) = &package.policy {
             relative(policy)?;
             let mut source = regular(&root.join(".paperclip-repository").join(policy))?;
             let info = source.metadata()?;
@@ -270,7 +216,7 @@ fn extract(
             )?;
         }
     } else {
-        require(projection.policy.is_none())?;
+        require(package.policy.is_none())?;
     }
     require(count == package.file_count && remaining == 0)?;
     for dir in dirs {
@@ -298,7 +244,9 @@ pub fn deliver(input: impl Read) -> io::Result<Value> {
     let root = directory(&request.workspace.canonicalize()?, relative)?;
     let skills = directory(&root, "context/skills")?;
     let uploads = directory(&root, "context/skill-uploads")?;
-    let mut packages = HashMap::new();
+    let cache = directory(&skills, ".archives")?;
+    let mut indices = HashSet::new();
+    let mut packages: HashMap<&str, Vec<&Package>> = HashMap::new();
     for package in &request.packages {
         require(
             digest(&package.digest)
@@ -307,8 +255,12 @@ pub fn deliver(input: impl Read) -> io::Result<Value> {
                 && (1..=MAX_FILES).contains(&package.file_count)
                 && package.total_bytes <= MAX_BYTES
                 && (1..=MAX_ARCHIVE).contains(&package.archive_bytes)
-                && packages.insert(package.index, package).is_none(),
+                && indices.insert(package.index),
         )?;
+        packages
+            .entry(&package.archive_sha256)
+            .or_default()
+            .push(package);
     }
     for id in request.discard {
         remove(&upload_path(&uploads, &id)?)?;
@@ -317,34 +269,45 @@ pub fn deliver(input: impl Read) -> io::Result<Value> {
     // exposes a partial tree or leaves a lock that needs owner recovery.
     let lock = File::open(&skills)?;
     lock.lock()?;
+    let mut incoming = HashMap::new();
     for upload in request.uploads {
+        require(packages.contains_key(upload.archive_sha256.as_str()))?;
         let path = upload_path(&uploads, &upload.id)?;
-        let mut bytes = Vec::new();
-        let file = regular(&path)?;
-        fs::remove_file(path)?;
-        let size = file.metadata()?.len();
-        require(size <= MAX_ARCHIVE && digest(&upload.archive_sha256))?;
-        file.take(size + 1).read_to_end(&mut bytes)?;
-        require(
-            bytes.len() as u64 == size
-                && format!("{:x}", Sha256::digest(&bytes)) == upload.archive_sha256,
-        )?;
-        for projection in upload.projections {
-            let package = packages
-                .get(&projection.index)
-                .ok_or(io::ErrorKind::InvalidData)?;
-            require(
-                package.archive_bytes == size && package.archive_sha256 == upload.archive_sha256,
-            )?;
-            Slot::new(&skills, package).publish(package, &bytes, &projection)?;
+        require(incoming.insert(upload.archive_sha256, path).is_none())?;
+    }
+    let mut missing = Vec::new();
+    for (hash, group) in packages {
+        let cached = cache.join(hash);
+        let upload = incoming.remove(hash);
+        let bytes = if let Some(path) = &upload {
+            let result = verified_bytes(path, group[0]);
+            fs::remove_file(path)?;
+            result?
+        } else {
+            match verified_bytes(&cached, group[0]) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    missing.extend(group.iter().map(|p| p.index));
+                    continue;
+                }
+            }
+        };
+        for package in group {
+            require(package.archive_bytes == bytes.len() as u64)?;
+            publish(&skills, package, &bytes)?;
+        }
+        if upload.is_some() {
+            // A crash during this write leaves an ordinary checksum miss.
+            remove(&cached)?;
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o400)
+                .open(cached)?;
+            file.write_all(&bytes)?;
         }
     }
-    let missing: Vec<_> = request
-        .packages
-        .iter()
-        .filter(|p| !Slot::new(&skills, p).ready(p))
-        .map(|p| p.index)
-        .collect();
+    missing.sort_unstable();
     Ok(json!({"missing":missing}))
 }
 
@@ -380,8 +343,8 @@ mod tests {
             )
             .unwrap();
             let mut install = request.clone();
-            install["uploads"] = json!([{"id":id,"archiveSha256":request["packages"][0]["archiveSha256"],
-                "projections":[{"index":0}]}]);
+            install["uploads"] =
+                json!([{"id":id,"archiveSha256":request["packages"][0]["archiveSha256"]}]);
             install
         }
     }
@@ -466,7 +429,18 @@ mod tests {
             fs::read(slots.join("0-bbbbbbbbbbbb/SKILL.md")).unwrap(),
             b"new!"
         );
+        let modified = slots.join("0-aaaaaaaaaaaa/SKILL.md");
+        fs::set_permissions(&modified, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&modified, b"bad!").unwrap();
+        fs::set_permissions(&modified, fs::Permissions::from_mode(0o444)).unwrap();
         assert_eq!(run(&before).unwrap(), json!({"missing":[]}));
+        assert_eq!(fs::read(&modified).unwrap(), b"old!");
+        let cached = slots
+            .join(".archives")
+            .join(before["packages"][0]["archiveSha256"].as_str().unwrap());
+        fs::set_permissions(&cached, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&cached, vec![0; v1.len()]).unwrap();
+        assert_eq!(run(&before).unwrap(), json!({"missing":[0]}));
         assert_eq!(run(&after).unwrap(), json!({"missing":[]}));
     }
 
@@ -482,9 +456,9 @@ mod tests {
         request["packages"][0]["fileCount"] = json!(3);
         request["packages"][0]["totalBytes"] = json!(15);
         run(&request).unwrap();
-        let mut install = host.stage(&request, &archive);
-        install["uploads"][0]["projections"][0] =
-            json!({"index":0,"wrapper":"wrapper","policy":"docs/agents/openai.yaml"});
+        request["packages"][0]["wrapper"] = json!("wrapper");
+        request["packages"][0]["policy"] = json!("docs/agents/openai.yaml");
+        let install = host.stage(&request, &archive);
         assert_eq!(run(&install).unwrap(), json!({"missing":[]}));
         let slot = host.0.join("filesystem/context/skills/0-aaaaaaaaaaaa");
         assert_eq!(fs::read(slot.join("SKILL.md")).unwrap(), b"wrapper");

@@ -32,14 +32,17 @@ and publishes sealed directories under the session's runtime context. For
 repository skills the wrapper and optional policy accompany the repository
 tree. The isolated Codex home exposes only the selected runtime names.
 
-The installation receipt identifies the full bundle and archive digests plus
-the installed directory and entrypoint. A warm launch trusts the sealed
-installation in the Runner's session filesystem. It does not rehash every
-script or reference. This assumes the execution host protects Runner-owned
-files from mutation. A missing receipt, missing entrypoint or replacement
-host triggers another transfer. Failed uploads are discarded and incomplete
-directories cannot satisfy a later request. The host can discard the session's
-context when retiring the session.
+The Runner keeps compressed archives by digest in the session. Each new
+launch checks the compressed bytes against the length and hash from Core.
+It rebuilds the selected directories and isolated discovery home, since an
+earlier agent may have changed either tree. This avoids network transfer
+on a hit. It still incurs local extraction and projection. Reattaching to a
+running session does not launch a new process or replace its files.
+
+A missing or damaged cached archive requests a new transfer. If Core cannot
+read the archive, the pinned installer can recover the directory from saved
+bytes or an authorized commit. Transfer failures still stop launch. Session
+cleanup can remove both the archive cache and the extracted files.
 
 ## Managed sandbox storage
 

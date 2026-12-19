@@ -345,37 +345,12 @@ fs.chmodSync(skills, 0o700);
 `;
 const clearRemoteCodexSkills = validateRemoteCodexHome + resetSkills;
 
-// The discovery directory is writable by Codex. Keep it separate from the
-// Runner's sealed packages. An unchanged assignment needs no enumeration,
-// transfer or copy. A changed assignment replaces the entire discovery set.
+// A previous agent can edit its discovery home. Rebuild only this assignment.
 const projectInstalledSkills = `${validateRemoteCodexHome}
 const root = path.join(current, "skills");
 const context = path.resolve(process.argv[3]);
 if (fs.realpathSync(context) !== path.join(fs.realpathSync(workspace), path.relative(workspace, context))) throw Error("unsafe_context");
-const receipt = path.join(context, ".codex-skills");
 const assignments = JSON.parse(fs.readFileSync(0, "utf8"));
-function signature() {
-  const stat = fs.lstatSync(root, { throwIfNoEntry: false });
-  if (!stat || !stat.isDirectory()) return null;
-  const selected = [];
-  for (const [name, digest] of assignments) {
-    const folder = path.join(root, name);
-    if (fs.realpathSync(folder) !== folder) return null;
-    const entry = fs.lstatSync(path.join(folder, "SKILL.md"));
-    if (!entry.isFile() || (entry.mode & 0o222)) return null;
-    selected.push([name, digest, entry.ino]);
-  }
-  return JSON.stringify([stat.ino, stat.ctimeMs, selected]);
-}
-const previous = fs.lstatSync(receipt, { throwIfNoEntry: false });
-if (previous) {
-  if (!previous.isFile() || previous.nlink !== 1) throw Error("unsafe_assignment_receipt");
-  try {
-    const expected = signature();
-    if (expected && previous.size === Buffer.byteLength(expected) && fs.readFileSync(receipt, "utf8") === expected) process.exit(0);
-  } catch { /* Disposable discovery root or entrypoint was removed. */ }
-  fs.unlinkSync(receipt);
-}
 ${resetSkills}
 for (const [index, [name, digest]] of assignments.entries()) {
   const src = path.join(context, "skills", index + "-" + digest.slice(0,12));
@@ -396,9 +371,7 @@ for (const [index, [name, digest]] of assignments.entries()) {
   }
   fs.chmodSync(dest, 0o555);
 }
-const completed = signature();
-if (!completed) throw Error("invalid_skill_assignment");
-fs.writeFileSync(receipt, completed, { flag: "wx", mode: 0o400 });
+
 `;
 
 const prepareRemoteCodexRecoveryHome = `${validateRemoteCodexHome}
