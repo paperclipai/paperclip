@@ -20,7 +20,6 @@ type Wake = Pick<
   | "payload"
   | "requestedByActorType"
   | "requestedByActorId"
-  | "requestedAt"
 >;
 type Run = typeof heartbeatRuns.$inferSelect;
 type AssignmentDenialRun = Pick<
@@ -33,7 +32,6 @@ type AssignmentDenialRun = Pick<
   | "invocationSource"
   | "contextSnapshot"
   | "resultJson"
-  | "createdAt"
 >;
 const INTERACTION_WAKE_COLUMNS = {
   id: agentWakeupRequests.id,
@@ -43,7 +41,6 @@ const INTERACTION_WAKE_COLUMNS = {
   payload: agentWakeupRequests.payload,
   requestedByActorType: agentWakeupRequests.requestedByActorType,
   requestedByActorId: agentWakeupRequests.requestedByActorId,
-  requestedAt: agentWakeupRequests.requestedAt,
 };
 const ASSIGNMENT_DENIAL_RUN_COLUMNS = {
   id: heartbeatRuns.id,
@@ -54,7 +51,6 @@ const ASSIGNMENT_DENIAL_RUN_COLUMNS = {
   invocationSource: heartbeatRuns.invocationSource,
   contextSnapshot: heartbeatRuns.contextSnapshot,
   resultJson: heartbeatRuns.resultJson,
-  createdAt: heartbeatRuns.createdAt,
 };
 type DeliveryDenial = AgentInteractionDenial | {
   code: "agent_interaction_provenance_unavailable";
@@ -276,7 +272,9 @@ async function assignmentDenial(db: Executor, run: AssignmentDenialRun, wake: Wa
   if (wake?.source !== "assignment" && run.invocationSource !== "assignment") return null;
   if (issueId) {
     if (!actorType || actorType === "system") {
-      const requestedAt = wake ? wake.requestedAt : run.createdAt;
+      const requestedAt = wake
+        ? sql`(select ${agentWakeupRequests.requestedAt} from ${agentWakeupRequests} where ${agentWakeupRequests.id} = ${wake.id} and ${agentWakeupRequests.companyId} = ${run.companyId})`
+        : sql`(select ${heartbeatRuns.createdAt} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${run.id} and ${heartbeatRuns.companyId} = ${run.companyId})`;
       const [assignment] = await db.select({ actorType: activityLog.actorType, actorId: activityLog.actorId })
         .from(activityLog).where(and(eq(activityLog.companyId, run.companyId), eq(activityLog.entityType, "issue"),
           eq(activityLog.entityId, issueId), lte(activityLog.createdAt, requestedAt),
