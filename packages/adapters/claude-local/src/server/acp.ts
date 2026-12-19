@@ -57,7 +57,13 @@ import {
 } from "./probe-diagnostics.js";
 import { createWorkspaceRestoreTeardown } from "@paperclipai/adapter-utils/workspace-restore-teardown";
 import { buildLocalAdapterTestProbeEnv } from "./probe-env.js";
-import { detectClaudeLoginRequired, extractClaudeRetryNotBefore, isClaudeProviderQuotaError, parseClaudeStreamJson } from "./parse.js";
+import {
+  detectClaudeLoginRequired,
+  extractClaudeRetryNotBefore,
+  isClaudeContextWindowExhaustedText,
+  isClaudeProviderQuotaError,
+  parseClaudeStreamJson,
+} from "./parse.js";
 import { buildClaudeProbePermissionArgs, claudeSandboxPermissionEnv } from "./permissions.js";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE } from "./auth-check.js";
 import {
@@ -390,12 +396,61 @@ const classifyClaudeOutputSafetyNotice: NonNullable<AcpxEngineExecutorOptions["c
   return { eventType: "claude_safeguard_retry", title: "Claude safeguard retry" };
 };
 
+const CLAUDE_TRANSIENT_COMPACTION_ABORT_RE =
+  /\b(?:aborted|cancel(?:led|ed)|interrupted|connection|network|timeout|econnreset|overloaded|rate[- ]?limit|too many requests|429|502|503|504|529|service unavailable|temporarily unavailable|try again)\b/i;
+
+export function createClaudeAcpCompactionLoopGuard(): NonNullable<AcpxEngineExecutorOptions["createCompactionLoopGuard"]> extends () => infer R ? R : never {
+  let compactionsWithoutProgress = 0;
+  return {
+    observeEvent(event) {
+      if (event.type === "tool_call") {
+        compactionsWithoutProgress = 0;
+        return null;
+      }
+      if (event.type !== "text_delta" || event.stream === "thought") return null;
+      const messageId = typeof event.messageId === "string" && event.messageId ? event.messageId : null;
+      const trimmed = event.text.trim();
+      if (!messageId && trimmed === "Compacting...") {
+        compactionsWithoutProgress += 1;
+        if (compactionsWithoutProgress >= 2) {
+          return {
+            code: "context_window_exhausted",
+            message:
+              "This session's context window is full and repeated compaction could not free enough space. "
+              + "The session has been reset so the next run continues fresh with a summary of progress.",
+          };
+        }
+        return null;
+      }
+      if (!messageId && trimmed.startsWith("Compacting failed")) {
+        const detail = trimmed.slice("Compacting failed".length).replace(/^[:.]\s*/, "");
+        if (CLAUDE_TRANSIENT_COMPACTION_ABORT_RE.test(detail)) {
+          compactionsWithoutProgress = Math.max(0, compactionsWithoutProgress - 1);
+          return null;
+        }
+        return {
+          code: "context_window_exhausted",
+          message:
+            "This session's context window is full and compaction could not free enough space. "
+            + "The session has been reset so the next run continues fresh with a summary of progress.",
+        };
+      }
+      if (trimmed.length > 0 && (messageId !== null || trimmed !== "Compacting completed.")) {
+        compactionsWithoutProgress = 0;
+      }
+      return null;
+    },
+    isExhaustedFailureMessage: isClaudeContextWindowExhaustedText,
+  };
+}
+
 function withClaudeAcpDefaults(options: ClaudeAcpExecutorOptions): AcpxEngineExecutorOptions {
   return {
     resolveBillingIdentity: resolveClaudeAcpBillingIdentity,
     prepareRemoteManagedHome: prepareClaudeRemoteManagedHome,
     classifyTerminalSessionFailure: classifyClaudeTerminalSessionFailure,
     classifyOutputSafetyNotice: classifyClaudeOutputSafetyNotice,
+    createCompactionLoopGuard: createClaudeAcpCompactionLoopGuard,
     ...options,
     adapterType: "claude_local",
     moduleDir,
@@ -439,29 +494,39 @@ export function mapClaudeAcpAuthErrorCode(
   };
 }
 
-/**
- * Mirror the CLI lane's minimum-version check (`execute.ts`) for the Claude
- * Code bundled with the local ACP bridge. Without it an unsupported model
- * fails only as a generic terminal service failure. A remote target, a custom
- * agentCommand, or CLAUDE_CODE_EXECUTABLE brings its own Claude Code.
- */
-async function bundledClaudeCodeVersionFailure(
-  ctx: AdapterExecutionContext,
+/** A custom bridge or executable brings its own Claude Code. */
+async function localClaudeAcpVersionMismatch(
   config: Record<string, unknown>,
-  target: ReturnType<typeof readAdapterExecutionTarget>,
-): Promise<AdapterExecutionResult | null> {
+  readBundledVersion: () => Promise<string | null> = readBundledClaudeCodeVersion,
+): Promise<{ model: string; minimumCliVersion: string; bundledCliVersion: string } | null> {
   const model = asString(config.model, "");
   const minimumCliVersion = minimumClaudeCliVersionForModel(model);
   if (
     !minimumCliVersion ||
-    target?.kind === "remote" ||
     firstNonEmptyString(config.agentCommand) ||
     firstNonEmptyString(parseObject(config.env).CLAUDE_CODE_EXECUTABLE)
   ) {
     return null;
   }
-  const bundledCliVersion = await readBundledClaudeCodeVersion();
+  const bundledCliVersion = await readBundledVersion();
   if (!bundledCliVersion || claudeCliVersionAtLeast(bundledCliVersion, minimumCliVersion)) return null;
+  return { model, minimumCliVersion, bundledCliVersion };
+}
+
+/** Share one lazy SDK version read across an eligibility check for several tasks. */
+export function createLocalClaudeAcpVersionCheck() {
+  let version: Promise<string | null> | undefined;
+  return (config: Record<string, unknown>) =>
+    localClaudeAcpVersionMismatch(config, () => version ??= readBundledClaudeCodeVersion());
+}
+
+async function bundledClaudeCodeVersionFailure(
+  ctx: AdapterExecutionContext,
+  config: Record<string, unknown>,
+): Promise<AdapterExecutionResult | null> {
+  const mismatch = await localClaudeAcpVersionMismatch(config);
+  if (!mismatch) return null;
+  const { model, minimumCliVersion, bundledCliVersion } = mismatch;
   const errorMessage =
     `${model} requires Claude Code ${minimumCliVersion} or newer; the ACP lane runs the bundled Claude Code ${bundledCliVersion}. ` +
     "Set CLAUDE_CODE_EXECUTABLE in the agent env to a newer Claude Code, or set engine=cli, before retrying.";
@@ -476,6 +541,7 @@ async function bundledClaudeCodeVersionFailure(
     model,
     resultJson: {
       stopReason: "claude_cli_version_incompatible",
+      claudeCodeEngine: "acp",
       requiredClaudeCodeVersion: minimumCliVersion,
       detectedClaudeCodeVersion: bundledCliVersion,
     },
@@ -496,7 +562,7 @@ export function createClaudeAcpExecutor(options: ClaudeAcpExecutorOptions = {}):
       legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
     });
     const config = buildClaudeAcpConfig(ctx.config, target?.kind === "remote" ? {} : process.env);
-    const versionFailure = await bundledClaudeCodeVersionFailure(ctx, config, target);
+    const versionFailure = target?.kind === "remote" ? null : await bundledClaudeCodeVersionFailure(ctx, config);
     if (versionFailure) return versionFailure;
     const result = await currentExecutor({ ...ctx, config });
     return mapClaudeAcpAuthErrorCode(result);

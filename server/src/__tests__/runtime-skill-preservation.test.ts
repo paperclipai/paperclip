@@ -13,7 +13,7 @@ import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.j
 import { materializeAsset, rehydratePinnedInstructionAsset, rehydratePinnedSkillAssets } from "../services/native-runtime/runtime-context.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { canonicalNativeRuntimeContextDigest, parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
-import { preserveRuntimeSkillAssets, hasLocalRuntimeSkillObligations, migrateRuntimeSkillAssets } from "../services/native-runtime/runtime-skill-preservation.js";
+import { preserveRuntimeSkillAssets, hasLocalRuntimeSkillObligations, migrateRuntimeSkillAssets, stageNativeRuntimeSkillAssets } from "../services/native-runtime/runtime-skill-preservation.js";
 import { readEphemeralServerDataEligibility } from "../services/ephemeral-server-contract.js";
 import { skillPackageMaintenance } from "../services/skill-package-maintenance.js";
 import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
@@ -276,5 +276,93 @@ describe("admitted unversioned runtime skill preservation", () => {
     expect(await fs.readFile(path.join(bundle.rootPath, "AGENTS.md"), "utf8")).toBe("# Admitted instructions\n");
     const elsewhere = { ...context, instructions: { ...context.instructions, bundle: { ...bundle, rootPath: "/other-home/runtime-context-assets/bundles/x" } } };
     expect(await rehydratePinnedInstructionAsset(db, { companyId, agentId }, elsewhere)).toBe(elsewhere);
+  });
+
+  it("fast-paths warm stageNativeRuntimeSkillAssets via verified metadata and invalidates on durability or content change", async () => {
+    const first = await fixture("# warm cached skill v1\n");
+    const secondRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: secondRunId,
+      companyId: first.companyId,
+      agentId: first.agentId,
+      nativeIssueId: first.issueId,
+      runtimeMode: "native",
+      status: "running",
+      runnerProfileJson: {},
+    });
+    const secondExecution = parseNativeExecutionInput({
+      ...first.execution,
+      binding: { ...first.execution.binding, runId: secondRunId },
+    });
+
+    // Cold turn: uploads and verifies durability via storage.getObject.
+    const coldGetSpy = vi.spyOn(storage, "getObject");
+    let firstStaged;
+    try {
+      firstStaged = await stageNativeRuntimeSkillAssets(db, {
+        companyId: first.companyId,
+        agentId: first.agentId,
+        runId: first.runId,
+        issueId: first.issueId,
+        execution: first.execution,
+      }, storage);
+      expect(firstStaged).not.toBeNull();
+      expect(coldGetSpy).toHaveBeenCalled();
+    } finally {
+      coldGetSpy.mockRestore();
+    }
+
+    // Warm turn with the same content-addressed bundle: reuses verified durable package without S3 download.
+    const warmGetSpy = vi.spyOn(storage, "getObject");
+    try {
+      const warmStaged = await stageNativeRuntimeSkillAssets(db, {
+        companyId: first.companyId,
+        agentId: first.agentId,
+        runId: secondRunId,
+        issueId: first.issueId,
+        execution: secondExecution,
+      }, storage);
+      expect(warmStaged).not.toBeNull();
+      expect(warmStaged!.receipt.assets[0]!.packageSnapshotId).toBe(firstStaged!.receipt.assets[0]!.packageSnapshotId);
+      expect(warmGetSpy).not.toHaveBeenCalled();
+    } finally {
+      warmGetSpy.mockRestore();
+    }
+
+    // Invalidation on durability loss: marking the snapshot non-durable forces re-verification.
+    const [snapshot] = await db.select().from(snapshots).where(eq(snapshots.companyId, first.companyId));
+    await db.update(snapshots).set({ storage: { ...snapshot!.storage!, durable: false } }).where(eq(snapshots.id, snapshot!.id));
+    const reverifySpy = vi.spyOn(storage, "getObject");
+    try {
+      const restaged = await stageNativeRuntimeSkillAssets(db, {
+        companyId: first.companyId,
+        agentId: first.agentId,
+        runId: secondRunId,
+        issueId: first.issueId,
+        execution: secondExecution,
+      }, storage);
+      expect(restaged).not.toBeNull();
+      expect(reverifySpy).toHaveBeenCalled();
+    } finally {
+      reverifySpy.mockRestore();
+    }
+
+    // Company isolation: another company with identical skill bytes must not reuse the first company's snapshot.
+    const otherCompany = await fixture("# warm cached skill v1\n");
+    const otherCompanyGetSpy = vi.spyOn(storage, "getObject");
+    try {
+      const otherStaged = await stageNativeRuntimeSkillAssets(db, {
+        companyId: otherCompany.companyId,
+        agentId: otherCompany.agentId,
+        runId: otherCompany.runId,
+        issueId: otherCompany.issueId,
+        execution: otherCompany.execution,
+      }, storage);
+      expect(otherStaged).not.toBeNull();
+      expect(otherStaged!.receipt.assets[0]!.packageSnapshotId).not.toBe(firstStaged!.receipt.assets[0]!.packageSnapshotId);
+      expect(otherCompanyGetSpy).toHaveBeenCalled();
+    } finally {
+      otherCompanyGetSpy.mockRestore();
+    }
   });
 });

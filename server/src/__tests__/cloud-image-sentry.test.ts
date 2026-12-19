@@ -125,7 +125,7 @@ describe("cloud image Sentry install", () => {
 
   it("copies the installed package into the cloud stage's server node_modules", () => {
     expect(dockerfile).toMatch(
-      /^COPY --chown=node:node --from=[\w-]+ \S+ \S*server\/node_modules$/m,
+      /^COPY (?:--link )?--chown=(?:node:node|\$\{USER_UID\}:\$\{USER_GID\}) --from=[\w-]+ \S+ \S*server\/node_modules$/m,
     );
   });
 

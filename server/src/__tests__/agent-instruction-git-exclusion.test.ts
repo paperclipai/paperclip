@@ -75,6 +75,40 @@ it.each(["directory", "file"])("rejects a symlink at the runtime exclusion %s", 
   expect(await fs.readFile(externalFile, "utf8")).toBe("untouched\n");
 });
 
+it("tolerates concurrent creation of the runtime directory between lstat and mkdir", async () => {
+  const workspace = path.join(root, "workspace");
+  await fs.mkdir(workspace);
+  const raceScript = `
+const origMkdirSync = require('node:fs').mkdirSync;
+require('node:fs').mkdirSync = (target, options) => {
+  origMkdirSync(target, { mode: 0o700 });
+  return origMkdirSync(target, options);
+};
+${instructionGitExcludeProgram}
+`;
+  await execFile(process.execPath, ["-e", raceScript, workspace]);
+  expect(await fs.readFile(path.join(workspace, ".paperclip-runtime", ".gitignore"), "utf8")).toBe("*\n");
+});
+
+it("still rejects a symlink created concurrently between lstat and mkdir", async () => {
+  const workspace = path.join(root, "workspace"), outside = path.join(root, "outside");
+  await fs.mkdir(workspace);
+  await fs.mkdir(outside);
+  const externalFile = path.join(outside, ".gitignore");
+  await fs.writeFile(externalFile, "untouched\n");
+  const raceScript = `
+const fsMod = require('node:fs');
+const origMkdirSync = fsMod.mkdirSync;
+fsMod.mkdirSync = (target, options) => {
+  fsMod.symlinkSync(${JSON.stringify(outside)}, target);
+  return origMkdirSync(target, options);
+};
+${instructionGitExcludeProgram}
+`;
+  await expect(execFile(process.execPath, ["-e", raceScript, workspace])).rejects.toThrow("Unsafe runtime exclusion directory");
+  expect(await fs.readFile(externalFile, "utf8")).toBe("untouched\n");
+});
+
 it("replaces a linked ignore file without writing through its external inode", async () => {
   const externalFile = path.join(root, "outside-ignore"), workspace = path.join(root, "workspace");
   const runtime = path.join(workspace, ".paperclip-runtime");

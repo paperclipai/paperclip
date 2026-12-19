@@ -1,4 +1,6 @@
 export const DEFAULT_CLAUDE_LOCAL_MODEL = "claude-opus-5-5";
+// Read only for runs saved before the adapter recorded claudeCodeEngine.
+export const LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER = " on the CLI lane;";
 
 /** Resolve Paperclip's default without replacing an explicit provider model. */
 export function resolveClaudeModel(
@@ -44,6 +46,7 @@ export const models = [
   { id: "claude-mythos-5", label: "Claude Mythos 5" },
   { id: "claude-opus-5-5", label: "Claude Opus 5.5" },
   { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
+  { id: "claude-sonnet-5-5[1m]", label: "Claude Sonnet 5.5 (1M context)" },
   { id: "claude-haiku-5-5", label: "Claude Haiku 5.5" },
   { id: "claude-fable-5-1", label: "Claude Fable 5.1" },
   { id: "claude-fable-5", label: "Claude Fable 5" },

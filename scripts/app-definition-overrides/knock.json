@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "slug": "knock",
+  "name": "Knock",
+  "description": "Manage Knock notification workflows, recipients, environments, templates, and message delivery via Knock's official hosted MCP server.",
+  "categories": [
+    "communication",
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/knock.svg",
+    "darkLogoUrl": "/brands/apps/knock-dark.svg"
+  },
+  "urlPatterns": [
+    "https://mcp.knock.app/*"
+  ],
+  "docsUrl": "https://docs.knock.app/developer-tools/mcp-server",
+  "redirectConstraints": "https-or-loopback-http",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://mcp.knock.app/mcp",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "execute_mapi_read",
+      "get_knock_agent",
+      "get_message",
+      "get_message_content",
+      "get_message_delivery_logs",
+      "get_message_events",
+      "get_more_tools",
+      "list_environments",
+      "search_documentation",
+      "search_mapi"
+    ],
+    "write": [
+      "execute_mapi_write",
+      "start_knock_agent",
+      "stop_knock_agent"
+    ]
+  },
+  "agentInstructions": {
+    "id": "knock-default-v1",
+    "version": 1,
+    "text": "When working with Knock: start with read calls to inspect environments, workflows, users, channels, and message logs before making changes, keeping page sizes small; treat workflow triggers, user updates, and template or environment edits as stateful writes that can notify end users, and verify the target environment (development vs production) before writing. Send only the specific Knock workflow keys, recipient IDs, template payloads, or filter terms needed for the task—never unrelated secrets or credentials. If a call fails, is rate-limited, or times out, report the error cleanly and inspect current state before retrying any write so duplicate notifications are not sent."
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Knock",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "oauthClientRegistration": "dcr",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Connect to Knock's official hosted MCP server with OAuth browser sign-in.",
+      "defaults": {
+        "serverUrl": "https://mcp.knock.app/mcp"
+      },
+      "guidanceMd": "Inspect Knock workflows, environments, users, and message delivery logs, and manage notification templates and triggers via Knock's official hosted MCP server.",
+      "riskTier": "S3",
+      "consoleLinks": {
+        "docs": "https://docs.knock.app/developer-tools/mcp-server",
+        "settings": "https://dashboard.knock.app"
+      }
+    }
+  ]
+}

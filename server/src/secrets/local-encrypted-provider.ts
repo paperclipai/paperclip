@@ -220,10 +220,10 @@ async function inspectLocalEncryptedHealth(): Promise<SecretProviderHealthCheck>
   };
 }
 
-function encryptValue(masterKey: Buffer, value: string): LocalEncryptedMaterial {
+function encryptBytesValue(masterKey: Buffer, plain: Buffer): LocalEncryptedMaterial {
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", masterKey, iv);
-  const ciphertext = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
+  const ciphertext = Buffer.concat([cipher.update(plain), cipher.final()]);
   const tag = cipher.getAuthTag();
   return {
     scheme: "local_encrypted_v1",
@@ -233,15 +233,18 @@ function encryptValue(masterKey: Buffer, value: string): LocalEncryptedMaterial 
   };
 }
 
-function decryptValue(masterKey: Buffer, material: LocalEncryptedMaterial): string {
+function encryptValue(masterKey: Buffer, value: string): LocalEncryptedMaterial {
+  return encryptBytesValue(masterKey, Buffer.from(value, "utf8"));
+}
+
+function decryptBytesValue(masterKey: Buffer, material: LocalEncryptedMaterial): Buffer {
   const iv = Buffer.from(material.iv, "base64");
   const tag = Buffer.from(material.tag, "base64");
   const ciphertext = Buffer.from(material.ciphertext, "base64");
   const decipher = createDecipheriv("aes-256-gcm", masterKey, iv);
   decipher.setAuthTag(tag);
   try {
-    const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-    return plain.toString("utf8");
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
   } catch (err) {
     const keyFingerprint = createHash("sha256").update(masterKey).digest("hex").slice(0, 12);
     throw new Error(
@@ -250,6 +253,10 @@ function decryptValue(masterKey: Buffer, material: LocalEncryptedMaterial): stri
         `Original error: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+}
+
+function decryptValue(masterKey: Buffer, material: LocalEncryptedMaterial): string {
+  return decryptBytesValue(masterKey, material).toString("utf8");
 }
 
 function asLocalEncryptedMaterial(value: StoredSecretVersionMaterial): LocalEncryptedMaterial {
@@ -289,8 +296,14 @@ export function createLocalEncryptedCipher(mode: "read" | "write",options:{readO
     encrypt(value: string): StoredSecretVersionMaterial {
       return encryptValue(masterKey, value);
     },
+    encryptBytes(plain: Buffer): StoredSecretVersionMaterial {
+      return encryptBytesValue(masterKey, plain);
+    },
     decrypt(material: StoredSecretVersionMaterial): string {
       return resolveLocalEncryptedValue(() => decryptValue(masterKey, asLocalEncryptedMaterial(material)));
+    },
+    decryptBytes(material: StoredSecretVersionMaterial): Buffer {
+      return resolveLocalEncryptedValue(() => decryptBytesValue(masterKey, asLocalEncryptedMaterial(material)));
     },
   };
 }

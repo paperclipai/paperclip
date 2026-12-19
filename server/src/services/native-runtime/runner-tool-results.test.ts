@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { SemanticToolOutcomeUnknownError } from "../../vendor/paperclip-runner/index.js";
-import { captureRunnerToolResult, fitRunnerToolResultPage, RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
+import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunnerToolResultPage, RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 
 describe("assigned tool result capture", () => {
   it("leaves small governed results inline without storage admission", async () => {
@@ -17,6 +17,24 @@ describe("assigned tool result capture", () => {
       saveResponse: vi.fn(async () => ({ artifactId: "saved" })) };
     expect(await captureRunnerToolResult(result, io)).toBe(result);
     expect(io.saveResponse).not.toHaveBeenCalled();
+  });
+
+  it("saves the complete Claude result and fits its first page with a matching continuation", async () => {
+    const result = { content: '🧭é"\\\n'.repeat(4_000) };
+    const json = JSON.stringify(result);
+    const saveResponse = vi.fn(async (bytes: Buffer) => ({ artifactId: "saved", byteSize: bytes.length }));
+    const page = await captureRunnerToolResult(result, { saveResponse }, "claude") as {
+      data: string;
+      responseText: { offsetBytes: number; nextOffsetBytes: number; totalBytes: number };
+      readWith: { tool: string; arguments: { artifactId: string; offsetBytes: number } };
+    };
+    const offsetBytes = Buffer.byteLength(page.data);
+    expect(offsetBytes).toBeGreaterThan(0);
+    expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES);
+    expect(Buffer.from(json).subarray(0, offsetBytes).toString()).toBe(page.data);
+    expect(page.responseText).toEqual({ offsetBytes: 0, nextOffsetBytes: offsetBytes, totalBytes: Buffer.byteLength(json) });
+    expect(page.readWith).toEqual({ tool: "read_tool_result", arguments: { artifactId: "saved", offsetBytes } });
+    expect(saveResponse).toHaveBeenCalledExactlyOnceWith(Buffer.from(json), "application/json");
   });
 
   it.each([500_000, 500_001])("captures only results above the encoded budget (%s bytes)", async byteSize => {
