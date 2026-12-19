@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { LiveRunForIssue } from "../api/heartbeats";
-import { collectLiveIssueIds, collectSubtreeLiveCounts, issueWaitingOf } from "./liveIssueIds";
+import { collectLiveIssueIds, collectSubtreeLiveCounts, hasStartedLiveRun, issueWaitingOf } from "./liveIssueIds";
 
 function liveRun(overrides: Partial<LiveRunForIssue>): LiveRunForIssue {
   return {
@@ -229,5 +229,37 @@ describe("issueWaitingOf", () => {
     const tree = [{ id: "parent", parentId: null }, { id: "child", parentId: "parent" }];
     expect(collectSubtreeLiveCounts(tree, ids).get("parent")).toBe(1);
     expect(collectSubtreeLiveCounts(tree, ids, { startedOnly: true }).size).toBe(0);
+  });
+});
+
+describe("hasStartedLiveRun", () => {
+  const waiting = (overrides: Partial<LiveRunForIssue>) => liveRun({ status: "queued", startedAt: null, ...overrides });
+
+  it("keeps a task whose only live run is still queued unanimated", () => {
+    const ids = collectLiveIssueIds([waiting({ id: "queued", issueId: "a" })]);
+    // Live for the Waiting chip, but not started: the glyph must stay still.
+    expect(ids.has("a")).toBe(true);
+    expect(hasStartedLiveRun(ids, "a")).toBe(false);
+  });
+
+  it("animates a task with a started run", () => {
+    const ids = collectLiveIssueIds([liveRun({ id: "running", issueId: "a" })]);
+    expect(hasStartedLiveRun(ids, "a")).toBe(true);
+  });
+
+  it("animates when a started run coexists with a queued one", () => {
+    const ids = collectLiveIssueIds([
+      waiting({ id: "queued", issueId: "a" }),
+      liveRun({ id: "running", issueId: "a" }),
+    ]);
+    expect(hasStartedLiveRun(ids, "a")).toBe(true);
+  });
+
+  it("is false without a live run, without an issue in the set, and without a set", () => {
+    const ids = collectLiveIssueIds([liveRun({ id: "running", issueId: "a" })]);
+    expect(hasStartedLiveRun(ids, "b")).toBe(false);
+    expect(hasStartedLiveRun(undefined, "a")).toBe(false);
+    // A set not produced by collectLiveIssueIds carries no waiting info; membership decides.
+    expect(hasStartedLiveRun(new Set(["a"]), "a")).toBe(true);
   });
 });
