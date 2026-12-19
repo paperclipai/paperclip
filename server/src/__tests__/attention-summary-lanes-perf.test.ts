@@ -11,6 +11,7 @@ import {
   createDb,
   heartbeatRuns,
   issueComments,
+  issueRecoveryActions,
   issues,
   runIdentityContexts,
   statusDecisions,
@@ -51,6 +52,25 @@ describeAttentionEmbeddedPostgres("attention summary lanes: review_liveness TOAS
 
     const normalLiveRunIds = Array.from({ length: 6 }, () => randomUUID());
     const recoveryLiveRunId = randomUUID();
+
+    // Seed an active agent-owned recovery action so `_shared_live_recovery_runs`
+    // evaluates `heartbeat_runs_company_live_recovery_action_idx` while STILL
+    // avoiding TOAST reads on the 6 normal live runs.
+    await db.insert(issueRecoveryActions).values({
+      id: recoveryActionId,
+      companyId,
+      sourceIssueId: recoveryIssueId,
+      kind: "requeue_run",
+      status: "active",
+      ownerType: "agent",
+      ownerAgentId: workerId,
+      cause: "liveness_stall",
+      fingerprint: `rlt-${recoveryActionId}`,
+      evidence: {},
+      nextAction: "retry",
+      createdAt: at,
+      updatedAt: at,
+    });
 
     await db.insert(heartbeatRuns).values([
       ...normalLiveRunIds.map((id) => ({

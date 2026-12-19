@@ -552,6 +552,15 @@ export async function loadSharedAttentionLivenessFacts(
         where ${heartbeatRuns.companyId} = ${companyId}
           and ${heartbeatRuns.status} IN ('queued', 'running')
           and (${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId') IS NOT NULL
+          and exists (
+            select 1
+            from issue_recovery_actions
+            where issue_recovery_actions.company_id = ${companyId}
+              and issue_recovery_actions.status IN ('active', 'escalated')
+              and issue_recovery_actions.owner_agent_id is not null
+              and issue_recovery_actions.owner_user_id is null
+              and not (issue_recovery_actions.status = 'escalated' and issue_recovery_actions.owner_type = 'board')
+          )
       ),
       _shared_live_runs as materialized (
         select

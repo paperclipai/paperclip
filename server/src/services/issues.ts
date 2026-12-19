@@ -4836,6 +4836,10 @@ async function readBlockerGraphSingleQuery(
       cross join lateral (
         select blocker_id
         from (
+          -- All 3 branches are pairwise disjoint (open explicit vs done explicit vs
+          -- child-only not already linked by an explicit blocks relation), so
+          -- UNION ALL streams lazily and stops at walkRowCap without evaluating
+          -- isDoneBlockerPendingFinalizeSql when open blockers already fill the cap.
           (
             select bi.id as blocker_id
             from ${issueRelations} ir
@@ -4849,7 +4853,25 @@ async function readBlockerGraphSingleQuery(
               and bi.status <> 'done'
             limit ${sql.raw(String(walkRowCap))}
           )
-          union
+          union all
+          (
+            select child.id as blocker_id
+            from ${issues} child
+            where child.company_id = ${companyId}::uuid
+              and child.parent_id = w.node_id
+              and child.id <> w.node_id
+              and ${openChildBlockerCondition("child")}
+              and not exists (
+                select 1
+                from ${issueRelations} ir_dup
+                where ir_dup.company_id = ${companyId}::uuid
+                  and ir_dup.type = 'blocks'
+                  and ir_dup.related_issue_id = w.node_id
+                  and ir_dup.issue_id = child.id
+              )
+            limit ${sql.raw(String(walkRowCap))}
+          )
+          union all
           (
             select bi.id as blocker_id
             from ${issueRelations} ir
@@ -4862,16 +4884,6 @@ async function readBlockerGraphSingleQuery(
               and bi.id <> w.node_id
               and bi.status = 'done'
               and ${isDoneBlockerPendingFinalizeSql(companyId, sql`bi.id`, sql`bi.execution_workspace_id`)}
-            limit ${sql.raw(String(walkRowCap))}
-          )
-          union
-          (
-            select child.id as blocker_id
-            from ${issues} child
-            where child.company_id = ${companyId}::uuid
-              and child.parent_id = w.node_id
-              and child.id <> w.node_id
-              and ${openChildBlockerCondition("child")}
             limit ${sql.raw(String(walkRowCap))}
           )
         ) step_edges
