@@ -1,9 +1,11 @@
-import { chmod, copyFile, cp, mkdir } from "node:fs/promises";
+import { chmod, copyFile, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { builtinModules } from "node:module";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { build } from "esbuild";
+
+import { stagedBuildOutputName } from "./build-inputs.mjs";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -85,21 +87,71 @@ function assertSelfContainedBundle(entrypoint, result) {
   }
 }
 
+async function replaceFile(destination, stage) {
+  await mkdir(dirname(destination), { recursive: true });
+  const staged = join(dirname(destination), stagedBuildOutputName(basename(destination)));
+  try {
+    const value = await stage(staged);
+    await renameIntoPlace(staged, destination);
+    return value;
+  } catch (error) {
+    await rm(staged, { force: true });
+    throw error;
+  }
+}
+
+async function renameIntoPlace(staged, destination) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await rename(staged, destination);
+      return;
+    } catch (error) {
+      if (process.platform !== "win32" || attempt >= 20 || !["EACCES", "EBUSY", "EPERM"].includes(error.code)) throw error;
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, attempt * 10));
+    }
+  }
+}
+
+async function copyFileAtomic(source, destination) {
+  const { mode } = await stat(source);
+  await replaceFile(destination, async (staged) => {
+    await copyFile(source, staged);
+    await chmod(staged, mode);
+  });
+}
+
+async function copyTreeAtomic(source, destination) {
+  await mkdir(destination, { recursive: true });
+  for (const entry of await readdir(source, { withFileTypes: true })) {
+    const from = join(source, entry.name);
+    const to = join(destination, entry.name);
+    if (entry.isDirectory()) await copyTreeAtomic(from, to);
+    else if (entry.isFile()) await copyFileAtomic(from, to);
+    else throw new Error(`Unsupported provider source entry: ${from}`);
+  }
+}
+
+async function buildOutput(options, write, prepare) {
+  if (!write) return build({ ...options, write: false });
+  return replaceFile(options.outfile, async (outfile) => {
+    const result = await build({ ...options, outfile, write: true });
+    await prepare?.(outfile);
+    return result;
+  });
+}
+
 export async function bundleVerifiedProviderEntrypoints({ write = true } = {}) {
   if (write) {
-    await mkdir(resolve(packageRoot, "dist/providers"), { recursive: true });
-    await cp(resolve(packageRoot, "src/providers"), resolve(packageRoot, "dist/providers"), { recursive: true });
-    await copyFile(resolve(packageRoot, "cursor-distributions.json"), resolve(packageRoot, "dist/cursor-distributions.json"));
-    await copyFile(resolve(packageRoot, "antigravity-distributions.json"), resolve(packageRoot, "dist/antigravity-distributions.json"));
+    await copyTreeAtomic(resolve(packageRoot, "src/providers"), resolve(packageRoot, "dist/providers"));
+    await copyFileAtomic(resolve(packageRoot, "cursor-distributions.json"), resolve(packageRoot, "dist/cursor-distributions.json"));
+    await copyFileAtomic(resolve(packageRoot, "antigravity-distributions.json"), resolve(packageRoot, "dist/antigravity-distributions.json"));
     // Pins only: the CLI itself is fetched from Google at setup time, never packed.
-    await copyFile(resolve(packageRoot, "antigravity-cli-distributions.json"), resolve(packageRoot, "dist/antigravity-cli-distributions.json"));
-    await mkdir(resolve(packageRoot, "dist/cli"), { recursive: true });
-    await copyFile(resolve(packageRoot, "scripts/patch-antigravity-runtime.admission.py"), resolve(packageRoot, "dist/cli/patch-antigravity-runtime.admission.py"));
+    await copyFileAtomic(resolve(packageRoot, "antigravity-cli-distributions.json"), resolve(packageRoot, "dist/antigravity-cli-distributions.json"));
+    await copyFileAtomic(resolve(packageRoot, "scripts/patch-antigravity-runtime.admission.py"), resolve(packageRoot, "dist/cli/patch-antigravity-runtime.admission.py"));
   }
   const results = [];
   for (const entrypoint of verifiedProviderEntrypoints) {
-    const buildBundle = async (outfile, format) => {
-      const result = await build({
+    const buildBundle = (outfile, format) => buildOutput({
         entryPoints: [entrypoint.source],
         outfile,
         bundle: true,
@@ -113,7 +165,6 @@ export async function bundleVerifiedProviderEntrypoints({ write = true } = {}) {
         legalComments: "none",
         metafile: true,
         treeShaking: true,
-        write,
         logLevel: "silent",
         banner:
           format === "cjs"
@@ -128,18 +179,13 @@ export async function bundleVerifiedProviderEntrypoints({ write = true } = {}) {
                 "import.meta.url": "__paperclipVerifiedEntrypointUrl",
               }
             : undefined,
+      }, write, async (staged) => {
+        if (process.platform !== "win32") await chmod(staged, 0o755);
       });
-      assertSelfContainedBundle(entrypoint, result);
-      return result;
-    };
     const result = await buildBundle(entrypoint.output, "esm");
+    assertSelfContainedBundle(entrypoint, result);
     const verifiedResult = await buildBundle(entrypoint.verifiedOutput, "cjs");
-    if (write && process.platform !== "win32") {
-      await Promise.all([
-        chmod(entrypoint.output, 0o755),
-        chmod(entrypoint.verifiedOutput, 0o755),
-      ]);
-    }
+    assertSelfContainedBundle(entrypoint, verifiedResult);
     results.push({ entrypoint, result, verifiedResult });
   }
   await bundlePiProvisioner({ write });
@@ -150,47 +196,45 @@ export async function bundleVerifiedProviderEntrypoints({ write = true } = {}) {
 /** Explicit setup tooling; no provider payload is included in the npm tarball. */
 export async function bundlePiProvisioner({ write = true, outputRoot = resolve(packageRoot, "dist/cli") } = {}) {
   const entrypoint = { name: "provision-pi", source: resolve(packageRoot, "scripts/provision-pi.mjs") };
-  const result = await build({
+  const result = await buildOutput({
     entryPoints: [entrypoint.source], outfile: resolve(outputRoot, "provision-pi.cjs"),
     bundle: true, platform: "node", format: "cjs", target: "node24", packages: "bundle",
     splitting: false, sourcemap: false, legalComments: "none", metafile: true,
-    treeShaking: true, write, logLevel: "silent",
+    treeShaking: true, logLevel: "silent",
     banner: { js: 'const __paperclipVerifiedEntrypointUrl = require("node:url").pathToFileURL(__filename).href;' },
     define: { "import.meta.dirname": "__dirname", "import.meta.url": "__paperclipVerifiedEntrypointUrl" },
-  });
+  }, write);
   assertSelfContainedBundle(entrypoint, result);
   if (write) {
     const inputs = resolve(outputRoot, "pi-provision-inputs");
-    await mkdir(inputs, { recursive: true });
     for (const [source, name] of [
       ["scripts/pi-distribution/package.json", "package.json"],
       ["scripts/pi-distribution/package-lock.json", "package-lock.json"],
       ["../../patches/pi-acp@0.0.33.patch", "pi-acp.patch"],
       ["src/drivers/acpx/pi-acp-runtime.ts", "pi-acp-runtime.ts"],
       ["src/drivers/acpx/pi-runtime-extension.ts", "pi-runtime-extension.ts"],
-    ]) await cp(resolve(packageRoot, source), resolve(inputs, name));
+    ]) await copyFileAtomic(resolve(packageRoot, source), resolve(inputs, name));
   }
   return result;
 }
 
 export async function bundleKimiProvisioner({ write = true, outputRoot = resolve(packageRoot, "dist/cli") } = {}) {
   const entrypoint = { name: "provision-kimi", source: resolve(packageRoot, "scripts/provision-kimi.mjs") };
-  const result = await build({
+  const result = await buildOutput({
     entryPoints: [entrypoint.source], outfile: resolve(outputRoot, "provision-kimi.cjs"),
     bundle: true, platform: "node", format: "cjs", target: "node24", packages: "bundle",
     splitting: false, sourcemap: false, legalComments: "none", metafile: true,
-    treeShaking: true, write, logLevel: "silent",
+    treeShaking: true, logLevel: "silent",
     banner: { js: 'const __paperclipVerifiedEntrypointUrl = require("node:url").pathToFileURL(__filename).href;' },
     define: { "import.meta.dirname": "__dirname", "import.meta.url": "__paperclipVerifiedEntrypointUrl" },
-  });
+  }, write);
   assertSelfContainedBundle(entrypoint, result);
   if (write) {
     const inputs = resolve(outputRoot, "kimi-provision-inputs");
-    await mkdir(inputs, { recursive: true });
     for (const [source, name] of [
       ["scripts/kimi-distribution/package.json", "package.json"],
       ["scripts/kimi-distribution/package-lock.json", "package-lock.json"],
-    ]) await cp(resolve(packageRoot, source), resolve(inputs, name));
+    ]) await copyFileAtomic(resolve(packageRoot, source), resolve(inputs, name));
   }
   return result;
 }
