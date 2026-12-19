@@ -43,6 +43,7 @@ function normalizePath(url: string): string {
  * Labels come from this closed list, never from the request URL.
  */
 export type SecretSensitiveRouteFamily =
+  | "authentication"
   | "ephemeral_enrollment"
   | "provider_webhook"
   | "muse"
@@ -66,6 +67,21 @@ const SECRET_SENSITIVE_HTTP_PATHS: ReadonlyArray<readonly [SecretSensitiveRouteF
   ["chat_endpoint_setup", /^\/api\/chat-endpoints\/[^/]+\/setup(?:-secret)?(?:\/|$)/],
 ];
 const SECRET_SENSITIVE_HTTP_METHODS = new Set(["POST", "PUT", "PATCH"]);
+
+/** Authentication paths and payloads can carry session or reset credentials. */
+export function isAuthenticationHttpRequest(url: string | undefined): boolean {
+  if (!url) return false;
+  const path = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "");
+  const matches = (value: string) => /^\/api\/auth(?:\/|$)/i.test(value);
+  // Keep raw namespaces private even if a rejected URL has dot segments.
+  if (matches(path)) return true;
+  if (!/^https?:\/\//i.test(url)) return false;
+  try {
+    return matches(new URL(url).pathname);
+  } catch {
+    return false;
+  }
+}
 
 /** Free-form agent feedback must never be copied into HTTP diagnostics. */
 export function isPrivateAgentCommentaryHttpRequest(url: string | undefined): boolean {
@@ -171,6 +187,7 @@ export function secretSensitiveRouteFamily(
   method: string | undefined,
   url: string | undefined,
 ): SecretSensitiveRouteFamily | null {
+  if (isAuthenticationHttpRequest(url)) return "authentication";
   if (url && /^\/api\/instance\/ephemeral-enrollment(?:\/|$)/i.test(normalizePath(url).replace(/^https?:\/\/[^/]*/i, ""))) return "ephemeral_enrollment";
   if (isPrivateWebhookHttpRequest(method, url)) return "provider_webhook";
   if (isPrivateMuseHttpRequest(url)) return "muse";
