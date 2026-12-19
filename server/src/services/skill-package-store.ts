@@ -16,7 +16,7 @@ import { isStorageUnavailableError, recordedStorageFailureDiagnostics } from "..
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { conflict, notFound } from "../errors.js";
 import { currentControllerBootId, currentControllerProcessStamp, readCurrentControllerProcessStamp } from "./controller-process-identity.js";
-import { proveControllerInstance } from "./controller-instance-lease.js";
+import { effectiveControllerLeaseRenewMs, effectiveControllerLeaseTtlMs, proveControllerInstance } from "./controller-instance-lease.js";
 import { proveOwnerGone } from "./owner-proof.js";
 import { assertSkillSnapshotPath, skillFileBytes } from "./skill-snapshot.js";
 import { deferAfterSkillVersionCacheLock, ensureSkillCacheDirectory, hasSkillVersionCacheLock, publishSkillDirectoryAtomically, SkillCacheBusy, withSkillVersionCacheLock } from "./skill-version-cache.js";
@@ -984,8 +984,14 @@ export function skillPackageStore(
         existing = current;
       }
       // Fast completed uploads release their temporary upload lease immediately; defer notifying the controller
-      // lease worker so routine package checks and startup syncs do not trigger idle lease renewals.
-      const leaseNotifyTimer = setTimeout(() => { currentControllerProcessStamp(); }, options.leaseNotifyDelayMs ?? 5_000);
+      // lease worker so routine package checks and startup syncs do not trigger idle lease renewals, while
+      // bounding the delay by the active controller lease timings so a short-TTL boot renews before fencing.
+      const leaseNotifyDelayMs = options.leaseNotifyDelayMs ?? Math.min(
+        5_000,
+        effectiveControllerLeaseRenewMs(),
+        Math.max(100, Math.floor(effectiveControllerLeaseTtlMs() / 3)),
+      );
+      const leaseNotifyTimer = setTimeout(() => { currentControllerProcessStamp(); }, leaseNotifyDelayMs);
       leaseNotifyTimer.unref?.();
       return withPackageIo(async () => {
         const root = skillPackagePaths(companyId, existing.id).parent;

@@ -448,4 +448,32 @@ describe.skipIf(!support.supported)("skill package upload recovery", () => {
       unsubscribe();
     }
   });
+
+  it("bounds the default upload lease wakeup delay by short controller lease TTLs", async () => {
+    const previousTtl = process.env.PAPERCLIP_CONTROLLER_LEASE_TTL_MS;
+    process.env.PAPERCLIP_CONTROLLER_LEASE_TTL_MS = "1000";
+    const companyId = await company();
+    let stamps = 0;
+    const unsubscribe = onControllerStamp(() => { stamps++; });
+    let once = false;
+    const delayedStorage: typeof storage = {
+      ...storage,
+      putFile: async input => {
+        if (!once) {
+          once = true;
+          await new Promise(resolve => setTimeout(resolve, 420));
+        }
+        return storage.putFile(input);
+      },
+    };
+    try {
+      const id = await skillPackageStore(db, delayedStorage).prepare(companyId, files);
+      expect(id).toEqual(expect.any(String));
+      expect(stamps).toBeGreaterThanOrEqual(1);
+    } finally {
+      unsubscribe();
+      if (previousTtl === undefined) delete process.env.PAPERCLIP_CONTROLLER_LEASE_TTL_MS;
+      else process.env.PAPERCLIP_CONTROLLER_LEASE_TTL_MS = previousTtl;
+    }
+  });
 });
