@@ -61,12 +61,31 @@ describe("ACPX permission correlation through the shared runner transport", () =
   });
 });
 
+it("bridges an OpenCode permission request with its offered choices and origin", () => {
+  const request = {
+    ...retainedPermission({ permission: "bash", patterns: ["psql --version"] }),
+    choices: [
+      { key: "accept", label: "Allow once" },
+      { key: "accept_for_session", label: "Allow for session" },
+      { key: "decline", label: "Deny" },
+      { key: "cancel", label: "Cancel" },
+    ],
+    origin: { adapter: "opencode-server", provider: "opencode", method: "permission.asked" },
+  };
+  expect(bridgedAcpxPermissionParams(committedEvent(request), "t", "u")).toEqual({
+    threadId: "t", turnId: "u", itemId: request.itemId,
+    reason: request.prompt, choices: request.choices, origin: request.origin,
+  });
+});
+
 it("does not project unrelated or malformed committed events as permission requests", () => {
   for (const event of [
     { ...committedEvent(), eventType: "runtime_request.resolved" },
     committedEvent({ ...retainedPermission(), type: "question" }),
     committedEvent({ ...retainedPermission(), requestKind: "user_input" }),
     committedEvent({ ...retainedPermission(), origin: { adapter: "acpx-runtime-sidecar", provider: "copilot", method: "cursor/ask_question" } }),
+    committedEvent({ ...retainedPermission(), origin: { adapter: "opencode-server", provider: "codex", method: "permission.asked" } }),
+    committedEvent({ ...retainedPermission(), type: "input", origin: { adapter: "opencode-server", provider: "opencode", method: "permission.asked" } }),
     { eventType: "runtime_request.created", envelope: { payload: null } },
   ]) expect(bridgedAcpxPermissionParams(event, "t", "u")).toBeNull();
 });

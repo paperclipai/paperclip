@@ -63,6 +63,18 @@ describe("native runtime request resolution authority", () => {
     });
   });
 
+  it("keeps provider permission approvals on the instance-admin policy", async () => {
+    await expect(
+      readPendingNativeRuntimeRequest(
+        dbReturning(createdEvent("permission_approval")),
+        binding,
+      ),
+    ).resolves.toMatchObject({
+      requestKind: "permission_approval",
+      resolverPolicy: "instance_admin",
+    });
+  });
+
   it("treats a terminal latest event as no longer pending", async () => {
     await expect(
       readPendingNativeRuntimeRequest(dbReturning({
