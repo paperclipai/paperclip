@@ -12,6 +12,16 @@ import {
   evaluateMineRouteDecision,
 } from "./task-views";
 
+const LAZY_EDITOR_CHUNK_FILE_RE =
+  /(?:^|\/)(?:MarkdownEditor|CodeMirror|Lexical)(?:[-.]|$)|(?:codemirror|lexical|mdxeditor)/i;
+const LAZY_EDITOR_MODULE_RE =
+  /(?:\/src\/components\/MarkdownEditor\.tsx$|\/node_modules\/(?:@mdxeditor|@codemirror|codemirror|@lexical|lexical)\/)/i;
+
+function isLazyEditorChunk(chunk: { fileName: string; moduleIds?: readonly string[] }): boolean {
+  if (LAZY_EDITOR_CHUNK_FILE_RE.test(chunk.fileName)) return true;
+  return Boolean(chunk.moduleIds?.some((id) => LAZY_EDITOR_MODULE_RE.test(id)));
+}
+
 export function preloadIssueDetail(): Plugin {
   return {
     name: "paperclip-preload-issue-detail",
@@ -34,9 +44,11 @@ export function preloadIssueDetail(): Plugin {
       const collectDependencies = (rootFileName: string) => {
         const deps = new Set<string>();
         const visit = (fileName: string) => {
-          if (!chunks.has(fileName) || deps.has(fileName)) return;
+          const chunk = chunks.get(fileName);
+          if (!chunk || deps.has(fileName)) return;
+          if (fileName !== rootFileName && isLazyEditorChunk(chunk)) return;
           deps.add(fileName);
-          for (const imported of chunks.get(fileName)?.imports ?? []) visit(imported);
+          for (const imported of chunk.imports ?? []) visit(imported);
         };
         visit(rootFileName);
         return [...deps].map(fileName => `/${fileName}`);
