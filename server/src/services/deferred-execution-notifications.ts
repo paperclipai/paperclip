@@ -15,10 +15,23 @@ const ASSIGNMENT_WAKE_REASON = "issue_assigned";
 export const assignmentWakePayloadSql =
   sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeReason}' = ${ASSIGNMENT_WAKE_REASON}`;
 
+/** A wake saved only because the run its own request stopped for a handoff still held the issue
+ * (an assignment or an execution-stage wake that has no comment of its own). */
+export const handoffWakePayloadSql =
+  sql`(${agentWakeupRequests.payload}#>>'{executionWait,cause}' = 'execution_owner_active'
+    and ${agentWakeupRequests.payload}#>>'{executionWait,runId}' is not null)`;
+
 export function isAssignmentWakePayload(payload: Record<string, unknown> | null | undefined): boolean {
   const context = payload?._paperclipWakeContext;
   return context !== null && typeof context === "object" && !Array.isArray(context)
     && (context as Record<string, unknown>).wakeReason === ASSIGNMENT_WAKE_REASON;
+}
+
+export function isHandoffWakePayload(payload: Record<string, unknown> | null | undefined): boolean {
+  const wait = payload?.executionWait;
+  if (wait === null || typeof wait !== "object" || Array.isArray(wait)) return false;
+  const { cause, runId } = wait as Record<string, unknown>;
+  return cause === "execution_owner_active" && typeof runId === "string" && runId.length > 0;
 }
 
 function hint(scope: DeferredExecutionScope) {
