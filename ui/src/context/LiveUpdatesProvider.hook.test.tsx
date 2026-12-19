@@ -264,6 +264,7 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
 
   it("treats returning to a previously opened company scope A -> B -> A as a reconnect rather than an initial healthy open", async () => {
     await receiveStatus({ runId: "setup-a", agentId: "other-agent", status: "running" });
+    await reactAct(async () => sockets[0]!.onopen?.(new Event("open")));
 
     await reactAct(async () => {
       companySelection.id = "company-2";

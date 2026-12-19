@@ -413,29 +413,24 @@ export function Costs({
     staleTime: 10_000,
   });
 
-  const {
-    data: costOverview,
-    isLoading: costOverviewLoading,
-    isPlaceholderData: costOverviewPlaceholder,
-    error: costOverviewError,
-  } = useQuery({
+  const overviewEnabled = !!selectedCompanyId && customReady && showSummaryChrome && activeMainTab === "overview";
+  const byAgentQuery = useQuery({
+    ...costsByAgentQueryOptions(companyId, reportQueryFrom, reportQueryTo, from || undefined, to || undefined),
+    enabled: overviewEnabled,
+    placeholderData: keepPreviousPeriodData(companyId),
+  });
+  const byProjectQuery = useQuery({
     queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "overview"],
-    queryFn: async ({ signal }) => {
-      const byAgentOptions = costsByAgentQueryOptions(companyId, reportQueryFrom, reportQueryTo, from || undefined, to || undefined);
-      const overviewInvalidated = queryClient.getQueryState([...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "overview"])?.isInvalidated;
-      const [byAgent, byProject] = await Promise.all([
-        overviewInvalidated
-          ? costsApi.byAgent(companyId, from || undefined, to || undefined, { signal }).then((rows) => { queryClient.setQueryData(byAgentOptions.queryKey, rows, { updatedAt: Date.now() }); return rows; })
-          : queryClient.fetchQuery(byAgentOptions),
-        costsApi.byProject(companyId, from || undefined, to || undefined, { signal }),
-      ]);
-      return { byAgent, byProject };
-    },
-    enabled: !!selectedCompanyId && customReady && showSummaryChrome && activeMainTab === "overview",
+    queryFn: ({ signal }) => costsApi.byProject(companyId, from || undefined, to || undefined, { signal }),
+    enabled: overviewEnabled,
     placeholderData: keepPreviousPeriodData(companyId),
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
+  const costOverview = useMemo(() => (byAgentQuery.data && byProjectQuery.data ? { byAgent: byAgentQuery.data, byProject: byProjectQuery.data } : undefined), [byAgentQuery.data, byProjectQuery.data]);
+  const costOverviewLoading = byAgentQuery.isLoading || byProjectQuery.isLoading;
+  const costOverviewPlaceholder = byAgentQuery.isPlaceholderData || byProjectQuery.isPlaceholderData;
+  const costOverviewError = byAgentQuery.error ?? byProjectQuery.error;
 
   const overviewEventTotal = useMemo(
     () => (costOverview?.byAgent ?? []).reduce((sum, row) => sum + row.eventCount, 0),
