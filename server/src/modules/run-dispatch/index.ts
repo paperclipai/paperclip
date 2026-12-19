@@ -38,6 +38,7 @@ export {
   allowsIssueInteractionWake,
   allowsDependencyBlockedWake,
   isResolvedInteractionContinuationWakeContext,
+  isReturnedConfirmationContinuationWakeContext,
 } from "./domain/wake-context.js";
 export type {
   RetryReasonKind,

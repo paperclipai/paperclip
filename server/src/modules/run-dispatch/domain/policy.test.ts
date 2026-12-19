@@ -295,6 +295,20 @@ describe("decideQueuedRunStaleness", () => {
       .toMatchObject({ stale: true, errorCode: "issue_waiting_for_response" });
   });
 
+  it("continues a todo task that a confirmation resolution returned to its creator", () => {
+    const returned = { ...baseStalenessFacts(), isResolvedInteractionContinuation: true,
+      issueStatus: "todo", isReturnedConfirmationContinuation: true };
+    expect(decideQueuedRunStaleness(returned, NOW)).toEqual({ stale: false });
+    expect(decideQueuedRunStaleness({ ...returned, isReturnedConfirmationContinuation: false }, NOW))
+      .toMatchObject({ stale: true, errorCode: "issue_not_in_progress" });
+    expect(decideQueuedRunStaleness({ ...returned, issueStatus: "in_review" }, NOW))
+      .toMatchObject({ stale: false });
+    for (const issueStatus of ["backlog", "done", "cancelled"]) {
+      expect(decideQueuedRunStaleness({ ...returned, issueStatus }, NOW))
+        .toMatchObject({ stale: true });
+    }
+  });
+
   it("delivers a queued response to a reviewer only while the reviewer keeps the issue", () => {
     const reviewer: ReviewParticipantFacts = { isInReview: true, hasParticipant: true, participantIsAgent: true,
       participantAgentId: "agent-1", currentStageType: "review", currentParticipant: { type: "agent", agentId: "agent-1" } };

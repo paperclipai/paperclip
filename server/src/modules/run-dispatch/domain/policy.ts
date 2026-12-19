@@ -150,6 +150,8 @@ export type QueuedRunFacts = {
   isResolvedInteractionContinuation: boolean;
   /** Verified under the issue lock: an answer to a question no run asked, on a todo task that has never started. */
   isUnstartedTaskQuestionAnswer?: boolean;
+  /** A confirmation resolution returned the task to its creator as todo, so the continuation starts from todo. */
+  isReturnedConfirmationContinuation?: boolean;
   /** The stored human response was verified again for bounded dependency interaction. */
   isDependencyBlockedInteractionResponse?: boolean;
   isAgentBlockingQuestionAnswer?: boolean;
@@ -519,7 +521,9 @@ export function decideQueuedRunStaleness(
 
   if (facts.isResolvedInteractionContinuation || facts.isConnectionContinuation) {
     // A todo task that has never started has no parked execution to protect.
-    const startsUnstartedTask = facts.issueStatus === "todo" && facts.isUnstartedTaskQuestionAnswer === true;
+    // A confirmation resolution returns the task to its creator as todo.
+    const startsUnstartedTask = facts.issueStatus === "todo" &&
+      (facts.isUnstartedTaskQuestionAnswer === true || facts.isReturnedConfirmationContinuation === true);
     const answersBlockedTask = facts.issueStatus === "blocked" &&
       (facts.isDependencyBlockedInteractionResponse === true || facts.isAgentBlockingQuestionAnswer === true);
     const earlyStatus = decideIssueStatus({

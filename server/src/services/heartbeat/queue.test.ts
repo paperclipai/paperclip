@@ -12,7 +12,7 @@ import { createReleaseIssueExecution } from "../../modules/wake-queue/applicatio
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./run-admission.js";
 import { createHeartbeatQueue, DEFERRED_WAKE_CONTEXT_KEY, notifyOtherAgentsQueuedOnSettledIssue, shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake, type HeartbeatQueueDependencies } from "./queue.js";
 import { createWakeQueue } from "../../modules/wake-queue/index.js";
-import { enrichWakeContextSnapshot, mergeCoalescedContextSnapshot } from "./run-preparation.js";
+import { clearInteractionContinuationWakeContext, enrichWakeContextSnapshot, mergeCoalescedContextSnapshot } from "./run-preparation.js";
 import { withQueuedCommentIdsInWakePayload, withQueuedCommentIdsInRunContext } from "../issue-queued-comment-queue.js";
 import { settleConversationTurn } from "../agent-conversations.js";
 import { chatCompletionDeliveryService, recordChatCompletion, recordChatHandoff } from "../chat-completion-delivery.js";
@@ -1665,6 +1665,88 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(cancelled, { suppressImmediateRecovery: true });
     expect(deps.treeControlSvc.getActivePauseHoldGate).not.toHaveBeenCalled();
     expect(deps.executeRun).not.toHaveBeenCalled();
+  });
+});
+
+describe("interaction continuation wake enrichment", () => {
+  it.each([
+    ["accepted", "request_confirmation"],
+    ["answered", "ask_user_questions"],
+    ["cancelled", "ask_user_questions"],
+    ["rejected", "connection_intent"],
+  ] as const)("carries mutation into the context for a %s %s wake payload", (interactionStatus: string, interactionKind: string) => {
+    const { contextSnapshot } = enrichWakeContextSnapshot({
+      contextSnapshot: {
+        issueId: "issue-1",
+        wakeReason: "issue_commented",
+        interactionId: "interaction-1",
+        interactionKind,
+        interactionStatus,
+      },
+      reason: "issue_commented",
+      source: "automation",
+      triggerDetail: "system",
+      payload: { issueId: "issue-1", interactionId: "interaction-1", mutation: "interaction" },
+    });
+    expect(contextSnapshot).toMatchObject({
+      mutation: "interaction",
+      interactionId: "interaction-1",
+      interactionKind,
+      interactionStatus,
+      wakeReason: "issue_commented",
+    });
+  });
+
+  it("drops stale interaction markers including mutation when the wake is not an interaction resolution", () => {
+    const { contextSnapshot } = enrichWakeContextSnapshot({
+      contextSnapshot: {
+        issueId: "issue-1",
+        wakeReason: "issue_commented",
+        mutation: "interaction",
+        interactionId: "interaction-1",
+        interactionKind: "ask_user_questions",
+        interactionStatus: "answered",
+      },
+      reason: "issue_commented",
+      source: "automation",
+      triggerDetail: null,
+      payload: { issueId: "issue-1" },
+    });
+    expect(contextSnapshot).not.toHaveProperty("mutation");
+    expect(contextSnapshot).not.toHaveProperty("interactionId");
+    expect(contextSnapshot).not.toHaveProperty("interactionKind");
+    expect(contextSnapshot).not.toHaveProperty("interactionStatus");
+  });
+
+  it("drops the interaction mutation when an ordinary wake coalesces into an interaction context", () => {
+    const merged = mergeCoalescedContextSnapshot(
+      {
+        issueId: "issue-1",
+        wakeReason: "issue_commented",
+        mutation: "interaction",
+        interactionId: "interaction-1",
+        interactionKind: "ask_user_questions",
+        interactionStatus: "answered",
+      },
+      { issueId: "issue-1", wakeReason: "issue_commented", wakeCommentId: "comment-1" },
+    );
+    expect(merged).not.toHaveProperty("mutation");
+    expect(merged).not.toHaveProperty("interactionId");
+  });
+
+  it("clears the interaction mutation with the other continuation keys when an accepted-plan continuation is suppressed", () => {
+    const context: Record<string, unknown> = {
+      mutation: "interaction",
+      interactionId: "interaction-1",
+      interactionKind: "request_confirmation",
+      interactionStatus: "accepted",
+      workspaceRefreshReason: "accepted_plan_confirmation",
+    };
+    clearInteractionContinuationWakeContext(context);
+    expect(context).not.toHaveProperty("mutation");
+    expect(context).not.toHaveProperty("interactionId");
+    expect(context).not.toHaveProperty("interactionKind");
+    expect(context).not.toHaveProperty("interactionStatus");
   });
 });
 

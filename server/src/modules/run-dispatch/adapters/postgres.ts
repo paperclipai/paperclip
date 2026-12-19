@@ -45,6 +45,7 @@ import { budgetService, budgetServiceInTransaction, recheckAdmittedRunBudgetRead
 import { lockRunBudgetRecoveryOwnerInTransaction, recheckRunBudgetReservationInTransaction } from "../../../services/budget-reservations.js";
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
+import { isReturnedConfirmationContinuation } from "../../../services/returned-confirmation-continuation.js";
 import { isVerifiedDependencyInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { agentBlockingQuestionState } from "../../../services/blocked-question-answer.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
@@ -85,6 +86,7 @@ import {
   deriveCommentId,
   isNonAssigneeWorkspaceBusyRetry,
   isResolvedInteractionContinuationWakeContext,
+  isReturnedConfirmationContinuationWakeContext,
 } from "../domain/wake-context.js";
 import type {
   CancelStaleQueuedRunInput,
@@ -768,6 +770,10 @@ export function createPostgresRunDispatchAdapter(
           agentId: input.agentId, context })),
       isUnstartedTaskQuestionAnswer: Boolean(isResolvedInteractionContinuation && issue?.status === "todo" &&
         await isUnstartedTaskQuestionAnswer(dbOrTx, { companyId: input.companyId, issueId, interactionId: context.interactionId })),
+      isReturnedConfirmationContinuation: Boolean(isResolvedInteractionContinuation && issue?.status === "todo" &&
+        isReturnedConfirmationContinuationWakeContext(context) &&
+        await isReturnedConfirmationContinuation(dbOrTx, { companyId: input.companyId, issueId,
+          interactionId: context.interactionId })),
       isConnectionContinuation: (isResolvedInteractionContinuation && context.interactionKind === "connection_intent")
         || context.source === "connection_tools.refreshed",
       isInteractionWake,
