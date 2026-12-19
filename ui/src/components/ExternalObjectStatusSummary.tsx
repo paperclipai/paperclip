@@ -50,12 +50,13 @@ function dominantObject(summary: ExternalObjectSummary) {
 }
 
 /**
- * Count matching the category the badge shows. A liveness category (picked
- * when a refresh failure raised the tone above every object's status tone)
- * must count the objects in that liveness state, not the objects with the
- * summary tone (they are none) and not the total.
+ * Count for a category picked by the liveness fallback (highestSeverity was
+ * raised above every object's status tone). The fallback category is a
+ * liveness state, so count the objects in that state. When the category came
+ * from a matched object's statusCategory instead, the status-tone count is
+ * the right one (unreachable/auth_required are also status categories).
  */
-function categoryCount(summary: ExternalObjectSummary, category: string): number {
+function livenessCategoryCount(summary: ExternalObjectSummary, category: string): number {
   if (category === "unreachable") return summary.unreachableCount;
   if (category === "auth_required") return summary.authRequiredCount;
   if (category === "rate_limited") return summary.byLiveness.rate_limited ?? 0;
@@ -91,10 +92,13 @@ export function ExternalObjectStatusSummary({
   if (!summary || total === 0 || !tone) return null;
 
   const object = dominantObject(summary);
-  const category = object?.statusCategory ?? dominantCategory(summary);
+  const fallbackCategory = object ? null : dominantCategory(summary);
+  const category = object?.statusCategory ?? fallbackCategory!;
   const Icon = externalObjectIconForKey(object?.statusIconKey) ?? externalObjectIconForCategory(category);
   const badgeClass = externalObjectStatusBadge[category] ?? externalObjectStatusBadgeDefault;
-  const dominantCount = categoryCount(summary, category);
+  const dominantCount = fallbackCategory
+    ? livenessCategoryCount(summary, fallbackCategory)
+    : externalObjectDominantCount(summary);
   const title = buildBreakdownTitle(summary);
   const animateClass = category === "running" && !reducedMotion ? "animate-spin" : "";
 

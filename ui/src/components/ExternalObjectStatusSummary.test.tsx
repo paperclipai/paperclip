@@ -104,6 +104,34 @@ describe("ExternalObjectStatusSummary", () => {
     expect(badge?.textContent).toBe("1");
   });
 
+  it("keeps the status-tone count when the unreachable category came from a listed object", () => {
+    const fresh: ExternalObjectSummaryItem = {
+      ...closedMutedObject,
+      id: "obj-fresh",
+      statusCategory: "succeeded",
+      statusTone: "success",
+      liveness: "fresh",
+      isTerminal: false,
+    };
+    const summary = makeSummary({
+      total: 10,
+      byStatusCategory: { succeeded: 9, unreachable: 1 },
+      byLiveness: { fresh: 10 },
+      highestSeverity: "danger",
+      unreachableCount: 0,
+      objects: [
+        ...Array.from({ length: 9 }, (_, index) => ({ ...fresh, id: `obj-fresh-${index}` })),
+        { ...fresh, id: "obj-unreachable-category", statusCategory: "unreachable", statusTone: "danger" },
+      ],
+    });
+    const container = document.createElement("div");
+    container.innerHTML = renderToStaticMarkup(<ExternalObjectStatusSummary summary={summary} />);
+    const badge = container.querySelector("[data-external-status]");
+
+    expect(badge?.getAttribute("data-external-status")).toBe("unreachable");
+    expect(badge?.textContent).toBe("1");
+  });
+
   it.each([
     ["auth_required", "danger", { fresh: 8, auth_required: 2 }, 2],
     ["rate_limited", "warning", { fresh: 7, rate_limited: 3 }, 3],
