@@ -99,6 +99,17 @@ const secret = "run-search-test";
     await expect(f.search({ query: "nothing" })).resolves.toEqual({ tools: [], nextCursor: null });
   });
 
+  it("finds an app action by its gateway suffix, upstream name or words", async () => {
+    const f = await fixture();
+    await db.update(toolCatalogEntries).set({ toolName: "pull_request_read" })
+      .where(eq(toolCatalogEntries.id, f.entries[0]!.id));
+    for (const query of ["pull-request-read", "pull_request_read", "pull request read"]) {
+      const page = await f.search({ query });
+      expect(page.tools.map(tool => tool.name), query).toEqual([expect.stringMatching(/:pull-request-read$/)]);
+    }
+    expect((await f.search({ query: "---" })).tools).toEqual([]);
+  });
+
   it("finds the exact gateway name and direct alias without treating the alias as a grant", async () => {
     const f = await fixture(30);
     const [direct] = await f.gateway.resolveRunTools({ ...f.auth, catalogEntryIds: [f.entries[29]!.id] });
