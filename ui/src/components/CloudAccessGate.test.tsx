@@ -7,14 +7,25 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CloudAccessGate } from "./CloudAccessGate";
 import { ConnectionStatusBanner } from "./ConnectionStatusBanner";
 import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore } from "@/lib/connectivity";
-import { bindConnectivity, createAppQueryClient } from "@/lib/query-client";
+import { bindConnectivity, createAppQueryClient, shouldRetryRequest } from "@/lib/query-client";
 import { queryKeys } from "@/lib/queryKeys";
 import { ApiUnavailableError } from "@/api/response";
+import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
+
+const outlet = vi.hoisted(() => ({ useWorkspace: false }));
+function ClassicEditor() { return <textarea aria-label="Classic editor" />; }
+function CoordinatorEditor() { return <textarea aria-label="Coordinator editor" />; }
+function WorkspaceEditor() {
+  const { enabled } = useCoordinatorWorkspaceEnabled();
+  return enabled ? <CoordinatorEditor /> : <ClassicEditor />;
+}
 
 vi.mock("@/lib/router", () => ({
   useLocation: () => ({ pathname: "/CON/agents/conan/instructions", search: "?tab=edit", hash: "#draft" }),
   Navigate: ({ to }: { to: string }) => <div data-redirect={to} />,
-  Outlet: () => <textarea aria-label="Instructions" defaultValue="Unsaved instructions" />,
+  Outlet: () => outlet.useWorkspace
+    ? <WorkspaceEditor />
+    : <textarea aria-label="Instructions" defaultValue="Unsaved instructions" />,
 }));
 vi.mock("@/components/AnimatedPaperclipIcon", () => ({ PaperclipLoading: () => <div>Loading…</div> }));
 vi.mock("@/components/CloudSignIn", () => ({ CloudSignIn: () => <div>Sign in to Cloud</div> }));
@@ -28,6 +39,7 @@ const responses: Record<string, unknown> = {
     sentryDsn: null,
   },
   "/api/cli-auth/me": { userId: "user", isInstanceAdmin: false, companyIds: ["company"] },
+  "/api/workspace-preferences/me": { userId: "user", coordinatorWorkspaceEnabled: false, updatedAt: null },
 };
 const checks = [
   ["/api/health", queryKeys.health],
@@ -50,6 +62,7 @@ describe("CloudAccessGate restart recovery", () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
+    outlet.useWorkspace = false;
     failingPath = null;
     failure = () => new Response("<!doctype html><h1>Restarting</h1>", { status: 200 });
     fetchMock.mockImplementation(async (path: string) => {
@@ -295,6 +308,105 @@ describe("CloudAccessGate restart recovery", () => {
     expect(read).toHaveBeenCalledTimes(2);
     expect(observer.getCurrentResult().data).toEqual([]);
     unsubscribe();
+  });
+
+  it("keeps the mounted board on a failed session refresh and recovers in place", async () => {
+    await render();
+    const editor = container.querySelector("textarea")!;
+    expect(editor).not.toBeNull();
+    editor.value = "Unsaved text";
+    failingPath = "/api/auth/get-session";
+    failure = () => Response.json({ error: "Server error" }, { status: 500 });
+    void client.invalidateQueries({ queryKey: queryKeys.auth.session });
+    await waitForReconnect();
+    expect(client.getQueryState(queryKeys.auth.session)?.status).toBe("error");
+    expect(container.querySelector("textarea")).toBe(editor);
+    failingPath = null;
+    await client.refetchQueries({ queryKey: queryKeys.auth.session });
+    await flushReact();
+    expect(container.querySelector("textarea")).toBe(editor);
+    expect(editor.value).toBe("Unsaved text");
+  });
+
+  it("retries a failed session refresh without user interaction", async () => {
+    await render();
+    const editor = container.querySelector<HTMLTextAreaElement>("textarea")!;
+    expect(editor).not.toBeNull();
+    editor.value = "Unsent text";
+    editor.setSelectionRange(1, 4);
+    const sessionPath = "/api/auth/get-session";
+    const callsBeforeRefresh = callsTo(sessionPath);
+    failingPath = sessionPath;
+    failure = () => {
+      failingPath = null;
+      return Response.json({ error: "Server error" }, { status: 500 });
+    };
+
+    void client.invalidateQueries({ queryKey: queryKeys.auth.session });
+    await waitForReconnect();
+
+    expect(callsTo(sessionPath) - callsBeforeRefresh).toBe(2);
+    expect(client.getQueryState(queryKeys.auth.session)?.status).toBe("success");
+    expect(container.querySelector("textarea")).toBe(editor);
+    expect(editor.value).toBe("Unsent text");
+    expect(editor.selectionStart).toBe(1);
+    expect(editor.selectionEnd).toBe(4);
+  });
+
+  it("offers an in-place retry after bounded retries without replacing the session-dependent Classic editor", async () => {
+    outlet.useWorkspace = true;
+    client.setDefaultOptions({ queries: { retry: shouldRetryRequest, staleTime: Infinity } });
+    await render();
+    const editor = container.querySelector<HTMLTextAreaElement>('[aria-label="Classic editor"]')!;
+    expect(editor).not.toBeNull();
+    editor.value = "Unsent text";
+    editor.setSelectionRange(1, 4);
+    const sessionPath = "/api/auth/get-session";
+    const callsBeforeRefresh = callsTo(sessionPath);
+    failingPath = sessionPath;
+    failure = () => Response.json({ error: "Server error" }, { status: 500 });
+
+    void client.invalidateQueries({ queryKey: queryKeys.auth.session });
+    await waitForReconnect();
+    await waitForReconnect();
+
+    expect(callsTo(sessionPath) - callsBeforeRefresh).toBe(3);
+    expect(container.querySelector("textarea")).toBe(editor);
+    expect(editor.value).toBe("Unsent text");
+    expect(editor.selectionStart).toBe(1);
+    expect(editor.selectionEnd).toBe(4);
+    const retry = Array.from(container.querySelectorAll("button")).find(button => button.textContent === "Retry");
+    expect(retry).toBeDefined();
+    failingPath = null;
+    retry?.click();
+    await flushReact();
+    expect(client.getQueryState(queryKeys.auth.session)?.status).toBe("success");
+    expect(container.querySelector("textarea")).toBe(editor);
+  });
+
+  it.each([403, 404])("closes the board on session refusal %i", async (status) => {
+    await render();
+    failingPath = "/api/auth/get-session";
+    failure = () => Response.json({ error: "Unavailable" }, { status });
+    await client.invalidateQueries({ queryKey: queryKeys.auth.session });
+    await flushReact();
+    expect(container.querySelector("textarea")).toBeNull();
+  });
+
+  it("does not open the board on an initial session error", async () => {
+    failingPath = "/api/auth/get-session";
+    failure = () => Response.json({ error: "Server error" }, { status: 500 });
+    await render();
+    expect(container.querySelector("textarea")).toBeNull();
+  });
+
+  it("does not ignore a server error on the board access check", async () => {
+    await render();
+    failingPath = "/api/cli-auth/me";
+    failure = () => Response.json({ error: "Server error" }, { status: 500 });
+    await client.refetchQueries({ queryKey: queryKeys.access.currentBoardAccess });
+    await flushReact();
+    expect(container.querySelector("textarea")).toBeNull();
   });
 
   it("fails closed for access denials even with cached access, and does not poll", async () => {

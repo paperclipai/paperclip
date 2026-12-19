@@ -14,7 +14,12 @@ vi.mock("@/api/health", () => ({ healthApi: { get: mocks.health } }));
 vi.mock("@/api/workspacePreferences", () => ({ workspacePreferencesApi: { get: mocks.get, update: mocks.update } }));
 
 let current: ReturnType<typeof useCoordinatorWorkspaceEnabled>;
-function Probe() { current = useCoordinatorWorkspaceEnabled(); return <span>{String(current.enabled)}</span>; }
+function ClassicEditor() { return <textarea aria-label="Classic editor" />; }
+function CoordinatorEditor() { return <textarea aria-label="Coordinator editor" />; }
+function Probe() {
+  current = useCoordinatorWorkspaceEnabled();
+  return current.enabled ? <CoordinatorEditor /> : <ClassicEditor />;
+}
 const preference = (userId = "a", enabled = false) => ({ userId, coordinatorWorkspaceEnabled: enabled, updatedAt: null });
 const session = (userId: string) => ({ user: { id: userId } });
 async function flush() {
@@ -75,6 +80,58 @@ describe("useCoordinatorWorkspaceEnabled", () => {
     await mount();
     await expect(current.setEnabled("company", true)).rejects.toBeDefined();
     expect(mocks.update).not.toHaveBeenCalled();
+  });
+
+  it("keeps the Classic editor mounted on a session refresh error without using its identity for writes", async () => {
+    await mount();
+    const editor = container.querySelector<HTMLTextAreaElement>('[aria-label="Classic editor"]')!;
+    expect(editor).not.toBeNull();
+    editor.value = "Unsent draft";
+    editor.focus();
+    editor.setSelectionRange(2, 7);
+    mocks.session.mockRejectedValue(new ApiError("Server error", 500, {}));
+    mocks.get.mockClear();
+
+    await client.invalidateQueries({ queryKey: queryKeys.auth.session });
+    await flush();
+
+    expect(current).toMatchObject({ enabled: false, userId: null });
+    expect(container.querySelector("textarea")).toBe(editor);
+    expect(mocks.get).not.toHaveBeenCalled();
+    await expect(current.setEnabled("company", true)).rejects.toThrow("Sign in");
+    expect(mocks.update).not.toHaveBeenCalled();
+
+    mocks.session.mockResolvedValue(session("a"));
+    await current.retry();
+    await flush();
+    expect(container.querySelector("textarea")).toBe(editor);
+    expect(editor.value).toBe("Unsent draft");
+    expect(editor.selectionStart).toBe(2);
+    expect(editor.selectionEnd).toBe(7);
+  });
+
+  it.each([401, 403, 404])("clears the previous workspace choice on a session refusal %s", async (status) => {
+    await mount();
+    mocks.session.mockRejectedValue(new ApiError("Session refused", status, {}));
+    await client.invalidateQueries({ queryKey: queryKeys.auth.session });
+    await flush();
+    expect(current).toMatchObject({ enabled: true, userId: null });
+    expect(container.querySelector('[aria-label="Classic editor"]')).toBeNull();
+  });
+
+  it("uses the new account's workspace choice after a failed refresh", async () => {
+    await mount();
+    mocks.session.mockRejectedValue(new ApiError("Server error", 500, {}));
+    await client.invalidateQueries({ queryKey: queryKeys.auth.session });
+    await flush();
+    expect(container.querySelector('[aria-label="Classic editor"]')).not.toBeNull();
+
+    mocks.get.mockResolvedValue(preference("b", true));
+    mocks.session.mockResolvedValue(session("b"));
+    await current.retry();
+    await flush();
+    expect(current).toMatchObject({ enabled: true, userId: "b" });
+    expect(container.querySelector('[aria-label="Classic editor"]')).toBeNull();
   });
 
   it("uses Coordinator while a person's Classic choice is loading", async () => {
