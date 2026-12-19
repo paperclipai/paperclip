@@ -590,6 +590,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     onSteerQueuedComment,
     queuedMessageAutoSteerDelayMs = QUEUED_MESSAGE_AUTO_STEER_DELAY_MS,
     onDiscardQueuedComment,
+    onDeleteComment,
     blockedBy = EMPTY_BLOCKED_BY,
     blockerAttention,
     liveIssueIds,
@@ -3107,12 +3108,23 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return map;
   }, [feedbackVotes]);
 
-  // copy · 👍 · 👎 cluster for an agent bubble's footer line (PAP-413). Human
-  // and system bubbles get nothing; copy is always available, and the feedback
-  // buttons render only when the host wired a vote handler.
+  // copy · 👍 · 👎 cluster for an agent bubble's footer line (PAP-413). The
+  // viewer's own sent messages get copy and delete; other human and system
+  // bubbles get nothing. The feedback buttons render only when the host wired a
+  // vote handler.
   const renderMessageActions = useCallback(
     (item: TaskChatMessageItem) => {
-      if (item.author !== "agent" || item.optimistic) return null;
+      if (item.optimistic) return null;
+      if (item.author === "human") {
+        if (!item.isCurrentUser || !onDeleteComment) return null;
+        return (
+          <TaskChatBubbleActions
+            copyText={item.text}
+            onDelete={() => onDeleteComment(item.id)}
+          />
+        );
+      }
+      if (item.author !== "agent") return null;
       return (
         <TaskChatBubbleActions
           copyText={item.text}
@@ -3132,6 +3144,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     },
     [
       onVote,
+      onDeleteComment,
       feedbackVoteByTargetId,
       feedbackDataSharingPreference,
       feedbackTermsUrl,
