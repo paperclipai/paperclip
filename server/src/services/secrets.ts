@@ -1071,6 +1071,7 @@ const RUNTIME_TARGETS_CHANGED = new Error("Secret runtime targets changed during
 const SECRET_READ_CACHE_TTL_MS = 15_000;
 const MAX_SECRET_VERSION_CACHE_ENTRIES = 512;
 const MAX_SECRET_BINDING_CACHE_ENTRIES = 1024;
+const MAX_SECRET_BY_NAME_CACHE_ENTRIES = 1024;
 const SECRET_READ_CACHE_MUTATION_TABLES = new Set<unknown>([
   companySecrets,
   companySecretVersions,
@@ -1093,10 +1094,19 @@ type CachedSecretBindingEntry = {
   peerEpoch: number;
 };
 
+type CachedSecretByNameEntry = {
+  companyId: string;
+  secret: typeof companySecrets.$inferSelect | null;
+  expiresAtMs: number;
+  peerEpoch: number;
+};
+
 type SecretReadCacheState = {
   version: number;
   secretVersions: Map<string, CachedSecretVersionEntry>;
   bindings: Map<string, CachedSecretBindingEntry>;
+  byName: Map<string, CachedSecretByNameEntry>;
+  byNameInFlight: Map<string, Promise<typeof companySecrets.$inferSelect | null>>;
 };
 
 let globalSecretReadCachePeerEpoch = 0;
@@ -1133,6 +1143,8 @@ function invalidateSecretReadCacheState(cache: SecretReadCacheState, companyId?:
   if (!companyId) {
     cache.secretVersions.clear();
     cache.bindings.clear();
+    cache.byName.clear();
+    cache.byNameInFlight.clear();
     return;
   }
   for (const [key, entry] of cache.secretVersions) {
@@ -1140,6 +1152,13 @@ function invalidateSecretReadCacheState(cache: SecretReadCacheState, companyId?:
   }
   for (const [key, entry] of cache.bindings) {
     if (entry.companyId === companyId) cache.bindings.delete(key);
+  }
+  for (const [key, entry] of cache.byName) {
+    if (entry.companyId === companyId) cache.byName.delete(key);
+  }
+  const companyPrefix = `${companyId}:`;
+  for (const key of cache.byNameInFlight.keys()) {
+    if (key.startsWith(companyPrefix)) cache.byNameInFlight.delete(key);
   }
 }
 
@@ -1153,6 +1172,8 @@ function getSecretReadCache(db: Db | DbTransaction): SecretReadCacheState | null
       version: 0,
       secretVersions: new Map(),
       bindings: new Map(),
+      byName: new Map(),
+      byNameInFlight: new Map(),
     };
     secretReadCaches.set(db, cache);
     const cacheRef = cache;
@@ -1223,7 +1244,7 @@ function createSecretService(db: Db | DbTransaction) {
     return secret ?? null;
   }
 
-  async function getByName(companyId: string, name: string) {
+  async function getByNameUncached(companyId: string, name: string) {
     return db
       .select()
       .from(companySecrets)
@@ -1235,6 +1256,55 @@ function createSecretService(db: Db | DbTransaction) {
         ne(companySecrets.status, "deleted"),
       ))
       .then((rows) => rows[0] ?? null);
+  }
+
+  async function getByName(companyId: string, name: string) {
+    if (!readCache) {
+      return getByNameUncached(companyId, name);
+    }
+    const cacheKey = `${companyId}:${name}`;
+    const nowMs = Date.now();
+    const cached = readCache.byName.get(cacheKey);
+    if (cached) {
+      if (cached.peerEpoch === globalSecretReadCachePeerEpoch && cached.expiresAtMs > nowMs) {
+        readCache.byName.delete(cacheKey);
+        readCache.byName.set(cacheKey, cached);
+        return cached.secret ? { ...cached.secret } : null;
+      }
+      readCache.byName.delete(cacheKey);
+    }
+    const inFlight = readCache.byNameInFlight.get(cacheKey);
+    if (inFlight) {
+      const resolved = await inFlight;
+      return resolved ? { ...resolved } : null;
+    }
+    const readVersion = readCache.version;
+    const readPeerEpoch = globalSecretReadCachePeerEpoch;
+    const pending = getByNameUncached(companyId, name)
+      .then((row) => {
+        if (readCache.version === readVersion && globalSecretReadCachePeerEpoch === readPeerEpoch) {
+          setBoundedLruEntry(
+            readCache.byName,
+            cacheKey,
+            {
+              companyId,
+              secret: row ? { ...row } : null,
+              expiresAtMs: Date.now() + SECRET_READ_CACHE_TTL_MS,
+              peerEpoch: readPeerEpoch,
+            },
+            MAX_SECRET_BY_NAME_CACHE_ENTRIES,
+          );
+        }
+        return row;
+      })
+      .finally(() => {
+        if (readCache.byNameInFlight.get(cacheKey) === pending) {
+          readCache.byNameInFlight.delete(cacheKey);
+        }
+      });
+    readCache.byNameInFlight.set(cacheKey, pending);
+    const resolved = await pending;
+    return resolved ? { ...resolved } : null;
   }
 
   async function getByKey(companyId: string, key: string) {
@@ -2683,7 +2753,7 @@ function createSecretService(db: Db | DbTransaction) {
     },
     actor?: { userId?: string | null; agentId?: string | null },
   ) {
-    const existing = await getByName(companyId, input.name);
+    const existing = await getByNameUncached(companyId, input.name);
     if (existing) throw conflict(`Secret already exists: ${input.name}`);
     const key = normalizeSecretKey(input.key);
     if (!key) throw unprocessable("Secret key is required");
@@ -2813,7 +2883,7 @@ function createSecretService(db: Db | DbTransaction) {
     instanceOwner?: InstanceSecretOwner,
     systemPurpose?: SecretSystemPurpose,
   ) {
-    const existing = instanceOwner ? null : await getByName(companyId, input.name);
+    const existing = instanceOwner ? null : await getByNameUncached(companyId, input.name);
     if (existing) throw conflict(`Secret already exists: ${input.name}`);
     const key = normalizeSecretKey(input.key ?? input.name);
     if (!key) throw unprocessable("Secret key is required");
@@ -3258,7 +3328,7 @@ function createSecretService(db: Db | DbTransaction) {
     if (secret.status === "deleted") throw notFound("Secret not found");
 
     if (patch.name && patch.name !== secret.name) {
-      const duplicate = await getByName(secret.companyId, patch.name);
+      const duplicate = await getByNameUncached(secret.companyId, patch.name);
       if (duplicate && duplicate.id !== secret.id) {
         throw conflict(`Secret already exists: ${patch.name}`);
       }

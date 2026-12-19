@@ -22,6 +22,7 @@ import { decisionContinuationService, type DecisionContinuationWake } from "./de
 import { decisionEffectRecoveryService } from "./decision-effect-recovery.js";
 import { decisionExpiryService } from "./decision-expiry.js";
 import { notifyDecisionCreated, writeDecisionChange } from "./decision-work-notifications.js";
+import { ensureDecisionPresenceCacheHooks } from "./decision-presence-cache.js";
 
 type Snapshot = { status: string; assigneeAgentId: string | null; assigneeUserId: string | null; updatedAt: string;
   descendantCount?: number; descendantIds?: string[]; childCount?: number; attentionArchive?: unknown };
@@ -168,6 +169,7 @@ function statusFilterSql(status: string): SQL {
 }
 
 export function decisionService(db: Db, options: DecisionServiceOptions) {
+  ensureDecisionPresenceCacheHooks(db);
   const continuations = decisionContinuationService(db, options.wakeOriginAgent);
   const expiry = decisionExpiryService(db, continuations.deliver);
   const targets = decisionTargetService(db, expiry.expire);

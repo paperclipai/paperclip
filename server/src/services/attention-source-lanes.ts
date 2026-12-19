@@ -20,6 +20,11 @@ import { firstApprovalIssueId } from "./approval-visibility.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { listAttentionExhaustedRuns } from "./attention-exhausted-runs.js";
 import {
+  getDecisionPresenceCacheToken,
+  isCompanyOpenDecisionsKnownEmpty,
+  markCompanyOpenDecisionsEmpty,
+} from "./decision-presence-cache.js";
+import {
   issueSummaryMap,
   loadBlockedAttentionRootsFast,
   loadIdleExternalChatIssueIds,
@@ -432,6 +437,10 @@ async function loadDecisionLane(options: AttentionSourceLaneOptions) {
     return { openDecisions: [], bundleRows: [] as Array<{ id: string; title: string }> };
   }
   return timing.time("lane_decisions", async () => {
+    if (isCompanyOpenDecisionsKnownEmpty(readDb, companyId)) {
+      return { openDecisions: [], bundleRows: [] as Array<{ id: string; title: string }> };
+    }
+    const cacheToken = getDecisionPresenceCacheToken(readDb);
     const openDecisionQuery = readDb
       .select({
         id: decisions.id,
@@ -457,6 +466,9 @@ async function loadDecisionLane(options: AttentionSourceLaneOptions) {
       .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open")))
       .orderBy(desc(decisions.updatedAt), desc(decisions.id));
     const openDecisions = await (all ? openDecisionQuery : openDecisionQuery.limit(openDecisionLimit));
+    if (openDecisions.length === 0) {
+      markCompanyOpenDecisionsEmpty(readDb, companyId, cacheToken);
+    }
     const bundleIds = !summaryOnly
       ? [...new Set(openDecisions.map((decision) => decision.bundleId).filter((value): value is string => Boolean(value)))]
       : [];
