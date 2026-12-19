@@ -622,6 +622,7 @@ async function runExpensiveGitStatus(input: {
   operation: string;
   fairnessKeys?: readonly string[];
   timeoutMs?: number;
+  signal?: AbortSignal;
 }) {
   return workspaceGitOperationScheduler.run({
     workspacePath: input.cwd,
@@ -631,6 +632,7 @@ async function runExpensiveGitStatus(input: {
     // Undefined keeps the scheduler's process-wide deadline for interactive
     // reads; background callers can pass a longer deadline.
     timeoutMs: input.timeoutMs,
+    signal: input.signal,
     cacheTtlMs: 0,
     bypassSingleFlight: true,
     // Nested task worktrees can exceed the scheduler's 1 MiB default.
@@ -1009,7 +1011,7 @@ async function quarantineRestoreDirtyWorkspaceBranch(input: {
   }
 }
 
-async function inspectGitCloseReadiness(workspace: ExecutionWorkspace, timeoutMs?: number): Promise<{
+async function inspectGitCloseReadiness(workspace: ExecutionWorkspace, timeoutMs?: number, signal?: AbortSignal): Promise<{
   git: ExecutionWorkspaceCloseGitReadiness | null;
   warnings: string[];
   statusInspectionSucceeded: boolean;
@@ -1110,6 +1112,7 @@ async function inspectGitCloseReadiness(workspace: ExecutionWorkspace, timeoutMs
           ...(workspace.sourceIssueId ? [`issue:${workspace.sourceIssueId}`] : []),
         ],
         timeoutMs,
+        signal,
       })).stdout;
       for (const line of statusOutput.split(/\r?\n/)) {
         if (!line) continue;
@@ -1121,6 +1124,7 @@ async function inspectGitCloseReadiness(workspace: ExecutionWorkspace, timeoutMs
       }
       statusInspectionSucceeded = true;
     } catch (error) {
+      if (signal?.aborted) throw error;
       warnings.push(
         `Could not read git working tree status for "${workspacePath}": ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -1659,12 +1663,13 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     workspace: ExecutionWorkspace,
     recoveryPullRequest?: { number: number; headSha: string },
     gitStatusTimeoutMs?: number,
+    signal?: AbortSignal,
   ) {
     if (readRemoteWorkspaceAuthority(workspace.metadata)) {
       const state = await inspectRemoteWorkspacePersistence(db, workspace);
       return { statusInspectionSucceeded: state.ready, warnings: state.reason ? [state.reason] : [], git: null };
     }
-    if (workspace.providerType !== "plugin") return (opts.inspectGitCloseReadiness ?? inspectGitCloseReadiness)(workspace, gitStatusTimeoutMs);
+    if (workspace.providerType !== "plugin") return (opts.inspectGitCloseReadiness ?? inspectGitCloseReadiness)(workspace, gitStatusTimeoutMs, signal);
     const [row] = await db.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, workspace.id), eq(executionWorkspaces.companyId, workspace.companyId)));
     if (!row) throw notFound("Workspace is unavailable");
     let state;
@@ -2450,6 +2455,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   async function assertTerminalCleanupGitStateUnchanged(
     workspace: ExecutionWorkspaceRow,
     expectedHeadSha: string | null,
+    signal?: AbortSignal,
   ) {
     if (workspace.providerType !== "git_worktree") return;
     const workspacePath = readNullableString(workspace.providerRef) ?? readNullableString(workspace.cwd);
@@ -2458,7 +2464,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     }
 
     const [current, currentHeadSha, currentBranchName] = await Promise.all([
-      inspectWorkspace(toExecutionWorkspace(workspace), undefined, workspaceReaperGitScanTimeoutMs),
+      inspectWorkspace(toExecutionWorkspace(workspace), undefined, workspaceReaperGitScanTimeoutMs, signal),
       readGitStdout(["rev-parse", "HEAD"], workspacePath).catch(() => null),
       readGitStdout(["symbolic-ref", "--quiet", "--short", "HEAD"], workspacePath).catch(() => null),
     ]);
@@ -2952,6 +2958,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     capturedGeneration: number,
     recoveryPullRequest?: { number: number; headSha: string },
     beforeRemove?: () => Promise<void>,
+    signal?: AbortSignal,
   ): Promise<{ cleaned: boolean; warnings: string[]; skippedReopened?: boolean }> {
     // The gateway holds the per-workspace lifecycle lock across the destructive
     // actions. A reopen takes the same lock, so a reopen cannot rebuild the
@@ -2971,12 +2978,13 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         message: "execution workspace cleanup skipped because it was reopened",
       },
       onSkip: () => ({ cleaned: false, warnings: [], skippedReopened: true }),
-      write: () => runTerminalWorkspaceCleanup(workspace, expectedHeadSha, recoveryPullRequest, beforeRemove),
+      write: () => runTerminalWorkspaceCleanup(workspace, expectedHeadSha, recoveryPullRequest, beforeRemove, signal),
     });
   }
 
   async function runTerminalWorkspaceCleanup(workspace: ExecutionWorkspaceRow, expectedHeadSha: string | null,
-    recoveryPullRequest?: { number: number; headSha: string }, beforeRemove?: () => Promise<void>) {
+    recoveryPullRequest?: { number: number; headSha: string }, beforeRemove?: () => Promise<void>,
+    signal?: AbortSignal) {
     if (readRemoteWorkspaceAuthority(workspace.metadata)) {
       if (await workspaceHasActiveRun(workspace)) throw conflict("Workspace still has active execution");
       return cleanupRemoteWorkspaceAllocation({ db, workspace, destroyLease: destroyRemoteLease });
@@ -3020,9 +3028,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       ? await acquireGitWorktreeCleanupLock(workspace.providerRef ?? workspace.cwd!)
       : null;
     try {
-      await assertTerminalCleanupGitStateUnchanged(workspace, expectedHeadSha);
+      await assertTerminalCleanupGitStateUnchanged(workspace, expectedHeadSha, signal);
       await opts.beforeTerminalWorkspaceCleanup?.(workspace);
-      await assertTerminalCleanupGitStateUnchanged(workspace, expectedHeadSha);
+      await assertTerminalCleanupGitStateUnchanged(workspace, expectedHeadSha, signal);
       await stopRuntimeServicesForExecutionWorkspace({
         db,
         executionWorkspaceId: workspace.id,
@@ -3037,7 +3045,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           companyId: workspace.companyId,
           executionWorkspaceId: workspace.id,
         }),
-        assertSafeToCleanup: () => assertTerminalCleanupGitStateUnchanged(workspace, expectedHeadSha),
+        assertSafeToCleanup: () => assertTerminalCleanupGitStateUnchanged(workspace, expectedHeadSha, signal),
+        signal,
         beforeBranchDelete: () => cleanupLock?.releaseBranchRefLock() ?? Promise.resolve(),
         expectedBranchHeadSha: expectedHeadSha,
         // Git index, HEAD, and branch-ref locks prevent a clean HEAD change
@@ -4314,12 +4323,14 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         }
         if (remoteWorkspace && isClosedExecutionWorkspaceStatus(workspace.status)) {
           const generation = readExecutionWorkspaceLifecycleGeneration(workspace.metadata);
+          signal?.throwIfAborted();
           try {
-            const cleanup = await cleanupTerminalWorkspace(workspace, null, generation);
+            const cleanup = await cleanupTerminalWorkspace(workspace, null, generation, undefined, undefined, signal);
             if (cleanup.skippedReopened) result.skippedReopened += 1;
             else if (!cleanup.cleaned) result.cleanupFailed += 1;
             else { result.archived += 1; terminalWorkspaceDeadlines.delete(workspace.id); await settleTerminalWorkspaceRetry(workspace); }
           } catch (error) {
+            if (signal?.aborted) throw error;
             result.cleanupFailed += 1;
             await backOffTerminalWorkspace(workspace, terminalWorkspaceFailure(error));
             await markTerminalCleanupFailedFenced({ workspaceId: workspace.id, capturedGeneration: generation,
@@ -4441,7 +4452,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         let inspection = readinessByWorkingTree.get(readinessKey);
         const inspectionStartedAt = now().getTime();
         if (!inspection) {
-          inspection = inspectWorkspace(toExecutionWorkspace(workspace), recoveryPullRequest, workspaceReaperGitScanTimeoutMs);
+          inspection = inspectWorkspace(toExecutionWorkspace(workspace), recoveryPullRequest, workspaceReaperGitScanTimeoutMs, signal);
           readinessByWorkingTree.set(readinessKey, inspection);
         }
         const inspected = await inspection;
@@ -4585,14 +4596,16 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           continue;
         }
         result.eligible += 1;
+        signal?.throwIfAborted();
         if (workspace.providerType === "plugin" && isClosedExecutionWorkspaceStatus(workspace.status)) {
           const generation = readExecutionWorkspaceLifecycleGeneration(workspace.metadata);
           try {
-            const cleanup = await cleanupTerminalWorkspace(workspace, assessment.workspaceHeadSha, generation, recoveryPullRequest, verifyDeliveryBeforeRemove);
+            const cleanup = await cleanupTerminalWorkspace(workspace, assessment.workspaceHeadSha, generation, recoveryPullRequest, verifyDeliveryBeforeRemove, signal);
             if (cleanup.skippedReopened) result.skippedReopened += 1;
             else if (!cleanup.cleaned) result.cleanupFailed += 1;
             else { result.archived += 1; terminalWorkspaceDeadlines.delete(workspace.id); await settleTerminalWorkspaceRetry(workspace); }
           } catch (error) {
+            if (signal?.aborted) throw error;
             result.cleanupFailed += 1;
             await backOffTerminalWorkspace(workspace, terminalWorkspaceFailure(error));
             await markTerminalCleanupFailedFenced({ workspaceId: workspace.id, capturedGeneration: generation,
@@ -4724,11 +4737,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           archived.metadata as Record<string, unknown> | null,
         );
         try {
-          const cleanup = await cleanupTerminalWorkspace(archived, assessment.workspaceHeadSha, capturedGeneration, recoveryPullRequest, verifyDeliveryBeforeRemove);
+          const cleanup = await cleanupTerminalWorkspace(archived, assessment.workspaceHeadSha, capturedGeneration, recoveryPullRequest, verifyDeliveryBeforeRemove, signal);
           if (cleanup.skippedReopened) result.skippedReopened += 1;
           else if (!cleanup.cleaned) result.cleanupFailed += 1;
           else { result.archived += 1; await settleTerminalWorkspaceRetry(archived); }
         } catch (error) {
+          if (signal?.aborted) throw error;
           result.cleanupFailed += 1;
           if (archived.providerType === "plugin" || remoteWorkspace) await backOffTerminalWorkspace(archived, terminalWorkspaceFailure(error));
           const failure = error instanceof Error ? error.message : String(error);

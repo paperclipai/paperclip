@@ -659,6 +659,62 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     }
   }, 20_000);
 
+  it("passes the sweep abort signal to the reaper's git status scan", async () => {
+    await seedTerminalWorkspace({ mergedPr: true });
+    const controller = new AbortController();
+    const scan = vi.spyOn(workspaceGitOperationScheduler, "run");
+    try {
+      expect(await svc.sweepTerminalWorkspaces(50, controller.signal)).toMatchObject({ archived: 1 });
+      const reaper = scan.mock.calls
+        .map(([input]) => input)
+        .filter((input) => input.operation === "execution_workspaces.close_readiness_status");
+      expect(reaper.length).toBeGreaterThan(0);
+      expect(reaper.every((input) => input.signal === controller.signal)).toBe(true);
+    } finally {
+      scan.mockRestore();
+    }
+  }, 20_000);
+
+  it("stops a sweep before cleanup when the scan aborts the sweep signal", async () => {
+    const seed = await seedTerminalWorkspace({ mergedPr: true });
+    const controller = new AbortController();
+    let seenSignal: AbortSignal | undefined;
+    const service = executionWorkspaceService(db, {
+      resolvePullRequestDetails: async (companyId, reference) =>
+        pullRequestDetailsByKey.get(`${companyId}:${reference.number}`)
+        ?? { state: "unknown" as const, headRef: null, headSha: null },
+      workspaceReaperCooldownDays: 0,
+      inspectGitCloseReadiness: async (workspace, _timeoutMs, signal) => {
+        seenSignal = signal;
+        controller.abort();
+        return {
+          statusInspectionSucceeded: true,
+          warnings: [],
+          git: {
+            headSha: seed.headSha,
+            repoRoot: seed.repoRoot,
+            workspacePath: seed.worktreePath,
+            branchName: workspace.branchName,
+            baseRef: workspace.baseRef,
+            hasDirtyTrackedFiles: false,
+            hasUntrackedFiles: false,
+            dirtyEntryCount: 0,
+            untrackedEntryCount: 0,
+            aheadCount: 1,
+            behindCount: 0,
+            isMergedIntoBase: false,
+            createdByRuntime: false,
+          },
+        };
+      },
+    });
+    await expect(service.sweepTerminalWorkspaces(50, controller.signal)).rejects.toThrow();
+    expect(seenSignal).toBe(controller.signal);
+    const [row] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, seed.executionWorkspaceId));
+    expect(row?.status).toBe("active");
+    expect(row?.closedAt).toBeNull();
+  }, 20_000);
+
   it("backs off unchanged terminal candidates while unrelated commits wake the worker", async () => {
     await seedTerminalWorkspace();
     let clock = Date.now();
