@@ -1363,6 +1363,17 @@ function StandardConnectionSetupFlow({
   const connectorEnrollmentView = useQueryView(connectorEnrollmentQuery);
   const [connectorEnrollmentError, setConnectorEnrollmentError] = useState<string | null>(null);
   const [enrollmentPopupOpened, setEnrollmentPopupOpened] = useState(false);
+  const [, setEnrollmentExpiryCheck] = useState(0);
+  const pendingEnrollmentExpiresAt = connectorEnrollmentQuery.data?.status === "pending"
+    ? connectorEnrollmentQuery.data.expiresAt
+    : undefined;
+  useEffect(() => {
+    if (!pendingEnrollmentExpiresAt) return;
+    const remaining = Date.parse(pendingEnrollmentExpiresAt) - Date.now();
+    if (!Number.isFinite(remaining) || remaining <= 0) return;
+    const timer = window.setTimeout(() => setEnrollmentExpiryCheck((check) => check + 1), remaining);
+    return () => window.clearTimeout(timer);
+  }, [pendingEnrollmentExpiresAt]);
   const pendingEnrollmentVerificationUrl = connectorEnrollmentQuery.data?.status === "pending"
     && connectorEnrollmentQuery.data.verificationUrl
     && !enrollmentExpired(connectorEnrollmentQuery.data.expiresAt)
@@ -3265,7 +3276,12 @@ function StandardConnectionSetupFlow({
                     href={enrollmentBrowserUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    onClick={() => {
+                    onClick={(event) => {
+                      if (!enrollmentAuthorizationUrl && enrollmentExpired(pendingEnrollmentExpiresAt)) {
+                        event.preventDefault();
+                        setEnrollmentExpiryCheck((check) => check + 1);
+                        return;
+                      }
                       setConnectorEnrollmentError(null);
                       setEnrollmentAuthorizationUrl(enrollmentBrowserUrl);
                     }}

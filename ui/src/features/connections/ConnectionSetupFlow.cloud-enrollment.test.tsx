@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { act } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -280,5 +281,88 @@ describe("ConnectionSetupFlow: Paperclip Cloud enrollment browser link", () => {
     expect(popup.location.assign).toHaveBeenCalledWith(VERIFICATION_URL);
     expect(container.textContent).toContain("Finish authorization in the opened window.");
     expect(browserLink()?.getAttribute("href")).toBe(VERIFICATION_URL);
+  });
+
+  describe("with fake timers", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    async function advance(ms = 0) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    }
+
+    it("reloads the catalog after sign-in finishes from the browser link", async () => {
+      fixture.getCloudConnectorEnrollment.mockResolvedValue(enrollmentStatus({
+        status: "pending",
+        verificationUrl: VERIFICATION_URL,
+        expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+      }));
+
+      renderFlow();
+      await advance();
+      const link = browserLink();
+      expect(link).toBeDefined();
+      const galleryLoads = fixture.listGallery.mock.calls.length;
+
+      flushSync(() => link!.click());
+      fixture.getCloudConnectorEnrollment.mockResolvedValue(enrollmentStatus({
+        configured: true,
+        status: "active",
+      }));
+      await advance(2_000);
+      await advance(50);
+
+      expect(fixture.listGallery.mock.calls.length).toBeGreaterThan(galleryLoads);
+      expect(browserLink()).toBeUndefined();
+    });
+
+    it("hides the pending link once it expires while the card is open", async () => {
+      fixture.getCloudConnectorEnrollment.mockResolvedValue(enrollmentStatus({
+        status: "pending",
+        verificationUrl: VERIFICATION_URL,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      }));
+
+      renderFlow();
+      await advance();
+      expect(browserLink()).toBeDefined();
+
+      await advance(60_000);
+
+      expect(browserLink()).toBeUndefined();
+      expect(buttonWithText(/^Continue$/)).toBeDefined();
+    });
+
+    it("does not follow a pending link clicked after it expired", async () => {
+      const expiresAt = Date.now() + 60_000;
+      fixture.getCloudConnectorEnrollment.mockResolvedValue(enrollmentStatus({
+        status: "pending",
+        verificationUrl: VERIFICATION_URL,
+        expiresAt: new Date(expiresAt).toISOString(),
+      }));
+
+      renderFlow();
+      await advance();
+      const link = browserLink();
+      expect(link).toBeDefined();
+      const enrollmentReads = fixture.getCloudConnectorEnrollment.mock.calls.length;
+
+      vi.setSystemTime(expiresAt + 1);
+      const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+      flushSync(() => link!.dispatchEvent(click));
+      await advance();
+
+      expect(click.defaultPrevented).toBe(true);
+      expect(browserLink()).toBeUndefined();
+      expect(buttonWithText(/^Continue$/)).toBeDefined();
+      expect(fixture.getCloudConnectorEnrollment.mock.calls.length).toBe(enrollmentReads);
+    });
   });
 });
