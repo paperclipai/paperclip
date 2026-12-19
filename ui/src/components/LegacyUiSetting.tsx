@@ -1,27 +1,27 @@
 import { useState } from "react";
-import { saveUiRefresh, uiRefresh } from "@/lib/ui-refresh";
+import { saveLegacyUi, uiRefresh } from "@/lib/ui-refresh";
 import { Card } from "@/components/ui/card";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 
-export function UiRefreshSetting() {
+export function LegacyUiSetting() {
   const [failed, setFailed] = useState(false);
   return (
-    <Card id="experimental-ui-refresh" className="block scroll-mt-4 bg-transparent p-5">
+    <Card id="experimental-legacy-ui" className="block scroll-mt-4 bg-transparent p-5">
       <div className="flex items-start justify-between gap-4">
         <div className="space-y-1.5">
-          <h3 id="ui-refresh-title" className="text-sm font-medium">UI Refresh</h3>
-          <p id="ui-refresh-description" className="text-sm text-muted-foreground">
-            Try the new colors, typography and 3D agent portraits in light and dark mode.
+          <h3 id="legacy-ui-title" className="text-sm font-medium">Legacy UI</h3>
+          <p id="legacy-ui-description" className="text-sm text-muted-foreground">
+            Use the previous colors, typography and agent portraits.
             This setting applies to this browser and reloads the page.
           </p>
         </div>
         <ToggleSwitch
-          checked={uiRefresh}
-          aria-labelledby="ui-refresh-title"
-          aria-describedby="ui-refresh-description"
+          checked={!uiRefresh}
+          aria-labelledby="legacy-ui-title"
+          aria-describedby="legacy-ui-description"
           onCheckedChange={(enabled) => {
             try {
-              saveUiRefresh(enabled);
+              saveLegacyUi(enabled);
             } catch {
               setFailed(true);
               return;
@@ -32,7 +32,7 @@ export function UiRefreshSetting() {
       </div>
       {failed && (
         <p role="alert" className="mt-3 text-sm text-destructive">
-          Couldn’t save UI Refresh. Allow site storage in your browser and try again.
+          Couldn’t save Legacy UI. Allow site storage in your browser and try again.
         </p>
       )}
     </Card>

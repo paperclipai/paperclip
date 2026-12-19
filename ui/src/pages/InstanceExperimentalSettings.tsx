@@ -22,7 +22,7 @@ import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { UiRefreshSetting } from "@/components/UiRefreshSetting";
+import { LegacyUiSetting } from "@/components/LegacyUiSetting";
 import { ClassicWorkspaceSetting } from "@/components/ClassicWorkspaceSetting";
 import { describeError } from "@/api/errors";
 
@@ -193,7 +193,7 @@ export function InstanceExperimentalSettings() {
   if (isWaitingForExperimental) {
     return (
       <div className="max-w-6xl space-y-6">
-        <UiRefreshSetting key="ui-refresh" />
+        <LegacyUiSetting key="legacy-ui" />
         <ClassicWorkspaceSetting key="personal-workspace" />
         <div className="text-sm text-muted-foreground">Loading experimental settings...</div>
       </div>
@@ -203,7 +203,7 @@ export function InstanceExperimentalSettings() {
   if (experimentalView.kind === "error") {
     return (
       <div className="max-w-6xl space-y-6">
-        <UiRefreshSetting key="ui-refresh" />
+        <LegacyUiSetting key="legacy-ui" />
         <ClassicWorkspaceSetting key="personal-workspace" />
         <QueryErrorState
           size="page"
@@ -291,7 +291,7 @@ export function InstanceExperimentalSettings() {
         </p>
       </div>
 
-      <UiRefreshSetting key="ui-refresh" />
+      <LegacyUiSetting key="legacy-ui" />
       <ClassicWorkspaceSetting key="personal-workspace" />
 
       <div

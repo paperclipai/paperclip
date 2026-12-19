@@ -32,9 +32,9 @@ components:
 
 **v0.4 · Paperclip blue**
 
-Enable **Settings → Experimental → UI Refresh** to review this system. The switch is off by default and saves a browser preference independent of theme and workspace layout. Changing it reloads the page so startup colors, component variants and overlays use the same setting. Reload other open tabs to apply the change there.
+UI Refresh is the default, regardless of the previous experiment setting. Turn on **Settings → Experimental → Legacy UI** to use the previous appearance in this browser. The switch leaves your theme and workspace layout unchanged. Changing it reloads the page so startup colors, component variants and overlays use the same setting. Reload other open tabs to apply the change there.
 
-Keep shared visual overrides under `[data-ui-refresh]` in the token sheet. When the class list itself must change, use `uiStyle(production, refresh)`. Check the original appearance with the switch off. Keep data, actions and permissions independent of the preference.
+Keep shared visual overrides under `[data-ui-refresh]` in the token sheet. When the class list itself must change, use `uiStyle(production, refresh)`. Check the original appearance with Legacy UI on. Keep data, actions and permissions independent of the preference.
 
 Warm neutral rails frame a compact work area. Gray highlights show where the operator is working. Blue helps them follow live work and recognize their own messages. Primary actions use the strongest neutral contrast in either theme.
 

@@ -38,10 +38,6 @@ vi.mock("../lib/worktree-branding", () => ({
   isWorktreeRuntime: () => false,
 }));
 
-vi.mock("@/components/UiRefreshSetting", () => ({
-  UiRefreshSetting: () => <div data-testid="ui-refresh-setting" />,
-}));
-
 vi.mock("@/components/ClassicWorkspaceSetting", () => ({
   ClassicWorkspaceSetting: () => <div data-testid="classic-workspace-setting" />,
 }));
