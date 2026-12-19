@@ -124,7 +124,6 @@ describe("native accepted confirmation replay", () => {
     ["title", { title: "Different work" }],
     ["payload", { payload: { acceptLabel: "Approve different work" } }],
     ["target", { payload: { target: { type: "custom", key: "different-work", label: "Different work" } } }],
-    ["resolver policy", { resolverPolicy: "human_only" }],
     ["continuation policy", { continuationPolicy: "none" }],
   ])("rejects same-key replay with changed %s", async (_label, change) => {
     const f = await fixture();
@@ -309,7 +308,7 @@ describe("native accepted confirmation replay", () => {
       tool: "request_human_input",
       callId: randomUUID(),
       arguments: { ...oldInput, idempotencyKey: "post-deploy-question-human-only" },
-    })).rejects.toThrow(/cannot set resolverPolicy to "human_only"/);
+    })).rejects.toThrow(/Omit resolverPolicy from request_human_input/);
 
     // A brand-new agent question omitting resolverPolicy succeeds
     const { resolverPolicy: _omitted, ...newInput } = oldInput;
@@ -320,4 +319,114 @@ describe("native accepted confirmation replay", () => {
     }) as { interaction: { effectiveResolverPolicy: string } };
     expect(created.interaction.effectiveResolverPolicy).toBe("anyone");
   });
+
+  it.each(["confirmation", "checkbox"] as const)(
+    "recovers a legacy committed accepted %s receipt saved with resolverPolicy while still rejecting new actions",
+    async interactionKind => {
+      const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+      const sourceRunId = randomUUID(), runId = randomUUID();
+      await db.insert(companies).values({ id: companyId, name: "Legacy approval recovery", issuePrefix: `L${companyId.slice(0, 6).toUpperCase()}` });
+      await db.insert(agents).values({ id: agentId, companyId, name: "Operator", adapterType: "paperclip_runner", status: "active" });
+      await db.insert(issues).values({ id: issueId, companyId, title: "Recover legacy approval", status: "in_progress",
+        workMode: "standard", originKind: ONBOARDING_FIRST_TASK_ORIGIN_KIND, assigneeAgentId: agentId });
+      await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, runtimeMode: "native", nativeIssueId: issueId,
+        status: "running", invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId } });
+      await db.update(issues).set({ executionRunId: sourceRunId }).where(eq(issues.id, issueId));
+
+      const kind = interactionKind === "checkbox" ? "request_checkbox_confirmation" : "request_confirmation";
+      const payload: Record<string, unknown> = {
+        acceptLabel: "Approve",
+        rejectLabel: "Request changes",
+        rejectRequiresReason: false,
+        supersedeOnUserComment: false,
+      };
+      if (interactionKind === "checkbox") {
+        Object.assign(payload, {
+          options: [{ id: "artifact", label: "Create the requested artifact" }],
+          minSelected: 0,
+          maxSelected: 1,
+        });
+      }
+      const prompt = "Create the requested file and save its task document.";
+      const [issueBefore] = await db.select().from(issues).where(eq(issues.id, issueId));
+      // Simulate pre-upgrade server creating the approval with agent-supplied resolverPolicy: "human_only".
+      const created = await issueThreadInteractionService(db).create(issueBefore, {
+        kind,
+        idempotencyKey: "legacy-approved-artifact",
+        sourceRunId,
+        title: "Approve artifact work",
+        summary: prompt,
+        resolverPolicy: "human_only",
+        continuationPolicy: "wake_assignee",
+        payload: {
+          ...payload,
+          version: 1,
+          prompt,
+          ...(kind === "request_confirmation" ? { detailsMarkdown: "" } : {}),
+        },
+      } as never, { agentId, runId: sourceRunId, userId: null });
+      await db.update(heartbeatRuns).set({ status: "succeeded", nativePhase: "committed", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, sourceRunId));
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+
+      const accepted = await issueThreadInteractionService(db).acceptInteraction(issueBefore, created.id,
+        interactionKind === "checkbox" ? { selectedOptionIds: ["artifact"] } : {}, { userId: "local-board" });
+
+      const legacyInput = {
+        idempotencyKey: "legacy-approved-artifact",
+        interactionKind,
+        title: "Approve artifact work",
+        prompt,
+        resolverPolicy: "human_only",
+        continuationPolicy: "wake_assignee",
+        payload,
+      };
+      const savedResult = JSON.parse(JSON.stringify({ interaction: accepted.interaction, disposition: "duplicate" })) as Record<string, unknown>;
+
+      // Simulate resumed run that already committed the accepted replay receipt before the upgrade.
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, runtimeMode: "native", nativeIssueId: issueId,
+        status: "running", invocationSource: "automation", triggerDetail: "system",
+        contextSnapshot: { issueId, interactionId: created.id, source: "issue.interaction.accept" },
+        resultJson: {
+          semanticToolReceipts: {
+            [legacyInput.idempotencyKey]: {
+              operationId: "request_human_input",
+              input: legacyInput,
+              result: savedResult,
+            },
+          },
+        } });
+      const responses = await materializeNativeInteractionResponses({ db, companyId, agentId, issueId, runId,
+        interactionIds: [created.id] });
+      const execution = buildNativeExecutionInput({ companyId, agentId, runId,
+        issue: { id: issueId, identifier: null, title: issueBefore.title, description: null, workMode: "standard" },
+        taskPrompt: "Continue the accepted work.", provider: "codex", normalizedSessionId: randomUUID(), resumedSession: true,
+        workspace: { id: randomUUID(), cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+        interactionResponses: responses, runtimeContext: nativeRuntimeContextFixture(),
+        completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+          contract: { revision: "1", objective: "Deliver the requested artifact", criteria: [{ id: "artifact", requirement: "Publish the requested artifact." }] } } });
+      await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: execution } }).where(eq(heartbeatRuns.id, runId));
+      await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+
+      const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+      const legacyCall = { tool: "request_human_input", callId: randomUUID(), arguments: legacyInput };
+
+      // Old-saved / new-resumed: recover() and execute() must both return the committed receipt.
+      await expect(authority.recover(legacyCall)).resolves.toEqual({ result: savedResult });
+      await expect(authority.execute({ ...legacyCall, callId: randomUUID() })).resolves.toEqual(savedResult);
+
+      // New actions supplying resolverPolicy must still be rejected.
+      await expect(authority.execute({
+        tool: "request_human_input",
+        callId: randomUUID(),
+        arguments: { ...legacyInput, idempotencyKey: "new-action-with-policy" },
+      })).rejects.toThrow("Omit resolverPolicy from request_human_input");
+
+      // If the durable interaction is later mutated, legacy receipt recheck must still fail closed.
+      await db.update(issueThreadInteractions).set({ status: "rejected", result: { version: 1, outcome: "rejected" } })
+        .where(eq(issueThreadInteractions.id, created.id));
+      await expect(authority.recover(legacyCall))
+        .rejects.toThrow("Interaction idempotency key already exists for a different request");
+    },
+  );
 });

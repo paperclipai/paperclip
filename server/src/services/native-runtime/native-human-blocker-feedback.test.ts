@@ -61,13 +61,12 @@ describe("human blocker request admission", () => {
         options: [{ id: "upgrade", label: "Upgrade" }, { id: "defer", label: "Defer" }],
       }] } },
     } };
-    await expect(authority.execute({
-      ...call,
-      callId: randomUUID(),
-      arguments: { ...call.arguments, resolverPolicy: "human_only" },
-    })).rejects.toMatchObject({ status: 422, details: { code: "interaction_agent_human_only_disallowed" } });
-    const saved = await authority.execute(call) as { interaction: { id: string; effectiveResolverPolicy: string } };
-    expect(saved.interaction.effectiveResolverPolicy).toBe("anyone");
+    await expect(authority.execute({ ...call, arguments: { ...call.arguments, resolverPolicy: "human_only" } }))
+      .rejects.toThrow("Omit resolverPolicy");
+    await db.update(companies).set({ interactionResolverGovernance: { ask_user_questions: { cap: "human_only" } } })
+      .where(eq(companies.id, binding.companyId));
+    const saved = await authority.execute({ ...call, callId: randomUUID() }) as { interaction: { id: string } };
+    expect(saved.interaction).toMatchObject({ effectiveResolverPolicy: "human_only", resolverPolicyProvenance: "inherited" });
     await expect(assertNativeHumanBlockerRequest(db, binding, cited("interaction", saved.interaction.id))).resolves.toBeUndefined();
     await expect(nativeCompletionFeedback(db, binding.runId, cited("interaction", saved.interaction.id))).resolves.toContain(`Pending request: ${saved.interaction.id}`);
     await expect(authority.execute({ ...call, callId: randomUUID() })).resolves.toMatchObject({ interaction: { id: saved.interaction.id } });
@@ -82,9 +81,16 @@ describe("human blocker request admission", () => {
     await expect(assertNativeHumanBlockerRequest(db, binding, cited("interaction", saved.interaction.id))).rejects.toThrow("request_human_input");
   });
 
+  it("accepts an otherwise open question addressed to the verified blocker owner", async () => {
+    const binding = await fixture(), saved = await question(binding);
+    await db.update(issueThreadInteractions).set({ effectiveResolverPolicy: "anyone", addresseeUserId: "release-owner" })
+      .where(eq(issueThreadInteractions.id, saved.id));
+    await expect(assertNativeHumanBlockerRequest(db, binding, cited("interaction", saved.id))).resolves.toBeUndefined();
+  });
+
   it.each([
     { status: "answered" }, { status: "rejected" }, { status: "cancelled" },
-    { dismissedAt: new Date("2020-01-01") },
+    { dismissedAt: new Date("2020-01-01") }, { effectiveResolverPolicy: "anyone" as const },
     { continuationPolicy: "none" }, { continuationPolicy: "wake_assignee_on_accept" },
     { addresseeUserId: "another-user" }, { kind: "suggest_tasks" },
     { kind: "request_confirmation", effectiveResolverPolicy: "anyone" as const },

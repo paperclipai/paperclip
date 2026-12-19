@@ -283,7 +283,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const ajv = new Ajv2020({ allErrors: true, allowUnionTypes: true, strict: false });
     const validate = ajv.compile(definition.inputSchema as object);
     for (const [key, target] of [["copy", f.copy], ["visual", f.visual]] as const) {
-      const input = { idempotencyKey: `native-${key}`, interactionKind, title: `Review ${key}`, prompt: "Approve this output?", resolverPolicy: "human_only", continuationPolicy: "wake_assignee", payload: {
+      const input = { idempotencyKey: `native-${key}`, interactionKind, title: `Review ${key}`, prompt: "Approve this output?", continuationPolicy: "wake_assignee", payload: {
         version: 1, supersedeOnUserComment: false,
         ...(interactionKind === "confirmation" ? { qualityReview: { key }, target } : { items: [{ id: key, label: key, qualityReview: { key }, target }] }),
       } };

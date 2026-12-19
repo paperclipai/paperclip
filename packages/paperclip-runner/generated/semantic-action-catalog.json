@@ -898,10 +898,6 @@
           "minLength": 1,
           "type": "string"
         },
-        "resolverPolicy": {
-          "const": "human_only",
-          "description": "Optionally require an authenticated human response for confirmations, checkboxes, or item_verdicts. Disallowed for interactionKind \"questions\" (omit resolverPolicy for questions)."
-        },
         "targetRevisionId": {
           "description": "Optional bound document revision.",
           "maxLength": 240,
