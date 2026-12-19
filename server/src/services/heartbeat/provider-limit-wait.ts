@@ -118,7 +118,7 @@ export function providerLimitHoldFromUsage(
     .map((limit) => (limit.resetsAt ? Date.parse(limit.resetsAt) : Number.NaN))
     .filter((value) => Number.isFinite(value) && value > nowMs);
   if (futureResets.length > 0) {
-    return { resetAt: new Date(Math.min(...futureResets)), resetReported: true };
+    return { resetAt: new Date(Math.max(...futureResets)), resetReported: true };
   }
   return { resetAt: new Date(nowMs + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS), resetReported: false };
 }
