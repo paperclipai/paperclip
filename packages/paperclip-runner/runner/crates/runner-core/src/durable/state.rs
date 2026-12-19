@@ -2213,8 +2213,8 @@ fn preserve_final_agent_message_text(
 
 /// Plaintext reserved for event envelope fields and the secure-frame wrapper.
 const SECURE_EVENT_FRAME_HEADROOM_BYTES: usize = 4_096;
-/// Must stay aligned with `MAX_CANONICAL_JSON_DEPTH` and `MAX_RUNNER_INPUT_JSON_NODES`
-/// in `packages/paperclip-runner/src/control-plane/durable-prp-control-plane.ts`.
+/// Must stay aligned with `MAX_SEMANTIC_INPUT_JSON_DEPTH` and `MAX_SEMANTIC_INPUT_JSON_NODES`
+/// in `packages/paperclip-runner/src/contracts/semantic-input-bounds.ts`.
 const MAX_SEMANTIC_INPUT_JSON_BYTES: usize = 480 * 1024;
 const MAX_SEMANTIC_INPUT_JSON_DEPTH: usize = 64;
 const MAX_SEMANTIC_INPUT_JSON_NODES: usize = 250_000;

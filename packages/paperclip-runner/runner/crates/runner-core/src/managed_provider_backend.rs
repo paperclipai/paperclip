@@ -42,6 +42,7 @@ const MAX_PROVIDER_STATE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PENDING_EVENTS: usize = 8_320;
 const MAX_EVENTS_PER_POLL: usize = 128;
 const MAX_INSTRUCTIONS_BYTES: usize = 1024 * 1024;
+const MAX_REJECTED_TOOL_CALL_IDS: usize = 1_024;
 const QUALIFIED_CLAUDE_MODEL: &str = "claude-sonnet-5";
 const QUALIFIED_CLAUDE_BETA: &str = "managed-agents-2026-04-01";
 const QUALIFIED_AGENTCORE_MODEL: &str = "global.anthropic.claude-sonnet-4-6";
@@ -406,6 +407,10 @@ struct ManagedDurableState {
     #[serde(default)]
     ambiguous_tool_deliveries: BTreeMap<String, ToolResult>,
     #[serde(default)]
+    pending_tool_rejections: BTreeMap<String, ToolResult>,
+    #[serde(default)]
+    rejected_tool_call_ids: VecDeque<String>,
+    #[serde(default)]
     pending_events: VecDeque<PolledEvent>,
     #[serde(default = "initial_event_sequence")]
     next_event_sequence: u64,
@@ -527,6 +532,8 @@ impl ManagedDurableState {
             last_agent_message: None,
             pending_tool_calls: BTreeMap::new(),
             ambiguous_tool_deliveries: BTreeMap::new(),
+            pending_tool_rejections: BTreeMap::new(),
+            rejected_tool_call_ids: VecDeque::new(),
             pending_events: VecDeque::new(),
             next_event_sequence: initial_event_sequence(),
         }
@@ -620,6 +627,8 @@ impl ManagedDurableState {
                 .is_some_and(|value| value.is_empty() || value.len() > 1_000_000)
             || self.pending_tool_calls.len() > MAX_PENDING_CALLS
             || self.ambiguous_tool_deliveries.len() > MAX_PENDING_CALLS
+            || self.pending_tool_rejections.len() > MAX_PENDING_CALLS
+            || self.rejected_tool_call_ids.len() > MAX_REJECTED_TOOL_CALL_IDS
             || self.next_event_sequence == 0
             || self.pending_events.len() > MAX_PENDING_EVENTS
             || self.pending_events.iter().any(|event| {
@@ -1511,13 +1520,39 @@ impl ManagedProviderCommandExecutor {
         })
     }
 
+    fn flush_pending_tool_rejections(&mut self) -> Result<bool, DurableRunnerError> {
+        let pending: Vec<ToolResult> = self
+            .state
+            .as_ref()
+            .map(|state| state.pending_tool_rejections.values().cloned().collect())
+            .unwrap_or_default();
+        for rejection in pending {
+            let Some(provider) = self.provider.as_mut() else {
+                return Ok(false);
+            };
+            if provider.deliver_tool_result(&rejection).is_err() {
+                return Ok(false);
+            }
+            let state = self
+                .state
+                .as_mut()
+                .expect("managed state exists while clearing delivered rejection");
+            state.pending_tool_rejections.remove(&rejection.call_id);
+            self.refresh_provider_checkpoint();
+            self.save_state()?;
+        }
+        Ok(true)
+    }
+
     fn poll_provider(&mut self) -> Result<(), DurableRunnerError> {
         self.restore()?;
+        if self.provider.is_none() || !self.flush_pending_tool_rejections()? {
+            return Ok(());
+        }
         if self
             .state
             .as_ref()
             .is_some_and(|state| !state.pending_events.is_empty())
-            || self.provider.is_none()
         {
             return Ok(());
         }
@@ -1540,6 +1575,9 @@ impl ManagedProviderCommandExecutor {
             self.project_event(event)?;
             self.refresh_provider_checkpoint();
             self.save_state()?;
+            if !self.flush_pending_tool_rejections()? {
+                break;
+            }
         }
         Ok(())
     }
@@ -1568,9 +1606,22 @@ impl ManagedProviderCommandExecutor {
                     }
                     return Ok(());
                 }
+                if state.pending_tool_rejections.contains_key(&call_id)
+                    || state
+                        .rejected_tool_call_ids
+                        .iter()
+                        .any(|seen| seen == &call_id)
+                {
+                    return Ok(());
+                }
                 let safe_input = match validate_semantic_tool_input(&operation_id, &input) {
                     Ok(safe_input) => safe_input,
                     Err(error) => {
+                        if state.pending_tool_rejections.len() >= MAX_PENDING_CALLS {
+                            return Err(DurableRunnerError::invalid(
+                                "managed provider pending tool-rejection limit reached",
+                            ));
+                        }
                         let reason = error.to_string();
                         state.push(NormalizedProviderEvent {
                             event_type: "harness.diagnostic".to_owned(),
@@ -1584,13 +1635,13 @@ impl ManagedProviderCommandExecutor {
                                 "paperclipExecuted": false,
                             }),
                         })?;
-                        self.save_state()?;
-                        self.provider
-                            .as_mut()
-                            .ok_or_else(|| {
-                                DurableRunnerError::invalid("managed provider is unavailable")
-                            })?
-                            .deliver_tool_result(&ToolResult {
+                        if state.rejected_tool_call_ids.len() >= MAX_REJECTED_TOOL_CALL_IDS {
+                            state.rejected_tool_call_ids.pop_front();
+                        }
+                        state.rejected_tool_call_ids.push_back(call_id.clone());
+                        state.pending_tool_rejections.insert(
+                            call_id.clone(),
+                            ToolResult {
                                 call_id,
                                 operation_id,
                                 result: json!({
@@ -1601,12 +1652,8 @@ impl ManagedProviderCommandExecutor {
                                     }
                                 }),
                                 is_error: true,
-                            })
-                            .map_err(|delivery_error| {
-                                DurableRunnerError::invalid(format!(
-                                    "failed to return the semantic tool rejection: {delivery_error}"
-                                ))
-                            })?;
+                            },
+                        );
                         return Ok(());
                     }
                 };
@@ -3999,6 +4046,191 @@ mod tests {
         assert_eq!(delivered[0].call_id, "call-deep");
         assert!(delivered[0].is_error);
         assert_eq!(delivered[0].result["error"]["code"], "invalid_tool_call");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn managed_tool_rejection_retries_transient_delivery_failure_and_dedupes_replays() {
+        struct FlakyRejectionProvider {
+            session_id: String,
+            skills: Vec<ClaudeManagedSkillRef>,
+            events: Arc<Mutex<VecDeque<ProviderEvent>>>,
+            delivered: Arc<Mutex<Vec<ToolResult>>>,
+            remaining_failures: Arc<AtomicUsize>,
+        }
+
+        impl Provider for FlakyRejectionProvider {
+            fn kind(&self) -> crate::managed_provider::ProviderKind {
+                crate::managed_provider::ProviderKind::ClaudeManaged
+            }
+
+            fn runtime_identity(&self) -> ProviderRuntimeIdentity {
+                ProviderRuntimeIdentity::RemoteService {
+                    service: "anthropic_managed_agents".to_owned(),
+                    provider_session_id: self.session_id.clone(),
+                    process_id: None,
+                }
+            }
+
+            fn session_identity(&self) -> &str {
+                &self.session_id
+            }
+
+            fn provider_session_id(&self) -> Option<&str> {
+                Some(&self.session_id)
+            }
+
+            fn claude_managed_skills(&self) -> Option<&[ClaudeManagedSkillRef]> {
+                Some(&self.skills)
+            }
+
+            fn start_turn(
+                &mut self,
+                _message: &str,
+                _cwd: &str,
+                _turn_id: &str,
+            ) -> Result<Value, crate::local_runner::LocalRunnerError> {
+                Ok(json!({"started": true}))
+            }
+
+            fn interrupt_turn(
+                &mut self,
+                _turn_id: &str,
+            ) -> Result<Value, crate::local_runner::LocalRunnerError> {
+                Ok(json!({"interrupted": true}))
+            }
+
+            fn read(&mut self) -> Result<Value, crate::local_runner::LocalRunnerError> {
+                Ok(json!({}))
+            }
+
+            fn poll(
+                &mut self,
+            ) -> Result<Option<ProviderEvent>, crate::local_runner::LocalRunnerError> {
+                Ok(self.events.lock().unwrap().pop_front())
+            }
+
+            fn deliver_tool_result(
+                &mut self,
+                result: &ToolResult,
+            ) -> Result<(), crate::local_runner::LocalRunnerError> {
+                if self.remaining_failures.load(Ordering::SeqCst) > 0 {
+                    self.remaining_failures.fetch_sub(1, Ordering::SeqCst);
+                    return Err(crate::local_runner::LocalRunnerError::invalid(
+                        "Anthropic custom tool result delivery remains ambiguous",
+                    ));
+                }
+                self.delivered.lock().unwrap().push(result.clone());
+                Ok(())
+            }
+
+            fn shutdown(&mut self) -> Result<(), crate::local_runner::LocalRunnerError> {
+                Ok(())
+            }
+        }
+
+        struct FlakyRejectionFactory {
+            events: Arc<Mutex<VecDeque<ProviderEvent>>>,
+            delivered: Arc<Mutex<Vec<ToolResult>>>,
+            remaining_failures: Arc<AtomicUsize>,
+        }
+
+        impl ManagedProviderFactory for FlakyRejectionFactory {
+            fn start(
+                &self,
+                _descriptor: &ManagedProviderDescriptor,
+                _tools: Vec<AuthorizedTool>,
+                _ownership_scope: &str,
+                resume_session_id: Option<&str>,
+                _resume_event_cursor: Option<&str>,
+                _resume_model_request_count: u64,
+                _resume_usage: Option<&Value>,
+                _resume_claude_managed_skills: Option<&[ClaudeManagedSkillRef]>,
+                _pending_claude_skill_cleanup: Option<&[ClaudeManagedSkillRef]>,
+            ) -> Result<Box<dyn Provider>, ManagedProviderStartError> {
+                Ok(Box::new(FlakyRejectionProvider {
+                    session_id: resume_session_id
+                        .unwrap_or("managed-flaky-session")
+                        .to_owned(),
+                    skills: vec![
+                        ClaudeManagedSkillRef {
+                            skill_id: "skill_instructions".to_owned(),
+                            version: "skver_instructions".to_owned(),
+                        },
+                        ClaudeManagedSkillRef {
+                            skill_id: "skill_reviewer".to_owned(),
+                            version: "skver_reviewer".to_owned(),
+                        },
+                    ],
+                    events: Arc::clone(&self.events),
+                    delivered: Arc::clone(&self.delivered),
+                    remaining_failures: Arc::clone(&self.remaining_failures),
+                }))
+            }
+        }
+
+        let directory =
+            std::env::temp_dir().join(format!("paperclip-managed-retry-{}", Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = test_config(&directory);
+        let mut depth_65 = json!({ "leaf": 1 });
+        for _ in 0..64 {
+            depth_65 = json!({ "nested": depth_65 });
+        }
+        let events = Arc::new(Mutex::new(VecDeque::from([ProviderEvent::ToolCall {
+            call_id: "call-deep".to_owned(),
+            operation_id: "run_paperclip_script".to_owned(),
+            input: depth_65.clone(),
+        }])));
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let remaining_failures = Arc::new(AtomicUsize::new(1));
+        let mut executor = ManagedProviderCommandExecutor::with_factory(
+            &directory,
+            &config,
+            Box::new(FlakyRejectionFactory {
+                events: Arc::clone(&events),
+                delivered: Arc::clone(&delivered),
+                remaining_failures,
+            }),
+        );
+        executor
+            .execute(&test_command(1, "run.prepare", claude_prepare_payload()))
+            .unwrap();
+        executor
+            .execute(&test_command(2, "session.open", json!({})))
+            .unwrap();
+
+        let first_poll = executor.poll_events().unwrap();
+        assert_eq!(
+            first_poll
+                .iter()
+                .filter(|event| event.event_type == "harness.diagnostic")
+                .count(),
+            1
+        );
+        assert!(delivered.lock().unwrap().is_empty());
+
+        let second_poll = executor.poll_events().unwrap();
+        assert_eq!(
+            second_poll
+                .iter()
+                .filter(|event| event.event_type == "harness.diagnostic")
+                .count(),
+            1
+        );
+        assert_eq!(delivered.lock().unwrap().len(), 1);
+        executor.acknowledge_events(second_poll.len()).unwrap();
+
+        events.lock().unwrap().push_back(ProviderEvent::ToolCall {
+            call_id: "call-deep".to_owned(),
+            operation_id: "run_paperclip_script".to_owned(),
+            input: depth_65,
+        });
+        let replay_poll = executor.poll_events().unwrap();
+        assert!(replay_poll.is_empty());
+        assert_eq!(delivered.lock().unwrap().len(), 1);
         fs::remove_dir_all(directory).unwrap();
     }
 }
