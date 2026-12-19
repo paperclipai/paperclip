@@ -44,6 +44,37 @@ function dispatch(queue: QueuedRunDispatchFacts[], options: { steps: number; arr
 }
 
 describe("queued run dispatch order", () => {
+  it.each([0, 3])("bounds repeated offers when claims are skipped with counters at %i", (starts) => {
+    let reads = 0;
+    const queue = Array.from({ length: 512 }, () => ({
+      ...run({ wakeReason: "issue_assigned" }),
+      get readinessRank() {
+        reads++;
+        return 0;
+      },
+    }));
+    const dispatcher = createQueuedRunDispatcher(queue, { now, startsSinceRecovery: starts, startsSinceOldest: starts });
+    for (const item of queue) expect(dispatcher.next()).toBe(item);
+    expect(dispatcher.next()).toBeNull();
+    expect(reads).toBeLessThan(queue.length * 50);
+  });
+
+  it("keeps both shares due when an aged person's run and a recovery are declined", () => {
+    const oldest = [120, 110, 100, 90].map(age => personRetry(age));
+    const recovery = backlogRecovery(80);
+    const nextRecovery = backlogRecovery(75);
+    const work = run({ wakeReason: "issue_assigned" });
+    const dispatcher = createQueuedRunDispatcher([work, recovery, ...oldest, nextRecovery], {
+      now, startsSinceRecovery: 3, startsSinceOldest: 3,
+    });
+    for (const person of oldest) expect(dispatcher.next()).toBe(person);
+    expect(dispatcher.next()).toBe(recovery);
+    expect(dispatcher.next()).toBe(nextRecovery);
+    dispatcher.claimed(nextRecovery);
+    expect(dispatcher.next()).toBe(work);
+    expect(dispatcher.next()).toBeNull();
+  });
+
   it("starts a person's Retry ahead of a burst of recovery wakes, and every recovery wake still runs", () => {
     const burst = Array.from({ length: 40 }, (_, index) => backlogRecovery(60 - index));
     const retry = personRetry();

@@ -205,16 +205,28 @@ function sortForDispatch<T extends QueuedRunDispatchFacts>(runs: readonly T[], n
     || left.createdAt.getTime() - right.createdAt.getTime());
 }
 
+const INDEX_AFTER_SKIPPED_OFFERS = 4;
+
 export function createQueuedRunDispatcher<T extends QueuedRunDispatchFacts>(
   runs: readonly T[],
   input: QueuedRunDispatchInput,
 ) {
   const remaining = sortForDispatch(runs, input.now);
+  let indexed: ReturnType<typeof indexedDispatcher<T>> | undefined;
+  let unclaimedOffers = 0;
   let sinceRecovery = input.startsSinceRecovery;
   let sinceOldest = input.startsSinceOldest ?? 0;
   return {
     next(): T | null {
+      if (indexed) return indexed.next();
       if (!remaining.length) return null;
+      if (unclaimedOffers >= INDEX_AFTER_SKIPPED_OFFERS) {
+        indexed = indexedDispatcher(remaining, {
+          now: input.now, startsSinceRecovery: sinceRecovery, startsSinceOldest: sinceOldest,
+        });
+        return indexed.next();
+      }
+      unclaimedOffers += 1;
       const oldest = sinceOldest >= OLDEST_DISPATCH_SHARE - 1 ? oldestShareCandidate(remaining, input.now) : null;
       if (oldest) return remaining.splice(remaining.indexOf(oldest), 1)[0]!;
       // Recovery's share comes out of agent work, never out of the turn of a run a person asked for.
@@ -228,6 +240,8 @@ export function createQueuedRunDispatcher<T extends QueuedRunDispatchFacts>(
       return remaining.splice(recoveryIndex < 0 ? 0 : recoveryIndex, 1)[0]!;
     },
     claimed(run: T) {
+      if (indexed) return indexed.claimed(run);
+      unclaimedOffers = 0;
       sinceRecovery = countsAsRecoveryStart(run) ? 0 : sinceRecovery + 1;
       // The same rule dispatchCountersFromStarts reads from the start history.
       const oldest = oldestShareCandidate([...remaining, run], input.now);
@@ -241,7 +255,10 @@ export function orderQueuedRunsForDispatch<T extends QueuedRunDispatchFacts>(
   runs: readonly T[],
   input: QueuedRunDispatchInput,
 ): T[] {
-  const dispatcher = createQueuedRunDispatcher(runs, input);
+  return drainDispatcher<T>(createQueuedRunDispatcher(runs, input));
+}
+
+function drainDispatcher<T>(dispatcher: { next(): T | null; claimed(run: T): void }): T[] {
   const result: T[] = [];
   for (let run = dispatcher.next(); run; run = dispatcher.next()) {
     result.push(run);
@@ -250,19 +267,15 @@ export function orderQueuedRunsForDispatch<T extends QueuedRunDispatchFacts>(
   return result;
 }
 
-/**
- * The whole dispatch order in O(n log n), for showing each queued run's place
- * in line. It replays exactly what {@link createQueuedRunDispatcher} does when
- * every offered run is claimed ({@link orderQueuedRunsForDispatch}), without
- * that replay's rescans of the remaining queue after each step. Dispatch itself
- * stops after the free slots, so it keeps the simpler dispatcher.
- */
 export function queuedRunDispatchLine<T extends QueuedRunDispatchFacts>(
   runs: readonly T[],
   input: QueuedRunDispatchInput,
 ): T[] {
+  return drainDispatcher<T>(indexedDispatcher(sortForDispatch(runs, input.now), input));
+}
+
+function indexedDispatcher<T extends QueuedRunDispatchFacts>(order: readonly T[], input: QueuedRunDispatchInput) {
   const now = input.now;
-  const order = sortForDispatch(runs, now);
   const removed = new Uint8Array(order.length);
   const indexes = (include: (run: T) => boolean) => order.map((_, index) => index).filter(index => include(order[index]!));
   // Oldest first; ties keep dispatch order, as oldestReadyQueuedRun keeps the first of equal ages.
@@ -289,22 +302,26 @@ export function queuedRunDispatchLine<T extends QueuedRunDispatchFacts>(
   let readyPeople = order.filter(holdsRecoveryShare).length;
   let sinceRecovery = input.startsSinceRecovery;
   let sinceOldest = input.startsSinceOldest ?? 0;
-  const result: T[] = [];
-  while (result.length < order.length) {
-    const candidate = oldestShare();
-    let pick = sinceOldest >= OLDEST_DISPATCH_SHARE - 1 ? candidate : -1;
-    if (pick < 0 && readyPeople === 0 && sinceRecovery >= RECOVERY_DISPATCH_SHARE - 1) {
-      pick = oldestRecovery();
-      if (pick < 0) pick = firstRecovery();
-    }
-    if (pick < 0) pick = head();
-    removed[pick] = 1;
-    const run = order[pick]!;
-    if (holdsRecoveryShare(run)) readyPeople -= 1;
-    result.push(run);
-    sinceRecovery = countsAsRecoveryStart(run) ? 0 : sinceRecovery + 1;
-    sinceOldest = candidate < 0 || servesOldestShare({ createdAt: run.createdAt, personWaiting: isPersonWaitingRun(run, now) },
-      order[candidate]!, now) ? 0 : sinceOldest + 1;
-  }
-  return result;
+  let candidate = -1;
+  return {
+    next(): T | null {
+      candidate = oldestShare();
+      let pick = sinceOldest >= OLDEST_DISPATCH_SHARE - 1 ? candidate : -1;
+      if (pick < 0 && readyPeople === 0 && sinceRecovery >= RECOVERY_DISPATCH_SHARE - 1) {
+        pick = oldestRecovery();
+        if (pick < 0) pick = firstRecovery();
+      }
+      if (pick < 0) pick = head();
+      if (pick < 0) return null;
+      removed[pick] = 1;
+      const run = order[pick]!;
+      if (holdsRecoveryShare(run)) readyPeople -= 1;
+      return run;
+    },
+    claimed(run: T) {
+      sinceRecovery = countsAsRecoveryStart(run) ? 0 : sinceRecovery + 1;
+      sinceOldest = candidate < 0 || servesOldestShare({ createdAt: run.createdAt, personWaiting: isPersonWaitingRun(run, now) },
+        order[candidate]!, now) ? 0 : sinceOldest + 1;
+    },
+  };
 }
