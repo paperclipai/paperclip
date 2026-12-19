@@ -68,7 +68,6 @@ import {
   MarkdownEditor,
   type MarkdownEditorRef,
 } from "@/components/MarkdownEditor";
-import { uiRefresh } from "@/lib/ui-refresh";
 import { nextWorkMode } from "@/lib/work-mode-meta";
 import { trackRecentAssigneeSelection } from "@/lib/recent-assignees";
 import {
@@ -112,7 +111,6 @@ export interface TaskChatComposerTakeover {
   onDismiss: () => void;
   onSkip: () => Promise<void> | void;
   onShowNext?: () => void;
-  isQuestion?: boolean;
   /** Places Skip inside a structured question form's action row. */
   inlineSkip?: boolean;
   hideLabel?: boolean;
@@ -888,7 +886,6 @@ export function TaskChatComposer({
     active: takeoverVisible,
     mobile,
     reducedMotion,
-    resizeOnScroll: !(uiRefresh && takeover?.isQuestion),
     manualCollapsed: takeoverCollapsed,
     takeoverKey: takeover?.id ?? null,
     takeoverRef: takeoverElement,

@@ -483,6 +483,8 @@
   --motion-approval-pulse: 1.6s;
   --motion-plan-entry-stagger: 40ms;
   --motion-plan-check: var(--motion-duration-fast);
+  --motion-question-fold: 400ms;
+  --motion-question-fold-delay: 60ms;
   --motion-question-page-enter: var(--motion-duration-instant);
   --motion-count-tween: var(--motion-duration-slow);
   --motion-streaming-cursor-blink: 1.1s;
@@ -719,6 +721,7 @@
 
 :root:where([data-ui-refresh]) {
   --motion-duration-fast: 180ms;
+  --motion-ease-question-fold: cubic-bezier(0.33, 0, 0.22, 1);
   --motion-ease-standard: cubic-bezier(0.2, 0.7, 0.2, 1);
   --default-transition-timing-function: var(--motion-ease-standard);
   --default-transition-duration: var(--motion-duration-fast);
@@ -1355,7 +1358,23 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 }
 
 [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] [data-testid="task-chat-scroller"] > .paperclip-mobile-thread {
-  padding-bottom: calc(var(--task-takeover-resting-dock-height, var(--task-composer-dock-height, 0px)) + var(--spacing) * 4);
+  padding-bottom: calc(var(--task-takeover-resting-dock-height, var(--task-composer-dock-height, 0px)) + var(--tc-takeover-thread-gap, calc(var(--spacing) * 4)));
+}
+
+:where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] {
+  --tc-takeover-thread-gap: calc(var(--spacing) * 10);
+  --tc-queued-list-max-h: min(calc(var(--spacing) * 22), 28dvh);
+}
+
+:where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
+  max-height: min(
+    var(--tc-mobile-interaction-card-max-h),
+    max(calc(var(--spacing) * 36), calc(var(--tc-takeover-room, 100dvh) - var(--spacing) * 22))
+  );
+}
+
+:where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] .paperclip-mobile-thread > [data-conversation-typography]:last-child:empty {
+  margin-top: 0;
 }
 
 [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] [data-testid="task-chat-scroller"] ~ button {
@@ -1709,6 +1728,8 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
    the literal-valued scoped tokens (staggers, loops) are zeroed explicitly. */
 @media (prefers-reduced-motion: reduce) {
   :root {
+    --motion-question-fold: 0ms;
+    --motion-question-fold-delay: 0ms;
     --motion-duration-instant: 0ms;
     --motion-duration-fast: 0ms;
     --motion-welcome-character-interval: 0ms;
@@ -6086,6 +6107,17 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   .coordinator-workspace [data-testid="task-chat-scroller"] ~ button {
     bottom: calc(var(--task-composer-dock-height, 0px) + var(--spacing) * 3);
   }
+}
+:where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] > .task-chat-composer-dock {
+  background-color: transparent;
+  backdrop-filter: none;
+}
+:where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] > .task-chat-composer-dock > :not(
+  [data-testid="task-chat-composer-stack"],
+  [data-testid="task-chat-turn-status-island"],
+  [data-testid="runner-goal-widget"]
+) {
+  background-color: var(--background);
 }
 .coordinator-workspace .task-chat-composer-dock > :last-child { border-radius: var(--coordinator-card-radius); }
 
