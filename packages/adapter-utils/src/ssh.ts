@@ -720,6 +720,16 @@ async function readLocalGitWorkspaceSnapshot(localDir: string): Promise<LocalGit
   }
 }
 
+// After an error on ssh's stdin (EPIPE), wait this long for ssh to close so
+// the transfer can reject with ssh's own error instead of the bare pipe error.
+const SSH_STDIN_ERROR_GRACE_MS = 5_000;
+
+function describeExit(command: string, code: number | null, signal: NodeJS.Signals | null): string {
+  return code === null
+    ? `${command} was stopped by ${signal ?? "a signal"}`
+    : `${command} exited with code ${code}`;
+}
+
 async function streamLocalFileToSsh(input: {
   spec: SshConnectionConfig;
   localFile: string;
@@ -745,10 +755,13 @@ async function streamLocalFileToSsh(input: {
 
     let sshStderr = "";
     let settled = false;
+    let stdinError: Error | null = null;
+    let stdinErrorTimer: ReturnType<typeof setTimeout> | undefined;
 
     const fail = (error: Error) => {
       if (settled) return;
       settled = true;
+      clearTimeout(stdinErrorTimer);
       source.destroy();
       ssh.kill("SIGTERM");
       reject(error);
@@ -761,7 +774,14 @@ async function streamLocalFileToSsh(input: {
     });
     source.on("error", fail);
     ssh.on("error", fail);
-    ssh.stdin.on("error", fail);
+    // Wait for ssh to close so the rejection carries ssh's error, not a bare
+    // EPIPE from the pipe.
+    ssh.stdin.on("error", (error) => {
+      if (settled || stdinError) return;
+      stdinError = error;
+      source.destroy();
+      stdinErrorTimer = setTimeout(() => fail(error), SSH_STDIN_ERROR_GRACE_MS);
+    });
     if (input.progress) {
       input.progress.counter.on("error", fail);
       source.pipe(input.progress.counter).pipe(ssh.stdin ?? null);
@@ -770,6 +790,10 @@ async function streamLocalFileToSsh(input: {
     }
     ssh.on("close", (code) => {
       if (settled) return;
+      if (stdinError) {
+        fail(new Error(sshStderr.trim() || stdinError.message));
+        return;
+      }
       settled = true;
       if ((code ?? 0) !== 0) {
         reject(new Error(sshStderr.trim() || `ssh exited with code ${code ?? -1}`));
@@ -1562,18 +1586,28 @@ export async function syncDirectoryToSsh(input: {
     let sshExited = false;
     let tarExitCode: number | null = null;
     let sshExitCode: number | null = null;
+    let tarSignal: NodeJS.Signals | null = null;
+    let sshSignal: NodeJS.Signals | null = null;
+    let tarStoppedForSsh = false;
+    let stdinError: Error | null = null;
+    let stdinErrorTimer: ReturnType<typeof setTimeout> | undefined;
 
+    // A close by signal has code null: that is a failure, not a success.
     const maybeFinish = () => {
       if (settled || !tarExited || !sshExited) {
         return;
       }
       settled = true;
-      if ((tarExitCode ?? 0) !== 0) {
-        reject(new Error(tarStderr.trim() || `tar exited with code ${tarExitCode ?? -1}`));
+      if (tarExitCode !== 0 && !tarStoppedForSsh) {
+        reject(new Error(tarStderr.trim() || describeExit("tar", tarExitCode, tarSignal)));
         return;
       }
-      if ((sshExitCode ?? 0) !== 0) {
-        reject(new Error(sshStderr.trim() || `ssh exited with code ${sshExitCode ?? -1}`));
+      if (sshExitCode !== 0) {
+        reject(new Error(sshStderr.trim() || describeExit("ssh", sshExitCode, sshSignal)));
+        return;
+      }
+      if (tarExitCode !== 0) {
+        reject(new Error(tarStderr.trim() || describeExit("tar", tarExitCode, tarSignal)));
         return;
       }
       resolve();
@@ -1584,6 +1618,7 @@ export async function syncDirectoryToSsh(input: {
         return;
       }
       settled = true;
+      clearTimeout(stdinErrorTimer);
       tar.kill("SIGTERM");
       ssh.kill("SIGTERM");
       reject(error);
@@ -1604,16 +1639,31 @@ export async function syncDirectoryToSsh(input: {
 
     tar.on("error", fail);
     ssh.on("error", fail);
-    ssh.stdin.on("error", fail);
-    tar.on("close", (code) => {
+    // Wait for ssh to close so the rejection carries ssh's error, not a bare
+    // EPIPE from the pipe.
+    ssh.stdin.on("error", (error) => {
+      if (settled || stdinError) return;
+      stdinError = error;
+      stdinErrorTimer = setTimeout(() => fail(error), SSH_STDIN_ERROR_GRACE_MS);
+    });
+    tar.on("close", (code, signal) => {
       tarExited = true;
       tarExitCode = code;
+      tarSignal = signal;
       maybeFinish();
     });
-    ssh.on("close", (code) => {
+    ssh.on("close", (code, signal) => {
       sshExited = true;
       sshExitCode = code;
-      if (code !== 0) tar.kill("SIGTERM");
+      sshSignal = signal;
+      if (stdinError) {
+        fail(new Error(sshStderr.trim() || stdinError.message));
+        return;
+      }
+      if (code !== 0 && !tarExited) {
+        tarStoppedForSsh = true;
+        tar.kill("SIGTERM");
+      }
       maybeFinish();
     });
     }).finally(auth.cleanup);

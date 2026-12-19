@@ -16,6 +16,11 @@ echo "kex_exchange_identification: read: Connection reset by peer" >&2
 exit 255
 `;
 
+const SIGNALLED_SSH = `#!/bin/sh
+cat >/dev/null
+kill -KILL $$
+`;
+
 const SLOW_TAR = `#!/bin/sh
 sleep 1
 head -c 4194304 /dev/zero
@@ -35,12 +40,12 @@ async function installFake(name: string, script: string) {
   await chmod(path.join(directory, name), 0o755);
 }
 
-async function withoutUncaughtErrors(transfer: () => Promise<unknown>) {
+async function withoutUncaughtErrors(transfer: () => Promise<unknown>, message: string) {
   const uncaught: unknown[] = [];
   const record = (error: unknown) => uncaught.push(error);
   process.on("uncaughtException", record);
   try {
-    await expect(transfer()).rejects.toThrow();
+    await expect(transfer()).rejects.toThrow(message);
     await new Promise((resolve) => setTimeout(resolve, 100));
   } finally {
     process.off("uncaughtException", record);
@@ -66,9 +71,9 @@ it.each([
     operationId: "upload",
     files: [{ kind: "file", sourcePath: path.join(directory, "payload.bin"), targetPath: "/remote/payload.bin" }],
   }])],
-])("rejects the %s when ssh drops its stdin, without an unhandled EPIPE", async (_name, transfer) => {
+])("rejects the %s with the ssh error when ssh drops its stdin, without an unhandled EPIPE", async (_name, transfer) => {
   await installFake("ssh", DROPPED_SSH);
-  await withoutUncaughtErrors(transfer);
+  await withoutUncaughtErrors(transfer, "Connection reset by peer");
 }, 10_000);
 
 it("rejects the directory sync with the ssh error when ssh exits before tar writes", async () => {
@@ -76,4 +81,10 @@ it("rejects the directory sync with the ssh error when ssh exits before tar writ
   await installFake("tar", SLOW_TAR);
   await expect(syncDirectoryToSsh({ spec, localDir: directory, remoteDir: "/remote" }))
     .rejects.toThrow("Connection reset by peer");
+}, 10_000);
+
+it("rejects the directory sync when ssh is stopped by a signal", async () => {
+  await installFake("ssh", SIGNALLED_SSH);
+  await expect(syncDirectoryToSsh({ spec, localDir: directory, remoteDir: "/remote" }))
+    .rejects.toThrow("ssh was stopped by SIGKILL");
 }, 10_000);
