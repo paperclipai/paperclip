@@ -3484,13 +3484,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       cancelled = true;
     };
   }, [needsInteractionCard, interactionCardLoaded]);
-  const coreHistoryPending = initialHistoryPending || planLoading || transcriptHistoryPending;
-  const sawPendingHistoryRef = useRef(coreHistoryPending);
-  if (coreHistoryPending) sawPendingHistoryRef.current = true;
+  const baseCoreHistoryPending = initialHistoryPending || planLoading || transcriptHistoryPending;
+  const sawPendingHistoryRef = useRef(baseCoreHistoryPending);
+  if (baseCoreHistoryPending) sawPendingHistoryRef.current = true;
   const interactionCardPending =
     sawPendingHistoryRef.current && needsInteractionCard && !interactionCardLoaded;
-  const savedHistoryPending = initialHistoryPending || planLoading;
-  const historyPending = savedHistoryPending || transcriptHistoryPending || interactionCardPending;
+  const coreHistoryPending = baseCoreHistoryPending || interactionCardPending;
+  const savedHistoryPending = initialHistoryPending || planLoading || interactionCardPending;
+  const historyPending = savedHistoryPending || transcriptHistoryPending;
   useEffect(() => {
     recordIssueDetailReadiness({ plan: !planLoading, transcripts: !transcriptHistoryPending, history: !historyPending });
   }, [issueId, planLoading, transcriptHistoryPending, historyPending]);
