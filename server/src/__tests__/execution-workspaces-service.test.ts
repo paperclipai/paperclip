@@ -715,6 +715,31 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     expect(row?.closedAt).toBeNull();
   }, 20_000);
 
+  it("records cleanup_failed when the sweep aborts after the archive write", async () => {
+    // Shutdown cancels a reaper pass after the archive write and before the
+    // cleanup finishes. The row must not stay archived with its worktree on
+    // disk: the sweep records the pending cleanup before the abort propagates.
+    const seed = await seedTerminalWorkspace({ mergedPr: true });
+    const controller = new AbortController();
+    const service = executionWorkspaceService(db, {
+      resolvePullRequestDetails: async (companyId, reference) =>
+        pullRequestDetailsByKey.get(`${companyId}:${reference.number}`)
+        ?? { state: "unknown" as const, headRef: null, headSha: null },
+      workspaceReaperCooldownDays: 0,
+      beforeTerminalWorkspaceCleanup: async () => {
+        controller.abort();
+      },
+    });
+    await expect(service.sweepTerminalWorkspaces(50, controller.signal)).rejects.toThrow();
+    const [row] = await db
+      .select({ status: executionWorkspaces.status, cleanupReason: executionWorkspaces.cleanupReason })
+      .from(executionWorkspaces)
+      .where(eq(executionWorkspaces.id, seed.executionWorkspaceId));
+    expect(row?.status).toBe("cleanup_failed");
+    expect(row?.cleanupReason).toContain("issue_terminal");
+    await expect(fs.access(seed.worktreePath)).resolves.toBeUndefined();
+  }, 20_000);
+
   it("backs off unchanged terminal candidates while unrelated commits wake the worker", async () => {
     await seedTerminalWorkspace();
     let clock = Date.now();

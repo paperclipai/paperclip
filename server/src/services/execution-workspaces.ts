@@ -1124,7 +1124,7 @@ async function inspectGitCloseReadiness(workspace: ExecutionWorkspace, timeoutMs
       }
       statusInspectionSucceeded = true;
     } catch (error) {
-      if (signal?.aborted) throw error;
+      signal?.throwIfAborted();
       warnings.push(
         `Could not read git working tree status for "${workspacePath}": ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -4276,7 +4276,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
               terminalWorkspaceDeadlines.set(workspace.id, archiveDueAt);
             }
           } catch (error) {
-            if (signal?.aborted) throw error;
+            signal?.throwIfAborted();
             result.compactionFailed += 1;
             logger.warn(
               { err: error, executionWorkspaceId: workspace.id, sourceIssueId: workspace.sourceIssueId },
@@ -4330,7 +4330,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             else if (!cleanup.cleaned) result.cleanupFailed += 1;
             else { result.archived += 1; terminalWorkspaceDeadlines.delete(workspace.id); await settleTerminalWorkspaceRetry(workspace); }
           } catch (error) {
-            if (signal?.aborted) throw error;
+            signal?.throwIfAborted();
             result.cleanupFailed += 1;
             await backOffTerminalWorkspace(workspace, terminalWorkspaceFailure(error));
             await markTerminalCleanupFailedFenced({ workspaceId: workspace.id, capturedGeneration: generation,
@@ -4605,7 +4605,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             else if (!cleanup.cleaned) result.cleanupFailed += 1;
             else { result.archived += 1; terminalWorkspaceDeadlines.delete(workspace.id); await settleTerminalWorkspaceRetry(workspace); }
           } catch (error) {
-            if (signal?.aborted) throw error;
+            signal?.throwIfAborted();
             result.cleanupFailed += 1;
             await backOffTerminalWorkspace(workspace, terminalWorkspaceFailure(error));
             await markTerminalCleanupFailedFenced({ workspaceId: workspace.id, capturedGeneration: generation,
@@ -4742,10 +4742,20 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           else if (!cleanup.cleaned) result.cleanupFailed += 1;
           else { result.archived += 1; await settleTerminalWorkspaceRetry(archived); }
         } catch (error) {
-          if (signal?.aborted) throw error;
+          const failure = error instanceof Error ? error.message : String(error);
+          if (signal?.aborted) {
+            // Shutdown cancelled the cleanup after the archive write. Record the
+            // pending cleanup before the abort propagates, so the row does not
+            // stay archived with its worktree still on disk and no failure state.
+            await markTerminalCleanupFailedFenced({
+              workspaceId: archived.id,
+              capturedGeneration,
+              cleanupReason: `${ISSUE_TERMINAL_WORKSPACE_CLEANUP_REASON} | ${failure}`,
+            });
+            signal.throwIfAborted();
+          }
           result.cleanupFailed += 1;
           if (archived.providerType === "plugin" || remoteWorkspace) await backOffTerminalWorkspace(archived, terminalWorkspaceFailure(error));
-          const failure = error instanceof Error ? error.message : String(error);
           // Mark cleanup_failed only while the row is still closed at the
           // generation this sweep captured. A reopen that raced after the failure
           // raises the generation and restores the row; a later archive keeps the

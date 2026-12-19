@@ -4622,7 +4622,7 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
             failureLabel: `git worktree remove ${workspacePath}`,
           });
         } catch (err) {
-          if (input.signal?.aborted) throw err;
+          input.signal?.throwIfAborted();
           warnings.push(err instanceof Error ? err.message : String(err));
         }
       }
