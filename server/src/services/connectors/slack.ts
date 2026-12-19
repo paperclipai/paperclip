@@ -8,7 +8,7 @@ import {
 } from "./slack-forwarded-messages.js";
 import { slackMessage } from "./slack-message.js";
 import { executeSlackWrite } from "./slack-writes.js";
-import { slackBotCatalogIsCurrent, syncSlackBotTools } from "./slack-catalog.js";
+import { slackBotCatalogEntriesByConnection, slackBotCatalogIsCurrent, syncSlackBotTools } from "./slack-catalog.js";
 import { SLACK_TOOLS } from "@paperclipai/shared";
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { measureRunTransaction } from "../execution-transaction-timing.js";
@@ -19,7 +19,7 @@ import {
   toolProfileEntries,
   type Db,
 } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { badRequest, forbidden } from "../../errors.js";
 import {
   invalidateSlackPreparationAuthority,
@@ -44,6 +44,7 @@ async function slackAssignedEndpoint(
   db: Db,
   binding: Partial<SlackTaskBinding> & { companyId: string; agentId: string },
   endpoint: { id: string; connectionId: string },
+  preloaded?: { catalogCurrent: boolean; enabledProfile: { id: string } | null },
 ) {
   if (!binding.runId || !binding.issueId) return [];
   let cachedAuthority: Awaited<ReturnType<typeof resolveSlackTaskAuthority>> | null | undefined;
@@ -76,6 +77,7 @@ async function slackAssignedEndpoint(
       .innerJoin(
         toolProfileEntries,
         and(
+          eq(toolProfileEntries.companyId, binding.companyId),
           eq(toolProfileEntries.profileId, toolProfiles.id),
           eq(toolProfileEntries.connectionId, endpoint.connectionId),
           eq(toolProfileEntries.effect, "include"),
@@ -90,10 +92,12 @@ async function slackAssignedEndpoint(
       )
       .limit(1)
       .then((rows) => rows[0] ?? null));
-  const [catalogCurrent, initialProfile] = await Promise.all([
-    slackBotCatalogIsCurrent(db, { ...endpoint, companyId: binding.companyId }),
-    readEnabledProfile(),
-  ]);
+  const [catalogCurrent, initialProfile] = preloaded
+    ? [preloaded.catalogCurrent, preloaded.enabledProfile]
+    : await Promise.all([
+        slackBotCatalogIsCurrent(db, { ...endpoint, companyId: binding.companyId }),
+        readEnabledProfile(),
+      ]);
   let enabledProfile = initialProfile;
   if (!catalogCurrent) {
     const authority = await authorize();
@@ -136,10 +140,65 @@ export async function slackAssignedResource(
   binding: Partial<SlackTaskBinding> & { companyId: string; agentId: string },
 ) {
   const endpoints = await measureRunPhase("connectors.slack.candidates", () => slackEndpointCandidates(db, binding));
+  if (endpoints.length === 0 || !binding.runId || !binding.issueId) return [];
+  const profileKeyByEndpointId = new Map(endpoints.map((ep) => [ep.id, `slack-bot:${ep.id}`]));
+  const endpointByProfileKey = new Map(endpoints.map((ep) => [`slack-bot:${ep.id}`, ep]));
+  const profileKeys = [...profileKeyByEndpointId.values()];
+  const [entriesCurrentByConnection, profileRows] = await Promise.all([
+    slackBotCatalogEntriesByConnection(db, binding.companyId, endpoints.map((ep) => ep.connectionId)),
+    measureRunPhase("connectors.slack.profile", () => db
+      .select({
+        profileId: toolProfiles.id,
+        profileKey: toolProfiles.profileKey,
+        status: toolProfiles.status,
+        bindingId: toolProfileBindings.id,
+        entryConnectionId: toolProfileEntries.connectionId,
+      })
+      .from(toolProfiles)
+      .leftJoin(
+        toolProfileBindings,
+        and(
+          eq(toolProfileBindings.profileId, toolProfiles.id),
+          eq(toolProfileBindings.companyId, binding.companyId),
+          eq(toolProfileBindings.targetType, "agent"),
+          eq(toolProfileBindings.targetId, binding.agentId),
+        ),
+      )
+      .leftJoin(
+        toolProfileEntries,
+        and(
+          eq(toolProfileEntries.companyId, binding.companyId),
+          eq(toolProfileEntries.profileId, toolProfiles.id),
+          eq(toolProfileEntries.effect, "include"),
+        ),
+      )
+      .where(and(
+        eq(toolProfiles.companyId, binding.companyId),
+        inArray(toolProfiles.profileKey, profileKeys),
+      ))),
+  ]);
+  const hasProfileByEndpointId = new Set<string>();
+  const enabledProfileByEndpointId = new Map<string, { id: string }>();
+  for (const row of profileRows) {
+    const endpoint = endpointByProfileKey.get(row.profileKey);
+    if (!endpoint) continue;
+    hasProfileByEndpointId.add(endpoint.id);
+    if (
+      row.status === "active" &&
+      row.bindingId &&
+      row.entryConnectionId === endpoint.connectionId &&
+      !enabledProfileByEndpointId.has(endpoint.id)
+    ) {
+      enabledProfileByEndpointId.set(endpoint.id, { id: row.profileId });
+    }
+  }
   return prepareSlackEndpoints(endpoints, endpoint => slackAssignedEndpoint(db, {
     ...binding,
     endpointId: endpoint.id,
-  }, endpoint));
+  }, endpoint, {
+    catalogCurrent: hasProfileByEndpointId.has(endpoint.id) && entriesCurrentByConnection.get(endpoint.connectionId) === true,
+    enabledProfile: enabledProfileByEndpointId.get(endpoint.id) ?? null,
+  }));
 }
 
 const messageView = (
