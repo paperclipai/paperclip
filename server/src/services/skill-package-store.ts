@@ -12,6 +12,7 @@ import { and, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import { companySkillRepositorySnapshots as snapshots, companySkillVersions, companySkillSources, withDedicatedDbConnection, type Db, type SkillPackageFileMapping, type SkillPackageStorageReceipt, type SkillPackageRestoreRecipe, type SkillPackageUpload } from "@paperclipai/db";
 import type { CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
 import { getStorageService, type StorageService } from "../storage/index.js";
+import { isStorageUnavailableError, recordedStorageFailureDiagnostics } from "../storage/storage-unavailable.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { conflict, notFound } from "../errors.js";
 import { currentControllerBootId, currentControllerProcessStamp } from "./controller-process-identity.js";
@@ -51,12 +52,15 @@ export function withSkillPackageReadScope<T>(db: Db, action: () => Promise<T>): 
   return readScope.getStore()?.db === db ? action() : readScope.run({ db, descriptors: new Map(), durable: new Map(), versions: new Map() }, action);
 }
 const flights = new WeakMap<Db, Map<string, Promise<unknown>>>();
+const flightStartedAt = new WeakMap<Promise<unknown>, number>();
 function flight<T>(db: Db, key: string, action: () => Promise<T>): Promise<T> {
   let pending = flights.get(db);
   if (!pending) { pending = new Map(); flights.set(db, pending); }
   const existing = pending.get(key);
   if (existing) return existing as Promise<T>;
+  const startedAt = Date.now();
   const work = action().finally(() => pending!.delete(key));
+  flightStartedAt.set(work, startedAt);
   pending.set(key, work);
   return work;
 }
@@ -74,7 +78,9 @@ type PackageFill = {
   notifyIdle: () => void;
 };
 function isTimeoutError(error: unknown): boolean {
-  return error instanceof Error && error.name === "TimeoutError";
+  if ((error instanceof Error || error instanceof DOMException) && error.name === "TimeoutError") return true;
+  if (error instanceof Error && error.cause instanceof DOMException && error.cause.name === "TimeoutError") return true;
+  return recordedStorageFailureDiagnostics(error)?.errorCode === "TimeoutError";
 }
 const packageFills = new WeakMap<Db, Map<string, PackageFill>>();
 function awaitWithCancellation<T>(
@@ -600,6 +606,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         await extractSkillPackageArchive(archivePath, staging, manifest, signal);
       }
     } catch (error) {
+      if (isStorageUnavailableError(error) && signal.aborted) throw error;
       signal.throwIfAborted();
       // A missing/corrupt archive must not hide a still-authoritative legacy
       // body. Only then use the saved, authorized immutable Git recipe.
@@ -773,9 +780,10 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     }
     return result;
   }
-  async function materialize(row: Descriptor, manifest: SkillPackageManifest) {
+  async function materialize(row: Descriptor, manifest: SkillPackageManifest, allowTimeoutRetry = true): Promise<{ directory: string; created: boolean }> {
     const paths = skillPackagePaths(row.companyId, row.id);
-    return flight(db, `files:${paths.directory}`, async () => {
+    const joinedAt = Date.now();
+    const work = flight(db, `files:${paths.directory}`, async () => {
       await ensureSkillCacheDirectory(paths.parent, true);
       if (await verifySkillPackageDirectory(paths.directory, manifest.files)) return { directory: paths.directory, created: false };
       return withPackageIo(async signal => {
@@ -791,6 +799,20 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         } finally { await fs.rm(staging, { recursive: true, force: true }); await fs.rm(archivePath, { force: true }); }
       }, undefined, storageIo, PACKAGE_IO_DEADLINE_MS);
     });
+    const startedAt = flightStartedAt.get(work) ?? joinedAt;
+    try {
+      return await work;
+    } catch (error) {
+      if (
+        allowTimeoutRetry
+        && isTimeoutError(error)
+        && joinedAt > startedAt
+        && Date.now() - joinedAt < PACKAGE_IO_DEADLINE_MS
+      ) {
+        return materialize(row, manifest, false);
+      }
+      throw error;
+    }
   }
   async function withPackage<T>(companyId: string, id: string, consume: (root: string, manifest: SkillPackageManifest) => Promise<T>) {
     const row = await descriptor(companyId, id);
