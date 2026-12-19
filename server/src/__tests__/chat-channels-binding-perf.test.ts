@@ -1,18 +1,10 @@
 import express from "express";
 import request from "supertest";
-import { getTableName } from "drizzle-orm";
+import { getTableName, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import {
-  agents,
-  authUsers,
-  chatConversations,
-  companyMemberships,
-  heartbeatRuns,
-  instanceUserRoles,
-  issues,
-  principalPermissionGrants,
-  runIdentityContexts,
-  toolConnections,
-  type Db,
+  agents, authUsers, chatConversations, companyMemberships, heartbeatRuns,
+  instanceUserRoles, issues, principalPermissionGrants, runIdentityContexts, toolConnections, type Db,
 } from "@paperclipai/db";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -28,21 +20,13 @@ const connectionId = "55555555-5555-4555-8555-555555555555";
 const agentId = "66666666-6666-4666-8666-666666666666";
 const runId = "77777777-7777-4777-8777-777777777777";
 const userId = "test-board-user";
+const pgDialect = new PgDialect();
 
 const bindingRow = {
-  conversationId,
-  externalLabel: "#engineering",
-  providerUrl: "https://slack.example/archives/C2/p2",
-  isDirectMessage: false,
-  externalThreadId: "1710000000.000200",
-  endpointId,
-  provider: "slack",
-  botDisplayName: "EngBot",
-  botUsername: "engbot",
-  publicationState: null,
-  endpointCompanyId: companyId,
-  endpointConnectionId: connectionId,
-  endpointAssignedAgentId: agentId,
+  conversationId, externalLabel: "#engineering", providerUrl: "https://slack.example/archives/C2/p2",
+  isDirectMessage: false, externalThreadId: "1710000000.000200", endpointId, provider: "slack",
+  botDisplayName: "EngBot", botUsername: "engbot", publicationState: null,
+  endpointCompanyId: companyId, endpointConnectionId: connectionId, endpointAssignedAgentId: agentId,
 };
 
 function createDeferred<T>() {
@@ -51,20 +35,40 @@ function createDeferred<T>() {
   return { promise, resolve };
 }
 
+function filterRowsByWhere(rows: Record<string, unknown>[], condition: SQL | undefined) {
+  if (!condition) return rows;
+  const { sql, params } = pgDialect.sqlToQuery(condition);
+  const predicates: Array<{ column: string; value: unknown }> = [];
+  const pattern = /"([a-z_]+)"\s*=\s*\$(\d+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(sql)) !== null) {
+    predicates.push({ column: match[1]!, value: params[Number(match[2]) - 1] });
+  }
+  const fieldForColumn: Record<string, string> = { id: "id", company_id: "companyId" };
+  return rows.filter((row) =>
+    predicates.every(({ column, value }) => {
+      const field = fieldForColumn[column];
+      return field === undefined || row[field] === value;
+    }),
+  );
+}
+
 type FixtureOptions = {
   actor: Express.Request["actor"];
   binding?: Record<string, unknown> | null;
   includeMembership?: boolean;
   includeToolConnection?: boolean;
   includeAgent?: boolean;
+  connectionCompanyId?: string;
+  agentCompanyId?: string;
   deferConnectionAndAgent?: boolean;
   issueCompanyId?: string;
 };
 
 function createTestApp(options: FixtureOptions) {
   const queriedTables: string[] = [];
-  const deferredConnection = options.deferConnectionAndAgent ? createDeferred<unknown[]>() : null;
-  const deferredAgent = options.deferConnectionAndAgent ? createDeferred<unknown[]>() : null;
+  const deferredConnection = options.deferConnectionAndAgent ? createDeferred<Record<string, unknown>[]>() : null;
+  const deferredAgent = options.deferConnectionAndAgent ? createDeferred<Record<string, unknown>[]>() : null;
   let connectionDispatched = false;
   let agentDispatched = false;
   let connectionResolved = false;
@@ -72,15 +76,10 @@ function createTestApp(options: FixtureOptions) {
   let dispatchedConcurrently = false;
 
   const toolConnectionRow = {
-    id: connectionId,
-    companyId,
-    connectionPurpose: "channel",
-    credentialPolicy: "shared",
-    createdByUserId: userId,
-    config: {},
-    transportConfig: {},
+    id: connectionId, companyId: options.connectionCompanyId ?? companyId, connectionPurpose: "channel",
+    credentialPolicy: "shared", createdByUserId: userId, config: {}, transportConfig: {},
   };
-  const agentRow = { id: agentId, companyId, status: "idle" };
+  const agentRow = { id: agentId, companyId: options.agentCompanyId ?? companyId, status: "idle" };
 
   const maybeResolveDeferred = () => {
     if (deferredConnection && deferredAgent && connectionDispatched && agentDispatched && !connectionResolved && !agentResolved) {
@@ -99,7 +98,8 @@ function createTestApp(options: FixtureOptions) {
     select: vi.fn(() => ({
       from(table: Parameters<typeof getTableName>[0]) {
         queriedTables.push(getTableName(table));
-        let resultPromise: Promise<unknown[]>;
+        let whereCondition: SQL | undefined;
+        let resultPromise: Promise<Record<string, unknown>[]>;
         if (table === toolConnections && deferredConnection) {
           connectionDispatched = true;
           maybeResolveDeferred();
@@ -121,7 +121,7 @@ function createTestApp(options: FixtureOptions) {
           }, 25);
           resultPromise = deferredAgent.promise;
         } else {
-          const rows =
+          const rows: Record<string, unknown>[] =
             table === issues
               ? [{ id: issueId, companyId: options.issueCompanyId ?? companyId, projectId: null, assigneeAgentId: agentId, status: "in_progress", workMode: "standard" }]
               : table === companyMemberships
@@ -140,15 +140,19 @@ function createTestApp(options: FixtureOptions) {
                 : [];
           resultPromise = Promise.resolve(rows);
         }
+        const evaluate = () =>
+          table === toolConnections || table === agents
+            ? resultPromise.then((rows) => filterRowsByWhere(rows, whereCondition))
+            : resultPromise;
         const query = {
           innerJoin: () => query,
           leftJoin: () => query,
-          where: () => query,
+          where: (condition?: SQL) => { whereCondition = condition; return query; },
           orderBy: () => query,
           for: () => query,
-          limit: () => resultPromise,
+          limit: () => evaluate(),
           then: (resolve: (value: unknown[]) => unknown, reject: (err: unknown) => unknown) =>
-            resultPromise.then(resolve, reject),
+            evaluate().then(resolve, reject),
         };
         return query;
       },
@@ -177,16 +181,12 @@ describe("GET /api/issues/:issueId/chat-binding auth context reuse", () => {
     companyIds: [companyId],
   };
 
-  afterEach(() => {
-    delete process.env.PAPERCLIP_MEMBERSHIP_READ_CACHE_TTL_MS;
-  });
+  afterEach(() => { delete process.env.PAPERCLIP_MEMBERSHIP_READ_CACHE_TTL_MS; });
 
   it("reuses guard auth context for board callers without re-querying admin or membership and verifies connection + agent in parallel", async () => {
     process.env.PAPERCLIP_MEMBERSHIP_READ_CACHE_TTL_MS = "0";
     const fixture = createTestApp({ actor: boardActor, deferConnectionAndAgent: true });
-
     const res = await request(fixture.app).get(`/api/issues/${issueId}/chat-binding`).expect(200);
-
     expect(res.body.endpointId).toBe(endpointId);
     expect(fixture.queriedTables.filter((t) => t === "instance_user_roles")).toHaveLength(1);
     expect(fixture.queriedTables.filter((t) => t === "company_memberships")).toHaveLength(1);
@@ -195,7 +195,7 @@ describe("GET /api/issues/:issueId/chat-binding auth context reuse", () => {
     expect(fixture.getDispatchedConcurrently()).toBe(true);
   });
 
-  it("enforces 401/403/404 denials and never reads bindings before guard authorization succeeds", async () => {
+  it("enforces 401/403/404 denials including foreign-company connection and agent rows", async () => {
     const unauth = createTestApp({ actor: { type: "none", source: "none" } });
     await request(unauth.app).get(`/api/issues/${issueId}/chat-binding`).expect(401);
     expect(unauth.queriedTables).toHaveLength(0);
@@ -211,13 +211,14 @@ describe("GET /api/issues/:issueId/chat-binding auth context reuse", () => {
     const foreignEndpoint = createTestApp({ actor: boardActor, binding: { ...bindingRow, endpointCompanyId: otherCompanyId } });
     await request(foreignEndpoint.app).get(`/api/issues/${issueId}/chat-binding`).expect(404);
 
-    const missingConnection = createTestApp({ actor: boardActor, includeToolConnection: false });
-    const missingConnRes = await request(missingConnection.app).get(`/api/issues/${issueId}/chat-binding`).expect(403);
-    expect(missingConnRes.body.error).toBe("Connection is unavailable in this company");
-
-    const missingAgent = createTestApp({ actor: boardActor, includeAgent: false });
-    const missingAgentRes = await request(missingAgent.app).get(`/api/issues/${issueId}/chat-binding`).expect(403);
-    expect(missingAgentRes.body.error).toBe("Target agent is outside this company");
+    for (const opts of [{ includeToolConnection: false }, { connectionCompanyId: otherCompanyId }]) {
+      const res = await request(createTestApp({ actor: boardActor, ...opts }).app).get(`/api/issues/${issueId}/chat-binding`).expect(403);
+      expect(res.body.error).toBe("Connection is unavailable in this company");
+    }
+    for (const opts of [{ includeAgent: false }, { agentCompanyId: otherCompanyId }]) {
+      const res = await request(createTestApp({ actor: boardActor, ...opts }).app).get(`/api/issues/${issueId}/chat-binding`).expect(403);
+      expect(res.body.error).toBe("Target agent is outside this company");
+    }
   });
 
   it("reuses guard run-identity context for agent callers instead of re-querying run identity", async () => {
@@ -231,9 +232,7 @@ describe("GET /api/issues/:issueId/chat-binding auth context reuse", () => {
       onBehalfOfMemberships: [{ companyId, membershipRole: "operator", status: "active" }],
     };
     const fixture = createTestApp({ actor: agentActor });
-
     await request(fixture.app).get(`/api/issues/${issueId}/chat-binding`).expect(200);
-
     expect(fixture.getTransactionCalls()).toBe(1);
     expect(fixture.queriedTables.filter((t) => t === "run_identity_contexts")).toHaveLength(1);
   });

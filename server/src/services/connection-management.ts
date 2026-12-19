@@ -384,6 +384,82 @@ export function connectionManagementService(db: Db) {
     resource: ConnectionManagementResource,
     options: AuthorizationOptions = {},
   ): Promise<ConnectionManagementContext> {
+    const readContext = options.readContext;
+    if (
+      actor.type === "board" &&
+      action === "connections:read" &&
+      options.mutation === false &&
+      options.capabilityProbe === true &&
+      !options.afterHumanAction &&
+      readContext &&
+      readContext.actor === actor &&
+      readContext.decision.allowed &&
+      readContext.decision.action === "connections:read" &&
+      readContext.resource.companyId === resource.companyId &&
+      !resource.gatewayId &&
+      !resource.profileId &&
+      !resource.routineId &&
+      !Object.hasOwn(resource, "requestedProvider") &&
+      !Object.hasOwn(resource, "requestedInstallCompanyIds") &&
+      !resource.selfServiceAgentInstalls &&
+      !(options.targetAgentIds?.length)
+    ) {
+      const [connectionRows, agentRows] = await Promise.all([
+        resource.connectionId
+          ? db
+              .select({ id: toolConnections.id, connectionPurpose: toolConnections.connectionPurpose })
+              .from(toolConnections)
+              .where(and(eq(toolConnections.id, resource.connectionId), eq(toolConnections.companyId, resource.companyId)))
+              .limit(1)
+          : Promise.resolve(null),
+        resource.targetAgentId
+          ? db
+              .select({ id: agents.id })
+              .from(agents)
+              .where(and(eq(agents.id, resource.targetAgentId), eq(agents.companyId, resource.companyId)))
+              .limit(1)
+          : Promise.resolve(null),
+      ]);
+      if (connectionRows) {
+        const connection = connectionRows[0];
+        if (!connection) throw forbidden("Connection is unavailable in this company");
+        if (connection.connectionPurpose === "ai") {
+          return finishAuthorization(await prepareAuthorization(actor, action, resource, options));
+        }
+      }
+      if (agentRows && agentRows.length === 0) {
+        throw forbidden("Target agent is outside this company");
+      }
+      const responsibleUserId = responsibleConnectionUser(actor);
+      const context: ConnectionManagementContext = {
+        actor,
+        responsibleUserId,
+        resource,
+        workContext: readContext.workContext,
+        decision: readContext.decision,
+        audit: {
+          authorization: { action, operation: resource.operation, reason: readContext.decision.reason },
+          actorType: "user",
+          actorId: actor.userId ?? "board",
+          agentId: actor.agentId ?? null,
+          runId: actor.runId ?? null,
+          agentApiKeyId: actor.keyId ?? null,
+          responsibleUserIdOverride: responsibleUserId,
+        },
+        reauthorize: async (continuation) => {
+          const current = await authorize(actor, action, resource, {
+            ...options,
+            readContext: undefined,
+            capabilityProbe: false,
+            afterHumanAction: continuation?.afterHumanAction ?? options.afterHumanAction,
+          });
+          context.workContext = current.workContext;
+          const snapshot = connectionReadRuns.get(current);
+          if (snapshot) connectionReadRuns.set(context, snapshot);
+        },
+      };
+      return context;
+    }
     return finishAuthorization(await prepareAuthorization(actor, action, resource, options));
   }
 

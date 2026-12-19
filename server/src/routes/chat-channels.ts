@@ -1,8 +1,8 @@
 import { assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
 import { connectionManagementService } from "../services/connection-management.js";
 import { chatCredentialRotationId, connectionIntentService, savedChatSetupPath } from "../services/connection-intents.js";
-import { agents, companies, toolConnections } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
+import { companies } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
 import { requiredConnectionUserAction, filterConnectionManagementRows, connectionManagementGuard, connectionRequestContext, connectionRequestUserId } from "./connection-management-authz.js";
 import { slackTestMessageSchema, slackRegistrationSchema, slackSetupActionSchema, slackManagedProvisionSchema } from "@paperclipai/shared";
 import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
@@ -770,55 +770,16 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     if (binding && endpointPromise) {
       const endpoint = await getAccessibleResource(req, res, endpointPromise, "Issue not found");
       if (!endpoint) return;
-      if (
-        req.actor.type === "board" &&
-        requestContext.decision.allowed &&
-        endpoint.companyId === resourceContext.companyId
-      ) {
-        const [connectionRows, agentRows] = await Promise.all([
-          endpoint.connectionId
-            ? db
-                .select({ id: toolConnections.id })
-                .from(toolConnections)
-                .where(
-                  and(
-                    eq(toolConnections.id, endpoint.connectionId),
-                    eq(toolConnections.companyId, resourceContext.companyId),
-                  ),
-                )
-                .limit(1)
-            : Promise.resolve(null),
-          endpoint.assignedAgentId
-            ? db
-                .select({ id: agents.id })
-                .from(agents)
-                .where(
-                  and(
-                    eq(agents.id, endpoint.assignedAgentId),
-                    eq(agents.companyId, resourceContext.companyId),
-                  ),
-                )
-                .limit(1)
-            : Promise.resolve(null),
-        ]);
-        if (connectionRows && connectionRows.length === 0) {
-          throw forbidden("Connection is unavailable in this company");
-        }
-        if (agentRows && agentRows.length === 0) {
-          throw forbidden("Target agent is outside this company");
-        }
-      } else {
-        await connectionManagementService(db).authorize(
-          req.actor,
-          "connections:read",
-          {
-            ...resourceContext,
-            connectionId: endpoint.connectionId,
-            targetAgentId: endpoint.assignedAgentId,
-          },
-          { mutation: false, readContext: requestContext, capabilityProbe: true },
-        );
-      }
+      await connectionManagementService(db).authorize(
+        req.actor,
+        "connections:read",
+        {
+          ...resourceContext,
+          connectionId: endpoint.connectionId,
+          targetAgentId: endpoint.assignedAgentId,
+        },
+        { mutation: false, readContext: requestContext, capabilityProbe: true },
+      );
     }
     res.json(binding);
   });
