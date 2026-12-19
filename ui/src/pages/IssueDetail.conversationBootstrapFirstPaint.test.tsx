@@ -476,7 +476,7 @@ describe("TaskDetailSurface conversationMode hard-load bootstrap first paint and
       expect(container.querySelector('[data-testid="task-chat-loading-frame"]')).toBeNull();
       expect(container.querySelector('[aria-label="Conversation messages"]')).not.toBeNull();
       expect(container.textContent).toContain("Bootstrapped conversation message ready on frame 0.");
-      expect(container.querySelector('[data-testid="chat-composer-input"]')).not.toBeNull();
+      expect(container.querySelector('[data-testid="task-chat-composer-input"] textarea')).not.toBeNull();
 
       // Advance past post-paint settle while remaining inside the fresh bootstrap window.
       await act(async () => {

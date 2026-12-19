@@ -1,0 +1,421 @@
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+  type DragEvent,
+  type KeyboardEvent,
+} from "react";
+import type {
+  MarkdownEditorProps,
+  MarkdownEditorRef,
+  MentionOption,
+} from "./MarkdownEditor";
+import { applyTextareaListKeyDown } from "../lib/textarea-list-editing";
+import { FILE_DROP_TARGET_ATTRIBUTE } from "../lib/file-drop-target";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "../lib/utils";
+
+export type { MarkdownEditorProps, MarkdownEditorRef, MentionOption };
+
+type MarkdownEditorComponent = typeof import("./MarkdownEditor")["MarkdownEditor"];
+
+let loadedEditor: MarkdownEditorComponent | null = null;
+let loadPromise: Promise<MarkdownEditorComponent> | null = null;
+const loadListeners = new Set<() => void>();
+
+/**
+ * Dynamically load the heavy MDXEditor/Lexical/CodeMirror bundle on demand.
+ * Subsequent calls reuse the resolved module so repeat mounts are synchronous.
+ */
+export function loadMarkdownEditor(): Promise<MarkdownEditorComponent> {
+  if (loadedEditor) return Promise.resolve(loadedEditor);
+  if (!loadPromise) {
+    loadPromise = import("./MarkdownEditor")
+      .then((mod) => {
+        loadedEditor = mod.MarkdownEditor;
+        for (const listener of loadListeners) listener();
+        return mod.MarkdownEditor;
+      })
+      .catch((error) => {
+        loadPromise = null;
+        throw error;
+      });
+  }
+  return loadPromise;
+}
+
+/** Test-only helper to clear the cached lazy module between test cases. */
+export function __resetLazyMarkdownEditorForTest() {
+  loadedEditor = null;
+  loadPromise = null;
+  loadListeners.clear();
+}
+
+export interface LazyMarkdownEditorProps extends MarkdownEditorProps {
+  /**
+   * Controls when the rich MarkdownEditor chunk starts loading:
+   * - `"immediate"` (default): start loading on mount while rendering an
+   *   interactive textarea shell until the chunk arrives.
+   * - `"idle-or-focus"`: paint the interactive textarea shell first and load
+   *   the rich editor chunk on user interaction (pointerdown/focus/typing) or
+   *   after first paint idle so initial route render stays fast.
+   */
+  deferLoad?: "immediate" | "idle-or-focus";
+}
+
+function isSubmitKeyEvent(
+  event: KeyboardEvent<HTMLTextAreaElement>,
+  submitKey: "enter" | "mod-enter",
+): boolean {
+  if (event.key !== "Enter" || event.nativeEvent.isComposing) return false;
+  if (event.metaKey || event.ctrlKey) return true;
+  if (submitKey === "enter" && !event.shiftKey && !event.altKey) return true;
+  return false;
+}
+
+function schedulePostPaintIdle(callback: () => void): () => void {
+  let cancelled = false;
+  let idleId: number | null = null;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  const run = () => {
+    if (!cancelled) callback();
+  };
+
+  const rafId =
+    typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
+      ? window.requestAnimationFrame(() => {
+          if (cancelled) return;
+          const win = window as Window & {
+            requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+            cancelIdleCallback?: (id: number) => void;
+          };
+          if (typeof win.requestIdleCallback === "function") {
+            idleId = win.requestIdleCallback(run, { timeout: 400 });
+          } else {
+            timerId = setTimeout(run, 120);
+          }
+        })
+      : null;
+
+  if (rafId === null) {
+    timerId = setTimeout(run, 0);
+  }
+
+  return () => {
+    cancelled = true;
+    if (rafId !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(rafId);
+    }
+    if (idleId !== null && typeof window !== "undefined") {
+      const win = window as Window & { cancelIdleCallback?: (id: number) => void };
+      win.cancelIdleCallback?.(idleId);
+    }
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
+  };
+}
+
+export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEditorProps>(
+  function LazyMarkdownEditor(props, ref) {
+    const {
+      deferLoad = "immediate",
+      value,
+      onChange,
+      ariaLabel,
+      placeholder,
+      className,
+      contentClassName,
+      onBlur,
+      imageUploadHandler,
+      onDropFile,
+      fileDropTarget = "editor",
+      bordered = true,
+      onSubmit,
+      submitKey = "mod-enter",
+      readOnly = false,
+      ...restProps
+    } = props;
+
+    const [Editor, setEditor] = useState<MarkdownEditorComponent | null>(() => loadedEditor);
+    const innerRef = useRef<MarkdownEditorRef>(null);
+    const fallbackRef = useRef<HTMLTextAreaElement>(null);
+    const focusedFallbackRef = useRef(false);
+    const pendingFocusRef = useRef(false);
+    const loadingStartedRef = useRef(Boolean(loadedEditor));
+    const mountedRef = useRef(true);
+    const latestValueRef = useRef(value);
+    latestValueRef.current = value;
+    const latestOnChangeRef = useRef(onChange);
+    latestOnChangeRef.current = onChange;
+
+    useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+      };
+    }, []);
+
+    const startLoading = useCallback(() => {
+      if (loadedEditor) {
+        setEditor((current: MarkdownEditorComponent | null) => current ?? loadedEditor);
+        return;
+      }
+      if (loadingStartedRef.current) return;
+      loadingStartedRef.current = true;
+      void loadMarkdownEditor()
+        .then((mod) => {
+          if (mountedRef.current) {
+            setEditor(() => mod);
+          }
+        })
+        .catch(() => {
+          // Keep the interactive textarea fallback usable if the chunk fails to load.
+          loadingStartedRef.current = false;
+        });
+    }, []);
+
+    useEffect(() => {
+      if (Editor) return;
+      if (loadedEditor) {
+        setEditor(() => loadedEditor);
+        return;
+      }
+      const onLoaded = () => {
+        if (mountedRef.current && loadedEditor) {
+          setEditor(() => loadedEditor);
+        }
+      };
+      loadListeners.add(onLoaded);
+      if (deferLoad === "immediate") {
+        startLoading();
+        return () => {
+          loadListeners.delete(onLoaded);
+        };
+      }
+      const cancelIdle = schedulePostPaintIdle(() => {
+        startLoading();
+      });
+      return () => {
+        loadListeners.delete(onLoaded);
+        cancelIdle();
+      };
+    }, [Editor, deferLoad, startLoading]);
+
+    // When the rich editor mounts after the user focused or interacted with the
+    // fallback textarea (or called ref.focus()), seamlessly transfer focus.
+    useEffect(() => {
+      if (!Editor) return;
+      if (!focusedFallbackRef.current && !pendingFocusRef.current) return;
+      focusedFallbackRef.current = false;
+      pendingFocusRef.current = false;
+      if (innerRef.current) {
+        innerRef.current.focus();
+        return;
+      }
+      const frame = requestAnimationFrame(() => {
+        innerRef.current?.focus();
+      });
+      return () => cancelAnimationFrame(frame);
+    }, [Editor]);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        focus: () => {
+          if (innerRef.current) {
+            innerRef.current.focus();
+            return;
+          }
+          pendingFocusRef.current = true;
+          fallbackRef.current?.focus();
+          startLoading();
+        },
+        insertMarkdown: (markdown: string) => {
+          if (innerRef.current) {
+            innerRef.current.insertMarkdown(markdown);
+            return;
+          }
+          const textarea = fallbackRef.current;
+          const current = latestValueRef.current;
+          const start = textarea?.selectionStart ?? current.length;
+          const end = textarea?.selectionEnd ?? current.length;
+          const next = `${current.slice(0, start)}${markdown}${current.slice(end)}`;
+          latestValueRef.current = next;
+          latestOnChangeRef.current(next);
+          if (textarea) {
+            const caret = start + markdown.length;
+            requestAnimationFrame(() => {
+              if (fallbackRef.current) {
+                fallbackRef.current.setSelectionRange(caret, caret);
+              }
+            });
+          }
+        },
+        clear: () => {
+          if (innerRef.current) {
+            innerRef.current.clear();
+            return;
+          }
+          latestValueRef.current = "";
+          latestOnChangeRef.current("");
+        },
+      }),
+      [startLoading],
+    );
+
+    const canDropFile = fileDropTarget !== "parent" && Boolean(imageUploadHandler || onDropFile);
+
+    function handleDragOver(event: DragEvent<HTMLTextAreaElement>) {
+      if (!canDropFile || readOnly) return;
+      const items = event.dataTransfer?.items;
+      const hasFile = items
+        ? Array.from(items).some((item) => item.kind === "file")
+        : (event.dataTransfer?.files?.length ?? 0) > 0;
+      if (hasFile) {
+        event.preventDefault();
+      }
+    }
+
+    function handleDrop(event: DragEvent<HTMLTextAreaElement>) {
+      if (!canDropFile || readOnly) return;
+      const files = Array.from(event.dataTransfer?.files ?? []);
+      if (files.length === 0) return;
+      event.preventDefault();
+      startLoading();
+      void (async () => {
+        for (const file of files) {
+          if (file.type.startsWith("image/") && imageUploadHandler) {
+            try {
+              const url = await imageUploadHandler(file);
+              const alt = (file.name || "image").replace(/[[\]]/g, "\\$&");
+              const markdown = `\n\n![${alt}](${url})\n\n`;
+              if (innerRef.current) {
+                innerRef.current.insertMarkdown(markdown);
+              } else {
+                const next = `${latestValueRef.current}${markdown}`;
+                latestValueRef.current = next;
+                latestOnChangeRef.current(next);
+              }
+            } catch {
+              // Caller owns image upload error reporting.
+            }
+          } else if (onDropFile) {
+            try {
+              await onDropFile(file);
+            } catch {
+              // Caller owns file drop error reporting.
+            }
+          }
+        }
+      })();
+    }
+
+    if (Editor) {
+      return (
+        <Editor
+          ref={innerRef}
+          value={value}
+          onChange={onChange}
+          ariaLabel={ariaLabel}
+          placeholder={placeholder}
+          className={className}
+          contentClassName={contentClassName}
+          onBlur={onBlur}
+          imageUploadHandler={imageUploadHandler}
+          onDropFile={onDropFile}
+          fileDropTarget={fileDropTarget}
+          bordered={bordered}
+          onSubmit={onSubmit}
+          submitKey={submitKey}
+          readOnly={readOnly}
+          {...restProps}
+        />
+      );
+    }
+
+    return (
+      <div
+        {...(canDropFile && !readOnly ? { [FILE_DROP_TARGET_ATTRIBUTE]: "" } : {})}
+        className={cn(
+          "relative paperclip-mdxeditor-scope",
+          ANALYTICS_MASK_CLASS,
+          bordered ? "rounded-md border border-border bg-transparent" : "bg-transparent",
+          className,
+        )}
+      >
+        <textarea
+          ref={fallbackRef}
+          aria-label={ariaLabel ?? "editable markdown"}
+          data-testid="lazy-markdown-editor-fallback"
+          data-placeholder={placeholder ?? ""}
+          value={value}
+          placeholder={placeholder}
+          readOnly={readOnly}
+          rows={2}
+          onPointerDown={() => {
+            if (!readOnly) startLoading();
+          }}
+          onFocus={() => {
+            focusedFallbackRef.current = true;
+            if (!readOnly) startLoading();
+          }}
+          onBlur={() => {
+            focusedFallbackRef.current = false;
+            onBlur?.();
+          }}
+          onChange={(event) => {
+            if (readOnly) return;
+            onChange(event.target.value);
+            startLoading();
+          }}
+          onDragOver={handleDragOver}
+          onDrop={handleDrop}
+          onKeyDown={(event) => {
+            if (onSubmit && isSubmitKeyEvent(event, submitKey)) {
+              event.preventDefault();
+              event.stopPropagation();
+              onSubmit();
+              return;
+            }
+            if (readOnly) return;
+            const textarea = event.currentTarget;
+            const next = applyTextareaListKeyDown(
+              {
+                value,
+                selectionStart: textarea.selectionStart ?? value.length,
+                selectionEnd: textarea.selectionEnd ?? value.length,
+              },
+              {
+                key: event.key,
+                shiftKey: event.shiftKey,
+                metaKey: event.metaKey,
+                ctrlKey: event.ctrlKey,
+                altKey: event.altKey,
+                isComposing: event.nativeEvent.isComposing,
+                keyCode: event.keyCode,
+              },
+              { submitKey },
+            );
+            if (!next) return;
+            event.preventDefault();
+            onChange(next.value);
+            requestAnimationFrame(() => {
+              if (fallbackRef.current) {
+                fallbackRef.current.setSelectionRange(next.selectionStart, next.selectionEnd);
+              }
+            });
+          }}
+          className={cn(
+            "block w-full resize-none border-0 bg-transparent text-foreground placeholder:text-muted-foreground outline-none",
+            bordered ? "min-h-(--sz-12rem) px-3 py-2 text-sm" : "px-1 py-1 text-sm",
+            contentClassName,
+          )}
+        />
+      </div>
+    );
+  },
+);
