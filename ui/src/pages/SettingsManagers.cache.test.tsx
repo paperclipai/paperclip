@@ -247,10 +247,6 @@ describe("Settings manager pages focus and revisit caching", () => {
     expect(mocks.listIssues).toHaveBeenCalledTimes(1);
     expect(document.body.textContent).toContain("0 open assigned tasks");
 
-    now += 120_000;
-    await triggerWindowFocus();
-    expect(mocks.listIssues).toHaveBeenCalledTimes(1);
-
     await act(async () => { findButton("Cancel")!.click(); });
     await flush();
 
@@ -260,6 +256,10 @@ describe("Settings manager pages focus and revisit caching", () => {
     expect(mocks.listIssues).toHaveBeenCalledTimes(2);
     expect(document.body.textContent).toContain("1 open assigned task");
     expect(document.body.textContent).toContain("Newly assigned task");
+
+    now += 120_000;
+    await triggerWindowFocus();
+    expect(mocks.listIssues).toHaveBeenCalledTimes(2);
     await act(async () => { root.unmount(); });
   });
 });
