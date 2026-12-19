@@ -101,7 +101,7 @@ async function readObservedSpends(
   const billable = policies.map((policy, index) => ({ policy, index })).filter(({ policy }) => policy.metric === "billed_cents");
   const runCapPolicies = policies.map((policy, index) => ({ policy, index })).filter(({ policy }) => policy.metric === "attempted_runs");
   const ledgerColumns: Record<string, SQL> = {}, heldColumns: Record<string, SQL> = {}, runColumns: Record<string, SQL> = {}, browserColumns: Record<string, SQL> = {};
-  const ledgerPredicates: SQL[] = [], heldPredicates: SQL[] = [], runPredicates: SQL[] = [], browserPredicates: SQL[] = [];
+  const heldPredicates: SQL[] = [], runPredicates: SQL[] = [], browserPredicates: SQL[] = [];
   for (const { policy, index } of billable) {
     const { start, end } = windows[index];
     const hasTimeBounds = policy.windowKind !== "lifetime";
@@ -153,8 +153,14 @@ async function readObservedSpends(
     const hasReservation = sql`exists (select 1 from ${budgetReservations}
       where ${budgetReservations.companyId} = ${heartbeatRuns.companyId}
         and ${budgetReservations.runId} = ${heartbeatRuns.id} and ${budgetReservations.state} = 'held')`;
-    ledgerPredicates.push(ledger); heldPredicates.push(held); runPredicates.push(run);
-    ledgerColumns[`total${index}`] = sql`coalesce(sum(${costEvents.costCents}) filter (where ${ledger}), 0)::text`;
+    heldPredicates.push(held); runPredicates.push(run);
+    // Scope the ledger sum with a top-level WHERE, not a FILTER clause. A FILTER
+    // predicate cannot drive an index, so the aggregate had to seq-scan every
+    // cost_events row; this scalar subquery's WHERE uses the per-scope index
+    // (cost_events_company_{project,agent}_occurred_idx / company_occurred_idx),
+    // collapsing the scan — and the time the admission fence holds the company
+    // row lock — to a bounded index range. The arithmetic is unchanged.
+    ledgerColumns[`total${index}`] = sql`coalesce((select sum(${costEvents.costCents}) from ${costEvents} where ${ledger}), 0)::text`;
     // "Usage with no reliable price" means usage from a complete receipt that
     // could not be priced. These unpriced charges are not that, so they never
     // trip the blocking policy (they stay visible in Costs):
@@ -179,7 +185,7 @@ async function readObservedSpends(
       or ${costEvents.costCents} > 0
       or (${costEvents.billingType} in ('metered_api', 'api', 'subscription') and ${costEvents.inputTokens} = 0 and ${costEvents.cachedInputTokens} = 0
         and ${costEvents.outputTokens} = 0))`;
-    ledgerColumns[`unpriced${index}`] = sql`count(*) filter (where ${ledger} and ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included'
+    ledgerColumns[`unpriced${index}`] = sql`(select count(*) from ${costEvents} where ${ledger} and ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included'
       and not ${exemptFromUnpricedBlock})::int`;
     runColumns[`live${index}`] = sql`coalesce(sum(${liveCost}) filter (where ${run} and ${inWindow}), 0)::text`;
     runColumns[`unreserved${index}`] = sql`coalesce(sum(${liveCost}) filter (where ${run} and not ${hasReservation}), 0)::text`;
@@ -198,7 +204,12 @@ async function readObservedSpends(
   const columns = (values: Record<string, SQL>) => Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value.as(key)]));
   let ledger: Record<string, string> = {}, held: Record<string, string> = {}, runs: Record<string, string> = {}, browser: Record<string, string> = {};
   if (billable.length) {
-    const ledgerQuery = db.select(columns(ledgerColumns)).from(costEvents).where(or(...ledgerPredicates));
+    // Each ledger column is now a self-contained indexed subquery (see above),
+    // so this outer select needs only a single anchor row to project them onto
+    // — never a scan of cost_events. One index range scan per billable policy
+    // replaces the former whole-table FILTER aggregate sweep.
+    const ledgerAnchor = sql`(select 1) as _ledger_anchor(_)`;
+    const ledgerQuery = db.select(columns(ledgerColumns)).from(ledgerAnchor);
     const heldQuery = db.select(columns(heldColumns)).from(budgetReservations)
       .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, budgetReservations.runId), eq(heartbeatRuns.companyId, budgetReservations.companyId)))
       .where(or(...heldPredicates));
