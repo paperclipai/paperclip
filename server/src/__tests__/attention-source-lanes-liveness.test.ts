@@ -994,4 +994,40 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       process.off("unhandledRejection", onUnhandled);
     }
   });
+
+  it("starts listActiveChatEndpoints as soon as reviewsPromise yields an external-wait-eligible review, overlapping with interactions and prefilter", async () => {
+    const companyId = "00000000-0000-4000-8000-000000000001";
+    const agentId = "00000000-0000-4000-8000-000000000201";
+    const review = {
+      id: "00000000-0000-4000-8000-000000000101", companyId, identifier: "DEMO-101", title: "Review awaiting external response",
+      status: "in_review", priority: "medium", reviewPolicy: null, assigneeAgentId: agentId, assigneeUserId: null,
+      createdByAgentId: null, lastStatusDecisionId: "00000000-0000-4000-8000-000000000301", executionState: null,
+      executionPolicy: null, monitorNextCheckAt: null, monitorAttemptCount: 0,
+      createdAt: new Date("2026-12-01T00:00:00Z"), updatedAt: new Date("2026-12-01T00:00:00Z"),
+    };
+    const interactionsGate = deferred<unknown[]>();
+    const readDb = createSelectReadDb((fields) => {
+      if (fields && "reviewPolicy" in fields) return Promise.resolve([review]);
+      if (fields && "continuationPolicy" in fields) return interactionsGate.promise;
+      if (fields && "reportsTo" in fields) {
+        return Promise.resolve([{ id: agentId, companyId, name: "Worker", role: "engineer", reportsTo: null, status: "idle" }]);
+      }
+      return Promise.resolve([]);
+    });
+
+    const runPromise = loadAttentionSourceLanes({
+      readDb, companyId, readCondition: sql`true`, dismissals: new Map(), timing: createAttentionReadTiming(),
+      summaryOnly: true, countsOnly: true, includeQueues: false, includeApprovals: true,
+      includeAllSources: true, includeJoins: true, openDecisionLimit: 50,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // Even while interactionsPromise is still pending (so lane_review_prefilter hasn't started yet),
+    // listActiveChatEndpoints has ALREADY kicked off in parallel!
+    expect(mocks.listActiveChatEndpoints).toHaveBeenCalledTimes(1);
+
+    interactionsGate.resolve([]);
+    await runPromise;
+    expect(mocks.listActiveChatEndpoints).toHaveBeenCalledTimes(1);
+  });
 });
