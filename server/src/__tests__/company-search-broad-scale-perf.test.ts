@@ -154,7 +154,9 @@ describeEmbeddedPostgres("companySearchService broad-term scale performance and 
       await db.insert(issueDocuments).values(issueDocBatch.slice(i, i + 200));
     }
 
-    await db.execute(sql`ANALYZE`);
+    await db.execute(
+      sql.raw("VACUUM ANALYZE issues, issue_comments, documents, issue_documents, agents, projects"),
+    );
   }, 180_000);
 
   afterAll(async () => {
