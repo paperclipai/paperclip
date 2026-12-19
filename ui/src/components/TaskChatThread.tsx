@@ -114,12 +114,13 @@ import {
   latestPendingRuntimeRequest,
   runtimeRequestReplacesComposerSkip,
 } from "@/components/task-chat/task-chat-model";
-let taskChatInteractionCardLoaded = false;
-let taskChatInteractionCardPromise: Promise<{ default: typeof import("@/components/task-chat/TaskChatInteractionCard").TaskChatInteractionCard }> | null = null;
+type TaskChatInteractionCardComponent = typeof import("@/components/task-chat/TaskChatInteractionCard").TaskChatInteractionCard;
+let LoadedTaskChatInteractionCard: TaskChatInteractionCardComponent | null = null;
+let taskChatInteractionCardPromise: Promise<{ default: TaskChatInteractionCardComponent }> | null = null;
 function loadTaskChatInteractionCard() {
   if (!taskChatInteractionCardPromise) {
     taskChatInteractionCardPromise = import("@/components/task-chat/TaskChatInteractionCard").then((m) => {
-      taskChatInteractionCardLoaded = true;
+      LoadedTaskChatInteractionCard = m.TaskChatInteractionCard;
       return { default: m.TaskChatInteractionCard };
     });
   }
@@ -3213,10 +3214,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     && scrollTarget !== `interaction-${selectedPendingInput.interaction.id}`
     ? selectedPendingInput.interaction.id
     : null;
+  const InteractionCardComponent = LoadedTaskChatInteractionCard ?? LazyTaskChatInteractionCard;
   const renderInteraction = useCallback(
     (item: TaskChatInteractionItem) => item.interaction.id === mobileComposerInteractionId ? null : (
       <Suspense fallback={<div id={`interaction-${item.interaction.id}`} data-interaction-id={item.interaction.id} />}>
-        <LazyTaskChatInteractionCard
+        <InteractionCardComponent
           item={item}
           onReviewRequest={reopenToolReview}
           showUnansweredQuestion
@@ -3265,6 +3267,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       tailRunId,
       reopenToolReview,
       mobileComposerInteractionId,
+      InteractionCardComponent,
     ],
   );
 
@@ -3305,7 +3308,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       </Suspense>
     ) : (
       <Suspense fallback={null}>
-        <LazyTaskChatInteractionCard
+        <InteractionCardComponent
           key={selectedPendingInput.key}
           item={{
             id: `interaction:${selectedPendingInput.interaction.id}`,
@@ -3469,7 +3472,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     (interactions?.length ?? 0) > 0 ||
     selectedPendingInput?.kind === "durable";
   const [interactionCardLoaded, setInteractionCardLoaded] = useState(
-    taskChatInteractionCardLoaded,
+    () => LoadedTaskChatInteractionCard !== null,
   );
   useEffect(() => {
     if (!needsInteractionCard || interactionCardLoaded) return;

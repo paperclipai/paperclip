@@ -6962,7 +6962,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       closePanel();
       return;
     }
-    if (!panelVisible && !desktopPanelActivated) {
+    if (Boolean(conversation) && !panelVisible && !desktopPanelActivated) {
       openPanel(
         <div aria-hidden="true" />,
         taskChatShellEnabled ? { contentMode: "full-bleed" } : undefined,
