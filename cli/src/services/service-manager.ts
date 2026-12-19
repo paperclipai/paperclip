@@ -274,6 +274,11 @@ export class SystemdServiceManager implements ServiceManager {
   async logs(follow: boolean, lines: number): Promise<void> { await this.runner("journalctl", ["--user", "--unit", this.serviceName, "--lines", String(lines), ...(follow ? ["--follow"] : [])], { inherit: true }); }
 }
 
+export type LaunchdServiceManagerOptions = {
+  unloadPollIntervalMs?: number;
+  unloadTimeoutMs?: number;
+};
+
 export class LaunchdServiceManager implements ServiceManager {
   readonly platform = "launchd" as const;
   readonly serviceName: string;
@@ -281,8 +286,12 @@ export class LaunchdServiceManager implements ServiceManager {
   private readonly domain = `gui/${process.getuid?.() ?? 0}`;
   private readonly stdoutPath: string;
   private readonly stderrPath: string;
+  private readonly unloadPollIntervalMs: number;
+  private readonly unloadTimeoutMs: number;
 
-  constructor(readonly instanceId: string, private readonly runner: CommandRunner = defaultCommandRunner, private readonly homeDir = resolvePaperclipHomeDir(), private readonly shimPath = resolveServiceShimPath(), userHomeDir = os.homedir()) {
+  constructor(readonly instanceId: string, private readonly runner: CommandRunner = defaultCommandRunner, private readonly homeDir = resolvePaperclipHomeDir(), private readonly shimPath = resolveServiceShimPath(), userHomeDir = os.homedir(), options: LaunchdServiceManagerOptions = {}) {
+    this.unloadPollIntervalMs = options.unloadPollIntervalMs ?? 250;
+    this.unloadTimeoutMs = options.unloadTimeoutMs ?? 15_000;
     this.serviceName = launchdServiceName(instanceId);
     this.definitionPath = path.join(userHomeDir, "Library", "LaunchAgents", `${this.serviceName}.plist`);
     const logDir = path.join(homeDir, "instances", instanceId, "logs");
@@ -316,6 +325,19 @@ export class LaunchdServiceManager implements ServiceManager {
     await this.runner("launchctl", ["bootout", `${this.domain}/${this.serviceName}`]).catch(() => undefined);
     await this.runner("launchctl", ["disable", `${this.domain}/${this.serviceName}`]).catch(() => undefined);
     await fs.rm(this.definitionPath, { force: true });
+    await this.waitForUnload();
+  }
+
+  private async waitForUnload(): Promise<void> {
+    const deadline = Date.now() + this.unloadTimeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        await this.runner("launchctl", ["print", `${this.domain}/${this.serviceName}`]);
+      } catch {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, this.unloadPollIntervalMs));
+    }
   }
   async start(): Promise<void> { await this.install({ startNow: true, startOnLogin: await this.isEnabled() }); }
   async stop(): Promise<void> { await this.runner("launchctl", ["bootout", `${this.domain}/${this.serviceName}`]); }
