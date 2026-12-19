@@ -5,8 +5,8 @@ import type { AcpPermissionRequest, AcpRuntimeTurnResult } from "acpx/runtime";
 import { createProviderFailure } from "../provider-failure.js";
 import { acpRuntimeEventFromValidatedSessionUpdate } from "./acp-session-update-event.js";
 import {
-  AntigravityAcpConnection, AntigravityAcpEventQueue, AntigravityRpcError,
-  addAntigravityUsage, jsonRecord, type Json,
+  AntigravityAcpConnection, AntigravityAcpEventQueue,
+  addAntigravityUsage, isAntigravityAuthRequired, jsonRecord, type Json,
 } from "./antigravity-acp-connection.js";
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
 import { neutralizeAntigravityNativeCommands } from "./antigravity-native-commands.js";
@@ -364,7 +364,7 @@ export async function openAntigravityAcpRuntime(
         }, requestTimeoutMs);
         sessionId = typeof opened.sessionId === "string" && opened.sessionId ? opened.sessionId : savedSession.sessionId;
       } catch (error) {
-        if (error instanceof AntigravityRpcError && (error.error.code === -32000 || /auth/i.test(String(error.error.message)))) {
+        if (isAntigravityAuthRequired(error)) {
           throw new AntigravityAcpError("ANTIGRAVITY_AUTH_REQUIRED", "Google Antigravity sign-in is required. Reconnect your Google account and try again.", "authentication");
         }
         throw new AntigravitySavedStateIncompatibleError("the saved Antigravity conversation could not be resumed");
@@ -377,7 +377,7 @@ export async function openAntigravityAcpRuntime(
           ...(sessionMeta ? { _meta: sessionMeta } : {}),
         }, requestTimeoutMs);
       } catch (error) {
-        if (error instanceof AntigravityRpcError && (error.error.code === -32000 || /auth/i.test(String(error.error.message)))) {
+        if (isAntigravityAuthRequired(error)) {
           throw new AntigravityAcpError("ANTIGRAVITY_AUTH_REQUIRED", "Google Antigravity sign-in is required. Reconnect your Google account and try again.", "authentication");
         }
         throw error;
