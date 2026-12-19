@@ -911,6 +911,7 @@ function TaskSidePanelForScope({
   }, [pluginPanels, browsersQuery.data, conversationAgentId, taskCount, taskLabel, tasksTab?.hasError, controller.tabs, documents, fileTabsEnabled, planDocument, recentFilesQuery.data, recentFilesView.kind, recentFilesQuery.isLoading, subtasksAvailable, tasksBrowsable, launcherTasksQuery.data, launcherTasksQuery.isLoading, assigneeName, issue.id]);
 
   function selectLauncherItem(item: SidePanelLauncherItem) {
+    captureScroll();
     markInteracted();
     if (item.id.startsWith("browser:")) controller.openTab(taskPanelBrowserTab(item.id.slice(8)));
     else if (item.id.startsWith("plugin:")) {
