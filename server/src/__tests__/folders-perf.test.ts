@@ -2,8 +2,12 @@ import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { companies, companySkills, createDb, folders, type Db } from "@paperclipai/db";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { captureClientQueries } from "./helpers/query-plan.js";
+import {
+  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { folderService } from "../services/folders.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -11,12 +15,14 @@ const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : 
 
 describeEmbeddedPostgres("folder service ancestor walk performance and parity", () => {
   let db!: Db;
+  let meter!: ReturnType<typeof meterDatabaseStatements>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-folders-perf-");
     db = createDb(tempDb.connectionString);
-  }, 20_000);
+    meter = meterDatabaseStatements(db, tempDb.connectionString);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterEach(async () => {
     await db.delete(companySkills);
@@ -25,8 +31,20 @@ describeEmbeddedPostgres("folder service ancestor walk performance and parity", 
   });
 
   afterAll(async () => {
+    meter?.uninstall();
     await tempDb?.cleanup();
   });
+
+  async function captureStatements<T>(fn: () => Promise<T>) {
+    meter.startLog();
+    try {
+      const result = await fn();
+      return { result, statements: meter.stopLog() };
+    } catch (error) {
+      meter.stopLog();
+      throw error;
+    }
+  }
 
   async function seedCompany() {
     const companyId = randomUUID();
@@ -76,31 +94,33 @@ describeEmbeddedPostgres("folder service ancestor walk performance and parity", 
     const bundledCategory = await svc.ensureBundledCategory(companyId, "ops");
     const bundledRootId = bundledCategory.parentId!;
 
-    const rootValidation = await captureClientQueries(db, () =>
+    const rootValidation = await captureStatements(() =>
       svc.validateSkillFolder(companyId, root.id),
     );
     expect(rootValidation.result.id).toBe(root.id);
-    expect(rootValidation.queries).toHaveLength(2);
-    expect(rootValidation.queries.some((q) => q.query.toLowerCase().includes("with recursive"))).toBe(false);
+    expect(rootValidation.statements).toHaveLength(2);
+    expect(rootValidation.statements.some((s) => s.sql.toLowerCase().includes("with recursive"))).toBe(false);
 
-    const bundledRootCapture = await captureClientQueries(db, async () => {
+    const bundledRootCapture = await captureStatements(async () => {
       await expect(svc.validateSkillFolder(companyId, bundledRootId)).rejects.toMatchObject({
         status: 403,
         message: "Bundled folders are read-only",
       });
     });
-    expect(bundledRootCapture.queries).toHaveLength(2);
-    expect(bundledRootCapture.queries.some((q) => q.query.toLowerCase().includes("with recursive"))).toBe(false);
+    expect(bundledRootCapture.statements).toHaveLength(2);
+    expect(bundledRootCapture.statements.some((s) => s.sql.toLowerCase().includes("with recursive"))).toBe(false);
 
-    const createUnderRoot = await captureClientQueries(db, () =>
+    const createUnderRoot = await captureStatements(() =>
       svc.create(companyId, { kind: "skill", parentId: root.id, name: "Backend" }),
     );
     expect(createUnderRoot.result.parentId).toBe(root.id);
-    expect(createUnderRoot.queries.some((q) => q.query.toLowerCase().includes("with recursive"))).toBe(false);
-    const folderSelects = createUnderRoot.queries.filter((q) =>
-      q.query.toLowerCase().includes('from "folders"') || q.query.toLowerCase().includes("from folders"),
-    );
-    expect(folderSelects.length).toBeLessThanOrEqual(6);
+    expect(createUnderRoot.statements.some((s) => s.inTransaction)).toBe(true);
+    expect(createUnderRoot.statements.some((s) => s.sql.toLowerCase().includes("with recursive"))).toBe(false);
+    const folderSelects = createUnderRoot.statements.filter((s) => {
+      const lower = s.sql.toLowerCase();
+      return lower.includes("select") && (lower.includes('from "folders"') || lower.includes("from folders"));
+    });
+    expect(folderSelects).toHaveLength(6);
   });
 
   it("uses a single WITH RECURSIVE query instead of N+1 lookups on deep hierarchies", async () => {
@@ -108,12 +128,13 @@ describeEmbeddedPostgres("folder service ancestor walk performance and parity", 
     const svc = folderService(db);
     const nonBundledChain = await seedFolderChain(companyId, 6, null);
     const bundledChain = await seedFolderChain(companyId, 6, "bundled");
+    const shallowNonBundled = await seedFolderChain(companyId, 3, null);
     const leafNonBundled = nonBundledChain.at(-1)!;
     const leafBundled = bundledChain.at(-1)!;
     const editableSkill = await seedSkill(companyId, "editable-deep", leafNonBundled.id);
     const bundledSkill = await seedSkill(companyId, "bundled-deep", leafBundled.id);
 
-    const moveEditable = await captureClientQueries(db, () =>
+    const moveEditable = await captureStatements(() =>
       svc.moveItem(companyId, { kind: "skill", itemId: editableSkill.id, folderId: null }),
     );
     expect(moveEditable.result).toEqual({
@@ -121,13 +142,10 @@ describeEmbeddedPostgres("folder service ancestor walk performance and parity", 
       itemId: editableSkill.id,
       folderId: null,
     });
-    const recursiveMoveEditable = moveEditable.queries.filter((q) =>
-      q.query.toLowerCase().includes("with recursive"),
-    );
-    expect(recursiveMoveEditable).toHaveLength(1);
-    expect(moveEditable.queries).toHaveLength(3);
+    expect(moveEditable.statements.filter((s) => s.sql.toLowerCase().includes("with recursive"))).toHaveLength(1);
+    expect(moveEditable.statements).toHaveLength(3);
 
-    const moveBundled = await captureClientQueries(db, async () => {
+    const moveBundled = await captureStatements(async () => {
       await expect(
         svc.moveItem(companyId, { kind: "skill", itemId: bundledSkill.id, folderId: null }),
       ).rejects.toMatchObject({
@@ -135,23 +153,24 @@ describeEmbeddedPostgres("folder service ancestor walk performance and parity", 
         message: "Bundled skills cannot be moved",
       });
     });
-    const recursiveMoveBundled = moveBundled.queries.filter((q) =>
-      q.query.toLowerCase().includes("with recursive"),
-    );
-    expect(recursiveMoveBundled).toHaveLength(1);
-    expect(moveBundled.queries).toHaveLength(2);
+    expect(moveBundled.statements.filter((s) => s.sql.toLowerCase().includes("with recursive"))).toHaveLength(1);
+    expect(moveBundled.statements).toHaveLength(2);
 
-    const validateDeepBundled = await captureClientQueries(db, async () => {
+    const validateDeepBundled = await captureStatements(async () => {
       await expect(svc.validateSkillFolder(companyId, leafBundled.id)).rejects.toMatchObject({
         status: 403,
         message: "Bundled folders are read-only",
       });
     });
-    const recursiveValidate = validateDeepBundled.queries.filter((q) =>
-      q.query.toLowerCase().includes("with recursive"),
+    expect(validateDeepBundled.statements.filter((s) => s.sql.toLowerCase().includes("with recursive"))).toHaveLength(1);
+    expect(validateDeepBundled.statements).toHaveLength(3);
+
+    const createUnderNested = await captureStatements(() =>
+      svc.create(companyId, { kind: "skill", parentId: shallowNonBundled.at(-1)!.id, name: "Leaf" }),
     );
-    expect(recursiveValidate).toHaveLength(1);
-    expect(validateDeepBundled.queries).toHaveLength(3);
+    expect(createUnderNested.result.depth).toBe(4);
+    expect(createUnderNested.statements.some((s) => s.inTransaction)).toBe(true);
+    expect(createUnderNested.statements.filter((s) => s.sql.toLowerCase().includes("with recursive"))).toHaveLength(1);
   });
 
   it("terminates safely on cyclic parent references and enforces cross-company isolation", async () => {
@@ -168,11 +187,11 @@ describeEmbeddedPostgres("folder service ancestor walk performance and parity", 
     await db.update(folders).set({ parentId: cycleB!.id }).where(eq(folders.id, cycleA!.id));
 
     const cycleSkill = await seedSkill(companyA, "cycle-skill", cycleA!.id);
-    const moveCycle = await captureClientQueries(db, () =>
+    const moveCycle = await captureStatements(() =>
       svc.moveItem(companyA, { kind: "skill", itemId: cycleSkill.id, folderId: null }),
     );
     expect(moveCycle.result.folderId).toBeNull();
-    expect(moveCycle.queries.filter((q) => q.query.toLowerCase().includes("with recursive"))).toHaveLength(1);
+    expect(moveCycle.statements.filter((s) => s.sql.toLowerCase().includes("with recursive"))).toHaveLength(1);
 
     const [bundledB] = await db.insert(folders).values({
       companyId: companyB, kind: "skill", name: "Bundled", slug: "bundled", systemKey: "bundled", position: 0,
@@ -181,11 +200,11 @@ describeEmbeddedPostgres("folder service ancestor walk performance and parity", 
       companyId: companyA, kind: "skill", parentId: bundledB!.id, name: "Cross Ref", slug: "cross-ref", position: 2,
     }).returning();
     const crossSkill = await seedSkill(companyA, "cross-skill", crossCompanyChild!.id);
-    const moveCross = await captureClientQueries(db, () =>
+    const moveCross = await captureStatements(() =>
       svc.moveItem(companyA, { kind: "skill", itemId: crossSkill.id, folderId: null }),
     );
     expect(moveCross.result.folderId).toBeNull();
-    expect(moveCross.queries.filter((q) => q.query.toLowerCase().includes("with recursive"))).toHaveLength(1);
+    expect(moveCross.statements.filter((s) => s.sql.toLowerCase().includes("with recursive"))).toHaveLength(1);
   });
 
   it("preserves 403/404 parity for bundled and reserved system parent folders", async () => {
