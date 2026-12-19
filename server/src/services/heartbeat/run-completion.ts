@@ -2038,7 +2038,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const workspaceStorageRetry = WORKSPACE_STORAGE_RETRY_CODES.has(setupFailureErrorCode);
     const repositoryCatalogRetry = setupFailureErrorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE;
     const projectAuthCheckRetry = setupFailureErrorCode === projectAuthCheckUnavailable?.code;
-    // A prior plugin task lease still in pending_cleanup is reported only when no bounded retry owns it.
     const pluginTaskCleanupRetry = setupFailureErrorCode === pluginRunnerTaskCleanupPending?.code;
     // A Runner host that is still updating is reported only when no runner_revision_wait owns it.
     const runnerRevisionRetry = setupFailureErrorCode === RUNNER_REVISION_MISMATCH_CODE;

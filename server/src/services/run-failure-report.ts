@@ -423,13 +423,6 @@ function isScheduledRunnerRevisionRetry(run: HeartbeatRun, options: RunFailureRe
     options.runnerRevisionRetry === "scheduled";
 }
 
-/**
- * A prior plugin Runner task lease for the same task was still in
- * `pending_cleanup`, so lease acquisition refused this run before provider
- * dispatch, and setup scheduled the bounded retry. The cleanup sweep retires
- * the prior lease and the retry owns recovery; an exhausted or unscheduled
- * retry stays reportable.
- */
 function isScheduledPluginTaskCleanupRetry(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
   return run.status === "failed" && run.errorCode === PLUGIN_RUNNER_TASK_CLEANUP_PENDING_CODE &&
     options.pluginTaskCleanupRetry === "scheduled";

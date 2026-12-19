@@ -65,11 +65,6 @@ export interface RunFailureReportOptions {
    * could not finish before dispatch, with the same `pending` handshake.
    */
   projectAuthCheckRetry?: "pending" | "scheduled" | "not_scheduled";
-  /**
-   * The bounded retry decision for a replacement run refused because a prior
-   * plugin Runner task lease is still in `pending_cleanup`, with the same
-   * `pending` handshake.
-   */
   pluginTaskCleanupRetry?: "pending" | "scheduled" | "not_scheduled";
   /**
    * The `runner_revision_wait` decision for a typed `runner_revision_mismatch`
