@@ -20208,6 +20208,16 @@ async function createRunnerdBackendWithinSessionClaim(
     await Promise.allSettled([settledRunnerEnvPromise, settledPluginTaskOwnerPromise]);
     await drainPluginTaskPrefetch();
   };
+  const resolveIndependentPrecedenceError = async (fallbackError: unknown, includeOwner = true): Promise<unknown> => {
+    await drainIndependentSetup();
+    const envResult = await settledRunnerEnvPromise;
+    if (envResult.status === "rejected") return envResult.reason;
+    if (includeOwner) {
+      const ownerResult = await settledPluginTaskOwnerPromise;
+      if (ownerResult.status === "rejected") return ownerResult.reason;
+    }
+    return fallbackError;
+  };
   const [
     ,
     preparedWakeComments,
@@ -20276,28 +20286,15 @@ async function createRunnerdBackendWithinSessionClaim(
     }
   }
   if (!nativeReview && preparedAssignedMcp.status === "rejected") {
-    await drainIndependentSetup();
-    const envResult = await settledRunnerEnvPromise;
-    if (envResult.status === "rejected") throw envResult.reason;
-    throw preparedAssignedMcp.reason;
+    throw await resolveIndependentPrecedenceError(preparedAssignedMcp.reason, false);
   }
   if (preparedDotAttachmentActor.status === "rejected") {
     releaseUnusedAssignedMcp();
-    await drainIndependentSetup();
-    const envResult = await settledRunnerEnvPromise;
-    if (envResult.status === "rejected") throw envResult.reason;
-    const ownerResult = await settledPluginTaskOwnerPromise;
-    if (ownerResult.status === "rejected") throw ownerResult.reason;
-    throw preparedDotAttachmentActor.reason;
+    throw await resolveIndependentPrecedenceError(preparedDotAttachmentActor.reason, true);
   }
   if (preparedMuseAuthorizingUserId.status === "rejected") {
     releaseUnusedAssignedMcp();
-    await drainIndependentSetup();
-    const envResult = await settledRunnerEnvPromise;
-    if (envResult.status === "rejected") throw envResult.reason;
-    const ownerResult = await settledPluginTaskOwnerPromise;
-    if (ownerResult.status === "rejected") throw ownerResult.reason;
-    throw preparedMuseAuthorizingUserId.reason;
+    throw await resolveIndependentPrecedenceError(preparedMuseAuthorizingUserId.reason, true);
   }
   const assignedMcpTools = nativeReview ? undefined : (preparedAssignedMcp.status === "fulfilled" ? preparedAssignedMcp.value : undefined);
   if (input.toolCatalogStartup?.mode === "deferred") assignedMcpTools?.deferDirectTools?.();
@@ -20307,8 +20304,7 @@ async function createRunnerdBackendWithinSessionClaim(
   const museAuthorizingUserId = preparedMuseAuthorizingUserId.value;
   if (input.executionContext?.signal.aborted) {
     releaseUnusedAssignedMcp();
-    await drainIndependentSetup();
-    input.executionContext.signal.throwIfAborted();
+    throw await resolveIndependentPrecedenceError(input.executionContext.signal.reason ?? new Error("native_session_cancelled"), true);
   }
   const remoteWorkspaceBindings = !pluginTask && remoteTarget && remoteCommandRunner
     ? createRemoteWorkspaceBindings(remoteTarget.remoteCwd, remoteCommandRunner)
@@ -20389,8 +20385,7 @@ async function createRunnerdBackendWithinSessionClaim(
     input.executionContext?.signal.throwIfAborted();
   } catch (error) {
     authorityEpoch.revoke();
-    await drainIndependentSetup();
-    throw error;
+    throw await resolveIndependentPrecedenceError(error, true);
   }
   const [preparedEnvironment, preparedPluginTaskOwner] = await Promise.all([
     settledRunnerEnvPromise,

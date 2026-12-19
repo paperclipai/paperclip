@@ -373,5 +373,36 @@ describe("warm_app_catalog single-run reuse and tool_authority overlap", () => {
       }),
     ).rejects.toThrow("github_bridge_failed");
     expect(closeOnError).toHaveBeenCalledTimes(1);
+
+    // When both prepareRunnerEnvironment and tool_authority reject, runner_env error takes precedence
+    const closeOnBothError = vi.fn();
+    vi.spyOn(liveApps, "liveAppsForExecution").mockResolvedValue({
+      prepareDirectTools: vi.fn(async () => {
+        throw new Error("tool_authority_failed");
+      }),
+      directToolNames: [],
+      deferDirectTools: vi.fn(),
+      definitions: () => [],
+      has: () => false,
+      execute: vi.fn(),
+      close: closeOnBothError,
+    } as never);
+    const bothErrorExecution = {
+      ...execution,
+      binding: { ...execution.binding, runId: randomUUID() },
+      session: { ...execution.session, normalizedSessionId: randomUUID() },
+    };
+    await expect(
+      createRunnerdBackend({
+        db,
+        execution: bothErrorExecution,
+        runnerInstanceId: "runner-overlap-both-err",
+        preResolvedWakeComments: { value: null },
+        prepareRunnerEnvironment: async () => {
+          throw new Error("github_bridge_failed_first");
+        },
+      }),
+    ).rejects.toThrow("github_bridge_failed_first");
+    expect(closeOnBothError).toHaveBeenCalledTimes(1);
   });
 });
