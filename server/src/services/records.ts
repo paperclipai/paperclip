@@ -24,6 +24,7 @@ import type {
   ListRecordDocumentRevisionsQueryInput,
   ListRecordHistoryQueryInput,
   ModifyRecordRelationsInput,
+  PromoteCompanyRecordInput,
   PutRecordDatabasePermissionsInput,
   PutRecordDocumentBodyInput,
   PutRecordDocumentBodyResponse,
@@ -187,9 +188,21 @@ async function promoteRecordRowInTx(params: {
   databaseRow: RecordDatabaseRow;
   recordRow: CompanyRecordRow;
   permissionRows: readonly RecordDatabasePermissionRow[];
+  expectedGeneration: number;
   actor?: RecordServiceActor;
 }): Promise<CompanyRecordDetail> {
-  const { tx, companyId, databaseRow, recordRow, permissionRows, actor } = params;
+  const { tx, companyId, databaseRow, recordRow, permissionRows, expectedGeneration, actor } = params;
+  if (recordRow.generation !== expectedGeneration) {
+    const current = await hydrateCompanyRecordDetailInTx({
+      tx,
+      companyId,
+      database: databaseRow,
+      recordRow,
+      actor,
+      permissionRows,
+    });
+    throw new RecordGenerationConflictError(current);
+  }
   if (!isLowTrustQuarantined(recordRow.sourceTrust)) {
     throw unprocessable("Record is not quarantined low-trust output", {
       code: "record_not_quarantined",
@@ -213,8 +226,30 @@ async function promoteRecordRowInTx(params: {
       updatedByAgentId: actor?.agentId ?? null,
       updatedAt: promotedAt,
     })
-    .where(and(eq(records.companyId, companyId), eq(records.id, recordRow.id)))
+    .where(
+      and(
+        eq(records.companyId, companyId),
+        eq(records.id, recordRow.id),
+        eq(records.generation, expectedGeneration),
+      ),
+    )
     .returning();
+  if (!updatedRow) {
+    const [latestRow] = await tx
+      .select()
+      .from(records)
+      .where(and(eq(records.companyId, companyId), eq(records.id, recordRow.id)))
+      .limit(1);
+    const current = await hydrateCompanyRecordDetailInTx({
+      tx,
+      companyId,
+      database: databaseRow,
+      recordRow: latestRow ?? recordRow,
+      actor,
+      permissionRows,
+    });
+    throw new RecordGenerationConflictError(current);
+  }
   if (recordRow.documentId) {
     const [docRow] = await tx
       .select({ id: documents.id, sourceTrust: documents.sourceTrust })
@@ -237,7 +272,7 @@ async function promoteRecordRowInTx(params: {
     tx,
     companyId,
     database: databaseRow,
-    recordRow: updatedRow ?? recordRow,
+    recordRow: updatedRow,
     actor,
     permissionRows,
   });
@@ -606,6 +641,7 @@ export function recordsService(db: Db) {
       companyId: string,
       dbRef: string,
       recordRef: string,
+      input: PromoteCompanyRecordInput,
       actor?: RecordServiceActor,
     ): Promise<CompanyRecordDetail> => {
       if (isLowTrustRecordActor(actor)) {
@@ -618,20 +654,35 @@ export function recordsService(db: Db) {
         const databaseRow = await resolveDatabaseOrThrow(tx, companyId, dbRef);
         const permissionRows = await loadDatabasePermissionRows(tx, companyId, databaseRow.id);
         await assertDatabasePermission(tx, databaseRow, actor, "update", permissionRows);
-        const recordRow = await findRecordInDatabaseByRefOrThrow(
+        const matchedRow = await findRecordInDatabaseByRefOrThrow(
           tx,
           companyId,
           databaseRow,
           recordRef,
           { includeArchived: true },
         );
-        return promoteRecordRowInTx({ tx, companyId, databaseRow, recordRow, permissionRows, actor });
+        const { recordRow } = await findRecordWithDatabaseByIdOrThrow(
+          tx,
+          companyId,
+          matchedRow.id,
+          { includeArchived: true, forUpdate: true },
+        );
+        return promoteRecordRowInTx({
+          tx,
+          companyId,
+          databaseRow,
+          recordRow,
+          permissionRows,
+          expectedGeneration: input.expectedGeneration,
+          actor,
+        });
       });
     },
 
     promoteRecordById: async (
       companyId: string,
       recordId: string,
+      input: PromoteCompanyRecordInput,
       actor?: RecordServiceActor,
     ): Promise<CompanyRecordDetail> => {
       if (isLowTrustRecordActor(actor)) {
@@ -649,7 +700,15 @@ export function recordsService(db: Db) {
         );
         const permissionRows = await loadDatabasePermissionRows(tx, companyId, databaseRow.id);
         await assertDatabasePermission(tx, databaseRow, actor, "update", permissionRows);
-        return promoteRecordRowInTx({ tx, companyId, databaseRow, recordRow, permissionRows, actor });
+        return promoteRecordRowInTx({
+          tx,
+          companyId,
+          databaseRow,
+          recordRow,
+          permissionRows,
+          expectedGeneration: input.expectedGeneration,
+          actor,
+        });
       });
     },
 

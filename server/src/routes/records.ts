@@ -56,6 +56,7 @@ import {
 import { RecordRequirementBlockedError } from "../services/coordination/index.js";
 import { sanitizeSvgBuffer } from "./assets.js";
 import { registerRecordHistoryRoutes } from "./records-history.js";
+import { registerRecordTrustRoutes } from "./records-trust.js";
 import {
   assertAuthenticated,
   assertCompanyAccess,
@@ -594,37 +595,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     }
   });
 
-  router.post(
-    "/companies/:companyId/record-databases/:dbRef/records/:recordRef/promote",
-    async (req, res) => {
-      const companyId = req.params.companyId as string;
-      const dbRef = req.params.dbRef as string;
-      const recordRef = req.params.recordRef as string;
-      assertCompanyAccess(req, companyId);
-      const actor = await resolveRecordServiceActor(db, req, companyId);
-      const promoted = await service.promoteRecord(companyId, dbRef, recordRef, actor);
-      await logMutation(req, companyId, "record.promoted", "record", promoted.id, {
-        databaseId: promoted.databaseId,
-        databasePath: promoted.databasePath,
-        generation: promoted.generation,
-      });
-      res.json(promoted);
-    },
-  );
-
-  router.post("/companies/:companyId/records/:recordId/promote", async (req, res) => {
-    const companyId = req.params.companyId as string;
-    const recordId = req.params.recordId as string;
-    assertCompanyAccess(req, companyId);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
-    const promoted = await service.promoteRecordById(companyId, recordId, actor);
-    await logMutation(req, companyId, "record.promoted", "record", promoted.id, {
-      databaseId: promoted.databaseId,
-      databasePath: promoted.databasePath,
-      generation: promoted.generation,
-    });
-    res.json(promoted);
-  });
+  registerRecordTrustRoutes({ router, db, service, logMutation, respondDomainError });
 
   router.put("/companies/:companyId/records/:recordId/document", async (req, res) => {
     const companyId = req.params.companyId as string;

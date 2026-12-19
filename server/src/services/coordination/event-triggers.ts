@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import {
-  agents, companies, coordinationDependencyEdges, recordDatabases, recordRequirements, records,
+  companies, coordinationDependencyEdges, recordDatabases, recordRequirements, records,
   requirements, routineEventTriggers, routineRuns, routineTriggerEventBuffer, routines,
   type Db, type RoutineEventTriggerRow,
 } from "@paperclipai/db";
@@ -9,8 +9,7 @@ import {
   evaluateCelBoolean, humanizeRoutineEventTrigger, type CanonicalRecordView, type RecordEventType,
   type ReviewEventType, type RoutineEventTriggerDto, type SourceTrustMetadata, type UpsertRoutineEventTriggerInput,
 } from "@paperclipai/shared";
-import { isLowTrustQuarantined } from "../source-trust.js";
-import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
+import { filterRecordEventTriggersForTrustInTx } from "./event-trigger-trust.js";
 import { notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import type { DeadlineReconciliationSnapshot } from "../deadline-reconciliation.js";
@@ -311,6 +310,7 @@ export async function bufferMatchingRecordEventTriggersInTx(params: {
     .select({
       trigger: routineEventTriggers,
       assigneeAgentId: routines.assigneeAgentId,
+      projectId: routines.projectId,
     })
     .from(routineEventTriggers)
     .innerJoin(routines, eq(routines.id, routineEventTriggers.routineId))
@@ -324,41 +324,14 @@ export async function bufferMatchingRecordEventTriggersInTx(params: {
       ),
     );
 
-  const quarantinedRecord = isLowTrustQuarantined(recordSourceTrust);
-  let lowTrustAssigneeAgentIds: Set<string> | null = null;
-  if (quarantinedRecord && triggers.length > 0) {
-    lowTrustAssigneeAgentIds = new Set<string>();
-    const assigneeIds = [
-      ...new Set(
-        triggers
-          .map((t) => t.assigneeAgentId)
-          .filter((id): id is string => Boolean(id)),
-      ),
-    ];
-    if (assigneeIds.length > 0) {
-      const assigneeRows = await tx
-        .select({
-          id: agents.id,
-          companyId: agents.companyId,
-          permissions: agents.permissions,
-        })
-        .from(agents)
-        .where(and(eq(agents.companyId, companyId), inArray(agents.id, assigneeIds)));
-      for (const agent of assigneeRows) {
-        if (resolveCoreTrustPreset({ companyId, agent }).kind === "low_trust_review") {
-          lowTrustAssigneeAgentIds.add(agent.id);
-        }
-      }
-    }
-  }
+  const eligibleTriggers = await filterRecordEventTriggersForTrustInTx({
+    tx,
+    companyId,
+    triggers,
+    recordSourceTrust,
+  });
 
-  for (const { trigger, assigneeAgentId } of triggers) {
-    if (
-      quarantinedRecord &&
-      (!assigneeAgentId || !lowTrustAssigneeAgentIds?.has(assigneeAgentId))
-    ) {
-      continue;
-    }
+  for (const { trigger } of eligibleTriggers) {
     if (!(trigger.eventTypes ?? []).includes(eventType)) continue;
 
     if (trigger.filterCel) {

@@ -244,10 +244,10 @@ export const recordsApi = {
       body,
     ),
 
-  promoteRecord: (companyId: string, recordId: string) =>
+  promoteRecord: (companyId: string, recordId: string, expectedGeneration: number) =>
     api.post<CompanyRecordDetail>(
       `/companies/${encodeURIComponent(companyId)}/records/${encodeURIComponent(recordId)}/promote`,
-      {},
+      { expectedGeneration },
     ),
 
   getRecordByRef: (
@@ -624,7 +624,7 @@ export function useRecordDetailMutations({
   });
 
   const promoteRecordMutation = useMutation({
-    mutationFn: () => recordsApi.promoteRecord(companyId, record!.id),
+    mutationFn: () => recordsApi.promoteRecord(companyId, record!.id, record!.generation),
     onSuccess: syncUpdatedRecord,
     onError: handleMutationError,
   });

@@ -681,6 +681,7 @@ export async function listRecordHistory(
           .select({
             id: records.id,
             title: records.title,
+            sourceTrust: records.sourceTrust,
             databaseId: records.databaseId,
             databaseAccessMode: recordDatabases.accessMode,
             databaseCreatedByUserId: recordDatabases.createdByUserId,
@@ -756,6 +757,8 @@ export async function listRecordHistory(
     for (const tr of targetRecordRows) {
       if (unreadableDbIds.has(tr.databaseId)) {
         relatedTitleMap.set(tr.id, { title: "Private record", redacted: true });
+      } else if (shouldRedactQuarantinedRecordForActor(tr.sourceTrust, actor)) {
+        relatedTitleMap.set(tr.id, { title: LOW_TRUST_QUARANTINED_BODY, redacted: true });
       } else {
         relatedTitleMap.set(tr.id, { title: tr.title, redacted: false });
       }

@@ -279,6 +279,7 @@ export interface RecordDetailContentProps {
   onUnlinkTask: (taskId: string) => void;
   onSaveDocumentBody: (body: string, changeSummary: string | null) => void | Promise<void>;
   onRestoreDocumentRevision?: (revisionId: string) => void | Promise<void>;
+  onPromoteRecord?: () => void;
   onToggleArchive: (archived: boolean) => void;
 }
 
@@ -308,6 +309,7 @@ export function RecordDetailContent({
   onUnlinkTask,
   onSaveDocumentBody,
   onRestoreDocumentRevision,
+  onPromoteRecord,
   onToggleArchive,
 }: RecordDetailContentProps) {
   usePageContentReady(Boolean(database) || !databaseLoading, null, { enabled: mode === "page" });
@@ -530,13 +532,13 @@ export function RecordDetailContent({
             {record.sourceTrust ? (
               <div className="inline-flex items-center gap-1.5">
                 <SourceTrustBadge sourceTrust={record.sourceTrust} artifactLabel="record" />
-                {record.sourceTrust.disposition === "quarantined" && canUpdate ? (
+                {record.sourceTrust.disposition === "quarantined" && canUpdate && onPromoteRecord ? (
                   <Button
                     type="button"
                     variant="outline"
                     size="sm"
-                    disabled={mutations.pending}
-                    onClick={() => mutations.promoteRecord()}
+                    disabled={pending}
+                    onClick={() => onPromoteRecord()}
                     className="h-6 px-2 text-xs"
                   >
                     Promote
@@ -1072,6 +1074,7 @@ export function RecordDetailDrawer({
               onUnlinkTask={mutations.unlinkTask}
               onSaveDocumentBody={mutations.saveDocumentBody}
               onRestoreDocumentRevision={mutations.restoreDocumentRevision}
+              onPromoteRecord={mutations.promoteRecord}
               onToggleArchive={mutations.toggleArchive}
             />
           ) : null}

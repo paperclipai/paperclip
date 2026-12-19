@@ -39,9 +39,10 @@ import {
 import { badRequest, forbidden, unprocessable } from "../../errors.js";
 import { authorizationService, type AuthorizationActor } from "../authorization.js";
 import {
+  buildAgentRecordServiceActor,
+  evaluateLowTrustRecordDatabasePermissions,
   isLowTrustRecordActor,
   isLowTrustRecordScopeAllowed,
-  resolveAgentTrustForRecords,
 } from "./trust-policy.js";
 
 export type DbOrTx = Db;
@@ -596,22 +597,7 @@ export async function resolveRecordServiceActorFromAuthorizationActor(
   companyId: string,
 ): Promise<RecordServiceActor> {
   if (authActor.type === "agent") {
-    const agentId = authActor.agentId ?? null;
-    const trust = await resolveAgentTrustForRecords(db, authActor, companyId);
-    return {
-      actorType: "agent",
-      actorId: agentId ?? "unknown-agent",
-      userId: null,
-      agentId,
-      runId: authActor.runId ?? null,
-      agentRole: trust.agentRole,
-      authActor,
-      trustPreset: trust.trustPreset,
-      isPositivelyLowTrust: trust.isPositivelyLowTrust,
-      unverifiedRun: trust.unverifiedRun,
-      sourceIssueId: trust.sourceIssueId,
-      trustDeniedDetail: trust.trustDeniedDetail,
-    };
+    return buildAgentRecordServiceActor(db, authActor, companyId);
   }
 
   const isLocalImplicit = authActor.type === "board" && authActor.source === "local_implicit";
@@ -751,12 +737,7 @@ export function evaluateEffectivePermissions(
   }
 
   if (isLowTrustRecordActor(actor)) {
-    if (actor.trustDeniedDetail || !actor.agentId) return { ...NO_PERMS };
-    const directAgentRow = permissionRows.find(
-      (row) => row.principalType === "agent" && row.principalId === actor.agentId,
-    );
-    if (!directAgentRow) return { ...NO_PERMS };
-    return { ...rowToFlags(directAgentRow), manage_schema: false };
+    return evaluateLowTrustRecordDatabasePermissions(actor, permissionRows);
   }
 
   const isPrivilegedBoardOwner =

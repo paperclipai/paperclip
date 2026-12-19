@@ -14,6 +14,7 @@ import {
   type RecordColumnKind,
   type RecordDocumentSummary,
   type RecordHydratedAttachment,
+  type RecordPermissionAction,
   type SourceTrustMetadata,
 } from "@paperclipai/shared";
 import { readObject } from "../../lib/objects.js";
@@ -24,7 +25,11 @@ import {
   LOW_TRUST_QUARANTINED_BODY,
 } from "../source-trust.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
-import type { DbOrTx, RecordServiceActor } from "./common.js";
+import type {
+  DbOrTx,
+  EvaluableRecordDatabasePermission,
+  RecordServiceActor,
+} from "./common.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -194,6 +199,51 @@ export function isLowTrustRecordScopeAllowed(
   );
 }
 
+export function evaluateLowTrustRecordDatabasePermissions(
+  actor: RecordServiceActor,
+  permissionRows: readonly EvaluableRecordDatabasePermission[],
+): Record<RecordPermissionAction, boolean> {
+  if (actor.trustDeniedDetail || !actor.agentId) {
+    return { read: false, create: false, update: false, delete: false, manage_schema: false };
+  }
+  const directAgentRow = permissionRows.find(
+    (row) => row.principalType === "agent" && row.principalId === actor.agentId,
+  );
+  if (!directAgentRow) {
+    return { read: false, create: false, update: false, delete: false, manage_schema: false };
+  }
+  return {
+    read: directAgentRow.canRead,
+    create: directAgentRow.canCreate,
+    update: directAgentRow.canUpdate,
+    delete: directAgentRow.canDelete,
+    manage_schema: false,
+  };
+}
+
+export async function buildAgentRecordServiceActor(
+  db: DbOrTx,
+  authActor: AuthorizationActor,
+  companyId: string,
+): Promise<RecordServiceActor> {
+  const agentId = authActor.type === "agent" ? (authActor.agentId ?? null) : null;
+  const trust = await resolveAgentTrustForRecords(db, authActor, companyId);
+  return {
+    actorType: "agent",
+    actorId: agentId ?? "unknown-agent",
+    userId: null,
+    agentId,
+    runId: authActor.type === "agent" ? (authActor.runId ?? null) : null,
+    agentRole: trust.agentRole,
+    authActor,
+    trustPreset: trust.trustPreset,
+    isPositivelyLowTrust: trust.isPositivelyLowTrust,
+    unverifiedRun: trust.unverifiedRun,
+    sourceIssueId: trust.sourceIssueId,
+    trustDeniedDetail: trust.trustDeniedDetail,
+  };
+}
+
 export function resolveRecordWriteSourceTrust(
   actor: RecordServiceActor | undefined,
 ): SourceTrustMetadata | null {
@@ -205,13 +255,19 @@ export function resolveRecordWriteSourceTrust(
   });
 }
 
+export function isHigherTrustAgentForQuarantineRedaction(
+  actor: RecordServiceActor | undefined,
+): boolean {
+  if (!actor || actor.actorType !== "agent") return false;
+  return !isPositivelyLowTrustRecordActor(actor);
+}
+
 export function shouldRedactQuarantinedRecordForActor(
   sourceTrust: SourceTrustMetadata | null | undefined,
   actor: RecordServiceActor | undefined,
 ): boolean {
   if (!isLowTrustQuarantined(sourceTrust)) return false;
-  if (!actor || actor.actorType !== "agent") return false;
-  return !isPositivelyLowTrustRecordActor(actor);
+  return isHigherTrustAgentForQuarantineRedaction(actor);
 }
 
 export function redactQuarantinedRecordValues(
@@ -264,6 +320,7 @@ export function redactQuarantinedCompanyRecord(
   return {
     ...record,
     title: LOW_TRUST_QUARANTINED_BODY,
+    recordKey: null,
     properties: redactedProperties,
     rawValues: redactedRawValues,
     attachmentsByColumnId: redactedAttachmentsByColumnId,
@@ -271,7 +328,7 @@ export function redactQuarantinedCompanyRecord(
     ...(record.body !== undefined
       ? { body: record.body !== null ? LOW_TRUST_QUARANTINED_BODY : null }
       : {}),
-    externalRef: record.externalRef ? { ...record.externalRef, url: null } : null,
+    externalRef: null,
   };
 }
 
@@ -296,6 +353,10 @@ export function redactQuarantinedCompanyRecordDetail(
     body: detail.body !== null ? LOW_TRUST_QUARANTINED_BODY : null,
     document: redactQuarantinedDocumentSummary(detail.document),
     attachments: [],
+    linkedIssues: detail.linkedIssues.map((link) => ({
+      ...link,
+      note: link.note ? LOW_TRUST_QUARANTINED_BODY : null,
+    })),
   };
 }
 
@@ -304,7 +365,7 @@ export function redactQuarantinedHistoryChanges(
 ): RecordChangeEntryDiff[] {
   return changes.map((diff) => {
     if ("field" in diff) {
-      if (diff.field === "title") {
+      if (diff.field === "title" || diff.field === "recordKey") {
         return {
           ...diff,
           from: diff.from !== null ? LOW_TRUST_QUARANTINED_BODY : null,
@@ -314,8 +375,8 @@ export function redactQuarantinedHistoryChanges(
       if (diff.field === "externalRef") {
         return {
           ...diff,
-          from: diff.from ? { ...diff.from, url: null } : null,
-          to: diff.to ? { ...diff.to, url: null } : null,
+          from: null,
+          to: null,
         };
       }
       if (diff.field === "document") {
