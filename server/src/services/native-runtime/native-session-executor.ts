@@ -20090,9 +20090,6 @@ async function createRunnerdBackendWithinSessionClaim(
     prefetchedPluginPrior.environmentLeaseId !== remoteTarget.leaseId,
   );
   const runtimeContextForRehydrate = "runtimeContext" in input.execution ? input.execution.runtimeContext : undefined;
-  // A resumed run on a replacement server can find its pinned instruction
-  // bundle missing from the local asset cache. Live app discovery describes the
-  // provider backend, which reads those instructions, so it waits for the rebuild.
   const instructionRehydrate = runtimeContextForRehydrate
     ? timeController("instruction_rehydrate", () =>
         rehydratePinnedInstructionAsset(input.db, input.execution.binding, runtimeContextForRehydrate).catch(() => undefined))

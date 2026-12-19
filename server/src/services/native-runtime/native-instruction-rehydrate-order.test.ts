@@ -34,10 +34,6 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   afterAll(async () => { await temp?.cleanup(); });
 
-  // A deploy restart resumes the interrupted run on a replacement server whose
-  // local runtime-context-assets cache is empty. Live app discovery describes
-  // the provider backend, which reads the pinned instruction bundle, so it must
-  // not run until the pinned bundle has been rebuilt from its saved revision.
   it("rebuilds a missing pinned instruction bundle before describing the live app backend", async () => {
     home = await mkdtemp(join(tmpdir(), "instruction-rehydrate-order-"));
     vi.stubEnv("PAPERCLIP_HOME", home);
@@ -77,7 +73,6 @@ const support = await getEmbeddedPostgresTestSupport();
       companyId, issueId, runId, phase: "observed", ...claim, leaseExpiresAt: new Date(Date.now() + 60_000),
     });
 
-    // The replacement server starts with no local runtime asset cache at all.
     const assetsRoot = dirname(dirname(bundle.rootPath));
     await removeRuntimeAssetTree(assetsRoot);
     await expect(lstat(assetsRoot)).rejects.toMatchObject({ code: "ENOENT" });
@@ -87,8 +82,6 @@ const support = await getEmbeddedPostgresTestSupport();
     const bundlePresentAtDiscovery: boolean[] = [];
     const discover = vi.spyOn(live, "liveAppsForExecution").mockImplementation(async (_db, input) => {
       bundlePresentAtDiscovery.push(existsSync(bundle.rootPath));
-      // The production discovery path: constructing the backend descriptor reads
-      // the pinned system instructions from the local bundle (realpathSync).
       await runner.describeRunnerdNativeSessionBackend(input);
       return assignments as never;
     });
