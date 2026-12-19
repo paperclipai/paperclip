@@ -2527,7 +2527,7 @@ describe("PaperclipControlPlanePort conformance", () => {
     });
     await db.update(issues).set({ executionRunId: "35000000-0000-4000-8000-000000000025" }).where(eq(issues.id, issueId));
     await expect(claimQueuedNativeReviewRun(db, {
-      run: reviewRun!, agentNameKey: "reviewer", claimedAt: new Date(), claimValues: {},
+      run: reviewRun!, agentNameKey: "reviewer", claimedAt: new Date(), claimValues: {}, expectedAdapterType: "codex_local",
     })).resolves.toBeNull();
     await expect(db.select({ status: heartbeatRuns.status, executionRunId: issues.executionRunId })
       .from(heartbeatRuns).innerJoin(issues, eq(issues.id, issueId)).where(eq(heartbeatRuns.id, reviewRunId)))
@@ -2537,13 +2537,13 @@ describe("PaperclipControlPlanePort conformance", () => {
       .resolves.toEqual([{ status: "queued" }]);
     await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
     await expect(claimQueuedNativeReviewRun(db, {
-      run: reviewRun!, agentNameKey: "reviewer", claimedAt: new Date(), claimValues: {},
+      run: reviewRun!, agentNameKey: "reviewer", claimedAt: new Date(), claimValues: {}, expectedAdapterType: "codex_local",
     })).resolves.toMatchObject({ id: reviewRunId, status: "running" });
     await expect(db.select({ status: agentWakeupRequests.status, executionRunId: issues.executionRunId })
       .from(agentWakeupRequests).innerJoin(issues, eq(issues.id, issueId)).where(eq(agentWakeupRequests.id, reviewWakes[0]!.id)))
       .resolves.toMatchObject([{ status: "claimed", executionRunId: reviewRunId }]);
     await expect(claimQueuedNativeReviewRun(db, {
-      run: reviewRun!, agentNameKey: "reviewer", claimedAt: new Date(), claimValues: {},
+      run: reviewRun!, agentNameKey: "reviewer", claimedAt: new Date(), claimValues: {}, expectedAdapterType: "codex_local",
     })).resolves.toBeNull();
     await expect(claimNativeReviewExecutionLock(db, {
       companyId: identity.companyId, issueId, agentId: identity.agentId, runId: reviewRunId,

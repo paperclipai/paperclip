@@ -4,6 +4,7 @@ import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipa
 import { and, eq } from "drizzle-orm";
 import type { PgUpdateSetSource } from "drizzle-orm/pg-core";
 import { assertAgentRunSlotFree } from "../heartbeat/run-slot-admission.js";
+import { assertRunClaimGateOpen } from "../heartbeat/claim-gate.js";
 import { claimNativeReviewExecutionLock, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 
 /** The run, wake, and issue lock form one reviewer admission claim. */
@@ -12,6 +13,7 @@ export async function claimQueuedNativeReviewRun(db: Db, input: {
   agentNameKey: string | null;
   claimedAt: Date;
   claimValues: PgUpdateSetSource<typeof heartbeatRuns>;
+  expectedAdapterType: string;
 }): Promise<typeof heartbeatRuns.$inferSelect | null> {
   const context = input.run.contextSnapshot as Record<string, unknown> | null;
   const issueId = context?.issueId;
@@ -38,6 +40,7 @@ export async function claimQueuedNativeReviewRun(db: Db, input: {
     if ((run.contextSnapshot as Record<string, unknown> | null)?.issueId !== issueId) return null;
     await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
       await assertNoExternalOverlap(tx, run.companyId, run.agentId);
+      await assertRunClaimGateOpen(tx, run, input.expectedAdapterType);
       await assertAgentRunSlotFree(tx, run);
     });
     const locked = await claimNativeReviewExecutionLock(tx as unknown as Db, {
