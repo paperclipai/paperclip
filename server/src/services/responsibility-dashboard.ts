@@ -12,8 +12,13 @@ import {
   RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
   createDashboardChangeSetSchema,
   dashboardChangesMissingDependencies,
+  legacyIssueThreadInteractionResolverPolicyAlias,
+  proposeDashboardChangesPayloadSchema,
+  proposeDashboardChangesResultSchema,
   responsibilityDashboardSentence,
   type CreateDashboardChangeSet,
+  type IssueThreadInteraction,
+  type IssueThreadInteractionResolverPolicy,
   type ProposeDashboardChangesInteraction,
   type ProposeDashboardChangesPayload,
   type ResponsibilityDashboardChange,
@@ -24,6 +29,7 @@ import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { responsibilitiesDisabledError } from "./responsibilities-disabled.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { issueService } from "./issues.js";
 import { agentCannotTalk, defaultConversationAgentId } from "./responsibility-bars.js";
@@ -37,6 +43,59 @@ import {
 
 type IssueRow = typeof issues.$inferSelect;
 type AreaRow = typeof responsibilityAreas.$inferSelect;
+type IssueThreadInteractionRow = typeof issueThreadInteractions.$inferSelect;
+
+function hydrateDashboardChangesProposal(
+  row: IssueThreadInteractionRow,
+): ProposeDashboardChangesInteraction {
+  const storedRequestedResolverPolicy =
+    row.requestedResolverPolicy as IssueThreadInteractionResolverPolicy;
+  const storedEffectiveResolverPolicy =
+    row.effectiveResolverPolicy as IssueThreadInteractionResolverPolicy;
+  const resolverPolicyProvenance =
+    row.resolverPolicyProvenance ??
+    (storedRequestedResolverPolicy === "board_only" ||
+    storedRequestedResolverPolicy === "board_or_agents"
+      ? "legacy_inherited_restriction"
+      : "inherited");
+  const requestedResolverPolicy = canonicalizeStoredResolverPolicy(
+    storedRequestedResolverPolicy,
+    resolverPolicyProvenance,
+  );
+  const effectiveResolverPolicy = canonicalizeStoredResolverPolicy(
+    storedEffectiveResolverPolicy,
+    resolverPolicyProvenance,
+  );
+  const parsedResult = row.result == null
+    ? null
+    : proposeDashboardChangesResultSchema.safeParse(row.result);
+  return {
+    ...row,
+    kind: "propose_dashboard_changes",
+    idempotencyKey: row.idempotencyKey ?? null,
+    addresseeAgentId: row.addresseeAgentId ?? null,
+    addresseeUserId: row.addresseeUserId ?? null,
+    status: row.status as IssueThreadInteraction["status"],
+    continuationPolicy:
+      row.continuationPolicy as IssueThreadInteraction["continuationPolicy"],
+    resolverPolicy: requestedResolverPolicy,
+    requestedResolverPolicy,
+    effectiveResolverPolicy,
+    resolverPolicyProvenance,
+    effectiveResolverPolicySource:
+      row.effectiveResolverPolicySource ?? "requested",
+    legacyResolverPolicyAliases: {
+      requested: legacyIssueThreadInteractionResolverPolicyAlias(
+        requestedResolverPolicy,
+      ),
+      effective: legacyIssueThreadInteractionResolverPolicyAlias(
+        effectiveResolverPolicy,
+      ),
+    },
+    payload: proposeDashboardChangesPayloadSchema.parse(row.payload),
+    result: parsedResult?.success ? parsedResult.data : null,
+  };
+}
 
 const NO_AREA = "No area";
 
@@ -99,14 +158,16 @@ export function responsibilityDashboardService(db: Db) {
 
   /** The pending proposal and whether the latest one was accepted, in one query. */
   async function proposals(issue: Pick<IssueRow, "id" | "companyId">) {
-    const rows = await db.select({ id: issueThreadInteractions.id, status: issueThreadInteractions.status })
+    const [latest] = await db.select()
       .from(issueThreadInteractions).where(and(
         eq(issueThreadInteractions.companyId, issue.companyId),
         eq(issueThreadInteractions.issueId, issue.id),
         eq(issueThreadInteractions.kind, "propose_dashboard_changes"),
       )).orderBy(desc(issueThreadInteractions.createdAt), desc(issueThreadInteractions.id)).limit(1);
-    const latest = rows[0] ?? null;
-    return { pendingId: latest?.status === "pending" ? latest.id : null, latestAccepted: latest?.status === "accepted" };
+    return {
+      proposal: latest?.status === "pending" ? hydrateDashboardChangesProposal(latest) : null,
+      latestAccepted: latest?.status === "accepted",
+    };
   }
 
   async function loadConversationIssue(issueRef: { id: string; companyId: string }) {
@@ -450,10 +511,8 @@ export function responsibilityDashboardService(db: Db) {
         defaultConversationAgentId(db, companyId),
         versions.latestChange(companyId, ownerUserId),
       ]);
-      const found = issue ? await proposals(issue) : { pendingId: null, latestAccepted: false };
-      const proposal = found.pendingId
-        ? (await interactions.getById(found.pendingId)) as ProposeDashboardChangesInteraction | null
-        : null;
+      const found = issue ? await proposals(issue) : { proposal: null, latestAccepted: false };
+      const proposal = found.proposal;
       const state: ResponsibilityDashboardState["state"] = !issue ? "none"
         : proposal ? "proposal_waiting"
           : !isClosed(issue.status) && !found.latestAccepted ? "discussing"
@@ -493,7 +552,7 @@ export function responsibilityDashboardService(db: Db) {
     ): Promise<{ issue: IssueRow; created: boolean; interviewPosted: boolean }> {
       await assertEnabled();
       const existing = await latestConversation(companyId, ownerUserId);
-      if (existing && (!isClosed(existing.status) || (await proposals(existing)).pendingId)) {
+      if (existing && (!isClosed(existing.status) || (await proposals(existing)).proposal)) {
         return { issue: existing, created: false, interviewPosted: false };
       }
       const agentId = input.agentId ?? await defaultConversationAgentId(db, companyId);
@@ -502,15 +561,17 @@ export function responsibilityDashboardService(db: Db) {
           code: "responsibility_dashboard_no_agent",
         });
       }
-      const [agent] = await db.select({ id: agents.id, status: agents.status }).from(agents)
-        .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
+      const [[agent], [company]] = await Promise.all([
+        db.select({ id: agents.id, status: agents.status }).from(agents)
+          .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))),
+        db.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId)),
+      ]);
       if (!agent) throw notFound("Agent not found");
       if (agentCannotTalk(agent.status)) {
         throw unprocessable("That agent is not taking work right now; choose another or edit the dashboard by hand", {
           code: "responsibility_dashboard_agent_unavailable",
         });
       }
-      const [company] = await db.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId));
       const backLink = company ? `[Back to the Dashboard](/${company.issuePrefix}/responsibilities)` : null;
       const description = [
         input.mode === "create"
