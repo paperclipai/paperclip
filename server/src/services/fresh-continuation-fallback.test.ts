@@ -2571,4 +2571,93 @@ suite("fresh-continuation fallback", () => {
     expect(activeLimitHolds).toHaveLength(0);
     expect(failedRun!.id).toBeTruthy();
   }, 60_000);
+
+  it("settles a non-terminal native finalization without an accepted result when fresh continuation supersedes the run", async () => {
+    const now = new Date();
+    const f = await unfinishedRun({ runtime: "native", errorCode: "adapter_failed" });
+    const expiredLeaseAt = new Date(now.getTime() - 25 * 60_000);
+    const finishedAt = new Date(now.getTime() - 30 * 60_000);
+    await db.update(heartbeatRuns).set({
+      nativePhase: "observed",
+      finishedAt,
+      executionControlDeadlineAt: expiredLeaseAt,
+    }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(nativeRunFinalizations).set({
+      phase: "observed",
+      recoveryState: "resuming_session",
+      leaseOwner: "default:resume:stale",
+      leaseExpiresAt: expiredLeaseAt,
+      controlDeadlineAt: expiredLeaseAt,
+      failureCode: null,
+      failureDetail: null,
+      updatedAt: expiredLeaseAt,
+    }).where(eq(nativeRunFinalizations.runId, f.runId));
+
+    const result = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery", now });
+    expect(result).toMatchObject({ kind: "continued" });
+
+    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId));
+    expect(coordinator).toMatchObject({
+      phase: "terminal_failure",
+      recoveryState: "blocked",
+      leaseOwner: null,
+      leaseExpiresAt: null,
+      nextAttemptAt: null,
+      controlDeadlineAt: null,
+      failureCode: "adapter_failed",
+      failureDetail: expect.objectContaining({ replacementDenied: "fresh_continuation" }),
+    });
+
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect(run).toMatchObject({
+      nativePhase: "terminal_failure",
+      executionControlDeadlineAt: null,
+    });
+  }, 60_000);
+
+  it("does not treat a leftover fresh_continuation-superseded native finalization as active native recovery in assignedWorkSweep", async () => {
+    const now = new Date();
+    const [issue] = await db.insert(issues).values({
+      companyId,
+      title: "Superseded native finalization sweep",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+      updatedAt: new Date(now.getTime() - 20 * 60_000),
+    }).returning();
+    const [failedRun] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId,
+      invocationSource: "automation",
+      issueId: issue!.id,
+      nativeIssueId: issue!.id,
+      runtimeMode: "native",
+      status: "failed",
+      nativePhase: "observed",
+      errorCode: "adapter_failed",
+      createdAt: new Date(now.getTime() - 30 * 60_000),
+      startedAt: new Date(now.getTime() - 30 * 60_000),
+      finishedAt: new Date(now.getTime() - 25 * 60_000),
+      contextSnapshot: { issueId: issue!.id },
+    }).returning();
+    await db.insert(nativeRunFinalizations).values({
+      runId: failedRun!.id,
+      companyId,
+      issueId: issue!.id,
+      phase: "observed",
+      attempt: 1,
+      recoveryState: "resuming_session",
+      leaseOwner: "default:resume:stale",
+      leaseExpiresAt: new Date(now.getTime() - 20 * 60_000),
+      failureDetail: { replacementDenied: "fresh_continuation" },
+    });
+
+    const enqueueWakeup = vi.fn().mockResolvedValue({ id: randomUUID() });
+    const sweep = assignedWorkSweep(db, { enqueueWakeup });
+    const check = await sweep.checkIssue({ companyId, issueId: issue!.id });
+    expect(check).toMatchObject({
+      verdict: { kind: "violation", reason: "retry_offered" },
+      outcome: "repaired",
+    });
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+  }, 60_000);
 });
