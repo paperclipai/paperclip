@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import type { SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { describe, expect, it, vi } from "vitest";
 import {
   recordColumns,
@@ -9,25 +11,31 @@ import {
   type RecordDatabaseRow,
   type RecordViewRow,
 } from "@paperclipai/db";
-import { hydrateDatabaseSummariesInTx, listDatabases } from "../services/records/databases-list.js";
+import { hydrateDatabaseSummariesInTx } from "../services/records/databases-list.js";
+
+const pgDialect = new PgDialect();
 
 function createFakeDb(resolver: (table: unknown, callIndex: number) => Promise<unknown[]>) {
-  const tableCalls: unknown[] = [];
+  const tableCalls: Array<{ table: unknown; params: unknown[] }> = [];
   const select = vi.fn(() => {
     let table: unknown = null;
+    let params: unknown[] = [];
     const chain: Record<string, unknown> = {
       from(t: unknown) {
         table = t;
         return chain;
       },
       innerJoin() { return chain; },
-      where() { return chain; },
+      where(condition?: SQL) {
+        params = condition ? pgDialect.sqlToQuery(condition).params : [];
+        return chain;
+      },
       orderBy() { return chain; },
       groupBy() { return chain; },
       limit() { return chain; },
       then(onFulfilled: (value: unknown[]) => unknown, onRejected?: (reason: unknown) => unknown) {
         const idx = tableCalls.length;
-        tableCalls.push(table);
+        tableCalls.push({ table, params });
         return resolver(table, idx).then(onFulfilled, onRejected);
       },
     };
@@ -37,7 +45,10 @@ function createFakeDb(resolver: (table: unknown, callIndex: number) => Promise<u
     db: { select } as any,
     tableCalls,
     countFor(target: unknown) {
-      return tableCalls.filter((t) => t === target).length;
+      return tableCalls.filter((c) => c.table === target).length;
+    },
+    paramsFor(target: unknown) {
+      return tableCalls.filter((c) => c.table === target).map((c) => c.params);
     },
   };
 }
@@ -159,7 +170,7 @@ describe("hydrateDatabaseSummariesInTx preloaded relation enrichment", () => {
     });
   });
 
-  it("merges caller preloadedTargetDbById with dbRows and falls back only for unpreloaded, archived, or missing targets", async () => {
+  it("merges caller preloadedTargetDbById with dbRows and binds only unpreloaded, archived, or missing IDs on fallback", async () => {
     const companyId = randomUUID();
     const renamedDb = makeDatabaseRow({ companyId, path: "ops/renamed", name: "Renamed" });
     const callerOnlyDbId = randomUUID();
@@ -193,7 +204,9 @@ describe("hydrateDatabaseSummariesInTx preloaded relation enrichment", () => {
     const [summary] = await hydrateDatabaseSummariesInTx(fake.db, companyId, [renamedDb], undefined, callerPreloaded);
 
     expect(fake.countFor(recordDatabases)).toBe(1);
+    expect(fake.paramsFor(recordDatabases)[0]).toEqual([companyId, archivedTargetDbId, missingTargetDbId]);
     expect(fake.countFor(recordColumns)).toBe(2);
+    expect(fake.paramsFor(recordColumns)[1]).toEqual([companyId, archivedPairedColId, missingPairedColId]);
     expect(summary?.columns?.find((c) => c.key === "self_rel")).toMatchObject({
       relationTargetDatabasePath: "ops/renamed",
       relationTargetDatabaseName: "Renamed",
@@ -214,29 +227,33 @@ describe("hydrateDatabaseSummariesInTx preloaded relation enrichment", () => {
     });
   });
 
-  it("avoids Wave-3 queries in filtered listDatabases when paired columns belong to the filtered databases", async () => {
+  it("merges partial caller preloadedTargetDbById with dbRows without issuing a fallback recordDatabases query", async () => {
     const companyId = randomUUID();
     const accountsDb = makeDatabaseRow({ companyId, path: "crm/accounts", name: "Accounts" });
-    const dealsDb = makeDatabaseRow({ companyId, path: "crm/deals", name: "Deals" });
-    const opsDb = makeDatabaseRow({ companyId, path: "ops/incidents", name: "Incidents" });
-    const accountDealsColId = randomUUID();
-    const dealAccountColId = randomUUID();
+    const externalDbId = randomUUID();
 
-    const crmCols = [
-      makeColumnRow({ id: accountDealsColId, companyId, databaseId: accountsDb.id, key: "deals", kind: "relation", relationTargetDatabaseId: dealsDb.id, pairedColumnId: dealAccountColId }),
-      makeColumnRow({ id: dealAccountColId, companyId, databaseId: dealsDb.id, key: "account", kind: "relation", relationTargetDatabaseId: accountsDb.id, pairedColumnId: accountDealsColId, isCanonicalEdgeOwner: false }),
+    const activeCols = [
+      makeColumnRow({ companyId, databaseId: accountsDb.id, key: "parent", kind: "relation", relationTargetDatabaseId: accountsDb.id }),
+      makeColumnRow({ companyId, databaseId: accountsDb.id, key: "incidents", kind: "relation", relationTargetDatabaseId: externalDbId }),
     ];
 
     const fake = createFakeDb(async (table) => {
-      if (table === recordDatabases) return [accountsDb, dealsDb, opsDb];
-      if (table === recordColumns) return crmCols;
+      if (table === recordColumns) return activeCols;
       return [];
     });
 
-    const result = await listDatabases(fake.db, companyId, { includeArchived: false, prefix: "crm" });
+    const partialPreloaded = new Map([[externalDbId, { path: "ops/incidents", name: "Incidents" }]]);
+    const [summary] = await hydrateDatabaseSummariesInTx(fake.db, companyId, [accountsDb], undefined, partialPreloaded);
 
-    expect(result.databases.map((d) => d.path)).toEqual(["crm/accounts", "crm/deals"]);
-    expect(fake.countFor(recordDatabases)).toBe(1);
+    expect(fake.countFor(recordDatabases)).toBe(0);
     expect(fake.countFor(recordColumns)).toBe(1);
+    expect(summary?.columns?.find((c) => c.key === "parent")).toMatchObject({
+      relationTargetDatabasePath: "crm/accounts",
+      relationTargetDatabaseName: "Accounts",
+    });
+    expect(summary?.columns?.find((c) => c.key === "incidents")).toMatchObject({
+      relationTargetDatabasePath: "ops/incidents",
+      relationTargetDatabaseName: "Incidents",
+    });
   });
 });

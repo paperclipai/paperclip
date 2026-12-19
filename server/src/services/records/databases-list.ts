@@ -44,16 +44,14 @@ async function assembleDatabaseSummariesInTx(
 ): Promise<RecordDatabase[]> {
   if (dbRows.length === 0) return [];
 
-  const targetDbById =
-    opts?.preloadedTargetDbById ??
-    new Map(dbRows.map((dbRow) => [dbRow.id, { path: dbRow.path, name: dbRow.name }]));
-  const columnKeyById =
-    opts?.preloadedColumnKeyById ??
-    new Map(activeColRows.map((col) => [col.id, col.key]));
+  const targetDbById = new Map(opts?.preloadedTargetDbById);
+  for (const dbRow of dbRows) {
+    targetDbById.set(dbRow.id, { path: dbRow.path, name: dbRow.name });
+  }
 
   const enrichedCols = await enrichColumnRows(tx, companyId, activeColRows, {
     targetDbById,
-    columnKeyById,
+    columnKeyById: opts?.preloadedColumnKeyById,
   });
 
   const colsByDb = new Map<string, RecordColumn[]>();
@@ -140,22 +138,9 @@ export async function hydrateDatabaseSummariesInTx(
       .groupBy(records.databaseId),
   ]);
 
-  const mergedTargetDbById = new Map<string, { path: string; name: string }>(
-    preloadedTargetDbById,
-  );
-  for (const dbRow of dbRows) {
-    mergedTargetDbById.set(dbRow.id, { path: dbRow.path, name: dbRow.name });
-  }
-
-  const preloadedColumnKeyById = new Map<string, string>();
-  for (const col of activeColRows) {
-    preloadedColumnKeyById.set(col.id, col.key);
-  }
-
   return assembleDatabaseSummariesInTx(tx, companyId, dbRows, activeColRows, viewRows, countRows, {
     effectivePermsByDbId,
-    preloadedTargetDbById: mergedTargetDbById,
-    preloadedColumnKeyById,
+    preloadedTargetDbById,
   });
 }
 
