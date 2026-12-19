@@ -175,9 +175,8 @@ export const ACCOUNTING_CLOSURE_TIMEOUT_MS = REMOTE_RUNNER_RECONNECT_GRACE_MS + 
 /** `at` is one shared cutoff, so the actionable scan and the wake query
  * cannot both miss a run whose bound falls between them. */
 function closureEvidenceTimedOut(at: Date = new Date()) {
-  return sql`${heartbeatRuns.runtimeMode} = 'native'
+  return sql`(${heartbeatRuns.runtimeMode} is distinct from 'native' or ${settledNativeCoordinator})
   and ${heartbeatRuns.status} in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')
-  and ${settledNativeCoordinator}
   and coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt})
     <= ${at.toISOString()}::timestamptz - make_interval(secs => ${ACCOUNTING_CLOSURE_TIMEOUT_MS / 1000})`;
 }
@@ -511,8 +510,7 @@ export async function readCostAccountingWork(db: Db, now = Date.now(), receiptDi
       or(and(
         sql`${heartbeatRuns.usageJson}->>'accountingReceiptReady' = 'false'`,
         sql`${heartbeatRuns.usageJson}->>'accountingCaptureFailed' is distinct from 'true'`,
-        sql`${heartbeatRuns.runtimeMode} = 'native'`,
-        settledNativeCoordinator,
+        sql`(${heartbeatRuns.runtimeMode} is distinct from 'native' or ${settledNativeCoordinator})`,
       ), and(
         // A failed capture waits for the same bound; see captureFailureBoundPassed.
         sql`${heartbeatRuns.usageJson}->>'accountingCaptureFailed' = 'true'`,
