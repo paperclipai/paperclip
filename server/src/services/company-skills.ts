@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   resolveSlimListDescriptions,
   selectCompanySkillSlimListColumns,
@@ -7,8 +8,7 @@ import { skillExecutionContent } from "./skill-execution-content.js";
 import { notifySkillVersionRetention } from "./skill-version-retention-notifications.js";
 import { skillPublisher, type SkillContentPublication } from "../modules/skills/index.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { verifyFileManifest } from "./file-manifest-cache.js";
-import { descriptorColumns, skillPackageStore, skillVersionUsesWholePackage, skillVersionMetadataColumns, withSkillPackageReadScope, type StoredSkillVersion } from "./skill-package-store.js";
+import { descriptorColumns, skillPackageStore, skillVersionMetadataColumns, withSkillPackageReadScope, type StoredSkillVersion } from "./skill-package-store.js";
 import { skillPackageRuntime } from "./skill-package-runtime.js";
 import type { SkillPackageFileMapping } from "@paperclipai/db";
 import { ensureSkillCacheDirectory, protectedVersions, withSkillVersionCacheLock } from "./skill-version-cache.js";
@@ -18,17 +18,16 @@ import { retainProjectSkillAccess, skillAccessService } from "./skill-access.js"
 import { assertLocalImportOutsideSkillPackageCache } from "./skill-local-import-boundary.js";
 import { isOutsideFolderError } from "@paperclipai/adapter-utils/folder-files";
 import {
-  assertSkillFileChangeable, assertSkillFilesUnchanged, assertSkillPathInside, copySkillFolderEntry, describeLeftOutSkillFiles, describeLeftOutSkillFolder,
-  findProjectFolder, isSkillPathOutside, isUsableSkillFolder, isWrittenInProject, leaveOutSkillFile, listSkillFolder, listSkillFolderEntries, readSkill, readSkillFolderFile, removeFromSkillFolder,
+  assertSkillFileChangeable, assertSkillFilesUnchanged, assertSkillPathInside, copySkillFolderEntry,
+  findProjectFolder, isSkillPathOutside, isWrittenInProject, listSkillFolder, listSkillFolderEntries, readSkillFolderFile, removeFromSkillFolder,
   skillFolderInProject, skillImportError, skillLinksError, walkSkillFolder, skillFileLinkError, writeSkillFolderFile,
-  type SkillFolder, type SkillReading,
+  type SkillFolder,
 } from "./project-skill-files.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { logger } from "../middleware/logger.js";
 import { isStorageUnavailableError } from "../storage/storage-unavailable.js";
-import { removeRuntimeSkillCache, resolveRuntimeSkillCache, runtimeSkillCacheSpec, runtimeSkillFilesCacheSpec } from "./runtime-skill-cache.js";
-import { AsyncLocalStorage } from "node:async_hooks";
+import { removeRuntimeSkillCache } from "./runtime-skill-cache.js";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -421,7 +420,6 @@ export type RuntimeSkillVersionSelection = {
   runtimeName: string;
   versionId: string | null;
   currentVersionId: string | null;
-  followsLocalFolder: boolean;
 };
 
 export const runtimeSkillColumns = {
@@ -455,7 +453,6 @@ type RuntimeSkillEntryOptions = {
    * names the cache location only and must not be read.
    */
   admittedVersionsOnly?: boolean;
-  onFilesLeftOut?: (message: string) => Promise<void>;
 };
 
 type SkillActor = {
@@ -483,7 +480,6 @@ type CreateVersionOptions = {
   fileInventory?: CompanySkillVersionFileInventoryEntry[];
   release?: { id: string; name: string; releasedAt: Date };
   updateCurrentVersion?: boolean;
-  skipInventoryRefresh?: boolean;
   skill?: CompanySkill;
   database?: DbOrTransaction;
 };
@@ -517,60 +513,10 @@ type SkillReferenceIndex = {
   bySlug: Map<string, SkillReferenceTarget | null>;
 };
 
-const SKILL_INVENTORY_FRESHNESS_TTL_MS = 60_000;
-const MAX_FRESH_SKILL_INVENTORY_COMPANIES = 512;
-
-const skillInventoryRefreshPromises = new WeakMap<Db, Map<string, Promise<void>>>();
-// Only external local paths need periodic directory scans.
-const localSourceReconcileFreshness = (() => {
-  const freshUntilByDb = new WeakMap<object, Map<string, number>>();
-  return {
-    isFresh(database: object, companyId: string, now = Date.now()): boolean {
-      const byCompany = freshUntilByDb.get(database);
-      if (!byCompany) return false;
-      const expiresAt = byCompany.get(companyId);
-      if (expiresAt === undefined) return false;
-      if (expiresAt <= now) {
-        byCompany.delete(companyId);
-        return false;
-      }
-      return true;
-    },
-    markFresh(database: object, companyId: string, now = Date.now()): void {
-      let byCompany = freshUntilByDb.get(database);
-      if (!byCompany) {
-        byCompany = new Map();
-        freshUntilByDb.set(database, byCompany);
-      }
-      byCompany.delete(companyId);
-      byCompany.set(companyId, now + SKILL_INVENTORY_FRESHNESS_TTL_MS);
-      while (byCompany.size > MAX_FRESH_SKILL_INVENTORY_COMPANIES) {
-        const oldest = byCompany.keys().next().value;
-        if (oldest !== undefined) byCompany.delete(oldest);
-      }
-    },
-    invalidate(database: object, companyId: string): void {
-      freshUntilByDb.get(database)?.delete(companyId);
-    },
-  };
-})();
 type Bundle = { skills: ImportedSkill[]; files: Map<string, CompanySkillVersionFileInventoryEntry[]> };
 const bundledSkills = new Map<string, Promise<Bundle>>();
 const bundledSkillReleaseSnapshotsCache = new Map<string, BundledSkillReleaseSnapshot[]>();
 const bundledSkillReleaseSnapshotsInFlight = new Map<string, Promise<BundledSkillReleaseSnapshot[]>>();
-
-function isSkillInventoryFresh(database: object, companyId: string, now = Date.now()): boolean {
-  return localSourceReconcileFreshness.isFresh(database, companyId, now);
-}
-
-function markSkillInventoryFresh(database: object, companyId: string, now = Date.now()): void {
-  localSourceReconcileFreshness.markFresh(database, companyId, now);
-}
-
-export function invalidateCompanySkillInventoryFreshness(database: object, companyId: string): void {
-  localSourceReconcileFreshness.invalidate(database, companyId);
-  invalidateSkillRequestCache(database, companyId);
-}
 
 const inlineVersionFileInventorySql = sql<Array<{ path: string; kind: CompanySkillVersionFileInventoryEntry["kind"] }> | null>`
   case
@@ -614,16 +560,6 @@ async function mapWithConcurrency<T, R>(
   );
   if (hasError) throw firstError;
   return results;
-}
-
-const skillListRefreshTimingStorage = new AsyncLocalStorage<{ durationMs: number }>();
-
-export async function measureCompanySkillListRefresh<T>(
-  action: () => Promise<T>,
-): Promise<{ result: T; refreshDurationMs: number }> {
-  const box = { durationMs: 0 };
-  const result = await skillListRefreshTimingStorage.run(box, action);
-  return { result, refreshDurationMs: box.durationMs };
 }
 
 function isMissingPathError(error: unknown): boolean {
@@ -683,18 +619,6 @@ function resolveDesiredSkillKeysIndexed(
     if (key) resolved.add(key);
   }
   return Array.from(resolved);
-}
-
-function hasExternalLocalPathSkills(
-  skills: Array<{ key: string; sourceType: string; sourceKind: string | null }>,
-): boolean {
-  for (const skill of skills) {
-    if (skill.sourceType !== "local_path") continue;
-    if (skill.sourceKind === "managed_local" || skill.sourceKind === "paperclip_bundled") continue;
-    if (isPaperclipBundledSkillKey(skill.key)) continue;
-    return true;
-  }
-  return false;
 }
 
 function selectCompanySkillColumns() {
@@ -1526,9 +1450,8 @@ function isProjectRootSkillPath(relativePath: string): boolean {
 async function collectLocalSkillInventory(
   folder: SkillFolder,
   mode: LocalSkillInventoryMode = "full",
-  reading?: SkillReading,
 ): Promise<CompanySkillFileInventoryEntry[]> {
-  const files = await listSkillFolder(folder, mode === "full" ? null : PROJECT_ROOT_SKILL_SUBDIRECTORIES, reading);
+  const files = await listSkillFolder(folder, mode === "full" ? null : PROJECT_ROOT_SKILL_SUBDIRECTORIES);
   if (!files) throw unprocessable(`No SKILL.md file was found in ${folder.directory}.`);
   return files
     .map((relativePath) => ({
@@ -1536,46 +1459,6 @@ async function collectLocalSkillInventory(
       kind: classifyInventoryKind(relativePath),
     }))
     .sort((left, right) => left.path.localeCompare(right.path));
-}
-
-function inventoryEntriesEqual(
-  left: CompanySkillFileInventoryEntry[],
-  right: CompanySkillFileInventoryEntry[],
-) {
-  if (left.length !== right.length) return false;
-  const normalize = (entries: CompanySkillFileInventoryEntry[]) =>
-    entries
-      .map((entry) => ({
-        path: normalizePortablePath(entry.path),
-        kind: entry.kind,
-      }))
-      .sort((leftEntry, rightEntry) => leftEntry.path.localeCompare(rightEntry.path));
-  const normalizedLeft = normalize(left);
-  const normalizedRight = normalize(right);
-  return normalizedLeft.every((entry, index) => {
-    const other = normalizedRight[index];
-    return other?.path === entry.path && other.kind === entry.kind;
-  });
-}
-
-function stableJsonComparable(value: unknown): unknown {
-  if (value === undefined) return undefined;
-  if (Array.isArray(value)) {
-    return value.map((entry) => stableJsonComparable(entry) ?? null);
-  }
-  if (isPlainRecord(value)) {
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(value).sort()) {
-      const normalized = stableJsonComparable(value[key]);
-      if (normalized !== undefined) out[key] = normalized ?? null;
-    }
-    return out;
-  }
-  return value;
-}
-
-function stableJsonEqual(left: unknown, right: unknown) {
-  return JSON.stringify(stableJsonComparable(left)) === JSON.stringify(stableJsonComparable(right));
 }
 
 function isPaperclipBundledSkillKey(key: string) {
@@ -1602,61 +1485,9 @@ function bundledFolderLabel(category: string) {
     .join(" ");
 }
 
-function stripDerivedPaperclipBundledMetadata(key: string, metadata: unknown): unknown {
-  if (metadata === null || metadata === undefined) return {};
-  const comparable = stableJsonComparable(metadata);
-  if (!isPlainRecord(comparable)) return comparable;
-
-  const out = { ...comparable };
-  if (out.skillKey === key) delete out.skillKey;
-  if (out.sourceKind === "paperclip_bundled") delete out.sourceKind;
-  delete out.missingSource;
-  return out;
-}
-
-function importedSkillMetadataEqual(existing: CompanySkill, values: ImportedSkillPersistValues) {
-  const incomingMetadata = isPlainRecord(values.metadata) ? values.metadata : null;
-  if (isPaperclipBundledSkillKey(values.key) && asString(incomingMetadata?.sourceKind) === "paperclip_bundled") {
-    return JSON.stringify(stripDerivedPaperclipBundledMetadata(existing.key, existing.metadata))
-      === JSON.stringify(stripDerivedPaperclipBundledMetadata(values.key, values.metadata));
-  }
-  return stableJsonEqual(existing.metadata ?? null, values.metadata);
-}
-
-function stringArraysEqual(left: string[], right: string[]) {
-  if (left.length !== right.length) return false;
-  return left.every((entry, index) => entry === right[index]);
-}
-
-function importedSkillPersistValuesMatchExisting(
-  existing: CompanySkill,
-  values: ImportedSkillPersistValues,
-) {
-  return existing.companyId === values.companyId
-    && existing.folderId === values.folderId
-    && existing.key === values.key
-    && existing.slug === values.slug
-    && existing.name === values.name
-    && existing.description === values.description
-    && existing.markdown === values.markdown
-    && existing.sourceType === values.sourceType
-    && existing.sourceLocator === values.sourceLocator
-    && existing.sourceRef === values.sourceRef
-    && existing.trustLevel === values.trustLevel
-    && existing.compatibility === values.compatibility
-    && inventoryEntriesEqual(
-      existing.fileInventory,
-      normalizeFileInventory({ fileInventory: values.fileInventory }),
-    )
-    && existing.iconUrl === values.iconUrl
-    && existing.color === values.color
-    && existing.tagline === values.tagline
-    && existing.authorName === values.authorName
-    && existing.homepageUrl === values.homepageUrl
-    && stringArraysEqual(existing.categories, normalizeCategoryList(values.categories))
-    && existing.sharingScope === values.sharingScope
-    && existing.installCount === values.installCount
-    && importedSkillMetadataEqual(existing, values);
+function importedSkillPersistValuesMatchExisting(existing: CompanySkill, values: ImportedSkillPersistValues) {
+  return Object.entries(values).every(([key, value]) =>
+    key === "updatedAt" || isDeepStrictEqual(existing[key as keyof CompanySkill], value));
 }
 
 function inferLocalSkillInventoryMode(
@@ -1665,7 +1496,7 @@ function inferLocalSkillInventoryMode(
   const metadata = isPlainRecord(skill.metadata) ? skill.metadata : null;
   const sourceKind = asString(metadata?.sourceKind);
   const workspaceCwd = asString(metadata?.workspaceCwd);
-  if (sourceKind === "project_scan" && workspaceCwd && skill.sourceLocator === workspaceCwd) {
+  if (metadata?.inventoryMode === "project_root" || (sourceKind === "project_scan" && workspaceCwd && skill.sourceLocator === workspaceCwd)) {
     return "project_root";
   }
   return "full";
@@ -1698,6 +1529,7 @@ export async function readLocalSkillImportFromDirectory(
     ...(parsedMetadata ?? {}),
     sourceKind: "local_path",
     ...(options?.metadata ?? {}),
+    ...(inventoryMode === "project_root" ? { inventoryMode } : {}),
   };
   const inventory = await collectLocalSkillInventory(folder, inventoryMode);
   if (options?.workspaceRoot) {
@@ -1834,11 +1666,9 @@ async function readLocalSkillImports(
     const metadata = {
       ...(skillKey ? { skillKey } : {}),
       ...(parsedMetadata ?? {}),
-      sourceKind: "local_path",
+      sourceKind: "local_path", inventoryMode: "project_root",
     };
-    const reading = readSkill("strict");
-    const inventory = await collectLocalSkillInventory(folder, "project_root", reading);
-    if (reading.leftOut.length > 0) throw skillLinksError(sourceDir, reading.leftOut);
+    const inventory = await collectLocalSkillInventory(folder, "project_root");
     await assertSkillFilesUnchanged(folder, inventory.map((entry) => entry.path));
     return [{
       key: deriveCanonicalSkillKey(companyId, {
@@ -1878,23 +1708,12 @@ async function readLocalSkillImports(
     const skillDir = path.posix.dirname(skillPath);
     const isInSkill = (entry: string) => skillDir === "." ? isProjectRootSkillPath(entry) : entry.startsWith(`${skillDir}/`);
     const skillLinks = links.filter(isInSkill);
-    if (rootFolder.project && skillLinks.length > 0) throw skillLinksError(path.join(root, skillDir), skillLinks.map((entry) => ({ path: entry, reason: "link" as const })));
-    const inventory = allFiles
-      .filter((entry) => entry === skillPath || entry.startsWith(`${skillDir}/`))
-      .map((entry) => {
-        const relative = entry === skillPath ? "SKILL.md" : entry.slice(skillDir.length + 1);
-        return {
-          path: normalizePortablePath(relative),
-          kind: classifyInventoryKind(relative),
-        };
-      })
-      .sort((left, right) => left.path.localeCompare(right.path));
+    if (rootFolder.project && skillLinks.length > 0) throw skillLinksError(path.join(root, skillDir), skillLinks);
     const imported = await readLocalSkillImportFromDirectory(companyId, path.join(root, skillDir), {
+      inventoryMode: skillDir === "." && rootFolder.project?.relative === "" ? "project_root" : "full",
       folder: { directory: path.join(root, skillDir), project: rootFolder.project && {
         ...rootFolder.project, relative: path.posix.join(rootFolder.project.relative, skillDir) } },
     });
-    imported.fileInventory = inventory;
-    imported.trustLevel = deriveTrustLevel(inventory);
     await assertSkillFilesUnchanged(rootFolder, allFiles.filter(isInSkill));
     imports.push(imported);
   }
@@ -2372,15 +2191,6 @@ function toCompanySkillTestRun(
   };
 }
 
-function versionInventorySnapshotEqual(
-  left: CompanySkillVersionFileInventoryEntry[],
-  right: CompanySkillVersionFileInventoryEntry[],
-) {
-  const normalize = (entries: CompanySkillVersionFileInventoryEntry[]) =>
-    JSON.stringify([...entries].sort((a, b) => a.path.localeCompare(b.path)));
-  return normalize(left) === normalize(right);
-}
-
 function getSkillMeta(skill: Pick<CompanySkill, "metadata">): SkillSourceMeta {
   return isPlainRecord(skill.metadata) ? skill.metadata as SkillSourceMeta : {};
 }
@@ -2658,13 +2468,6 @@ function normalizeSourceLocatorDirectory(sourceLocator: string | null) {
   return path.basename(resolved).toLowerCase() === "skill.md" ? path.dirname(resolved) : resolved;
 }
 
-async function resolveExistingSkillDirectory(skillDir: string | null) {
-  if (!skillDir) return null;
-  const dirStat = await statPath(skillDir);
-  const skillFileStat = await statPath(path.join(skillDir, "SKILL.md"));
-  return dirStat?.isDirectory() && skillFileStat?.isFile() ? skillDir : null;
-}
-
 export function remoteSourceUnavailable(skill: { metadata: Record<string, unknown> | null }) {
   return getMissingSourceMarker(skill.metadata)?.reason === REMOTE_SKILL_SOURCE_UNAVAILABLE;
 }
@@ -2681,27 +2484,38 @@ function buildMissingRuntimeSourceDetail(skill: Pick<CompanySkill, "name" | "sou
   return `Company skill "${skill.name}" is in the library, but Paperclip cannot find a valid local runtime source for it.`;
 }
 
-export async function findMissingLocalSkillIds(
-  skills: Array<Pick<CompanySkill, "id" | "sourceType" | "sourceLocator">>,
-) {
-  const missingIds: string[] = [];
-
-  for (const skill of skills) {
-    if (skill.sourceType !== "local_path") continue;
-    const skillDir = normalizeSourceLocatorDirectory(skill.sourceLocator);
-    if (!skillDir) {
-      missingIds.push(skill.id);
-      continue;
+// Absence is only meaningful under an accessible, authorized parent. A
+// missing mount, denied read or symlink error must leave the install intact.
+export async function isLocalSkillMissing(folder: SkillFolder): Promise<boolean> {
+  const missing = async (target: string) => {
+    try { await fs.lstat(target); return false; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      return fs.stat(path.dirname(target)).then(parent => parent.isDirectory(), () => false);
     }
+  };
+  if (folder.project && !folder.project.relative && await missing(folder.directory)) return false;
+  return await missing(folder.directory) || await missing(path.join(folder.directory, "SKILL.md"));
+}
 
-    const skillDirStat = await statPath(skillDir);
-    const skillFileStat = await statPath(path.join(skillDir, "SKILL.md"));
-    if (!skillDirStat?.isDirectory() || !skillFileStat?.isFile()) {
-      missingIds.push(skill.id);
-    }
+async function captureLocalSkill(folder: SkillFolder, mode: LocalSkillInventoryMode) {
+  return readSkillInventory(folder, await collectLocalSkillInventory(folder, mode));
+}
+
+async function readSkillInventory(
+  folder: SkillFolder, inventory: CompanySkillFileInventoryEntry[],
+): Promise<CompanySkillVersionFileInventoryEntry[]> {
+  if (inventory.length > MAX_SKILL_SNAPSHOT_FILES) throw unprocessable("Skill exceeds package size limits.");
+  const files: CompanySkillVersionFileInventoryEntry[] = [];
+  let bytes = 0;
+  for (const entry of inventory) {
+    const file = await readSkillFolderFile(folder, entry.path);
+    bytes += file.bytes.length;
+    if (bytes > MAX_SKILL_SNAPSHOT_BYTES) throw unprocessable("Skill exceeds package size limits.");
+    files.push(snapshotFile(entry.path, entry.kind, file.bytes, Boolean(file.mode & 0o111)));
   }
-
-  return missingIds;
+  await assertSkillFilesUnchanged(folder, files.map(file => file.path));
+  return files;
 }
 
 function managedProjectRoots(companyId: string, directory: string): string[] {
@@ -3237,23 +3051,6 @@ async function listLastEditorsBySkillId(
   return editors;
 }
 
-async function readSkillInventory(
-  folder: SkillFolder, inventory: CompanySkillFileInventoryEntry[], savedMarkdown: string | null, reading = readSkill("strict"),
-): Promise<CompanySkillVersionFileInventoryEntry[]> {
-  const files = await Promise.all(inventory.map(async (entry) => {
-    try {
-      const { bytes, mode } = await readSkillFolderFile(folder, entry.path);
-      return snapshotFile(entry.path, entry.kind, bytes, Boolean(mode & 0o111));
-    } catch (error) {
-      if (reading.mode === "continue") leaveOutSkillFile(reading.leftOut, entry.path, error);
-      else if (!isOutsideFolderError(error)) throw error;
-      return entry.path === "SKILL.md" && savedMarkdown !== null
-        ? snapshotFile(entry.path, entry.kind, Buffer.from(savedMarkdown, "utf8"), false) : null;
-    }
-  }));
-  return files.filter((file) => file !== null);
-}
-
 // The server distribution is immutable for the process lifetime. Share the
 // bytes across company provisioning, never tenant package IDs or versions.
 async function loadBundle(): Promise<Bundle> {
@@ -3270,7 +3067,7 @@ async function loadBundle(): Promise<Bundle> {
     const skills = [...await readLocalSkillImports("bundled", root), firstTask];
     const files: Bundle["files"] = new Map();
     for (const skill of skills) {
-      const inventory = await readSkillInventory({ directory: skill.sourceLocator!, project: null }, skill.fileInventory, null);
+      const inventory = await readSkillInventory({ directory: skill.sourceLocator!, project: null }, skill.fileInventory);
       if (inventory.length !== skill.fileInventory.length) throw unprocessable("Incomplete bundled skill inventory.");
       skill.metadata = { ...skill.metadata, sourceKind: "paperclip_bundled", snapshotHash: skillSnapshotHash(inventory) };
       skill.key = deriveCanonicalSkillKey("bundled", skill);
@@ -3334,7 +3131,9 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   }
 
   async function localSkillFolder(companyId: string, directory: string, roots: () => Promise<string[]>, mustBeKnown = false): Promise<SkillFolder> {
-    if (await isInManagedSkills(companyId, directory)) return { directory, project: null };
+    if (await isInManagedSkills(companyId, directory)) {
+      return skillFolderInProject(directory, [resolveManagedSkillsRoot(companyId)], { links: "none", mustBeKnown: true });
+    }
     return skillFolderInProject(directory, await projectRootsFor(companyId, directory, roots), { links: "inside", mustBeKnown });
   }
 
@@ -3364,16 +3163,8 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     if (!directory) return null;
     const sourceKind = asString(skill.metadata?.sourceKind);
     if (skill.sourceType !== "local_path" || sourceKind === "managed_local" || sourceKind === "paperclip_bundled") return { directory, project: null };
-    const workspaceCwd = sourceKind === "project_scan" ? asString(skill.metadata?.workspaceCwd) : null;
-    if (sourceKind === "project_scan") return skillFolderInProject(directory, [...await roots(), ...(workspaceCwd ? [workspaceCwd] : [])],
-      { links: "none", mustBeKnown: true });
-    return localSkillFolder(skill.companyId, directory, roots);
-  }
-
-  async function keepRealDirectory(skill: Pick<CompanySkill, "id" | "companyId" | "sourceLocator">, folder: SkillFolder, database: DbOrTransaction): Promise<void> {
-    if (!folder.realDirectory || !skill.sourceLocator) return;
-    await database.update(companySkills).set({ sourceLocator: folder.realDirectory })
-      .where(and(eq(companySkills.companyId, skill.companyId), eq(companySkills.id, skill.id), eq(companySkills.sourceLocator, skill.sourceLocator)));
+    if (sourceKind === "project_scan") return skillFolderInProject(directory, await roots(), { links: "none", mustBeKnown: true });
+    return localSkillFolder(skill.companyId, directory, roots, true);
   }
 
   async function assertLocalImportSourceAllowed(companyId: string, source: string) {
@@ -3502,7 +3293,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       const { entries, hadTransientReadError } = await readBundledSkillReleaseRegistry();
       const snapshots = await Promise.all(entries.map(async (release) => {
         const fileInventory = serializeVersionFileInventory(
-          await collectVersionFileInventoryFromDirectory({ directory: release.releaseDir, project: null }),
+          await captureLocalSkill({ directory: release.releaseDir, project: null }, "full"),
         );
         return {
           ...release,
@@ -3523,12 +3314,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         bundledSkillReleaseSnapshotsInFlight.delete(cacheKey);
       }
     }
-  }
-
-  async function collectVersionFileInventoryFromDirectory(
-    folder: SkillFolder, savedMarkdown: string | null = null, reading = readSkill("strict"),
-  ): Promise<CompanySkillVersionFileInventoryEntry[]> {
-    return readSkillInventory(folder, await collectLocalSkillInventory(folder, "full", reading), savedMarkdown, reading);
   }
 
   async function ensureBundledSkillReleases(
@@ -3567,7 +3352,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         fileInventory: release.fileInventory,
         release: { id: release.id, name: release.releaseName, releasedAt },
         updateCurrentVersion: false,
-        skipInventoryRefresh: true,
         skill: paperclipSkill,
       });
     }
@@ -3606,175 +3390,117 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     );
   }
 
-  type ReconcileLocalPathPreloaded = {
-    localRows?: Array<{
-      id: string;
-      key: string;
-      slug: string;
-      sourceType: string;
-      sourceLocator: string | null;
-      trustLevel: string;
-      fileInventory: unknown;
-      metadata: unknown;
-    }>;
-    usedSkillKeys?: Set<string>;
-  };
+  // Linked sources are the only company skills whose published content
+  // follows a directory. Never turn a managed or bundled row into a watcher.
+  const linkedSource = and(eq(companySkills.sourceType, "local_path"), isNotNull(companySkills.sourceLocator),
+    sql`coalesce(${companySkills.metadata}->>'sourceKind', '') not in ('paperclip_bundled', 'managed_local')`,
+    sql`${companySkills.key} not like 'paperclipai/paperclip/%'`);
 
-  async function loadUsedSkillKeysForReconcile(companyId: string): Promise<Set<string>> {
-    const [targets, agentRows] = await Promise.all([
-      listReferenceTargets(companyId),
-      db
-        .select({
-          desiredSkills: sql<unknown>`${agentsTable.adapterConfig}->'paperclipSkillSync'->'desiredSkills'`,
-        })
-        .from(agentsTable)
-        .where(and(eq(agentsTable.companyId, companyId), ne(agentsTable.status, "terminated"))),
-    ]);
-    const index = buildSkillReferenceIndex(targets);
-    const usedKeys = new Set<string>();
-    for (const agent of agentRows) {
-      for (const key of resolveDesiredSkillKeysIndexed(index, { paperclipSkillSync: { desiredSkills: agent.desiredSkills } })) {
-        usedKeys.add(key);
-      }
+  async function listLocalSkillSources(companyId?: string) {
+    const rows = await db.select({ companyId: companySkills.companyId, skillId: companySkills.id,
+      sourceLocator: companySkills.sourceLocator, metadata: companySkills.metadata, key: companySkills.key })
+      .from(companySkills).where(and(linkedSource, companyId ? eq(companySkills.companyId, companyId) : undefined));
+    const roots = new Map<string, () => Promise<string[]>>();
+    const result = [];
+    for (const row of rows) {
+      const load = roots.get(row.companyId) ?? projectRootsOnce(row.companyId, db);
+      roots.set(row.companyId, load);
+      const folder = await skillFolder({ ...row, sourceType: "local_path" }, load).catch(() => null);
+      const root = folder && !await isSkillPathOutside(folder) ? folder.realDirectory ?? folder.directory : null;
+      const directory = root && await fs.stat(root).then(stat => stat.isDirectory(), () => false) ? root : null;
+      result.push({ companyId: row.companyId, skillId: row.skillId, directory,
+        watchPaths: directory && inferLocalSkillInventoryMode(row) === "project_root"
+          ? ["SKILL.md", ...PROJECT_ROOT_SKILL_SUBDIRECTORIES].map(name => path.join(directory, name)) : undefined });
     }
-    return usedKeys;
+    return result;
   }
 
-  async function reconcileLocalPathSkillSources(
-    companyId: string,
-    skillId?: string,
-    preloaded?: ReconcileLocalPathPreloaded,
-  ): Promise<boolean> {
-    let mutated = false;
-    const rows = preloaded?.localRows ?? await db
-      .select({
-        id: companySkills.id,
-        key: companySkills.key,
-        slug: companySkills.slug,
-        sourceType: companySkills.sourceType,
-        sourceLocator: companySkills.sourceLocator,
-        trustLevel: companySkills.trustLevel,
-        fileInventory: companySkills.fileInventory,
-        metadata: companySkills.metadata,
-      })
-      .from(companySkills)
-      .where(and(eq(companySkills.companyId, companyId), eq(companySkills.sourceType, "local_path"),
-        sql`coalesce(${companySkills.metadata}->>'sourceKind', '') not in ('paperclip_bundled', 'managed_local')`,
-        skillId ? eq(companySkills.id, skillId) : undefined));
-    const externalSkills = rows
-      .map((row) => ({
-        ...row,
-        sourceType: row.sourceType as CompanySkillSourceType,
-        trustLevel: row.trustLevel as CompanySkillTrustLevel,
-        fileInventory: normalizeFileInventory(row),
-        metadata: isPlainRecord(row.metadata) ? row.metadata : null,
-      }))
-      .filter(
-        (skill) =>
-          skill.sourceType === "local_path"
-          && asString(skill.metadata?.sourceKind) !== "managed_local"
-          && !isPaperclipBundledSkillKey(skill.key)
-          && asString(skill.metadata?.sourceKind) !== "paperclip_bundled",
-      );
-    if (externalSkills.length === 0) return false;
-
-    const missingIds = new Set(await findMissingLocalSkillIds(externalSkills));
-    const roots = projectRootsOnce(companyId, db);
-    for (const skill of externalSkills.filter(({ id }) => missingIds.has(id))) {
-      const folder = await skillFolder({ ...skill, companyId }, roots);
-      const isThere = folder && await fs.lstat(path.join(folder.directory, "SKILL.md")).then(() => true, () => false);
-      if (isThere && await isSkillPathOutside(folder, "SKILL.md")) missingIds.delete(skill.id);
+  function linkedSkillFields(skill: CompanySkill, files: CompanySkillVersionFileInventoryEntry[]) {
+    const entry = files.find(file => file.path === "SKILL.md");
+    if (!entry || entry.encoding === "base64" || !entry.content.trim()) {
+      throw unprocessable("A linked skill requires a nonempty UTF-8 SKILL.md.");
     }
-    const usedSkillKeys = missingIds.size > 0
-      ? (preloaded?.usedSkillKeys ?? await loadUsedSkillKeysForReconcile(companyId))
-      : null;
-
-    for (const skill of externalSkills) {
-      if (!missingIds.has(skill.id)) {
-        const metadata = getMissingSourceMarker(skill.metadata)
-          ? withoutMissingSourceMarker(skill.metadata)
-          : skill.metadata;
-        const folder = await skillFolder({ ...skill, companyId }, roots);
-        const nextInventory = folder
-          ? await collectLocalSkillInventory(folder, inferLocalSkillInventoryMode(skill)).catch(() => null)
-          : null;
-        const nextTrustLevel = nextInventory ? deriveTrustLevel(nextInventory) : skill.trustLevel;
-        const inventoryChanged = nextInventory ? !inventoryEntriesEqual(skill.fileInventory, nextInventory) : false;
-        const metadataChanged = !stableJsonEqual(metadata ?? {}, skill.metadata ?? {});
-        const realDirectory = nextInventory ? folder?.realDirectory : undefined;
-        if (inventoryChanged || metadataChanged || realDirectory || nextTrustLevel !== skill.trustLevel) {
-          await db
-            .update(companySkills)
-            .set({
-              ...(realDirectory ? { sourceLocator: realDirectory } : {}),
-              ...(nextInventory ? { fileInventory: serializeFileInventory(nextInventory) } : {}),
-              trustLevel: nextTrustLevel,
-              metadata,
-              updatedAt: new Date(),
-            })
-            .where(eq(companySkills.id, skill.id));
-          mutated = true;
-        }
-        continue;
-      }
-
-      if (usedSkillKeys?.has(skill.key)) {
-        const metadata = withMissingSourceMarker(
-          skill.metadata,
-          buildMissingLocalSourceMarker(skill),
-        );
-        if (!stableJsonEqual(metadata, skill.metadata ?? {})) {
-          await db
-            .update(companySkills)
-            .set({ metadata, updatedAt: new Date() })
-            .where(eq(companySkills.id, skill.id));
-          mutated = true;
-        }
-        continue;
-      }
-
-      await removeRuntimeSkillCache(resolveManagedSkillsRoot(companyId), skill.id, async () => {
-        await fs.rm(resolveRuntimeSkillMaterializedPath(companyId, skill), { recursive: true, force: true });
-        await db.transaction(async tx => {
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillPackages);
-          await notifySkillVersionRetention(tx, companyId);
-          await tx.delete(companySkills).where(eq(companySkills.id, skill.id));
-        });
-      });
-      mutated = true;
-    }
-    return mutated;
+    const markdown = entry.content;
+    const { frontmatter } = parseFrontmatterMarkdown(markdown);
+    return {
+      markdown, name: asString(frontmatter.name) ?? skill.name,
+      description: asString(frontmatter.description) ?? skill.description,
+      ...(markdown !== skill.markdown ? readSkillStoreMetadata(frontmatter, skill.metadata) : {}),
+      metadata: withoutMissingSourceMarker(skill.metadata),
+      fileInventory: serializeFileInventory(files), trustLevel: deriveTrustLevel(files),
+    };
   }
 
-  async function ensureSkillInventoryCurrent(companyId: string, options: { force?: boolean } = {}) {
-    if (!visibility().canReadCompany(companyId)) return;
-    let refreshes = skillInventoryRefreshPromises.get(db);
-    if (!refreshes) {
-      refreshes = new Map();
-      skillInventoryRefreshPromises.set(db, refreshes);
-    }
-    const existingRefresh = refreshes.get(companyId);
-    if (existingRefresh) {
-      await measureRunPhase("skills.inventory.wait", () => existingRefresh);
-      invalidateSkillRequestCache(db, companyId);
-      return;
-    }
+  async function installedHash(skill: CompanySkill, database: DbOrTransaction = db) {
+    if (!skill.currentVersionId) return null;
+    const [row] = await database.select({ hash: companySkillRepositorySnapshots.contentHash,
+      files: companySkillVersions.fileInventory }).from(companySkillVersions)
+      .leftJoin(companySkillRepositorySnapshots, and(eq(companySkillRepositorySnapshots.companyId, skill.companyId),
+        eq(companySkillRepositorySnapshots.id, companySkillVersions.packageSnapshotId)))
+      .where(and(eq(companySkillVersions.companyId, skill.companyId), eq(companySkillVersions.companySkillId, skill.id),
+        eq(companySkillVersions.id, skill.currentVersionId)));
+    return row?.hash ?? (row?.files.length ? skillSnapshotHash(row.files) : null);
+  }
 
-    const refreshPromise = (async () => {
-      if (!options.force && isSkillInventoryFresh(db, companyId)) return;
-      await measureRunPhase("skills.inventory.local_sources", () => reconcileLocalPathSkillSources(companyId));
-      invalidateSkillRequestCache(db, companyId);
-      markSkillInventoryFresh(db, companyId);
-    })();
-
-    refreshes.set(companyId, refreshPromise);
+  async function reconcileMissing(skill: CompanySkill, folder: SkillFolder, token: string) {
+    // Reuse the ordinary deletion path so assignments, in-flight runs and
+    // recovery pins are checked again under the same locks as a manual delete.
     try {
-      await refreshPromise;
-    } finally {
-      if (refreshes.get(companyId) === refreshPromise) {
-        refreshes.delete(companyId);
+      await deleteSkills(skill.companyId, [skill.id], undefined, undefined, skill);
+    } catch (error) {
+      if (!(error instanceof HttpError && error.status === 422)) throw error;
+      if (getMissingSourceMarker(skill.metadata) || !await isLocalSkillMissing(folder)) return;
+      await db.update(companySkills).set({ updatedAt: new Date(),
+        metadata: withMissingSourceMarker(skill.metadata, buildMissingLocalSourceMarker(skill)) })
+        .where(and(eq(companySkills.companyId, skill.companyId), eq(companySkills.id, skill.id),
+          sql`xmin::text = ${token}`, linkedSource));
+    }
+  }
+
+  async function refreshLocalSkills(companyId: string, skillIds?: readonly string[], signal?: AbortSignal) {
+    if (!visibility().canReadCompany(companyId)) throw notFound("Company not found");
+    const rows = await db.select({ ...selectCompanySkillColumns(), token: sql<string>`xmin::text` }).from(companySkills).where(and(
+      eq(companySkills.companyId, companyId), linkedSource, await visibility().condition(companyId),
+      skillIds ? inArray(companySkills.id, [...skillIds]) : undefined));
+    const roots = projectRootsOnce(companyId, db);
+    let failure: unknown;
+    for (const row of rows) {
+      signal?.throwIfAborted();
+      try {
+        const skill = toCompanySkill(row);
+        const folder = await skillFolder(skill, roots);
+        if (!folder || await isSkillPathOutside(folder)) continue;
+        if (await isLocalSkillMissing(folder)) {
+          await reconcileMissing(skill, folder, row.token);
+          continue;
+        }
+        const files = await captureLocalSkill(folder, inferLocalSkillInventoryMode(skill))
+          .catch(error => { throw skillImportError(error); });
+        const same = await installedHash(skill) === skillSnapshotHash(files);
+        if (same && !getMissingSourceMarker(skill.metadata) && !folder.realDirectory) continue;
+        const fields = { ...linkedSkillFields(skill, files), sourceLocator: folder.realDirectory ?? skill.sourceLocator };
+        const candidate = await publisher.prepare(companyId, files, signal);
+        signal?.throwIfAborted();
+        await publisher.publish(skill, candidate, fields, { type: "system" }, {
+          label: "Linked folder update", reuseCurrentVersion: true,
+          validate: async tx => {
+            signal?.throwIfAborted();
+            const [unchanged] = await tx.select({ id: companySkills.id }).from(companySkills)
+              .where(and(eq(companySkills.id, skill.id), eq(companySkills.companyId, companyId), sql`xmin::text = ${row.token}`));
+            if (!unchanged) throw conflict("Linked skill changed during synchronization.");
+            const current = await skillFolder(skill, projectRootsOnce(companyId, tx));
+            if (!current || await isSkillPathOutside(current) || current.realDirectory !== folder.realDirectory) {
+              throw conflict("Linked skill source changed during synchronization.");
+            }
+          },
+        });
+      } catch (error) {
+        // An unreadable or changing folder must not block other installations.
+        failure ??= error;
       }
     }
+    invalidateSkillRequestCache(db, companyId);
+    if (failure) throw failure;
   }
 
   function countAttachedAgentsBySkillKey(
@@ -3796,54 +3522,17 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     query: CompanySkillListQuery = {},
     options?: { slim?: boolean },
   ): Promise<CompanySkillListItem[]> {
+    if (!visibility().canReadCompany(companyId)) return [];
     const slim = Boolean(options?.slim);
-    const hasTextSearch = Boolean(query.q?.trim());
-    const loadSkillListRows = () =>
-      (slim
-        ? db
-            .select(
-              selectCompanySkillSlimListColumns(selectCompanySkillListColumns(), {
-                fullDescription: hasTextSearch,
-              }),
-            )
-            .from(companySkills)
-            .where(eq(companySkills.companyId, companyId))
-            .orderBy(asc(companySkills.name), asc(companySkills.key))
-        : db
-            .select(selectCompanySkillListColumns())
-            .from(companySkills)
-            .where(eq(companySkills.companyId, companyId))
-            .orderBy(asc(companySkills.name), asc(companySkills.key))) as Promise<
-        Array<CompanySkillListDbRowInput & { accessSourceId: string | null }>
-      >;
-    const timingBox = skillListRefreshTimingStorage.getStore();
-    if (!visibility().canReadCompany(companyId)) {
-      if (timingBox) timingBox.durationMs = 0;
-      return [];
-    }
-    let refreshDurationMs = 0;
-    const existingRefresh = skillInventoryRefreshPromises.get(db)?.get(companyId);
-    if (existingRefresh) {
-      const waitStart = performance.now();
-      await measureRunPhase("skills.inventory.wait", () => existingRefresh);
-      refreshDurationMs += performance.now() - waitStart;
-    }
+    const q = query.q?.trim().toLowerCase() ?? "";
+    const columns = selectCompanySkillListColumns();
     const wantLastEditor = Boolean(query.include?.includes("lastEditor"));
-    const hasNarrowingFilter = Boolean(
-      query.q?.trim()
-      || query.folderId
-      || query.scope
-      || (query.categories?.length ?? 0) > 0,
-    );
-    const runSpeculativeLastEditors = wantLastEditor && !hasNarrowingFilter;
-    const [
-      allSkillRows,
-      folderViews,
-      agentRows,
-      visibleSourceIds,
-      speculativeLastEditors,
-    ] = await Promise.all([
-      loadSkillListRows(),
+    const filteredQuery = Boolean(q || query.folderId || query.scope || query.categories?.length);
+    const [allSkillRows, folderViews, agentRows, visibleSourceIds, preloadedLastEditors] = await Promise.all([
+      db.select(slim ? selectCompanySkillSlimListColumns(columns, { fullDescription: Boolean(q) }) : columns)
+        .from(companySkills)
+        .where(eq(companySkills.companyId, companyId))
+        .orderBy(asc(companySkills.name), asc(companySkills.key)),
       folderSvc.listViews(companyId, "skill"),
       db
         .select({
@@ -3852,7 +3541,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         .from(agentsTable)
         .where(and(eq(agentsTable.companyId, companyId), ne(agentsTable.status, "terminated"))),
       visibility().visibleSourceIds(companyId),
-      runSpeculativeLastEditors
+      wantLastEditor && !filteredQuery
         ? listLastEditorsBySkillId(db, companyId)
         : Promise.resolve(null),
     ]);
@@ -3861,36 +3550,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       const [company] = await db.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));
       if (!company) throw notFound("Company not found");
     }
-    const inventoryFresh = isSkillInventoryFresh(db, companyId);
-    let effectiveSkillRows = allSkillRows;
-    let localMutated = false;
-    if (!inventoryFresh && hasExternalLocalPathSkills(allSkillRows.map(row => ({
-      key: row.key, sourceType: row.sourceType,
-      sourceKind: isPlainRecord(row.metadata) ? asString(row.metadata.sourceKind) : null,
-    })))) {
-      const reconcileStart = performance.now();
-      const preloadedCounts = countAttachedAgentsBySkillKey(allSkillRows, agentRows);
-      localMutated = await reconcileLocalPathSkillSources(companyId, undefined, {
-        ...(slim
-          ? {}
-          : {
-              localRows: allSkillRows.filter(
-                (row): row is CompanySkillListDbRow & { accessSourceId: string | null } =>
-                  row.sourceType === "local_path" && row.fileInventory !== undefined,
-              ),
-            }),
-        usedSkillKeys: new Set(preloadedCounts.keys()),
-      });
-      if (localMutated) {
-        effectiveSkillRows = await loadSkillListRows();
-      }
-      refreshDurationMs += performance.now() - reconcileStart;
-    }
-
     const allowedSourceIdSet = visibleSourceIds === null ? null : new Set(visibleSourceIds);
     const visibleDbRows = (allowedSourceIdSet === null
-      ? effectiveSkillRows
-      : effectiveSkillRows.filter((row) => row.accessSourceId === null || allowedSourceIdSet.has(row.accessSourceId))
+      ? allSkillRows
+      : allSkillRows.filter((row) => row.accessSourceId === null || allowedSourceIdSet.has(row.accessSourceId))
     ).map((entry) => toCompanySkillListRow(entry));
 
     const folderPaths = new Map(folderViews.map((folder) => [folder.id, folder.path]));
@@ -3903,7 +3566,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       : null;
 
     const attachedAgentCounts = countAttachedAgentsBySkillKey(rows, agentRows);
-    const q = query.q?.trim().toLowerCase() ?? "";
     const categories = new Set(
       (query.categories ?? [])
         .map(normalizeCategoryName)
@@ -3930,7 +3592,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     });
     const slimDescriptionsById = slim
       ? await resolveSlimListDescriptions(db, companyId, filtered, {
-          boundedPrefix: !hasTextSearch,
+          boundedPrefix: !q,
         })
       : null;
     const items = filtered.map((skill) => {
@@ -3952,12 +3614,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       return left.name.localeCompare(right.name) || left.key.localeCompare(right.key);
     });
 
-    const preloadedLastEditors = localMutated ? null : speculativeLastEditors;
-    if (!inventoryFresh) {
-      markSkillInventoryFresh(db, companyId);
-    }
-    if (timingBox) timingBox.durationMs = refreshDurationMs;
-
     if (wantLastEditor) {
       const lastEditors = preloadedLastEditors ?? await listLastEditorsBySkillId(db, companyId, items.map((item) => item.id));
       return items.map((item) => ({
@@ -3970,7 +3626,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
 
   async function listFull(companyId: string): Promise<CompanySkill[]> {
     if (!visibility().canReadCompany(companyId)) return [];
-    await ensureSkillInventoryCurrent(companyId);
     return readFullSkillRows(companyId);
   }
 
@@ -4194,7 +3849,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       .returning()
       .then((rows) => rows[0] ?? null);
     if (!row) throw conflict("Skill changed while its metadata was being prepared. Retry the operation.");
-    invalidateCompanySkillInventoryFreshness(db, skill.companyId);
+    invalidateSkillRequestCache(db, skill.companyId);
     return toCompanySkill(row);
   }
 
@@ -4218,7 +3873,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
 
   async function auditSkillContents(skill: CompanySkill): Promise<CompanySkillAuditResult> {
     const companyId = skill.companyId;
-    if (skill.currentVersionId && (skill.sourceType !== "local_path" || skill.metadata?.skillSourceId || skill.metadata?.sourceKind === "paperclip_bundled")) {
+    if (skill.currentVersionId) {
       const versionId = skill.currentVersionId;
       return withSkillVersionCacheLock(db, companyId, async () => {
         const version = await readVersionMetadata(companyId, skill.id, versionId);
@@ -4240,7 +3895,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   }
 
   async function auditSkill(companyId: string, skillId: string): Promise<CompanySkillAuditResult | null> {
-    await ensureSkillInventoryCurrent(companyId);
     const skill = await getById(companyId, skillId);
     if (!skill) return null;
     const audit = await auditSkillContents(skill);
@@ -4315,23 +3969,8 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   }
 
   async function detail(companyId: string, id: string, actor?: SkillActor | null): Promise<CompanySkillDetail | null> {
-    let skill = await getByRouteRef(companyId, id);
-    if (!skill) {
-      await ensureSkillInventoryCurrent(companyId);
-      skill = await getByRouteRef(companyId, id);
-    }
+    const skill = await getByRouteRef(companyId, id);
     if (!skill) return null;
-    if (
-      skill.sourceType === "local_path"
-      && asString(skill.metadata?.sourceKind) !== "managed_local"
-      && !isPaperclipBundledSkillKey(skill.key)
-      && asString(skill.metadata?.sourceKind) !== "paperclip_bundled"
-    ) {
-      await reconcileLocalPathSkillSources(companyId, skill.id);
-      invalidateSkillRequestCache(db, companyId);
-      skill = await getById(companyId, skill.id);
-      if (!skill) return null;
-    }
     const [usedByAgents, versionWithInventory, existingForks, starred] = await Promise.all([
       usage(companyId, skill.key),
       skill.currentVersionId
@@ -4362,7 +4001,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     skillId: string,
     actor?: SkillActor | null,
   ): Promise<CompanySkillForkPrecheckResult | null> {
-    await ensureSkillInventoryCurrent(companyId);
     const skill = await getById(companyId, skillId);
     if (!skill) return null;
     const usedByAgents = await usage(companyId, skill.key);
@@ -4379,7 +4017,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     companyId: string,
     skill: CompanySkill,
   ): Promise<CompanySkillVersionFileInventoryEntry[]> {
-    if (skill.currentVersionId && (skill.sourceType !== "local_path" || skill.metadata?.skillSourceId || skill.metadata?.sourceKind === "paperclip_bundled")) {
+    if (skill.currentVersionId) {
       const version = await getCurrentVersion(skill);
       if (!version) throw notFound("Skill version not found");
       return runtimeVersionInventory(companyId, version);
@@ -4387,11 +4025,11 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const roots = projectRootsOnce(companyId, db);
     if (skill.sourceType === "local_path" && skill.sourceLocator) {
       const folder = (await skillFolder(skill, roots))!;
-      return readSkillInventory(folder, await collectLocalSkillInventory(folder, inferLocalSkillInventoryMode(skill)), skill.markdown);
+      return captureLocalSkill(folder, inferLocalSkillInventoryMode(skill));
     }
     const out: CompanySkillVersionFileInventoryEntry[] = [];
     for (const entry of skill.fileInventory) {
-      const detail = await readLoadedSkillFile(skill, entry.path, roots, db);
+      const detail = await readLoadedSkillFile(skill, entry.path);
       if (!detail) continue;
       out.push({
         path: detail.path,
@@ -4445,7 +4083,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     actor: SkillActor | null = null,
     options: CreateVersionOptions = {},
   ): Promise<CompanySkillVersion> {
-    if (!options.skipInventoryRefresh) await ensureSkillInventoryCurrent(companyId);
     const skill = options.skill ?? await getById(companyId, skillId, options.database);
     if (!skill) throw notFound("Skill not found");
     if (skill.sourceType === "managed" && !options.database && !options.release) {
@@ -4489,7 +4126,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       release: release && { ...release, check: existing =>
         assertBundledSkillReleaseInventory(release.id, bundledSkillReleaseInventoryHash(fileInventory), existing) },
     });
-    invalidateCompanySkillInventoryFreshness(db, companyId);
+    invalidateSkillRequestCache(db, companyId);
     return toCompanySkillVersion({ ...versionRow, fileInventory });
   }
 
@@ -4503,7 +4140,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       .update(companySkills)
       .set({ starCount, updatedAt: new Date() })
       .where(and(eq(companySkills.id, skillId), eq(companySkills.companyId, companyId)));
-    invalidateCompanySkillInventoryFreshness(db, companyId);
+    invalidateSkillRequestCache(db, companyId);
     return starCount;
   }
 
@@ -4754,7 +4391,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         if (!updated) throw notFound(`Agent not found for skill reassignment: ${item.agentId}`);
       }
     });
-    invalidateCompanySkillInventoryFreshness(db, companyId);
+    invalidateSkillRequestCache(db, companyId);
     return planned.map((item) => item.reassignment);
   }
 
@@ -4765,7 +4402,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     actor: SkillActor | null = null,
     publication: SkillContentPublication = {},
   ): Promise<CompanySkillForkResult> {
-    await ensureSkillInventoryCurrent(companyId);
     const source = await getById(companyId, skillId);
     if (!source) throw notFound("Skill not found");
     if (source.accessSourceId && input.sharingScope === "public_link") throw forbidden("Project skills cannot be published through a public link.");
@@ -4792,7 +4428,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     input: CompanySkillRenameRequest,
     publication: SkillContentPublication = {},
   ): Promise<CompanySkillRenameResult> {
-    await ensureSkillInventoryCurrent(companyId);
     const base = await getById(companyId, skillId);
     if (!base) throw notFound("Skill not found");
     if (base.sourceType === "managed") {
@@ -4832,7 +4467,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
           await publication.afterPublish?.(tx, row, version);
         },
       });
-      invalidateCompanySkillInventoryFreshness(db, companyId);
+      invalidateSkillRequestCache(db, companyId);
       return { skill: toCompanySkill(saved.skill), previousName: base.name, previousSlug: base.slug, previousKey: base.key, reassignments };
     }
     const managedRoot = resolveManagedSkillsRoot(companyId);
@@ -4984,12 +4619,11 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         });
       }
     });
-    invalidateCompanySkillInventoryFreshness(db, companyId);
+    invalidateSkillRequestCache(db, companyId);
     return result!;
   }
 
   async function updateStatus(companyId: string, skillId: string): Promise<CompanySkillUpdateStatus | null> {
-    await ensureSkillInventoryCurrent(companyId);
     const skill = await getById(companyId, skillId);
     if (!skill) return null;
     const audit = skill.sourceType === "catalog" || skill.sourceType === "local_path"
@@ -5093,19 +4727,14 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   }
 
   async function readFile(companyId: string, skillId: string, relativePath: string): Promise<CompanySkillFileDetail | null> {
-    let skill = await getById(companyId, skillId);
-    if (!skill) {
-      await ensureSkillInventoryCurrent(companyId);
-      skill = await getById(companyId, skillId);
-    }
+    const skill = await getById(companyId, skillId);
     if (!skill) return null;
-
-    return readLoadedSkillFile(skill, relativePath, projectRootsOnce(companyId, db), db);
+    return readLoadedSkillFile(skill, relativePath);
   }
 
-  async function readLoadedSkillFile(skill: CompanySkill, relativePath: string, roots: () => Promise<string[]>, database: DbOrTransaction): Promise<CompanySkillFileDetail> {
+  async function readLoadedSkillFile(skill: CompanySkill, relativePath: string): Promise<CompanySkillFileDetail> {
     const normalizedPath = normalizePortablePath(relativePath || "SKILL.md");
-    if (skill.currentVersionId && (skill.sourceType !== "local_path" || skill.metadata?.skillSourceId || skill.metadata?.sourceKind === "paperclip_bundled")) {
+    if (skill.currentVersionId) {
       const version = await readVersionMetadata(skill.companyId, skill.id, skill.currentVersionId);
       let file: CompanySkillVersionFileInventoryEntry | undefined;
       if (version) {
@@ -5121,8 +4750,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         editable: deriveSkillSourceInfo(skill).editable && file.encoding !== "base64" };
     }
     if (skill.sourceType === "managed") throw unprocessable("Managed skill has no committed version.");
-    const folder = await skillFolder(skill, roots);
-    if (folder) await assertSkillPathInside(folder, normalizedPath);
+    const folder = skill.sourceType === "catalog" ? await skillFolder(skill, projectRootsOnce(skill.companyId, db)) : null;
     const fileEntry = skill.fileInventory.find((entry) => entry.path === normalizedPath);
     if (!fileEntry) throw notFound("Skill file not found");
     const source = deriveSkillSourceInfo(skill);
@@ -5134,7 +4762,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         return null;
       }) : null;
       if (disk) {
-        await keepRealDirectory(skill, folder!, database);
         const file = snapshotFile(normalizedPath, fileEntry.kind, disk.bytes, Boolean(disk.mode & 0o111));
         return { ...file, skillId: skill.id, versionId: skill.currentVersionId, language: file.encoding === "base64" ? null : inferLanguageFromPath(normalizedPath),
           markdown: file.encoding !== "base64" && isMarkdownPath(normalizedPath), editable: source.editable && file.encoding !== "base64" };
@@ -5194,7 +4821,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     skillId: string,
     input: CompanySkillUpdateRequest = {},
   ): Promise<CompanySkill> {
-    await ensureSkillInventoryCurrent(companyId);
     const skill = await getById(companyId, skillId);
     if (!skill) throw notFound("Skill not found");
 
@@ -5239,7 +4865,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       .returning()
       .then((rows) => rows[0] ?? null);
     if (!row) throw notFound("Skill not found");
-    invalidateCompanySkillInventoryFreshness(db, companyId);
+    invalidateSkillRequestCache(db, companyId);
     return toCompanySkill(row);
   }
 
@@ -5309,7 +4935,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         await publication.afterPublish?.(tx, skill, version);
       },
     });
-    invalidateCompanySkillInventoryFreshness(db, companyId);
+    invalidateSkillRequestCache(db, companyId);
     return toCompanySkill(result.skill);
   }
 
@@ -5319,7 +4945,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     mutate: (skill: CompanySkill, tx: DbOrTransaction) => Promise<T>,
     additionalSlugs: string[] = [],
   ): Promise<T> {
-    await ensureSkillInventoryCurrent(companyId);
     const initial = await getById(companyId, skillId);
     if (!initial) throw notFound("Skill not found");
     const outcome = await db.transaction(async (tx) => {
@@ -5338,18 +4963,14 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       if (skill.slug !== initial.slug) throw conflict("Skill was renamed. Retry the operation.");
       return mutate(skill, tx);
     });
-    invalidateCompanySkillInventoryFreshness(db, companyId);
+    invalidateSkillRequestCache(db, companyId);
     return outcome;
   }
 
   async function refreshEditedSkillInventory(skill: CompanySkill, tx: DbOrTransaction) {
     const folder = (await skillFolder(skill, projectRootsOnce(skill.companyId, tx)))!;
-    const inventory = await readSkillInventory(folder,
-      await collectLocalSkillInventory(folder, inferLocalSkillInventoryMode(skill)), skill.markdown);
-    await tx.update(companySkills).set({
-      fileInventory: serializeFileInventory(inventory),
-      trustLevel: deriveTrustLevel(inventory),
-    })
+    const inventory = await captureLocalSkill(folder, inferLocalSkillInventoryMode(skill));
+    await tx.update(companySkills).set({ ...linkedSkillFields(skill, inventory), updatedAt: new Date() })
       .where(and(eq(companySkills.companyId, skill.companyId), eq(companySkills.id, skill.id)));
     return inventory;
   }
@@ -5397,7 +5018,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
           await format.afterUpdate?.(version.id);
         },
       });
-      invalidateCompanySkillInventoryFreshness(db, companyId);
+      invalidateSkillRequestCache(db, companyId);
       return { ...updated, skillId, versionId: saved.version.id,
         language: updated.encoding === "base64" ? null : inferLanguageFromPath(normalizedPath),
         markdown: updated.encoding !== "base64" && isMarkdownPath(normalizedPath), editable: updated.encoding !== "base64" };
@@ -5435,34 +5056,18 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       try {
         await writeSkillFolderFile(folder, normalizedPath, bytes, mode);
 
-        if (normalizedPath === "SKILL.md") {
-          const parsed = parseFrontmatterMarkdown(content);
-          await tx
-            .update(companySkills)
-            .set({
-              name: asString(parsed.frontmatter.name) ?? skill.name,
-              description: asString(parsed.frontmatter.description) ?? skill.description,
-              markdown: content,
-              ...readSkillStoreMetadata(parsed.frontmatter, skill.metadata),
-              updatedAt: new Date(),
-            })
-            .where(eq(companySkills.id, skill.id));
-        } else {
-          await tx
-            .update(companySkills)
-            .set({ updatedAt: new Date() })
-            .where(eq(companySkills.id, skill.id));
-        }
-
         const inventory = await refreshEditedSkillInventory(skill, tx);
-        if (!previousContent?.equals(bytes) || Boolean(previousMode & 0o111) !== Boolean(mode & 0o111)) {
+        if (await installedHash(skill, tx) !== skillSnapshotHash(inventory)) {
           await createVersion(companyId, skillId, {}, actor, {
-            database: tx, skipInventoryRefresh: true, skill, fileInventory: inventory,
+            database: tx, skill, fileInventory: inventory,
           });
         }
 
         const updated = await getById(companyId, skillId, tx);
-        const detail = updated ? await readLoadedSkillFile(updated, normalizedPath, projectRootsOnce(companyId, tx), tx) : null;
+        const file = inventory.find(entry => entry.path === normalizedPath);
+        const detail = updated && file ? { ...file, skillId: updated.id, versionId: updated.currentVersionId,
+          language: file.encoding === "base64" ? null : inferLanguageFromPath(normalizedPath),
+          markdown: file.encoding !== "base64" && isMarkdownPath(normalizedPath), editable: file.encoding !== "base64" } : null;
         if (!detail) throw notFound("Skill file not found");
         await format.afterUpdate?.(updated?.currentVersionId ?? null);
         return detail;
@@ -5501,7 +5106,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       }, actor, { ...publication, expectedVersionId: input.expectedVersionId,
         label: `Deleted ${normalizedPath}${input.target === "folder" ? "/" : ""}`,
       });
-      invalidateCompanySkillInventoryFreshness(db, companyId);
+      invalidateSkillRequestCache(db, companyId);
       return { skillId, path: normalizedPath, target: input.target, deletedPaths, versionId: saved.version.id };
     }
     let backup: { directory: string; folder: SkillFolder; path: string; copy: string } | undefined;
@@ -5564,15 +5169,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
             }
             throw error;
           });
-          await tx
-            .update(companySkills)
-            .set({ updatedAt: new Date() })
-            .where(eq(companySkills.id, skill.id));
-
           const inventory = await refreshEditedSkillInventory(skill, tx);
           const version = await createVersion(companyId, skillId, {
             label: input.target === "folder" ? `Deleted ${normalizedPath}/` : `Deleted ${normalizedPath}`,
-          }, actor, { database: tx, skipInventoryRefresh: true, skill, fileInventory: inventory });
+          }, actor, { database: tx, skill, fileInventory: inventory });
           mutation.savedVersionId = version.id;
 
           return { skillId: skill.id, path: normalizedPath, target: input.target, deletedPaths };
@@ -5618,7 +5218,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   }
 
   async function installUpdate(companyId: string, skillId: string, options: { force?: boolean; expectedVersionId?: string | null } = {}, publication: SkillContentPublication = {}): Promise<CompanySkill | null> {
-    await ensureSkillInventoryCurrent(companyId);
     const skill = await getById(companyId, skillId);
     if (!skill) return null;
     if (options.expectedVersionId !== undefined && options.expectedVersionId !== skill.currentVersionId) throw conflict("Skill version changed. Read the current version before retrying.");
@@ -5669,7 +5268,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   }
 
   async function resetSkill(companyId: string, skillId: string, options: { force?: boolean; expectedVersionId?: string | null } = {}, publication: SkillContentPublication = {}): Promise<CompanySkill | null> {
-    await ensureSkillInventoryCurrent(companyId);
     const skill = await getById(companyId, skillId);
     if (!skill) return null;
     if (skill.sourceType !== "catalog") {
@@ -5693,7 +5291,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         metadata: { ...metadata, userModifiedAt: null, updateHoldReason: null, installedHash: audit.installedHash,
           auditVerdict: audit.verdict, auditCodes: audit.codes, auditScannedAt: audit.scannedAt, auditScanVersion: audit.scanVersion },
       }, { type: "system" }, { ...publication, expectedVersionId: options.expectedVersionId, label: "Reset to installed catalog origin" });
-      invalidateCompanySkillInventoryFreshness(db, companyId);
+      invalidateSkillRequestCache(db, companyId);
       return toCompanySkill(saved.skill);
     }
     const originHash = asString(metadata.originHash);
@@ -5774,7 +5372,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       .returning()
       .then((rows) => rows[0] ?? null);
     if (!row) throw notFound("Skill not found");
-    invalidateCompanySkillInventoryFreshness(db, companyId);
+    invalidateSkillRequestCache(db, companyId);
     const reset = toCompanySkill(row);
     const postAudit = await auditInstalledSkillBytes(reset);
     if (postAudit.installedHash !== originHash || postAudit.verdict === "fail") {
@@ -5851,7 +5449,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     companyId: string,
     input: CompanySkillProjectScanRequest = {},
   ): Promise<CompanySkillProjectScanResult> {
-    await ensureSkillInventoryCurrent(companyId);
     const mode = input.mode ?? "import";
     const selectiveImport = mode === "import" && input.selection !== undefined;
     const projectRows = input.projectIds?.length
@@ -6409,7 +6006,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     input: CompanySkillInstallCatalogRequest,
     publicationForAction: (action: "created" | "updated") => SkillContentPublication = () => ({}),
   ): Promise<CompanySkillInstallCatalogResult> {
-    await ensureSkillInventoryCurrent(companyId);
     const catalogSkill = getCatalogSkillOrThrow(input.catalogSkillId);
     assertCatalogSkillInstallable(catalogSkill);
 
@@ -6472,7 +6068,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       candidateAudit = await auditCatalogSkillSnapshot(companyId, catalogSkill, slug, scratch);
       if (candidateAudit.verdict === "fail") throw unprocessable("Catalog install is blocked by hard-stop audit findings.",
         { updateHoldReason: "audit_hard_stop", audit: candidateAudit });
-      files = await collectVersionFileInventoryFromDirectory({ directory: scratch, project: null });
+      files = await captureLocalSkill({ directory: scratch, project: null }, "full");
     } finally { await fs.rm(scratch, { recursive: true, force: true }); }
     const candidate = await publisher.prepare(companyId, files);
     const markdown = files.find(file => file.path === "SKILL.md")!.content;
@@ -6529,55 +6125,9 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         await requestedPublication.afterPublish?.(tx, skill, version);
       },
     });
-    invalidateCompanySkillInventoryFreshness(db, companyId);
+    invalidateSkillRequestCache(db, companyId);
     return { action: existingByKey ? "updated" : "created", skill: toCompanySkill(saved.skill), catalogSkill,
       warnings: candidateAudit.findings.map(finding => finding.message) };
-  }
-
-  async function cacheProjectSkillFiles(companyId: string, skill: CompanySkill, files: CompanySkillVersionFileInventoryEntry[]) {
-    const contents = new Map(files.map((file) => [file.path, skillFileBytes(file)]));
-    return (await resolveRuntimeSkillCache(runtimeSkillFilesCacheSpec(resolveManagedSkillsRoot(companyId), skill.id, files),
-      async (relativePath) => contents.get(relativePath)!, true,
-      async () => (await getById(companyId, skill.id))?.key === skill.key))!;
-  }
-
-  async function materializeRuntimeSkillFiles(companyId: string, skill: CompanySkill) {
-    const runtimeRoot = path.resolve(resolveManagedSkillsRoot(companyId), "__runtime__");
-    const skillDir = path.resolve(runtimeRoot, buildSkillRuntimeName(skill.key, skill.slug));
-    await fs.rm(skillDir, { recursive: true, force: true });
-    await fs.mkdir(skillDir, { recursive: true });
-
-    let wroteSkillFile = false;
-    const roots = projectRootsOnce(companyId, db);
-    for (const entry of skill.fileInventory) {
-      const normalizedPath = normalizePortablePath(entry.path);
-      const detail = await readLoadedSkillFile(skill, normalizedPath, roots, db);
-      const content = detail?.content ?? (normalizedPath === "SKILL.md" ? skill.markdown : null);
-      if (content === null) throw unprocessable("Declared skill file is unavailable");
-      const resolved = resolveVersionSnapshotPath(skillDir, entry.path);
-      if (!resolved) throw unprocessable("Invalid skill file path");
-      const targetPath = resolved.targetPath;
-      await fs.mkdir(path.dirname(targetPath), { recursive: true });
-      await fs.writeFile(targetPath, content, "utf8");
-      if (normalizedPath === "SKILL.md") wroteSkillFile = true;
-    }
-
-    if (!wroteSkillFile) {
-      await fs.rm(skillDir, { recursive: true, force: true });
-      throw unprocessable("Company skill could not be materialized because its stored SKILL.md copy is missing.");
-    }
-
-    return skillDir;
-  }
-
-  function resolveVersionSnapshotPath(skillDir: string, relativePath: string) {
-    const normalizedPath = normalizePortablePath(relativePath);
-    if (!normalizedPath) return null;
-    const targetPath = path.resolve(skillDir, normalizedPath);
-    if (targetPath !== skillDir && !targetPath.startsWith(`${skillDir}${path.sep}`)) {
-      throw unprocessable(`Skill version file path is invalid: ${relativePath}`);
-    }
-    return { normalizedPath, targetPath };
   }
 
   async function runtimeVersionInventory(companyId: string, version: CompanySkillVersionSummary) {
@@ -6588,7 +6138,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     return repositorySkillProjection(await packageReader.files(companyId, row.repositorySnapshotId, true), row.repositorySkillPath, row.repositoryWrapper);
   }
 
-  async function materializeVersionSnapshot(companyId: string, skill: CompanySkill, version: StoredSkillVersion): Promise<string> {
+  async function materializeVersionSnapshot(companyId: string, skill: Pick<CompanySkill, "id">, version: StoredSkillVersion): Promise<string> {
     return executionContent.withReadableVersion({ companyId, skillId: skill.id, versionId: version.id }, async directory => directory);
   }
 
@@ -6597,143 +6147,71 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     return path.resolve(runtimeRoot, buildSkillRuntimeName(skill.key, skill.slug));
   }
 
+  type RuntimeSkill = Pick<CompanySkill, "id" | "key" | "name" | "slug" | "metadata" | "sourceType" | "sourceLocator" | "currentVersionId"> & { markdown?: string };
+
+  function runtimeSelection(companyId: string, skill: RuntimeSkill, pinned?: string | null): RuntimeSkillVersionSelection {
+    const versionId = pinned ?? skill.currentVersionId;
+    if (!versionId && skill.sourceType === "managed") throw unprocessable("Managed skill has no committed version.");
+    return {
+      companyId, skillId: skill.id, key: skill.key, runtimeName: buildSkillRuntimeName(skill.key, skill.slug),
+      versionId, currentVersionId: skill.currentVersionId,
+    };
+  }
+
+  function unavailableSource(skill: RuntimeSkill, pinned?: string | null) {
+    return !pinned && (remoteSourceUnavailable(skill) || (skill.sourceType === "local_path"
+      && skill.metadata?.sourceKind !== "paperclip_bundled" && getMissingSourceMarker(skill.metadata)?.reason === "local_source_missing"));
+  }
+
   async function resolveRuntimeSkillSource(
-    companyId: string,
-    skill: CompanySkill,
+    skill: RuntimeSkill,
+    selection: RuntimeSkillVersionSelection,
     options: RuntimeSkillEntryOptions,
-    roots: () => Promise<string[]>,
-  ): Promise<RuntimeSkillSourceResolution | null> {
-    if (remoteSourceUnavailable(skill) && !options.versionSelections?.get(skill.key)) {
+    readOnlyOwners?: ReadonlyMap<string, string>,
+  ): Promise<RuntimeSkillSourceResolution> {
+    const { companyId, versionId } = selection;
+    if (unavailableSource(skill, options.versionSelections?.get(skill.key))) {
       return { status: "missing", source: resolveRuntimeSkillMaterializedPath(companyId, skill), detail: buildMissingRuntimeSourceDetail(skill) };
     }
-    const selectedVersionId = options.versionSelections?.get(skill.key)
-      ?? (options.snapshotLatest || skill.sourceType !== "local_path" || skill.metadata?.sourceKind === "paperclip_bundled" || (skill.metadata?.skillSourceId && skill.metadata?.snapshotHash) || skill.accessSourceId ? skill.currentVersionId : null);
-    if (selectedVersionId) {
-      const versionPath = path.resolve(resolveManagedSkillsRoot(companyId), "__versions__", skill.id, selectedVersionId);
-      const version = await measureRunPhase("skills.version.read", () => readVersionMetadata(companyId, skill.id, selectedVersionId));
-      if (!version) {
-        return {
-          status: "missing",
-          source: versionPath,
-          detail: "The selected skill version no longer exists.",
-        };
-      }
-      if (options.admittedVersionsOnly) return { status: "available", source: versionPath };
-      // A failed snapshot materialization must surface as a "missing" entry
-      // with the real cause — a silent drop makes the skill vanish from the
-      // runtime while the library still shows it installed.
-      try {
-        if (options.materializeMissing === false && !options.snapshotLatest) {
-          // Agent settings enumerate the library, including unselected skills.
-          // Execution, rather than browsing, validates the repository bytes.
-          try {
-            await ensureSkillCacheDirectory(versionPath);
-            const entrypoint = await fs.lstat(path.join(versionPath, "SKILL.md"));
-            if (!entrypoint.isFile() || entrypoint.isSymbolicLink()) throw unprocessable("Unsafe skill cache entrypoint.");
-            return { status: "available", source: versionPath };
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-            return { status: "missing", source: versionPath,
-              detail: "The selected skill version will be materialized on the next run." };
-          }
-        }
-        if (options.publishVersion) {
-          const published = await measureRunPhase("skills.version.materialize", () => options.publishVersion!(packageDb, version, skill.markdown));
-          return { status: "available", ...published };
-        }
-        const versionSource = await measureRunPhase("skills.version.materialize", () => materializeVersionSnapshot(companyId, skill, version));
-        if (versionSource) return { status: "available", source: versionSource };
-        return { status: "missing", source: versionPath, detail: "The selected skill version produced no files." };
-      } catch (error) {
-        if (isStorageUnavailableError(error)) throw error;
-        return {
-          status: "missing",
-          source: versionPath,
-          detail: `Failed to materialize the selected skill version: ${error instanceof Error ? error.message : String(error)}`,
-        };
-      }
-    }
-
-    if (skill.sourceType !== "local_path" || skill.metadata?.sourceKind === "paperclip_bundled") {
+    if (!versionId) {
       return { status: "missing", source: resolveRuntimeSkillMaterializedPath(companyId, skill),
         detail: "This installation has no committed version. Complete legacy conversion before execution." };
     }
-    const folder = await skillFolder(skill, roots);
-    if (folder && await isUsableSkillFolder(folder)) {
-      if (!folder.project) return { status: "available", source: folder.directory };
-      const reading = readSkill("continue");
-      const files = await readSkillInventory(folder,
-        await collectLocalSkillInventory(folder, inferLocalSkillInventoryMode(skill), reading), skill.markdown, reading);
-      if (reading.leftOut.length > 0) await options.onFilesLeftOut?.(describeLeftOutSkillFiles(skill.name, reading.leftOut));
-      try {
-        return { status: "available", source: await cacheProjectSkillFiles(companyId, skill, files) };
-      } catch (error) {
-        return { status: "missing", source: resolveRuntimeSkillMaterializedPath(companyId, skill),
-          detail: `Failed to materialize skill files: ${error instanceof Error ? error.message : String(error)}` };
-      }
-    }
-
-    if (folder?.project && skill.markdown && options.materializeMissing !== false && await isSkillPathOutside(folder)) {
-      const files = await readSkillInventory(folder, [{ path: "SKILL.md", kind: "skill" }], skill.markdown, readSkill("continue"));
-      if (files.length > 0) {
-        await options.onFilesLeftOut?.(describeLeftOutSkillFolder(skill.name));
+    const source = path.resolve(resolveManagedSkillsRoot(companyId), "__versions__", skill.id, versionId);
+    const version = readOnlyOwners ? null
+      : await measureRunPhase("skills.version.read", () => readVersionMetadata(companyId, skill.id, versionId));
+    if (readOnlyOwners ? readOnlyOwners.get(versionId) !== skill.id : !version) return { status: "missing", source, detail: "The selected skill version no longer exists." };
+    if (options.admittedVersionsOnly) return { status: "available", source };
+    try {
+      if (!version || (options.materializeMissing === false && !options.snapshotLatest)) {
+        // Browsing checks only the cache. Execution validates the immutable package.
         try {
-          return { status: "available", source: await cacheProjectSkillFiles(companyId, skill, files) };
+          await ensureSkillCacheDirectory(source);
+          const entrypoint = await fs.lstat(path.join(source, "SKILL.md"));
+          if (!entrypoint.isFile() || entrypoint.isSymbolicLink()) throw unprocessable("Unsafe skill cache entrypoint.");
+          return { status: "available", source };
         } catch (error) {
-          return { status: "missing", source: resolveRuntimeSkillMaterializedPath(companyId, skill),
-            detail: `Failed to materialize skill files: ${error instanceof Error ? error.message : String(error)}` };
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          return { status: "missing", source, detail: "The selected skill version will be materialized on the next run." };
         }
       }
-    }
-
-    try {
-      const cache = runtimeSkillCacheSpec(resolveManagedSkillsRoot(companyId), skill);
-      if (cache) {
-        const cachedSource = await resolveRuntimeSkillCache(cache,
-          async (relativePath) => (await readLoadedSkillFile(skill, relativePath, roots, db)).content,
-          options.materializeMissing !== false,
-          async () => (await getById(companyId, skill.id))?.key === skill.key);
-        return cachedSource
-          ? { status: "available", source: cachedSource }
-          : { status: "missing", source: path.join(cache.entry, "files"), detail: buildMissingRuntimeSourceDetail(skill) };
+      if (options.publishVersion) {
+        const published = await measureRunPhase("skills.version.materialize", () => options.publishVersion!(packageDb, version, skill.markdown ?? ""));
+        return { status: "available", ...published };
       }
+      const directory = await measureRunPhase("skills.version.materialize", () => materializeVersionSnapshot(companyId, skill, version));
+      return { status: "available", source: directory };
     } catch (error) {
       if (isStorageUnavailableError(error)) throw error;
-      return {
-        status: "missing", source: resolveRuntimeSkillMaterializedPath(companyId, skill),
-        detail: `Failed to materialize skill files: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      return { status: "missing", source, detail: `Failed to materialize the selected skill version: ${error instanceof Error ? error.message : String(error)}` };
     }
+  }
 
-    if (options.materializeMissing === false) {
-      const materializedPath = resolveRuntimeSkillMaterializedPath(companyId, skill);
-      const materializedSource = await resolveExistingSkillDirectory(materializedPath);
-      if (materializedSource) return { status: "available", source: materializedSource };
-      return {
-        status: "missing",
-        source: materializedPath,
-        detail: buildMissingRuntimeSourceDetail(skill),
-      };
-    }
-
-    // Same contract as above: a materialization failure becomes a structured
-    // "missing" resolution carrying the underlying error, so snapshots and the
-    // UI can show the skill as broken instead of pretending it does not exist.
-    try {
-      const materializedSource = await materializeRuntimeSkillFiles(companyId, skill);
-      if (materializedSource) return { status: "available", source: materializedSource };
-      return {
-        status: "missing",
-        source: resolveRuntimeSkillMaterializedPath(companyId, skill),
-        detail: buildMissingRuntimeSourceDetail(skill),
-      };
-    } catch (error) {
-      return {
-        status: "missing",
-        source: resolveRuntimeSkillMaterializedPath(companyId, skill),
-        detail: `Failed to materialize skill files: ${error instanceof Error ? error.message : String(error)}`,
-      };
-    }
+  function runtimeEntry(selection: RuntimeSkillVersionSelection, { status, detail, ...source }: RuntimeSkillSourceResolution): PaperclipSkillEntry {
+    return {
+      key: selection.key, runtimeName: selection.runtimeName, versionId: selection.versionId,
+      currentVersionId: selection.currentVersionId, ...source, sourceStatus: status, missingDetail: detail ?? null,
+    };
   }
 
   async function listRuntimeSkillEntries(
@@ -6777,19 +6255,14 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       });
     }
     const columns = { accessSourceId: companySkills.accessSourceId };
-    let installed = requested?.size && visibility().canReadCompany(companyId) ? await db.select(columns)
+    const installed = requested?.size && visibility().canReadCompany(companyId) ? await db.select(columns)
       .from(companySkills).where(and(eq(companySkills.companyId, companyId), inArray(companySkills.key, [...requested]))) : [];
-    if (requested && installed.some(skill => skill.accessSourceId !== null)) {
-      installed = await db.select(columns).from(companySkills).where(and(eq(companySkills.companyId, companyId),
-        inArray(companySkills.key, [...requested]), await visibility().condition(companyId)));
-    }
-    const preparedSelection = requested && installed.length === requested.size;
-    if (!preparedSelection) {
-      await measureRunPhase("skills.inventory", () => ensureSkillInventoryCurrent(companyId, { force: true }));
-    }
-    const resolve = async (selected: RuntimeSkillEntryOptions) => prepare(
-      preparedSelection ? { ...selected, onlyKeys: requested } : selected,
-      Boolean(preparedSelection && installed.every(skill => skill.accessSourceId === null)),
+    // Older adapter configurations can name a skill by runtime name.
+    // Resolve those aliases against visible rows when an exact key is absent.
+    const exact = requested && installed.length === requested.size;
+    const resolve = (selected: RuntimeSkillEntryOptions) => prepare(
+      exact ? { ...selected, onlyKeys: requested } : selected,
+      Boolean(exact && installed.every(skill => skill.accessSourceId === null)),
     );
     // Runtime assets use their own per-digest publication and retention.
     // Only directory consumers need the version-cache lease through consume.
@@ -6840,89 +6313,19 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       }
     }
 
-    const roots = projectRootsOnce(companyId, db);
-    const selected: Array<{ skill: CompanySkill; selection: RuntimeSkillVersionSelection; installedResolution: RuntimeSkillSourceResolution | null }> = [];
-    for (let skill of skills) {
-      if (selectedKeys && !selectedKeys.has(skill.key)) continue;
-      let installedResolution: RuntimeSkillSourceResolution | null = null;
-      const unpinned = !options.versionSelections?.get(skill.key);
-      if (unpinned && skill.metadata?.skillSourceState === "removed") continue;
-      const followsLocalFolder = Boolean(options.snapshotLatest && unpinned && skill.sourceType === "local_path"
-        && skill.metadata?.sourceKind !== "paperclip_bundled");
-      const installedFolder = followsLocalFolder ? await skillFolder(skill, roots) : null;
-      const installedDirectory = installedFolder && await isUsableSkillFolder(installedFolder) ? installedFolder.directory : null;
-      if (installedDirectory) await keepRealDirectory(skill, installedFolder!, db);
-      const isFolderOutside = installedFolder !== null && !installedDirectory && await isSkillPathOutside(installedFolder);
-      if (isFolderOutside) await options.onFilesLeftOut?.(describeLeftOutSkillFolder(skill.name));
-      const installedVersion = installedDirectory && skill.currentVersionId
-        ? await readVersionMetadata(companyId, skill.id, skill.currentVersionId) : null;
-      const installedManifest = installedVersion?.packageSnapshotId
-        ? await packages.manifest(companyId, installedVersion.packageSnapshotId) : null;
-      const installedUnchanged = installedDirectory && installedVersion && installedManifest
-        && skillVersionUsesWholePackage(installedVersion, installedManifest)
-        ? await verifyFileManifest(installedDirectory, installedManifest.files)
-        : false;
-      if (followsLocalFolder && !installedUnchanged && (!skill.currentVersionId || installedDirectory)) {
-        // Capture installed bytes only. Older remote imports can have no
-        // version yet; execution must not fetch their missing files upstream.
-        const installed: RuntimeSkillSourceResolution | null = installedDirectory ? { status: "available", source: installedDirectory }
-          : await resolveRuntimeSkillSource(companyId, skill, { ...options, snapshotLatest: false, materializeMissing: false }, roots);
-        const reading = readSkill("continue");
-        const inventory = installed?.status === "available"
-          ? await collectVersionFileInventoryFromDirectory(
-            installedDirectory ? installedFolder! : { directory: installed.source, project: null }, skill.markdown, reading)
-          : (isFolderOutside || skill.fileInventory.length === 1 && skill.fileInventory[0]?.path === "SKILL.md") && skill.markdown
-            ? [{ path: "SKILL.md", kind: "skill" as const, content: skill.markdown }] : null;
-        const expected = inferLocalSkillInventoryMode(skill) === "project_root"
-          ? reading.leftOut.filter((file) => isProjectRootSkillPath(file.path)) : reading.leftOut;
-        if (expected.length > 0) await options.onFilesLeftOut?.(describeLeftOutSkillFiles(skill.name, expected));
-        if (inventory) {
-          const previous = installedVersion ?? (skill.currentVersionId ? await readVersionMetadata(companyId, skill.id, skill.currentVersionId) : null);
-          const previousHash = previous?.packageSnapshotId && skillVersionUsesWholePackage(previous,
-            installedManifest ?? await packages.manifest(companyId, previous.packageSnapshotId))
-            ? (await packages.descriptor(companyId, previous.packageSnapshotId)).contentHash
-            : previous ? skillSnapshotHash(await packages.versionFiles(previous)) : null;
-          if (previousHash !== skillSnapshotHash(inventory)) {
-            const version = await createVersion(companyId, skill.id, { label: "Execution snapshot" }, { type: "system" },
-              { skipInventoryRefresh: true, skill, fileInventory: inventory });
-            skill = { ...skill, currentVersionId: version.id };
-          }
-        } else installedResolution = installed;
-      }
-      const versionId = options.versionSelections?.get(skill.key)
-        ?? (options.snapshotLatest || skill.sourceType !== "local_path" || skill.metadata?.sourceKind === "paperclip_bundled" || skill.accessSourceId ? skill.currentVersionId : null);
-      if (skill.sourceType === "managed" && !versionId) throw unprocessable("Managed skill has no committed version.");
-      selected.push({ skill, installedResolution, selection: {
-        companyId, skillId: skill.id, key: skill.key, runtimeName: buildSkillRuntimeName(skill.key, skill.slug),
-        versionId, currentVersionId: skill.currentVersionId, followsLocalFolder,
-      } });
-    }
+    const selected = skills.flatMap(skill => {
+      if (selectedKeys && !selectedKeys.has(skill.key)) return [];
+      const pinned = options.versionSelections?.get(skill.key);
+      if (!pinned && skill.metadata?.skillSourceState === "removed") return [];
+      // A missing installation must not become an automatic pin on resume.
+      if (options.selectVersions && unavailableSource(skill, pinned)) return [];
+      return [{ skill, selection: runtimeSelection(companyId, skill, pinned) }];
+    });
     const admitted = await options.selectVersions?.(selected.map(item => item.selection));
     const admittedItems = selected.filter(({ selection }) => !admitted || admitted.has(selection.key));
-    const resolvedEntries = await mapWithConcurrency(
-      admittedItems,
-      8,
-      async ({ skill, selection, installedResolution }): Promise<PaperclipSkillEntry | null> => {
-        const sourceResolution = installedResolution ?? await resolveRuntimeSkillSource(companyId, skill, {
-          ...options, ...(options.snapshotLatest ? { materializeMissing: false } : {}),
-          versionSelections: new Map([[selection.key, selection.versionId]]),
-        }, roots);
-        if (!sourceResolution) return null;
-        const { status, detail, ...source } = sourceResolution;
-        return {
-          key: selection.key,
-          runtimeName: selection.runtimeName,
-          versionId: selection.versionId,
-          currentVersionId: selection.currentVersionId,
-          ...source,
-          sourceStatus: status,
-          missingDetail: detail ?? null,
-        };
-      },
-    );
-    const out = resolvedEntries.filter((entry): entry is PaperclipSkillEntry => entry !== null);
-    out.sort((left, right) => left.key.localeCompare(right.key));
-    return out;
+    const entries = await mapWithConcurrency(admittedItems, 8,
+      async ({ skill, selection }) => runtimeEntry(selection, await resolveRuntimeSkillSource(skill, selection, options)));
+    return entries.sort((left, right) => left.key.localeCompare(right.key));
   }
 
   async function importPackageFiles(
@@ -6932,10 +6335,8 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       onConflict?: PackageSkillConflictStrategy;
       /** Managed plugin namespaces may share a slug while retaining separate canonical records. */
       allowSlugCollision?: boolean;
-      skipInventoryRefresh?: boolean;
     },
   ): Promise<ImportPackageSkillResult[]> {
-    if (!options?.skipInventoryRefresh) await ensureSkillInventoryCurrent(companyId);
     const normalizedFiles = normalizePackageFileMap(files);
     const importedSkills = readInlineSkillImports(companyId, normalizedFiles);
     if (importedSkills.length === 0) return [];
@@ -7156,47 +6557,50 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         metadata,
         updatedAt: new Date(),
       };
-      const files = options.snapshots?.get(skill.key);
-      if (files) {
-        const candidate = await publisher.prepareSnapshot(companyId, files, {
-          creatingCompany: options.creatingCompany,
-          // Plugin installation already holds a transaction on the caller's pool.
-          database: database === packageDb ? undefined : database,
-        });
-        const publish = (database: DbOrTransaction, base: CompanySkill | null) => {
-          const content = database === db ? publisher : publisherFor(database);
-          return content.install(base, candidate, values, options.publication);
-        };
-        const saved = !existing && incomingKind === "paperclip_bundled"
-          ? await database.transaction(async tx => {
-            await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${companyId}:${skill.slug}`}, 0))`);
-            const concurrent = await getByKey(companyId, skill.key, tx, options);
-            return concurrent?.currentVersionId ? concurrent : toCompanySkill((await publish(tx, concurrent)).skill);
-          })
-          : toCompanySkill((await publish(database, existing)).skill);
-        out.push(saved);
-        continue;
+      const linked = skill.sourceType === "local_path" && incomingKind !== "paperclip_bundled" && incomingKind !== "managed_local";
+      let files = options.snapshots?.get(skill.key);
+      if (linked && !files) {
+        const folder = await skillFolder({ ...skill, companyId }, projectRootsOnce(companyId, database));
+        if (!folder) throw unprocessable("Local skill source is unavailable.");
+        files = await captureLocalSkill(folder, inferLocalSkillInventoryMode(skill)).catch(error => { throw skillImportError(error); });
+        if (files.find(file => file.path === "SKILL.md")?.content !== skill.markdown) {
+          throw conflict("The skill changed during import. Import it again.");
+        }
+        values.sourceLocator = folder.realDirectory ?? skill.sourceLocator;
+        values.fileInventory = serializeFileInventory(files);
+        values.trustLevel = deriveTrustLevel(files);
+        if (existing && importedSkillPersistValuesMatchExisting(existing, values)
+          && await installedHash(existing, database) === skillSnapshotHash(files)) {
+          out.push(existing);
+          continue;
+        }
       }
-      if (existing && importedSkillPersistValuesMatchExisting(existing, values)) {
-        out.push(existing);
-        continue;
-      }
-      const row = existing
-        ? await database
-          .update(companySkills)
-          .set(values)
-          .where(eq(companySkills.id, existing.id))
-          .returning()
-          .then((rows) => rows[0] ?? null)
-        : await database
-          .insert(companySkills)
-          .values(values)
-          .returning()
-          .then((rows) => rows[0] ?? null);
-      if (!row) throw notFound("Failed to persist company skill");
-      out.push(toCompanySkill(row));
+      if (!files) throw unprocessable("Missing skill contents for installation.");
+      const candidate = await publisher.prepareSnapshot(companyId, files, {
+        creatingCompany: options.creatingCompany,
+        // Plugin installation already holds a transaction on the caller's pool.
+        database: database === packageDb ? undefined : database,
+      });
+      const publish = (database: DbOrTransaction, base: CompanySkill | null) => {
+        const content = database === db ? publisher : publisherFor(database);
+        return content.install(base, candidate, values, linked || base?.sourceType === "local_path" ? {
+          ...options.publication,
+          beforeLock: async tx => {
+            await notifyDeliveryWork(tx, DELIVERY_QUEUES.localSkills, companyId);
+            await options.publication?.beforeLock?.(tx);
+          },
+        } : options.publication);
+      };
+      const saved = !existing && incomingKind === "paperclip_bundled"
+        ? await database.transaction(async tx => {
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${companyId}:${skill.slug}`}, 0))`);
+          const concurrent = await getByKey(companyId, skill.key, tx, options);
+          return concurrent?.currentVersionId ? concurrent : toCompanySkill((await publish(tx, concurrent)).skill);
+        })
+        : toCompanySkill((await publish(database, existing)).skill);
+      out.push(saved);
     }
-    invalidateCompanySkillInventoryFreshness(db, companyId);
+    invalidateSkillRequestCache(db, companyId);
     return out;
   }
 
@@ -7267,7 +6671,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   }
 
   async function importFromSource(companyId: string, source: string): Promise<CompanySkillImportResult> {
-    await ensureSkillInventoryCurrent(companyId);
     const parsed = parseSkillImportSourceInput(source);
     const local = !/^https?:\/\//i.test(parsed.resolvedSource);
     if (local) {
@@ -7520,26 +6923,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     };
   }
 
-  async function ensureRunSkillVersion(
-    companyId: string,
-    skill: CompanySkill,
-    actor: SkillActor | null,
-  ): Promise<CompanySkillVersion> {
-    const currentVersion = skill.currentVersionId ? await getVersion(companyId, skill.id, skill.currentVersionId) : null;
-    // A repository version's authored inventory intentionally differs from
-    // its portable runtime tree. The pinned repository already fixes both.
-    if (currentVersion?.repositorySnapshotId) return currentVersion;
-    const currentSnapshot = serializeVersionFileInventory(await collectVersionFileInventory(companyId, skill));
-    if (currentSnapshot.length === 0) {
-      throw unprocessable("Cannot run a skill test for a skill with zero files.");
-    }
-
-    if (!currentVersion || !versionInventorySnapshotEqual(currentVersion.fileInventory, currentSnapshot)) {
-      return createVersion(companyId, skill.id, { label: "Auto version for test run" }, actor);
-    }
-    return currentVersion;
-  }
-
   function snapshotAgentConfig(agent: Awaited<ReturnType<typeof agents.getById>>) {
     if (!agent) return {};
     const adapterConfig = isPlainRecord(agent.adapterConfig) ? agent.adapterConfig : {};
@@ -7599,7 +6982,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     companyId: string,
     skillId: string,
     input: CompanySkillTestRunCreateRequest,
-    actor: SkillActor | null,
+    _actor: SkillActor | null,
     deps: {
       createHarnessIssue: (issue: {
         id: string;
@@ -7640,11 +7023,12 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const inputSnapshot = (sourceInput?.content ?? input.content ?? "").trim();
     if (!inputSnapshot) throw unprocessable("Test input content cannot be empty.");
 
-    // Re-run pins the viewed run's version so the new run reproduces the same
-    // snapshots; a plain run auto-snapshots the live head.
-    const version = input.skillVersionId
-      ? await getVersion(companyId, skillId, input.skillVersionId)
-      : await ensureRunSkillVersion(companyId, skill, actor);
+    if (!input.skillVersionId && (skill.metadata?.skillSourceState === "removed" || unavailableSource(skill))) {
+      throw unprocessable("This skill is unavailable. Restore its source or select a published version.");
+    }
+    const versionId = input.skillVersionId ?? skill.currentVersionId;
+    if (!versionId) throw unprocessable("This installation has no committed version.");
+    const version = await readVersionMetadata(companyId, skillId, versionId);
     if (!version) throw notFound("Skill version not found");
     const runId = randomUUID();
     const issueId = randomUUID();
@@ -8124,7 +7508,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         forkedByAgentId: actor.type === "agent" ? actor.agentId ?? null : null,
       },
     }, actor, { label: "Editable copy" });
-    invalidateCompanySkillInventoryFreshness(db, skill.companyId);
+    invalidateSkillRequestCache(db, skill.companyId);
     return saved;
   }
 
@@ -8132,6 +7516,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     companyId: string, skillIds: string[],
     onDelete?: (tx: DbTransaction, deleted: CompanySkill[]) => Promise<void>,
     beforeDelete?: (tx: DbTransaction) => Promise<void>,
+    missing?: CompanySkill,
   ): Promise<CompanySkill[]> {
     const initial = (await Promise.all([...new Set(skillIds)].sort().map(id => getById(companyId, id))))
       .filter((skill): skill is CompanySkill => Boolean(skill));
@@ -8167,6 +7552,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       try {
         return await db.transaction(async tx => {
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillPackages);
+          if (initial.some(skill => skill.sourceType === "local_path")) await notifyDeliveryWork(tx, DELIVERY_QUEUES.localSkills, companyId);
           if (initial.length) await notifySkillVersionRetention(tx, companyId);
           await beforeDelete?.(tx);
           const deleted: CompanySkill[] = [];
@@ -8175,6 +7561,11 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
             const skill = await getById(companyId, before.id, tx);
             if (!skill) continue;
             if (skill.slug !== before.slug) throw conflict("Skill changed during deletion. Retry the request.");
+            if (missing) {
+              const folder = await skillFolder(skill, projectRootsOnce(companyId, tx));
+              if (skill.currentVersionId !== missing.currentVersionId || skill.sourceLocator !== missing.sourceLocator
+                || !folder || await isSkillPathOutside(folder) || !await isLocalSkillMissing(folder)) continue;
+            }
             await assertUnused(skill, tx);
             if (skill.sourceType !== "managed") {
               await fs.rm(resolveRuntimeSkillMaterializedPath(companyId, skill), { recursive: true, force: true });
@@ -8212,7 +7603,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         logger.warn({ err: error, companyId }, "Skill deleted; quarantined source cleanup failed");
       });
     }
-    invalidateCompanySkillInventoryFreshness(db, companyId);
+    invalidateSkillRequestCache(db, companyId);
     return deleted;
   }
 
@@ -8234,25 +7625,16 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       .where(and(eq(companySkills.companyId, companyId), await visibility().condition(companyId)))
       .orderBy(asc(companySkills.name), asc(companySkills.key));
 
-    const skills: Array<CompanySkillListRow & { accessSourceId: string | null }> = visibleRows.filter(entry =>
+    const skills = visibleRows.filter(entry =>
       options.versionSelections?.get(entry.key) || !isPlainRecord(entry.metadata) || entry.metadata.skillSourceState !== "removed",
-    ).map((entry) => ({
-      ...toCompanySkillListRow(entry as CompanySkillListDbRow),
-      accessSourceId: entry.accessSourceId ?? null,
-    }));
+    ).map(entry => toCompanySkillListRow(entry as CompanySkillListDbRow));
 
     const pinnedEntries = Array.from(options.versionSelections ?? []).filter(
       (entry): entry is [string, string] => Boolean(entry[1]),
     );
     const neededVersionIds = new Set<string>(pinnedEntries.map(([, versionId]) => versionId));
     for (const skill of skills) {
-      const selectedVersionId = options.versionSelections?.get(skill.key)
-        ?? (skill.sourceType !== "local_path"
-          || skill.metadata?.sourceKind === "paperclip_bundled"
-          || (skill.metadata?.skillSourceId && skill.metadata?.snapshotHash)
-          || skill.accessSourceId
-          ? skill.currentVersionId
-          : null);
+      const selectedVersionId = options.versionSelections?.get(skill.key) ?? skill.currentVersionId;
       if (selectedVersionId) neededVersionIds.add(selectedVersionId);
     }
 
@@ -8284,10 +7666,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
             await visibility().condition(companyId),
           ));
         for (const row of extraRows) {
-          const parsed = {
-            ...toCompanySkillListRow(row as CompanySkillListDbRow),
-            accessSourceId: row.accessSourceId ?? null,
-          };
+          const parsed = toCompanySkillListRow(row as CompanySkillListDbRow);
           skillsById.set(parsed.id, parsed);
         }
       }
@@ -8306,175 +7685,11 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       }
     }
 
-    const managedRoot = resolveManagedSkillsRoot(companyId);
-
-    const resolvedEntries = await Promise.all(
-      skills.map(async (skill): Promise<PaperclipSkillEntry | null> => {
-        const runtimeName = buildSkillRuntimeName(skill.key, skill.slug);
-        const pinnedVersionId = options.versionSelections?.get(skill.key) ?? null;
-        const versionId = pinnedVersionId
-          ?? (skill.sourceType !== "local_path"
-            || skill.metadata?.sourceKind === "paperclip_bundled"
-            || skill.accessSourceId
-            ? skill.currentVersionId
-            : null);
-        if (skill.sourceType === "managed" && !versionId) {
-          throw unprocessable("Managed skill has no committed version.");
-        }
-
-        if (remoteSourceUnavailable(skill) && !pinnedVersionId) {
-          return {
-            key: skill.key,
-            runtimeName,
-            versionId,
-            currentVersionId: skill.currentVersionId,
-            source: resolveRuntimeSkillMaterializedPath(companyId, skill),
-            sourceStatus: "missing",
-            missingDetail: buildMissingRuntimeSourceDetail(skill),
-          };
-        }
-
-        const selectedVersionId = pinnedVersionId
-          ?? (skill.sourceType !== "local_path"
-            || skill.metadata?.sourceKind === "paperclip_bundled"
-            || (skill.metadata?.skillSourceId && skill.metadata?.snapshotHash)
-            || skill.accessSourceId
-            ? skill.currentVersionId
-            : null);
-
-        if (selectedVersionId) {
-          const versionPath = path.resolve(managedRoot, "__versions__", skill.id, selectedVersionId);
-          if (versionOwnerById.get(selectedVersionId) !== skill.id) {
-            return {
-              key: skill.key,
-              runtimeName,
-              versionId,
-              currentVersionId: skill.currentVersionId,
-              source: versionPath,
-              sourceStatus: "missing",
-              missingDetail: "The selected skill version no longer exists.",
-            };
-          }
-          try {
-            await ensureSkillCacheDirectory(versionPath);
-            const entrypoint = await fs.lstat(path.join(versionPath, "SKILL.md"));
-            if (!entrypoint.isFile() || entrypoint.isSymbolicLink()) {
-              throw unprocessable("Unsafe skill cache entrypoint.");
-            }
-            return {
-              key: skill.key,
-              runtimeName,
-              versionId,
-              currentVersionId: skill.currentVersionId,
-              source: versionPath,
-              sourceStatus: "available",
-              missingDetail: null,
-            };
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-              return {
-                key: skill.key,
-                runtimeName,
-                versionId,
-                currentVersionId: skill.currentVersionId,
-                source: versionPath,
-                sourceStatus: "missing",
-                missingDetail: "The selected skill version will be materialized on the next run.",
-              };
-            }
-            return {
-              key: skill.key,
-              runtimeName,
-              versionId,
-              currentVersionId: skill.currentVersionId,
-              source: versionPath,
-              sourceStatus: "missing",
-              missingDetail: `Failed to materialize the selected skill version: ${error instanceof Error ? error.message : String(error)}`,
-            };
-          }
-        }
-
-        if (skill.sourceType !== "local_path" || skill.metadata?.sourceKind === "paperclip_bundled") {
-          return {
-            key: skill.key,
-            runtimeName,
-            versionId,
-            currentVersionId: skill.currentVersionId,
-            source: resolveRuntimeSkillMaterializedPath(companyId, skill),
-            sourceStatus: "missing",
-            missingDetail: "This installation has no committed version. Complete legacy conversion before execution.",
-          };
-        }
-
-        const existingLocalDir = await resolveExistingSkillDirectory(normalizeSkillDirectory(skill));
-        if (existingLocalDir) {
-          return {
-            key: skill.key,
-            runtimeName,
-            versionId,
-            currentVersionId: skill.currentVersionId,
-            source: existingLocalDir,
-            sourceStatus: "available",
-            missingDetail: null,
-          };
-        }
-
-        const cache = runtimeSkillCacheSpec(managedRoot, { ...skill, markdown: "" });
-        if (cache) {
-          const cachedSource = await resolveRuntimeSkillCache(
-            cache,
-            async () => { throw new Error("Read-only skill listing must not materialize cache files."); },
-            false,
-            async () => true,
-          );
-          return cachedSource
-            ? {
-                key: skill.key,
-                runtimeName,
-                versionId,
-                currentVersionId: skill.currentVersionId,
-                source: cachedSource,
-                sourceStatus: "available",
-                missingDetail: null,
-              }
-            : {
-                key: skill.key,
-                runtimeName,
-                versionId,
-                currentVersionId: skill.currentVersionId,
-                source: path.join(cache.entry, "files"),
-                sourceStatus: "missing",
-                missingDetail: buildMissingRuntimeSourceDetail(skill),
-              };
-        }
-
-        const materializedPath = resolveRuntimeSkillMaterializedPath(companyId, skill);
-        const materializedSource = await resolveExistingSkillDirectory(materializedPath);
-        return materializedSource
-          ? {
-              key: skill.key,
-              runtimeName,
-              versionId,
-              currentVersionId: skill.currentVersionId,
-              source: materializedSource,
-              sourceStatus: "available",
-              missingDetail: null,
-            }
-          : {
-              key: skill.key,
-              runtimeName,
-              versionId,
-              currentVersionId: skill.currentVersionId,
-              source: materializedPath,
-              sourceStatus: "missing",
-              missingDetail: buildMissingRuntimeSourceDetail(skill),
-            };
-      }),
-    );
-
-    const out = resolvedEntries.filter((entry): entry is PaperclipSkillEntry => entry !== null);
-    out.sort((left, right) => left.key.localeCompare(right.key));
-    return out;
+    const entries = await Promise.all(skills.map(async skill => {
+      const selection = runtimeSelection(companyId, skill, options.versionSelections?.get(skill.key));
+      return runtimeEntry(selection, await resolveRuntimeSkillSource(skill, selection, options, versionOwnerById));
+    }));
+    return entries.sort((left, right) => left.key.localeCompare(right.key));
   }
 
   return {
@@ -8543,8 +7758,8 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     scanProjectWorkspaces,
     importPackageFiles,
     syncBundledSkills,
-    refreshInventory: (companyId: string) => ensureSkillInventoryCurrent(companyId, { force: true }),
-    invalidateInventoryFreshness: (companyId: string) => invalidateCompanySkillInventoryFreshness(db, companyId),
+    refreshInventory: refreshLocalSkills, refreshLocalSkills, listLocalSkillSources,
+    invalidateRequestCache: (companyId: string) => invalidateSkillRequestCache(db, companyId),
     auditSkill,
     installUpdate,
     resetSkill,

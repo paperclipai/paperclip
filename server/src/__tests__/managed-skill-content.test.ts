@@ -234,7 +234,7 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     const service = companySkillService(db);
     const [skill] = await db.insert(companySkills).values({ companyId, key: "import", slug: "import",
       name: "Import", markdown: "# Import", sourceType: "github" }).returning();
-    const options = { skipInventoryRefresh: true, fileInventory: [
+    const options = { fileInventory: [
       { path: "SKILL.md", kind: "skill" as const, content: "# Import" },
     ] };
     const first = await service.createVersion(companyId, skill!.id, {}, null, options);

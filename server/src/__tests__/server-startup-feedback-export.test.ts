@@ -480,6 +480,7 @@ vi.mock("../services/routine-run-status.js", async importOriginal => ({
 }));
 
 vi.mock("../services/index.js", () => ({
+  companySkillService: () => ({ listLocalSkillSources: async () => [], refreshLocalSkills: vi.fn() }),
   tagConnectionOAuthTokenSecrets: vi.fn(async () => 0),
   recordExistingCredentialDestinations: vi.fn(async () => ({
     recorded: 0, alreadyRecorded: 0, skipped: 0, needAttention: 0, skippedByReason: {},
@@ -889,6 +890,8 @@ describe("startServer feedback export wiring", () => {
     await startServer(); await settleStartupHousekeeping();
     expect(skillVersionRetentionService).toHaveBeenCalledTimes(enabled ? 1 : 0);
     expect(deliveryWorkRegisterMock.mock.calls.filter(([queue]) => queue === DELIVERY_QUEUES.skillVersionRetention)).toHaveLength(enabled ? 1 : 0);
+    expect(deliveryWorkRegisterMock.mock.calls.filter(([queue]) => queue === DELIVERY_QUEUES.localSkills)).toHaveLength(1);
+    expect(deliveryWorkErrors.filter(error => error.queue === DELIVERY_QUEUES.localSkills)).toEqual([]);
   });
 
   it("keeps held skill-cache reconstruction tracked without delaying readiness", async () => {

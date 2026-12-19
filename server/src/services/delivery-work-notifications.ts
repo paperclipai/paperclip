@@ -148,6 +148,7 @@ export const DELIVERY_QUEUES = {
   dotEvents: "dot-events",
   grokDispatch: "grok-dispatch",
   skillSourceSync: "skill-source-sync",
+  localSkills: "local-skills",
   skillPackages: "skill-packages",
   runtimeAssetRetention: "runtime-asset-retention",
   fastResponse: "fast-responses",

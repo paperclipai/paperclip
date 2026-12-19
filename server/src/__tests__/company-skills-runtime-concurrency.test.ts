@@ -77,7 +77,7 @@ describeDatabase("concurrent runtime skill preparation", () => {
     } finally { select.mockRestore(); }
   }, 30_000);
 
-  it("shares inventory work without sharing actor visibility or retaining revoked project access", async () => {
+  it("isolates concurrent readers and rechecks revoked project access for pins", async () => {
     const companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Separate skill readers", issuePrefix: `SV${companyId.slice(0, 6)}` });
     const readers = await db.insert(agents).values(["Allowed", "Denied"].map(name => ({ companyId, name, adapterType: "codex_local" }))).returning();
