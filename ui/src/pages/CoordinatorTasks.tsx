@@ -4,8 +4,7 @@ import { readTaskListSortParams, taskListOrderToIssueSort, type TaskListSort } f
 import { useDeferredValue, useEffect, useRef, useState, type ReactNode } from "react";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
-import { useInfiniteQuery, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { TaskCancellationDismissedError, useTaskCancellation } from "@/hooks/useTaskCancellation";
+import { useInfiniteQuery, useQueries, useQuery } from "@tanstack/react-query";
 import { ListChecks, SearchX } from "lucide-react";
 import { accessApi } from "@/api/access";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
@@ -27,6 +26,7 @@ import { useDialogActions } from "@/context/DialogContext";
 import { useTaskListCollection } from "@/hooks/useTaskListCollection";
 import { useTaskArchiveAction } from "@/hooks/useTaskArchiveAction";
 import { useIssueRowDetails } from "@/hooks/useIssueRowDetails";
+import { useUpdateIssueMutation } from "@/hooks/useUpdateIssueMutation";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSharedPolling";
 import { collectLiveIssueIds } from "@/lib/liveIssueIds";
@@ -59,7 +59,6 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const { userId, loaded: identitySettled } = useCoordinatorWorkspaceEnabled();
   const { openNewIssue } = useDialogActions();
   const { setBreadcrumbs } = useBreadcrumbs();
-  const client = useQueryClient();
   const listRef = useRef<HTMLElement>(null);
   const location = useLocation();
   const navigate = useNavigate();
@@ -291,9 +290,9 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     if (!needsAttention && !archivedView) next.set("view", "all");
     navigate({ search: next.toString(), hash: location.hash }, { replace: true });
   };
-  const cancelTask = useTaskCancellation();
-  const update = useMutation({ mutationFn: ({ id, data }: { id: string; data: Record<string, unknown> }) => data.status === "cancelled" ? cancelTask(id, data) : issuesApi.update(id, data),
-    onSuccess: () => { void client.invalidateQueries({ queryKey: queryKeys.issues.list(companyId!) }); void client.invalidateQueries({ queryKey: queryKeys.attention(companyId!) }); },
+  const update = useUpdateIssueMutation({
+    companyId,
+    invalidateKeys: companyId ? [queryKeys.issues.list(companyId), queryKeys.attention(companyId)] : [],
   });
   const attentionMoreError = attentionTasks.slice(1).find(task => task.error)?.error;
   const isLoadingMore = needsAttention ? attentionTasks.slice(1).some(task => task.isFetching) : tasks.isFetchingNextPage;
@@ -312,7 +311,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   };
   const error = (needsAttention ? attention.error ?? attentionTasks[0]?.error : tasks.isFetchNextPageError ? null : tasks.error)
     ?? (view === "unread" ? parentContext.error : null)
-    ?? agents.error ?? projects.error ?? directory.error ?? labels.error ?? (update.error instanceof TaskCancellationDismissedError ? null : update.error)
+    ?? agents.error ?? projects.error ?? directory.error ?? labels.error
     ?? (collection.filters.liveOnly ? liveRuns.error : null);
   const pending = (needsAttention ? attention.isPending || (records.length === 0 && attentionTasks.some(task => task.isPending)) : tasks.isPending)
     || (view === "unread" && parentIds.length > 0 && parentContext.isPending)
@@ -337,7 +336,6 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     onAction={narrowed ? clearFilters : () => openNewIssue()} />;
   const issueLinkState = createIssueDetailLocationState("Tasks", `${location.pathname}${location.search}`, "issues");
   const retry = () => {
-    update.reset();
     void (needsAttention ? attention.refetch() : tasks.refetch());
     for (const task of attentionTasks) void task.refetch();
     if (view === "unread" && parentIds.length) void parentContext.refetch();
