@@ -3259,7 +3259,7 @@ export class PaperclipRunnerToolAuthority {
       ? task.assigneeActorId
       : null;
     if (this.binding.enqueueWakeup && assignedAgentId && scheduledWakeIds.length > 0) {
-      await this.binding.enqueueWakeup(assignedAgentId, {
+      const wake = {
         source: "assignment",
         triggerDetail: "system",
         reason: "issue_assigned",
@@ -3276,7 +3276,13 @@ export class PaperclipRunnerToolAuthority {
           source: "paperclip_runner.create_task",
           parentIssueId: task.parentId ?? null,
         },
-      });
+      } as const;
+      try {
+        await this.binding.enqueueWakeup(assignedAgentId, wake);
+      } catch (error) {
+        if (!(error instanceof HttpError && error.status === 409 && record(error.details).reason === "paused")) throw error;
+        return { ...result, scheduledWakeIds: [], wake: { status: "skipped", reason: "agent.not_invokable" } };
+      }
     }
     return result;
   }

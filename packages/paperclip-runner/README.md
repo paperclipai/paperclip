@@ -1024,6 +1024,9 @@ identifies the current console iteration.
 
 `create_task` accepts an optional initial `status` of `backlog` or `todo`. Use `backlog` when the user wants a saved task or plan without execution: assignment and the initial plan are committed without scheduling a wake, even when dependencies are already complete. Omitting status preserves immediate delegation (`todo`, or `blocked` for unresolved dependencies).
 
+If the assignee is paused, a new `todo` task stays assigned. The receipt includes
+`task.id`, an empty `scheduledWakeIds` list, and `wake` with status `skipped` and
+reason `agent.not_invokable`. Use that task ID for follow-up work.
 
 Linux provider-pack producers run on the corresponding native Linux target and
 retain `provider-pack.json` with a relocatable `provider-pack.tar.gz`. Release
