@@ -1,4 +1,7 @@
+import { RepositoryUnreadableError, ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
+import { hostCommandsRestricted, permittedHostFolder, repositorySourceAllowed } from "../managed-sandbox-host-floor.js";
 import { retainCurrentWorkspaceSource } from "../workspace-source-lock.js";
+import type { UnusedSavedFolder } from "./unused-saved-settings.js";
 import { isGitMountBoundaryMessage } from "../git-mount-boundary-message.js";
 import { localWorkspaceSourcePaths } from "../execution-workspace-source-roots.js";
 import { effectiveProjectWorkspacePolicy } from "../project-workspace-provider.js";
@@ -24,8 +27,8 @@ import {
 import fs from "node:fs/promises";
 import path from "node:path";
 import { localRepositoryPath } from "../local-repository-path.js";
-import { execFile as execFileCallback } from "node:child_process";
-import { promisify } from "node:util";
+import { serverGit } from "../server-git.js";
+import { prepareTaskRepository } from "../task-repository-preparation.js";
 import {
   createHash,
   randomUUID,
@@ -99,10 +102,8 @@ import {
   type EffectiveRunConfigSecretManifestEntry,
 } from "../effective-run-config-fingerprints.js";
 
-const execFile = promisify(execFileCallback);
 
 const REPO_ONLY_CWD_SENTINEL = "/__paperclip_repo_only__";
-
 
 export const WORKSPACE_VALIDATION_FAILURE_CODE = "workspace_validation_failed";
 
@@ -369,6 +370,7 @@ export async function preflightLowTrustWorkspaceIsolation(input: {
   trustPreset: TrustPresetResolution;
   isolatedWorkspacesEnabled: boolean;
   effectiveExecutionWorkspaceMode: string | null | undefined;
+  adapterType?: string | null;
   issue: {
     companyId: string;
     id?: string | null;
@@ -394,6 +396,7 @@ export async function preflightLowTrustWorkspaceIsolation(input: {
     isolatedWorkspacesEnabled: input.isolatedWorkspacesEnabled,
     effectiveExecutionWorkspaceMode: input.effectiveExecutionWorkspaceMode,
     selectedEnvironmentDriver,
+    adapterType: input.adapterType,
     issue: input.issue,
   });
 
@@ -407,6 +410,7 @@ export async function resolveWorkspaceAfterLowTrustPreflight<
   trustPreset: TrustPresetResolution;
   isolatedWorkspacesEnabled: boolean;
   effectiveExecutionWorkspaceMode: string | null | undefined;
+  adapterType?: string | null;
   issue: {
     companyId: string;
     id?: string | null;
@@ -423,6 +427,7 @@ export async function resolveWorkspaceAfterLowTrustPreflight<
     trustPreset: input.trustPreset,
     isolatedWorkspacesEnabled: input.isolatedWorkspacesEnabled,
     effectiveExecutionWorkspaceMode: input.effectiveExecutionWorkspaceMode,
+    adapterType: input.adapterType,
     issue: input.issue,
     resolveSelectedEnvironmentDriver: input.resolveSelectedEnvironmentDriver,
   });
@@ -468,11 +473,18 @@ export async function ensureManagedProjectWorkspace(input: {
     repoName: deriveRepoNameFromRepoUrl(input.repoUrl),
   });
   let cwd = defaultCwd;
-  if (input.repoUrl && await fs.stat(path.join(cwd, ".git")).catch(() => null)) {
-    const origin = await execFile("git", ["-C", cwd, "remote", "get-url", "origin"], { timeout: 10_000 })
-      .then((result) => result.stdout.trim()).catch(() => null);
+  const folderForAddress = () => `${defaultCwd}-${createHash("sha256").update(input.repoUrl!).digest("hex").slice(0, 12)}`;
+  await prepareTaskRepository({ ...input, cwd }).catch(async (error: unknown) => {
+    if (!(error instanceof RepositoryUnreadableError) || !error.isOtherRepository) throw error;
+    cwd = folderForAddress();
+    await prepareTaskRepository({ ...input, cwd });
+  });
+  if (input.repoUrl && cwd === defaultCwd && await fs.stat(path.join(cwd, ".git")).catch(() => null)) {
+    const origin = await serverGit(["-C", cwd, "remote", "get-url", "origin"], { timeout: 10_000 })
+      .then((result) => result.stdout.trim()).catch(ifGitFails(() => null));
     if (origin && !managedCheckoutOriginMatches(origin, input.repoUrl)) {
-      cwd = `${cwd}-${createHash("sha256").update(input.repoUrl).digest("hex").slice(0, 12)}`;
+      cwd = folderForAddress();
+      await prepareTaskRepository({ ...input, cwd });
     }
   }
   const inFlight = managedCheckoutMaterializations.get(cwd);
@@ -497,8 +509,8 @@ export async function ensureManagedProjectWorkspace(input: {
   if (input.repoUrl) {
     // A different server process can publish a same-name checkout between the
     // initial origin check and the atomic rename. Never adopt its other repo.
-    const origin = await execFile("git", ["-C", cwd, "remote", "get-url", "origin"], { timeout: 10_000 })
-      .then((value) => value.stdout.trim()).catch(() => null);
+    const origin = await serverGit(["-C", cwd, "remote", "get-url", "origin"], { timeout: 10_000 })
+      .then((value) => value.stdout.trim()).catch(ifGitFails(() => null));
     if (origin && !managedCheckoutOriginMatches(origin, input.repoUrl)) {
       if (cwd !== defaultCwd) throw new Error("Managed checkout origin does not match the requested repository");
       return ensureManagedProjectWorkspace(input);
@@ -541,12 +553,18 @@ export async function prepareProjectRepositoryWorkspaces(input: {
     const existing = await fs.lstat(cwd).catch(() => null);
     if (!existing && input.restoredContents?.checkouts.some(checkout => checkout.name === key)) throw new GitCacheRestorationFailure();
     if (existing && (!existing.isDirectory() || existing.isSymbolicLink())) throw new Error("Invalid project repository checkout path");
+    if (!await repositorySourceAllowed(repoUrl)) {
+      if (existing) results.push({ workspaceId: workspace.id, cwd, repoUrl, repoRef: workspace.repoRef });
+      continue;
+    }
+    if (existing && input.sharedBase) await prepareTaskRepository({ companyId: input.sharedBase.companyId, cwd, repoUrl, resolveGitAuth: input.resolveGitAuth });
     const baseCandidates = input.sharedBase ? nestedRepositoryBaseCandidates({ ...input.sharedBase, repoUrl }) : null;
-    const linked = existing ? await readLinkedNestedCheckout(cwd, baseCandidates ?? []).catch(() => {
+    const linked = existing ? await readLinkedNestedCheckout(cwd, baseCandidates ?? []).catch(ifGitFails(() => {
       throw new Error("Invalid project repository checkout path");
-    }) : null;
+    })) : null;
     if (linked && !await isVerifiedNestedRepositoryBase(linked.base, baseCandidates!, repoUrl)) throw new Error("Invalid project repository checkout path");
-    const configuredLocalSource = workspace.cwd && workspace.cwd !== REPO_ONLY_CWD_SENTINEL ? workspace.cwd : null;
+    const configuredLocalSource = workspace.cwd && workspace.cwd !== REPO_ONLY_CWD_SENTINEL
+      && !await hostCommandsRestricted() ? workspace.cwd : null;
     const localSource = configuredLocalSource
       && await fs.stat(configuredLocalSource).then((entry) => entry.isDirectory()).catch(() => false)
       ? configuredLocalSource : null;
@@ -577,7 +595,7 @@ export async function prepareProjectRepositoryWorkspaces(input: {
   for (const entry of await fs.readdir(root)) {
     if (active.has(entry) || entry.startsWith("task-repo-") || entry.includes(".clone-")) continue;
     const retained = path.join(input.cwd, ".paperclip-runtime", "detached-repositories", randomUUID());
-    const linked = await readLinkedNestedCheckout(path.join(root, entry)).catch(() => null);
+    const linked = await readLinkedNestedCheckout(path.join(root, entry)).catch(ifGitFails(() => null));
     await fs.mkdir(path.dirname(retained), { recursive: true });
     await fs.rename(path.join(root, entry), retained);
     if (linked) await repairMovedNestedRepositoryWorktree(linked.base, retained);
@@ -598,19 +616,29 @@ async function resolveConfiguredOrManagedProjectCwd(input: {
   repoUrl: string | null;
   resolveGitAuth?: GitRemoteAuthProvider | null;
   prepareLocalSource?: PrepareManagedLocalSource;
-}): Promise<{ cwd: string; warning: string | null }> {
-  const configuredCwd = readNonEmptyString(input.cwd);
-  if (configuredCwd && configuredCwd !== REPO_ONLY_CWD_SENTINEL) {
+}): Promise<{ cwd: string; warning: string | null; unusedFolder?: string; unusedRepository?: true }> {
+  const repoUrl = readNonEmptyString(input.repoUrl);
+  const savedCwd = readNonEmptyString(input.cwd) === REPO_ONLY_CWD_SENTINEL ? null : readNonEmptyString(input.cwd);
+  const configuredCwd = await permittedHostFolder(savedCwd, { companyId: input.companyId });
+  if (configuredCwd) {
     await retainCurrentWorkspaceSource(configuredCwd);
+    await prepareTaskRepository({ ...input, cwd: configuredCwd, repoUrl });
     return { cwd: configuredCwd, warning: null };
   }
-  return ensureManagedProjectWorkspace({
+  if (repoUrl && !await repositorySourceAllowed(repoUrl)) {
+    const cwd = resolveManagedProjectWorkspaceDir({ companyId: input.companyId, projectId: input.projectId,
+      repoName: deriveRepoNameFromRepoUrl(repoUrl) });
+    const managed = await materializeManagedProjectWorkspace(cwd, { repoUrl: null });
+    return { ...managed, unusedRepository: true, unusedFolder: savedCwd ?? localRepositoryPath(repoUrl) ?? repoUrl };
+  }
+  const managed = await ensureManagedProjectWorkspace({
     companyId: input.companyId,
     projectId: input.projectId,
-    repoUrl: readNonEmptyString(input.repoUrl),
+    repoUrl,
     resolveGitAuth: input.resolveGitAuth ?? null,
     prepareLocalSource: input.prepareLocalSource,
   });
+  return { ...managed, ...(savedCwd ? { unusedFolder: savedCwd } : {}) };
 }
 
 /**
@@ -779,6 +807,27 @@ export function isWorkspaceValidationFailure(
   );
 }
 
+/**
+ * Resolve the persisted run error code for a `WorkspaceValidationFailure`.
+ * Deterministic ownership or plugin capability rejections carry their own
+ * non-retryable codes instead of generic `workspace_validation_failed`.
+ */
+export function resolveWorkspaceValidationErrorCode(
+  failure: WorkspaceValidationFailureLike,
+): string {
+  const reason = readNonEmptyString(failure.resultJson.reason);
+  if (reason === "plugin_workspace_owner_mismatch") {
+    return "plugin_workspace_owner_mismatch";
+  }
+  if (
+    reason === "plugin_workspace_strategy_unsupported" ||
+    reason === "plugin_workspace_services_unsupported"
+  ) {
+    return "configuration_incomplete";
+  }
+  return failure.code;
+}
+
 export function isWorkspaceValidationFailedRun(
   run: Pick<typeof heartbeatRuns.$inferSelect, "errorCode"> | null | undefined,
 ) {
@@ -838,28 +887,28 @@ export function fingerprintFinalizeWorkspaceBranchValidation(input: {
 async function hasGitMetadata(cwd: string | null | undefined) {
   const normalized = readNonEmptyString(cwd);
   if (!normalized) return false;
-  return fs
-    .lstat(path.resolve(normalized, ".git"))
-    .then((entry) => entry.isDirectory() || entry.isFile())
-    .catch(() => false);
+  return serverGit(["-C", path.resolve(normalized), "rev-parse", "--is-inside-work-tree"])
+    .then((result) => result.stdout.trim() === "true")
+    .catch(ifGitFails(() => false));
 }
 
 async function isGitCheckout(cwd: string | null | undefined) {
   const normalized = readNonEmptyString(cwd);
   if (!normalized) return false;
-  return execFile("git", ["rev-parse", "--show-toplevel"], { cwd: normalized })
+  return serverGit(["rev-parse", "--show-toplevel"], { cwd: normalized })
     .then((result) => Boolean(readNonEmptyString(result.stdout)))
-    .catch(() => false);
+    .catch(ifGitFails(() => false));
 }
 
 async function probeGitWorktreeBase(cwd: string) {
   try {
-    const result = await execFile("git", ["rev-parse", "--show-toplevel"], {
+    const result = await serverGit(["rev-parse", "--show-toplevel"], {
       cwd,
       env: { ...process.env, LC_ALL: "C" },
     });
     return { isCheckout: Boolean(readNonEmptyString(result.stdout)), notRepository: false };
   } catch (error) {
+    throwIfRepositoryUnavailable(error);
     const failure = error as { code?: unknown; signal?: unknown; stderr?: unknown };
     // Git's absence result is only a candidate: damaged metadata can produce
     // the same message. Verify its absence too. Missing Git, permission errors,
@@ -912,23 +961,22 @@ function sameResolvedPath(
 async function hasGitPushRemote(cwd: string | null | undefined) {
   const normalized = readNonEmptyString(cwd);
   if (!normalized) return false;
-  const remoteNames = await execFile("git", ["remote"], { cwd: normalized })
+  const remoteNames = await serverGit(["remote"], { cwd: normalized })
     .then((result) =>
       result.stdout
         .split(/\r?\n/)
         .map((value) => value.trim())
         .filter((value) => value.length > 0),
     )
-    .catch(() => []);
+    .catch(ifGitFails(() => []));
 
   for (const remoteName of remoteNames) {
-    const pushUrl = await execFile(
-      "git",
+    const pushUrl = await serverGit(
       ["remote", "get-url", "--push", remoteName],
       { cwd: normalized },
     )
       .then((result) => readNonEmptyString(result.stdout))
-      .catch(() => null);
+      .catch(ifGitFails(() => null));
     if (pushUrl) return true;
   }
   return false;
@@ -1286,7 +1334,7 @@ export async function assertGitSensitiveAdapterWorkspaceValid(input: {
   ) {
     fail(
       "missing_git_metadata",
-      `Issue ${issue.identifier ?? issue.id} expected a git workspace for ${input.adapterType}, but "${effectiveCwd}" has no .git metadata.`,
+      `Issue ${issue.identifier ?? issue.id} expected a git workspace for ${input.adapterType}, but "${effectiveCwd}" is not inside a git worktree.`,
     );
   }
 
@@ -1365,6 +1413,7 @@ export type ResolvedWorkspaceForRun = {
   baseCwdFallback: boolean;
   /** Failed materialization attempts behind {@link baseCwdFallback}; empty when every candidate resolved or none was attempted. */
   materializationFailures: WorkspaceMaterializationFailure[];
+  unusedSavedFolder?: UnusedSavedFolder;
   /** True only for an explicitly configured local project path without a repository URL. */
   localPathOnlyWorkspace?: boolean;
   /** Current configuration for drift reporting; never an alternative restore source. */
@@ -3447,6 +3496,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
           resolveGitAuth: createGitRemoteAuthProvider(db, agent.companyId, {
             issueId: input.issueId, heartbeatRunId: input.runId, agentId: agent.id,
             responsibleUserId: input.responsibleUserId,
+            purpose: "workspace_prepare",
           }),
         });
         return original.cwd;
@@ -3478,7 +3528,13 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
     agent: typeof agents.$inferSelect,
     context: Record<string, unknown>,
     previousSessionParams: Record<string, unknown> | null,
-    opts?: { useProjectWorkspace?: boolean | null; configuredCwd?: string | null; executionEnvironmentDriver?: string | null; storageProviderPluginId?: string | null },
+    opts?: {
+      useProjectWorkspace?: boolean | null;
+      configuredCwd?: string | null;
+      executionEnvironmentDriver?: string | null;
+      storageProviderPluginId?: string | null;
+      ignoreIssueWorkspaceSelection?: boolean;
+    },
   ): Promise<ResolvedAnchorWorkspaceForRun> {
     const issueId =
       readNonEmptyString(context.issueId) ?? readNonEmptyString(context.taskId);
@@ -3489,6 +3545,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
         readNonEmptyString(context.responsibleUserId) ??
         readNonEmptyString(context.responsible_user_id),
       agentId: agent.id,
+      purpose: "workspace_prepare",
     });
     const contextProjectId = readNonEmptyString(context.projectId);
     const contextProjectWorkspaceId = readNonEmptyString(
@@ -3508,11 +3565,14 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
           .then((rows) => rows[0] ?? null)
       : null;
     const issueProjectId = issueProjectRef?.projectId ?? null;
-    const workspaceSelection = issueProjectRef?.workspaceSelection?.selection;
+    const workspaceSelection = opts?.ignoreIssueWorkspaceSelection
+      ? undefined
+      : issueProjectRef?.workspaceSelection?.selection;
     const configuredSourceId = workspaceSelection?.kind === "configured_source"
       ? workspaceSelection.projectWorkspaceId : null;
-    const preferredProjectWorkspaceId =
-      configuredSourceId ?? issueProjectRef?.projectWorkspaceId ?? contextProjectWorkspaceId ?? null;
+    const preferredProjectWorkspaceId = opts?.ignoreIssueWorkspaceSelection
+      ? null
+      : configuredSourceId ?? issueProjectRef?.projectWorkspaceId ?? contextProjectWorkspaceId ?? null;
     const [selectedSource] = preferredProjectWorkspaceId ? await db.select({ projectId: projectWorkspaces.projectId }).from(projectWorkspaces)
       .where(and(eq(projectWorkspaces.id, preferredProjectWorkspaceId), eq(projectWorkspaces.companyId, agent.companyId))) : [];
     const resolvedProjectId = selectedSource?.projectId ?? issueProjectId ?? contextProjectId;
@@ -3520,18 +3580,26 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
     const useProjectWorkspace = opts?.useProjectWorkspace !== false;
     const workspaceProjectId = useProjectWorkspace && !forceTaskDirectory ? resolvedProjectId : null;
 
-    const unorderedProjectWorkspaceRows = workspaceProjectId
-      ? await db
-          .select()
-          .from(projectWorkspaces)
-          .where(
-            and(
-              eq(projectWorkspaces.companyId, agent.companyId),
-              eq(projectWorkspaces.projectId, workspaceProjectId),
-            ),
-          )
-          .orderBy(asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id))
-      : [];
+    const isPluginRunner = opts?.executionEnvironmentDriver === "plugin" && agent.adapterType === "paperclip_runner";
+    const [unorderedProjectWorkspaceRows, pluginProjectRow] = workspaceProjectId
+      ? await Promise.all([
+          db
+            .select()
+            .from(projectWorkspaces)
+            .where(
+              and(
+                eq(projectWorkspaces.companyId, agent.companyId),
+                eq(projectWorkspaces.projectId, workspaceProjectId),
+              ),
+            )
+            .orderBy(asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id)),
+          isPluginRunner
+            ? db.select({ id: projects.id }).from(projects).where(and(
+                eq(projects.companyId, agent.companyId), eq(projects.id, workspaceProjectId),
+              )).then(rows => rows[0] ?? null)
+            : Promise.resolve(null),
+        ])
+      : [[], null];
     const prioritizedWorkspaceRows = prioritizeProjectWorkspaceCandidatesForRun(
       unorderedProjectWorkspaceRows,
       preferredProjectWorkspaceId,
@@ -3547,12 +3615,9 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       repoRef: readNonEmptyString(workspace.repoRef),
     }));
 
-    if (opts?.executionEnvironmentDriver === "plugin" && agent.adapterType === "paperclip_runner") {
-      if (workspaceProjectId) {
-        const project = await db.select({ id: projects.id }).from(projects).where(and(
-          eq(projects.companyId, agent.companyId), eq(projects.id, workspaceProjectId),
-        )).then(rows => rows[0] ?? null);
-        if (!project) throw new WorkspaceValidationFailure("The selected plugin project is unavailable.", { reason: "plugin_project_unavailable" });
+    if (isPluginRunner) {
+      if (workspaceProjectId && !pluginProjectRow) {
+        throw new WorkspaceValidationFailure("The selected plugin project is unavailable.", { reason: "plugin_project_unavailable" });
       }
       if (configuredSourceId && projectWorkspaceRows.length === 0) {
         throw new WorkspaceValidationFailure("The selected project workspace is unavailable.", { reason: "configured_workspace_unavailable" });
@@ -3590,7 +3655,9 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
             repoRef: workspace.repoRef, workspaceHints, warnings: [], baseCwdFallback: false, materializationFailures: [] };
         }
         let projectCwd: string;
+        let projectRepoUrl = workspace.repoUrl;
         let managedWorkspaceWarning: string | null = null;
+        let unusedFolder: string | undefined;
         try {
           const resolvedCwd = await resolveConfiguredOrManagedProjectCwd({
             companyId: agent.companyId,
@@ -3602,8 +3669,11 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
             prepareLocalSource: managedLocalSourceGuard(agent, issueId, readNonEmptyString(context.executionIdentityRunId)),
           });
           projectCwd = resolvedCwd.cwd;
+          if (resolvedCwd.unusedRepository) projectRepoUrl = null;
           managedWorkspaceWarning = resolvedCwd.warning;
+          unusedFolder = resolvedCwd.unusedFolder;
         } catch (error) {
+          throwIfRepositoryUnavailable(error);
           const scrubbedError = scrubGitCredentialText(
             error instanceof Error ? error.message : String(error),
           );
@@ -3633,7 +3703,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
             source: "project_primary" as const,
             projectId: resolvedProjectId,
             workspaceId: workspace.id,
-            repoUrl: workspace.repoUrl,
+            repoUrl: projectRepoUrl,
             repoRef: workspace.repoRef,
             workspaceHints,
             warnings: [
@@ -3642,6 +3712,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
             ].filter((value): value is string => Boolean(value)),
             baseCwdFallback: false,
             materializationFailures,
+            ...(unusedFolder ? { unusedSavedFolder: { savedOn: "project" as const, folder: unusedFolder } } : {}),
             localPathOnlyWorkspace:
               (workspace.sourceType === "local_path" || workspace.sourceType === "non_git_path") &&
               Boolean(readNonEmptyString(workspace.cwd)) && workspace.cwd !== REPO_ONLY_CWD_SENTINEL &&
@@ -3676,7 +3747,8 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       );
     }
 
-    const sessionCwd = readNonEmptyString(previousSessionParams?.cwd);
+    const folderOwner = { companyId: agent.companyId, agentId: agent.id };
+    const sessionCwd = await permittedHostFolder(readNonEmptyString(previousSessionParams?.cwd), folderOwner);
     const sessionCwdLooksUnsafe = isUnsafeSessionWorkspaceCwd(sessionCwd);
     if (!forceTaskDirectory && sessionCwd && !sessionCwdLooksUnsafe) {
       const sessionCwdExists = await fs
@@ -3700,9 +3772,11 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       }
     }
 
-    const configuredCwd = forceTaskDirectory ? null
-      : opts?.configuredCwd !== undefined ? opts.configuredCwd
-      : readNonEmptyString(parseObject(agent.adapterConfig).cwd);
+    const savedAgentCwd = readNonEmptyString(parseObject(agent.adapterConfig).cwd);
+    const configuredCwd = forceTaskDirectory ? null : await permittedHostFolder(
+      opts?.configuredCwd !== undefined ? opts.configuredCwd : savedAgentCwd, folderOwner);
+    const unusedAgentFolder = !forceTaskDirectory && !configuredCwd && savedAgentCwd
+      && await permittedHostFolder(savedAgentCwd, folderOwner) === null ? savedAgentCwd : null;
     const cwd = configuredCwd ? path.resolve(configuredCwd)
       : issueId ? await materializeIsolatedTaskDirectory({ companyId: agent.companyId, issueId })
       : resolveDefaultAgentWorkspaceDir(agent.id);
@@ -3737,6 +3811,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       warnings,
       baseCwdFallback: false,
       materializationFailures: [],
+      ...(unusedAgentFolder ? { unusedSavedFolder: { savedOn: "agent" as const, folder: unusedAgentFolder } } : {}),
     };
   }
 
@@ -3755,6 +3830,8 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       executionEnvironmentDriver?: string | null;
       storageProviderPluginId?: string | null;
       anchorWorkspace?: ResolvedAnchorWorkspaceForRun;
+      skipAdditionalWorkspaces?: boolean;
+      ignoreIssueWorkspaceSelection?: boolean;
     },
   ): Promise<ResolvedWorkspaceForRun> {
     const anchor = opts?.anchorWorkspace ?? await resolveAnchorWorkspaceForRun(
@@ -3764,7 +3841,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       opts,
     );
     await retainCurrentWorkspaceSource(anchor.cwd);
-    if (!isMultiProjectWorkspaceSyncEnabled()) {
+    if (opts?.skipAdditionalWorkspaces || !isMultiProjectWorkspaceSyncEnabled()) {
       return {
         ...anchor,
         additionalWorkspaces: [],
@@ -3801,6 +3878,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       heartbeatRunId: readNonEmptyString(context.executionIdentityRunId),
       responsibleUserId,
       agentId: agent.id,
+      purpose: "workspace_prepare",
     });
     const { additionalWorkspaces, warnings, failures } =
       await resolveAdditionalRunWorkspaces(issueId, anchor.projectId, {

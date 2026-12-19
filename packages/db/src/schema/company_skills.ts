@@ -96,6 +96,14 @@ export type SkillPackageStorageReceipt = {
   totalBytes: number;
 };
 
+export type SkillPackageUploadOwnerStamp = {
+  bootId: string;
+  pid: number;
+  processStartedAt: string | null;
+  host: string | null;
+  processSpace: string | null;
+};
+
 export type SkillPackageUpload = {
   token: string;
   legacy?: boolean;
@@ -103,6 +111,8 @@ export type SkillPackageUpload = {
   archiveKey: string;
   manifestKey: string;
   expiresAt: string;
+  claimedAt?: string;
+  ownerStamp?: SkillPackageUploadOwnerStamp;
 };
 
 /** Exact input to the v1 packager. File bodies never live in this recipe. */
@@ -163,6 +173,8 @@ export const companySkillVersions = pgTable(
     companySkillId: uuid("company_skill_id").notNull().references(() => companySkills.id, { onDelete: "cascade" }),
     repositorySnapshotId: uuid("repository_snapshot_id").references(() => companySkillRepositorySnapshots.id, { onDelete: "restrict" }),
     repositorySkillPath: text("repository_skill_path"),
+    // The portable entrypoint belongs to the version. The original tree stays shared.
+    repositoryWrapper: text("repository_wrapper"),
     packageSnapshotId: uuid("package_snapshot_id").references(() => companySkillRepositorySnapshots.id, { onDelete: "restrict" }),
     packageFileMap: jsonb("package_file_map").$type<SkillPackageFileMapping[]>(),
     migrationAt: timestamp("migration_at", { withTimezone: true }).defaultNow(),

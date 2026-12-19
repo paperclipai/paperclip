@@ -1,13 +1,15 @@
 import { mcpClientMirrorClientPages, mcpClientMirrorDevicePages } from "./client-mirror-pages.js";
-import { getCloudRuntimeIdentity } from "../cloud-runtime-identity.js";
+import { getCloudRuntimeIdentity, onCloudRuntimeIdentityChange } from "../cloud-runtime-identity.js";
+import { resolveLiveOrigin, type LiveOrigin } from "../live-origin.js";
 import { mcpDeviceStatusEntrySchema,mcpDeviceStatusFingerprint,mcpDeviceStatusGeneration,mcpDeviceStatusKeyId } from "./device-status-contract.js";
 import { deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
 import { prepareMcpClientMutation } from "./client-mirror-mutations.js";
 import { installMcpDeviceCutover } from "./device-cutover.js";
 import { prepareMcpClientMirrorPolicy } from "./client-mirror-mutations.js";
-import { and, eq, gt, lte, sql } from "drizzle-orm";
+import { inArray, and, eq, gt, lte, sql } from "drizzle-orm";
 import { mcpOauthClients as clients,mcpOauthDeviceRequests as devices, mcpOauthClientMirrorState as state, mcpOauthClientChanges as changes, type Db } from "@paperclipai/db";
-import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv } from "../paperclip-cloud-connector.js";
+import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv, PaperclipCloudConnectorError } from "../paperclip-cloud-connector.js";
+import { instanceSettingsService } from "../instance-settings.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { mcpClientMirrorGeneration, mcpClientMirrorReceiptSchema, mcpClientMirrorResponseSchema, mcpMirroredClientSchema,
@@ -16,29 +18,76 @@ import { mcpClientMirrorGeneration, mcpClientMirrorReceiptSchema, mcpClientMirro
 export function sameMcpClientMirrorReceipt(left:McpClientMirrorReceipt,right:McpClientMirrorReceipt){
   return left.version===right.version&&left.instanceId===right.instanceId&&left.origin===right.origin
     &&left.revision===right.revision&&left.enabled===right.enabled&&left.generation===right.generation
-    &&left.frontDoor===right.frontDoor&&(left.authorizationOrigin??left.origin)===(right.authorizationOrigin??right.origin)
+    &&left.dotProfile===right.dotProfile&&left.frontDoor===right.frontDoor&&(left.authorizationOrigin??left.origin)===(right.authorizationOrigin??right.origin)
     &&left.deviceStatus?.keyId===right.deviceStatus?.keyId&&left.deviceStatus?.generation===right.deviceStatus?.generation
     &&left.deviceStatus?.count===right.deviceStatus?.count;
 }
 
+const BASE_RETRY_MS = 5_000;
+const MAX_TRANSIENT_RETRY_MS = 300_000;
+const MAX_UNSUPPORTED_RETRY_MS = 900_000;
+
+function isUnsupportedBrokerEndpointError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  if (typeof PaperclipCloudConnectorError === "function" && error instanceof PaperclipCloudConnectorError) {
+    return error.status === 404 || error.status === 501;
+  }
+  const candidate = error as { name?: unknown; status?: unknown };
+  return candidate.name === "PaperclipCloudConnectorError" && (candidate.status === 404 || candidate.status === 501);
+}
+
+function connectorRetryAt(error: unknown): number | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  if (typeof PaperclipCloudConnectorError === "function" && error instanceof PaperclipCloudConnectorError) {
+    return error.retryAt;
+  }
+  const candidate = error as { name?: unknown; retryAt?: unknown };
+  return candidate.name === "PaperclipCloudConnectorError" && typeof candidate.retryAt === "number"
+    ? candidate.retryAt
+    : undefined;
+}
+
+function nextClientMirrorRetryAt(consecutiveFailures: number, error: unknown, now = Date.now()): number {
+  const unsupported = isUnsupportedBrokerEndpointError(error);
+  const maxDelayMs = unsupported ? MAX_UNSUPPORTED_RETRY_MS : MAX_TRANSIENT_RETRY_MS;
+  const factor = unsupported ? 4 : 2;
+  const exponent = Math.min(Math.max(0, consecutiveFailures - 1), 8);
+  let delayMs = Math.min(maxDelayMs, BASE_RETRY_MS * factor ** exponent);
+  const advised = connectorRetryAt(error);
+  if (advised !== undefined && Number.isFinite(advised) && advised > now) {
+    delayMs = Math.min(maxDelayMs, Math.max(delayMs, advised - now));
+  }
+  return now + delayMs;
+}
+
 export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>,"register">,
-  origin: string | undefined, input: {authorizationOrigin?:string;instanceId?:string;publish?:(request:McpClientMirrorRequest)=>Promise<unknown>} = {}) {
+  originSource: LiveOrigin<string | undefined>, input: {authorizationOrigin?:string;instanceId?:string;publish?:(request:McpClientMirrorRequest)=>Promise<unknown>} = {}) {
   const config = paperclipCloudConnectorConfigFromEnv();
   const connector = config ? createPaperclipCloudConnector({config}) : undefined;
   const instanceId = input.instanceId ?? config?.instanceId;
   const publish = input.publish ?? (connector ? (request:McpClientMirrorRequest) => connector.syncMcpClientMirror(JSON.stringify(request)) : undefined);
   let pending = true,refreshPublished=true,fullRecovery=false,reserveFullRevision=false;
+  let consecutiveFailures=0,retryAt:number|null=null;
   let boundStackId=getCloudRuntimeIdentity()?.stackId;
-  const worker=coordinator.register(DELIVERY_QUEUES.mcpClientMirror, {
-    retryMs:5_000,pausePassiveMaintenance:true,onSettled:()=>{pending=true;},
+  let unsubscribeIdentityChange: (() => void) | undefined;
+  const nextRunAt=()=>retryAt!==null?retryAt:pending?Date.now()+BASE_RETRY_MS:null;
+  const registered=coordinator.register(DELIVERY_QUEUES.mcpClientMirror, {
+    retryMs:BASE_RETRY_MS,pausePassiveMaintenance:true,onSettled:()=>{pending=true;},
+    onStop:()=>{unsubscribeIdentityChange?.();unsubscribeIdentityChange=undefined;},
     async run(signal) {
-      pending=false;
+      const origin = resolveLiveOrigin(originSource);
       const managedIdentity=getCloudRuntimeIdentity();
-      if(!managedIdentity)return;
-      if (!origin || !instanceId || !publish) return;
-      let enabled=false,publicationAttempted=false;
+      if(!managedIdentity||!origin||!instanceId||!publish){
+        pending=false;consecutiveFailures=0;retryAt=null;return;
+      }
+      if(retryAt!==null&&Date.now()<retryAt)return;
+      retryAt=null;
+      pending=false;
+      let enabled=false,publicationAttempted=false,beginAccepted=false;
       try {
         enabled=true;
+        const feature = await instanceSettingsService(db).getExperimentalReadOnly();
+        const dotProfile = feature.enableOpenAiDot ? "hosted-dot-v1" as const : undefined;
         const assertCurrentAuthority=()=>{
           const identity=getCloudRuntimeIdentity(),currentConfig=paperclipCloudConnectorConfigFromEnv();
           if(!identity||identity.stackId!==managedIdentity.stackId||boundStackId!==undefined&&identity.stackId!==boundStackId
@@ -64,28 +113,29 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
         });
         refreshPublished=false;
         if(enabled&&captured&&fullRecovery)reserveFullRevision=false;
-        if(!captured&&!enabled)return;
+        if(!captured&&!enabled){consecutiveFailures=0;retryAt=null;return;}
         if (!captured || !Number.isSafeInteger(captured.revision) || captured.revision < 0) throw new Error("Invalid MCP client mirror state");
-        const generation = mcpClientMirrorGeneration({instanceId,origin,revision:captured.revision,enabled});
         const old = mcpClientMirrorReceiptSchema.safeParse(captured.receipt);
+        const generation = mcpClientMirrorGeneration({instanceId,origin,revision:captured.revision,enabled});
         const baseRevision = !fullRecovery && old.success && old.data.instanceId===instanceId && old.data.origin===origin && old.data.revision<=captured.revision
           && old.data.generation===mcpClientMirrorGeneration(old.data) ? old.data.revision : null;
-        if (!enabled&&baseRevision===captured.revision&&old.success&&old.data.enabled===false) return;
+        if (!enabled&&baseRevision===captured.revision&&old.success&&old.data.enabled===false){consecutiveFailures=0;retryAt=null;return;}
         if(!enabled){
-          if(!captured.remoteResponsibility)return;
+          if(!captured.remoteResponsibility){consecutiveFailures=0;retryAt=null;return;}
           const result=mcpClientMirrorResponseSchema.parse(await publish({version:1,instanceId,origin,revision:captured.revision,baseRevision:null,expectedRecords:0,operation:"disable"}));
           if(!result.complete||result.receipt.enabled||result.receipt.instanceId!==instanceId||result.receipt.origin!==origin||result.receipt.revision!==captured.revision||result.receipt.generation!==generation)throw new Error("MCP client mirror disable was not acknowledged");
           const [ack]=await db.update(state).set({receipt:result.receipt,remoteResponsibility:false}).where(and(eq(state.id,"public"),eq(state.revision,captured.revision))).returning({id:state.id});
+          consecutiveFailures=0;retryAt=null;
           if(!ack)pending=true;
           return;
         }
         const deviceKey=deriveLocalEncryptedInstanceSecret(`mcp-device-status:v1:${instanceId}`),keyId=mcpDeviceStatusKeyId(deviceKey);
-        const deviceRows=await db.select({requestId:devices.id,deviceCodeHash:devices.deviceCodeHash,clientId:devices.clientId,resource:devices.resource,ingressOwner:devices.ingressOwner,status:devices.status,expiresAt:devices.expiresAt}).from(devices).where(eq(devices.resource,origin+"/mcp/paperclip")).orderBy(devices.id).limit(1001);
+        const deviceRows=await db.select({requestId:devices.id,deviceCodeHash:devices.deviceCodeHash,clientId:devices.clientId,resource:devices.resource,ingressOwner:devices.ingressOwner,status:devices.status,expiresAt:devices.expiresAt}).from(devices).where(inArray(devices.resource,dotProfile?[origin+"/mcp/paperclip",origin+"/mcp/runner"]:[origin+"/mcp/paperclip"])).orderBy(devices.id).limit(1001);
         if(deviceRows.length>1000)throw new Error("MCP retained device set exceeds canonical1000 admission bound");
         const entries=deviceRows.map(row=>mcpDeviceStatusEntrySchema.parse({requestId:row.requestId,clientId:row.clientId,resource:row.resource,ingressOwner:row.ingressOwner,status:row.status,expiresAt:row.expiresAt.getTime(),fingerprint:mcpDeviceStatusFingerprint(deviceKey,row.deviceCodeHash,row.clientId,row.resource)}));
         const deviceStatus={keyId,generation:mcpDeviceStatusGeneration({instanceId,origin,revision:captured.revision,keyId},entries),count:entries.length};
         if(baseRevision===captured.revision&&old.success){
-          if(JSON.stringify(old.data.deviceStatus)===JSON.stringify(deviceStatus)&&(old.data.authorizationOrigin??origin)===(input.authorizationOrigin??origin))return;
+          if(old.data.dotProfile===dotProfile&&JSON.stringify(old.data.deviceStatus)===JSON.stringify(deviceStatus)&&(old.data.authorizationOrigin??origin)===(input.authorizationOrigin??origin)){consecutiveFailures=0;retryAt=null;return;}
           await db.transaction(async tx=>{
             await tx.execute(sql`SELECT pg_advisory_xact_lock(736721042)`);
             const [current]=await tx.select({revision:state.revision}).from(state).where(eq(state.id,"public")).for("update");
@@ -96,10 +146,11 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
         const [count] = baseRevision===null ? await db.select({total:sql<number>`count(*)::int`}).from(clients)
           : await db.select({total:sql<number>`count(*)::int`}).from(changes).where(and(gt(changes.revision,baseRevision),lte(changes.revision,captured.revision)));
         if (!count || !Number.isSafeInteger(count.total) || count.total<0) throw new Error("Invalid MCP client mirror count");
-        const identity = {version:1 as const,instanceId,origin,revision:captured.revision,baseRevision,expectedRecords:count.total,deviceStatus,...(input.authorizationOrigin?{authorizationOrigin:input.authorizationOrigin}:{})};
+        const identity = {version:1 as const,...(dotProfile?{dotProfile}:{}),instanceId,origin,revision:captured.revision,baseRevision,expectedRecords:count.total,deviceStatus,...(input.authorizationOrigin?{authorizationOrigin:input.authorizationOrigin}:{})};
         const [owned]=await db.update(state).set({remoteResponsibility:true}).where(and(eq(state.id,"public"),eq(state.revision,captured.revision))).returning({id:state.id});
         if(!owned){pending=true;return;}
         let result = mcpClientMirrorResponseSchema.parse(await publishEnabled({...identity,operation:"begin",deviceKey}));
+        beginAccepted=true;
         if (!result.complete) {
           const resumeSequence=result.nextSequence,resumeDeviceSequence=result.nextDeviceSequence??0;
           let cursor:string|undefined, sequence=0, sent=0;
@@ -133,7 +184,7 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
           if(current?.revision!==captured.revision || sent!==count.total)throw new Error("MCP client mirror changed during publication");
           result=mcpClientMirrorResponseSchema.parse(await publishEnabled({...identity,operation:"complete"}));
         }
-        if(!result.complete||!result.receipt.enabled||JSON.stringify(result.receipt.deviceStatus)!==JSON.stringify(deviceStatus)||result.receipt.instanceId!==instanceId||result.receipt.origin!==origin||result.receipt.revision!==captured.revision||result.receipt.generation!==mcpClientMirrorGeneration(result.receipt))throw new Error("MCP client mirror was not acknowledged");
+        if(!result.complete||!result.receipt.enabled||result.receipt.dotProfile!==dotProfile||JSON.stringify(result.receipt.deviceStatus)!==JSON.stringify(deviceStatus)||result.receipt.instanceId!==instanceId||result.receipt.origin!==origin||result.receipt.revision!==captured.revision||result.receipt.generation!==mcpClientMirrorGeneration(result.receipt))throw new Error("MCP client mirror was not acknowledged");
         const receipt=result.receipt;
         let retained=false;
         await db.transaction(async tx=>{
@@ -156,13 +207,27 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
           await installMcpDeviceCutover(tx as unknown as Db,receipt);
           await tx.delete(changes).where(lte(changes.revision,receipt.revision));
         });
+        consecutiveFailures=0;retryAt=null;
         if(retained){fullRecovery=false;reserveFullRevision=false;}
       } catch(error){
-        if(enabled&&publicationAttempted&&!fullRecovery){fullRecovery=true;reserveFullRevision=true;}
+        if(enabled&&publicationAttempted&&!fullRecovery&&(beginAccepted||!isUnsupportedBrokerEndpointError(error))){
+          fullRecovery=true;reserveFullRevision=true;
+        }
+        consecutiveFailures=Math.min(consecutiveFailures+1,9);
+        retryAt=nextClientMirrorRetryAt(consecutiveFailures,error);
         pending=true;throw error;
       }
     },
-    hasPending:async()=>false,nextRunAt:()=>pending?Date.now()+5_000:null,
+    hasPending:async()=>false,nextRunAt,retryAtOnError:()=>retryAt,
   });
+  if (registered) {
+    unsubscribeIdentityChange = onCloudRuntimeIdentityChange(() => {
+      pending = true;
+      refreshPublished = true;
+      retryAt = null;
+      registered.wake();
+    });
+  }
+  const worker=registered?{...registered,wake(){retryAt=null;registered.wake();}}:registered;
   return {worker,instanceId};
 }

@@ -293,6 +293,43 @@ export interface PluginOrganizationSwitcherProps {
 }
 
 /**
+ * Props passed to a plugin action rendered in the Organization Members page
+ * header (e.g., an external workspace invitation action).
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginCompanyMembersHeaderActionProps {
+  context: PluginHostContext;
+}
+
+/**
+ * Props passed to a plugin icon/action rendered in the sidebar footer beside
+ * the account menu trigger (e.g., a feedback or channel launcher).
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginSidebarFooterActionProps {
+  context: PluginHostContext;
+  sidebarFooterAction: {
+    variant: "sidebar" | "production";
+  };
+}
+
+/**
+ * Props passed to a plugin menu action rendered inside the sidebar account
+ * popover menu (e.g., an external workspace invitation link).
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginSidebarAccountMenuActionProps {
+  context: PluginHostContext;
+  sidebarAccountMenuAction: {
+    variant: "compact" | "production";
+    onNavigate(): void;
+  };
+}
+
+/**
  * Props passed to a plugin sidebar component.
  *
  * A sidebar entry adds a link or section to the application sidebar.

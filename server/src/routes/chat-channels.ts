@@ -1,3 +1,4 @@
+import { assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
 import { connectionManagementService } from "../services/connection-management.js";
 import { chatCredentialRotationId, connectionIntentService, savedChatSetupPath } from "../services/connection-intents.js";
 import { companies } from "@paperclipai/db";
@@ -136,7 +137,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     provider: string,
     experimental: { enableChatConnectors: boolean },
   ) {
-    const enabled = provider === "agentmail" || provider === "github" || experimental.enableChatConnectors;
+    const enabled = provider === "agentmail" || provider === "github" || provider === "speko" || experimental.enableChatConnectors;
     if (!enabled) throw forbidden("This connector is not enabled on this instance");
   }
 
@@ -144,7 +145,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     provider: string,
     experimental: { enableChatConnectors: boolean },
   ) {
-    if (provider === "agentmail" || provider === "github") return;
+    if (provider === "agentmail" || provider === "github" || provider === "speko") return;
     if (experimental.enableChatConnectors) return;
     throw forbidden("Chat connectors is turned off on this instance, so this chat endpoint cannot be created. An instance admin turns it on in Experimental settings at /<prefix>/company/settings/instance/experimental. Agents cannot change instance settings.");
   }
@@ -221,7 +222,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     const userId = connectionRequestUserId(req);
     if (!userId) throw forbidden("A responsible user is required");
     return { userId, sessionId: req.actor.type === "board" ? req.actor.sessionId ?? null : null,
-      managementContext: connectionRequestContext(req),
+      managementContext: connectionRequestContext(req), requester: req.actor,
       bypassPermissionCheck: req.actor.type === "board" && (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin === true) };
   };
   router.get("/companies/:companyId/chat-slack/setup-options", managementGuard("connections:read", "GET /companies/:companyId/chat-slack/setup-options"), async (req, res) => {
@@ -231,12 +232,14 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     res.json(await service.slackRegistration.managerGrants.choices(companyId, slackActor(req)));
   });
   router.post("/chat-endpoints/:endpointId/slack/managed/authorize", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/slack/managed/authorize"), validate(slackSetupActionSchema), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
     if (req.actor.type === "agent") { res.json(await setupHandoff(req, "The responsible user must open the saved setup to bind their browser session and consent to Slack access.")); return; }
     res.json(await service.slackRegistration.managerGrants.authorize(endpointId(req), slackActor(req)));
   });
   router.post("/chat-endpoints/:endpointId/slack/managed/provision", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/slack/managed/provision", { slackManagerGrant: true }), validate(slackManagedProvisionSchema), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
     res.json(await service.slackRegistration.managed.provision(endpointId(req), slackActor(req), req.body));
@@ -250,6 +253,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
   router.get("/chat-slack/managed/oauth/callback", async (req, res) => {
     res.set("Cache-Control", "no-store"); res.set("Referrer-Policy", "no-referrer");
     assertBoard(req);
+    assertSupportSessionMayMintCredentials(req.actor);
     const actor = slackActor(req);
     const state = typeof req.query.state === "string" ? req.query.state : "";
     const expiredId = await service.slackRegistration.managerGrants.expiredReturn(state, actor);
@@ -266,23 +270,27 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     res.redirect(303, await service.slackRegistration.returnPath(id));
   });
   router.post("/chat-endpoints/:endpointId/slack/test-message", managementGuard("connections:test", "POST /chat-endpoints/:endpointId/slack/test-message"), validate(slackTestMessageSchema), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
     res.json(await service.sendSlackTestMessage(endpointId(req), slackActor(req), req.body));
   });
   router.post("/chat-endpoints/:endpointId/slack/registration", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/slack/registration"), validate(slackRegistrationSchema), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
     await service.slackRegistration.create(endpointId(req), slackActor(req), req.body);
     res.json(await service.get(endpointId(req)));
   });
   router.post("/chat-endpoints/:endpointId/slack/install", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/slack/install"), validate(slackSetupActionSchema), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
     if (req.actor.type === "agent") { res.json(await setupHandoff(req, "The responsible user must open the saved setup to bind their browser session and consent to Slack access.")); return; }
     res.json(await service.slackRegistration.install(endpointId(req), slackActor(req)));
   });
   router.post("/chat-endpoints/:endpointId/slack/resume", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/slack/resume"), validate(slackSetupActionSchema), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
     await service.slackRegistration.resume(endpointId(req), slackActor(req));
@@ -292,6 +300,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     res.set("Cache-Control", "no-store");
     res.set("Referrer-Policy", "no-referrer");
     assertBoard(req);
+    assertSupportSessionMayMintCredentials(req.actor);
     const actor = slackActor(req);
     const state = typeof req.query.state === "string" ? req.query.state : "";
     const expiredReturn = await service.slackRegistration.expiredReturn(state, actor);
@@ -347,14 +356,16 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     res.json(await github.personalConnections(endpointId(req), githubUser(req)));
   });
   router.post("/chat-endpoints/:endpointId/github/identity", (req, _res, next) => { assertBoard(req); next(); }, validate(z.object({ connectionId: z.string().uuid(), confirmedGithubUserId: z.string().regex(/^[1-9][0-9]*$/).optional() }).strict()), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointAccess(req, res, service))) return;
-    res.json(await github.identity(endpointId(req), req.body.connectionId, githubUser(req), req.body.confirmedGithubUserId));
+    res.json(await github.identity(endpointId(req), req.body.connectionId, githubUser(req), req.actor, req.body.confirmedGithubUserId));
   });
   router.post("/chat-endpoints/:endpointId/github/people/lookup", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/github/people/lookup"), validate(z.object({ login: z.string().min(1).max(44) }).strict()), async (req, res) => {
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.json(await github.lookupPerson(endpointId(req), req.body.login));
   });
   router.post("/chat-endpoints/:endpointId/github/registration", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/github/registration"), validate(z.object({ name: z.string().trim().min(1).max(34), ownerType: z.enum(["personal", "organization"]).optional(), ownerLogin: z.string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/).optional() }).strict().refine(value => value.ownerType !== "organization" || !!value.ownerLogin, "Enter the GitHub organization")), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
     const result = req.body.ownerType === undefined
@@ -363,6 +374,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     res.json({ ...result, ...(req.actor.type === "agent" ? await setupHandoff(req, "Complete GitHub App registration and consent from this saved setup.") : {}) });
   });
   router.post("/chat-endpoints/:endpointId/github/registration/restart", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/github/registration/restart"), validate(z.object({ registrationId: z.string().uuid(), appNotCreated: z.literal(true) }).strict()), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
     res.json(await service.githubWizard.restartRegistration(endpointId(req), githubUser(req), req.body.registrationId, connectionRequestContext(req)));
@@ -373,6 +385,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     res.json(await service.githubWizard.saveDraft(endpointId(req), githubUser(req), req.body, connectionRequestContext(req)));
   });
   router.post("/chat-endpoints/:endpointId/github/setup", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/github/setup"), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
     const result = await service.githubWizard.advance(endpointId(req), githubUser(req), connectionRequestContext(req));
@@ -380,17 +393,20 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
       ? await setupHandoff(req, "Complete the required GitHub authentication or installation step from this saved setup.") : {}) });
   });
   router.post("/chat-endpoints/:endpointId/github/identity/start", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/github/identity/start"), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
     if (req.actor.type === "agent") { res.json(await setupHandoff(req, "The responsible user must authenticate and confirm their own GitHub identity.", "confirm_identity")); return; }
     res.json(await service.githubWizard.startIdentity(endpointId(req), githubUser(req), req.actor));
   });
   router.post("/chat-endpoints/:endpointId/github/identity/confirm", (req, _res, next) => { assertBoard(req); next(); }, validate(z.object({ githubUserId: z.string().regex(/^[1-9][0-9]*$/) }).strict()), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
-    res.json(await service.githubWizard.confirmIdentity(endpointId(req), githubUser(req), req.body.githubUserId));
+    res.json(await service.githubWizard.confirmIdentity(endpointId(req), githubUser(req), req.body.githubUserId, req.actor));
   });
   router.post("/chat-endpoints/:endpointId/github/app", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/github/app"), async (req, res, next) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     if (req.actor.type !== "agent") { next(); return; }
     if (!(await assertEndpointManagementAccess(req, res))) return;
     const endpoint = await service.get(endpointId(req));
@@ -438,6 +454,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     "/chat-endpoints/:endpointId/setup", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/setup"),
     validate(configureChatEndpointSchema),
     async (req, res) => {
+      if (req.body.credentials && Object.keys(req.body.credentials).length > 0) assertSupportSessionMayMintCredentials(req.actor);
       if (!(await assertEndpointManagementAccess(req, res))) return;
       res.set("Cache-Control", "no-store");
       try {
@@ -454,6 +471,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
   );
 
   router.post("/chat-endpoints/:endpointId/setup-secret", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/setup-secret"), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
     if (req.actor.type === "agent") {
@@ -522,6 +540,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     "/chat-endpoints/:endpointId/principals/:principalId/link-intent", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/principals/:principalId/link-intent"),
     validate(createChatIdentityLinkIntentSchema),
     async (req, res) => {
+      assertSupportSessionMayMintCredentials(req.actor);
       if (!(await assertEndpointManagementAccess(req, res))) return;
       res
         .status(201)
@@ -530,6 +549,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
             endpointId(req),
             req.params.principalId as string,
             req.body.expiresInSeconds,
+            req.actor,
           ),
         );
     },
@@ -551,18 +571,20 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     "/chat-identity-links/confirm",
     validate(confirmChatIdentityLinkSchema),
     async (req, res) => {
+      assertSupportSessionMayMintCredentials(req.actor);
       const { userId, experimental } = await assertIdentityLinkAccess(req);
       const preview = await service.previewIdentityLink(req.body.token, userId);
       assertIdentityProviderEnabled(preview.provider, experimental);
-      res.json(await service.confirmIdentityLink(req.body.token, userId));
+      res.json(await service.confirmIdentityLink(req.body.token, userId, req.actor));
     },
   );
 
   router.post("/chat-identity-links/request-access", validate(confirmChatIdentityLinkSchema), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     const { userId, experimental } = await assertIdentityLinkAccess(req);
     const preview = await service.previewIdentityLink(req.body.token, userId);
     assertIdentityProviderEnabled(preview.provider, experimental);
-    res.json(await service.requestIdentityAccess(req.body.token, userId, req.ip ?? "unknown"));
+    res.json(await service.requestIdentityAccess(req.body.token, userId, req.ip ?? "unknown", req.actor));
   });
 
   router.get("/chat-identity-links/preview", async (req, res) => {
@@ -631,7 +653,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     async (req, res) => {
       if (!(await assertEndpointManagementAccess(req, res))) return;
       const userId = actorUserId(req);
-      if (!userId) throw badRequest("A board user is required");
+      if (!userId) throw badRequest("A user is required");
       await service.resolvePublication(
         endpointId(req),
         req.params.publicationId as string,
@@ -649,7 +671,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     async (req, res) => {
       if (!(await assertEndpointManagementAccess(req, res))) return;
       const userId = actorUserId(req);
-      if (!userId) throw badRequest("A board user is required");
+      if (!userId) throw badRequest("A user is required");
       await service.resolveAction(
         endpointId(req),
         req.params.actionId as string,
@@ -678,7 +700,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
         return;
       }
       const userId = actorUserId(req);
-      if (!userId) throw badRequest("A board user is required");
+      if (!userId) throw badRequest("A user is required");
       res
         .status(201)
         .json(
@@ -725,21 +747,39 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     if (issueId !== issueId.trim() || !isUuidLike(issueId)) {
       throw badRequest("Task ID must be a UUID");
     }
-    const binding = await service.getIssueBinding(issueId);
-    if (binding) {
-      const endpoint = await getAccessibleResource(
-        req,
-        res,
-        service.get(binding.endpointId).catch((error) => {
+    const requestContext = connectionRequestContext(req)!;
+    const resourceContext = requestContext.resource;
+    let binding: Awaited<ReturnType<ChatChannelService["getIssueBinding"]>>;
+    let endpointPromise: Promise<{ companyId: string; connectionId: string; assignedAgentId: string } | null> | null = null;
+    if (typeof service.getIssueBindingWithEndpointAuth === "function") {
+      const resolved = await service.getIssueBindingWithEndpointAuth(
+        resourceContext.companyId,
+        issueId,
+      );
+      binding = resolved?.binding ?? null;
+      if (resolved) endpointPromise = Promise.resolve(resolved.endpoint);
+    } else {
+      binding = await service.getIssueBinding(issueId);
+      if (binding) {
+        endpointPromise = service.get(binding.endpointId).catch((error) => {
           if (error instanceof HttpError && error.status === 404) return null;
           throw error;
-        }),
-        "Issue not found",
-      );
+        });
+      }
+    }
+    if (binding && endpointPromise) {
+      const endpoint = await getAccessibleResource(req, res, endpointPromise, "Issue not found");
       if (!endpoint) return;
-      await connectionManagementService(db).authorize(req.actor, "connections:read", {
-        ...connectionRequestContext(req)!.resource, connectionId: endpoint.connectionId, targetAgentId: endpoint.assignedAgentId,
-      }, { mutation: false });
+      await connectionManagementService(db).authorize(
+        req.actor,
+        "connections:read",
+        {
+          ...resourceContext,
+          connectionId: endpoint.connectionId,
+          targetAgentId: endpoint.assignedAgentId,
+        },
+        { mutation: false, readContext: requestContext },
+      );
     }
     res.json(binding);
   });

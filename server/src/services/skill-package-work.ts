@@ -1,6 +1,6 @@
 import { readPaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { promises as fs } from "node:fs";
-import { and, eq, isNotNull, isNull, lte, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import { companySkillRepositorySnapshots as snapshots, companySkillVersions as versions,
   skillPackageDeletions, agents, type Db } from "@paperclipai/db";
 import { getStorageService, type StorageService } from "../storage/index.js";
@@ -9,7 +9,7 @@ import { logger } from "../middleware/logger.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { validateSkillPackageManifest, skillPackageManifestBytes, packageSha256 } from "./skill-package-files.js";
-import { skillPackageMaintenance } from "./skill-package-maintenance.js";
+import { missingSkillRepresentation, skillPackageMaintenance } from "./skill-package-maintenance.js";
 import { skillPackagePaths, skillPackageStorageEnabled } from "./skill-package-store.js";
 import { ensureSkillCacheDirectory, protectedVersions, SkillCacheBusy, withSkillVersionCacheLock } from "./skill-version-cache.js";
 
@@ -24,6 +24,8 @@ function failureDetails(error: unknown) {
   const message = own("message");
   const code = own("code") ?? own("name");
   const reasons = [
+    ["Missing version content", "missing_version_content"],
+    ["Missing repository entrypoint", "missing_repository_entrypoint"],
     ["Legacy package hash mismatch", "legacy_hash_mismatch"],
     ["Legacy version differs", "legacy_version_mismatch"],
     ["Package verification failed", "verification_failed"],
@@ -119,11 +121,7 @@ export function skillPackageWork(db: Db, storage?: StorageService) {
         signal.throwIfAborted();
         try {
           if (table === snapshots) await maintenance.migrateSnapshots({ id: row.id, apply: true, clearLegacy: true, signal });
-          else {
-            // Bundled releases intentionally retain their small inline contract.
-            const result = await maintenance.migrateVersions({ id: row.id, apply: true, clearLegacy: true, signal });
-            if (!result.inspected) await db.update(versions).set({ migrationAt: null }).where(eq(versions.id, row.id));
-          }
+          else await maintenance.migrateVersions({ id: row.id, apply: true, clearLegacy: true, signal });
         } catch (error) {
           signal.throwIfAborted();
           await db.update(table).set({ migrationAt: new Date(Date.now() + RETRY_MS) }).where(and(eq(table.id, row.id), isNotNull(table.migrationAt)));
@@ -164,6 +162,8 @@ export function skillPackageWork(db: Db, storage?: StorageService) {
   function start(coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>, "register">) {
     let requested = 0, completed = -1, next: number | null = null;
     let recovered = false;
+    // Undefined starts at the first ID, null ends this startup's scan.
+    let cursor: string | null | undefined;
     return coordinator.register(DELIVERY_QUEUES.skillPackages, {
       retryMs: 5_000, pausePassiveMaintenance: true,
       onSettled: () => { requested++; },
@@ -178,8 +178,17 @@ export function skillPackageWork(db: Db, storage?: StorageService) {
             lte(snapshots.createdAt, new Date(Date.now() - SKILL_PACKAGE_RETENTION_MS))));
           recovered = true;
         }
+        if (cursor !== null && skillPackageStorageEnabled()) {
+          const missing = and(isNull(versions.migrationAt), missingSkillRepresentation);
+          const page = await db.select({ id: versions.id }).from(versions)
+            .where(and(missing, cursor ? gt(versions.id, cursor) : undefined)).orderBy(versions.id).limit(PAGE_SIZE);
+          signal.throwIfAborted();
+          if (page.length) await db.update(versions).set({ migrationAt: new Date() })
+            .where(and(inArray(versions.id, page.map(row => row.id)), missing));
+          cursor = page.length === PAGE_SIZE ? page.at(-1)!.id : null;
+        }
         await tick(signal);
-        next = await deadline();
+        next = cursor && skillPackageStorageEnabled() ? Date.now() : await deadline();
         if (next !== null) next = Math.max(Date.now() + 1_000, next);
         completed = generation;
       },

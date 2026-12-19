@@ -75,8 +75,8 @@ function formatOwner(gateway: ToolMcpGatewayWithTokens, agentNames: Map<string, 
   if (gateway.createdByAgentId) {
     return agentNames.get(gateway.createdByAgentId) ?? `Agent ${shortId(gateway.createdByAgentId)}`;
   }
-  if (gateway.createdByUserId) return `Board user ${shortId(gateway.createdByUserId)}`;
-  return "Board";
+  if (gateway.createdByUserId) return `User ${shortId(gateway.createdByUserId)}`;
+  return "User";
 }
 
 function formatScope(

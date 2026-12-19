@@ -6,6 +6,7 @@ import { agentFileRoots, agentInstructionWorkingCopies, agents, companies, compa
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { assertEphemeralServerData, readEphemeralServerDataEligibility } from "../services/ephemeral-server-contract.js";
 import { initializeDurableAgentFiles } from "../services/agent-file-durability.js";
+import { createHeadlessAgentInTransaction } from "../services/agent-lifecycle.js";
 vi.mock("../storage/index.js", () => ({ getStorageService: () => ({ provider: "s3" }) }));
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
@@ -166,5 +167,26 @@ it("keeps local workspaces and invalid provider ownership as migration blockers"
     }
   } finally {
     await db.delete(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+  }
+});
+
+// Production, 2026-12-11: a headless agent (pc CLI / SDK identity) was created
+// without the durable file root every other agent gets at hire, so the next
+// volume-free start refused with agent_files_require_migration.
+it("commits a headless agent's durable file root with the agent row", async () => {
+  vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "true"); vi.stubEnv("PAPERCLIP_DURABLE_AGENT_FILES", "true");
+  const companyId = randomUUID();
+  await db.insert(companies).values({ id: companyId, name: "Headless identity", issuePrefix: "HDLS" });
+  try {
+    const agent = await db.transaction(tx => createHeadlessAgentInTransaction(tx as unknown as Db,
+      { companyId, name: "pc-cli", role: "general", createdByUserId: null }));
+    expect(await db.select({ agentId: agentFileRoots.agentId, entries: agentFileRoots.entries }).from(agentFileRoots)
+      .where(eq(agentFileRoots.agentId, agent.id))).toEqual([{ agentId: agent.id, entries: [] }]);
+    // Earlier tests here leave unrelated blockers; only this one is in scope.
+    expect((await readEphemeralServerDataEligibility(db, { purpose: "startup" })).blockers).not.toContain("agent_files_require_migration");
+  } finally {
+    await db.delete(agentFileRoots).where(eq(agentFileRoots.companyId, companyId));
+    await db.delete(agents).where(eq(agents.companyId, companyId));
+    await db.delete(companies).where(eq(companies.id, companyId));
   }
 });
