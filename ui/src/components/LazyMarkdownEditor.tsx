@@ -353,6 +353,22 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
       })();
     }
 
+    const editorImageUploadHandler = useCallback(
+      async (file: File) => {
+        setUploadError(null);
+        return imageUploadHandler!(file);
+      },
+      [imageUploadHandler],
+    );
+
+    const editorDropFileHandler = useCallback(
+      async (file: File) => {
+        setUploadError(null);
+        return onDropFile!(file);
+      },
+      [onDropFile],
+    );
+
     const uploadErrorNotice = uploadError ? (
       <p className="mt-1 px-1 text-xs text-destructive" role="alert">
         {uploadError}
@@ -371,8 +387,8 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
             className={className}
             contentClassName={contentClassName}
             onBlur={onBlur}
-            imageUploadHandler={imageUploadHandler}
-            onDropFile={onDropFile}
+            imageUploadHandler={imageUploadHandler ? editorImageUploadHandler : undefined}
+            onDropFile={onDropFile ? editorDropFileHandler : undefined}
             fileDropTarget={fileDropTarget}
             bordered={bordered}
             onSubmit={onSubmit}
