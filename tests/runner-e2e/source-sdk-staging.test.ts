@@ -21,7 +21,7 @@ async function fixture(secrets: string[] = []) {
   await mkdir(path.join(temporaryRoot, "selected-private-inputs"), { recursive: true, mode: 0o700 });
   stagePrivateDiagnostics(temporaryRoot, [executionId], secrets);
   const prepare = (environment: NodeJS.ProcessEnv = {}) => prepareSourceServerDependencies(repositoryRoot, environment, false, { temporaryRoot, executionIds: [executionId], sourceRevision });
-  return { root, repositoryRoot, temporaryRoot, uploadDir, prepare };
+  return { root, temporaryRoot, uploadDir, prepare };
 }
 
 it("initializes owned SDK staging before retention when private capture is outside the temporary root", async () => {
@@ -45,4 +45,3 @@ it("rejects a symlink SDK staging parent without writing retained evidence outsi
   await expect(f.prepare()).rejects.toThrow("Source SDK staging custody invalid");
   await expect(stat(path.join(outside, "source-sdk-build"))).rejects.toThrow();
 });
-
