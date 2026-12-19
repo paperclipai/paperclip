@@ -101,6 +101,7 @@ describe("recent task synchronization", () => {
         data-tab={name}
         data-pin-status={pinnedTasks.map(task => task.status).join(",")}
         data-display={entries[0]?.displayStatus}
+        data-attention={entries[0]?.blockerAttention?.state}
         data-pins={pinnedTasks.map(task => task.title).join(",")}
       >
         {entries.map((entry) => `${entry.title}:${entry.status}`).join(",")}
@@ -250,6 +251,27 @@ describe("recent task synchronization", () => {
     expect(container.textContent).toBe("Live task:in_progress");
     expect(getIssue).not.toHaveBeenCalled();
     expect(summaries).toHaveBeenCalledOnce();
+  });
+
+  it("keeps blocker coverage on a core prefetch until a full detail response clears it", async () => {
+    const opened = task(10, "Covered task");
+    const blocked = { ...opened, status: "blocked" };
+    recordRecentTask(opened, "user-1", 10);
+    summaries.mockResolvedValue([{ ...blocked, blockerAttention: { state: "covered", reason: "active_child" } }]);
+    const cache = client();
+    await act(async () => root.render(
+      <QueryClientProvider client={cache}><RecentTasks name="blocked" /></QueryClientProvider>,
+    ));
+    await flush();
+    const attention = () => container.firstElementChild?.getAttribute("data-attention");
+    expect(attention()).toBe("covered");
+    const key = queryKeys.issues.detail(opened.identifier);
+    await act(async () => { cache.setQueryData([...key, "core"], blocked); });
+    await flush();
+    expect(attention()).toBe("covered");
+    await act(async () => { cache.setQueryData(key, blocked); });
+    await flush();
+    expect(attention()).toBeNull();
   });
 
   it("shows and rolls back an optimistic status at the same task version", async () => {

@@ -20,7 +20,7 @@ export function useLiveSidebarTasks<T extends Issue | IssueSummary>(
   useEffect(() => {
     if (!companyId || !confirmed.size) return;
     let rows = confirmed;
-    const mergeCached = (value: unknown, fresh = false) => {
+    const mergeCached = (value: unknown, source: "core" | "detail", fresh = false) => {
       if (!value || typeof value !== "object") return;
       const issue = value as Issue;
       const summary = rows.get(issue.id);
@@ -38,7 +38,9 @@ export function useLiveSidebarTasks<T extends Issue | IssueSummary>(
         displayStatus: issue.displayStatus,
         externalConversationState: issue.externalConversationState === undefined
           ? summary.externalConversationState : issue.externalConversationState,
-        blockerAttention: issue.blockerAttention,
+        // Core prefetches omit coverage. A full detail read can clear it.
+        blockerAttention: source === "core" && issue.status === "blocked" && issue.blockerAttention === undefined
+          ? summary.blockerAttention : issue.blockerAttention,
         updatedAt: issue.updatedAt,
         title: issue.title,
         identifier: issue.identifier,
@@ -50,8 +52,8 @@ export function useLiveSidebarTasks<T extends Issue | IssueSummary>(
     for (const { id, identifier } of confirmed.values()) {
       for (const ref of identifier ? [id, identifier] : [id]) {
         const key = queryKeys.issues.detail(ref);
-        mergeCached(queryClient.getQueryData(key));
-        mergeCached(queryClient.getQueryData([...key, "core"]));
+        mergeCached(queryClient.getQueryData(key), "detail");
+        mergeCached(queryClient.getQueryData([...key, "core"]), "core");
       }
     }
     if (rows !== confirmed) setLive({ confirmed, rows });
@@ -60,7 +62,9 @@ export function useLiveSidebarTasks<T extends Issue | IssueSummary>(
       const key = event.query.queryKey;
       if (key[0] !== "issues" || key[1] !== "detail" ||
         !(key.length === 3 || (key.length === 4 && key[3] === "core"))) return;
-      if (mergeCached(event.query.state.data, true)) setLive({ confirmed, rows });
+      if (mergeCached(event.query.state.data, key[3] === "core" ? "core" : "detail", true)) {
+        setLive({ confirmed, rows });
+      }
     });
   }, [companyId, queryClient, confirmed]);
 
