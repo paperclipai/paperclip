@@ -121,6 +121,28 @@ describe.skipIf(process.platform === "win32")("durable directory creation", () =
     expect(synced.slice(0, 4)).toEqual([directory, path.dirname(directory), path.join(root, "instance"), root]);
   });
 
+  it("flushes a recreated directory even when its identity matches the cached proof", async () => {
+    const { root, directory } = await fixture();
+    const lstat = fs.lstat.bind(fs);
+    vi.spyOn(fs, "lstat").mockImplementation((async (...args: Parameters<typeof fs.lstat>) => {
+      const stat = await lstat(...args);
+      if (args[1] && typeof args[1] === "object" && "bigint" in args[1] && args[1].bigint) {
+        const bigintStat = stat as { birthtimeNs: bigint; ino: bigint };
+        bigintStat.birthtimeNs = 0n;
+        if (args[0] === directory) bigintStat.ino = 42n;
+      }
+      return stat;
+    }) as typeof fs.lstat);
+    const synced = observeSyncs();
+    await ensureDurableDirectory(directory);
+    synced.length = 0;
+    await ensureDurableDirectory(directory);
+    expect(synced).toEqual([]);
+    await fs.rm(directory, { recursive: true });
+    await ensureDurableDirectory(directory);
+    expect(synced.slice(0, 4)).toEqual([directory, path.dirname(directory), path.join(root, "instance"), root]);
+  });
+
   it("fails closed for existing storage beneath an unflushable ancestor", async () => {
     const { root, directory } = await fixture();
     const storage = path.join(root, "instance");
