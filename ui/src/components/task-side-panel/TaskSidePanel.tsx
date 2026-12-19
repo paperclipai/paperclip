@@ -41,6 +41,7 @@ import {
   Globe,
   AppWindow,
   Box,
+  Database,
   FileCode2,
   FileText,
   FolderOpen,
@@ -106,6 +107,7 @@ import {
   taskPanelDocumentTab,
   taskPanelFilesTab,
   taskPanelPropertiesTab,
+  taskPanelRecordTab,
   taskPanelSkillTab,
   taskPanelSubtasksTab,
   taskPanelTaskTab,
@@ -117,6 +119,7 @@ import { cn } from "@/lib/utils";
 import { TaskDocumentPanel, TaskDocumentSourceLink } from "./TaskDocumentPanel";
 import { parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { TaskWorkspaceFilePanel } from "./TaskWorkspaceFilePanel";
+import { TaskRecordPanel } from "./TaskRecordPanel";
 import { TaskSkillPanel } from "./TaskSkillPanel";
 
 export interface TaskSidePanelProps {
@@ -175,6 +178,8 @@ export interface TaskSidePanelProps {
   taskPeekEnabled?: boolean;
   onAttachmentOpened?: () => void;
   openAttachment?: { id: string; title: string; requestId: number } | null;
+  openRecord?: { id: string; title?: string; requestId: number } | null;
+  onRecordOpened?: () => void;
   openSkillId?: string | null;
   openSkillName?: string | null;
   onSkillOpened?: (skillId: string) => void;
@@ -193,6 +198,7 @@ function tabIcon(tab: SidePanelTabRecord<TaskSidePanelTabPayload>): ReactNode {
     case "artifacts": return <Box />;
     case "agent-tasks": return <ListChecks />;
     case "attachment": return <FileText />;
+    case "record": return <Database />;
     case "task": return <TaskPanelTabIcon taskRef={tab.payload.taskRef} />;
     case "files-browser": return <FolderOpen />;
     case "workspace-file": return <FileCode2 />;
@@ -343,6 +349,8 @@ function TaskSidePanelForScope({
   tasksTab,
   openAttachment,
   onAttachmentOpened,
+  openRecord,
+  onRecordOpened,
   openSkillId,
   openSkillName,
   onSkillOpened,
@@ -666,6 +674,15 @@ function TaskSidePanelForScope({
     if (viewer.state || viewer.browse) viewer.close();
     onAttachmentOpened?.();
   }, [controller.openTab, openAttachment, onAttachmentOpened]);
+
+  useEffect(() => {
+    if (!openRecord) return;
+    userInteractedRef.current = true;
+    setLauncherOpen(false);
+    controller.openTab(taskPanelRecordTab(openRecord.id, openRecord.title));
+    if (viewer.state || viewer.browse) viewer.close();
+    onRecordOpened?.();
+  }, [controller.openTab, openRecord, onRecordOpened]);
 
   useEffect(() => {
     if (!openTask) return;
@@ -1069,6 +1086,8 @@ function TaskSidePanelForScope({
     content = <TaskAttachmentPanel key={activeTab.payload.attachmentId} issueId={issue.id} attachmentId={activeTab.payload.attachmentId} />;
   } else if (activeTab.payload.kind === "task") {
     content = <TaskPanelReader key={activeTab.payload.taskRef} taskRef={activeTab.payload.taskRef} />;
+  } else if (activeTab.payload.kind === "record") {
+    content = <TaskRecordPanel key={activeTab.payload.recordId} companyId={issue.companyId} recordId={activeTab.payload.recordId} />;
   } else if (activeTab.payload.kind === "skill") {
     content = <TaskSkillPanel companyId={issue.companyId} skillId={activeTab.payload.skillId} />;
   } else if (activeTab.payload.kind === "files-browser") {
