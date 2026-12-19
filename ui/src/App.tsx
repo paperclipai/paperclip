@@ -24,6 +24,8 @@ import {
 } from "./components/UnprefixedExecutionWorkspaceRedirect";
 import { useHiddenSettings } from "./hooks/useHiddenSettings";
 import { OnboardingWizardVariant } from "./components/OnboardingWizardVariant";
+import { PluginAppShellOverlays } from "./components/PluginAppShellOverlays";
+import { healthApi } from "./api/health";
 import { CloudAccessGate } from "./components/CloudAccessGate";
 import { ConnectionStatusBanner } from "./components/ConnectionStatusBanner";
 import { ShellConfigurationGate } from "./components/ShellConfigurationGate";
@@ -797,6 +799,20 @@ function NoCompaniesStartPage() {
   );
 }
 
+function AppSessionOverlays() {
+  const healthQuery = useQuery({
+    queryKey: queryKeys.health,
+    queryFn: () => healthApi.get(),
+    enabled: false,
+  });
+  return (
+    <PluginAppShellOverlays
+      scope="session"
+      localTrusted={healthQuery.data?.deploymentMode === "local_trusted"}
+    />
+  );
+}
+
 export function App() {
   const { pathname, search, state } = useLocation();
   const navigationType = useNavigationType();
@@ -976,6 +992,7 @@ export function App() {
         <Suspense fallback={<PaperclipLoading />}><Routes>{routeTree}</Routes></Suspense>
       </TranscriptEntryFocusProvider>
       <OnboardingWizardVariant />
+      {queryClient ? <AppSessionOverlays /> : null}
     </AnnouncementVisitProvider>
   );
 }
