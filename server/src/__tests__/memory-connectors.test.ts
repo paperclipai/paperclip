@@ -27,6 +27,11 @@ describe("memory tool governance", () => {
     expect(() => cogneeCloudUrl(url)).toThrow();
   });
   it("accepts the tenant API origin", () => expect(cogneeCloudUrl("https://tenant.aws.cognee.ai").origin).toBe("https://tenant.aws.cognee.ai"));
+  // Cognee Cloud also issues GCP-hosted tenants (tenant-<uuid>.gcp.cognee.ai).
+  it("accepts a GCP-hosted tenant API origin", () => expect(cogneeCloudUrl("https://tenant-3f2a.gcp.cognee.ai").origin).toBe("https://tenant-3f2a.gcp.cognee.ai"));
+  it.each(["https://tenant.gcp.cognee.ai@evil.test", "https://tenant.gcp.cognee.ai.evil.test", "https://gcp.cognee.ai", "https://tenant.azure.cognee.ai", "https://a.b.gcp.cognee.ai", "http://tenant.gcp.cognee.ai"])("rejects look-alike GCP URL %s", (url) => {
+    expect(() => cogneeCloudUrl(url)).toThrow();
+  });
   it("writes text as a file to the tenant-only Cloud endpoint", async () => {
     const request = vi.fn().mockResolvedValue({ status: "completed" });
     const result = await callCogneeCloud({ baseUrl: "https://fixture.aws.cognee.ai", apiKey: "fixture-key",

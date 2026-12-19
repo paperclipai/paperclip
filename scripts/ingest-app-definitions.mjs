@@ -1840,7 +1840,7 @@ apps.push({
   schemaVersion: 1, slug: "cognee", name: "Cognee",
   description: "Build and recall shared graph memory from documents and conversations.",
   categories: ["ai"], branding: brandingFor("cognee"),
-  urlPatterns: ["https://*.aws.cognee.ai/*"],
+  urlPatterns: ["https://*.aws.cognee.ai/*", "https://*.gcp.cognee.ai/*"],
   docsUrl: "https://docs.cognee.ai/cognee-cloud/connections/cloud-mcp",
   setupPrerequisite: {
     title: "Cognee Cloud and a local runtime",
@@ -1851,7 +1851,7 @@ apps.push({
     "Copy the API Base URL and create an API key on Cognee's API Keys page. Use a Cloud workspace with an active subscription. Paperclip uses its bundled Cloud client; no extra runtime installation is required.", {
       label: "Connect Cognee Cloud", whenToUse: "Connect your Cloud tenant through the official Cognee MCP client.",
       credentialFields: [
-        { key: "COGNEE_BASE_URL", label: "API Base URL", type: "text", required: true, secret: false, placeholder: "https://your-tenant.aws.cognee.ai", validation: { pattern: "^https://[a-zA-Z0-9-]+\\.aws\\.cognee\\.ai/?$", maxLength: 255 }, helperMd: "Copy API Base URL from Cognee's API Keys page." },
+        { key: "COGNEE_BASE_URL", label: "API Base URL", type: "text", required: true, secret: false, placeholder: "https://your-tenant.aws.cognee.ai", validation: { pattern: "^https://[a-zA-Z0-9-]+\\.(?:aws|gcp)\\.cognee\\.ai/?$", maxLength: 255 }, helperMd: "Copy API Base URL from Cognee's API Keys page." },
         { ...field("COGNEE_API_KEY", "Cognee API key", "Paste your Cognee API key"), helperMd: "Create a key in Cognee → API Keys. The key is shown once." },
       ],
       keyPlacement: { location: "env", name: "COGNEE_API_KEY" },
