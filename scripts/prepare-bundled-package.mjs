@@ -35,6 +35,9 @@ export function materializePublishManifest(pkg) {
 
 export function createBundledInstallManifest(publishManifest, bundledDependencies) {
   const bundledDependencyNames = new Set(bundledDependencies);
+  const serverConstraints = publishManifest.name === "@paperclipai/server"
+    ? ["@agentclientprotocol/sdk", "tar-stream", "zod"]
+    : [];
   const installManifest = structuredClone(publishManifest);
 
   delete installManifest.devDependencies;
@@ -42,7 +45,9 @@ export function createBundledInstallManifest(publishManifest, bundledDependencie
   for (const section of ["dependencies", "optionalDependencies", "peerDependencies"]) {
     if (!installManifest[section]) continue;
     installManifest[section] = Object.fromEntries(
-      Object.entries(installManifest[section]).filter(([name]) => bundledDependencyNames.has(name)),
+      Object.entries(installManifest[section]).filter(([name]) =>
+        bundledDependencyNames.has(name) || (section === "dependencies" && serverConstraints.includes(name)),
+      ),
     );
     if (Object.keys(installManifest[section]).length === 0) delete installManifest[section];
   }
