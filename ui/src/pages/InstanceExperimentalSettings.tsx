@@ -22,7 +22,7 @@ import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ExperimentalSettingCard } from "@/components/ExperimentalSettingCard";
-import { UiRefreshSetting } from "@/components/UiRefreshSetting";
+import { LegacyUiSetting } from "@/components/LegacyUiSetting";
 import { ClassicWorkspaceSetting } from "@/components/ClassicWorkspaceSetting";
 import { describeError } from "@/api/errors";
 
@@ -217,7 +217,7 @@ export function InstanceExperimentalSettings() {
 
   const personalSettings = (
     <>
-      <UiRefreshSetting />
+      <LegacyUiSetting />
       <ClassicWorkspaceSetting />
     </>
   );

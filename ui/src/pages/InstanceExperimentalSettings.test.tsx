@@ -38,10 +38,6 @@ vi.mock("../lib/worktree-branding", () => ({
   isWorktreeRuntime: () => false,
 }));
 
-vi.mock("@/components/UiRefreshSetting", () => ({
-  UiRefreshSetting: () => <div data-testid="ui-refresh-setting" />,
-}));
-
 vi.mock("@/components/ClassicWorkspaceSetting", () => ({
   ClassicWorkspaceSetting: () => <div data-testid="classic-workspace-setting" />,
 }));
@@ -94,9 +90,9 @@ describe("InstanceExperimentalSettings", () => {
 
     const title = container.querySelector("h1");
     const warning = container.querySelector('[role="alert"]');
-    const first = container.querySelector('[data-testid="ui-refresh-setting"]');
+    const first = container.querySelector('#experimental-legacy-ui');
     expect(title?.textContent).toBe("Experimental");
-    expect(Array.from(container.querySelectorAll('h1, [role="alert"], [data-testid="ui-refresh-setting"]')))
+    expect(Array.from(container.querySelectorAll('h1, [role="alert"], #experimental-legacy-ui')))
       .toEqual([title, warning, first]);
 
     await act(async () => {
@@ -104,7 +100,7 @@ describe("InstanceExperimentalSettings", () => {
     });
     await vi.waitFor(() => expect(container.querySelector("#experimental-enableCodeMode")).not.toBeNull());
     expect(container.querySelector('[role="alert"]')).toBe(warning);
-    expect(container.querySelector('[data-testid="ui-refresh-setting"]')).toBe(first);
+    expect(container.querySelector('#experimental-legacy-ui')).toBe(first);
     expect(container.querySelectorAll("h1")).toHaveLength(1);
     expect(Array.from(container.querySelectorAll("h2"), (heading) => heading.textContent))
       .not.toContain("Experimental features");

@@ -15,7 +15,7 @@ export const DEVICE_STORAGE_KEYS = {
   chunkLoadReloadAt: "paperclip:chunk-load-reload-at",
   chunkLoadReloadAttempts: "paperclip:chunk-load-reload-attempts",
   sharedPollPrefix: "paperclip:shared-poll:",
-  uiRefresh: "paperclip.ui-refresh",
+  legacyUi: "paperclip.legacy-ui",
   theme: "paperclip.theme",
   analyticsConsent: "paperclip.analyticsConsent",
   // This browser's sign-in to a local board as the operator of this computer.

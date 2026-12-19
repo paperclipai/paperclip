@@ -1,23 +1,23 @@
 import { useState } from "react";
-import { saveUiRefresh, uiRefresh } from "@/lib/ui-refresh";
+import { saveLegacyUi, uiRefresh } from "@/lib/ui-refresh";
 import { ExperimentalSettingCard } from "@/components/ExperimentalSettingCard";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 
-export function UiRefreshSetting() {
+export function LegacyUiSetting() {
   const [failed, setFailed] = useState(false);
   return (
     <ExperimentalSettingCard
-      id="experimental-ui-refresh"
-      title="UI Refresh"
-      titleId="ui-refresh-title"
+      id="experimental-legacy-ui"
+      title="Legacy UI"
+      titleId="legacy-ui-title"
       toggle={
         <ToggleSwitch
-          checked={uiRefresh}
-          aria-labelledby="ui-refresh-title"
-          aria-describedby="ui-refresh-description"
+          checked={!uiRefresh}
+          aria-labelledby="legacy-ui-title"
+          aria-describedby="legacy-ui-description"
           onCheckedChange={(enabled) => {
             try {
-              saveUiRefresh(enabled);
+              saveLegacyUi(enabled);
             } catch {
               setFailed(true);
               return;
@@ -27,13 +27,13 @@ export function UiRefreshSetting() {
         />
       }
     >
-      <p id="ui-refresh-description">
-        Try the new colors, typography and 3D agent portraits in light and dark mode.
+      <p id="legacy-ui-description">
+        Use the previous colors, typography and agent portraits.
         This setting applies to this browser and reloads the page.
       </p>
       {failed && (
         <p role="alert" className="mt-3 text-sm text-destructive">
-          Couldn’t save UI Refresh. Allow site storage in your browser and try again.
+          Couldn’t save Legacy UI. Allow site storage in your browser and try again.
         </p>
       )}
     </ExperimentalSettingCard>
