@@ -29,6 +29,7 @@ import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
+import { instanceSettingsService } from "./instance-settings.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
 import {
@@ -102,6 +103,14 @@ export const FRESH_CONTINUATION_PROGRESS_BOUND_MS = 15 * 60_000;
 export const FRESH_CONTINUATION_SAVED_WORK_BOUND_MS = 30 * 60_000;
 export const NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS = FRESH_CONTINUATION_PROGRESS_BOUND_MS;
 const EXACT_RECOVERY_RECHECK_MS = 60_000;
+
+const reusableWorkspaceStatuses = ["active", "idle", "in_review"];
+
+function isLocalSharedProjectWorkspace(workspace: typeof executionWorkspaces.$inferSelect) {
+  return workspace.mode === "shared_workspace" && reusableWorkspaceStatuses.includes(workspace.status) &&
+    ["local_fs", "git_worktree"].includes(workspace.providerType) &&
+    (workspace.metadata?.remoteWorkspace ?? null) === null;
+}
 
 const UNFINISHED_STATUSES = ["failed", "timed_out", "interrupted", "cancelled"];
 const LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
@@ -631,10 +640,20 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // release the Blocked status this failure owns, and record one continuation.
   const remoteSource = remoteWorkspaceRunReferenceSchema.safeParse(object(run.runnerProfileJson).remoteWorkspace).success;
   const writer = remoteSource ? null : await localWriterState(tx, run);
+  const isolatedWorkspacesEnabled = (await instanceSettingsService(tx).getExperimental()).enableIsolatedWorkspaces === true;
+  const [boundWorkspace] = issue.executionWorkspaceId
+    ? await tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, companyId),
+      eq(executionWorkspaces.id, issue.executionWorkspaceId))).limit(1) : [];
+  const localSharedProject = boundWorkspace ? isLocalSharedProjectWorkspace(boundWorkspace) : false;
   // A local process still running on this host is executing: its own owner
   // (the reaper or a Stop) settles it first, then the fallback continues.
   const aliveWait = writer === "alive" ? pending("previous_process_running", new Date(now.getTime() + step)) : null;
   if (aliveWait) return aliveWait;
+  if (localSharedProject && !isolatedWorkspacesEnabled && writer !== "ended") {
+    const defer = waitBounded ? null : pending("local_shared_writer_unproven", new Date(now.getTime() + step));
+    if (defer) return defer;
+    return { kind: "person_owned", reason: "retry_needed" };
+  }
   const fenced = await fenceSourceWorkspace(tx, run);
   const workspaceProviderFailure = readWorkspaceProviderFailure(run.resultJson);
   const workspaceBindingInvalidated = workspaceProviderFailure?.retryable === false
@@ -644,9 +663,11 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // non-retryable operator/provider errors (e.g. credential_unavailable,
   // unsupported_operation) preserve the usable task workspace.
   const isolation: FreshContinuationIsolation = fenced || remoteSource ? "remote_epoch"
-    : writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated
+    : localSharedProject && !isolatedWorkspacesEnabled && writer === "ended"
       ? "writer_ended"
-      : "fresh_isolated_workspace";
+      : writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated
+        ? "writer_ended"
+        : "fresh_isolated_workspace";
   if (isolation === "fresh_isolated_workspace" && delivery === "saved_input") delivery = "recorded";
   const unconfirmed = object(coordinator?.failureDetail).unconfirmedActions;
   const unverified = [...new Set([...await unverifiedActions(tx, run),

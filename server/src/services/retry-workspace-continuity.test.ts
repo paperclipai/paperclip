@@ -1,6 +1,6 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -18,6 +18,7 @@ import { describeRetainedPriorWorkspace, parsePorcelainZ } from "./fresh-workspa
 import { recordNativeLocalProcessStop } from "./native-local-process-stop.js";
 import { createSystemRecovery, failSystemRecovery, readSystemRecovery, SystemRecoveryFailure } from "./system-recovery-state.js";
 import { requestTaskRetry } from "./task-retry.js";
+import { instanceSettingsService } from "./instance-settings.js";
 
 const execFile = promisify(execFileCallback);
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_RETRY_WORKSPACE_TEST_DATABASE_URL");
@@ -171,6 +172,17 @@ describe.skipIf(!support.supported)("Retry workspace continuity after exhausted 
       changedFilesKnown: true, changedFileCount: 2, changedFiles: expect.arrayContaining(["NOTES.md", "README.md"]) });
   }, 30_000);
 
+  it("reuses a local shared project workspace on Retry when isolated workspaces are off", async () => {
+    const f = await seed("exhausted_generation");
+    const sharedPrimary = join(root, `${f.issueId}-shared`);
+    await cp(f.primary, sharedPrimary, { recursive: true });
+    await db.update(executionWorkspaces).set({ mode: "shared_workspace", strategyType: "project_primary",
+      cwd: sharedPrimary, providerType: "local_fs", providerRef: sharedPrimary })
+      .where(eq(executionWorkspaces.id, f.workspace.id));
+    const { readiness } = await retry(f);
+    expect(readiness).toMatchObject({ mode: "reuse_issue_workspace", cwd: sharedPrimary, workspaceId: f.workspace.id });
+  }, 30_000);
+
   it("ignores a workspace operation orphaned by a restart of the stopped source", async () => {
     const f = await seed("blocked_recovery");
     // The server died during the source's preparation; no process can still run it.
@@ -196,8 +208,11 @@ describe.skipIf(!support.supported)("Retry workspace continuity after exhausted 
         schema: "paperclip.remote-workspace.v1", epoch: 1, snapshotId: randomUUID(), source: { kind: "empty" },
         location: null, writerRunId: null, dirty: false } } })
         .where(eq(executionWorkspaces.id, f.workspace.id));
-      if (unsafe === "shared_workspace") await db.update(executionWorkspaces).set({ mode: "shared_workspace" })
-        .where(eq(executionWorkspaces.id, f.workspace.id));
+      if (unsafe === "shared_workspace") {
+        await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+        await db.update(executionWorkspaces).set({ mode: "shared_workspace" })
+          .where(eq(executionWorkspaces.id, f.workspace.id));
+      }
       if (unsafe === "repair_required") await db.update(heartbeatRuns).set({ resultJson: { workspaceRestoreFailure: "restore_failed" } })
         .where(eq(heartbeatRuns.id, f.source.id));
       // The source settled just now; an operation it started in this server process may still be running.
