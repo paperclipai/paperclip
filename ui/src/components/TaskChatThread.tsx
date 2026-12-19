@@ -36,6 +36,8 @@ import { requiresExecutionReconciliation } from "@paperclipai/shared";
 import { TaskChatExpansionState } from "@/components/task-chat/expansion-state";
 import { TaskChatScrollReady, taskChatHashAnchor, useTaskChatScrollNavigation } from "@/components/task-chat/scroll-navigation";
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -45,10 +47,8 @@ import {
   type ComponentProps,
   type ReactNode,
 } from "react";
-import {
-  IssueAssigneePausedNotice,
-  IssueChatThread,
-} from "@/components/IssueChatThread";
+import { IssueAssigneePausedNotice } from "@/components/IssueAssigneePausedNotice";
+import type { IssueChatThread } from "@/components/IssueChatThread";
 import {
   useLiveRunTranscripts,
   type RunTranscriptSource,
@@ -58,7 +58,11 @@ import { TaskChatLiveTail } from "@/components/task-chat/TaskChatLiveTail";
 import { McpAppIssueProvider } from "@/components/mcp-app/McpAppIssueContext";
 import { ProviderToolIconsProvider } from "@/components/ProviderToolIcon";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
-import { PluginChatTurnEmbeds } from "@/components/plugin-chat-embed/PluginChatTurnEmbeds";
+const LazyPluginChatTurnEmbeds = lazy(() =>
+  import("@/components/plugin-chat-embed/PluginChatTurnEmbeds").then((m) => ({
+    default: m.PluginChatTurnEmbeds,
+  })),
+);
 import { ToolCallProgressProvider } from "@/components/task-chat/tool-call-progress";
 import { TaskChatRunnerHeader, TaskChatRunnerTurn } from "@/components/task-chat/TaskChatRunnerTurn";
 import { partitionRunHealthItems } from "@/components/task-chat/TaskChatRunHealthBanner";
@@ -111,7 +115,11 @@ import {
   runtimeRequestReplacesComposerSkip,
 } from "@/components/task-chat/task-chat-model";
 import { TaskChatInteractionCard } from "@/components/task-chat/TaskChatInteractionCard";
-import { TaskChatProtocolCard } from "@/components/task-chat/TaskChatProtocolCard";
+const LazyTaskChatProtocolCard = lazy(() =>
+  import("@/components/task-chat/TaskChatProtocolCard").then((m) => ({
+    default: m.TaskChatProtocolCard,
+  })),
+);
 import { TaskChatRequestHistoryContext } from "@/components/task-chat/TaskChatComposerTakeoverContext";
 import {
   interactionThreadAnchorMs,
@@ -3271,15 +3279,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // in local state, which must not carry over to the next pending card.
   const takeoverContent = selectedPendingInput ? (
     selectedPendingInput.kind === "runtime" ? (
-      <TaskChatProtocolCard
-        key={selectedPendingInput.key}
-        item={selectedPendingInput.item}
-        presentation="takeover"
-        draftKey={interactionDraftKey}
-        imageUploadHandler={imageUploadHandler}
-        mentions={mentions}
-        onRuntimeRequestDecision={handleRuntimeRequestDecision}
-      />
+      <Suspense fallback={null}>
+        <LazyTaskChatProtocolCard
+          key={selectedPendingInput.key}
+          item={selectedPendingInput.item}
+          presentation="takeover"
+          draftKey={interactionDraftKey}
+          imageUploadHandler={imageUploadHandler}
+          mentions={mentions}
+          onRuntimeRequestDecision={handleRuntimeRequestDecision}
+        />
+      </Suspense>
     ) : (
       <TaskChatInteractionCard
         key={selectedPendingInput.key}
@@ -3835,7 +3845,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                                 : "Waiting for transcript...")
                                         }
                                       />
-                                      <PluginChatTurnEmbeds runId={tailRunId} />
+                                      <Suspense fallback={null}>
+                                        <LazyPluginChatTurnEmbeds runId={tailRunId} />
+                                      </Suspense>
                                     </TaskChatShimmerScope>
                                   )}
                                   </TaskChatShimmerScope>
