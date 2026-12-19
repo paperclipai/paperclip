@@ -3485,14 +3485,22 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     {
       label: "failed review recovery retry",
       cause: "execution_review_participant_recovery",
-      evidence: { latestIssueStatus: "in_review", retryReason: "execution_review_participant_recovery" },
+      evidence: { latestIssueStatus: "in_review", retryReason: "execution_review_participant_recovery", latestRunStatus: "failed" },
+      kept: true,
     },
     {
       label: "failed legacy reviewer run",
       cause: "legacy_execution_requires_reconciliation",
       evidence: { latestIssueStatus: "in_review" },
+      kept: true,
     },
-  ])("keeps a board recovery hold for a $label active after the reviewer is invokable", async ({ cause, evidence }) => {
+    {
+      label: "unavailable reviewer over a succeeded recovery run",
+      cause: "execution_review_participant_recovery",
+      evidence: { latestIssueStatus: "in_review", retryReason: "execution_review_participant_recovery", latestRunStatus: "succeeded" },
+      kept: false,
+    },
+  ])("handles a $label board recovery hold after the reviewer is invokable", async ({ cause, evidence, kept }) => {
     const { companyId, managerId, coderId, sourceIssueId } = await seedCompany();
     const stageId = randomUUID();
     await db.update(issues).set({
@@ -3534,12 +3542,16 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
     const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
     const result = await recovery.reconcileStrandedAssignedIssues();
-    expect(result.reviewParticipantRecoveryResolved).toBe(0);
+    expect(result.reviewParticipantRecoveryResolved).toBe(kept ? 0 : 1);
     const [actionRow] = await db
       .select()
       .from(issueRecoveryActions)
       .where(eq(issueRecoveryActions.id, action.id));
-    expect(actionRow).toMatchObject({ status: "active", outcome: null, resolvedAt: null });
+    if (kept) {
+      expect(actionRow).toMatchObject({ status: "active", outcome: null, resolvedAt: null });
+    } else {
+      expect(actionRow).toMatchObject({ status: "cancelled", outcome: "cancelled" });
+    }
   });
 
   it("folds stale recovery during read projection after the source issue reaches done", async () => {
