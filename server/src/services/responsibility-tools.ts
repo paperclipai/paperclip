@@ -370,17 +370,27 @@ function barPatch(input: z.infer<typeof barInput> | null) {
 
 /** Resolve tool items to the route's ids: a task may be given by identifier; a record_database may be given by slash-path. */
 async function resolveItems(call: ApiCall, companyId: string, items: ReadonlyArray<z.infer<typeof toolItem>>) {
+  for (const item of items) {
+    if (item.kind !== "task" && item.kind !== "record_database" && !uuid.safeParse(item.id).success) {
+      throw new HttpError(422, `A ${item.kind} id must be a UUID`);
+    }
+  }
+  const inFlight = new Map<string, Promise<string>>();
+  const encodedCompany = encodeURIComponent(companyId);
   return Promise.all(items.map(async (item) => {
-    if (item.kind === "task" && !uuid.safeParse(item.id).success) {
-      const issue = await call("GET", `/issues/${encodeURIComponent(item.id)}`) as { id: string };
-      return { kind: item.kind, id: issue.id };
+    if (uuid.safeParse(item.id).success) {
+      return { kind: item.kind, id: item.id };
     }
-    if (item.kind === "record_database" && !uuid.safeParse(item.id).success) {
-      const db = await call("GET", `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(item.id)}`) as { id: string };
-      return { kind: item.kind, id: db.id };
+    const cacheKey = `${item.kind}:${item.id}`;
+    let pending = inFlight.get(cacheKey);
+    if (!pending) {
+      const path = item.kind === "task"
+        ? `/issues/${encodeURIComponent(item.id)}`
+        : `/companies/${encodedCompany}/record-databases/${encodeURIComponent(item.id)}`;
+      pending = (call("GET", path) as Promise<{ id: string }>).then((resolved) => resolved.id);
+      inFlight.set(cacheKey, pending);
     }
-    if (!uuid.safeParse(item.id).success) throw new HttpError(422, `A ${item.kind} id must be a UUID`);
-    return { kind: item.kind, id: item.id };
+    return { kind: item.kind, id: await pending };
   }));
 }
 
@@ -502,12 +512,16 @@ async function createResponsibility(call: ApiCall, companyId: string, args: unkn
   if (same) {
     // A retry after a failed filing step files the items it did not reach; filing is idempotent.
     const meta: ApiMeta = {};
-    const filed = input.fileItems?.length
-      ? await call("POST", `/responsibilities/${encodeURIComponent(same.id)}/file`, { items: await resolveItems(call, companyId, input.fileItems) }, meta) as { filed: unknown[] }
-      : null;
-    if (input.standardsMarkdown !== undefined) {
-      await call("PUT", `/responsibilities/${encodeURIComponent(same.id)}/standards`, { markdown: input.standardsMarkdown ?? "" });
-    }
+    const sameId = encodeURIComponent(same.id);
+    const [filed] = await Promise.all([
+      input.fileItems?.length
+        ? resolveItems(call, companyId, input.fileItems).then((items) =>
+          call("POST", `/responsibilities/${sameId}/file`, { items }, meta) as Promise<{ filed: unknown[] }>)
+        : Promise.resolve(null),
+      input.standardsMarkdown !== undefined
+        ? call("PUT", `/responsibilities/${sameId}/standards`, { markdown: input.standardsMarkdown ?? "" })
+        : Promise.resolve(null),
+    ]);
     return { created: false, responsibility: summary(same, prefix),
       ...(filed ? { filedItems: filed.filed.length, ...undoNote(meta) } : {}),
       note: "A responsibility with this title already exists for this person; use update_responsibility to change it." };
@@ -525,12 +539,16 @@ async function createResponsibility(call: ApiCall, companyId: string, args: unkn
     ...(input.evidence !== undefined ? { evidence: input.evidence } : {}),
     ...(input.status ? { status: input.status } : {}),
   }, meta) as ResponsibilityWithRollup;
-  const filed = input.fileItems?.length
-    ? await call("POST", `/responsibilities/${encodeURIComponent(created.id)}/file`, { items: await resolveItems(call, companyId, input.fileItems) }, meta) as { filed: unknown[] }
-    : null;
-  const standards = input.standardsMarkdown !== undefined
-    ? await call("PUT", `/responsibilities/${encodeURIComponent(created.id)}/standards`, { markdown: input.standardsMarkdown ?? "" }) as { revisionNumber: number }
-    : null;
+  const createdId = encodeURIComponent(created.id);
+  const [filed, standards] = await Promise.all([
+    input.fileItems?.length
+      ? resolveItems(call, companyId, input.fileItems).then((items) =>
+        call("POST", `/responsibilities/${createdId}/file`, { items }, meta) as Promise<{ filed: unknown[] }>)
+      : Promise.resolve(null),
+    input.standardsMarkdown !== undefined
+      ? call("PUT", `/responsibilities/${createdId}/standards`, { markdown: input.standardsMarkdown ?? "" }) as Promise<{ revisionNumber: number }>
+      : Promise.resolve(null),
+  ]);
   return {
     created: true,
     responsibility: summary(created, prefix),
