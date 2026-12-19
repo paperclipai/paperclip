@@ -87,7 +87,7 @@ const restartWaker = async () => {
 // PRIVATE controlled-provider wire witnesses: never derive from App rows/ACKs.
 const wireRequests = new WeakMap();
 const receivedSessionStatuses = new Map();
-const wireMethods = new Set(["auth.test", "users.info", "conversations.info", "conversations.list", "conversations.open", "conversations.history", "conversations.replies",
+const wireMethods = new Set(["auth.test", "users.info", "conversations.info", "users.conversations", "conversations.open", "conversations.history", "conversations.replies",
   "reactions.add", "reactions.remove", "chat.update", "chat.postEphemeral", "chat.postMessage", "chat.scheduleMessage", "chat.deleteScheduledMessage", "chat.delete",
   "chat.startStream", "chat.appendStream", "chat.stopStream", "agents.sessions.setStatus", "assistant.threads.setStatus", "assistant.threads.setTitle", "assistant.threads.setSuggestedPrompts", "views.open", "views.update"]);
 function usefulReplyWitness(message) {
@@ -116,7 +116,7 @@ const platform = async (req, res, pathname) => {
   const body = encoding.includes("application/json") ? JSON.parse(raw.toString()) : Object.fromEntries(new URLSearchParams(raw.toString()));
   if (typeof body.view === "string") body.view = JSON.parse(body.view);
   const method = pathname.slice("/fixture/slack/".length);
-  assert.ok(req.method === "POST" || req.method === "GET" && method === "conversations.list", "fixture_method_contract");
+  assert.ok(req.method === "POST" || req.method === "GET" && method === "users.conversations", "fixture_method_contract");
   const token = req.headers.authorization?.replace(/^Bearer /, "") ?? body.token;
   assert.equal(token, fixture.botToken);
   wireRequests.set(req, { method: wireMethods.has(method) ? method : "unsupported-slack-method", methodDigest: createHash("sha256").update(method).digest("hex"),
@@ -129,7 +129,7 @@ const platform = async (req, res, pathname) => {
   }
   if (method === "users.info") return json(res, 200, { ok: true, user: { id: fixture.userId, name: "operator", is_bot: false, profile: { display_name: "Operator" } } });
   if (method === "conversations.info") return json(res, 200, { ok: true, channel: { id: fixture.channelId, name: "fixture", is_member: true } });
-  if (method === "conversations.list") return json(res, 200, { ok: true, channels: [{ id: fixture.channelId, name: "fixture", is_member: true }], response_metadata: { next_cursor: "" } });
+  if (method === "users.conversations") return json(res, 200, { ok: true, channels: [{ id: fixture.channelId, name: "fixture", is_member: true }], response_metadata: { next_cursor: "" } });
   if (method === "agents.sessions.setStatus") {
     // Exact production setSlackSessionStatus wire contract; record the real
     // idempotent effect before acknowledging it. Never settle App rows here.
@@ -355,7 +355,7 @@ const server = createServer((req, res) => { void (async () => {
   res.end(Buffer.from(await upstream.arrayBuffer()));
 })().catch(error => {
   const pathname = new URL(req.url ?? "/", fixture.origin ?? "http://127.0.0.1").pathname;
-  const knownPaths = ["auth.test", "users.info", "conversations.info", "conversations.list", "reactions.add", "reactions.remove", "chat.update", "chat.postEphemeral", "chat.postMessage", "views.open", "views.update"].map(method => `/fixture/slack/${method}`);
+  const knownPaths = ["auth.test", "users.info", "conversations.info", "users.conversations", "reactions.add", "reactions.remove", "chat.update", "chat.postEphemeral", "chat.postMessage", "views.open", "views.update"].map(method => `/fixture/slack/${method}`);
   const path = knownPaths.includes(pathname) ? pathname : pathname.startsWith("/v1/connector/") ? "/v1/connector/operation" : "/tenant-webhook";
   const category = error?.message === "fixture_method_contract" ? "fixture_method_contract" : error?.code === "ERR_ASSERTION" ? "fixture_assertion" : "fixture_boundary_error";
   const wire = wireRequests.get(req);
