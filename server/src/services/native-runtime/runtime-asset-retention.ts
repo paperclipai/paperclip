@@ -15,16 +15,17 @@ const touched = new Map<string, number>();
 const refreshing = new Map<string, Promise<unknown>>();
 const observers = new Set<() => void>();
 const root = () => path.join(resolvePaperclipInstanceRoot(), "runtime-context-assets");
-function paths(digest: string) {
+export function runtimeAssetPaths(digest: string) {
   if (!/^[a-f0-9]{64}$/.test(digest)) throw new Error("Invalid runtime asset digest");
-  return { bundle: path.join(root(), "bundles", digest), manifest: path.join(root(), "manifests", `${digest}.json`) };
+  return { bundle: path.join(root(), "bundles", digest), manifest: path.join(root(), "manifests", `${digest}.json`),
+    staging: path.join(root(), ".staging", digest) };
 }
 
 /** Persist an hourly access lease, under the same filesystem lock as deletion.
  * Warm turns inside that lease add no I/O or database calls. The long grace also
  * protects the short interval between preparation and durable run pinning. */
 export async function withRuntimeAssetUse<T>(digest: string, consume: (locked: boolean) => Promise<T>, mutation = false): Promise<T> {
-  const target = paths(digest);
+  const target = runtimeAssetPaths(digest);
   if (!mutation) {
     if (leaseFresh(target.manifest)) return consume(false);
     const inflight = refreshing.get(target.manifest);
@@ -45,7 +46,7 @@ function leaseFresh(manifest: string) {
   return last !== undefined && Date.now() - last < TOUCH_MS;
 }
 
-async function useLocked<T>(target: ReturnType<typeof paths>, consume: (locked: boolean) => Promise<T>, fresh: boolean): Promise<T> {
+async function useLocked<T>(target: ReturnType<typeof runtimeAssetPaths>, consume: (locked: boolean) => Promise<T>, fresh: boolean): Promise<T> {
   await ensureSkillCacheDirectory(path.dirname(target.bundle), true);
   return withDirectoryPublicationLock(target.bundle, async () => {
     const result = await consume(true);
@@ -118,26 +119,39 @@ export function runtimeAssetRetention(db: Db) {
     }
     // A crash between bundle rename and manifest publication can leave an
     // unreferenced bundle. The same age, lock and run-pin checks apply.
-    const bundles = path.join(root(), "bundles");
-    try {
-      await ensureSkillCacheDirectory(bundles);
-      for (const entry of await fs.readdir(bundles, { withFileTypes: true })) {
-        signal.throwIfAborted();
-        if (!entry.isDirectory() || !/^[a-f0-9]{64}$/.test(entry.name) || seen.has(entry.name)) continue;
-        const stat = await fs.lstat(path.join(bundles, entry.name)).catch(() => null);
-        if (!stat?.isDirectory()) continue;
-        const at = stat.mtimeMs + RUNTIME_ASSET_RETENTION_MS;
-        if (at <= Date.now()) candidates.push({ digest: entry.name, at });
-        else next = Math.min(next ?? Infinity, at);
-      }
-    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    for (const name of ["bundles", ".staging"]) {
+      const parent = path.join(root(), name);
+      try {
+        await ensureSkillCacheDirectory(parent);
+        for (const entry of await fs.readdir(parent, { withFileTypes: true })) {
+          signal.throwIfAborted();
+          if (!entry.isDirectory() || !/^[a-f0-9]{64}$/.test(entry.name)) continue;
+          if (name === "bundles" && seen.has(entry.name)) continue;
+          const target = runtimeAssetPaths(entry.name);
+          const stat = await fs.lstat(path.join(parent, entry.name)).catch(() => null);
+          if (!stat?.isDirectory()) continue;
+          const at = stat.mtimeMs + (name === ".staging" ? TOUCH_MS : RUNTIME_ASSET_RETENTION_MS);
+          if (at > Date.now()) next = Math.min(next ?? Infinity, at);
+          else if (name === "bundles") candidates.push({ digest: entry.name, at });
+          else {
+            // Staging is never a run target. A live installer holds this
+            // digest lock until its publication or rollback has finished.
+            await ensureSkillCacheDirectory(path.dirname(target.bundle), true);
+            await withDirectoryPublicationLock(target.bundle, async () => {
+              const current = await fs.lstat(target.staging).catch(() => null);
+              if (current?.isDirectory() && current.mtimeMs === stat.mtimeMs) await removeRuntimeAssetTree(target.staging);
+            });
+          }
+        }
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    }
     if (!candidates.length) return; // No SQL merely to discover idle history.
     const pins = await protectedAssets(db);
     if (!pins) return; // Reconsider on the next asset use or startup, without polling.
     const eligible = candidates.filter(entry => !pins.has(entry.digest));
     for (const { digest } of eligible.slice(0, 32)) {
       signal.throwIfAborted();
-      const target = paths(digest);
+      const target = runtimeAssetPaths(digest);
       await ensureSkillCacheDirectory(path.dirname(target.bundle), true);
       await withDirectoryPublicationLock(target.bundle, async () => {
         const stat = await fs.lstat(target.manifest).catch(() => null) ?? await fs.lstat(target.bundle).catch(() => null);

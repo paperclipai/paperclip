@@ -3,7 +3,7 @@ import { measureRunPhase } from "./execution-preparation-timing.js";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { Db } from "@paperclipai/db";
-import { skillPackageStore, skillVersionUsesWholePackage, type StoredSkillVersion } from "./skill-package-store.js";
+import { skillPackageStore, type StoredSkillVersion } from "./skill-package-store.js";
 import { extractSkillPackageArchive, assertSkillPackageFileSize, packageSha256, skillPackageManifest, verifySkillPackageDirectory, relocateSkillPackageVerification, type SkillPackageFile, type SkillPackageManifest } from "./skill-package-files.js";
 import { REPOSITORY_CONTENT_DIR, repositoryPolicyPath, repositorySkillWrapper } from "./skill-repository-package.js";
 import { assertSkillSnapshotPath, skillFileBytes } from "./skill-snapshot.js";
@@ -93,37 +93,27 @@ export function skillPackageRuntime(db: Db) {
 
   // Resolve the committed file list before opening the package. Only a publisher
   // that actually needs to fill a staging directory pays for the file bodies.
-  async function prepare(version: StoredSkillVersion) {
+  async function prepare(version: StoredSkillVersion, installing = false) {
     const packageId = version.repositorySnapshotId ?? version.packageSnapshotId;
-    let direct: { manifest: SkillPackageManifest; archive: Buffer } | undefined;
+    let manifest: SkillPackageManifest | undefined;
     const projected = await measureRunPhase("skills.repository.read", async (): Promise<ProjectedFile[]> => {
       if (packageId) {
         if (version.repositorySnapshotId) {
           if (!version.repositorySkillPath) throw new Error("Repository skill entrypoint is missing");
-          if (version.repositoryWrapper != null) {
-            direct = await store.publication(version, await store.descriptor(version.companyId, packageId)) ?? undefined;
-          }
-          const manifest = direct?.manifest ?? await store.manifest(version.companyId, packageId);
+          manifest = await store.manifest(version.companyId, packageId);
           return repositoryRuntimeFiles(manifest, version.repositorySkillPath, await wrapper(version));
         }
-        const candidate = await store.publication(version, await store.descriptor(version.companyId, packageId));
-        if (candidate && skillVersionUsesWholePackage(version, candidate.manifest)) direct = candidate;
-        return mappedFiles(version, direct?.manifest ?? await store.manifest(version.companyId, packageId));
+        const single = installing && await store.installationFile(version);
+        if (single) return [single];
+        manifest = await store.manifest(version.companyId, packageId);
+        return mappedFiles(version, manifest);
       }
       const inline = await store.versionFiles(version);
       if (!inline.some(file => file.path === "SKILL.md")) throw unprocessable("Skill version has no SKILL.md snapshot.");
       return skillPackageManifest(inline).files.map((file, i) => ({ ...file, generated: skillFileBytes(inline[i]!) }));
     });
-    async function populate(staging: string) {
-      // Extract shared repository bytes straight into their final subtree.
-      // Only the wrapper and optional policy remain to be placed beside it.
-      const repository = direct && version.repositorySnapshotId ? path.join(staging, REPOSITORY_CONTENT_DIR) : null;
-      if (direct && repository) {
-        await fs.mkdir(repository, { mode: 0o700 });
-        await extractSkillPackageArchive(direct.archive, repository, direct.manifest);
-      }
-      const files = direct && repository ? projected.slice(direct.manifest.files.length) : projected;
-      async function write(root?: string) {
+    async function populate(staging: string, directoryAdapter = false) {
+      async function write(files: ProjectedFile[], root?: string) {
         const parentDirs = new Set<string>();
         for (const file of files) {
           const dir = path.dirname(path.join(staging, file.path));
@@ -135,15 +125,45 @@ export function skillPackageRuntime(db: Db) {
         await runBoundedPool(files, POPULATE_CONCURRENCY, async file => {
           const target = path.join(staging, file.path);
           const mode = file.executable ? 0o555 : 0o444;
-          if (file.generated) await fs.writeFile(target, file.generated, { mode });
-          else await fs.copyFile(path.join(root!, file.sourcePath!), target);
+          if (file.generated) await fs.writeFile(target, file.generated, { mode, flag: "wx" });
+          else await fs.copyFile(path.join(root!, file.sourcePath!), target, fs.constants.COPYFILE_EXCL);
           await fs.chmod(target, mode);
         });
       }
-      if (repository) return write(repository);
-      if (!packageId || files.every(file => file.generated)) return write();
-      if (direct) return extractSkillPackageArchive(direct.archive, staging, direct.manifest);
-      return store.withPackage(version.companyId, packageId, write);
+      if (!packageId || !manifest) return write(projected);
+      const index = manifest;
+      // Generating a missing legacy wrapper already opened the whole
+      // package. Reuse that verified tree instead of downloading it again.
+      if (!directoryAdapter && (!version.repositorySnapshotId || version.repositoryWrapper != null)) {
+        // Each input is extracted once at its projected destination. An
+        // additional alias (e.g. the adjacent policy) is copied locally.
+        const destinations = new Map<string, string>();
+        const extra: ProjectedFile[] = [];
+        for (const file of projected) {
+          if (file.generated) extra.push(file);
+          else {
+            const first = destinations.get(file.sourcePath!);
+            if (first) extra.push({ ...file, sourcePath: first });
+            else destinations.set(file.sourcePath!, file.path);
+          }
+        }
+        let extracting = false;
+        try {
+          await store.withArchive(version.companyId, packageId, async (archive, signal) => {
+            extracting = true;
+            await extractSkillPackageArchive(archive, staging, index, signal, destinations);
+          }, true);
+          return write(extra, staging);
+        } catch (error) {
+          // Never overlay failed extraction with a second source. The existing
+          // package reader can recover absent archives and pre-archive versions.
+          if (extracting) throw error;
+        }
+      }
+      await store.withPackage(version.companyId, packageId, root => write(projected, root));
+      if (!directoryAdapter && !await verifySkillPackageDirectory(staging, projected)) {
+        throw new Error("Restored skill package does not match its manifest");
+      }
     }
     return { files: projected, populate };
   }
@@ -155,7 +175,7 @@ export function skillPackageRuntime(db: Db) {
     if (await measureRunPhase("skills.version.verify", () => verifySkillPackageDirectory(directory, files), { fileCount: files.length })) return directory;
     const staging = await fs.mkdtemp(path.join(parent, `.${version.id}-`));
     try {
-      await populate(staging);
+      await populate(staging, true);
       if (!await verifySkillPackageDirectory(staging, files)) throw new Error("Prepared skill version failed integrity verification");
       if (await publishSkillDirectoryAtomically(db, staging, directory, () => verifySkillPackageDirectory(directory, files))) {
         relocateSkillPackageVerification(staging, directory, files);

@@ -9,14 +9,12 @@ const storeMocks = vi.hoisted(() => ({
   manifest: vi.fn(),
   withPackage: vi.fn(),
   readVersionFile: vi.fn(),
-  descriptor: vi.fn(),
-  publication: vi.fn(),
+  withArchive: vi.fn().mockRejectedValue(new Error("Legacy package")),
   versionFiles: vi.fn(),
 }));
 
 vi.mock("./skill-package-store.js", () => ({
   skillPackageStore: () => storeMocks,
-  skillVersionUsesWholePackage: () => true,
 }));
 
 import { skillPackageRuntime } from "./skill-package-runtime.js";
