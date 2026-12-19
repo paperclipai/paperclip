@@ -422,4 +422,34 @@ describe("useRecentTasks summary dedupe and delta reuse", () => {
     expect(summaries.mock.calls[2]?.[1]).toEqual(["issue-a", "issue-b"]);
     expect(container.querySelector("[data-unread]")?.getAttribute("data-unread")).toBe("issue-b:0,issue-a:1");
   });
+
+  it("keeps warm navigation summaries intact across unrelated company issue broadcasts", async () => {
+    const a = makeTask("issue-a", "Task A", 10);
+    const b = makeTask("issue-b", "Task B", 20);
+    const c = makeTask("issue-c", "Task C", 30);
+    const byId = new Map([[a.id, a], [b.id, b], [c.id, c]]);
+    summaries.mockImplementation(async (_companyId: string, ids: string[]) =>
+      ids.flatMap((id) => (byId.has(id) ? [byId.get(id)!] : [])),
+    );
+    cache.setQueryData(["issues", "company-1", "list"], []);
+    recordRecentTask(a, "user-1", 10);
+    recordRecentTask(b, "user-1", 20);
+
+    await act(async () => root.render(<QueryClientProvider client={cache}><Harness /></QueryClientProvider>));
+    await flush();
+    expect(summaries).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await cache.invalidateQueries({
+        queryKey: ["issues", "company-1"],
+        predicate: (query) => query.queryKey[2] !== "summaries",
+      });
+      recordRecentTask(c, "user-1", 30);
+    });
+    await flush();
+
+    expect(summaries).toHaveBeenCalledTimes(2);
+    expect(summaries.mock.calls[1]?.[1]).toEqual(["issue-c"]);
+    expect(container.textContent).toBe("Task C,Task B,Task A");
+  });
 });

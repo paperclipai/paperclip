@@ -7,6 +7,7 @@ type ClientInvalidationTracker = {
 };
 
 const clientTrackers = new WeakMap<QueryClient, ClientInvalidationTracker>();
+const NAVIGATION_SUMMARY_PREFIX = "recent-task-navigation-summary";
 export const RECENT_TASK_SUMMARY_STALE_TIME_MS = 30_000;
 
 export function navigationSummaryKey(
@@ -14,7 +15,7 @@ export function navigationSummaryKey(
   scopeUserId: string,
   issueId: string,
 ) {
-  return ["issues", companyId, "navigation-summary", scopeUserId, issueId] as const;
+  return [NAVIGATION_SUMMARY_PREFIX, companyId, scopeUserId, issueId] as const;
 }
 
 export function ensureNavigationSummaryInvalidationSync(
@@ -37,16 +38,12 @@ export function ensureNavigationSummaryInvalidationSync(
           Date.now() - event.query.state.dataUpdatedAt < RECENT_TASK_SUMMARY_STALE_TIME_MS));
     if (!isResetOrInvalidate && !isLiveOrWarmRemoval) return;
     const key = event.query.queryKey;
-    if (
-      key[0] !== "issues" ||
-      typeof key[1] !== "string" ||
-      (key.length !== 2 && key[2] !== "summaries")
-    ) {
+    if (key[0] !== "issues" || typeof key[1] !== "string" || key[2] !== "summaries") {
       return;
     }
     const companyId = key[1];
     tracker.epochs.set(companyId, (tracker.epochs.get(companyId) ?? 0) + 1);
-    queryClient.removeQueries({ queryKey: ["issues", companyId, "navigation-summary"] });
+    queryClient.removeQueries({ queryKey: [NAVIGATION_SUMMARY_PREFIX, companyId] });
   });
   return tracker;
 }
