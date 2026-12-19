@@ -23,7 +23,7 @@ describe("local import package-cache boundary", () => {
       .rejects.toMatchObject({ status: 422, details: { code: "skill_package_cache_import_denied" } });
   });
 
-  it.each(["../../runtime-context-assets", "__versions__", "__runtime__", "__runtime_cache_v1__"])(
+  it.each(["../../runtime-context-assets", "../other/__packages__", "../other/managed", "__versions__", "__runtime__", "__runtime_cache_v1__"])(
     "refuses direct and aliased imports from %s", async directory => {
       const source = path.join(managed, directory, "private");
       await fs.mkdir(source, { recursive: true });
