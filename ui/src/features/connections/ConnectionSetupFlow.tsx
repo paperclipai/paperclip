@@ -405,15 +405,21 @@ const OAUTH_SIGN_IN_STEP_LABELS = ["Sign in"];
 /**
  * Which identity a fresh connection should default to (PAP-17835).
  *
- * Company identity is the product default whenever the selected method permits
- * it. Personal-only methods still stay personal, and reconnects preserve their
- * original identity through the explicit reconnect hint.
+ * Company identity is the usual default when the method permits it. Methods
+ * that authorize a personal credential can opt into a personal default.
+ * Reconnects preserve their original identity through the reconnect hint.
  */
-function defaultGrantKindFor(method: ConnectionMethodDef | null, preferPersonal = false): ConnectionGrantKind {
+function defaultGrantKindFor(
+  method: ConnectionMethodDef | null,
+  preferPersonal = false,
+  appSlug?: string,
+): ConnectionGrantKind {
   // A Copilot PAT represents a person's paid runtime account. Sharing it must
   // be an explicit choice, independent of GitHub repository connections.
   if (method?.ai?.provider === "github") return "user";
-  if (preferPersonal && method?.auth !== "none" && (!method?.grantKinds || method.grantKinds.includes("user"))) return "user";
+  // Slack MCP authorizes an individual Slack identity. Sharing it is opt-in.
+  const slackUserOAuth = appSlug === "slack" && method?.key === "mcp-oauth";
+  if ((preferPersonal || slackUserOAuth) && method?.auth !== "none" && (!method?.grantKinds || method.grantKinds.includes("user"))) return "user";
   if (method?.grantKinds?.length === 1) return method.grantKinds[0]!;
   if (method?.grantKinds && !method.grantKinds.includes("organization")) return method.grantKinds[0]!;
   return "organization";
@@ -1257,7 +1263,7 @@ function StandardConnectionSetupFlow({
     setConnectResult(null);
     setInstallAgentIds(new Set(requestedAgentId ? [requestedAgentId] : []));
     setInstallChoice(defaultInstallChoiceFor(initialMethod, requestedAgentId));
-    setGrantKind(reconnectGrantKind ?? defaultGrantKindFor(initialMethod, Boolean(requestedAgentId)));
+    setGrantKind(reconnectGrantKind ?? defaultGrantKindFor(initialMethod, Boolean(requestedAgentId), picked.slug));
     setStep("key");
     navigate(
       credentialSource === "vercel_connect"
@@ -2126,7 +2132,7 @@ function StandardConnectionSetupFlow({
       const matchingEnrollmentAccess = restoredEnrollmentAccess?.companyId === selectedCompanyId
         ? restoredEnrollmentAccess
         : null;
-      setGrantKind(reconnectGrantKind ?? matchingEnrollmentAccess?.grantKind ?? defaultGrantKindFor(initialMethod, Boolean(requestedAgentId)));
+      setGrantKind(reconnectGrantKind ?? matchingEnrollmentAccess?.grantKind ?? defaultGrantKindFor(initialMethod, Boolean(requestedAgentId), requestedEntry.slug));
       setInstallAgentIds(new Set(
         matchingEnrollmentAccess?.agentIds ?? (requestedAgentId ? [requestedAgentId] : []),
       ));
@@ -2681,7 +2687,7 @@ function StandardConnectionSetupFlow({
       && nextMethod?.grantKinds
       && !nextMethod.grantKinds.includes(grantKind)
     ) {
-      setGrantKind(defaultGrantKindFor(nextMethod, Boolean(requestedAgentId)));
+      setGrantKind(defaultGrantKindFor(nextMethod, Boolean(requestedAgentId), entry?.slug));
     }
     setCredentials({});
     setCuratedOAuthClientId("");
@@ -4574,7 +4580,7 @@ function KeyStep({
  * product's console. Both of those values are long and opaque, so the button
  * has to say whether the clipboard actually took it.
  */
-function CopyValueButton({ value, ariaLabel }: { value: string; ariaLabel: string }) {
+function CopyValueButton({ value, ariaLabel, label = "Copy" }: { value: string; ariaLabel: string; label?: string }) {
   const { copied, failed, copy } = useCopyAction();
   return (
     <Button
@@ -4585,10 +4591,17 @@ function CopyValueButton({ value, ariaLabel }: { value: string; ariaLabel: strin
       onClick={() => void copy(value)}
     >
       {copied ? <Check className="mr-2 h-4 w-4" /> : <Copy className="mr-2 h-4 w-4" />}
-      {copied ? "Copied" : failed ? "Copy failed" : "Copy"}
+      {copied ? "Copied" : failed ? "Copy failed" : label}
     </Button>
   );
 }
+
+// Keep these requested capabilities optional at Slack consent for apps
+// created from this template. Search and posting do not need them.
+const SLACK_OPTIONAL_TOOL_SCOPES = new Set([
+  "im:history", "mpim:history", "search:read.im", "search:read.mpim",
+  "canvases:read", "canvases:write", "lists:read", "lists:write", "files:read", "files:write",
+]);
 
 function OAuthClientFields({
   entry,
@@ -4609,11 +4622,34 @@ function OAuthClientFields({
   onClientSecretChange: (next: string) => void;
   required: boolean;
 }) {
+  const isSlackMcp = entry.slug === "slack" && method.key === "mcp-oauth";
+  const userScopes = method.defaults?.scopesHint;
+  const heading = isSlackMcp ? "Set up Slack search and posting"
+    : !required ? "Use your own OAuth app"
+    : method.oauthClientSecretRequired ? "Your OAuth app"
+    : `${entry.name} needs its own OAuth app`;
+  const guidance = isSlackMcp ? "Use one Slack app for this setup. Each Slack account signs in separately."
+    : method.oauthClientSecretRequired ? method.guidanceMd
+    : required ? `${entry.name} does not let Paperclip register itself automatically, so this connector needs an OAuth app you create. Add the callback URL below in ${entry.name}, then paste the client details back here.`
+    : `Register Paperclip's callback URI in ${entry.name}, then enter the customer-owned client details.`;
+  const slackManifest = isSlackMcp && callbackUrl && userScopes?.length
+    ? JSON.stringify({
+        display_information: { name: "Paperclip Slack Tools" },
+        oauth_config: {
+          redirect_urls: [callbackUrl],
+          scopes: {
+            user: userScopes,
+            user_optional: userScopes.filter((scope) => SLACK_OPTIONAL_TOOL_SCOPES.has(scope)),
+          },
+        },
+        settings: { is_mcp_enabled: true },
+      }, null, 2)
+    : null;
   return (
     <div className="space-y-4 rounded-lg border border-border p-4">
       <div>
         <div className="text-sm font-medium text-foreground">
-          {required ? method.oauthClientSecretRequired ? "Your OAuth app" : `${entry.name} needs its own OAuth app` : "Use your own OAuth app"}
+          {heading}
         </div>
         {/*
           When these fields are required it is a provider limitation, not a step
@@ -4621,11 +4657,9 @@ function OAuthClientFields({
           exception it is rather than as this connector's normal path.
         */}
         <p className="mt-1 text-xs text-muted-foreground">
-          {method.oauthClientSecretRequired ? method.guidanceMd : required
-            ? `${entry.name} does not let Paperclip register itself automatically, so this connector needs an OAuth app you create. Add the callback URL below in ${entry.name}, then paste the client details back here.`
-            : `Register Paperclip's callback URI in ${entry.name}, then enter the customer-owned client details.`}
+          {guidance}
         </p>
-        {required && !method.oauthClientSecretRequired && method.guidanceMd ? (
+        {required && !method.oauthClientSecretRequired && method.guidanceMd && (!isSlackMcp || !slackManifest) ? (
           <p className="mt-2 text-xs text-muted-foreground">{method.guidanceMd}</p>
         ) : null}
         {method.consoleLinks?.register ? (
@@ -4640,6 +4674,14 @@ function OAuthClientFields({
           </a>
         ) : null}
       </div>
+      {slackManifest ? (
+        <div className="space-y-2 text-xs text-muted-foreground">
+          <p>New app? In Slack, select Create New App → From an app manifest. Select your workspace and paste this JSON. It sets the callback URL, user permissions, and MCP setting for you.</p>
+          <CopyValueButton value={slackManifest} ariaLabel="Copy Slack app manifest" label="Copy Slack app manifest" />
+          <p>Already have an app for this Paperclip instance? Reuse it. In Slack, open Basic Information → App Credentials, then paste the Client ID and Client Secret below.</p>
+          <p>In Slack’s approval window, check that you’re signed in to the account you want to connect. Use Edit permissions to decline optional access.</p>
+        </div>
+      ) : null}
       {callbackUrl ? (
         <div>
           <label className="text-sm font-medium text-foreground">Paperclip callback URL</label>
