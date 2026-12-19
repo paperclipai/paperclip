@@ -122,21 +122,6 @@
       "goal": null
     }
   ],
-  "blockerAttention": {
-    "state": "none",
-    "reason": null,
-    "unresolvedBlockerCount": 0,
-    "coveredBlockerCount": 0,
-    "stalledBlockerCount": 0,
-    "attentionBlockerCount": 0,
-    "pendingFinalizeBlockerIssueIds": [],
-    "sampleBlockerIdentifier": null,
-    "sampleStalledBlockerIdentifier": null,
-    "blockingTreeLive": false,
-    "directBlockerIssueId": null,
-    "terminalBlockerIssueId": null,
-    "terminalBlocker": null
-  },
   "reviewAttention": {
     "state": "none",
     "paths": [],
