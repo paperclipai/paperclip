@@ -5627,13 +5627,19 @@ export function recoveryService(
         issue.id,
       );
       if (activeRecoveryAction?.ownerType === "board") {
+        const actionEvidence = parseObject(activeRecoveryAction.evidence);
+        const failedReviewRecoveryRetry =
+          readNonEmptyString(actionEvidence.retryReason) ===
+            EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON &&
+          UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES.includes(
+            String(actionEvidence.latestRunStatus ?? "") as (typeof UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES)[number],
+          );
         const reviewParticipantInvokable =
           issue.status === "in_review" &&
           participantAgentId !== null &&
           agentInvokable &&
           activeRecoveryAction.cause === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON &&
-          readNonEmptyString(parseObject(activeRecoveryAction.evidence).retryReason) !==
-            EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON &&
+          !failedReviewRecoveryRetry &&
           !(await hasUnverifiedNativeWorkspaceFinalizationOwner(
             db,
             activeRecoveryAction,
