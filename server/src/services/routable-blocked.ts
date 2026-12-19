@@ -22,6 +22,7 @@ export function isProspectiveBlockedTransition(issue: RoutableBlockedIssue): iss
 
 export async function deliverAgentUnblockNotification(input: {
   issue: RoutableBlockedIssue;
+  actorAgentId?: string | null;
   wakeup: (agentId: string, options: {
     source: "automation";
     triggerDetail: "system";
@@ -41,6 +42,7 @@ export async function deliverAgentUnblockNotification(input: {
 
   const owner = issue.unblockDescriptor.owner;
   if (owner === "board" || !("agentId" in owner)) return false;
+  if (owner.agentId === input.actorAgentId) return false;
 
   try {
     await input.wakeup(owner.agentId, {
