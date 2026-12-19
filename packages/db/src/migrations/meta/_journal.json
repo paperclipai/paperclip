@@ -3956,6 +3956,13 @@
       "when": 1797692541931,
       "tag": "0566_low_mentallo",
       "breakpoints": true
+    },
+    {
+      "idx": 567,
+      "version": "7",
+      "when": 1797696501192,
+      "tag": "0567_minor_nebula",
+      "breakpoints": true
     }
   ]
 }
