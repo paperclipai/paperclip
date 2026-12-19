@@ -1,7 +1,6 @@
 import { assertNotSupportSession } from "../services/cloud-support-session.js";
 import { logger } from "../middleware/logger.js";
-import { managedSkillContent } from "../services/managed-skill-content.js";
-import type { SkillContentPublication } from "../services/managed-skill-content.js";
+import { skillPublisher, type SkillContentPublication } from "../modules/skills/index.js";
 import { projectSkillSetupIdentity } from "../services/project-skill-source-bindings.js";
 import { adoptProjectSkillRepository, projectSkillRepositories, skillSourceSyncService } from "../services/skill-source-sync.js";
 import { skillAccessRequestContext, skillAccessService } from "../services/skill-access.js";
@@ -15,10 +14,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { once } from "node:events";
 import type { SkillSourceDiscoveryEvent, SkillSourceUpdateDiff } from "@paperclipai/shared";
 import { createHash } from "node:crypto";
-import { promises as fs } from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { activityLog, companySkills, companySkillMutationReceipts } from "@paperclipai/db";
 import { persistActivity, publishActivity } from "../services/activity-log.js";
 import { projectToolContext } from "../services/project-tool-context.js";
@@ -64,6 +60,10 @@ import {
   measureCompanySkillListRefresh,
   parseSkillImportSourceInput,
 } from "../services/company-skills.js";
+import {
+  formatSkillDescriptionPreview,
+  resolveSkillDescriptionPreviews,
+} from "../services/company-skills-list-view.js";
 import {
   getCatalogSkillOrThrow,
   listCatalogSkillsOrEmpty,
@@ -123,69 +123,6 @@ type SkillPolicyResourceInput =
   | Promise<SkillPolicyEvaluationResource>
   | (() => SkillPolicyEvaluationResource | Promise<SkillPolicyEvaluationResource>);
 
-const bundledAutocompleteSkillKeysCache = new Map<string, string[]>();
-const bundledAutocompleteSkillKeysInFlight = new Map<string, Promise<string[]>>();
-
-async function readExpectedBundledSkillKeys(): Promise<string[]> {
-  const cacheKey = process.cwd();
-  const cached = bundledAutocompleteSkillKeysCache.get(cacheKey);
-  if (cached) return cached;
-  const inFlight = bundledAutocompleteSkillKeysInFlight.get(cacheKey);
-  if (inFlight) return inFlight;
-
-  const promise = (async () => {
-    const moduleDir = path.dirname(fileURLToPath(import.meta.url));
-    const roots = [
-      path.resolve(moduleDir, "../../skills"),
-      path.resolve(process.cwd(), "skills"),
-      path.resolve(moduleDir, "../../../skills"),
-    ];
-    let hadTransientError = false;
-    for (const root of roots) {
-      let entries;
-      try {
-        entries = await fs.readdir(root, { withFileTypes: true });
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException | null)?.code;
-        if (code !== "ENOENT" && code !== "ENOTDIR") hadTransientError = true;
-        continue;
-      }
-      const keys: string[] = [];
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        try {
-          await fs.access(path.join(root, entry.name, "SKILL.md"));
-          keys.push(`paperclipai/paperclip/${entry.name.toLowerCase()}`);
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException | null)?.code;
-          if (code !== "ENOENT" && code !== "ENOTDIR") hadTransientError = true;
-        }
-      }
-      if (keys.length > 0) {
-        keys.push("paperclipai/paperclip/first-task");
-        if (!hadTransientError) {
-          bundledAutocompleteSkillKeysCache.set(cacheKey, keys);
-        }
-        return keys;
-      }
-    }
-    const fallback = ["paperclipai/paperclip/first-task"];
-    if (!hadTransientError) {
-      bundledAutocompleteSkillKeysCache.set(cacheKey, fallback);
-    }
-    return fallback;
-  })();
-
-  bundledAutocompleteSkillKeysInFlight.set(cacheKey, promise);
-  try {
-    return await promise;
-  } finally {
-    if (bundledAutocompleteSkillKeysInFlight.get(cacheKey) === promise) {
-      bundledAutocompleteSkillKeysInFlight.delete(cacheKey);
-    }
-  }
-}
-
 export const SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS = 120;
 export const SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS = 360;
 
@@ -193,31 +130,11 @@ export function formatSkillAutocompleteDescription(
   raw: string | null,
   options?: { boundedPrefix?: boolean },
 ): { preview: string | null; needsFullFallback: boolean } {
-  if (raw == null) {
-    return { preview: null, needsFullFallback: false };
-  }
-  const boundedPrefix = options?.boundedPrefix ?? false;
-  const rawChars = Array.from(raw);
-  const hitSqlPrefixCap = boundedPrefix && rawChars.length > SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS;
-  const candidate = hitSqlPrefixCap
-    ? rawChars.slice(0, SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS).join("")
-    : raw;
-  const collapsed = candidate.replace(/\s+/g, " ").trim();
-  const collapsedChars = Array.from(collapsed);
-
-  if (hitSqlPrefixCap && collapsedChars.length <= SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS) {
-    return { preview: collapsed.length > 0 ? collapsed : null, needsFullFallback: true };
-  }
-  if (collapsedChars.length === 0) {
-    return { preview: null, needsFullFallback: false };
-  }
-  if (collapsedChars.length <= SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS) {
-    return { preview: collapsed, needsFullFallback: false };
-  }
-  return {
-    preview: `${collapsedChars.slice(0, SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS - 1).join("").trimEnd()}…`,
-    needsFullFallback: false,
-  };
+  return formatSkillDescriptionPreview(raw, {
+    maxChars: SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS,
+    sqlPrefixChars: SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS,
+    boundedPrefix: options?.boundedPrefix,
+  });
 }
 
 export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: PluginWorkerManager } = {}) {
@@ -680,7 +597,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       assertCompanyAccess(req, companyId);
       const rawView = req.query.view;
       const view = rawView === undefined ? undefined : firstQueryString(rawView);
-      if (rawView !== undefined && (Array.isArray(rawView) || view !== "autocomplete")) {
+      if (rawView !== undefined && (Array.isArray(rawView) || (view !== "autocomplete" && view !== "list"))) {
         throw badRequest("Unsupported skills view");
       }
       if (view === "autocomplete") {
@@ -694,70 +611,34 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           return;
         }
         const visibilityCondition = await skillAccess.condition(companyId);
-        const loadAutocompleteSkills = () =>
-          db
+        const rows = await db
             .select({
               id: companySkills.id,
               key: companySkills.key,
               name: companySkills.name,
               slug: companySkills.slug,
               description: sql<string | null>`left(${companySkills.description}, ${SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS + 1})`,
-              currentVersionId: companySkills.currentVersionId,
             })
             .from(companySkills)
             .where(and(eq(companySkills.companyId, companyId), visibilityCondition))
             .orderBy(asc(companySkills.name), asc(companySkills.key));
-        let [rows, expectedBundledKeys] = await Promise.all([
-          loadAutocompleteSkills(),
-          readExpectedBundledSkillKeys(),
-        ]);
-        let refreshDurationMs = 0;
-        const existingBundledWithVersion = new Set(
-          rows.filter((row) => Boolean(row.currentVersionId)).map((row) => row.key),
-        );
-        const needsBundledRefresh =
-          rows.length === 0
-          || expectedBundledKeys.some((key) => !existingBundledWithVersion.has(key));
-        if (needsBundledRefresh) {
-          const refreshStart = performance.now();
-          await svc.refreshInventory(companyId);
-          refreshDurationMs = performance.now() - refreshStart;
-          rows = await loadAutocompleteSkills();
-        }
-        const initialPreviews = rows.map((row) =>
-          formatSkillAutocompleteDescription(row.description, { boundedPrefix: true }),
-        );
-        const fallbackIds = rows
-          .filter((_, index) => initialPreviews[index]!.needsFullFallback)
-          .map((row) => row.id);
-        let fallbackDescriptionsById: Map<string, string | null> | null = null;
-        if (fallbackIds.length > 0) {
-          const fallbackRows = await db
-            .select({
-              id: companySkills.id,
-              description: companySkills.description,
-            })
-            .from(companySkills)
-            .where(and(eq(companySkills.companyId, companyId), inArray(companySkills.id, fallbackIds)));
-          fallbackDescriptionsById = new Map(fallbackRows.map((row) => [row.id, row.description]));
-        }
+        const descriptionsById = await resolveSkillDescriptionPreviews(db, companyId, rows, {
+          maxChars: SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS,
+          sqlPrefixChars: SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS,
+          boundedPrefix: true,
+        });
         res.setHeader(
           "Server-Timing",
-          `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=${refreshDurationMs.toFixed(1)}`,
+          `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=0.0`,
         );
         res.json(
-          rows.map(({ id, key, name, slug }, index) => {
-            const description = fallbackDescriptionsById?.has(id)
-              ? formatSkillAutocompleteDescription(fallbackDescriptionsById.get(id) ?? null).preview
-              : initialPreviews[index]!.preview;
-            return {
-              id,
-              key,
-              name,
-              slug,
-              description,
-            };
-          }),
+          rows.map(({ id, key, name, slug }) => ({
+            id,
+            key,
+            name,
+            slug,
+            description: descriptionsById.get(id) ?? null,
+          })),
         );
         return;
       }
@@ -781,7 +662,9 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         includeSubtree: optionalQueryBoolean(req.query.includeSubtree),
       });
       const { result, refreshDurationMs } = await measureCompanySkillListRefresh(() =>
-        svc.list(companyId, parsedQuery),
+        view === "list"
+          ? svc.list(companyId, parsedQuery, { slim: true })
+          : svc.list(companyId, parsedQuery),
       );
       if (parsedQuery.q || (parsedQuery.categories?.length ?? 0) > 0 || parsedQuery.folderId || parsedQuery.scope) {
         emitSkillSearched({
@@ -1602,7 +1485,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           if (!await companySkillService(database).getById(companyId, receipt.skillId)) {
             throw conflict("Previously created skill is no longer available");
           }
-          const { files } = await managedSkillContent(database).read(companyId, receipt.skillId, receipt.versionId);
+          const { files } = await skillPublisher(database).read(companyId, receipt.skillId, receipt.versionId);
           return { ...receipt.response, markdown: files.find(file => file.path === "SKILL.md")!.content };
         }
         const [prior] = await database.select().from(activityLog).where(and(
@@ -2140,7 +2023,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       const managed = await sourceSvc.sourceForSkill(companyId, skillId);
       if (managed) {
         if (managed.entries.find(entry => entry.skillId === skillId)?.selection !== "selected") throw conflict("This skill is no longer selected. Manage its source to resume syncing.");
-        const result = await sourceOperation(req, companyId, context => sourceSvc.refresh(companyId, managed.id, context));
+        const result = await sourceOperation(req, companyId, context => sourceSync.refreshSource(companyId, managed.id, context));
         const entry = result.source.entries.find(entry => entry.skillId === skillId);
         if (entry?.error || !entry?.present) throw conflict(entry?.error ?? "This skill was removed from its source. Its installed copy was kept.");
         const updatedSkill = await svc.getById(companyId, skillId);

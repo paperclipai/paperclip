@@ -1,6 +1,19 @@
-import {describe,expect,it} from "vitest";
+import {afterEach,beforeEach,describe,expect,it} from "vitest";
 import {resolveHeartbeatNativeLifecyclePolicy} from "./heartbeat/native-lifecycle.js";
 import {resolveRunnerEnvironmentForRun,resolveWarmRunnerIdleTimeoutMsForRun,runnerLifecycleDefaultNeedsLeaseProbe} from "./runner-environment-lifecycle.js";
+
+let savedWarmIdleTimeoutEnv: string | undefined;
+beforeEach(() => {
+  savedWarmIdleTimeoutEnv = process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+  delete process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+});
+afterEach(() => {
+  if (savedWarmIdleTimeoutEnv === undefined) {
+    delete process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+  } else {
+    process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS = savedWarmIdleTimeoutEnv;
+  }
+});
 
 it.each([undefined,"codex","acpx","opencode"])("defaults plugin Runner execution to warm without provider gates: %s",provider=>{
  const environment={driver:"plugin" as const,config:{pluginKey:"fixture",driverKey:"tasks",driverConfig:{}}};
@@ -25,7 +38,7 @@ it("forwards the run's warm idle window for a warm sandbox-provider run only",()
  expect(resolveWarmRunnerIdleTimeoutMsForRun(sandbox,"paperclip_runner",{lifecycleMode:"warm",idleTimeoutMs:900_000})).toBe(900_000);
  // The environment's own window wins over the agent's.
  expect(resolveWarmRunnerIdleTimeoutMsForRun({...sandbox,config:{...sandbox.config,runnerLifecycleMode:"warm",runnerIdleTimeoutMs:600_000}},"paperclip_runner",{idleTimeoutMs:900_000})).toBe(600_000);
- expect(resolveWarmRunnerIdleTimeoutMsForRun(sandbox,"paperclip_runner",{},"warm")).toBe(300_000);
+ expect(resolveWarmRunnerIdleTimeoutMsForRun(sandbox,"paperclip_runner",{},"warm")).toBe(1_800_000);
  expect(resolveWarmRunnerIdleTimeoutMsForRun(sandbox,"paperclip_runner",{lifecycleMode:"per_turn",idleTimeoutMs:900_000})).toBeUndefined();
  expect(resolveWarmRunnerIdleTimeoutMsForRun({...sandbox,config:{...sandbox.config,runnerLifecycleMode:"per_turn"}},"paperclip_runner",{lifecycleMode:"warm"})).toBeUndefined();
  expect(resolveWarmRunnerIdleTimeoutMsForRun(sandbox,"claude_local",{lifecycleMode:"warm"})).toBeUndefined();
@@ -53,7 +66,7 @@ describe("remote-sandbox warm default", () => {
     const resolved = resolveRunnerEnvironmentForRun(inheriting, "paperclip_runner", adapterConfig, undefined, undefined, supported);
     expect(resolved.config.reuseLease).toBe(warm);
     expect(resolveWarmRunnerIdleTimeoutMsForRun(inheriting, "paperclip_runner", adapterConfig, undefined, supported))
-      .toBe(warm ? 300_000 : undefined);
+      .toBe(warm ? 1_800_000 : undefined);
     expect(runnerLifecycleDefaultNeedsLeaseProbe(inheriting, "paperclip_runner", adapterConfig)).toBe(warm);
     // The shared environment itself is never rewritten.
     expect(inheriting.config.reuseLease).toBe(false);
@@ -86,7 +99,7 @@ describe("remote-sandbox warm default", () => {
       expect(resolveRunnerEnvironmentForRun(inheriting, "paperclip_runner", adapterConfig, undefined, "account:generation", supported).config.reuseLease).toBe(true);
       expect(runnerLifecycleDefaultNeedsLeaseProbe(inheriting, "paperclip_runner", adapterConfig, undefined, "account:generation")).toBe(true);
       expect(resolveWarmRunnerIdleTimeoutMsForRun(inheriting, "paperclip_runner", adapterConfig, undefined,
-        { ...supported, managedAiCredentialIdentity: "account:generation" })).toBe(300_000);
+        { ...supported, managedAiCredentialIdentity: "account:generation" })).toBe(1_800_000);
     }
     for (const adapterConfig of [opencode, claude, grok, cursor]) {
       expect(resolveRunnerEnvironmentForRun(inheriting, "paperclip_runner", adapterConfig, undefined, "account:generation", supported)).toBe(inheriting);
@@ -212,15 +225,15 @@ describe("managed AI account with a saved warm lifecycle", () => {
       const policy = (admitted?: "warm") => resolveHeartbeatNativeLifecyclePolicy({
         adapterType: "paperclip_runner", backend, acpxAgent: adapterConfig.acpxAgent,
         agentMode: adapterConfig.lifecycleMode, agentIdleTimeoutMs: undefined,
-        environmentPolicy: "runnerLifecycleMode" in config ? { mode: "warm", idleTimeoutMs: 300_000 } : null,
-        persistedPolicy: admitted ? { mode: "warm", idleTimeoutMs: 300_000 } : null,
+        environmentPolicy: "runnerLifecycleMode" in config ? { mode: "warm", idleTimeoutMs: 1_800_000 } : null,
+        persistedPolicy: admitted ? { mode: "warm", idleTimeoutMs: 1_800_000 } : null,
         managedAiSelected: true, managedAiAttribution: attribution, taskOwned: false,
       }).mode;
       // A run admitted as warm before a restart keeps both.
       for (const admitted of [undefined, "warm"] as const) {
         expect(resolveRunnerEnvironmentForRun(environment, "paperclip_runner", adapterConfig, admitted, "account:generation").config.reuseLease).toBe(true);
         expect(resolveWarmRunnerIdleTimeoutMsForRun(environment, "paperclip_runner", adapterConfig, admitted,
-          { managedAiCredentialIdentity: "account:generation" })).toBe(300_000);
+          { managedAiCredentialIdentity: "account:generation" })).toBe(1_800_000);
         expect(policy(admitted)).toBe(admitted ?? session);
       }
     });

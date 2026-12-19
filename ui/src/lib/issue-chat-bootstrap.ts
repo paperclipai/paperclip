@@ -2,6 +2,11 @@ import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS } from "@paperclipai/shared";
 import { api } from "@/api/client";
 import { issuesApi } from "@/api/issues";
+import {
+  collectKnownBootstrapAliases,
+  refKey,
+  resolveCanonicalIssueId,
+} from "@/lib/issue-alias-cache";
 import { EARLY_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
@@ -58,9 +63,7 @@ type Owner = { account: string | null | undefined; revoked: boolean };
 type Entry = { promise: Promise<ChatBootstrapItem | undefined>; owner: Owner; startedAt: number; settledAt?: number; batched: boolean };
 const entries = new Map<string, Entry>();
 
-function refKey(ref: string) {
-  return /^[0-9a-f-]{36}$/i.test(ref) ? ref.toLowerCase() : ref.toUpperCase();
-}
+export { resolveCanonicalIssueId };
 
 /** The session's user id, `null` without a user, `undefined` before the first session read. */
 function sessionAccount(queryClient: QueryClient): string | null | undefined {
@@ -313,6 +316,13 @@ function filterWantedTargets(
   });
 }
 
+export function hasBackgroundChatBootstrapWork(
+  queryClient: QueryClient,
+  targets: readonly ChatBootstrapTarget[],
+): boolean {
+  return filterWantedTargets(queryClient, targets, { background: true }).length > 0;
+}
+
 async function executeWantedChunks(
   queryClient: QueryClient,
   companyId: string,
@@ -550,39 +560,6 @@ function startSingle(queryClient: QueryClient, ref: string, refs: readonly strin
     rememberBackgroundPreload(queryClient, [ref, item.issue.id, item.issue.identifier].filter((r): r is string => !!r), Date.now());
     return item;
   }, () => undefined));
-}
-
-function collectKnownBootstrapAliases(
-  queryClient: QueryClient,
-  ref: string,
-  aliases: readonly (string | null | undefined)[],
-): string[] {
-  const known = new Set<string>([ref]);
-  for (const alias of aliases) {
-    if (typeof alias === "string" && alias.trim()) known.add(alias.trim());
-  }
-  const addCachedAliases = (cached: { id?: unknown; identifier?: unknown } | undefined) => {
-    if (typeof cached?.id === "string" && cached.id) known.add(cached.id);
-    if (typeof cached?.identifier === "string" && cached.identifier) known.add(cached.identifier);
-  };
-  for (const key of [queryKeys.issues.detail(ref), [...queryKeys.issues.detail(ref), "core"]]) {
-    addCachedAliases(queryClient.getQueryData<{ id?: unknown; identifier?: unknown }>(key));
-  }
-  if (known.size === 1) {
-    const targetKey = refKey(ref);
-    for (const [, cached] of queryClient.getQueriesData<{ id?: unknown; identifier?: unknown }>({
-      queryKey: ["issues", "detail"],
-    })) {
-      if (!cached || typeof cached !== "object") continue;
-      const matchesId = typeof cached.id === "string" && refKey(cached.id) === targetKey;
-      const matchesIdentifier = typeof cached.identifier === "string" && refKey(cached.identifier) === targetKey;
-      if (matchesId || matchesIdentifier) {
-        addCachedAliases(cached);
-        break;
-      }
-    }
-  }
-  return [...known];
 }
 
 /**
@@ -880,7 +857,13 @@ export async function readFromIssueChatBootstrap<T>(
   if (queryClient.getQueryData(key) !== undefined && !isRestoredSavedRead(queryClient, key)) {
     return invokeFallbackRead(queryClient, key, ref, read, options?.signal);
   }
-  const entry = currentEntry(queryClient, ref);
+  let entry = currentEntry(queryClient, ref);
+  if (!entry) {
+    for (const candidate of collectKnownBootstrapAliases(queryClient, ref, [])) {
+      entry = currentEntry(queryClient, candidate);
+      if (entry) break;
+    }
+  }
   // Only share an answer that is still loading or a moment old.
   if (entry && (entry.settledAt === undefined || Date.now() - entry.settledAt < SHARE_WINDOW_MS)) {
     const answer = await awaitBootstrapEntry(entry.promise, options?.signal);

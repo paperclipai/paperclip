@@ -6,7 +6,7 @@ import { skillPackageStore } from "../services/skill-package-store.js";
 import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
 import { eq } from "drizzle-orm";
 import { writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
-import { materializeSelectedSkills, prepareRuntimeContextSource, rehydratePinnedSkillAssets } from "../services/native-runtime/runtime-context.js";
+import { materializeAsset, materializeSelectedSkills, publishSkillVersion, prepareRuntimeContextSource, rehydratePinnedSkillAssets } from "../services/native-runtime/runtime-context.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -207,6 +207,49 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     }
   }, 180_000);
 
+  it("verifies a new archive once and checks a reused receipt before publishing it again", async () => {
+    const companyId = await company();
+    const service = companySkillService(db);
+    const storage = storageModule.getStorageService();
+    const original = storage.getObject.bind(storage);
+    const read = vi.spyOn(storage, "getObject");
+    try {
+      const skill = await service.createLocalSkill(companyId, { name: "Archive", markdown: "# Fresh" });
+      const archiveReads = () => read.mock.calls.filter(([, key]) => key.endsWith("/files.tar.gz"));
+      expect(archiveReads()).toHaveLength(1);
+      const archiveKey = archiveReads()[0]![1];
+      read.mockImplementation(async (...args) => {
+        if (args[1] === archiveKey) throw new Error("Missing archive");
+        return original(...args);
+      });
+      await expect(service.createLocalSkill(companyId, { name: "Duplicate", markdown: "# Fresh" }))
+        .rejects.toThrow("Missing archive");
+      expect(await service.getByKey(companyId, `company/${companyId}/duplicate`)).toBeNull();
+      expect(await service.getById(companyId, skill.id)).toMatchObject({ currentVersionId: skill.currentVersionId });
+    } finally { read.mockRestore(); }
+  });
+
+  it("checks the base and commits activity atomically for explicit imported versions", async () => {
+    const companyId = await company();
+    const service = companySkillService(db);
+    const [skill] = await db.insert(companySkills).values({ companyId, key: "import", slug: "import",
+      name: "Import", markdown: "# Import", sourceType: "github" }).returning();
+    const options = { skipInventoryRefresh: true, fileInventory: [
+      { path: "SKILL.md", kind: "skill" as const, content: "# Import" },
+    ] };
+    const first = await service.createVersion(companyId, skill!.id, {}, null, options);
+    await expect(service.createVersion(companyId, skill!.id, { expectedVersionId: randomUUID() }, null, options))
+      .rejects.toMatchObject({ status: 409 });
+    await expect(service.createVersion(companyId, skill!.id, {}, null, { ...options,
+      publication: { afterPublish: async () => { throw new Error("failed audit"); } },
+    })).rejects.toThrow("failed audit");
+    expect((await service.getById(companyId, skill!.id))?.currentVersionId).toBe(first.id);
+    const second = await service.createVersion(companyId, skill!.id, { expectedVersionId: first.id, label: "Second" },
+      { type: "user", userId: "author" }, options);
+    expect(second).toMatchObject({ revisionNumber: 2, label: "Second", authorUserId: "author" });
+    expect(second.id).not.toBe(first.id);
+  });
+
   it("forks live linked-local content even when an older saved version exists", async () => {
     const companyId = await company();
     const directory = path.join(root, `linked-${randomUUID()}`);
@@ -334,6 +377,58 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
     expect((await service.readFile(companyId, fork.skill.id, "SKILL.md"))!.content)
       .toBe((await service.readFile(companyId, skill.id, "SKILL.md"))!.content);
   });
+  it("reopens a published multi-file skill offline after a cold restart", async () => {
+    const companyId = await company(), service = companySkillService(db);
+    const skill = await service.createLocalSkill(companyId, { name: "Offline", markdown: "# Offline" });
+    const { versionId } = await service.updateFile(companyId, skill.id, "references/guide.md", "Guide");
+    const version = await skillPackageStore(db).version(companyId, skill.id, versionId!);
+    const publish = () => publishSkillVersion(db, version!, skill.markdown);
+    const cold = path.join(root, randomUUID()), restarted = path.join(root, randomUUID());
+    const reads = vi.spyOn(storageModule.getStorageService(), "getObject");
+    const previous = process.env.PAPERCLIP_HOME;
+    try {
+      process.env.PAPERCLIP_HOME = cold;
+      const first = await publish();
+      expect(reads).toHaveBeenCalledTimes(2);
+      await fs.rename(cold, restarted);
+      process.env.PAPERCLIP_HOME = restarted;
+      reads.mockClear().mockRejectedValue(new Error("offline"));
+      const second = await publish();
+      expect(path.basename(second.source)).toBe(path.basename(first.source));
+      expect(await fs.readFile(path.join(second.source, "references/guide.md"), "utf8")).toBe("Guide");
+      expect(reads).not.toHaveBeenCalled();
+    } finally {
+      reads.mockRestore();
+      process.env.PAPERCLIP_HOME = previous;
+    }
+  });
+
+  it.each([0o077, 0o027])("restores a saved inline bundle after cache loss with original umask %i", async mask => {
+    const companyId = await company(), service = companySkillService(db);
+    const skill = await service.createLocalSkill(companyId, { name: "Private", markdown: "# Private" });
+    const files = [
+      { path: "SKILL.md", kind: "skill" as const, content: "# Private", executable: false },
+      { path: "scripts/task.sh", kind: "other" as const, content: "echo private", executable: true },
+    ];
+    const [version] = await db.insert(companySkillVersions).values({
+      companyId, companySkillId: skill.id, revisionNumber: 2, fileInventory: files,
+    }).returning();
+    const [agent] = await db.insert(agents).values({ companyId, name: "Runner" }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent!.id, status: "running",
+      contextSnapshot: { skillVersions: { [skill.key]: version!.id }, skillSelectionSnapshot: true } }).returning();
+    const bundle = await materializeAsset(files.map(file => ({
+      path: file.path, content: Buffer.from(file.content), mode: (file.executable ? 0o555 : 0o444) & ~mask,
+    })));
+    const context = { ...nativeRuntimeContextFixture(), skills: [{ key: skill.key, runtimeName: skill.slug, versionId: version!.id, bundle }] };
+    const recover = () => rehydratePinnedSkillAssets(db, { companyId, runId: run!.id, agentId: agent!.id }, context);
+    expect((await recover()).skills[0]!.bundle).toEqual(bundle);
+    await removeRuntimeAssetTree(bundle.rootPath);
+    expect((await recover()).skills[0]!.bundle).toEqual(bundle);
+    expect((await fs.stat(path.join(bundle.rootPath, "SKILL.md"))).mode & 0o777).toBe(0o444 & ~mask);
+    expect((await fs.stat(path.join(bundle.rootPath, "scripts/task.sh"))).mode & 0o777).toBe(0o555 & ~mask);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run!.id));
+  });
+
   it("persists selection before delivery and rejects deleting a detached active run's pin", async () => {
     const companyId = await company();
     const service = companySkillService(db);
@@ -409,11 +504,12 @@ describe.skipIf(!support.supported)("managed skills use committed versions", () 
       expect(reconnect!.value.described).toBe(context);
       staging = reconnect!.value.forStaging();
       fresh = prepareRuntimeContextSource(db, binding, context, { deferUntilStaged: false });
-      // Staging a relaunch, and every other start, still rehydrate under the cache lock.
-      expect(await settledWithin(staging, 200)).toBeNull();
-      expect(await settledWithin(fresh, 200)).toBeNull();
+      // The verified catalog bytes can restore the pinned bundle without
+      // entering the company directory cache, including on a fresh server.
+      expect(await settledWithin(staging, 2_000)).not.toBeNull();
+      expect(await settledWithin(fresh, 2_000)).not.toBeNull();
       unpinned = prepareRuntimeContextSource(db, { ...binding, runId: older!.id }, context, { deferUntilStaged: true });
-      expect(await settledWithin(unpinned, 200), "An older reconnect still rehydrates and checks access first").toBeNull();
+      expect(await settledWithin(unpinned, 2_000), "An older reconnect still rehydrates and checks access first").not.toBeNull();
     } finally {
       release();
       await holder;

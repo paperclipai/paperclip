@@ -844,9 +844,9 @@ describe("AgentConfigForm session replay masking", () => {
     await flushReact();
 
     // All three consumers (AgentConfigForm, useConnectionModels, AiConnectionField)
-    // share the same canonical ["ai-connections", companyId] query key.
+    // share the same canonical ["ai-connections", companyId, agentId] query key in edit mode.
     expect(listConnectionsSpy).toHaveBeenCalledTimes(1);
-    expect(listConnectionsSpy).toHaveBeenCalledWith("company-1");
+    expect(listConnectionsSpy).toHaveBeenCalledWith("company-1", "agent-copilot-1", { signal: expect.any(AbortSignal) });
 
     // Account-bound catalog must not fire a second adapterModels request via mount useEffect.
     expect(mockAgentsApi.adapterModels).toHaveBeenCalledTimes(1);

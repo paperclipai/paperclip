@@ -179,6 +179,22 @@ test("the Claude patch removes ambient project and local configuration", () => {
   }
 });
 
+test("the Claude patch forwards async subagent state and progress regardless of isolated context mode", () => {
+  const forwardBlock = claudePatch.slice(
+    claudePatch.indexOf("async paperclipForwardSubagentState("),
+    claudePatch.indexOf("async requestPermissionFromClient("),
+  );
+  assert.match(forwardBlock, /subagentState:/);
+  assert.doesNotMatch(forwardBlock, /PAPERCLIP_ACPX_ISOLATED_CONTEXT/);
+  const progressBlock = claudePatch.slice(
+    claudePatch.indexOf('case "task_progress":'),
+    claudePatch.indexOf('case "task_started":'),
+  );
+  assert.match(progressBlock, /subagentProgress:/);
+  assert.match(progressBlock, /message\.summary\s*\|\|\s*message\.description\s*\|\|\s*message\.last_tool_name/);
+  assert.doesNotMatch(progressBlock, /PAPERCLIP_ACPX_ISOLATED_CONTEXT/);
+});
+
 test("Claude preserves user permission modes when its working directory is home", async (t) => {
   const packagePath = createRequire(import.meta.url).resolve("@agentclientprotocol/claude-agent-acp/package.json");
   const settingsModule = pathToFileURL(resolve(dirname(packagePath), "dist/settings.js")).href;

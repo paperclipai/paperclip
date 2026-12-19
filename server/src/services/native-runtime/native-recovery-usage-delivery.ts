@@ -11,7 +11,7 @@ export function createNativeRecoveryUsageDelivery(input: {
   db: Db;
   execution: NativeExecutionInput;
   sourceIdentity: Record<string, unknown>;
-  matchesExecution(previous: NativeExecutionInput): boolean;
+  matchesExecution(previous: NativeExecutionInput, previousProfile?: Record<string, unknown>): boolean;
 }) {
   let delivery: ReturnType<typeof createNativeUsageContinuationDelivery> | undefined;
   const deny = (): never => { throw new Error("native_recovery_usage_source_unproven"); };
@@ -29,7 +29,7 @@ export function createNativeRecoveryUsageDelivery(input: {
     const previous = parseNativeExecutionInput(prior.run.runnerProfileJson?.nativeExecutionInput);
     if (previous.binding.companyId !== binding.companyId || previous.binding.agentId !== binding.agentId ||
         previous.binding.issueId !== binding.issueId || previous.binding.runId !== source.runId ||
-        !input.matchesExecution(previous)) return deny();
+        !input.matchesExecution(previous, prior.run.runnerProfileJson ?? undefined)) return deny();
     return createNativeUsageContinuationDelivery(input.db, {
       companyId: binding.companyId, runId: source.runId,
       runnerInstanceId: source.runnerInstanceId, provider: previous.provider,

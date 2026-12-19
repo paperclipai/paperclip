@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useDesignSandbox } from "@/context/DesignSandboxContext";
 import { DesignSandboxSidebar } from "./DesignSandboxSidebar";
 import { BoardDialogs } from "./BoardDialogs";
@@ -494,7 +495,7 @@ export function Layout() {
             <button
               type="button"
               data-slot="mobile-drawer-backdrop"
-              className="fixed inset-0 z-40 bg-black/50"
+              className={uiStyle("fixed inset-0 z-40 bg-black/50", "fixed inset-0 z-40 bg-scrim")}
               onClick={() => setSidebarOpen(false)}
               aria-label="Close sidebar"
             />
@@ -619,6 +620,7 @@ export function Layout() {
         <KeyboardShortcutsCheatsheet
           open={shortcutsOpen}
           onOpenChange={setShortcutsOpen}
+          coordinatorDecisions={false}
         />
         <ToastViewport />
         <PluginAppShellOverlays localTrusted={health?.deploymentMode === "local_trusted"} />

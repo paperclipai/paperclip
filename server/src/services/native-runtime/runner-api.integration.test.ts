@@ -1149,8 +1149,8 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
     let pending: Promise<unknown> | undefined;
     try {
       expect(await Promise.race([occupied.promise, ...holders])).toBeUndefined();
-      admission.mockImplementation((companyId, signal) => {
-        const slot = waitForSlot(companyId, signal);
+      admission.mockImplementation((companyId, signal, onWait) => {
+        const slot = waitForSlot(companyId, signal, onWait);
         waiting.resolve();
         return slot;
       });

@@ -4,15 +4,20 @@ import { isSkillPackageActive, touchSkillPackage, trimSkillPackageCache, withAct
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { constants, createReadStream, createWriteStream, promises as fs } from "node:fs";
+import { hostname } from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { and, eq, getTableColumns, inArray, sql } from "drizzle-orm";
-import { companySkillRepositorySnapshots as snapshots, companySkillVersions, companySkillSources, withDedicatedDbConnection, type Db, type SkillPackageFileMapping, type SkillPackageStorageReceipt, type SkillPackageRestoreRecipe } from "@paperclipai/db";
+import { companySkillRepositorySnapshots as snapshots, companySkillVersions, companySkillSources, withDedicatedDbConnection, type Db, type SkillPackageFileMapping, type SkillPackageStorageReceipt, type SkillPackageRestoreRecipe, type SkillPackageUpload } from "@paperclipai/db";
 import type { CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
 import { getStorageService, type StorageService } from "../storage/index.js";
+import { isStorageUnavailableError, recordedStorageFailureDiagnostics } from "../storage/storage-unavailable.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { conflict, notFound } from "../errors.js";
+import { currentControllerBootId, currentControllerProcessStamp } from "./controller-process-identity.js";
+import { proveControllerInstance } from "./controller-instance-lease.js";
+import { proveOwnerGone } from "./owner-proof.js";
 import { assertSkillSnapshotPath, skillFileBytes } from "./skill-snapshot.js";
 import { deferAfterSkillVersionCacheLock, ensureSkillCacheDirectory, hasSkillVersionCacheLock, publishSkillDirectoryAtomically, SkillCacheBusy, withSkillVersionCacheLock } from "./skill-version-cache.js";
 import { assertSkillPackageFileSize, boundedHashStream, extractSkillPackageArchive, MAX_SKILL_MANIFEST_BYTES, MAX_SKILL_PACKAGE_BYTES, packageSha256,
@@ -24,7 +29,7 @@ export function skillPackageStorageEnabled() {
   return process.env.PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED !== "false";
 }
 
-const descriptorColumns = { id: snapshots.id, companyId: snapshots.companyId, contentHash: snapshots.contentHash,
+export const descriptorColumns = { id: snapshots.id, companyId: snapshots.companyId, contentHash: snapshots.contentHash,
   storage: snapshots.storage, upload: snapshots.upload, createdAt: snapshots.createdAt,
   restorable: sql<boolean>`${snapshots.restore} is not null`, restoreRetryAt: snapshots.restoreRetryAt };
 type Descriptor = Pick<typeof snapshots.$inferSelect, "id" | "companyId" | "contentHash" | "storage" | "upload" | "createdAt" | "restoreRetryAt"> & { restorable: boolean };
@@ -47,12 +52,15 @@ export function withSkillPackageReadScope<T>(db: Db, action: () => Promise<T>): 
   return readScope.getStore()?.db === db ? action() : readScope.run({ db, descriptors: new Map(), durable: new Map(), versions: new Map() }, action);
 }
 const flights = new WeakMap<Db, Map<string, Promise<unknown>>>();
+const flightStartedAt = new WeakMap<Promise<unknown>, number>();
 function flight<T>(db: Db, key: string, action: () => Promise<T>): Promise<T> {
   let pending = flights.get(db);
   if (!pending) { pending = new Map(); flights.set(db, pending); }
   const existing = pending.get(key);
   if (existing) return existing as Promise<T>;
+  const startedAt = Date.now();
   const work = action().finally(() => pending!.delete(key));
+  flightStartedAt.set(work, startedAt);
   pending.set(key, work);
   return work;
 }
@@ -62,12 +70,18 @@ type PackageFillOutcome = { published: true } | { published: false; root: string
 type PackageFill = {
   work: Promise<void>;
   controller: AbortController;
+  startedAt: number;
   subscribers: number;
   stagingWaiters: number;
   published: boolean;
   outcome: Promise<PackageFillOutcome>;
   notifyIdle: () => void;
 };
+function isTimeoutError(error: unknown): boolean {
+  if ((error instanceof Error || error instanceof DOMException) && error.name === "TimeoutError") return true;
+  if (error instanceof Error && error.cause instanceof DOMException && error.cause.name === "TimeoutError") return true;
+  return recordedStorageFailureDiagnostics(error)?.errorCode === "TimeoutError";
+}
 const packageFills = new WeakMap<Db, Map<string, PackageFill>>();
 function awaitWithCancellation<T>(
   promise: Promise<T>,
@@ -437,18 +451,28 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       eq(companySkillVersions.companyId, companyId), eq(companySkillVersions.companySkillId, skillId), eq(companySkillVersions.id, id)));
     return row ?? null;
   }
+  function remember(version: StoredSkillVersion, receipt: Descriptor | null) {
+    const context = readScope.getStore();
+    if (context?.db !== db) return;
+    context.versions.set(`${version.companyId}:${version.id}`, version);
+    if (receipt && (receipt.storage || receipt.restorable || !receipt.upload || receipt.upload.legacy)) {
+      context.descriptors.set(`${receipt.companyId}:${receipt.id}`, Promise.resolve(receipt));
+    }
+  }
   async function prefetch(companyId: string, versionIds: string[]) {
     const context = readScope.getStore();
-    if (context?.db !== db || versionIds.length < 2) return;
+    if (!versionIds.length) return [];
     const rows = await db.select(skillVersionMetadataColumns).from(companySkillVersions).where(and(
       eq(companySkillVersions.companyId, companyId), inArray(companySkillVersions.id, [...new Set(versionIds)])));
-    for (const row of rows) context.versions.set(`${companyId}:${row.id}`, row);
+    if (context?.db !== db) return rows;
+    for (const row of rows) remember(row, null);
     const ids = [...new Set(rows.flatMap(row => [row.repositorySnapshotId, row.packageSnapshotId]).filter((id): id is string => Boolean(id)))];
-    if (!ids.length) return;
+    if (!ids.length) return rows;
     const packages = await db.select(descriptorColumns).from(snapshots).where(and(eq(snapshots.companyId, companyId), inArray(snapshots.id, ids)));
     for (const row of packages) if (row.storage || row.restorable || !row.upload || row.upload.legacy) {
       context.descriptors.set(`${companyId}:${row.id}`, Promise.resolve(row));
     }
+    return rows;
   }
   async function restoreRecipe(row: Descriptor, database = db) {
     const [saved] = await database.select({ restore: snapshots.restore }).from(snapshots).where(scope(row.companyId, row.id));
@@ -492,6 +516,23 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     if (legacy.storage) { row.storage = legacy.storage; row.upload = legacy.upload; }
     return legacy.files;
   }
+  function verifiedManifest(row: Descriptor, bytes: Buffer) {
+    const manifest = validateSkillPackageManifest(JSON.parse(bytes.toString("utf8")));
+    if (row.storage && (manifest.contentHash !== row.contentHash || manifest.files.length !== row.storage.fileCount
+      || manifest.totalBytes !== row.storage.totalBytes)) throw new Error("Skill package receipt does not match its manifest");
+    return manifest;
+  }
+  async function publishManifest(row: Descriptor, paths: ReturnType<typeof skillPackagePaths>, key: string, bytes: Buffer, signal: AbortSignal) {
+    signal.throwIfAborted();
+    if (bytes.length > MAX_SKILL_MANIFEST_BYTES) throw new Error("Skill manifest exceeds its byte bound");
+    const manifest = verifiedManifest(row, bytes);
+    await ensureSkillCacheDirectory(paths.parent, true);
+    const temp = `${paths.manifest}.${randomUUID()}`;
+    try { await fs.writeFile(temp, bytes, { flag: "wx", mode: 0o600, signal }); signal.throwIfAborted(); await fs.rename(temp, paths.manifest); }
+    finally { await fs.rm(temp, { force: true }); }
+    rememberManifest(key, manifest, bytes.length);
+    return manifest;
+  }
   async function manifestFor(row: Descriptor, cancellation?: AbortSignal): Promise<SkillPackageManifest> {
     cancellation?.throwIfAborted();
     const paths = skillPackagePaths(row.companyId, row.id);
@@ -517,23 +558,25 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         } catch (error) {
           if (!["ENOENT", "ELOOP", "EISDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
         }
-      }
-      if (row.storage) {
-        if (!bytes || packageSha256(bytes) !== row.storage.manifestSha256) {
-          try {
-            if (row.storage.provider !== storage().provider) throw new Error("Skill package storage provider changed");
-            bytes = await withPackageIo(io => readBoundedObject(storage(), row.companyId, row.storage!.manifestKey,
-              row.storage!.manifestBytes, row.storage!.manifestSha256, io), signal, storageIo, PACKAGE_IO_DEADLINE_MS);
-          } catch (error) {
-            signal.throwIfAborted();
-            const saved = await withPackageIo(() => withDedicatedDbConnection(cacheOwner, async database => {
-              const [legacy] = await database.select({ files: snapshots.fileInventory }).from(snapshots).where(scope(row.companyId, row.id));
-              return legacy?.files.length ? skillPackageManifestBytes(skillPackageManifest(legacy.files)) : null;
-            }), signal);
-            if (saved && packageSha256(saved) === row.storage!.manifestSha256) bytes = saved;
-            else if (row.restorable) bytes = skillPackageManifestBytes((await restoreRecipe(row)).manifest);
-            else throw error;
-          }
+        signal.throwIfAborted();
+        if (bytes && bytes.length <= MAX_SKILL_MANIFEST_BYTES && packageSha256(bytes) === row.storage.manifestSha256) {
+          const manifest = verifiedManifest(row, bytes);
+          rememberManifest(key, manifest, bytes.length);
+          return manifest;
+        }
+        try {
+          if (row.storage.provider !== storage().provider) throw new Error("Skill package storage provider changed");
+          bytes = await withPackageIo(io => readBoundedObject(storage(), row.companyId, row.storage!.manifestKey,
+            row.storage!.manifestBytes, row.storage!.manifestSha256, io), signal, storageIo, PACKAGE_IO_DEADLINE_MS);
+        } catch (error) {
+          signal.throwIfAborted();
+          const saved = await withPackageIo(() => withDedicatedDbConnection(cacheOwner, async database => {
+            const [legacy] = await database.select({ files: snapshots.fileInventory }).from(snapshots).where(scope(row.companyId, row.id));
+            return legacy?.files.length ? skillPackageManifestBytes(skillPackageManifest(legacy.files)) : null;
+          }), signal);
+          if (saved && packageSha256(saved) === row.storage!.manifestSha256) bytes = saved;
+          else if (row.restorable) bytes = skillPackageManifestBytes((await restoreRecipe(row)).manifest);
+          else throw error;
         }
       } else if (row.restorable) {
         bytes = skillPackageManifestBytes((await restoreRecipe(row)).manifest);
@@ -544,17 +587,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         }), signal);
         if (!bytes) return manifestFor(row, signal);
       }
-      signal.throwIfAborted();
-      if (bytes.length > MAX_SKILL_MANIFEST_BYTES) throw new Error("Skill manifest exceeds its byte bound");
-      const manifest = validateSkillPackageManifest(JSON.parse(bytes.toString("utf8")));
-      if (row.storage && (manifest.contentHash !== row.contentHash || manifest.files.length !== row.storage.fileCount
-        || manifest.totalBytes !== row.storage.totalBytes)) throw new Error("Skill package receipt does not match its manifest");
-      await ensureSkillCacheDirectory(paths.parent, true);
-      const temp = `${paths.manifest}.${randomUUID()}`;
-      try { await fs.writeFile(temp, bytes, { flag: "wx", mode: 0o600, signal }); signal.throwIfAborted(); await fs.rename(temp, paths.manifest); }
-      finally { await fs.rm(temp, { force: true }); }
-      rememberManifest(key, manifest, bytes.length);
-      return manifest;
+      return publishManifest(row, paths, key, bytes, signal);
     };
     return sharedFlight(db, `manifest:${key}`, cancellation, load);
   }
@@ -573,6 +606,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         await extractSkillPackageArchive(archivePath, staging, manifest, signal);
       }
     } catch (error) {
+      if (isStorageUnavailableError(error) && signal.aborted) throw error;
       signal.throwIfAborted();
       // A missing/corrupt archive must not hide a still-authoritative legacy
       // body. Only then use the saved, authorized immutable Git recipe.
@@ -596,6 +630,39 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       }
     }
     if (!await verifySkillPackageDirectory(staging, manifest.files)) throw new Error("Restored skill package does not match its manifest");
+  }
+  // A small, complete package can go from storage straight to the runtime
+  // publisher. Read both objects concurrently, retaining only the
+  // manifest after publication. Never use this path for partial projections.
+  async function publication(version: StoredSkillVersion, row: Descriptor) {
+    const receipt = row.storage;
+    const paths = skillPackagePaths(row.companyId, row.id);
+    const key = `${paths.manifest}:${receipt?.manifestSha256 ?? row.contentHash}`;
+    // Repository installs consume the complete tree beneath .paperclip-repository.
+    const map = version.repositorySnapshotId ? null : version.packageFileMap;
+    if (!receipt || receipt.totalBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES
+      || receipt.archiveBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES
+      || receipt.manifestBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES
+      || (map && (map.length !== receipt.fileCount || map.some(file => file.path !== file.sourcePath)))
+      || manifests.has(key)) return null;
+    // Keep installed packages usable offline. The normal reader checks the
+    // local manifest and supports recovery if the durable copy is unavailable.
+    if (await fs.lstat(paths.manifest).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    })) return null;
+    if (receipt.provider !== storage().provider) return null;
+    return sharedFlight(db, `publication:${key}`, undefined, async signal => {
+      const read = (object: string, length: number, hash: string) =>
+        withPackageIo(io => readBoundedObject(storage(), row.companyId, object, length, hash, io), signal, storageIo, PACKAGE_IO_DEADLINE_MS);
+      const [index, body] = await Promise.allSettled([
+        read(receipt.manifestKey, receipt.manifestBytes, receipt.manifestSha256),
+        read(receipt.archiveKey, receipt.archiveBytes, receipt.archiveSha256),
+      ]);
+      if (index.status === "rejected" || body.status === "rejected") return null;
+      const manifest = await publishManifest(row, paths, key, index.value, signal);
+      return { manifest, archive: body.value };
+    });
   }
   function scheduleCacheTrim(companyId: string, directory: string) {
     let pending = pendingCacheTrims.get(cacheOwner);
@@ -713,9 +780,10 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     }
     return result;
   }
-  async function materialize(row: Descriptor, manifest: SkillPackageManifest) {
+  async function materialize(row: Descriptor, manifest: SkillPackageManifest, allowTimeoutRetry = true): Promise<{ directory: string; created: boolean }> {
     const paths = skillPackagePaths(row.companyId, row.id);
-    return flight(db, `files:${paths.directory}`, async () => {
+    const joinedAt = Date.now();
+    const work = flight(db, `files:${paths.directory}`, async () => {
       await ensureSkillCacheDirectory(paths.parent, true);
       if (await verifySkillPackageDirectory(paths.directory, manifest.files)) return { directory: paths.directory, created: false };
       return withPackageIo(async signal => {
@@ -731,6 +799,20 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         } finally { await fs.rm(staging, { recursive: true, force: true }); await fs.rm(archivePath, { force: true }); }
       }, undefined, storageIo, PACKAGE_IO_DEADLINE_MS);
     });
+    const startedAt = flightStartedAt.get(work) ?? joinedAt;
+    try {
+      return await work;
+    } catch (error) {
+      if (
+        allowTimeoutRetry
+        && isTimeoutError(error)
+        && joinedAt > startedAt
+        && Date.now() - joinedAt < PACKAGE_IO_DEADLINE_MS
+      ) {
+        return materialize(row, manifest, false);
+      }
+      throw error;
+    }
   }
   async function withPackage<T>(companyId: string, id: string, consume: (root: string, manifest: SkillPackageManifest) => Promise<T>) {
     const row = await descriptor(companyId, id);
@@ -790,15 +872,73 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     } catch {
     } finally { clearTimeout(timer); }
   }
+  async function isUploadOwnerDead(existingUpload: SkillPackageUpload | null | undefined): Promise<boolean> {
+    const owner = existingUpload?.ownerStamp;
+    if (!owner || !owner.bootId) return false;
+    if (owner.bootId === currentControllerBootId()) return false;
+    const localProof = await proveOwnerGone({
+      kind: "local",
+      scope: "skill_package_upload",
+      generation: null,
+      host: owner.host,
+      processSpace: owner.processSpace,
+      bootId: owner.bootId,
+      pid: owner.pid,
+      processStartedAt: owner.processStartedAt,
+      processGroupId: null,
+      touchedAt: existingUpload.claimedAt ?? null,
+    });
+    if (localProof.verdict === "gone") return true;
+    // Cross-space proofs already consulted controllerInstance via proveOwnerGone.
+    if (
+      localProof.reason === "controller_lease_held"
+      || localProof.reason === "controller_lease_grace"
+    ) {
+      return false;
+    }
+    const touchedAtMs = existingUpload.claimedAt ? Date.parse(existingUpload.claimedAt) : Number.NaN;
+    const touchedAt = Number.isFinite(touchedAtMs) ? new Date(touchedAtMs) : null;
+    const leaseState = await proveControllerInstance(db, owner.bootId, touchedAt);
+    return leaseState === "stopped" || leaseState === "fenced";
+  }
   async function prepare(companyId: string, files: CompanySkillVersionFileInventoryEntry[], migrateLegacy = false, cancellation?: AbortSignal, restore?: SkillPackageRestoreRecipe): Promise<string> {
+    return (await preparePackage(companyId, files, migrateLegacy, cancellation, restore)).id;
+  }
+
+  // Share the actual upload's verification with its callers. A pre-existing
+  // receipt does not prove that the archived content is still readable.
+  async function preparePackage(companyId: string, files: CompanySkillVersionFileInventoryEntry[],
+    migrateLegacy = false, cancellation?: AbortSignal, restore?: SkillPackageRestoreRecipe,
+  ): Promise<{ id: string; verifiedManifest?: SkillPackageManifest }> {
     cancellation?.throwIfAborted();
     const manifest = skillPackageManifest(files);
     if (restore && !skillPackageManifestBytes(restore.manifest).equals(skillPackageManifestBytes(manifest))) throw new Error("Restore recipe does not describe these package bytes");
-    const preparedId = await flight(db, `prepare:${companyId}:${manifest.contentHash}`, async () => {
+    const prepared = await flight(db, `prepare:${companyId}:${manifest.contentHash}`, async () => {
       const signal = cancellation ? AbortSignal.any([cancellation, AbortSignal.timeout(180_000)]) : AbortSignal.timeout(180_000);
       const token = randomUUID();
       const prefix = `${companyId}/skill-packages/${token}`;
-      const upload = { token, legacy: false, provider: storage().provider, archiveKey: `${prefix}/files.tar.gz`, manifestKey: `${prefix}/manifest.json`, expiresAt: new Date(Date.now() + 10 * 60_000).toISOString() };
+      const ownerProcess = currentControllerProcessStamp();
+      const ownerHost = hostname();
+      const makeUploadClaim = (legacy: boolean): SkillPackageUpload => {
+        const nowMs = Date.now();
+        return {
+          token,
+          legacy,
+          provider: storage().provider,
+          archiveKey: `${prefix}/files.tar.gz`,
+          manifestKey: `${prefix}/manifest.json`,
+          expiresAt: new Date(nowMs + 10 * 60_000).toISOString(),
+          claimedAt: new Date(nowMs).toISOString(),
+          ownerStamp: {
+            bootId: ownerProcess.bootId,
+            pid: ownerProcess.pid,
+            processStartedAt: ownerProcess.processStartedAt,
+            host: ownerHost,
+            processSpace: ownerProcess.hostHash,
+          },
+        };
+      };
+      let upload = makeUploadClaim(false);
       const [created] = await db.transaction(async tx => {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillPackages);
         return tx.insert(snapshots).values({ companyId, contentHash: manifest.contentHash, upload, restore,
@@ -813,15 +953,25 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
           if (restore && !existing.restorable && existing.storage?.manifestSha256 === packageSha256(skillPackageManifestBytes(manifest))) {
             await db.update(snapshots).set({ restore }).where(and(scope(companyId, existing.id), sql`${snapshots.restore} is null`));
           }
-          return existing.id;
+          return { id: existing.id, durable: existing.storage?.durable === true };
         }
-        // A stale claim is replaced atomically; the DB trigger retains its exact
-        // keys in the deletion outbox. Never reuse keys from another attempt.
-        upload.legacy = !existing.upload || Boolean(existing.upload.legacy);
-        const [claimed] = await db.update(snapshots).set({ upload }).where(and(scope(companyId, existing.id),
+        // A stale claim (expired, or whose uploading process is proven dead/fenced/expired)
+        // is replaced atomically; the DB trigger retains its exact keys in the deletion outbox.
+        // Never reuse keys from another attempt.
+        const ownerDead = existing.upload ? await isUploadOwnerDead(existing.upload) : false;
+        upload = makeUploadClaim(!existing.upload || Boolean(existing.upload.legacy));
+        const reclaimGuard = ownerDead && existing.upload?.token
+          ? sql`(${snapshots.upload} is null or (${snapshots.upload}->>'expiresAt')::timestamptz <= now() or ${snapshots.upload}->>'token' = ${existing.upload.token})`
+          : sql`(${snapshots.upload} is null or (${snapshots.upload}->>'expiresAt')::timestamptz <= now())`;
+        const [claimed] = await db.update(snapshots).set({
+          upload,
+          // Push maintenance_at into the future so concurrent skillPackageWork.retire()
+          // (`where maintenance_at <= now()`) cannot clear it while this upload is active.
+          maintenanceAt: sql`greatest(coalesce(${snapshots.maintenanceAt}, now()), now() + interval '24 hours')`,
+        }).where(and(scope(companyId, existing.id),
           sql`${snapshots.storage} is null`,
-          sql`(${snapshots.upload} is null or (${snapshots.upload}->>'expiresAt')::timestamptz <= now())`)).returning(descriptorColumns);
-        if (claimed) { existing = claimed; break; }
+          reclaimGuard)).returning(descriptorColumns);
+        if (claimed) { currentControllerProcessStamp(); existing = claimed; break; }
         try { await delay(250, undefined, { signal }); }
         catch (error) { signal.throwIfAborted(); throw error; }
         const [current] = await db.select(descriptorColumns).from(snapshots).where(scope(companyId, existing.id));
@@ -864,7 +1014,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
               .where(and(scope(companyId, existing.id), sql`${snapshots.upload}->>'token' = ${token}`)).returning({ id: snapshots.id });
           });
           if (!saved) throw conflict("Skill package upload ownership changed");
-          return saved.id;
+          return { id: saved.id, verifiedManifest: manifest, durable: receipt.durable === true };
         } finally {
           await fs.rm(staging, { recursive: true, force: true });
         }
@@ -873,13 +1023,15 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         throw error;
       });
     });
-    {
+    // An existing durable receipt needs no promotion. Rewriting it before
+    // locking the skill would invert the publisher's skill -> package order.
+    if (!prepared.durable) {
       const [retained] = await db.update(snapshots).set({ maintenanceAt: new Date(Date.now() + 24 * 60 * 60_000),
         ...(!restore ? { storage: sql`jsonb_set(${snapshots.storage}, '{durable}', 'true'::jsonb)` } : {}) })
-        .where(and(scope(companyId, preparedId), sql`${snapshots.storage} is not null`)).returning({ id: snapshots.id });
-      if (!retained) return prepare(companyId, files, true, cancellation, restore);
+        .where(and(scope(companyId, prepared.id), sql`${snapshots.storage} is not null`)).returning({ id: snapshots.id });
+      if (!retained) return preparePackage(companyId, files, true, cancellation, restore);
     }
-    return preparedId;
+    return prepared;
   }
   async function bindRestore(companyId: string, id: string, restore: SkillPackageRestoreRecipe) {
     const manifest = validateSkillPackageManifest(restore.manifest);
@@ -958,6 +1110,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     cancellation: AbortSignal | undefined,
     readFromDirectory: (root: string, signal: AbortSignal) => Promise<T>,
     allowPublishedRetry = true,
+    allowTimeoutRetry = true,
   ): Promise<T> {
     const directory = skillPackagePaths(row.companyId, row.id).directory;
     const cached = await withPackageIo(
@@ -988,6 +1141,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       let notifyIdle = () => {};
       const created: PackageFill = {
         controller,
+        startedAt: Date.now(),
         subscribers: 1,
         stagingWaiters: 0,
         published: false,
@@ -1079,6 +1233,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     }
 
     const current = entry;
+    const joinedAt = Date.now();
     current.subscribers++;
     current.stagingWaiters++;
     let subscriberReleased = false;
@@ -1096,15 +1251,41 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     };
 
     try {
-      const outcome = await awaitWithCancellation(current.outcome, cancellation, () => {
-        releaseStagingWaiter();
-        releaseSubscriber();
-        if (current.subscribers === 0 && !current.published) {
-          if (pending!.get(key) === current) pending!.delete(key);
-          current.controller.abort(cancellation!.reason);
-          return current.work.then(() => undefined, () => undefined);
+      let outcome: PackageFillOutcome;
+      try {
+        outcome = await awaitWithCancellation(current.outcome, cancellation, () => {
+          releaseStagingWaiter();
+          releaseSubscriber();
+          if (current.subscribers === 0 && !current.published) {
+            if (pending!.get(key) === current) pending!.delete(key);
+            current.controller.abort(cancellation!.reason);
+            return current.work.then(() => undefined, () => undefined);
+          }
+        });
+      } catch (error) {
+        // A late subscriber that joined an already-running fill near expiry
+        // should get one fresh attempt instead of inheriting the owner's timeout.
+        if (
+          allowTimeoutRetry
+          && !cancellation?.aborted
+          && isTimeoutError(error)
+          && joinedAt > current.startedAt
+          && Date.now() - joinedAt < PACKAGE_IO_DEADLINE_MS
+        ) {
+          releaseStagingWaiter();
+          releaseSubscriber();
+          return readFromPackageOrFallback(
+            row,
+            manifest,
+            allowRecovery,
+            cancellation,
+            readFromDirectory,
+            allowPublishedRetry,
+            false,
+          );
         }
-      });
+        throw error;
+      }
       if (outcome.published) {
         releaseStagingWaiter();
         const publishedRead = await withActiveSkillPackage(
@@ -1272,7 +1453,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     if (row?.packageSnapshotId) return versionInventory(row);
     return row?.files ?? [];
   }
-  return { descriptor, prepare, bindRestore, files, version, prefetch, versionFiles, versionInventory, readVersionFile, withPackage, withIsolatedPackage, verifyDurable,
+  return { descriptor, remember, publication, prepare, preparePackage, bindRestore, files, version, prefetch, versionFiles, versionInventory, readVersionFile, withPackage, withIsolatedPackage, verifyDurable,
     recoveryRecipe: async (companyId: string, id: string) => restoreRecipe(await descriptor(companyId, id)),
     manifest: async (companyId: string, id: string, cancellation?: AbortSignal) => manifestFor(await descriptor(companyId, id), cancellation) };
 }

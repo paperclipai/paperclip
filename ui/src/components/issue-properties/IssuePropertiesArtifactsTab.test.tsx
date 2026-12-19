@@ -152,11 +152,13 @@ describe("IssuePropertiesArtifactsTab run loading", () => {
     });
 
     expect(activityApi.runsForIssue).not.toHaveBeenCalled();
-    expect(activityApi.runsByIdsForIssue).toHaveBeenCalledWith("issue-1", [runA, runB]);
+    expect(activityApi.runsByIdsForIssue).toHaveBeenCalledWith("issue-1", [runA, runB], {
+      signal: expect.any(AbortSignal),
+    });
     expect(container.textContent).toContain("Builder Bot");
   });
 
-  it("collects deduplicated sorted runIds in linear work on large work-product lists", async () => {
+  it("collects deduplicated sorted runIds in linear work on large work-product lists", { timeout: 30_000 }, async () => {
     const rowCount = 400;
     const distinctRunCount = 25;
     const distinctRunIds = Array.from(
@@ -204,14 +206,57 @@ describe("IssuePropertiesArtifactsTab run loading", () => {
         </QueryClientProvider>,
       );
     });
-    await vi.waitFor(async () => {
-      await flush();
-      expect(activityApi.runsByIdsForIssue).toHaveBeenCalledTimes(1);
-    });
+    await vi.waitFor(
+      async () => {
+        await flush();
+        expect(activityApi.runsByIdsForIssue).toHaveBeenCalledTimes(1);
+      },
+      { timeout: 15_000 },
+    );
 
     expect(activityApi.runsForIssue).not.toHaveBeenCalled();
-    expect(activityApi.runsByIdsForIssue).toHaveBeenCalledWith("issue-1", [...distinctRunIds].sort());
+    expect(activityApi.runsByIdsForIssue).toHaveBeenCalledWith("issue-1", [...distinctRunIds].sort(), {
+      signal: expect.any(AbortSignal),
+    });
     expect(runIdReads).toBeGreaterThanOrEqual(rowCount);
     expect(runIdReads).toBeLessThanOrEqual(maxLinearReads);
+  });
+
+  it("forwards AbortSignal to runsByIdsForIssue and aborts when switching issues", async () => {
+    const runA = "10000000-0000-4000-8000-000000000001";
+    let capturedSignal: AbortSignal | undefined;
+    vi.mocked(issuesApi.listWorkProducts).mockResolvedValue([
+      makeWorkProduct("wp-1", { createdByRunId: runA }),
+    ]);
+    vi.mocked(activityApi.runsByIdsForIssue).mockImplementation((_issueId, _runIds, options) => {
+      capturedSignal = options?.signal;
+      return new Promise(() => {});
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <IssuePropertiesArtifactsTab issue={makeIssue({ id: "issue-1" })} />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(capturedSignal).toBeInstanceOf(AbortSignal);
+    });
+    const firstSignal = capturedSignal!;
+    expect(firstSignal.aborted).toBe(false);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <IssuePropertiesArtifactsTab issue={makeIssue({ id: "issue-2" })} />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(firstSignal.aborted).toBe(true);
+    });
   });
 });

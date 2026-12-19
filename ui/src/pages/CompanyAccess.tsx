@@ -1,16 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { uiStyle } from "@/lib/ui-refresh";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   HUMAN_COMPANY_MEMBERSHIP_ROLE_LABELS,
   hidesCompanyPage,
   type Agent,
 } from "@paperclipai/shared";
-import { Shield, ShieldCheck, Trash2, UserPlus } from "lucide-react";
+import { Shield, ShieldCheck, Trash2 } from "lucide-react";
 import { accessApi, type CompanyMember } from "@/api/access";
-import { agentsApi } from "@/api/agents";
-import { cloudApi } from "@/api/cloud";
 import { issuesApi } from "@/api/issues";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { QueryErrorState, isQueryViewSettled, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -27,35 +27,18 @@ import { useCompany } from "@/context/CompanyContext";
 import { useToast } from "@/context/ToastContext";
 import { Link, Navigate, useSearchParams } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
-import { cloudStackInviteUrl } from "@/lib/cloudLinks";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { PageTabBar } from "@/components/PageTabBar";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { InvitesSection } from "@/components/access/InvitesSection";
 import { describeError } from "@/api/errors";
 
 const reassignmentIssueStatuses = "backlog,todo,in_progress,in_review,blocked,failed,timed_out";
 type EditableMemberStatus = "pending" | "active" | "suspended";
-
-function LegacyMembersHeaderFallback({
-  onActivate,
-  cloudInviteUrl,
-}: {
-  onActivate: () => void;
-  cloudInviteUrl: string | null;
-}) {
-  useEffect(() => {
-    onActivate();
-  }, [onActivate]);
-  if (!cloudInviteUrl) return null;
-  return (
-    <Button asChild>
-      <a href={cloudInviteUrl}><UserPlus />Invite people</a>
-    </Button>
-  );
-}
 
 export function CompanyAccess() {
   const { selectedCompany, selectedCompanyId } = useCompany();
@@ -63,7 +46,6 @@ export function CompanyAccess() {
   const { pushToast } = useToast();
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const cloud = useCloudInstance();
   const membersHeaderSlotsResult = usePluginSlots({
     slotTypes: ["companyMembersHeaderAction"],
     companyId: selectedCompanyId,
@@ -73,26 +55,6 @@ export function CompanyAccess() {
   const membersHeaderActionError = membersHeaderSlotsResult?.errorMessage ?? null;
   const hasPluginMembersHeaderAction =
     !membersHeaderActionError && membersHeaderActionSlots.length > 0;
-  const [membersHeaderFallbackActive, setMembersHeaderFallbackActive] = useState(false);
-  const activateMembersHeaderFallback = useCallback(() => setMembersHeaderFallbackActive(true), []);
-  const cloudStacksQuery = useQuery({
-    queryKey: queryKeys.cloud.stacks,
-    queryFn: () => cloudApi.listStacks(),
-    enabled: Boolean(
-      cloud &&
-      selectedCompanyId &&
-      (!hasPluginMembersHeaderAction || membersHeaderFallbackActive),
-    ),
-    staleTime: 30_000,
-  });
-  const cloudStacksView = useQueryView(cloudStacksQuery);
-  const currentStack = cloudStacksQuery.data?.stacks.find((stack) => stack.isCurrent);
-  // Company roles can differ from Cloud roles. Only the current stack's
-  // owner/admin may invite, even if another portfolio entry grants ownership.
-  const cloudInviteUrl = cloud && cloudStacksView.kind !== "error" &&
-    (currentStack?.role === "owner" || currentStack?.role === "admin")
-    ? cloudStackInviteUrl(cloud.cloudBaseUrl, currentStack.stackSlug)
-    : null;
   // Invites render as a tab of this page; `company.invites` hides just that
   // tab while `company.members` (the route gate) hides the whole page.
   const { hidden: hiddenSettings } = useHiddenSettings();
@@ -135,10 +97,16 @@ export function CompanyAccess() {
     refetchOnWindowFocus: false,
   });
   const membersView = useQueryView(membersQuery);
+  const invitesTabMounted =
+    activeTab === "invites" &&
+    isQueryViewSettled(membersView.kind) &&
+    membersView.kind !== "error";
+  usePageContentReady(!selectedCompanyId || isQueryViewSettled(membersView.kind), null, {
+    enabled: Boolean(selectedCompanyId) && !invitesTabMounted,
+  });
 
   const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId ?? ""),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId ?? ""),
     enabled: !!selectedCompanyId,
   });
 
@@ -329,7 +297,7 @@ export function CompanyAccess() {
         </div>
         {hasPluginMembersHeaderAction ? (
           <div className="flex flex-wrap items-center gap-2">
-            {membersHeaderActionSlots.map((slot, index) => (
+            {membersHeaderActionSlots.map((slot) => (
               <PluginSlotMount
                 key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
                 slot={slot}
@@ -337,21 +305,9 @@ export function CompanyAccess() {
                   companyId: selectedCompanyId,
                   companyPrefix: selectedCompany?.issuePrefix ?? null,
                 }}
-                fallback={
-                  index === 0 ? (
-                    <LegacyMembersHeaderFallback
-                      onActivate={activateMembersHeaderFallback}
-                      cloudInviteUrl={cloudInviteUrl}
-                    />
-                  ) : null
-                }
               />
             ))}
           </div>
-        ) : cloudInviteUrl ? (
-          <Button asChild>
-            <a href={cloudInviteUrl}><UserPlus />Invite people</a>
-          </Button>
         ) : null}
       </div>
 
@@ -370,7 +326,7 @@ export function CompanyAccess() {
         <TabsContent value="members" className="min-w-0 max-w-full space-y-8">
 
       {access && !access.currentUserRole && (
-        <div className="rounded-xl bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-200">
+        <div className={uiStyle("rounded-xl bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-200", "rounded-xl bg-warning-surface px-4 py-3 text-sm text-warning")}>
           This account can manage access here through instance-admin privileges, but it does not currently hold an active organization membership.
         </div>
       )}
@@ -510,7 +466,7 @@ export function CompanyAccess() {
                 <label className="space-y-2 text-sm">
                   <span className="font-medium">Organization role</span>
                   <select
-                    className="w-full rounded-md border border-border bg-background px-3 py-2"
+                    className={`w-full rounded-md border ${uiStyle("border-border", "field-outline")} bg-background px-3 py-2`}
                     value={draftRole ?? ""}
                     onChange={(event) =>
                       setDraftRole((event.target.value || null) as CompanyMember["membershipRole"])
@@ -527,7 +483,7 @@ export function CompanyAccess() {
                 <label className="space-y-2 text-sm">
                   <span className="font-medium">Membership status</span>
                   <select
-                    className="w-full rounded-md border border-border bg-background px-3 py-2"
+                    className={`w-full rounded-md border ${uiStyle("border-border", "field-outline")} bg-background px-3 py-2`}
                     value={draftStatus}
                     onChange={(event) =>
                       setDraftStatus(event.target.value as EditableMemberStatus)
@@ -586,7 +542,7 @@ export function CompanyAccess() {
                 <div className="space-y-2">
                   <div className="text-sm font-medium">Task reassignment</div>
                   <select
-                    className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                    className={`w-full rounded-md border ${uiStyle("border-border", "field-outline")} bg-background px-3 py-2 text-sm`}
                     value={reassignmentTarget}
                     onChange={(event) => setReassignmentTarget(event.target.value)}
                   >
@@ -614,7 +570,7 @@ export function CompanyAccess() {
                     {assignedIssues.slice(0, 6).map((issue) => (
                       <div key={issue.id} className="border-b border-border px-3 py-2 text-sm last:border-b-0">
                         <div className="font-medium">{issue.identifier ?? issue.id.slice(0, 8)}</div>
-                        <div className="truncate text-muted-foreground">{issue.title}</div>
+                        <div className={cn("truncate text-muted-foreground", ANALYTICS_WORK_CONTENT_CLASS)}>{issue.title}</div>
                       </div>
                     ))}
                     {assignedIssues.length > 6 ? (
@@ -675,6 +631,9 @@ export function CompanyAccessLegacyRoute() {
   }, [setBreadcrumbs]);
 
   const permissionsSlot = slots.find((slot) => slot.routePath === "permissions");
+  usePageContentReady(!selectedCompanyId || !isLoading, null, {
+    enabled: Boolean(selectedCompanyId) && !permissionsSlot,
+  });
   if (permissionsSlot) {
     return <Navigate to="/company/settings/permissions" replace />;
   }

@@ -1,3 +1,6 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { removeRuntimeAssetTree } from "../services/native-runtime/runtime-asset-retention.js";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -7,7 +10,9 @@ import {
   agentInstructionRevisions,
   agents,
   companyMemberships,
+  companySecretProviderConfigs,
   companySecrets,
+  companySkills,
   environments,
   executionWorkspaces,
   issueComments,
@@ -19,7 +24,12 @@ import * as aiConnectionRuntime from "../services/ai-connection-runtime.js";
 import * as connectorRuntime from "../services/connector-runtime.js";
 import * as gitCredentials from "../services/git-credentials.js";
 import * as assignedMcpTools from "../services/native-runtime/assigned-mcp-tools.js";
-import { WarmTurnPrepareCache, readWarmTurnPrepareRevisionFingerprintDetailed } from "../services/heartbeat/warm-turn-prepare-cache.js";
+import {
+  WarmTurnPrepareCache,
+  cloneRuntimeConfigWithPreparedSkills,
+  readWarmTurnPrepareRevisionFingerprintDetailed,
+} from "../services/heartbeat/warm-turn-prepare-cache.js";
+import { preparedSkillBundle, preparedSkillSource } from "../services/native-runtime/skill-asset-cache.js";
 import * as agentObservability from "../services/agent-observability.js";
 import { secretService } from "../services/secrets.js";
 import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
@@ -291,6 +301,28 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     }
   });
 
+  it("reads local edits before pinning the next turn even if no database revision changed", async () => {
+    const f = await seedFixture();
+    const cache = new WarmTurnPrepareCache();
+    const directory = path.join(process.env.PAPERCLIP_HOME!, "local", randomUUID());
+    await mkdir(directory, { recursive: true });
+    await writeFile(path.join(directory, "SKILL.md"), "# Linked");
+    await writeFile(path.join(directory, "note.txt"), "initial");
+    const [linked] = await db.insert(companySkills).values({ companyId: f.companyId, key: "linked", slug: "linked",
+      name: "Linked", markdown: "# Linked", sourceType: "local_path", sourceLocator: directory,
+      fileInventory: [{ path: "SKILL.md", kind: "skill" }, { path: "note.txt", kind: "other" }] }).returning();
+    await companySkillService(db).createVersion(f.companyId, linked!.id);
+    await db.update(agents).set({ adapterConfig: { provider: "codex", model: "agent-model",
+      paperclipSkillSync: { desiredSkills: [linked!.key] } } }).where(eq(agents.id, f.agentId));
+    const first = await runPrepare(f, cache);
+    await writeFile(path.join(directory, "note.txt"), "updated");
+    const second = await runPrepare(f, cache);
+    expect(second.context.skillVersions).not.toEqual(first.context.skillVersions);
+    if (!second.prepared.prepared) throw new Error("Missing local skill");
+    const entry = second.prepared.runtimeSkillEntries.find(skill => skill.key === linked!.key)!;
+    expect(await readFile(path.join(entry.source, "note.txt"), "utf8")).toBe("updated");
+  });
+
   it("hits cache when contextSnapshot skillVersions match resolved skills, and invalidates when they differ or are invalid", async () => {
     const f = await seedFixture();
     const cache = new WarmTurnPrepareCache();
@@ -331,6 +363,14 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
       expect(turn2.prepared.observability).toBeDefined();
       expect(turn2.prepared.observability).toEqual(turn1.prepared.observability);
     }
+
+    // A durable pin must outlive a disposable bundle even on a configuration hit.
+    if (!turn2.prepared.prepared) throw new Error("Missing cached selection");
+    const root = turn2.prepared.runtimeSkillEntries.find(entry => entry.key === createdSkill.key)!.source;
+    await removeRuntimeAssetTree(root);
+    const restored = await runPrepare(f, cache, { context: { skillVersions: resolvedSkillVersions } });
+    expect(restored.prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledOnce();
 
     // Mismatched valid skillVersions with the exact same inputDigest misses with "skill_versions_changed" and evicts.
     const mismatchedVersions = { [createdSkill.key]: randomUUID() };
@@ -499,6 +539,28 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     expect(connectorSpy).not.toHaveBeenCalled();
   });
 
+  it("pins authorized resources outside static connector files on cold and warm turns", async () => {
+    const f = await seedFixture();
+    const cache = new WarmTurnPrepareCache();
+    const assignments = vi.spyOn(connectorRuntime, "resolveConnectorAssignments").mockResolvedValue([{
+      key: "slack", skillKey: "paperclipai/paperclip/slack", label: "Slack", tools: [],
+      resources: [{ id: "assigned-channel", connectionId: "fixture-connection", label: "Channel" }],
+    }]);
+    const first = await runPrepare(f, cache);
+    const second = await runPrepare(f, cache, {
+      context: { paperclipWake: { connectorSkillInstructions: "forged" }, connectionInstructions: { text: "forged" } },
+    });
+    expect(assignments).toHaveBeenCalledOnce();
+    expect(first.context.connectionInstructions).toMatchObject({ text: expect.stringContaining("assigned-channel") });
+    expect(second.context.connectionInstructions).toEqual(first.context.connectionInstructions);
+    for (const { prepared, context } of [first, second]) {
+      if (!prepared.prepared) throw new Error("Expected prepared runtime");
+      expect(prepared.runtimeConfig.paperclipConnectionInstructions).toEqual(first.context.connectionInstructions);
+      expect(context.paperclipWake).toMatchObject({ connectorSkillInstructions: expect.stringContaining("name: slack"), connectionInstructions: null });
+      expect(JSON.stringify(context.paperclipWake)).not.toContain("assigned-channel");
+    }
+  });
+
   it("restores connectionInstructions on warm hit and overwrites caller-supplied values", async () => {
     const f = await seedFixture();
     const cache = new WarmTurnPrepareCache();
@@ -664,5 +726,220 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     expect(turn3.prepared.prepared).toBe(true);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
     expect(githubSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("caches routine runs by routineId + routineEnv and invalidates fail-closed when routineEnv or secrets change", async () => {
+    const f = await seedFixture();
+    const cache = new WarmTurnPrepareCache();
+    const routineId = randomUUID();
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
+    const githubSpy = vi.spyOn(gitCredentials, "resolveManagedGitHubIdentitySelection");
+
+    const turn1 = await runPrepare(f, cache, {
+      routineEnvContext: {
+        routineId,
+        env: { ROUTINE_MODE: { type: "plain", value: "v1" } },
+        responsibleUserId: f.userId,
+      },
+    });
+    expect(turn1.prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    expect(githubSpy).toHaveBeenCalledTimes(1);
+    expect(cache.size).toBe(1);
+    connectorSpy.mockClear();
+    githubSpy.mockClear();
+
+    const turn2 = await runPrepare(f, cache, {
+      routineEnvContext: {
+        routineId,
+        env: { ROUTINE_MODE: { type: "plain", value: "v1" } },
+        responsibleUserId: f.userId,
+      },
+    });
+    expect(turn2.prepared.prepared).toBe(true);
+    expect(connectorSpy).not.toHaveBeenCalled();
+    expect(githubSpy).not.toHaveBeenCalled();
+
+    const turn3 = await runPrepare(f, cache, {
+      routineEnvContext: {
+        routineId,
+        env: { ROUTINE_MODE: { type: "plain", value: "v2" } },
+        responsibleUserId: f.userId,
+      },
+    });
+    expect(turn3.prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    expect(githubSpy).toHaveBeenCalledTimes(1);
+    connectorSpy.mockClear();
+    githubSpy.mockClear();
+
+    await db.insert(companySecrets).values({
+      companyId: f.companyId,
+      key: "ROUTINE_ROTATED_SECRET",
+      name: "ROUTINE_ROTATED_SECRET",
+      provider: "local_encrypted",
+      latestVersion: 1,
+    });
+    const turn4 = await runPrepare(f, cache, {
+      routineEnvContext: {
+        routineId,
+        env: { ROUTINE_MODE: { type: "plain", value: "v2" } },
+        responsibleUserId: f.userId,
+      },
+    });
+    expect(turn4.prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    expect(githubSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("hits WarmTurnPrepareCache for persistedNativeExecutionInput retries and fails closed if AI account identity changed", async () => {
+    const f = await seedFixture();
+    const cache = new WarmTurnPrepareCache();
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
+    const githubSpy = vi.spyOn(gitCredentials, "resolveManagedGitHubIdentitySelection");
+
+    const turn1 = await runPrepare(f, cache);
+    expect(turn1.prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    expect(githubSpy).toHaveBeenCalledTimes(1);
+    connectorSpy.mockClear();
+    githubSpy.mockClear();
+
+    const persistedInput = {
+      session: { homeMode: "isolated" },
+    } as never;
+    const turn2 = await runPrepare(f, cache, {
+      persistedNativeExecutionInput: persistedInput,
+    });
+    expect(turn2.prepared.prepared).toBe(true);
+    expect(connectorSpy).not.toHaveBeenCalled();
+    expect(githubSpy).not.toHaveBeenCalled();
+
+    const aiCache = new WarmTurnPrepareCache();
+    const aiSpy = vi.spyOn(aiConnectionRuntime, "prepareManagedAiRuntime").mockResolvedValue({
+      config: { env: { OPENAI_API_KEY: "sk-live-1" } },
+      attribution: { connectionId: "conn-1", provider: "openai", method: "api_key" },
+      accountName: "Account A",
+      identity: "acct-a",
+      sessionIdentity: "sess-acct-a",
+      cleanup: async () => undefined,
+    } as never);
+    try {
+      const aiTurn1 = await runPrepare(f, aiCache, {
+        aiBinding: { provider: "openai", method: "api_key", mode: "responsible_user" },
+      });
+      expect(aiTurn1.prepared.prepared).toBe(true);
+      expect(aiCache.size).toBe(1);
+
+      aiSpy.mockResolvedValueOnce({
+        config: { env: { OPENAI_API_KEY: "sk-live-2" } },
+        attribution: { connectionId: "conn-2", provider: "openai", method: "api_key" },
+        accountName: "Account B",
+        identity: "acct-b",
+        sessionIdentity: "sess-acct-b",
+        cleanup: async () => undefined,
+      } as never);
+      await expect(
+        runPrepare(f, aiCache, {
+          aiBinding: { provider: "openai", method: "api_key", mode: "responsible_user" },
+          persistedNativeExecutionInput: persistedInput,
+          context: {
+            aiConnection: {
+              identity: "acct-a",
+              sessionIdentity: "sess-acct-a",
+            },
+          },
+        }),
+      ).rejects.toThrow("The AI account changed while this native run was suspended");
+      expect(aiCache.size).toBe(0);
+    } finally {
+      aiSpy.mockRestore();
+    }
+  });
+
+  it("invalidates WarmTurnPrepareCache when a company secret provider vault config is disabled", async () => {
+    const f = await seedFixture();
+    const cache = new WarmTurnPrepareCache();
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
+    const githubSpy = vi.spyOn(gitCredentials, "resolveManagedGitHubIdentitySelection");
+    const routineId = randomUUID();
+    const providerConfigId = randomUUID();
+
+    await db.insert(companySecretProviderConfigs).values({
+      id: providerConfigId,
+      companyId: f.companyId,
+      provider: "aws_secrets_manager",
+      displayName: "Primary Vault",
+      status: "ready",
+      isDefault: true,
+      config: { region: "us-east-1" },
+    });
+
+    const routineEnvContext = {
+      routineId,
+      env: { ROUTINE_MODE: { type: "plain" as const, value: "v1" } },
+      responsibleUserId: f.userId,
+    };
+
+    const turn1 = await runPrepare(f, cache, { routineEnvContext });
+    expect(turn1.prepared.prepared).toBe(true);
+    connectorSpy.mockClear();
+    githubSpy.mockClear();
+
+    const turn2 = await runPrepare(f, cache, { routineEnvContext });
+    expect(turn2.prepared.prepared).toBe(true);
+    expect(connectorSpy).not.toHaveBeenCalled();
+    expect(githubSpy).not.toHaveBeenCalled();
+
+    const beforeFp = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+      companyId: f.companyId,
+      agentId: f.agentId,
+      issueId: f.issueId,
+    });
+
+    await db
+      .update(companySecretProviderConfigs)
+      .set({ status: "disabled", disabledAt: new Date(), updatedAt: new Date() })
+      .where(eq(companySecretProviderConfigs.id, providerConfigId));
+
+    const afterFp = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+      companyId: f.companyId,
+      agentId: f.agentId,
+      issueId: f.issueId,
+    });
+    expect(beforeFp.ok && afterFp.ok).toBe(true);
+    if (beforeFp.ok && afterFp.ok) {
+      expect(afterFp.fingerprint.secretsRev).not.toBe(beforeFp.fingerprint.secretsRev);
+    }
+
+    const turn3 = await runPrepare(f, cache, { routineEnvContext });
+    expect(turn3.prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    expect(githubSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves preparedSkill symbol metadata when cloning cached runtimeConfig", () => {
+    const bundle = {
+      kind: "skill" as const,
+      key: "demo/skill",
+      rootPath: "/tmp/prepared-skill-demo",
+      digest: "sha256:abc",
+      manifestDigest: "sha256:def",
+    } as never;
+    const runtimeConfig: Record<string, unknown> = {
+      paperclipRuntimeSkills: [
+        {
+          key: "demo/skill",
+          runtimeName: "demo-skill",
+          ...preparedSkillSource(bundle),
+        },
+      ],
+    };
+
+    const cloned = cloneRuntimeConfigWithPreparedSkills(runtimeConfig);
+    expect(cloned).toEqual(runtimeConfig);
+    const clonedSkills = cloned.paperclipRuntimeSkills as Array<{ source: string }>;
+    expect(preparedSkillBundle(clonedSkills[0])).toEqual(bundle);
+    expect(preparedSkillBundle(clonedSkills[0])).not.toBe(bundle);
   });
 });

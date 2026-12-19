@@ -31,6 +31,14 @@ import {
   redactAnalyticsUrl,
 } from "./privacy";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+import {
+  REFRESH_SESSION_REPLAY_EVENT,
+  notifyPluginSessionReplayRefresh,
+} from "./plugin-replay-bridge";
+
+export { REFRESH_SESSION_REPLAY_EVENT };
+
+export const PRODUCT_ANALYTICS_CLIENT_EVENT = "paperclip:product-analytics-client";
 
 export type FeatureFlagValue = boolean | string;
 
@@ -70,6 +78,9 @@ export type CapturedEvent = {
 export type PostHogInitOptions = {
   api_host: string;
   ui_host?: string;
+  persistence: "localStorage";
+  cross_subdomain_cookie: boolean;
+  secure_cookie: boolean;
   person_profiles: "identified_only";
   capture_pageview: "history_change";
   capture_pageleave: boolean;
@@ -99,6 +110,22 @@ export type ProductAnalyticsUser = {
   id: string;
   email: string | null;
   name: string | null;
+};
+
+export type ExternalProductAnalyticsClient = Pick<
+  ProductAnalyticsClient,
+  | "capture"
+  | "reset"
+  | "has_opted_out_capturing"
+  | "getFeatureFlag"
+  | "getFeatureFlagPayload"
+  | "onFeatureFlags"
+>;
+
+export type ExternalProductAnalyticsRegistration = {
+  client: ExternalProductAnalyticsClient;
+  userId?: string | null;
+  consentRequired?: boolean;
 };
 
 export type ProductAnalyticsOptions = {
@@ -177,6 +204,12 @@ export function buildPostHogInitOptions(
   return {
     api_host: config.apiHost,
     ...(config.uiHost ? { ui_host: config.uiHost } : {}),
+    // Browser storage only: never set non-HttpOnly JavaScript cookies. Cookie
+    // flags stay explicitly hardened as defense in depth if a future SDK path
+    // ever consults cookie options.
+    persistence: "localStorage",
+    cross_subdomain_cookie: false,
+    secure_cookie: true,
     person_profiles: "identified_only",
     capture_pageview: "history_change",
     capture_pageleave: true,
@@ -267,7 +300,17 @@ type QueuedProductEvent = {
 
 const MAX_QUEUED_PRODUCT_EVENTS = 50;
 
+type ExternalState = {
+  client: ExternalProductAnalyticsClient;
+  userId: string | null;
+  consentRequired: boolean;
+  flagsLoaded: boolean;
+  flagsIdentityVersion: number;
+  unsubscribeFeatureFlags: (() => void) | null;
+};
+
 let state: State | null = null;
+let externalState: ExternalState | null = null;
 let wantedUser: ProductAnalyticsUser | null = null;
 let identifiedUserId: string | null = null;
 let preStartQueued: QueuedProductEvent[] = [];
@@ -345,15 +388,16 @@ export function hasCapturedProductEvent(onceKey: string) {
 function scopedCaptureAllowed() {
   const nav = navigator as Navigator & { globalPrivacyControl?: boolean };
   if (state?.optedOutAtLoad || nav.globalPrivacyControl || nav.doNotTrack === "1") return false;
+  const consentRequired = state?.config.consentRequired ?? externalState?.consentRequired ?? false;
   try {
     const choice = window.localStorage.getItem(DEVICE_STORAGE_KEYS.analyticsConsent);
-    return choice !== "denied" && (!state?.config.consentRequired || choice === "granted");
+    return choice !== "denied" && (!consentRequired || choice === "granted");
   } catch {
     return false;
   }
 }
 
-function sendProductEvent(client: ProductAnalyticsClient, queued: QueuedProductEvent) {
+function sendProductEvent(client: ExternalProductAnalyticsClient, queued: QueuedProductEvent) {
   const scope = queued.scope;
   if (scope) {
     if (scope.userId !== identifiedUserId || !scopedCaptureAllowed() || client.has_opted_out_capturing?.() || !client.capture) return;
@@ -371,6 +415,10 @@ export function captureProductAnalyticsEvent(event: string, properties: Record<s
   const queued = { scope, event, properties: { ...properties }, timestamp: new Date() };
   const current = state;
   if (!current) {
+    if (externalState) {
+      sendProductEvent(externalState.client, queued);
+      return;
+    }
     if (preStartQueued.length < MAX_QUEUED_PRODUCT_EVENTS) preStartQueued.push(queued);
     return;
   }
@@ -380,6 +428,69 @@ export function captureProductAnalyticsEvent(event: string, properties: Record<s
   }
   if (scope && current.queued.some(entry => entry.scope?.onceKey === scope.onceKey)) return;
   if (current.queued.length < MAX_QUEUED_PRODUCT_EVENTS) current.queued.push(queued);
+}
+
+function detachExternalProductAnalyticsClient(): void {
+  if (!externalState) return;
+  externalState.unsubscribeFeatureFlags?.();
+  externalState = null;
+  if (!state) {
+    identifiedUserId = null;
+    featureFlagIdentityVersion += 1;
+    notifyFeatureFlagListeners();
+  }
+}
+
+export function registerExternalProductAnalyticsClient(
+  registration: ExternalProductAnalyticsRegistration | null,
+): void {
+  if (!registration) {
+    detachExternalProductAnalyticsClient();
+    return;
+  }
+  externalState?.unsubscribeFeatureFlags?.();
+  const next: ExternalState = {
+    client: registration.client,
+    userId: registration.userId ?? null,
+    consentRequired: registration.consentRequired === true,
+    flagsLoaded: false,
+    flagsIdentityVersion: -1,
+    unsubscribeFeatureFlags: null,
+  };
+  externalState = next;
+  if (!state) {
+    identifiedUserId = next.userId;
+    featureFlagIdentityVersion += 1;
+    notifyFeatureFlagListeners();
+  }
+  const unsubscribe = next.client.onFeatureFlags?.(() => {
+    if (externalState !== next) return;
+    next.flagsLoaded = true;
+    next.flagsIdentityVersion = featureFlagIdentityVersion;
+    notifyFeatureFlagListeners();
+  });
+  next.unsubscribeFeatureFlags = typeof unsubscribe === "function" ? unsubscribe : null;
+  if (!state && preStartQueued.length > 0) {
+    const queued = preStartQueued;
+    preStartQueued = [];
+    for (const event of queued) sendProductEvent(next.client, event);
+  }
+}
+
+function handleExternalProductAnalyticsClientEvent(rawEvent: Event): void {
+  const detail = (rawEvent as CustomEvent<ExternalProductAnalyticsRegistration | null | undefined>).detail;
+  if (detail === null) {
+    registerExternalProductAnalyticsClient(null);
+    return;
+  }
+  if (!detail || typeof detail !== "object" || !detail.client || typeof detail.client !== "object") {
+    return;
+  }
+  registerExternalProductAnalyticsClient(detail);
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener(PRODUCT_ANALYTICS_CLIENT_EVENT, handleExternalProductAnalyticsClientEvent);
 }
 
 function optIn(client: ProductAnalyticsClient, config: BrowserAnalyticsConfig) {
@@ -400,6 +511,7 @@ function initialize(current: State, client: ProductAnalyticsClient) {
   if (current.optedOutAtLoad) optIn(client, config);
   client.register(superProperties(config));
   current.client = client;
+  notifyFeatureFlagListeners();
   applyIdentity(client, config);
   const unsubscribe = client.onFeatureFlags?.(() => {
     if (state !== current) return;
@@ -455,6 +567,7 @@ export function startProductAnalytics(
  * It does nothing when replay is off or not loaded yet.
  */
 export function refreshSessionReplay(): void {
+  notifyPluginSessionReplayRefresh();
   const current = state;
   if (!current?.client || !current.config.replayEnabled) return;
   current.client.stopSessionRecording?.();
@@ -478,6 +591,16 @@ export function setProductAnalyticsUser(user: ProductAnalyticsUser | null): void
  */
 export function resetProductAnalyticsIdentity(): void {
   setProductAnalyticsUser(null);
+  if (externalState) {
+    try {
+      externalState.client.reset?.();
+    } catch {}
+    externalState.userId = null;
+    externalState.flagsLoaded = false;
+    identifiedUserId = null;
+    featureFlagIdentityVersion += 1;
+    notifyFeatureFlagListeners();
+  }
 }
 
 /**
@@ -491,10 +614,17 @@ export function cancelPendingProductAnalytics(): void {
   state = null;
 }
 
-function featureFlagsReadyClient(): ProductAnalyticsClient | null {
-  if (!state?.client || !state.flagsLoaded) return null;
-  if (state.client.has_opted_out_capturing?.()) return null;
-  return state.client;
+function activeFeatureFlagsState(): { client: ExternalProductAnalyticsClient; flagsLoaded: boolean; flagsIdentityVersion: number } | null {
+  if (state?.client) return { client: state.client, flagsLoaded: state.flagsLoaded, flagsIdentityVersion: state.flagsIdentityVersion };
+  if (externalState?.client) return externalState;
+  return null;
+}
+
+function featureFlagsReadyClient(): ExternalProductAnalyticsClient | null {
+  const active = activeFeatureFlagsState();
+  if (!active || !active.flagsLoaded) return null;
+  if (active.client.has_opted_out_capturing?.()) return null;
+  return active.client;
 }
 
 /**
@@ -535,14 +665,19 @@ export function areFeatureFlagsLoaded(): boolean {
   return featureFlagsReadyClient() !== null;
 }
 
+export function hasProductAnalyticsClient(): boolean {
+  return Boolean(state?.client || externalState?.client);
+}
+
 export function getFeatureFlagsVersion(): number {
   return featureFlagsVersion;
 }
 
 export function getFeatureFlagIdentityVersion(): number {
-  if (!featureFlagsReadyClient() || !state) return -1;
-  return state.flagsIdentityVersion === featureFlagIdentityVersion
-    ? state.flagsIdentityVersion
+  const active = activeFeatureFlagsState();
+  if (!active || !featureFlagsReadyClient()) return -1;
+  return active.flagsIdentityVersion === featureFlagIdentityVersion
+    ? active.flagsIdentityVersion
     : -1;
 }
 
@@ -559,6 +694,8 @@ export function resetProductAnalyticsForTest(): void {
   state?.unsubscribeFeatureFlags?.();
   state?.cancelSchedule?.();
   state = null;
+  externalState?.unsubscribeFeatureFlags?.();
+  externalState = null;
   wantedUser = null;
   identifiedUserId = null;
   preStartQueued = [];

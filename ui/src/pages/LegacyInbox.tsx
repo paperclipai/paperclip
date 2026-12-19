@@ -1,10 +1,11 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { describeError } from "../api/errors";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { deriveOriginatingActor, INBOX_MINE_ISSUE_STATUS_FILTER, isHeartbeatRunVisibleInMine } from "@paperclipai/shared";
+import { deriveOriginatingActor, INBOX_MINE_ISSUE_STATUS_FILTER, isHeartbeatRunVisibleInMine, runFailureSummaryLine } from "@paperclipai/shared";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSharedPolling";
 import { approvalsApi } from "../api/approvals";
 import { useQueryView } from "../components/QueryView";
@@ -91,6 +92,7 @@ import { BlockedInboxView } from "../components/BlockedInboxView";
 import { SwipeToArchive } from "../components/SwipeToArchive";
 
 import { StatusIcon } from "../components/StatusIcon";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "../lib/utils";
 import { StatusBadge } from "../components/StatusBadge";
 import { approvalLabel, defaultTypeIcon, typeIcon } from "../components/ApprovalPayload";
@@ -220,14 +222,8 @@ type CreatorOption = {
   searchText?: string;
 };
 
-function firstNonEmptyLine(value: string | null | undefined): string | null {
-  if (!value) return null;
-  const line = value.split("\n").map((chunk) => chunk.trim()).find(Boolean);
-  return line ?? null;
-}
-
 function runFailureMessage(run: HeartbeatRun): string {
-  return firstNonEmptyLine(run.error) ?? firstNonEmptyLine(run.stderrExcerpt) ?? "Run exited with an error.";
+  return runFailureSummaryLine(run) ?? "Run exited with an error.";
 }
 
 function approvalStatusLabel(status: Approval["status"]): string {
@@ -362,8 +358,8 @@ export function FailedRunInboxRow({
         >
           {!showUnreadSlot && <span className="hidden h-2 w-2 shrink-0 sm:inline-flex" aria-hidden="true" />}
           <span className="hidden h-3.5 w-3.5 shrink-0 sm:inline-flex" aria-hidden="true" />
-          <span className="mt-0.5 shrink-0 rounded-md bg-red-500/20 p-1.5 sm:mt-0">
-            <XCircle className="h-4 w-4 text-red-600 dark:text-red-400" />
+          <span className={`mt-0.5 shrink-0 rounded-md ${uiStyle("bg-red-500/20", "bg-danger-surface")} p-1.5 sm:mt-0`}>
+            <XCircle className={uiStyle("h-4 w-4 text-red-600 dark:text-red-400", "h-4 w-4 text-destructive")} />
           </span>
           <span className="min-w-0 flex-1">
             <span className="line-clamp-2 text-sm font-medium sm:truncate sm:line-clamp-none">
@@ -372,7 +368,7 @@ export function FailedRunInboxRow({
                   <span className="font-mono text-muted-foreground mr-1.5">
                     {issue.identifier ?? issue.id.slice(0, 8)}
                   </span>
-                  {issue.title}
+                  <span className={ANALYTICS_WORK_CONTENT_CLASS}>{issue.title}</span>
                 </>
               ) : (
                 <>Failed run{linkedAgentName ? ` — ${linkedAgentName}` : ""}</>
@@ -534,7 +530,7 @@ function ApprovalInboxRow({
               <>
                 <Button
                   size="sm"
-                  className="h-8 bg-(--status-task-icon-done) px-3 text-white hover:bg-(--status-task-done)"
+                  className={uiStyle("h-8 bg-(--status-task-icon-done) px-3 text-white hover:bg-(--status-task-done)", "h-8 px-3")}
                   onClick={onApprove}
                   disabled={isPending}
                 >
@@ -558,7 +554,7 @@ function ApprovalInboxRow({
         <div className="mt-3 flex gap-2 sm:hidden">
           <Button
             size="sm"
-            className="h-8 bg-(--status-task-icon-done) px-3 text-white hover:bg-(--status-task-done)"
+            className={uiStyle("h-8 bg-(--status-task-icon-done) px-3 text-white hover:bg-(--status-task-done)", "h-8 px-3")}
             onClick={onApprove}
             disabled={isPending}
           >
@@ -657,7 +653,7 @@ function JoinRequestInboxRow({
           ) : null}
           <Button
             size="sm"
-            className="h-8 bg-(--status-task-icon-done) px-3 text-white hover:bg-(--status-task-done)"
+            className={uiStyle("h-8 bg-(--status-task-icon-done) px-3 text-white hover:bg-(--status-task-done)", "h-8 px-3")}
             onClick={onApprove}
             disabled={isPending}
           >
@@ -677,7 +673,7 @@ function JoinRequestInboxRow({
       <div className="mt-3 flex gap-2 sm:hidden">
         <Button
           size="sm"
-          className="h-8 bg-(--status-task-icon-done) px-3 text-white hover:bg-(--status-task-done)"
+          className={uiStyle("h-8 bg-(--status-task-icon-done) px-3 text-white hover:bg-(--status-task-done)", "h-8 px-3")}
           onClick={onApprove}
           disabled={isPending}
         >
@@ -2210,7 +2206,7 @@ export function Inbox() {
             const detailState = armIssueDetailInboxQuickArchive(withIssueDetailHeaderSeed(issueLinkState, issue));
             rememberIssueDetailLocationState(pathId, detailState);
             void prefetchIssueDetailForNavigation(queryClient, pathId, { issue, history: true });
-            act.navigate(createIssueDetailPath(pathId), { state: detailState });
+            act.navigate(createIssueDetailPath(pathId), { state: { ...detailState, transcriptKeyboardOpen: true } });
           } else if (item) {
             if (item.kind === "issue") {
               const pathId = item.issue.identifier ?? item.issue.id;
@@ -2219,7 +2215,7 @@ export function Inbox() {
               );
               rememberIssueDetailLocationState(pathId, detailState);
               void prefetchIssueDetailForNavigation(queryClient, pathId, { issue: item.issue, history: true });
-              act.navigate(createIssueDetailPath(pathId), { state: detailState });
+              act.navigate(createIssueDetailPath(pathId), { state: { ...detailState, transcriptKeyboardOpen: true } });
             } else if (item.kind === "approval") {
               act.navigate(`/approvals/${item.approval.id}`);
             } else if (item.kind === "failed_run") {
@@ -3162,7 +3158,7 @@ export function Inbox() {
                     to="/agents"
                     className="flex flex-1 cursor-pointer items-center gap-3 no-underline text-inherit"
                   >
-                    <AlertTriangle className="h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
+                    <AlertTriangle className={uiStyle("h-4 w-4 shrink-0 text-red-600 dark:text-red-400", "h-4 w-4 shrink-0 text-destructive")} />
                     <span className="text-sm">
                       <span className="font-medium">{dashboard!.agents.error}</span>{" "}
                       {dashboard!.agents.error === 1 ? "agent has" : "agents have"} errors
@@ -3184,7 +3180,7 @@ export function Inbox() {
                     to="/costs"
                     className="flex flex-1 cursor-pointer items-center gap-3 no-underline text-inherit"
                   >
-                    <AlertTriangle className="h-4 w-4 shrink-0 text-yellow-400" />
+                    <AlertTriangle className={uiStyle("h-4 w-4 shrink-0 text-yellow-400", "h-4 w-4 shrink-0 text-warning")} />
                     <span className="text-sm">
                       Budget at{" "}
                       <span className="font-medium">{dashboard!.costs.monthUtilizationPercent}%</span>{" "}

@@ -10,7 +10,11 @@ import {
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { REDACTED_EVENT_VALUE, sanitizeRecord } from "../redaction.js";
 import { normalizeAgentPermissions } from "./agent-permissions.js";
-import { readAgentReportingChain } from "./agent-reporting-chain.js";
+import {
+  agentReportingChainJsonbSubquery,
+  readAgentReportingChain,
+  type AgentReportingChainRow,
+} from "./agent-reporting-chain.js";
 import { builtInAgentMarkersEqual, readBuiltInAgentMarker } from "./built-in-agent-metadata.js";
 
 export function hashToken(token: string) {
@@ -448,17 +452,97 @@ export function agentRecordQueries(db: Db) {
   }
 
   async function getById(id: string) {
-    const row = await db
-      .select()
+    const { start, end } = currentUtcMonthWindow();
+    const startIso = start.toISOString();
+    const endIso = end.toISOString();
+    const outerCompanyId = sql`${agents}.${sql.identifier(agents.companyId.name)}`;
+    const outerReportsTo = sql`${agents}.${sql.identifier(agents.reportsTo.name)}`;
+    const outerId = sql`${agents}.${sql.identifier(agents.id.name)}`;
+    const result = await db
+      .select({
+        agent: agents,
+        reportingChain: agentReportingChainJsonbSubquery(outerCompanyId, outerReportsTo).as("reporting_chain"),
+        spentMonthlyCents: sql<number>`(
+          select coalesce(sum(ce.cost_cents), 0)::double precision
+          from (values (1)) as _spend
+          left join ${costEvents} ce
+            on ce.company_id = ${outerCompanyId}
+           and ce.agent_id = ${outerId}
+           and ce.occurred_at >= ${startIso}::timestamptz
+           and ce.occurred_at < ${endIso}::timestamptz
+        )`.as("spent_monthly_cents"),
+      })
       .from(agents)
       .where(eq(agents.id, id))
       .then((rows) => rows[0] ?? null);
-    if (!row) return null;
-    const [chainRows, hydrated] = await Promise.all([
-      readAgentReportingChain(db, row),
-      hydrateAgentSpend([row]).then((rows) => rows[0]!),
-    ]);
-    return normalizeAgentRow(hydrated, chainRows);
+    if (!result) return null;
+    if (!("agent" in result) || !result.agent) {
+      // Fallback for unit-test DB stubs that return flat agent rows from sequential select() calls.
+      const flatRow = result as unknown as typeof agents.$inferSelect;
+      const [chainRows, hydrated] = await Promise.all([
+        readAgentReportingChain(db, flatRow),
+        hydrateAgentSpend([flatRow]).then((rows) => rows[0]!),
+      ]);
+      return normalizeAgentRow(hydrated, chainRows);
+    }
+    const chainRows =
+      typeof result.reportingChain === "string"
+        ? (JSON.parse(result.reportingChain) as AgentReportingChainRow[])
+        : (result.reportingChain ?? []);
+    return normalizeAgentRow(
+      {
+        ...result.agent,
+        spentMonthlyCents: Number(result.spentMonthlyCents ?? 0),
+      },
+      chainRows,
+    );
+  }
+
+  function selectAgentProjectionById<T>(
+    columns: Parameters<typeof db.select>[0],
+    id: string,
+  ): Promise<T | null> {
+    return db
+      .select(columns)
+      .from(agents)
+      .where(eq(agents.id, id))
+      .limit(1)
+      .then((rows) => (rows[0] as T | undefined) ?? null);
+  }
+
+  function getScopeById(id: string): Promise<{ id: string; companyId: string } | null> {
+    return selectAgentProjectionById<{ id: string; companyId: string }>(
+      { id: agents.id, companyId: agents.companyId },
+      id,
+    );
+  }
+
+  function getRuntimeScopeById(
+    id: string,
+  ): Promise<{ id: string; companyId: string; adapterType: string } | null> {
+    return selectAgentProjectionById<{ id: string; companyId: string; adapterType: string }>(
+      { id: agents.id, companyId: agents.companyId, adapterType: agents.adapterType },
+      id,
+    );
+  }
+
+  function getSkillConfigById(
+    id: string,
+  ): Promise<{ id: string; companyId: string; adapterType: string; adapterConfig: Record<string, unknown> } | null> {
+    return selectAgentProjectionById<{
+      id: string;
+      companyId: string;
+      adapterType: string;
+      adapterConfig: Record<string, unknown>;
+    }>(
+      {
+        id: agents.id,
+        companyId: agents.companyId,
+        adapterType: agents.adapterType,
+        adapterConfig: agents.adapterConfig,
+      },
+      id,
+    );
   }
 
   async function getIdentityById(id: string) {
@@ -546,5 +630,5 @@ export function agentRecordQueries(db: Db) {
   }
 
   return { normalizeAgentRows, normalizeAgentRow, listCompanyAgentRows, listCompanyOrgAgentRows, listCompanyAgentEligibilityRows, hydrateAgentSpend,
-    getById, getIdentityById, ensureManager, assertNoCycle, assertCompanyShortnameAvailable, assertBuiltInAgentMetadataMutationAllowed };
+    getById, getScopeById, getRuntimeScopeById, getSkillConfigById, getIdentityById, ensureManager, assertNoCycle, assertCompanyShortnameAvailable, assertBuiltInAgentMetadataMutationAllowed };
 }

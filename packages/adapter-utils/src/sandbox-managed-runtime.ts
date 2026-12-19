@@ -1,3 +1,4 @@
+import { throwIfRepositoryUnavailable, withRepositoryNotices, withServerRepositoriesHeld } from "./server-git.js";
 import type { WorkspaceCheckpointMetrics } from "./workspace-checkpoint.js";
 import { pointWorktreesToRun } from "./worktree-run-paths.js";
 import { workspaceSeedGeneration, workspaceSeedCloneSnapshot, readWorkspaceSeedGeneration, publishWorkspaceSeedGeneration } from "./workspace-seed-cache.js";
@@ -328,6 +329,13 @@ async function delay(ms: number): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
+function repositoryFolders(repositories: NonNullable<GitWorkspaceSnapshot["repositories"]>, parent: string): string[] {
+  return repositories.flatMap((repository) => {
+    const folder = path.join(parent, repository.path);
+    return [folder, ...repositoryFolders(repository.snapshot.repositories ?? [], folder)];
+  });
+}
+
 /**
  * Backoff before each automatic retry of a workspace copy-back: three total
  * attempts. A failed copy-back otherwise retains the sandbox for board repair,
@@ -414,6 +422,7 @@ export async function resolveReferencedSourceIgnore(localPath: string): Promise<
       failureReason = null;
       break;
     } catch (error) {
+      throwIfRepositoryUnavailable(error);
       failureReason = error instanceof ReferencedSourceIgnoreScanLimitExceededError
         ? REFERENCED_SOURCE_IGNORE_FAILURE_REASONS.limitExceeded
         : REFERENCED_SOURCE_IGNORE_FAILURE_REASONS.scanFailed;
@@ -2061,7 +2070,9 @@ export async function prepareSandboxManagedRuntime(input: {
       // tasks never share scratch state.
       if (syncWorkspace) {
         outboundTasks.push(() =>
-          withWorkspaceRestoreDiagnostics("workspace", () => runStepSpan("restore.workspace", async () => {
+          withWorkspaceRestoreDiagnostics("workspace", () => runStepSpan("restore.workspace", () => withRepositoryNotices(
+            (message) => (input.onNotice ?? restoreSink)?.(message), () => withServerRepositoriesHeld(
+            [input.workspaceLocalDir, ...repositoryFolders(repositories, input.workspaceLocalDir)], async () => {
             // Each repository owns its Git history and merge. The parent baseline also
             // records child files so restart recovery has their original merge inputs.
             for (const repository of repositories) {
@@ -2355,6 +2366,7 @@ export async function prepareSandboxManagedRuntime(input: {
                       checkRepositories: true,
                       runDir: workspaceRemoteDir,
                       onRepositoryFilesLeftOut: (message) => (input.onNotice ?? restoreSink)?.(message),
+                      onFilesNotWritten: (message) => (input.onNotice ?? restoreSink)?.(message),
                       // Runs under the merge lock, before the first host write.
                       beforeApply: async () => {
                         markHostWriteStarted();
@@ -2384,7 +2396,7 @@ export async function prepareSandboxManagedRuntime(input: {
                 }
               }
             }));
-          }), restoreSink, (diagnostic) => { outboundDiagnostics[0] = diagnostic; }),
+          }, { retryDelaysMs: input.workspaceRestoreRetryDelaysMs }))), restoreSink, (diagnostic) => { outboundDiagnostics[0] = diagnostic; }),
         );
       }
 

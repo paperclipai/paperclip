@@ -141,6 +141,8 @@ export function useResourceMemberships(companyId: string | null | undefined) {
     queryKey: queryKeys.resourceMemberships.mine(companyId ?? "__none__"),
     queryFn: () => resourceMembershipsApi.listMine(companyId!),
     enabled: !!companyId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 }
 

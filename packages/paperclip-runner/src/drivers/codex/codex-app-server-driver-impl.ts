@@ -298,6 +298,9 @@ export class CodexAppServerDriver implements HarnessDriver {
         reconciliation: this.#caps.reconciliation,
         usage: this.#caps.usage,
         dynamicTools: this.#caps.dynamicTools,
+        ...(this.#options.driverIdentity?.toolCatalog && {
+          toolCatalog: structuredClone(this.#options.driverIdentity.toolCatalog),
+        }),
         toolRefreshOnResume: this.#caps.resume && this.#caps.dynamicTools && this.#caps.toolRefreshOnResume,
         runtimeRequestResolution: this.#caps.runtimeRequestResolution,
         runtimeRequestHandoff: this.#caps.runtimeRequestResolution,
@@ -848,6 +851,7 @@ export class CodexAppServerDriver implements HarnessDriver {
         lostAcceptedTurnId,
         stalePendingRuntimeRequests: snapshot.pendingRuntimeRequests ?? [],
         lineage: snapshot.lineage,
+        descendantOwnerTurns: snapshot.descendantOwnerTurns,
         sourceSequence: snapshot.lastSourceSequence ?? 0,
       });
       // A provider may settle the checkpointed turn while this controller is
@@ -860,7 +864,7 @@ export class CodexAppServerDriver implements HarnessDriver {
         recoveredActiveTurnId !== null ||
         reconcileUncheckpointedDispositionTurn
       ) {
-        await cancellation.wait(session.reconcile?.() ?? Promise.resolve({}));
+        await cancellation.wait(session.reconcile({ signal: options.signal }));
       }
       return {
         recovered: true,
@@ -1190,6 +1194,7 @@ export class CodexAppServerDriver implements HarnessDriver {
     lostAcceptedTurnId?: string | null;
     stalePendingRuntimeRequests?: HarnessRuntimeRequest[];
     lineage?: HarnessThreadLineageEntry[];
+    descendantOwnerTurns?: Record<string, string>;
     sourceSequence: number;
   }): CodexHarnessSession {
     return new CodexHarnessSession({

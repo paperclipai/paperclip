@@ -15,15 +15,13 @@ const TASK_FOCUSED_WARMUP_ROUTE_ROOTS = new Set([
   "tasks",
   "inbox",
   "chats",
-  "dashboard",
-  "decisions",
 ]);
 
 /**
  * Automatic background warming of Recent Tasks should only run on task-focused
- * surfaces. Non-task destinations (agents, skills, settings, records, activity,
- * costs, artifacts, apps, routines, org) still warm individual tasks on hover
- * or focus via `RecentTaskNavItem`.
+ * surfaces. Non-task destinations (decisions, agents, skills, settings,
+ * records, activity, costs, artifacts, apps, routines, org) still warm
+ * individual tasks on hover or focus via `RecentTaskNavItem`.
  */
 export function isTaskFocusedWarmupRoute(pathname: string): boolean {
   const cleanPath = pathname.split(/[?#]/, 1)[0] ?? "";

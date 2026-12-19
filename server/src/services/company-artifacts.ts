@@ -29,7 +29,14 @@ import {
   type CompanyArtifactsResponse,
 } from "@paperclipai/shared";
 import { badRequest, notFound } from "../errors.js";
+import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 import type { StorageService } from "../storage/types.js";
+import {
+  attachmentArtifactSearchCondition,
+  dedupeWorkProductTextMatchCondition,
+  documentArtifactSearchCondition,
+  workProductArtifactSearchCondition,
+} from "./company-artifact-search.js";
 
 const TEXT_PREVIEW_BYTES = 4096;
 const PREVIEW_TEXT_MAX_LENGTH = 280;
@@ -603,11 +610,13 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
         readCondition?: SQL;
         userId?: string;
         excludeArtifactReviewDocuments?: boolean;
+        includeTotalCount?: boolean;
       } = {},
-    ): Promise<CompanyArtifactsResponse> => {
+    ): Promise<CompanyArtifactsResponse & { totalCount?: number }> => {
       const query = companyArtifactsQuerySchema.parse(rawQuery);
       const cursor = decodeCursor(query.cursor);
       const groupBy = query.groupBy === "none" ? null : query.groupBy;
+      const includeTotalCount = Boolean(options.includeTotalCount) && !groupBy && !cursor;
 
       const companyQuery = db
         .select({ id: companies.id, issuePrefix: companies.issuePrefix })
@@ -618,7 +627,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
       if (query.starred && !options.userId) {
         const company = await companyQuery;
         if (!company) throw notFound("Company not found");
-        return { artifacts: [], nextCursor: null };
+        return { artifacts: [], nextCursor: null, ...(includeTotalCount ? { totalCount: 0 } : {}) };
       }
 
       const fetchLimit = Math.min(query.limit + 1, COMPANY_ARTIFACTS_MAX_LIMIT + 1);
@@ -639,7 +648,9 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
 
       const includeDocuments = query.kind === "all" || query.kind === "document";
       const includeNonDocuments = !query.starred && query.kind !== "document";
-      const deferDocumentBodies = groupBy !== null;
+      // Always defer `documents.latest_body` TOAST reads to `hydrateArtifactPreviews`
+      // so Postgres only detoasts the winning top-N page rows on both flat and grouped views.
+      const deferDocumentBodies = true;
 
       const fetchDocumentRows = (limit: number, onlyIssueIds?: string[]) => {
         if (!includeDocuments) return Promise.resolve([]);
@@ -674,12 +685,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
         if (query.projectId) documentConditions.push(eq(issues.projectId, query.projectId));
         if (query.agentId) documentConditions.push(sql`coalesce(${createdAgent.id}, ${updatedAgent.id}) = ${query.agentId}`);
         if (q) {
-          documentConditions.push(sql`(
-            coalesce(${documents.title}, '') ILIKE ${q} ESCAPE '\\'
-            OR ${documents.latestBody} ILIKE ${q} ESCAPE '\\'
-            OR coalesce(${issues.identifier}, '') ILIKE ${q} ESCAPE '\\'
-            OR ${issues.title} ILIKE ${q} ESCAPE '\\'
-          )`);
+          documentConditions.push(documentArtifactSearchCondition(companyId, q));
         }
 
         const baseSelect = {
@@ -700,6 +706,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           createdByAgentName: sql<string | null>`coalesce(${createdAgent.name}, ${updatedAgent.name})`,
           updatedAt: documents.updatedAt,
           starredAt: query.starred ? documentMemberships.starredAt : sql<Date | null>`NULL`,
+          totalCount: includeTotalCount ? sql<number>`count(*) OVER()::int` : sql<number>`0`,
         };
 
         const baseFrom = db
@@ -755,7 +762,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           )
           .where(and(...documentConditions))
           .orderBy(desc(documentSortDate), desc(documentArtifactId))
-          .limit(limit);
+          .limit(sqlPositiveIntLiteral(limit) as unknown as number);
       };
 
       const fetchWorkProductRows = (limit: number, onlyIssueIds?: string[]) => {
@@ -788,12 +795,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
         }
         if (query.agentId) workProductConditions.push(eq(workProductAgent.id, query.agentId));
         if (q) {
-          workProductConditions.push(sql`(
-            ${issueWorkProducts.title} ILIKE ${q} ESCAPE '\\'
-            OR coalesce(${issueWorkProducts.summary}, '') ILIKE ${q} ESCAPE '\\'
-            OR coalesce(${issues.identifier}, '') ILIKE ${q} ESCAPE '\\'
-            OR ${issues.title} ILIKE ${q} ESCAPE '\\'
-          )`);
+          workProductConditions.push(workProductArtifactSearchCondition(companyId, q));
         }
 
         return db
@@ -812,6 +814,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
             createdByAgentId: workProductAgent.id,
             createdByAgentName: workProductAgent.name,
             updatedAt: issueWorkProducts.updatedAt,
+            totalCount: includeTotalCount ? sql<number>`count(*) OVER()::int` : sql<number>`0`,
           })
           .from(issueWorkProducts)
           .innerJoin(
@@ -844,7 +847,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           )
           .where(and(...workProductConditions))
           .orderBy(desc(issueWorkProducts.updatedAt), desc(workProductArtifactId))
-          .limit(limit);
+          .limit(sqlPositiveIntLiteral(limit) as unknown as number);
       };
 
       const fetchAttachmentRows = (limit: number, onlyIssueIds?: string[]) => {
@@ -863,12 +866,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
         const dedupeWpKind = contentTypeKindCondition(dedupeWpContentType, query.kind);
         if (dedupeWpKind) dedupeWpConditions.push(dedupeWpKind);
         if (q) {
-          dedupeWpConditions.push(sql`(
-            ${dedupeWorkProduct.title} ILIKE ${q} ESCAPE '\\'
-            OR coalesce(${dedupeWorkProduct.summary}, '') ILIKE ${q} ESCAPE '\\'
-            OR coalesce(${issues.identifier}, '') ILIKE ${q} ESCAPE '\\'
-            OR ${issues.title} ILIKE ${q} ESCAPE '\\'
-          )`);
+          dedupeWpConditions.push(dedupeWorkProductTextMatchCondition(q));
         }
 
         const attachmentConditions: SQL[] = [
@@ -893,11 +891,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
         if (query.projectId) attachmentConditions.push(eq(issues.projectId, query.projectId));
         if (query.agentId) attachmentConditions.push(eq(attachmentAgent.id, query.agentId));
         if (q) {
-          attachmentConditions.push(sql`(
-            coalesce(${assets.originalFilename}, '') ILIKE ${q} ESCAPE '\\'
-            OR coalesce(${issues.identifier}, '') ILIKE ${q} ESCAPE '\\'
-            OR ${issues.title} ILIKE ${q} ESCAPE '\\'
-          )`);
+          attachmentConditions.push(attachmentArtifactSearchCondition(companyId, q));
         }
 
         return db
@@ -918,6 +912,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
             createdByAgentId: attachmentAgent.id,
             createdByAgentName: attachmentAgent.name,
             updatedAt: issueAttachments.updatedAt,
+            totalCount: includeTotalCount ? sql<number>`count(*) OVER()::int` : sql<number>`0`,
           })
           .from(issueAttachments)
           .innerJoin(
@@ -950,7 +945,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           )
           .where(and(...attachmentConditions))
           .orderBy(desc(issueAttachments.updatedAt), desc(attachmentArtifactId))
-          .limit(limit);
+          .limit(sqlPositiveIntLiteral(limit) as unknown as number);
       };
 
       const selectedTaskIssuePromise = groupBy === "task" && query.groupIssueId
@@ -1119,7 +1114,16 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           : null;
 
         await hydrateArtifactPreviews(db, storage, companyId, page, documentIdByArtifactId, textAttachmentMetaById);
-        return { artifacts: page, nextCursor };
+        const totalCount = includeTotalCount
+          ? Number(documentRows[0]?.totalCount ?? 0)
+            + Number(workProductRows[0]?.totalCount ?? 0)
+            + Number(attachmentRows[0]?.totalCount ?? 0)
+          : undefined;
+        return {
+          artifacts: page,
+          nextCursor,
+          ...(totalCount !== undefined ? { totalCount } : {}),
+        };
       }
 
       const issueRows = new Map<string, IssueGroupingRow>(knownIssueRows);

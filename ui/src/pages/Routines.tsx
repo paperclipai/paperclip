@@ -3,13 +3,14 @@ import { routineFilterKeys } from "../lib/routine-list-view";
 import { buildRoutineFilterOptions, selectRoutineRows } from "../lib/routine-list-data";
 import { RoutineTable, RoutineTableGroup } from "../components/RoutineTable";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { startTransition, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Navigate, useNavigate, useSearchParams } from "@/lib/router";
 import { Plus, Repeat } from "lucide-react";
 import { routinesApi } from "../api/routines";
 import { foldersApi } from "../api/folders";
-import { agentsApi } from "../api/agents";
 import { accessApi } from "../api/access";
 import { issuesApi } from "../api/issues";
 import { heartbeatsApi } from "../api/heartbeats";
@@ -272,12 +273,13 @@ export function Routines() {
     // Keep first reveal bounded by the request deadline; the page offers Retry.
     retry: retryTransientOnly(0),
     enabled: !!selectedCompanyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const { data: routineFolders, isLoading: foldersLoading } = foldersQuery;
   const foldersView = useQueryView(foldersQuery);
   const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
   const { data: projects } = useQuery({
@@ -286,18 +288,39 @@ export function Routines() {
   });
   const companyMembersQuery = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId!),
-    queryFn: () => accessApi.listUserDirectory(selectedCompanyId!),
+    queryFn: ({ signal }) => accessApi.listUserDirectory(selectedCompanyId!, { signal }),
     enabled: !!selectedCompanyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const { data: companyMembers } = companyMembersQuery;
   const companyMembersView = useQueryView(companyMembersQuery);
   const recentRunsQuery = useQuery({
     queryKey: [...queryKeys.issues.list(selectedCompanyId!), "routine-executions"],
-    queryFn: () => issuesApi.list(selectedCompanyId!, { originKind: "routine_execution" }),
+    queryFn: ({ signal }) => issuesApi.list(selectedCompanyId!, { originKind: "routine_execution" }, { signal }),
     enabled: !!selectedCompanyId && !streamlinedUiEnabled && activeTab === "runs",
+    staleTime: 30_000,
   });
   const { data: routineExecutionIssues, isLoading: recentRunsLoading } = recentRunsQuery;
   const recentRunsView = useQueryView(recentRunsQuery);
+  const waitingForFolders = activeTab === "routines"
+    && routineViewState.groupBy === "folder"
+    && routinesView.kind !== "error"
+    && (foldersLoading || foldersView.kind === "reconnecting");
+  const routinesPrimaryReady = !isLoading
+    && !routinesQuery.isPending
+    && routinesView.kind !== "loading"
+    && routinesView.kind !== "reconnecting"
+    && !waitingForFolders;
+  const recentRunsReady = !recentRunsLoading
+    && !recentRunsQuery.isPending
+    && recentRunsView.kind !== "loading"
+    && recentRunsView.kind !== "reconnecting";
+  usePageContentReady(
+    !selectedCompanyId || (activeTab === "runs" ? routinesPrimaryReady && recentRunsReady : routinesPrimaryReady),
+    null,
+    { enabled: Boolean(selectedCompanyId) && !(streamlinedUiEnabled && legacyRunsRequested) },
+  );
   const liveRunsQueryKey = queryKeys.liveRuns(selectedCompanyId!);
   const sharedLiveRuns = useSharedPollingQuery({
     companyId: selectedCompanyId,
@@ -576,8 +599,6 @@ export function Routines() {
 
   // Keep loaded routines on screen through a failed refetch; only a real
   // failure, or an outage before the first load, replaces the page.
-  const waitingForFolders = activeTab === "routines" && routineViewState.groupBy === "folder"
-    && (foldersLoading || foldersView.kind === "reconnecting");
   if (isLoading || routinesView.kind === "reconnecting" || waitingForFolders) {
     return <PageSkeleton variant="issues-list" />;
   }

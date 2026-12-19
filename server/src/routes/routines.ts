@@ -267,7 +267,18 @@ export function routineRoutes(
   });
 
   router.get("/routines/:id", async (req, res) => {
-    const detail = await getAccessibleResource(req, res, svc.getDetail(req.params.id as string), "Routine not found");
+    const id = req.params.id as string;
+    if (typeof svc.hydrateDetail === "function") {
+      const routine = await getAccessibleResource(req, res, svc.get(id), "Routine not found");
+      if (!routine) return;
+      const [detail, allowedToChangeResponsibleUser] = await Promise.all([
+        svc.hydrateDetail(routine),
+        canChangeResponsibleUser(req, routine.companyId),
+      ]);
+      res.json({ ...detail, canChangeResponsibleUser: allowedToChangeResponsibleUser });
+      return;
+    }
+    const detail = await getAccessibleResource(req, res, svc.getDetail(id), "Routine not found");
     if (!detail) return;
     res.json({ ...detail, canChangeResponsibleUser: await canChangeResponsibleUser(req, detail.companyId) });
   });
@@ -278,7 +289,7 @@ export function routineRoutes(
       res.status(404).json({ error: "Routine not found" });
       return;
     }
-    const revisions = await svc.listRevisions(routine.id);
+    const revisions = await svc.listRevisionsForRoutine(routine);
     res.json(revisions);
   });
 
@@ -612,7 +623,7 @@ export function routineRoutes(
     const routine = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Routine not found");
     if (!routine) return;
     const limit = Number(req.query.limit ?? 50);
-    const result = await svc.listRuns(routine.id, Number.isFinite(limit) ? limit : 50);
+    const result = await svc.listRunsForRoutine(routine, Number.isFinite(limit) ? limit : 50);
     res.json(result);
   });
 

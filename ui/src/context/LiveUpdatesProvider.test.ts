@@ -326,6 +326,19 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.companySkills.detail("company-1", "skill-1") });
     client.clear();
   });
+  it("refreshes the source task activity for signed-in record events using top-level sourceIssueId without details", () => {
+    const client = new QueryClient();
+    client.setQueryData(queryKeys.issues.detail("PAP-123"), { id: "issue-1", companyId: "company-1", identifier: "PAP-123" });
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
+      entityType: "record", entityId: "rec-1", action: "record.created",
+      sourceIssueId: "issue-1",
+    }, { userId: "user-1", agentId: null }, { pathname: "/PAP/issues/PAP-123", isForegrounded: true });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.activity("issue-1") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.issues.activity("PAP-123") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.records.all("company-1") });
+    client.clear();
+  });
   it.each(["issue.attachment_added", "issue.attachment_removed", "issue.work_product_created", "issue.work_product_updated"])("refreshes visible delivered files for %s", action => {
     const client = new QueryClient();
     client.setQueryData(queryKeys.issues.detail("issue-1"), { id: "issue-1", companyId: "company-1", identifier: "PAP-1" });
@@ -2461,6 +2474,58 @@ describe("activity toast attribution", () => {
     expect(toast?.title).toBe("Fix task notifications");
     expect(toast?.body).toBe("System changed status to blocked");
     expect(toast?.actor).toBeUndefined();
+  });
+  it("shows the agent name and top-right avatar for fast-response comments", () => {
+    const appearance = { schemaVersion: 1, characterVersion: "cap-v1", paletteId: "bubblegum-sky" };
+    const toast = build(new QueryClient(), "company", {
+      ...payload,
+      action: "issue.comment_added",
+      actorType: "agent",
+      actorId: "agent-1",
+      actorName: "Coder",
+      actorAppearance: appearance,
+      notificationDetails: {
+        commentId: "comment-fr",
+        bodySnippet: "I'll check where the toast screenshots are.",
+        origin: "fast_response",
+      },
+    }, viewer);
+    expect(toast).toMatchObject({
+      title: "Coder",
+      body: "I'll check where the toast screenshots are.",
+      actor: { type: "agent", id: "agent-1", name: "Coder", appearance },
+      actorPosition: "top-right",
+    });
+
+    const regular = build(new QueryClient(), "company", {
+      ...payload,
+      action: "issue.comment_added",
+      actorType: "agent",
+      actorId: "agent-1",
+      actorName: "Coder",
+      actorAppearance: appearance,
+      notificationDetails: { commentId: "comment-regular", bodySnippet: "Done." },
+    }, viewer);
+    expect(regular?.actorPosition).toBeUndefined();
+
+    const concierge = build(new QueryClient(), "company", {
+      ...payload,
+      action: "issue.comment_added",
+      actorType: "system",
+      actorId: "paperclip-fast-response",
+      actorName: undefined,
+      notificationDetails: {
+        commentId: "comment-concierge",
+        bodySnippet: "Concierge acknowledgement.",
+        origin: "fast_response",
+      },
+    }, viewer);
+    expect(concierge).toMatchObject({
+      title: "System",
+      body: "Concierge acknowledgement.",
+    });
+    expect(concierge?.actor).toBeUndefined();
+    expect(concierge?.actorPosition).toBeUndefined();
   });
 });
 

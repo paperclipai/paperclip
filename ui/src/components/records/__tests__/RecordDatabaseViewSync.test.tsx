@@ -2,15 +2,22 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { BrowserRouter, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RecordDatabaseDetail as RecordDatabaseDetailDto, RecordView } from "@paperclipai/shared";
 import {
+  buildRecordDatabaseHref,
+  mergeRecordFilterClauses,
+  parseRecordFilterParam,
+  parseRecordFiltersFromSearchParams,
   persistLastRecordDatabaseView,
   readLastRecordDatabaseView,
   resolveRecordDatabaseView,
+  serializeRecordFilterClause,
 } from "@/components/records/record-utils";
 import { RecordDatabaseDetail } from "@/pages/RecordDatabaseDetail";
+import { RecordPathRoute } from "@/pages/RecordDatabases";
+import { recordDatabaseQueryOptions } from "@/pages/records/records-queries";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -24,6 +31,7 @@ if (typeof globalThis.ResizeObserver === "undefined") {
 
 const mockRecordsApi = vi.hoisted(() => ({
   getDatabase: vi.fn(),
+  getRecord: vi.fn(),
   listDatabases: vi.fn(),
   queryRecords: vi.fn(),
   createView: vi.fn(),
@@ -224,6 +232,112 @@ describe("resolveRecordDatabaseView", () => {
   });
 });
 
+describe("URL record filter serialization and parsing", () => {
+  const columns = [
+    ...SAMPLE_DATABASE.columns,
+    {
+      ...SAMPLE_DATABASE.columns[0]!,
+      id: "col-score",
+      key: "score",
+      name: "Score",
+      kind: "number" as const,
+      config: {},
+      position: 1,
+    },
+    {
+      ...SAMPLE_DATABASE.columns[0]!,
+      id: "col-published",
+      key: "published",
+      name: "Published",
+      kind: "boolean" as const,
+      config: {},
+      position: 2,
+    },
+    {
+      ...SAMPLE_DATABASE.columns[0]!,
+      id: "col-url",
+      key: "url",
+      name: "URL",
+      kind: "url" as const,
+      config: {},
+      position: 3,
+    },
+    {
+      ...SAMPLE_DATABASE.columns[0]!,
+      id: "col-due-date",
+      key: "dueDate",
+      name: "Due Date",
+      kind: "date" as const,
+      config: {},
+      position: 4,
+    },
+    {
+      ...SAMPLE_DATABASE.columns[0]!,
+      id: "col-campaign",
+      key: "campaign",
+      name: "Campaign",
+      kind: "relation" as const,
+      config: { cardinality: "one" as const },
+      position: 5,
+    },
+  ];
+
+  it("round-trips scalar, colon-containing, unary, and array filter clauses", () => {
+    const clauses = [
+      { field: "status", operator: "eq" as const, value: "ready" },
+      { field: "url", operator: "eq" as const, value: "https://paperclip.app/docs:latest" },
+      { field: "score", operator: "gte" as const, value: 42 },
+      { field: "published", operator: "eq" as const, value: true },
+      { field: "hasLinkedTasks", operator: "eq" as const, value: false },
+      { field: "createdAt", operator: "gte" as const, value: "2026-12-01T00:00:00Z" },
+      { field: "dueDate", operator: "contains" as const, value: "2026-12" },
+      { field: "status", operator: "is_not_empty" as const },
+      { field: "status", operator: "in" as const, value: ["ready", "draft"] },
+    ];
+
+    const href = buildRecordDatabaseHref("marketing/assets", {
+      view: "view-1",
+      filters: clauses,
+    });
+    const parsedUrl = new URL(href, "https://example.test");
+    expect(parsedUrl.pathname).toBe("/records/marketing/assets");
+    expect(parsedUrl.searchParams.get("view")).toBe("view-1");
+
+    expect(parseRecordFiltersFromSearchParams(parsedUrl.searchParams, columns)).toEqual(clauses);
+  });
+
+  it("ignores malformed, unsupported-operator, invalid-date, or unknown-column filter params and deduplicates merged filters", () => {
+    expect(parseRecordFilterParam("bad", columns)).toBeNull();
+    expect(parseRecordFilterParam("status:unknown_op:ready", columns)).toBeNull();
+    expect(parseRecordFilterParam("nonexistent:eq:foo", columns)).toBeNull();
+    expect(parseRecordFilterParam("score:gt:not-a-number", columns)).toBeNull();
+    expect(parseRecordFilterParam("status:eq:", columns)).toBeNull();
+    expect(parseRecordFilterParam("hasLinkedTasks:contains:true", columns)).toBeNull();
+    expect(parseRecordFilterParam("published:gt:true", columns)).toBeNull();
+    expect(parseRecordFilterParam("score:contains:42", columns)).toBeNull();
+    expect(parseRecordFilterParam("campaign:gt:rec-1", columns)).toBeNull();
+    expect(parseRecordFilterParam("createdAt:eq:not-a-date", columns)).toBeNull();
+    expect(parseRecordFilterParam("createdAt:contains:2026", columns)).toBeNull();
+    expect(parseRecordFilterParam("dueDate:gte:not-a-date", columns)).toBeNull();
+
+    const merged = mergeRecordFilterClauses(
+      [{ field: "col-status", operator: "eq", value: "ready" }],
+      [
+        { field: "status", operator: "eq", value: "ready" },
+        { field: "published", operator: "eq", value: true },
+      ],
+      columns,
+    );
+    expect(merged).toEqual([
+      { field: "col-status", operator: "eq", value: "ready" },
+      { field: "published", operator: "eq", value: true },
+    ]);
+    expect(serializeRecordFilterClause({ field: "status", operator: "is_empty" })).toBe(
+      "status:is_empty",
+    );
+  });
+});
+
 describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -253,7 +367,38 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
     container.remove();
     vi.restoreAllMocks();
     window.localStorage.clear();
+    window.history.replaceState(null, "", "/");
   });
+
+  async function flushTicks(count = 4) {
+    for (let i = 0; i < count; i += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+  }
+
+  function makeSampleRecord(id: string, title: string) {
+    return {
+      id,
+      companyId: "company-1",
+      databaseId: SAMPLE_DATABASE.id,
+      recordKey: id,
+      title,
+      properties: { status: "ready" },
+      position: 0,
+      generation: 1,
+      archivedAt: null,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    };
+  }
+
+  function findTitleHeader() {
+    return Array.from(container.querySelectorAll("th")).find(
+      (th) => th.hasAttribute("aria-sort") && th.textContent?.includes("Connector"),
+    );
+  }
 
   async function renderDatabasePage(initialEntry: string) {
     const queryClient = new QueryClient({
@@ -271,11 +416,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
         </QueryClientProvider>,
       );
     });
-    for (let i = 0; i < 4; i += 1) {
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
-    }
+    await flushTicks();
   }
 
   it("syncs the active view into the URL and defaults to the last visited view on return", async () => {
@@ -341,6 +482,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       expect.objectContaining({
         sorts: [{ field: "createdAt", direction: "desc" }],
       }),
+      { signal: expect.any(AbortSignal) },
     );
   });
 
@@ -418,6 +560,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       "company-1",
       "connectors",
       expect.objectContaining({ search: "git" }),
+      { signal: expect.any(AbortSignal) },
     );
     await vi.waitFor(() => {
       expect(container.textContent).toContain("GitHub Connector");
@@ -507,6 +650,7 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       expect.objectContaining({
         filters: [{ field: "status", operator: "eq", value: "ready" }],
       }),
+      { signal: expect.any(AbortSignal) },
     );
   });
 
@@ -554,5 +698,701 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
 
     expect(latestSearch).toBe("?view=board");
     expect(container.textContent).toContain("Fallback Item");
+  });
+
+  it("canonicalizes database refs and seeds id/path alias cache entries on fetch", async () => {
+    const aeoDatabase: RecordDatabaseDetailDto = {
+      ...SAMPLE_DATABASE,
+      id: "db-aeo-citations",
+      path: "aeo/citations",
+      name: "Citations",
+      views: [
+        {
+          ...TABLE_VIEW,
+          id: "view-aeo-all",
+          databaseId: "db-aeo-citations",
+        },
+      ],
+    };
+    mockRecordsApi.getDatabase.mockReset();
+    mockRecordsApi.getDatabase.mockResolvedValue(aeoDatabase);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    await queryClient.fetchQuery(recordDatabaseQueryOptions("company-1", "AEO/Citations"));
+    expect(mockRecordsApi.getDatabase).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.getDatabase).toHaveBeenCalledWith(
+      "company-1",
+      "aeo/citations",
+      { signal: expect.any(AbortSignal) },
+    );
+
+    // Percent-encoded path, trimmed/slashed path, and database UUID alias must all hit cache with 0 extra fetches.
+    const byEncoded = await queryClient.fetchQuery(
+      recordDatabaseQueryOptions("company-1", "aeo%2Fcitations"),
+    );
+    const byId = await queryClient.fetchQuery(
+      recordDatabaseQueryOptions("company-1", "db-aeo-citations"),
+    );
+    const bySlashed = await queryClient.fetchQuery(
+      recordDatabaseQueryOptions("company-1", "/aeo/citations/"),
+    );
+
+    expect(byEncoded.id).toBe("db-aeo-citations");
+    expect(byId.path).toBe("aeo/citations");
+    expect(bySlashed.id).toBe("db-aeo-citations");
+    expect(mockRecordsApi.getDatabase).toHaveBeenCalledTimes(1);
+  });
+
+  it("remounts RecordDatabaseDetail cleanly on cross-database navigation with 1x getDatabase and 0 stale previous-DB queries", async () => {
+    const campaignsDb: RecordDatabaseDetailDto = {
+      ...SAMPLE_DATABASE,
+      id: "db-campaigns",
+      path: "marketing/campaigns",
+      name: "Campaigns",
+      views: [
+        {
+          ...TABLE_VIEW,
+          id: "view-campaigns-all",
+          databaseId: "db-campaigns",
+          filters: [{ field: "status", operator: "eq", value: "ready" }],
+        },
+      ],
+    };
+    const citationsDb: RecordDatabaseDetailDto = {
+      ...SAMPLE_DATABASE,
+      id: "db-citations",
+      path: "aeo/citations",
+      name: "Citations",
+      views: [
+        {
+          ...TABLE_VIEW,
+          id: "view-citations-all",
+          databaseId: "db-citations",
+          filters: [],
+        },
+      ],
+    };
+
+    mockRecordsApi.listDatabases.mockResolvedValue({
+      databases: [campaignsDb, citationsDb],
+      folders: [],
+    });
+    mockRecordsApi.getDatabase.mockReset();
+    mockRecordsApi.getDatabase.mockImplementation(async (_companyId: string, dbRef: string) => {
+      if (dbRef === "marketing/campaigns" || dbRef === "db-campaigns") return campaignsDb;
+      if (dbRef === "aeo/citations" || dbRef === "db-citations") return citationsDb;
+      throw new Error(`Unexpected dbRef: ${dbRef}`);
+    });
+    mockRecordsApi.queryRecords.mockReset();
+    mockRecordsApi.queryRecords.mockResolvedValue({ records: [], nextCursor: null });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    let navigateFn: ReturnType<typeof useNavigate> | null = null;
+    function NavHarness() {
+      navigateFn = useNavigate();
+      return null;
+    }
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/records/marketing/campaigns"]}>
+            <LocationObserver />
+            <NavHarness />
+            <Routes>
+              <Route path="/records/*" element={<RecordPathRoute />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushTicks();
+
+    expect(mockRecordsApi.getDatabase).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+
+    // Type a search query in Campaigns to verify cross-DB navigation does not leak stale local state.
+    const searchToggle = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.getAttribute("aria-label")?.toLowerCase().includes("search"),
+    );
+    if (searchToggle) {
+      await act(async () => {
+        searchToggle.click();
+      });
+    }
+    const searchInput = container.querySelector(
+      'input[type="search"], input[placeholder*="Search"], input[aria-label*="Search"]',
+    ) as HTMLInputElement | null;
+    expect(searchInput).not.toBeNull();
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(searchInput!, "launch");
+      searchInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await vi.waitFor(
+      () => {
+        expect(mockRecordsApi.queryRecords).toHaveBeenCalledWith(
+          "company-1",
+          "marketing/campaigns",
+          expect.objectContaining({ search: "launch" }),
+          { signal: expect.any(AbortSignal) },
+        );
+      },
+      { timeout: 1000 },
+    );
+
+    mockRecordsApi.getDatabase.mockClear();
+    mockRecordsApi.queryRecords.mockClear();
+
+    // Navigate cross-database from marketing/campaigns -> aeo/citations
+    await act(async () => {
+      navigateFn!("/records/aeo/citations");
+    });
+    await flushTicks(6);
+
+    expect(mockRecordsApi.getDatabase).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.getDatabase).toHaveBeenCalledWith(
+      "company-1",
+      "aeo/citations",
+      { signal: expect.any(AbortSignal) },
+    );
+    const staleCampaignCalls = mockRecordsApi.queryRecords.mock.calls.filter(
+      (call) => call[1] === "marketing/campaigns",
+    );
+    expect(staleCampaignCalls).toHaveLength(0);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledWith(
+      "company-1",
+      "aeo/citations",
+      expect.objectContaining({ search: undefined, filters: [] }),
+      { signal: expect.any(AbortSignal) },
+    );
+  });
+
+  it("fires exactly 1x queryRecords on saved-view tab click and preserves Back/Forward URL sync and manual edits", async () => {
+    const filteredBoardView: RecordView = {
+      ...BOARD_VIEW,
+      filters: [{ field: "status", operator: "eq", value: "ready" }],
+      sorts: [{ field: "createdAt", direction: "desc" }],
+      settings: { cardPreview: "document" },
+    };
+    mockRecordsApi.getDatabase.mockResolvedValue({
+      ...SAMPLE_DATABASE,
+      views: [TABLE_VIEW, filteredBoardView],
+    });
+    mockRecordsApi.queryRecords.mockResolvedValue({
+      records: [makeSampleRecord("rec-view-1", "View Switch Item")],
+      nextCursor: null,
+    });
+    mockRecordsApi.queryRecords.mockClear();
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    let navigateFn: ReturnType<typeof useNavigate> | null = null;
+    function NavHarness() {
+      navigateFn = useNavigate();
+      return null;
+    }
+
+    window.history.replaceState(null, "", "/records/connectors");
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <BrowserRouter>
+            <LocationObserver />
+            <NavHarness />
+            <Routes>
+              <Route path="/records/:path" element={<RecordDatabaseDetail databasePath="connectors" />} />
+            </Routes>
+          </BrowserRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushTicks();
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+    expect(latestSearch).toBe(`?view=${TABLE_VIEW.id}`);
+
+    // Click "By Status" tab -> must fire exactly 1x POST .../records/query with board view params.
+    mockRecordsApi.queryRecords.mockClear();
+    const byStatusTab = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.includes("By Status"),
+    );
+    expect(byStatusTab).toBeDefined();
+    await act(async () => {
+      byStatusTab!.click();
+    });
+    await flushTicks();
+
+    expect(latestSearch).toBe(`?view=${filteredBoardView.id}`);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledWith(
+      "company-1",
+      "connectors",
+      expect.objectContaining({
+        filters: [{ field: "status", operator: "eq", value: "ready" }],
+        sorts: [{ field: "createdAt", direction: "desc" }],
+        includeBody: true,
+      }),
+      { signal: expect.any(AbortSignal) },
+    );
+
+    // Browser Back/Forward reuse fresh cached results with 0 redundant fetches.
+    mockRecordsApi.queryRecords.mockClear();
+    await act(async () => {
+      navigateFn!(-1);
+    });
+    await flushTicks();
+    expect(latestSearch).toBe(`?view=${TABLE_VIEW.id}`);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(0);
+
+    await act(async () => {
+      navigateFn!(1);
+    });
+    await flushTicks();
+    expect(latestSearch).toBe(`?view=${filteredBoardView.id}`);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(0);
+
+    // Switch back to All Records and verify manual sort edit updates queryPayload,
+    // updates aria-sort, and survives a database metadata refresh.
+    const allRecordsTab = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.includes("All Records"),
+    );
+    expect(allRecordsTab).toBeDefined();
+    await act(async () => {
+      allRecordsTab!.click();
+    });
+    await flushTicks();
+    expect(latestSearch).toBe(`?view=${TABLE_VIEW.id}`);
+
+    mockRecordsApi.queryRecords.mockClear();
+    mockRecordsApi.updateView.mockResolvedValue({
+      ...TABLE_VIEW,
+      sorts: [{ field: "title", direction: "asc" }],
+    });
+
+    const titleHeader = findTitleHeader();
+    expect(titleHeader?.getAttribute("aria-sort")).toBe("none");
+    await act(async () => {
+      titleHeader!.querySelector("button")!.click();
+    });
+    await flushTicks();
+
+    expect(findTitleHeader()?.getAttribute("aria-sort")).toBe("ascending");
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledWith(
+      "company-1",
+      "connectors",
+      expect.objectContaining({ sorts: [{ field: "title", direction: "asc" }] }),
+      { signal: expect.any(AbortSignal) },
+    );
+
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: ["records", "company-1", "database", "connectors", false],
+      });
+    });
+    await flushTicks();
+    expect(findTitleHeader()?.getAttribute("aria-sort")).toBe("ascending");
+  });
+
+  it("preserves local sort overrides across fallback layout changes via View Settings (Table -> Board -> Table)", async () => {
+    mockRecordsApi.getDatabase.mockResolvedValue({ ...SAMPLE_DATABASE, views: [] });
+    mockRecordsApi.queryRecords.mockResolvedValue({
+      records: [makeSampleRecord("rec-fallback-sort-1", "Fallback Sort Item")],
+      nextCursor: null,
+    });
+
+    await renderDatabasePage("/records/connectors?view=table");
+    expect(latestSearch).toBe("?view=table");
+    expect(findTitleHeader()?.getAttribute("aria-sort")).toBe("none");
+
+    // Apply a manual sort edit on the fallback table view.
+    mockRecordsApi.queryRecords.mockClear();
+    await act(async () => {
+      findTitleHeader()!.querySelector("button")!.click();
+    });
+    await flushTicks();
+    expect(findTitleHeader()?.getAttribute("aria-sort")).toBe("ascending");
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledWith(
+      "company-1",
+      "connectors",
+      expect.objectContaining({ sorts: [{ field: "title", direction: "asc" }] }),
+      { signal: expect.any(AbortSignal) },
+    );
+
+    // Open View Settings -> Layout and switch Table -> Board -> Table without losing the sort override.
+    const viewSettingsTrigger = container.querySelector('button[aria-label="View settings"]') as HTMLButtonElement | null;
+    expect(viewSettingsTrigger).not.toBeNull();
+    await act(async () => {
+      viewSettingsTrigger!.click();
+    });
+    const layoutMenuBtn = Array.from(document.body.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.includes("Layout") && btn.textContent?.includes("Table"),
+    );
+    expect(layoutMenuBtn).toBeDefined();
+    await act(async () => {
+      layoutMenuBtn!.click();
+    });
+
+    mockRecordsApi.queryRecords.mockClear();
+    const boardOptionBtn = Array.from(document.body.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Board" && !container.contains(btn),
+    );
+    expect(boardOptionBtn).toBeDefined();
+    await act(async () => {
+      boardOptionBtn!.click();
+    });
+    await flushTicks();
+    expect(latestSearch).toBe("?view=board");
+    expect(container.textContent).toContain("Fallback Sort Item");
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(0);
+
+    const tableOptionBtn = Array.from(document.body.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Table" && !container.contains(btn),
+    );
+    expect(tableOptionBtn).toBeDefined();
+    await act(async () => {
+      tableOptionBtn!.click();
+    });
+    await flushTicks();
+    expect(latestSearch).toBe("?view=table");
+    expect(findTitleHeader()?.getAttribute("aria-sort")).toBe("ascending");
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(0);
+  });
+
+  it("applies URL ?filter= params to queryRecords, preserves them across view sync/switches, renders relation titles, and never mutates the saved view", async () => {
+    const campaignId = "cbe28d5d-a122-41d3-b04d-1381c3cfee15";
+    const assetsDb: RecordDatabaseDetailDto = {
+      ...SAMPLE_DATABASE,
+      id: "db-assets",
+      path: "marketing/assets",
+      name: "Assets",
+      singularName: "Asset",
+      columns: [
+        ...SAMPLE_DATABASE.columns,
+        {
+          id: "col-asset-campaign",
+          companyId: "company-1",
+          databaseId: "db-assets",
+          key: "campaign",
+          name: "Campaign",
+          description: null,
+          kind: "relation",
+          config: { cardinality: "one" },
+          required: false,
+          position: 1,
+          relationTargetDatabaseId: "db-campaigns",
+          relationTargetDatabasePath: "marketing/campaigns",
+          relationTargetDatabaseName: "Campaigns",
+          pairedColumnId: "col-camp-assets",
+          pairedColumnKey: "assets",
+          isCanonicalEdgeOwner: false,
+          archivedAt: null,
+          createdAt: "2026-12-10T00:00:00.000Z",
+          updatedAt: "2026-12-10T00:00:00.000Z",
+        },
+      ],
+      views: [
+        { ...TABLE_VIEW, id: "view-assets-all", databaseId: "db-assets" },
+        { ...BOARD_VIEW, id: "view-assets-board", databaseId: "db-assets" },
+      ],
+    };
+
+    mockRecordsApi.getDatabase.mockResolvedValue(assetsDb);
+    mockRecordsApi.getRecord.mockResolvedValue({
+      id: campaignId,
+      companyId: "company-1",
+      databaseId: "db-campaigns",
+      title: "Slack Launch Campaign",
+      properties: {},
+      generation: 1,
+    });
+    mockRecordsApi.queryRecords.mockResolvedValue({
+      records: [
+        {
+          ...makeSampleRecord("rec-asset-1", "Launch Card"),
+          databaseId: "db-assets",
+          relationsByColumnId: {
+            "col-asset-campaign": [
+              { id: campaignId, recordKey: "slack-launch", title: "Slack Launch Campaign" },
+            ],
+          },
+        },
+      ],
+      nextCursor: null,
+    });
+    mockRecordsApi.queryRecords.mockClear();
+    mockRecordsApi.updateView.mockClear();
+    mockRecordsApi.getRecord.mockClear();
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter
+            initialEntries={[
+              `/records/marketing/assets?filter=${encodeURIComponent(`campaign:eq:${campaignId}`)}`,
+            ]}
+          >
+            <LocationObserver />
+            <Routes>
+              <Route
+                path="/records/*"
+                element={<RecordDatabaseDetail databasePath="marketing/assets" />}
+              />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushTicks();
+
+    // Query fired once with the URL relation filter and view synced without dropping ?filter=
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledWith(
+      "company-1",
+      "marketing/assets",
+      expect.objectContaining({
+        filters: [{ field: "campaign", operator: "eq", value: campaignId }],
+      }),
+      { signal: expect.any(AbortSignal) },
+    );
+    const params = new URLSearchParams(latestSearch);
+    expect(params.get("view")).toBe("view-assets-all");
+    expect(params.getAll("filter")).toEqual([`campaign:eq:${campaignId}`]);
+    expect(mockRecordsApi.updateView).not.toHaveBeenCalled();
+
+    // Active filter chip displays the human-readable campaign title, never the raw UUID
+    expect(container.textContent).toContain("Campaign");
+    expect(container.textContent).toContain("Slack Launch Campaign");
+    expect(container.textContent).not.toContain(campaignId);
+    // Hydrated relation supplied the title without needing an extra getRecord fetch
+    expect(mockRecordsApi.getRecord).not.toHaveBeenCalled();
+
+    // Switching to the Board view keeps the URL filter active
+    const byStatusTab = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.includes("By Status"),
+    );
+    expect(byStatusTab).toBeDefined();
+    mockRecordsApi.queryRecords.mockClear();
+    await act(async () => {
+      byStatusTab!.click();
+    });
+    await flushTicks();
+    const afterSwitchParams = new URLSearchParams(latestSearch);
+    expect(afterSwitchParams.get("view")).toBe("view-assets-board");
+    expect(afterSwitchParams.getAll("filter")).toEqual([`campaign:eq:${campaignId}`]);
+
+    // Removing the filter badge clears ?filter= from the URL and never mutates the saved view
+    const removeBtn = container.querySelector(
+      'button[aria-label="Remove filter on Campaign"]',
+    ) as HTMLButtonElement | null;
+    expect(removeBtn).not.toBeNull();
+    mockRecordsApi.queryRecords.mockClear();
+    await act(async () => {
+      removeBtn!.click();
+    });
+    await flushTicks();
+
+    const afterClearParams = new URLSearchParams(latestSearch);
+    expect(afterClearParams.getAll("filter")).toEqual([]);
+    expect(mockRecordsApi.updateView).not.toHaveBeenCalled();
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledWith(
+      "company-1",
+      "marketing/assets",
+      expect.objectContaining({ filters: [] }),
+      { signal: expect.any(AbortSignal) },
+    );
+  });
+
+  it("fetches the target record title for a relation URL filter when 0 records match", async () => {
+    const campaignId = "cbe28d5d-a122-41d3-b04d-1381c3cfee15";
+    const assetsDb: RecordDatabaseDetailDto = {
+      ...SAMPLE_DATABASE,
+      id: "db-assets",
+      path: "marketing/assets",
+      name: "Assets",
+      singularName: "Asset",
+      columns: [
+        {
+          id: "col-asset-campaign",
+          companyId: "company-1",
+          databaseId: "db-assets",
+          key: "campaign",
+          name: "Campaign",
+          description: null,
+          kind: "relation",
+          config: { cardinality: "one" },
+          required: false,
+          position: 0,
+          relationTargetDatabaseId: "db-campaigns",
+          relationTargetDatabasePath: "marketing/campaigns",
+          relationTargetDatabaseName: "Campaigns",
+          pairedColumnId: "col-camp-assets",
+          pairedColumnKey: "assets",
+          isCanonicalEdgeOwner: false,
+          archivedAt: null,
+          createdAt: "2026-12-10T00:00:00.000Z",
+          updatedAt: "2026-12-10T00:00:00.000Z",
+        },
+      ],
+      views: [{ ...TABLE_VIEW, id: "view-assets-all", databaseId: "db-assets" }],
+    };
+
+    mockRecordsApi.getDatabase.mockResolvedValue(assetsDb);
+    mockRecordsApi.queryRecords.mockResolvedValue({ records: [], nextCursor: null });
+    mockRecordsApi.getRecord.mockResolvedValue({
+      id: campaignId,
+      companyId: "company-1",
+      databaseId: "db-campaigns",
+      title: "Empty Campaign",
+      properties: {},
+      generation: 1,
+    });
+    mockRecordsApi.getRecord.mockClear();
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter
+            initialEntries={[
+              `/records/marketing/assets?filter=${encodeURIComponent(`campaign:eq:${campaignId}`)}`,
+            ]}
+          >
+            <Routes>
+              <Route
+                path="/records/*"
+                element={<RecordDatabaseDetail databasePath="marketing/assets" />}
+              />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushTicks();
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Empty Campaign");
+    });
+    expect(container.textContent).not.toContain(campaignId);
+    expect(mockRecordsApi.getRecord).toHaveBeenCalledWith("company-1", campaignId, {
+      signal: expect.any(AbortSignal),
+    });
+  });
+
+  it("persists removal of a saved-view base filter in the URL via filterOverride so reloads keep the same rows", async () => {
+    const campaignId = "cbe28d5d-a122-41d3-b04d-1381c3cfee15";
+    const readyView: RecordView = {
+      ...TABLE_VIEW,
+      id: "view-assets-ready",
+      databaseId: "db-assets",
+      filters: [{ field: "status", operator: "eq", value: "ready" }],
+    };
+    const assetsDb: RecordDatabaseDetailDto = {
+      ...SAMPLE_DATABASE,
+      id: "db-assets",
+      path: "marketing/assets",
+      name: "Assets",
+      singularName: "Asset",
+      columns: [
+        ...SAMPLE_DATABASE.columns,
+        {
+          id: "col-asset-campaign",
+          companyId: "company-1",
+          databaseId: "db-assets",
+          key: "campaign",
+          name: "Campaign",
+          description: null,
+          kind: "relation",
+          config: { cardinality: "one" },
+          required: false,
+          position: 1,
+          relationTargetDatabaseId: "db-campaigns",
+          relationTargetDatabasePath: "marketing/campaigns",
+          relationTargetDatabaseName: "Campaigns",
+          pairedColumnId: "col-camp-assets",
+          pairedColumnKey: "assets",
+          isCanonicalEdgeOwner: false,
+          archivedAt: null,
+          createdAt: "2026-12-10T00:00:00.000Z",
+          updatedAt: "2026-12-10T00:00:00.000Z",
+        },
+      ],
+      views: [readyView],
+    };
+
+    mockRecordsApi.getDatabase.mockResolvedValue(assetsDb);
+    mockRecordsApi.queryRecords.mockResolvedValue({ records: [], nextCursor: null });
+    mockRecordsApi.getRecord.mockResolvedValue({
+      id: campaignId,
+      companyId: "company-1",
+      databaseId: "db-campaigns",
+      title: "Slack Launch Campaign",
+      properties: {},
+      generation: 1,
+    });
+    mockRecordsApi.updateView.mockClear();
+
+    const mountAt = async (entry: string) => {
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter initialEntries={[entry]}>
+              <LocationObserver />
+              <Routes>
+                <Route
+                  path="/records/*"
+                  element={<RecordDatabaseDetail databasePath="marketing/assets" />}
+                />
+              </Routes>
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+      });
+      await flushTicks();
+    };
+
+    await mountAt(
+      `/records/marketing/assets?view=${readyView.id}&filter=${encodeURIComponent(`campaign:eq:${campaignId}`)}`,
+    );
+
+    // Remove the saved-view "Status" filter while the campaign URL filter is active
+    const removeStatusBtn = container.querySelector(
+      'button[aria-label="Remove filter on Status"]',
+    ) as HTMLButtonElement | null;
+    expect(removeStatusBtn).not.toBeNull();
+    mockRecordsApi.queryRecords.mockClear();
+    await act(async () => {
+      removeStatusBtn!.click();
+    });
+    await flushTicks();
+
+    const updatedParams = new URLSearchParams(latestSearch);
+    expect(updatedParams.get("filterOverride")).toBe("1");
+    expect(updatedParams.getAll("filter")).toEqual([`campaign:eq:${campaignId}`]);
+    expect(mockRecordsApi.updateView).not.toHaveBeenCalled();
+
+    // Remount (simulate reload/share of the updated URL): Status filter stays removed
+    const sharedUrl = `/records/marketing/assets${latestSearch}`;
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    mockRecordsApi.queryRecords.mockClear();
+    await mountAt(sharedUrl);
+
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledWith(
+      "company-1",
+      "marketing/assets",
+      expect.objectContaining({
+        filters: [{ field: "campaign", operator: "eq", value: campaignId }],
+      }),
+      { signal: expect.any(AbortSignal) },
+    );
   });
 });

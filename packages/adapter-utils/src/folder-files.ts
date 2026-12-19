@@ -259,6 +259,27 @@ export async function removeWithinFolder(root: FolderRoot, relative: string, opt
   });
 }
 
+export type FolderPermissions = { relative: string; mode: number; dev: string; ino: string };
+
+async function permissionsOf(folder: OpenFolder, relative: string): Promise<FolderPermissions> {
+  const stat = await (folder.handle ? folder.handle.stat({ bigint: true }) : fs.lstat(folder.location, { bigint: true }));
+  return { relative, mode: Number(stat.mode) & 0o7777, dev: String(stat.dev), ino: String(stat.ino) };
+}
+
+export async function readFolderPermissions(root: FolderRoot, relative: string): Promise<FolderPermissions> {
+  return await inFolder(root, await locate(root, relative, "none"), false, (folder) => permissionsOf(folder, relative));
+}
+
+export async function setFolderMode(root: FolderRoot, { relative, dev, ino }: FolderPermissions, mode: number): Promise<void> {
+  await inFolder(root, await locate(root, relative, "none"), false, async (folder) => {
+    const current = await permissionsOf(folder, relative);
+    if (current.dev !== dev || current.ino !== ino || current.mode === mode) return;
+    await (folder.handle ? folder.handle.chmod(mode) : fs.chmod(folder.location, mode));
+  }).catch((error: NodeJS.ErrnoException) => {
+    if (!isOutsideFolderError(error) && error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+  });
+}
+
 export async function copyFolderWithinFolder(source: string, root: FolderRoot, relative: string): Promise<void> {
   const from = await fs.realpath(source);
   const target = path.join(await fs.realpath(rootPath(root)), ...partsOf(relative));

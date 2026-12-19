@@ -4,11 +4,14 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import {
+  activityLog,
   agents,
   authUsers,
   closeRegisteredClients,
   companies,
   companyMemberships,
+  connectionGrantMembers,
+  connectionGrants,
   createDb,
   plugins,
   toolConnections,
@@ -31,7 +34,11 @@ import {
   type PaperclipPluginManifestV1,
 } from "@paperclipai/shared";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
-import { aiProviderPluginService, validatePluginAiBaseUrl } from "../services/ai-provider-plugin.js";
+import {
+  aiProviderPluginService,
+  resetAiProviderPluginCachesForTest,
+  validatePluginAiBaseUrl,
+} from "../services/ai-provider-plugin.js";
 import { availablePluginNames } from "../services/plugin-availability-notifications.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { fastResponseService } from "../services/fast-responses.js";
@@ -68,6 +75,8 @@ const manifest: PaperclipPluginManifestV1 = {
     name: "Managed AI",
     description: "Managed AI models without bringing your own API key.",
     protocol: "chat",
+    logoUrl: "/brands/apps/paperclip.svg",
+    darkLogoUrl: "/brands/apps/paperclip-dark.svg",
     harnesses: ["opencode_local"],
   },
   entrypoints: { worker: "worker.js" },
@@ -163,6 +172,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   workerRunning = true;
+  resetAiProviderPluginCachesForTest(db, workerManager);
   catalogHandler.mockClear();
   prepareHandler.mockClear();
   revokeHandler.mockClear();
@@ -188,8 +198,32 @@ describe("plugin AI provider shared contracts", () => {
     const entry = aiProviderPluginAppDefinition(pluginKey, manifest.aiProvider!);
     expect(entry.slug).toBe(aiProviderPluginSlug(pluginKey));
     expect(entry.slug.startsWith("ai-provider-")).toBe(true);
+    expect(entry.branding).toEqual({
+      logoUrl: "/brands/apps/paperclip.svg",
+      darkLogoUrl: "/brands/apps/paperclip-dark.svg",
+    });
     expect(appDefinitionSchema.safeParse(entry).success).toBe(true);
     expect(appDefinitionSchema.safeParse({ ...entry, aiProvider: undefined }).success).toBe(false);
+
+    // Rejects darkLogoUrl without logoUrl and path traversal in logo URLs
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...manifest,
+        aiProvider: { ...manifest.aiProvider, logoUrl: undefined, darkLogoUrl: "/brands/apps/paperclip-dark.svg" },
+      }).success,
+    ).toBe(false);
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...manifest,
+        aiProvider: { ...manifest.aiProvider, logoUrl: "/brands/../secret.svg", darkLogoUrl: undefined },
+      }).success,
+    ).toBe(false);
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...manifest,
+        aiProvider: { ...manifest.aiProvider, logoUrl: "//evil.example/logo.svg", darkLogoUrl: undefined },
+      }).success,
+    ).toBe(false);
   });
 
   it("validates plugin routing, harness allowlists, and credential-free creation", () => {
@@ -250,6 +284,8 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
         slug: aiProviderPluginSlug(pluginKey),
         name: "Managed AI",
         protocol: "chat",
+        logoUrl: "/brands/apps/paperclip.svg",
+        darkLogoUrl: "/brands/apps/paperclip-dark.svg",
         harnesses: ["opencode_local"],
         available: true,
         defaultModel: "default",
@@ -265,6 +301,10 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
     const appEntry = galleryRes.body.apps.find((a: { slug: string }) => a.slug === aiProviderPluginSlug(pluginKey));
     expect(appEntry).toMatchObject({
       name: "Managed AI",
+      branding: {
+        logoUrl: "/brands/apps/paperclip.svg",
+        darkLogoUrl: "/brands/apps/paperclip-dark.svg",
+      },
       aiProvider: { pluginKey, protocol: "chat" },
       availability: { available: true },
     });
@@ -716,5 +756,326 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
       agentId,
       leaseId: "lease-raced-1",
     });
+  });
+
+  it("validates managedHarness manifest rules and auto-enables, hides from plugins, and resolves defaultModel at runtime", async () => {
+    const validManaged: PaperclipPluginManifestV1 = {
+      ...manifest,
+      id: "example.managed-ai-valid",
+      aiProvider: {
+        name: "Managed AI",
+        description: "Built-in managed AI harness",
+        protocol: "chat",
+        logoUrl: "/brands/apps/paperclip.svg",
+        darkLogoUrl: "/brands/apps/paperclip-dark.svg",
+        harnesses: ["opencode_local"],
+        managedHarness: {
+          baseHarness: "opencode_local",
+          label: "Managed AI",
+          hideFromPlugins: true,
+          hideModelSelector: true,
+          autoEnable: true,
+        },
+      },
+    };
+    expect(pluginManifestV1Schema.parse(validManaged).aiProvider?.managedHarness).toEqual({
+      baseHarness: "opencode_local",
+      label: "Managed AI",
+      hideFromPlugins: true,
+      hideModelSelector: true,
+      autoEnable: true,
+    });
+
+    // Rejects incompatible protocol / baseHarness combination
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...validManaged,
+        id: "example.managed-ai-bad-protocol",
+        aiProvider: {
+          ...validManaged.aiProvider!,
+          protocol: "chat",
+          harnesses: ["codex_local"],
+          managedHarness: { baseHarness: "codex_local" },
+        },
+      }).success,
+    ).toBe(false);
+
+    // Rejects baseHarness not present in harnesses allowlist
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...validManaged,
+        id: "example.managed-ai-missing-harness",
+        aiProvider: {
+          ...validManaged.aiProvider!,
+          protocol: "chat",
+          harnesses: ["hermes_local"],
+          managedHarness: { baseHarness: "opencode_local" },
+        },
+      }).success,
+    ).toBe(false);
+
+    // Use a dedicated company so earlier connections from other tests do not affect hiddenCount
+    const isolatedCompanyId = randomUUID();
+    const isolatedAgentId = randomUUID();
+    await db.insert(companies).values({
+      id: isolatedCompanyId,
+      name: "Managed Harness Fixture",
+      issuePrefix: `MH${runSuffix.toUpperCase()}`,
+    });
+    await db.insert(agents).values({
+      id: isolatedAgentId,
+      companyId: isolatedCompanyId,
+      name: "Managed Harness Agent",
+      adapterType: "opencode_local",
+    });
+    await db.insert(companyMemberships).values({
+      companyId: isolatedCompanyId,
+      principalId: userId,
+      principalType: "user",
+      status: "active",
+      membershipRole: "owner",
+    });
+
+    const managedManifest: PaperclipPluginManifestV1 = {
+      ...manifest,
+      aiProvider: {
+        ...manifest.aiProvider!,
+        managedHarness: {
+          baseHarness: "opencode_local",
+          label: "Managed AI",
+          hideFromPlugins: true,
+          hideModelSelector: true,
+          autoEnable: true,
+        },
+      },
+    };
+    await db.update(plugins).set({ manifestJson: managedManifest }).where(eq(plugins.id, pluginId));
+
+    const isolatedApp = express();
+    isolatedApp.use(express.json());
+    isolatedApp.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        userId,
+        companyIds: [isolatedCompanyId],
+        source: "session",
+        isInstanceAdmin: true,
+        memberships: [{ companyId: isolatedCompanyId, membershipRole: "owner", status: "active" }],
+      } as typeof req.actor;
+      next();
+    });
+    isolatedApp.use("/api", aiConnectionRoutes(db, { pluginWorkerManager: workerManager }));
+    isolatedApp.use("/api", toolAccessRoutes(db, { pluginWorkerManager: workerManager }));
+    isolatedApp.use(errorHandler);
+
+    // When unavailable, no managed connection is auto-created
+    catalogHandler.mockResolvedValueOnce({
+      available: false,
+      reason: "Not enabled for stack",
+      models: [],
+    });
+    const unavailableRes = await request(isolatedApp).get(`/api/companies/${isolatedCompanyId}/ai-connections`);
+    expect(unavailableRes.status).toBe(200);
+    const unavailableProvider = unavailableRes.body.pluginProviders.find(
+      (p: { pluginKey: string }) => p.pluginKey === pluginKey,
+    );
+    expect(unavailableProvider).toMatchObject({
+      pluginKey,
+      available: false,
+      managedHarness: {
+        baseHarness: "opencode_local",
+        label: "Managed AI",
+        hideFromPlugins: true,
+        hideModelSelector: true,
+        autoEnable: true,
+      },
+    });
+    expect(unavailableProvider.managedConnection).toBeUndefined();
+
+    // Once available, concurrent GET /ai-connections auto-enable idempotently and return managedConnection
+    const [firstRes, secondRes] = await Promise.all([
+      request(isolatedApp).get(`/api/companies/${isolatedCompanyId}/ai-connections`),
+      request(isolatedApp).get(`/api/companies/${isolatedCompanyId}/ai-connections`),
+    ]);
+    expect(firstRes.status).toBe(200);
+    expect(secondRes.status).toBe(200);
+    const firstProvider = firstRes.body.pluginProviders.find(
+      (p: { pluginKey: string }) => p.pluginKey === pluginKey,
+    );
+    const secondProvider = secondRes.body.pluginProviders.find(
+      (p: { pluginKey: string }) => p.pluginKey === pluginKey,
+    );
+    expect(firstProvider.managedConnection).toEqual(secondProvider.managedConnection);
+    expect(firstProvider.managedConnection).toMatchObject({
+      provider: "openai",
+      method: "api_key",
+    });
+    const { connectionId, grantId } = firstProvider.managedConnection as {
+      connectionId: string;
+      grantId: string;
+    };
+
+    // Hidden from Plugins gallery, connections (default + permissions view with hiddenCount=0), applications, and attention
+    const galleryRes = await request(isolatedApp).get(`/api/companies/${isolatedCompanyId}/tools/gallery`);
+    expect(galleryRes.status).toBe(200);
+    expect(galleryRes.body.apps.some((a: { slug: string }) => a.slug === aiProviderPluginSlug(pluginKey))).toBe(false);
+
+    const connectionsRes = await request(isolatedApp).get(`/api/companies/${isolatedCompanyId}/tools/connections`);
+    expect(connectionsRes.status).toBe(200);
+    expect(connectionsRes.body.connections.some((c: { id: string }) => c.id === connectionId)).toBe(false);
+    expect(connectionsRes.body.hiddenCount).toBe(0);
+
+    const permsRes = await request(isolatedApp).get(`/api/companies/${isolatedCompanyId}/tools/connections?view=permissions`);
+    expect(permsRes.status).toBe(200);
+    expect(permsRes.body.connections.some((c: { id: string }) => c.id === connectionId)).toBe(false);
+    expect(permsRes.body.hiddenCount).toBe(0);
+
+    const applicationsRes = await request(isolatedApp).get(`/api/companies/${isolatedCompanyId}/tools/applications`);
+    expect(applicationsRes.status).toBe(200);
+    expect(
+      applicationsRes.body.applications.some(
+        (a: { applicationKey?: string | null }) => a.applicationKey === `app-gallery:${aiProviderPluginSlug(pluginKey)}`,
+      ),
+    ).toBe(false);
+
+    const attentionRes = await request(isolatedApp).get(`/api/companies/${isolatedCompanyId}/tools/apps/attention`);
+    expect(attentionRes.status).toBe(200);
+    expect(
+      attentionRes.body.apps.some((row: { connection: { id: string } }) => row.connection.id === connectionId),
+    ).toBe(false);
+
+    // At runtime, hideModelSelector omits stale saved model so the plugin resolves live defaultModel
+    prepareHandler.mockResolvedValueOnce({
+      baseUrl: "https://gateway.example.test/v1",
+      apiKey: "managed-lease-key",
+      model: "v2-default",
+      leaseId: "lease-managed-1",
+    });
+    const runtime = await prepareManagedAiRuntime(db, {
+      companyId: isolatedCompanyId,
+      agentId: isolatedAgentId,
+      responsibleUserId: userId,
+      adapterType: "opencode_local",
+      binding: { mode: "shared", provider: "openai", method: "api_key", connectionId, grantId },
+      pluginWorkerManager: workerManager,
+      config: { model: "paperclip/stale-model" },
+    });
+    expect(prepareHandler).toHaveBeenCalledWith({
+      companyId: isolatedCompanyId,
+      connectionId,
+      grantId,
+      agentId: isolatedAgentId,
+      protocol: "chat",
+      isProbe: false,
+    });
+    expect(runtime.config.model).toBe("paperclip/v2-default");
+    await runtime.cleanup();
+    expect(revokeHandler).toHaveBeenCalledWith({
+      companyId: isolatedCompanyId,
+      connectionId,
+      grantId,
+      agentId: isolatedAgentId,
+      leaseId: "lease-managed-1",
+    });
+
+    // Activity log recorded exactly one provisioning entry and no duplicate entries on unchanged reads
+    const initialLogs = await db
+      .select()
+      .from(activityLog)
+      .where(eq(activityLog.companyId, isolatedCompanyId));
+    expect(initialLogs.filter((entry) => entry.action === "ai_connection.managed_provisioned")).toHaveLength(1);
+    await request(isolatedApp).get(`/api/companies/${isolatedCompanyId}/ai-connections`);
+    const afterReadLogs = await db
+      .select()
+      .from(activityLog)
+      .where(eq(activityLog.companyId, isolatedCompanyId));
+    expect(afterReadLogs).toHaveLength(initialLogs.length);
+
+    // When hideModelSelector is true and worker omits model, prepareRuntime falls back to live catalog defaultModel
+    prepareHandler.mockResolvedValueOnce({
+      baseUrl: "https://gateway.example.test/v1",
+      apiKey: "managed-lease-key-2",
+      leaseId: "lease-managed-2",
+    });
+    const fallbackRuntime = await prepareManagedAiRuntime(db, {
+      companyId: isolatedCompanyId,
+      agentId: isolatedAgentId,
+      responsibleUserId: userId,
+      adapterType: "opencode_local",
+      binding: { mode: "shared", provider: "openai", method: "api_key", connectionId, grantId },
+      pluginWorkerManager: workerManager,
+      config: { model: "paperclip/retired-model" },
+    });
+    expect(fallbackRuntime.config.model).toBe("paperclip/default");
+    await fallbackRuntime.cleanup();
+
+    // When autoEnable is false, an existing active company-shared connection is still discovered
+    await db
+      .update(plugins)
+      .set({
+        manifestJson: {
+          ...managedManifest,
+          aiProvider: {
+            ...managedManifest.aiProvider!,
+            managedHarness: {
+              ...managedManifest.aiProvider!.managedHarness!,
+              autoEnable: false,
+            },
+          },
+        },
+      })
+      .where(eq(plugins.id, pluginId));
+    const manualDiscoverRes = await request(isolatedApp).get(`/api/companies/${isolatedCompanyId}/ai-connections`);
+    expect(manualDiscoverRes.status).toBe(200);
+    const manualProvider = manualDiscoverRes.body.pluginProviders.find(
+      (p: { pluginKey: string }) => p.pluginKey === pluginKey,
+    );
+    expect(manualProvider.managedConnection).toEqual({
+      connectionId,
+      grantId,
+      provider: "openai",
+      method: "api_key",
+    });
+
+    // When the grant is restricted to a different user, unauthorized callers do NOT receive managedConnection
+    const otherUserId = `bob-${runSuffix}`;
+    await db.insert(authUsers).values({
+      id: otherUserId,
+      name: "Bob",
+      email: `${otherUserId}@fixture.example.test`,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }).onConflictDoNothing();
+    await db.insert(connectionGrantMembers).values({
+      companyId: isolatedCompanyId,
+      grantId,
+      subjectType: "user",
+      subjectId: otherUserId,
+    });
+    const restrictedRes = await request(isolatedApp).get(`/api/companies/${isolatedCompanyId}/ai-connections`);
+    expect(restrictedRes.status).toBe(200);
+    const restrictedProvider = restrictedRes.body.pluginProviders.find(
+      (p: { pluginKey: string }) => p.pluginKey === pluginKey,
+    );
+    expect(restrictedProvider.managedConnection).toBeUndefined();
+    await db.delete(connectionGrantMembers).where(eq(connectionGrantMembers.grantId, grantId));
+
+    // Re-enable autoEnable, then explicitly revoke the grant: GET /ai-connections must NOT restore revoked access
+    await db.update(plugins).set({ manifestJson: managedManifest }).where(eq(plugins.id, pluginId));
+    await db
+      .update(connectionGrants)
+      .set({ status: "revoked", revokedAt: new Date() })
+      .where(eq(connectionGrants.id, grantId));
+    const afterRevokeRes = await request(isolatedApp).get(`/api/companies/${isolatedCompanyId}/ai-connections`);
+    expect(afterRevokeRes.status).toBe(200);
+    const afterRevokeProvider = afterRevokeRes.body.pluginProviders.find(
+      (p: { pluginKey: string }) => p.pluginKey === pluginKey,
+    );
+    expect(afterRevokeProvider.managedConnection).toBeUndefined();
+    const [recheckedGrant] = await db
+      .select()
+      .from(connectionGrants)
+      .where(eq(connectionGrants.id, grantId));
+    expect(recheckedGrant?.status).toBe("revoked");
   });
 });

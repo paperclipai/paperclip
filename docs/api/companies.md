@@ -209,6 +209,23 @@ Returns whether agent trace export is set up for the company. Every member of th
 | `updatedAt` | string \| null | When the settings last changed |
 | `lastTest` | object \| null | Latest connection test: `status` and `finishedAt` |
 
+## Get Tool Timing Report
+
+```
+GET /api/companies/{companyId}/telemetry/tool-timings?sinceHours=24
+```
+
+Board only. Aggregates native `tool.execute` run performance spans from the company's run log over the last `sinceHours` hours (default `24`, at most `336`). Operations use Paperclip's closed tool vocabulary: first-party tools by name, built-in app connector tools as `connector_tool`, tools from assigned MCP servers as `assigned_mcp_tool`, and anything else as `other`. Rows are sorted by `totalMs`, highest first.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `sinceHours` | number | Window length in hours |
+| `since` / `generatedAt` | string | Window start and report time |
+| `totals` | object | `calls`, `failed`, and `totalMs` across all operations |
+| `operations[]` | array | Per operation: `operation`, `calls`, `failed`, `errorRate`, `p50Ms`, `p95Ms`, `avgMs`, `minMs`, `maxMs`, `totalMs` |
+
+`scripts/tool-timing-report.mjs --company <id> [--api <url>]` prints this report as a table.
+
 ## Company Fields
 
 | Field | Type | Description |

@@ -193,10 +193,15 @@ describeEmbeddedPostgres("skill detail, versions, and file read performance", ()
       const versionMetadataQueries = log.filter(
         (entry) => /from\s+"company_skill_versions"/i.test(entry.sql) && !/count\(\*\)/i.test(entry.sql),
       );
+      const costEventQueries = log.filter((entry) => /cost_events/i.test(entry.sql));
+      const agentQueries = log.filter((entry) => /from\s+"agents"/i.test(entry.sql));
 
       expect(visibilityQueries.length).toBeLessThanOrEqual(1);
       expect(forkVersionCountQueries.length).toBeLessThanOrEqual(1);
       expect(versionMetadataQueries.length).toBeLessThanOrEqual(1);
+      expect(costEventQueries).toHaveLength(0);
+      expect(agentQueries).toHaveLength(1);
+      expect(agentQueries[0]!.sql).not.toMatch(/runtime_config|metadata|permissions/i);
       expect(after.statements - before.statements).toBeLessThanOrEqual(11);
     } finally {
       statements.uninstall();
@@ -332,5 +337,127 @@ describeEmbeddedPostgres("skill detail, versions, and file read performance", ()
     await request(app)
       .get(`/api/companies/${company.companyId}/skills/ephemeral-local/fork-precheck`)
       .expect(404);
+  }, 60_000);
+
+  it("projects skill usage without cost_events scans while preserving terminated/company filtering and pinned versions", async () => {
+    const fixture = await seedSkillFixture();
+    const otherCompany = await seedCompanyWithBoardAccess(ctx.db, "Other Company");
+    const pinnedAgentId = randomUUID();
+    const terminatedAgentId = randomUUID();
+    const unconfiguredAgentId = randomUUID();
+
+    await ctx.db.insert(agents).values([
+      {
+        id: pinnedAgentId,
+        companyId: fixture.company.companyId,
+        name: "Release Reviewer",
+        role: "engineer",
+        adapterType: "claude_local",
+        adapterConfig: {
+          paperclipSkillSync: {
+            desiredSkills: [{ key: fixture.skillKey, versionId: fixture.latestVersionId }],
+          },
+        },
+      },
+      {
+        id: terminatedAgentId,
+        companyId: fixture.company.companyId,
+        name: "Retired Writer",
+        role: "engineer",
+        status: "terminated",
+        adapterType: "process",
+        adapterConfig: {
+          paperclipSkillSync: {
+            desiredSkills: [fixture.skillKey],
+          },
+        },
+      },
+      {
+        id: unconfiguredAgentId,
+        companyId: fixture.company.companyId,
+        name: "Plain Agent",
+        role: "engineer",
+        adapterType: "process",
+        adapterConfig: {},
+      },
+      {
+        id: randomUUID(),
+        companyId: otherCompany.companyId,
+        name: "Foreign Agent",
+        role: "engineer",
+        adapterType: "process",
+        adapterConfig: {
+          paperclipSkillSync: {
+            desiredSkills: [fixture.skillKey],
+          },
+        },
+      },
+    ]);
+
+    const app = routeApp(ctx.db, fixture.company.actor, (db) => companySkillRoutes(db));
+    const statements = meter();
+    try {
+      statements.startLog();
+      const res = await request(app)
+        .get(`/api/companies/${fixture.company.companyId}/skills/${fixture.skillId}`)
+        .expect(200);
+      const log = statements.stopLog();
+
+      expect(log.filter((entry) => /cost_events/i.test(entry.sql))).toHaveLength(0);
+      expect(res.body.usedByAgents).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: "Technical Writer",
+            urlKey: "technical-writer",
+            adapterType: "process",
+            desired: true,
+            actualState: null,
+            versionId: null,
+          }),
+          expect.objectContaining({
+            id: pinnedAgentId,
+            name: "Release Reviewer",
+            urlKey: "release-reviewer",
+            adapterType: "claude_local",
+            desired: true,
+            actualState: null,
+            versionId: fixture.latestVersionId,
+          }),
+        ]),
+      );
+      expect(res.body.usedByAgents).toHaveLength(2);
+      expect(res.body.attachedAgentCount).toBe(2);
+    } finally {
+      statements.uninstall();
+    }
+  }, 60_000);
+
+  it("checks skill existence in listVersions without reading markdown or enriching folderPath", async () => {
+    const fixture = await seedSkillFixture();
+    const { companySkillService } = await import("../services/company-skills.js");
+    const service = companySkillService(ctx.db, {
+      actor: {
+        type: "board",
+        userId: fixture.company.actor.userId,
+        companyIds: [fixture.company.companyId],
+        isInstanceAdmin: true,
+        source: "session",
+      },
+    });
+    const statements = meter();
+    try {
+      statements.startLog();
+      const versions = await service.listVersions(fixture.company.companyId, fixture.skillId);
+      const log = statements.stopLog();
+
+      expect(versions).toHaveLength(8);
+      const skillQueries = log.filter((entry) => /from\s+"company_skills"/i.test(entry.sql));
+      const folderQueries = log.filter((entry) => /from\s+"folders"/i.test(entry.sql));
+      expect(skillQueries).toHaveLength(1);
+      expect(skillQueries[0]!.sql).not.toMatch(/"markdown"/i);
+      expect(folderQueries).toHaveLength(0);
+    } finally {
+      statements.uninstall();
+    }
   }, 60_000);
 });

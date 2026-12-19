@@ -63,6 +63,7 @@ if (!support.supported) console.warn(`Planning fixture API calibration skipped: 
     const companyId = randomUUID(), agentId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Planning calibration", issuePrefix: `P${companyId.slice(0, 6)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Fixture Lead", role: "general", adapterType: "paperclip_runner", adapterConfig: {} });
+    await companySkillService(db).syncBundledSkills(companyId);
     const before = await api.get<any[]>(`/api/companies/${companyId}/skills`);
     const bundled = before.find(s => s.key === PLAN_SKILLS[0].key);
     expect(bundled).toBeDefined();

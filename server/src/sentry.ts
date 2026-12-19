@@ -73,7 +73,6 @@
 import os from "node:os";
 import type { HeartbeatRunStatus } from "@paperclipai/shared";
 import { AdapterStopTimeoutError } from "./services/adapter-stop-timeout.js";
-import { CloudPortfolioError } from "./services/cloud-portfolio-error.js";
 import { SecretSensitiveRequestError } from "./middleware/secret-sensitive-request-error.js";
 import { storageFailureDiagnosticsFor } from "./storage/failure-diagnostics.js";
 import { oauthProviderFailureDiagnosticsFor } from "./services/tool-access/oauth/provider-failure-diagnostics.js";
@@ -148,14 +147,6 @@ export function captureException(error: unknown, reference?: SentryRunReference)
       sentryHandle.captureException(exception, {
         tags: { ...tags, error_code: "adapter_stop_unconfirmed" },
         contexts: { adapter_stop: { ...error.diagnostics } },
-        fingerprint: ["{{ default }}"],
-      });
-    } else if (error instanceof CloudPortfolioError) {
-      const exception = new Error(error.message);
-      exception.stack = error.stack;
-      sentryHandle.captureException(exception, {
-        tags: { ...tags, error_code: "cloud_portfolio_failure" },
-        contexts: { cloud_portfolio: { ...CloudPortfolioError.diagnosticsFor(error) } },
         fingerprint: ["{{ default }}"],
       });
     } else if (error instanceof SecretSensitiveRequestError) {

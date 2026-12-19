@@ -277,7 +277,7 @@ export function useIssueExternalObjects(issueId: string | null | undefined): Iss
   const enabled = externalObjectsFeature.isEnabled && Boolean(issueId);
   const query = useQuery({
     queryKey: queryKeys.externalObjects.byIssue(issueId ?? "__none__"),
-    queryFn: () => externalObjectsApi.listForIssue(issueId!),
+    queryFn: ({ signal }) => externalObjectsApi.listForIssue(issueId!, { signal }),
     enabled,
     staleTime: 60_000,
   });
@@ -378,7 +378,7 @@ export function useIssueExternalObjectSummary(issueId: string | null | undefined
   const enabled = externalObjectsFeature.isEnabled && Boolean(issueId);
   const query = useQuery({
     queryKey: queryKeys.externalObjects.issueSummary(issueId ?? "__none__"),
-    queryFn: () => externalObjectsApi.getIssueSummary(issueId!),
+    queryFn: ({ signal }) => externalObjectsApi.getIssueSummary(issueId!, { signal }),
     enabled,
     staleTime: 60_000,
   });
@@ -445,7 +445,7 @@ export function useProjectExternalObjectSummary(projectId: string | null | undef
   const enabled = externalObjectsFeature.isEnabled && Boolean(projectId);
   const query = useQuery({
     queryKey: queryKeys.externalObjects.projectSummary(projectId ?? "__none__"),
-    queryFn: () => externalObjectsApi.getProjectSummary(projectId!),
+    queryFn: ({ signal }) => externalObjectsApi.getProjectSummary(projectId!, { signal }),
     enabled,
     staleTime: 60_000,
   });

@@ -20,6 +20,7 @@ import { RESTRICTED_WORKSPACE_SOURCE_REASON } from "./workspace-source-restricti
 import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED } from "./plugin-runner-ai-connection.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "./project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "./remote-workspace-environment-reason.js";
+import { SSH_WORKSPACE_PATH_UNAVAILABLE } from "./ssh-workspace-path-reason.js";
 import { NATIVE_PROVIDER_OVERLOADED_CODE } from "./native-runtime/native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE } from "./native-runtime/native-tool-receipt-limit.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
@@ -196,10 +197,14 @@ function isPluginRunnerAiConnectionRequiredBlocker(run: HeartbeatRun, options: R
 }
 
 const WORKSPACE_STORAGE_ENVIRONMENT_REASONS: ReadonlySet<unknown> = new Set([
-  PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE, REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE,
+  PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE, REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE, SSH_WORKSPACE_PATH_UNAVAILABLE,
 ]);
 
-/** The source project's storage cannot serve the agent's environment, refused before dispatch; the task notice names the owner action. */
+/**
+ * The source project's storage cannot serve the agent's environment, or the
+ * SSH user cannot create the environment's remote workspace path, refused
+ * before dispatch; the task notice names the owner action.
+ */
 function isWorkspaceStorageEnvironmentBlocker(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
   if (
     run.status !== "failed" || run.errorCode !== "configuration_incomplete" ||
@@ -232,7 +237,7 @@ function isGitConnectionFailure(run: HeartbeatRun, options: RunFailureReportOpti
   const recovery = asRecord(run.resultJson?.executionRecovery);
   if (recovery?.kind !== "bootstrap" || recovery.providerWorkStarted !== false) return false;
   const validation = asRecord(run.resultJson?.workspaceValidation);
-  if (run.errorCode === "setup_failed") return !validation;
+  if (run.errorCode === "setup_failed" || run.errorCode === "github_auth_required") return !validation;
   if (run.errorCode !== "workspace_validation_failed" || validation?.reason !== "git_worktree_base_materialization_failed") return false;
   const failures = validation.materializationFailures;
   return Array.isArray(failures) && failures.length > 0 && failures.every((failure) => {

@@ -7,6 +7,7 @@ import { seedIssueDetailProjections } from "./issueDetailCache";
 import { isRestoredSavedRead } from "./persisted-query-cache";
 import {
   buildRecentIssueRunWindow,
+  chatHistoryReadKeys,
   issueCommentInputFactsQueryKey,
   issueInputCommentIds,
   recentIssueActivityQueryKey,
@@ -53,11 +54,7 @@ export function hasFreshIssueChatFirstFrame(queryClient: QueryClient, refs: read
     const keys = [
       coreKey(ref),
       recentCommentsKey(ref),
-      recentIssueActivityQueryKey(ref),
-      recentIssueRunWindowQueryKey(ref),
-      queryKeys.issues.interactions(ref),
-      queryKeys.issues.attachments(ref),
-      queryKeys.issues.liveRuns(ref),
+      ...chatHistoryReadKeys(ref),
     ];
     if (!keys.every((key) => isFresh(queryClient, key, now))) return false;
     // The input facts of every saved recent comment, in the batches the chat reads.

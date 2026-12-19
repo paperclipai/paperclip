@@ -3,8 +3,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import type { Agent, DecisionHistoryScope } from "@paperclipai/shared";
 import { attentionApi } from "@/api/attention";
-import { projectsApi } from "@/api/projects";
-import { useNavigate } from "@/lib/router";
+import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { DECISION_HISTORY_OUTCOME_OPTIONS, DECISION_HISTORY_SCOPE_OPTIONS, DEFAULT_DECISION_HISTORY_SCOPE } from "@/lib/coordinator-attention";
 import { CoordinatorDecisionReceipt as Receipt } from "@/components/coordinator/CoordinatorDecisionReceipt";
@@ -17,6 +16,7 @@ type Group = "none" | "task" | "agent" | "project";
 
 /** "Handled for me" is a filter on who the card was for, not an outcome (PAP-749 plan §6). */
 const HANDLED_FOR_ME = "handled_for_me";
+const SEARCH_DEBOUNCE_MS = 200;
 
 /**
  * The Decision history panel of both Decisions pages (PAP-749 plan §3): every
@@ -38,21 +38,29 @@ export function DecisionHistoryPanel({
   afterControls?: ReactNode;
   onReadyChange?: (ready: boolean) => void;
 }) {
-  const navigate = useNavigate();
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [outcome, setOutcome] = useState("");
   const [agentId, setAgentId] = useState("");
   const [projectId, setProjectId] = useState("");
   const [groupBy, setGroupBy] = useState<Group>("none");
   const [sort, setSort] = useState<"newest" | "oldest">("newest");
   const [scope, setScope] = useState<DecisionHistoryScope>(DEFAULT_DECISION_HISTORY_SCOPE);
-  const projects = useQuery({ queryKey: queryKeys.projects.list(companyId), queryFn: () => projectsApi.list(companyId) });
+  useEffect(() => {
+    if (search === "") {
+      setDebouncedSearch("");
+      return;
+    }
+    const timer = setTimeout(() => setDebouncedSearch(search), SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [search]);
+  const projects = useQuery(companyProjectsQuery(companyId));
   const history = useInfiniteQuery({
-    queryKey: [...queryKeys.attention(companyId), "history", { search, outcome, agentId, projectId, sort, scope }],
+    queryKey: [...queryKeys.attention(companyId), "history", { search: debouncedSearch, outcome, agentId, projectId, sort, scope }],
     queryFn: ({ pageParam, signal }) => attentionApi.history(
       companyId,
       {
-        search, agentId, projectId, sort, scope, cursor: pageParam, limit: 40,
+        search: debouncedSearch, agentId, projectId, sort, scope, cursor: pageParam, limit: 40,
         ...(outcome === HANDLED_FOR_ME ? { handledForMe: true } : { outcome }),
       },
       { signal },
@@ -95,14 +103,14 @@ export function DecisionHistoryPanel({
     {waiting ? <p role="status" className="text-sm text-muted-foreground">Loading decisions…</p> : null}
     {historyView.kind === "error" ? <QueryErrorState error={historyView.error} onRetry={historyView.retry} /> : null}
     {!waiting && historyView.kind !== "error" && !items.length && <EmptyState placement="upper"
-      message={scope === "mine" && !search && !outcome && !agentId && !projectId ? "No decisions handled by you or for you yet." : "No decisions match these filters."}
+      message={scope === "mine" && !debouncedSearch && !outcome && !agentId && !projectId ? "No decisions handled by you or for you yet." : "No decisions match these filters."}
       action={scope === "mine" ? "Show everyone's decisions" : undefined}
       onAction={() => setScope("all")}
       hideActionIcon
     />}
     <div className="space-y-4">{[...groups].map(([label, entries]) => <section key={label} className="space-y-3">
       {label && <h3 className="text-sm font-medium text-muted-foreground">{label}</h3>}
-      {entries.map(item => <Receipt key={item.id} item={item} onOpen={navigate} userLabelMap={userLabelMap} showTimestamp />)}
+      {entries.map(item => <Receipt key={item.id} item={item} userLabelMap={userLabelMap} showTimestamp />)}
     </section>)}</div>
     {history.hasNextPage ? <Button variant="outline" disabled={history.isFetchingNextPage} onClick={() => void history.fetchNextPage()}>{history.isFetchingNextPage ? "Loading…" : "Load more decisions"}</Button> : null}
   </div>;

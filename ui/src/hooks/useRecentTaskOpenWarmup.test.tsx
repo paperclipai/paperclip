@@ -207,7 +207,7 @@ describe("useRecentTaskOpenWarmup", () => {
     await settle();
     act(() => root.unmount());
     root = createRoot(container);
-    render({ tasks: tasks(2), navigationKey: "/PAP/dashboard" });
+    render({ tasks: tasks(2), navigationKey: "/ACME/tasks" });
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
   });
@@ -219,7 +219,7 @@ describe("useRecentTaskOpenWarmup", () => {
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
     queryClient.clear();
     vi.setSystemTime(Date.now() + CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS + 1);
-    render({ tasks: tasks(2), navigationKey: "/PAP/dashboard" });
+    render({ tasks: tasks(2), navigationKey: "/ACME/tasks" });
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(2);
     expect(chatBootstrap.mock.calls[1]![1]).toEqual(["id-0", "id-1"]);
@@ -419,6 +419,174 @@ describe("useRecentTaskOpenWarmup", () => {
     expect(chatBootstrap.mock.calls[1]![1]).toEqual(["id-13", "id-14"]);
   });
 
+  it("suppresses unsolicited chat-bootstrap when usePreloadTaskChats unmounts and remounts across All <-> Mine view switches within cooldown", async () => {
+    function AllTasksList({ listTasks }: { listTasks: RecentTaskOpenWarmupTask[] }) {
+      usePreloadTaskChats("company-1", listTasks, true);
+      return null;
+    }
+    function MineTasksList({ listTasks }: { listTasks: RecentTaskOpenWarmupTask[] }) {
+      usePreloadTaskChats("company-1", listTasks, true);
+      return null;
+    }
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AllTasksList listTasks={tasks(10)} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MineTasksList listTasks={tasks(20).slice(10)} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AllTasksList listTasks={tasks(10)} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    vi.setSystemTime(Date.now() + 61_000);
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MineTasksList listTasks={[tasks(20)[0]!, tasks(20)[10]!, tasks(20)[11]!]} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(2);
+    expect(chatBootstrap.mock.calls[1]![1]).toEqual(["id-10", "id-11"]);
+  });
+
+  it("does not latch unrequested page tasks dropped by the shared 10-task budget after cooldown", async () => {
+    const recentTasks = tasks(10);
+    const pageTasks = tasks(20).slice(10);
+
+    function DualMount() {
+      useRecentTaskOpenWarmup({ companyId: "company-1", userId: "user-1", tasks: recentTasks, navigationKey: "/issues" });
+      usePreloadTaskChats("company-1", pageTasks, true);
+      return null;
+    }
+    function PageOnly() {
+      usePreloadTaskChats("company-1", pageTasks, true);
+      return null;
+    }
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <DualMount />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+    const firstBatch = chatBootstrap.mock.calls[0]![1] as string[];
+    const unrequestedPageIds = pageTasks.map((t) => t.id).filter((id) => !firstBatch.includes(id));
+    expect(unrequestedPageIds.length).toBeGreaterThan(0);
+
+    vi.setSystemTime(Date.now() + 61_000);
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <PageOnly />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(2);
+    expect(chatBootstrap.mock.calls[1]![1]).toEqual(unrequestedPageIds);
+  });
+
+  it("isolates usePreloadTaskChats cooldown by cooldownScope so agent conversations still warm within 60s of Tasks", async () => {
+    function TasksList() {
+      usePreloadTaskChats("company-1", tasks(10), true);
+      return null;
+    }
+    function ConversationsSidebar() {
+      usePreloadTaskChats("company-1", tasks(20).slice(10), true, { cooldownScope: "agent-conversations" });
+      return null;
+    }
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TasksList />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ConversationsSidebar />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(2);
+    expect(chatBootstrap.mock.calls[1]![1]).toEqual(tasks(20).slice(10).map((t) => t.id));
+  });
+
+  it("does not record a fresh cooldown when remounting after 60s with tasks still covered by the 5-minute background warm latch", async () => {
+    function AllTasksList({ listTasks }: { listTasks: RecentTaskOpenWarmupTask[] }) {
+      usePreloadTaskChats("company-1", listTasks, true);
+      return null;
+    }
+    function MineTasksList({ listTasks }: { listTasks: RecentTaskOpenWarmupTask[] }) {
+      usePreloadTaskChats("company-1", listTasks, true);
+      return null;
+    }
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AllTasksList key="initial" listTasks={tasks(10)} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    vi.setSystemTime(Date.now() + 61_000);
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AllTasksList key="remount" listTasks={tasks(10)} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MineTasksList listTasks={tasks(20).slice(10)} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(2);
+    expect(chatBootstrap.mock.calls[1]![1]).toEqual(tasks(20).slice(10).map((t) => t.id));
+  });
+
   it("does not re-fire sidebar Recents chat-bootstrap on route/tab hops when companyId, userId, and topTasksKey are unchanged", async () => {
     const recentTasks = tasks(10);
     const pageTasks = tasks(20).slice(10);
@@ -479,7 +647,7 @@ describe("useRecentTaskOpenWarmup", () => {
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
 
-    render({ tasks: tasks(2), navigationKey: "/ACME/dashboard" });
+    render({ tasks: tasks(2), navigationKey: "/ACME/tasks" });
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(2);
     expect(queryClient.getQueryData([...queryKeys.issues.detail("PAP-0"), "core"])).toMatchObject({ id: "id-0" });
@@ -517,6 +685,18 @@ describe("useRecentTaskOpenWarmup", () => {
     await settle();
     expect(chatBootstrap).not.toHaveBeenCalled();
 
+    render({ tasks: tasks(4), navigationKey: "/ACME/decisions" });
+    await settle();
+    expect(chatBootstrap).not.toHaveBeenCalled();
+
+    render({ tasks: tasks(4), navigationKey: "/ACME/dashboard" });
+    await settle();
+    expect(chatBootstrap).not.toHaveBeenCalled();
+
+    render({ tasks: tasks(4), navigationKey: "/ACME/dashboard/live" });
+    await settle();
+    expect(chatBootstrap).not.toHaveBeenCalled();
+
     render({ tasks: tasks(4), navigationKey: "/ACME/issues?view=mine" });
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
@@ -534,10 +714,6 @@ describe("useRecentTaskOpenWarmup", () => {
       "/ACME/inbox/mine",
       "/chats",
       "/ACME/chats/agent-1",
-      "/dashboard",
-      "/ACME/dashboard/live",
-      "/decisions",
-      "/ACME/decisions/queues/approvals",
     ]) {
       expect(isTaskFocusedWarmupRoute(path), path).toBe(true);
     }
@@ -545,6 +721,11 @@ describe("useRecentTaskOpenWarmup", () => {
     for (const path of [
       "/",
       "/ACME",
+      "/dashboard",
+      "/ACME/dashboard",
+      "/ACME/dashboard/live",
+      "/decisions",
+      "/ACME/decisions/queues/approvals",
       "/agents/agent-1/permissions",
       "/ACME/agents/agent-1/permissions",
       "/skills/skill-1",
