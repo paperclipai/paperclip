@@ -305,4 +305,49 @@ describe("useRecentTasks summary dedupe and delta reuse", () => {
     expect(findAllSpy).not.toHaveBeenCalled();
     expect(getQueryStateSpy.mock.calls.length).toBeLessThanOrEqual(3 + 5);
   });
+
+  it("purges warm navigation summaries and removes revoked tasks on resetQueries", async () => {
+    const kept = makeTask("issue-1", "Kept Task");
+    const revoked = makeTask("issue-2", "Revoked Task");
+    recordRecentTask(kept, "user-1", 10);
+    recordRecentTask(revoked, "user-1", 20);
+    summaries.mockResolvedValueOnce([kept, revoked]).mockResolvedValueOnce([kept]);
+
+    await act(async () => root.render(<QueryClientProvider client={cache}><Harness /></QueryClientProvider>));
+    await flush();
+    expect(summaries).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toBe("Revoked Task,Kept Task");
+
+    await act(async () => {
+      await cache.resetQueries({ queryKey: queryKeys.issues.summaries("company-1") });
+    });
+    await flush();
+
+    expect(summaries).toHaveBeenCalledTimes(2);
+    expect(summaries.mock.calls[1]?.[1]).toEqual(["issue-1", "issue-2"]);
+    expect(container.textContent).toBe("Kept Task");
+  });
+
+  it("purges warm navigation summaries on removeQueries", async () => {
+    const t1 = makeTask("issue-1", "Task 1");
+    const t2 = makeTask("issue-2", "Task 2");
+    const t3 = makeTask("issue-3", "Task 3");
+    recordRecentTask(t1, "user-1", 10);
+    recordRecentTask(t2, "user-1", 20);
+    summaries.mockResolvedValueOnce([t1, t2]).mockResolvedValueOnce([t1, t2, t3]);
+
+    await act(async () => root.render(<QueryClientProvider client={cache}><Harness /></QueryClientProvider>));
+    await flush();
+    expect(summaries).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      cache.removeQueries({ queryKey: queryKeys.issues.summaries("company-1") });
+      recordRecentTask(t3, "user-1", 30);
+    });
+    await flush();
+
+    expect(summaries).toHaveBeenCalledTimes(2);
+    expect(summaries.mock.calls[1]?.[1]).toEqual(["issue-1", "issue-2", "issue-3"]);
+    expect(container.textContent).toBe("Task 3,Task 2,Task 1");
+  });
 });

@@ -16,7 +16,10 @@ import {
   updateRecentTaskSnapshots,
   type RecentTaskEntry,
 } from "@/lib/recent-tasks";
-import { fetchRecentTaskSummariesWithDelta } from "./recentTasksSummaryCache";
+import {
+  ensureNavigationSummaryInvalidationSync,
+  fetchRecentTaskSummariesWithDelta,
+} from "./recentTasksSummaryCache";
 import { useLiveSidebarTasks } from "./useLiveSidebarTasks";
 
 type RecentTasksUpdatedDetail = {
@@ -53,6 +56,7 @@ export function useRecentTasks({
     [companyId, userId],
   );
   const queryClient = useQueryClient();
+  ensureNavigationSummaryInvalidationSync(queryClient);
   const [snapshot, setSnapshot] = useState(() => ({
     storageKey,
     entries: storageKey && companyId ? readRecentTasks(storageKey, companyId) : [],

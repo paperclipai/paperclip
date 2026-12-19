@@ -24,9 +24,19 @@ export function ensureNavigationSummaryInvalidationSync(
   const tracker: ClientInvalidationTracker = { epochs: new Map() };
   clientTrackers.set(queryClient, tracker);
   queryClient.getQueryCache().subscribe((event) => {
-    if (event.type !== "updated" || event.action.type !== "invalidate") return;
+    const isResetOrInvalidate =
+      event.type === "updated" &&
+      (event.action.type === "invalidate" ||
+        (event.action.type === "setState" && event.query.state.dataUpdatedAt === 0));
+    if (!isResetOrInvalidate && event.type !== "removed") return;
     const key = event.query.queryKey;
-    if (key[0] !== "issues" || typeof key[1] !== "string" || key[2] !== "summaries") return;
+    if (
+      key[0] !== "issues" ||
+      typeof key[1] !== "string" ||
+      (key.length !== 2 && key[2] !== "summaries")
+    ) {
+      return;
+    }
     const companyId = key[1];
     tracker.epochs.set(companyId, (tracker.epochs.get(companyId) ?? 0) + 1);
     queryClient.removeQueries({ queryKey: ["issues", companyId, "navigation-summary"] });
