@@ -103,7 +103,6 @@ describePostgres("immutable skill version cache", () => {
     const version = f.versions[selection === "pinned" ? 0 : 1]!;
     const options = {
       onlyKeys: new Set([f.key]),
-      materializeMissing: false,
       ...(selection === "pinned" ? { versionSelections: new Map([[f.key, version.id]]) } : {}),
     };
     const service = companySkillService(db);
@@ -111,21 +110,21 @@ describePostgres("immutable skill version cache", () => {
     vi.stubGlobal("fetch", upstream);
 
     const writes = vi.spyOn(fs, "mkdir");
-    const cold = await service.listRuntimeSkillEntries(f.companyId, options);
+    const cold = await service.listReadOnlyRuntimeSkillEntries(f.companyId, options);
     expect(writes).not.toHaveBeenCalled();
     writes.mockRestore();
     expect(cold).toMatchObject([{ key: f.key, versionId: version.id, sourceStatus: "missing" }]);
     await expect(fs.stat(cold[0]!.source)).rejects.toMatchObject({ code: "ENOENT" });
 
     const prepare = async () => {
-      const entries = await service.listRuntimeSkillEntries(f.companyId, { ...options });
+      const entries = await service.listRuntimeSkillEntries(f.companyId, options);
       expect(entries).toMatchObject([{ key: f.key, versionId: version.id, sourceStatus: "available" }]);
       return entries[0]!;
     };
     const prepared = await prepare();
     const access = vi.spyOn(fs, "utimes");
     const read = vi.spyOn(fs, "readFile");
-    const warm = await service.listRuntimeSkillEntries(f.companyId, options);
+    const warm = await service.listReadOnlyRuntimeSkillEntries(f.companyId, options);
     expect(warm).toMatchObject([{ key: f.key, versionId: version.id, sourceStatus: "available", source: prepared.source }]);
     // Browsing must not validate every repository file or extend cache use.
     expect(read.mock.calls.some(([filename]) => String(filename).startsWith(prepared.source + path.sep))).toBe(false);
