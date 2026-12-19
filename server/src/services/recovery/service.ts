@@ -1346,11 +1346,11 @@ export function recoveryService(
           and(
             eq(agentWakeupRequests.companyId, companyId),
             or(
-              eq(agentWakeupRequests.status, "deferred_issue_execution"),
+              sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
               and(
                 eq(agentWakeupRequests.requestedByActorType, "system"),
                 eq(agentWakeupRequests.requestedByActorId, NATIVE_STATUS_COMMITTER_ACTOR_ID),
-                inArray(agentWakeupRequests.status, ["queued", "claimed"]),
+                sql`${agentWakeupRequests.status} IN ('queued', 'claimed')`,
                 isNull(agentWakeupRequests.runId),
               ),
             ),
@@ -2121,7 +2121,7 @@ export function recoveryService(
       .where(
         and(
           eq(agentWakeupRequests.companyId, companyId),
-          eq(agentWakeupRequests.status, "queued"),
+          sql`${agentWakeupRequests.status} = 'queued'`,
           sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
           agentId ? eq(agentWakeupRequests.agentId, agentId) : sql`true`,
         ),
