@@ -2393,7 +2393,7 @@ describe("agent permission routes", () => {
       agentId,
       "skills:create",
       false,
-      null,
+      "board-user",
     );
     expect(mockAccessService.setPrincipalPermission).toHaveBeenCalledWith(
       companyId,
@@ -2405,6 +2405,57 @@ describe("agent permission routes", () => {
     );
     expect(res.body.access.canAssignTasks).toBe(false);
     expect(res.body.access.taskAssignSource).toBe("none");
+  });
+
+  it("revokes skills:create when disabled and restores it when re-enabled", async () => {
+    mockAgentService.updatePermissions
+      .mockResolvedValueOnce({
+        ...baseAgent,
+        permissions: { canCreateAgents: false, canCreateSkills: false, canAssignTasks: true },
+      })
+      .mockResolvedValueOnce({
+        ...baseAgent,
+        permissions: { canCreateAgents: false, canCreateSkills: true, canAssignTasks: true },
+      });
+    mockAccessService.listPrincipalGrants
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ permissionKey: "skills:create", scope: null }]);
+
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "local_implicit",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    });
+
+    const disableRes = await requestApp(app, (baseUrl) => request(baseUrl)
+      .patch(`/api/agents/${agentId}/permissions`)
+      .send({ canCreateAgents: false, canCreateSkills: false, canAssignTasks: true }));
+
+    expect(disableRes.status).toBe(200);
+    expect(mockAccessService.setPrincipalPermission).toHaveBeenCalledWith(
+      companyId,
+      "agent",
+      agentId,
+      "skills:create",
+      false,
+      "board-user",
+    );
+
+    const enableRes = await requestApp(app, (baseUrl) => request(baseUrl)
+      .patch(`/api/agents/${agentId}/permissions`)
+      .send({ canCreateAgents: false, canCreateSkills: true, canAssignTasks: true }));
+
+    expect(enableRes.status).toBe(200);
+    expect(mockAccessService.setPrincipalPermission).toHaveBeenCalledWith(
+      companyId,
+      "agent",
+      agentId,
+      "skills:create",
+      true,
+      "board-user",
+    );
   });
 
   it("keeps task assignment enabled when agent creation privilege is enabled", async () => {

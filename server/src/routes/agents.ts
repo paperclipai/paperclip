@@ -5566,8 +5566,16 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (req.body.canCreateAgents === false) {
       await access.setPrincipalPermission(agent.companyId, "agent", agent.id, "agents:create", false, null);
     }
-    if (req.body.canCreateSkills === false) {
-      await access.setPrincipalPermission(agent.companyId, "agent", agent.id, "skills:create", false, null);
+    const grantedByUserId = req.actor.type === "board" ? (req.actor.userId ?? null) : null;
+    if (typeof req.body.canCreateSkills === "boolean") {
+      await access.setPrincipalPermission(
+        agent.companyId,
+        "agent",
+        agent.id,
+        "skills:create",
+        req.body.canCreateSkills,
+        grantedByUserId,
+      );
     }
     await access.setPrincipalPermission(
       agent.companyId,
@@ -5575,7 +5583,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       agent.id,
       "tasks:assign",
       effectiveCanAssignTasks,
-      req.actor.type === "board" ? (req.actor.userId ?? null) : null,
+      grantedByUserId,
     );
 
     const actor = getActorInfo(req);
