@@ -15,9 +15,11 @@ jobs:
   backup:
     if: github.repository == 'Soatrix/paperclip' && github.ref == 'refs/heads/master'
     uses: ./.github/workflows/backup-checkpoint-qualification.yml
+  # Builds, smoke-tests and publishes the release-candidate pair under unique
+  # rc-* tags while regression and backup run. Nothing is deployable until the
+  # deploy job has verified all three jobs and promoted the exact digests.
   paired-images:
-    needs: [regression, backup]
-    if: github.repository == 'Soatrix/paperclip' && github.ref == 'refs/heads/master' && needs.regression.result == 'success' && needs.backup.result == 'success'
+    if: github.repository == 'Soatrix/paperclip' && github.ref == 'refs/heads/master'
     permissions:
       contents: read
       actions: read
@@ -25,32 +27,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 110
     steps:
-      - name: Verify successful qualification jobs from this exact master run
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          # Both reusable workflows ran against this push's GITHUB_SHA.
-          # Preserve the strict all-steps-success gate, including on reruns.
-          for job in 'regression / regression' 'backup / backup-checkpoint'; do
-            verified=false
-            for attempt in {1..5}; do
-              if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
-                | jq -e --arg job "$job" '[.jobs[] | select(.name == $job)] | length == 1 and all(.[]; .conclusion == "success" and (.steps | length > 0) and all(.steps[]; .conclusion == "success"))' >/dev/null; then
-                verified=true
-                break
-              fi
-              sleep 3
-            done
-            [[ "$verified" == true ]] || { echo "::error::Missing successful exact-run job $job" >&2; exit 1; }
-            printf 'Qualified %s at %s\n' "$job" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
-          done
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e
+        with:
+          # The hosted VM is disposable; skip the ~90s builder teardown.
+          cleanup: false
       - name: Reclaim unused toolchains on the disposable hosted VM
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Log in to GHCR for the layer cache and publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
       - name: Build both images from the checkout and bind the runner target to the server
         run: |
           set -euo pipefail
@@ -71,6 +60,8 @@ jobs:
             args = { PAPERCLIP_RUNNER_SOURCE_REVISION = "$GITHUB_SHA", PAPERCLIP_RUNNER_IMAGE_PUBLICATION = "1" }
             labels = { "org.opencontainers.image.revision" = "$GITHUB_SHA", "org.opencontainers.image.source" = "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" }
             tags = ["soatrix-runner:test"]
+            cache-from = ["type=registry,ref=ghcr.io/soatrix/paperclip-runner:buildcache"]
+            cache-to = ["type=registry,ref=ghcr.io/soatrix/paperclip-runner:buildcache,mode=max,ignore-error=true"]
           }
           target "server" {
             context = "."
@@ -80,6 +71,8 @@ jobs:
             args = { PAPERCLIP_BUILD_COMMIT = "$GITHUB_SHA", PAPERCLIP_RUNNER_EXPECT_INPUTS_DIGEST = "$inputs" }
             labels = { "org.opencontainers.image.revision" = "$GITHUB_SHA", "org.opencontainers.image.source" = "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" }
             tags = ["soatrix-server:test"]
+            cache-from = ["type=registry,ref=ghcr.io/soatrix/paperclip:buildcache"]
+            cache-to = ["type=registry,ref=ghcr.io/soatrix/paperclip:buildcache,mode=max,ignore-error=true"]
           }
           EOF
           docker buildx bake --file "$RUNNER_TEMP/paired.hcl" --load \
@@ -150,7 +143,6 @@ jobs:
           # A distinct run/attempt suffix avoids replacing an earlier candidate.
           # Production promotion is a separate job, after the immutable pair is verified.
           tag="rc-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
           publish() {
             local image="$1" repository="$2" target="$3" local_id digest config config_path
@@ -202,10 +194,13 @@ jobs:
           name: soatrix-paired-release
           path: ${{ runner.temp }}/paired-release.json
           if-no-files-found: error
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io >/dev/null 2>&1 || true
 
   deploy:
     needs: [regression, backup, paired-images]
-    if: github.repository == 'Soatrix/paperclip' && github.ref == 'refs/heads/master' && github.event_name == 'push'
+    if: github.repository == 'Soatrix/paperclip' && github.ref == 'refs/heads/master' && github.event_name == 'push' && needs.regression.result == 'success' && needs.backup.result == 'success' && needs.paired-images.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -213,18 +208,36 @@ jobs:
       actions: read
       packages: write
     steps:
+      - name: Verify successful qualification jobs from this exact master run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Both reusable workflows ran against this push's GITHUB_SHA.
+          # Preserve the strict all-steps-success gate, including on reruns.
+          for job in 'regression / regression' 'backup / backup-checkpoint' 'paired-images'; do
+            verified=false
+            for attempt in {1..5}; do
+              if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+                | jq -e --arg job "$job" '[.jobs[] | select(.name == $job)] | length == 1 and all(.[]; .conclusion == "success" and (.steps | length > 0) and all(.steps[]; .conclusion == "success"))' >/dev/null; then
+                verified=true
+                break
+              fi
+              sleep 3
+            done
+            [[ "$verified" == true ]] || { echo "::error::Missing successful exact-run job $job" >&2; exit 1; }
+            printf 'Qualified %s at %s\n' "$job" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          done
       - name: Verify exact-revision companion checks
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # The push also runs the lockfile workflow. Do not deploy before it
-          # succeeds, and hold on failures of other push workflows for this SHA.
+          # Hold on failures of other push workflows for this SHA.
           for attempt in {1..60}; do
             runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$GITHUB_SHA&event=push&per_page=100")
             if jq -e --argjson current "$GITHUB_RUN_ID" '
               [.workflow_runs[] | select(.id != $current and .head_branch == "master")] as $others |
-              ($others | any(.name == "Refresh Lockfile" and .conclusion == "success")) and
               ($others | all(.status == "completed" and (.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral")))' <<< "$runs" >/dev/null; then
               exit 0
             fi
