@@ -573,6 +573,7 @@ databaseSuite("Core plugin Runner task lifecycle", () => {
       }, create);
       if (!provenStopped) {
         await expect(attempt).rejects.toThrow("Sandbox creation has already transferred ownership");
+        await expect(attempt).rejects.toMatchObject({ code: "sandbox_creation_ownership_transferred" });
         expect(create).not.toHaveBeenCalled();
         return;
       }
@@ -582,6 +583,27 @@ databaseSuite("Core plugin Runner task lifecycle", () => {
     } finally {
       svcSpy.mockRestore();
     }
+  });
+
+  it("refuses a second creation for an unattached prior operation with its own error code", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Unattached creation", issuePrefix: `U${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Fixture", adapterType: "paperclip_runner" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "manual", status: "running" });
+    await db.insert(environments).values({ id: environmentId, name: `Unattached ${environmentId}`, driver: "plugin", status: "active", config: { pluginKey: pluginId, driverKey: "tasks", driverConfig: {} } });
+    const provider = `plugin:${pluginId}:tasks`;
+    await db.insert(sandboxCreationOperations).values({
+      id: randomUUID(), companyId, environmentId, originalEnvironmentId: environmentId, runId, requestKey: "run",
+      provider, pluginId, driverKey: "tasks", state: "pending", config: {}, metadata: { runnerTaskLease: true }, nextAttemptAt: new Date(),
+    });
+    const create = vi.fn(async () => ({ providerLeaseId: "new-task", metadata: {} }));
+    const attempt = createOwnedSandbox(db, {
+      companyId, environmentId, heartbeatRunId: runId, issueId: null, executionWorkspaceId: null,
+      provider, pluginId, driverKey: "tasks", config: {}, metadata: { runnerTaskLease: true },
+    }, create);
+    await expect(attempt).rejects.toThrow("Sandbox creation requires reconciliation before another attempt");
+    await expect(attempt).rejects.toMatchObject({ code: "sandbox_creation_reconciliation_required" });
+    expect(create).not.toHaveBeenCalled();
   });
 
 });
