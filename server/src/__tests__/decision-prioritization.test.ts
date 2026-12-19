@@ -23,7 +23,7 @@ function makeItem(overrides: Partial<AttentionItem> = {}): AttentionItem {
       metadata: {},
     },
     whyNow: "Needs review",
-    decisionVerbs: ["approve"],
+    decisionVerbs: [{ id: "approve", label: "Approve", description: null }],
     inlineResolvable: true,
     entryRule: "open",
     exitRule: "answered",
@@ -37,16 +37,18 @@ function makeItem(overrides: Partial<AttentionItem> = {}): AttentionItem {
     updatedAt: "2026-12-18T12:00:00.000Z",
     relatedIssue: null,
     audience: {
-      bucket: "mine",
-      reason: "direct_addressee",
-      addresseeUserId: "user-1",
-      addresseeAgentId: null,
-      claimedByUserId: null,
+      kind: "user",
+      userId: "user-1",
+      reason: "addressee",
     },
     stale: null,
     required: false,
+    changeFingerprint: "fp-1",
+    closeModes: [],
+    obligationKey: null,
+    obligationLeadId: null,
     expiresAt: null,
-    originAgentId: null,
+    ruleKey: null,
     originAgentName: null,
     project: null,
     workspace: null,
@@ -110,7 +112,7 @@ describe("decision-prioritization", () => {
     });
     const staleHigh = makeItem({
       id: "stale",
-      stale: { reason: "idle", staleAt: "2026-12-01T00:00:00.000Z" },
+      stale: { reason: "aged" },
       priority: { score: 3.0, quickUnblock: true, quickUnblockProb: 1.0, scoredAt: "2026-12-18T14:00:00.000Z", profileVersion: 1 },
     });
 
@@ -135,13 +137,13 @@ describe("decision-prioritization", () => {
       id: "due-light-blocker",
       sourceKind: "blocker_attention",
       decideBy: "today",
-      detail: { kind: "blocker", blockedTaskCount: 1, ownerName: null, reason: null },
+      detail: { kind: "blocker", blockingIssue: null, blockedTaskCount: 1, images: [] },
     });
     const dueTodayHeavyBlocker = makeItem({
       id: "due-heavy-blocker",
       sourceKind: "blocker_attention",
       decideBy: "today",
-      detail: { kind: "blocker", blockedTaskCount: 4, ownerName: null, reason: null },
+      detail: { kind: "blocker", blockingIssue: null, blockedTaskCount: 4, images: [] },
     });
     const ordinaryHigh = makeItem({
       id: "ordinary-high",
@@ -150,13 +152,13 @@ describe("decision-prioritization", () => {
     const undatedHeavyBlocker = makeItem({
       id: "undated-heavy-blocker",
       sourceKind: "blocker_attention",
-      detail: { kind: "blocker", blockedTaskCount: 12, ownerName: null, reason: null },
+      detail: { kind: "blocker", blockingIssue: null, blockedTaskCount: 12, images: [] },
       priority: { score: 1.5, quickUnblock: false, quickUnblockProb: 0.1, scoredAt: "2026-12-18T14:00:00.000Z", profileVersion: 1 },
     });
     const undatedLightBlocker = makeItem({
       id: "undated-light-blocker",
       sourceKind: "blocker_attention",
-      detail: { kind: "blocker", blockedTaskCount: 2, ownerName: null, reason: null },
+      detail: { kind: "blocker", blockingIssue: null, blockedTaskCount: 2, images: [] },
       priority: { score: 1.5, quickUnblock: false, quickUnblockProb: 0.1, scoredAt: "2026-12-18T14:00:00.000Z", profileVersion: 1 },
     });
 
@@ -175,6 +177,47 @@ describe("decision-prioritization", () => {
       "undated-heavy-blocker",
       "undated-light-blocker",
     ]);
+  });
+
+  it("maintains strict transitivity when blockers mix with ordinary cards in the same tier", () => {
+    const oldHeavyBlocker = makeItem({
+      id: "old-heavy-blocker",
+      sourceKind: "blocker_attention",
+      activityAt: "2026-12-18T10:00:00.000Z",
+      detail: { kind: "blocker", blockingIssue: null, blockedTaskCount: 10, images: [] },
+      priority: null,
+    });
+    const midOrdinary = makeItem({
+      id: "mid-ordinary",
+      sourceKind: "issue_thread_interaction",
+      activityAt: "2026-12-18T11:00:00.000Z",
+      priority: null,
+    });
+    const newLightBlocker = makeItem({
+      id: "new-light-blocker",
+      sourceKind: "blocker_attention",
+      activityAt: "2026-12-18T12:00:00.000Z",
+      detail: { kind: "blocker", blockingIssue: null, blockedTaskCount: 1, images: [] },
+      priority: null,
+    });
+
+    const permutations = [
+      [oldHeavyBlocker, midOrdinary, newLightBlocker],
+      [oldHeavyBlocker, newLightBlocker, midOrdinary],
+      [midOrdinary, oldHeavyBlocker, newLightBlocker],
+      [midOrdinary, newLightBlocker, oldHeavyBlocker],
+      [newLightBlocker, oldHeavyBlocker, midOrdinary],
+      [newLightBlocker, midOrdinary, oldHeavyBlocker],
+    ];
+
+    for (const input of permutations) {
+      const sorted = [...input].sort((a, b) => comparePriorityItems(a, b, now, fallbackCompare));
+      expect(sorted.map((item) => item.id)).toEqual([
+        "old-heavy-blocker",
+        "new-light-blocker",
+        "mid-ordinary",
+      ]);
+    }
   });
 
   it("changes card fingerprint when updatedAt or retentionVersion changes", () => {

@@ -1,11 +1,14 @@
+import { randomUUID } from "node:crypto";
 import { and, desc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import {
   agents,
   approvals,
+  budgetReservations,
   companies,
   companyDecisionModels,
   companyFastResponses,
   companySecrets,
+  decisionInvocations,
   decisions,
   issues,
   issueThreadInteractions,
@@ -19,6 +22,7 @@ import {
   aiConnectionMetadataSchema,
   attentionCardType,
   centsToUnits,
+  unitsToCents,
   type AttentionItem,
   type AttentionPrioritizationMeta,
   type AttentionPriorityScore,
@@ -27,6 +31,7 @@ import {
 } from "@paperclipai/shared";
 import { withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { aiConnectionService } from "./ai-connections.js";
+import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
 import { budgetServiceInTransaction } from "./budgets.js";
 import { createCostEventInTransaction } from "./costs.js";
 import {
@@ -35,7 +40,11 @@ import {
 } from "./decision-models.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { runTextGenerationProvider, type FastResponseOutcome } from "./fast-response-provider.js";
+import {
+  fastResponseReceipt,
+  runTextGenerationProvider,
+  type FastResponseOutcome,
+} from "./fast-response-provider.js";
 import { instanceSettingsService } from "./instance-settings.js";
 
 export const attentionUserPriorityFeature = defineDecisionFeature("attention.user_priority", {
@@ -193,8 +202,10 @@ export function comparePriorityItems(
   const leftBlocked = blockedTaskWeight(left);
   const rightBlocked = blockedTaskWeight(right);
   const compareWithinBlockerTier = () => {
-    if (leftBlocked !== null && rightBlocked !== null && leftBlocked !== rightBlocked) {
-      return rightBlocked - leftBlocked;
+    const leftWeight = leftBlocked ?? -1;
+    const rightWeight = rightBlocked ?? -1;
+    if (leftWeight !== rightWeight) {
+      return rightWeight - leftWeight;
     }
     return fallbackCompare(left, right);
   };
@@ -960,12 +971,12 @@ export function decisionPrioritizationService(
       if (recentCount === undefined) {
         const [{ count }] = await db
           .select({ count: sql<number>`count(*)::int` })
-          .from(userAttentionScores)
+          .from(decisionInvocations)
           .where(
             and(
-              eq(userAttentionScores.companyId, row.companyId),
-              eq(userAttentionScores.status, "scored"),
-              gte(userAttentionScores.scoredAt, new Date(now.getTime() - MS_PER_HOUR)),
+              eq(decisionInvocations.companyId, row.companyId),
+              eq(decisionInvocations.feature, attentionUserPriorityFeature.id),
+              gte(decisionInvocations.startedAt, new Date(now.getTime() - MS_PER_HOUR)),
             ),
           );
         recentCount = count ?? 0;
@@ -1162,31 +1173,54 @@ export function decisionPrioritizationService(
       return null;
     }
 
-    // Check company budget admission before calling provider.
-    const admitted = await withOperationAccountingTransaction(db, companyId, async (tx) => {
+    // Atomically check company budget admission and reserve funds before calling provider.
+    const admission = await withOperationAccountingTransaction(db, companyId, async (tx) => {
       const [company] = await tx
         .select({ status: companies.status })
         .from(companies)
         .where(eq(companies.id, companyId))
         .for("share");
-      if (!company || company.status !== "active") return false;
+      if (!company || company.status !== "active") return null;
       const { block, policies, observations } = await budgetServiceInTransaction(
         tx,
         [],
       ).evaluateAdmission(companyId, null, {});
-      if (block) return false;
+      if (block) return null;
+      const amount = policies.reduce((max, policy) => {
+        const units = centsToUnits(policy.reservationCents);
+        return units > max ? units : max;
+      }, 0n);
       for (const [index, policy] of policies.entries()) {
         const committed =
           centsToUnits(observations[index]!.ledgerCents) +
           centsToUnits(observations[index]!.effectiveHeldCents);
-        if (committed >= centsToUnits(policy.amount)) return false;
+        if (
+          committed >= centsToUnits(policy.amount) ||
+          committed + amount > centsToUnits(policy.amount)
+        ) {
+          return null;
+        }
       }
-      return true;
+      if (signal?.aborted) return null;
+      const reservationSourceId = randomUUID();
+      const startedAt = nowFn();
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
+      await tx.insert(budgetReservations).values({
+        companyId,
+        decisionInvocationId: reservationSourceId,
+        agentId: null,
+        projectId: null,
+        amountCents: unitsToCents(amount),
+        providerStartedAt: startedAt,
+      });
+      await queueBudgetEvaluation(tx, { companyId, agentId: null, projectId: null });
+      return { reservationSourceId, startedAt };
     });
-    if (!admitted) return null;
+    if (!admission) return null;
 
-    const startedAt = nowFn();
+    const { reservationSourceId, startedAt } = admission;
     let outcome: FastResponseOutcome;
+    let providerThrew = false;
     try {
       outcome = await textProvider({
         metadata,
@@ -1201,19 +1235,31 @@ export function decisionPrioritizationService(
         accept: (text) => text.trim().length >= 20 && text.trim().length <= 2_000,
       });
     } catch {
-      return null;
+      providerThrew = true;
+      outcome = {
+        errorCode: "provider_failed",
+        noProviderWork: true,
+        receipt: fastResponseReceipt(),
+      };
     }
 
-    // Settle cost event into the ledger attributed to this user.
+    // Settle actual cost into the ledger and settle or release the reservation (including on failure).
     const receipt = outcome.receipt;
-    if (!outcome.noProviderWork) {
-      await withOperationAccountingTransaction(db, companyId, async (tx, publications) => {
+    const finishedAt = nowFn();
+    await withOperationAccountingTransaction(db, companyId, async (tx, publications) => {
+      const releaseHold = Boolean(outcome.noProviderWork) || providerThrew;
+      if (!releaseHold) {
         await createCostEventInTransaction(
           tx,
           companyId,
           {
             usageKind: "decision",
             responsibleUserId: userId,
+            agentId: null,
+            issueId: null,
+            projectId: null,
+            heartbeatRunId: null,
+            idempotencyKey: `decision-profile:${reservationSourceId}`,
             provider: metadata.provider,
             biller: metadata.provider,
             billingType: "metered_api",
@@ -1230,8 +1276,23 @@ export function decisionPrioritizationService(
           publications,
           { actorType: "system", actorId: "paperclip-decision-profile", agentId: null },
         );
-      });
-    }
+      }
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
+      await tx
+        .update(budgetReservations)
+        .set({
+          state: releaseHold ? "released" : "settled",
+          settledAt: finishedAt,
+        })
+        .where(
+          and(
+            eq(budgetReservations.companyId, companyId),
+            eq(budgetReservations.decisionInvocationId, reservationSourceId),
+            eq(budgetReservations.state, "held"),
+          ),
+        );
+      await queueBudgetEvaluation(tx, { companyId, agentId: null, projectId: null });
+    });
 
     return outcome.text ? outcome.text.trim() : null;
   }
