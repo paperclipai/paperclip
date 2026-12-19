@@ -2944,6 +2944,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         agentId: ctx.agentId,
         runId,
         issueId: ctx.issueId,
+        gatewayId: ctx.gatewayId,
         applicationId: ctx.applicationId,
         connectionId: ctx.connectionId,
         catalogEntryId: ctx.catalogEntryId,

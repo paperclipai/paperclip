@@ -1,7 +1,7 @@
 import { filterConnectionManagementRows, connectionManagementGuard, connectionRequestContext, connectionRequestUserId, requiredConnectionUserAction } from "./connection-management-authz.js";
 import { assertSupportSessionMayMintCredentials, isCloudSupportSession, SUPPORT_SESSION_GOOGLE_DATA_CODE } from "../services/cloud-support-session.js";
 import { Router, type Request, type Response } from "express";
-import { and, desc, eq, gte, ilike, inArray, lt, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, ilike, inArray, lt, ne, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, companies, toolApplications, toolCallEvents, toolConnections, toolInvocations, toolRuntimeSlots } from "@paperclipai/db";
 import {
@@ -23,12 +23,13 @@ import { authorizationDeniedDetails } from "../services/authorization.js";
 import { listConnectionLifecycleEvents } from "../services/tool-connection-activity.js";
 import { logger } from "../middleware/logger.js";
 
-const TOOL_ACTIVITY_EVENT_TYPES = [
+export const TOOL_ACTIVITY_EVENT_TYPES = [
   "call_completed",
   "call_failed",
   "call_denied",
   "approval_requested",
   "approval_resolved",
+  "policy_decision",
 ] as const;
 
 const TOOL_GATEWAY_WINDOWS: Record<string, number | null> = {
@@ -304,36 +305,45 @@ function toolActivityAction(eventType: string): string {
   return `tool_gateway.${eventType}`;
 }
 
-function normalizedAuditOutcome(
+export function normalizedAuditOutcome(
   eventType: string,
   outcome: string,
   decision: string | null,
 ) {
-  if (eventType === "approval_requested") return "asked_first";
+  if (eventType === "approval_requested" || (eventType === "policy_decision" && decision === "require_approval")) {
+    return "asked_first";
+  }
   if (decision === "defer_runtime") return "waiting";
-  if (eventType === "call_denied" || outcome === "denied" || decision === "deny") return "blocked";
   if (eventType === "call_failed" || ["failure", "timeout", "cancelled"].includes(outcome)) return "failed";
+  if (eventType === "call_denied" || outcome === "denied" || decision === "deny") return "blocked";
   if (eventType === "call_completed" || eventType === "approval_resolved" || outcome === "success" || decision === "allow") return "allowed";
   return "unknown";
 }
 
-function outcomeCondition(outcome: string) {
+export function outcomeCondition(outcome: string) {
   if (outcome === "allowed") {
     return or(
       eq(toolCallEvents.eventType, "call_completed"),
       and(eq(toolCallEvents.eventType, "approval_resolved"), eq(toolCallEvents.outcome, "success")),
-      eq(toolCallEvents.decision, "allow"),
+      and(eq(toolCallEvents.decision, "allow"), ne(toolCallEvents.eventType, "policy_decision")),
     );
   }
   if (outcome === "blocked" || outcome === "denied") {
     return or(
       eq(toolCallEvents.eventType, "call_denied"),
       eq(toolCallEvents.outcome, "denied"),
-      eq(toolCallEvents.decision, "deny"),
+      and(
+        eq(toolCallEvents.decision, "deny"),
+        ne(toolCallEvents.eventType, "call_failed"),
+        notInArray(toolCallEvents.outcome, ["failure", "timeout", "cancelled"]),
+      ),
     );
   }
   if (outcome === "asked_first" || outcome === "approval") {
-    return eq(toolCallEvents.eventType, "approval_requested");
+    return or(
+      eq(toolCallEvents.eventType, "approval_requested"),
+      and(eq(toolCallEvents.eventType, "policy_decision"), eq(toolCallEvents.decision, "require_approval")),
+    );
   }
   if (outcome === "waiting" || outcome === "deferred") {
     return eq(toolCallEvents.decision, "defer_runtime");
@@ -885,6 +895,10 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
       const conditions = [
         eq(toolCallEvents.companyId, companyId),
         inArray(toolCallEvents.eventType, TOOL_ACTIVITY_EVENT_TYPES),
+        or(
+          ne(toolCallEvents.eventType, "policy_decision"),
+          inArray(toolCallEvents.decision, ["deny", "require_approval"]),
+        )!,
       ];
       if (windowStartedAt) conditions.push(gte(toolCallEvents.createdAt, windowStartedAt));
       if (cursor) {
