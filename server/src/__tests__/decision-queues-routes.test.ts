@@ -14,6 +14,7 @@ import {
   decisionQueues,
   decisionTriage,
   decisionTriageEvents,
+  issueComments,
   issueThreadInteractions,
   issueWorkProducts,
   issues,
@@ -542,5 +543,71 @@ describeEmbeddedPostgres("decision queue routes", () => {
       .send({ sourceKind: "approval", sourceId: randomUUID() })
       .expect(404);
     expect(unauthorized.body).toEqual(missing.body);
+  });
+
+  it("gates a mention queue item on the comment's issue visibility", async () => {
+    const { companyId, issueId } = await seed();
+    const hiddenId = randomUUID();
+    await db.insert(issues).values({
+      id: hiddenId,
+      companyId,
+      identifier: "DQC-2",
+      title: "Hidden target",
+      status: "todo",
+      hiddenAt: new Date(),
+    });
+    const [visibleComment] = await db.insert(issueComments).values({
+      companyId,
+      issueId,
+      body: "ping [@board](user://board-user)",
+    }).returning({ id: issueComments.id });
+    const [hiddenComment] = await db.insert(issueComments).values({
+      companyId,
+      issueId: hiddenId,
+      body: "ping [@board](user://board-user)",
+    }).returning({ id: issueComments.id });
+    const board = app(boardActor(companyId));
+    await request(board).post(`/api/companies/${companyId}/decision-queues`)
+      .send({ key: "mentions", title: "Mentions" }).expect(201);
+    await request(board).post(`/api/companies/${companyId}/decision-queues/mentions/items`)
+      .send({ sourceKind: "mention", sourceId: `${visibleComment.id}:board-user` }).expect(201);
+    await request(board).post(`/api/companies/${companyId}/decision-queues/mentions/items`)
+      .send({ sourceKind: "mention", sourceId: `${visibleComment.id}:someone-else` }).expect(404);
+    await request(app(boardActor(companyId, "other-user")))
+      .post(`/api/companies/${companyId}/decision-queues/mentions/items`)
+      .send({ sourceKind: "mention", sourceId: `${visibleComment.id}:board-user` }).expect(404);
+    await request(board).post(`/api/companies/${companyId}/decision-queues/mentions/items`)
+      .send({ sourceKind: "mention", sourceId: `${hiddenComment.id}:board-user` }).expect(404);
+    await request(board).post(`/api/companies/${companyId}/decision-queues/mentions/items`)
+      .send({ sourceKind: "mention", sourceId: randomUUID() }).expect(404);
+  });
+
+  it("binds mention retention to a mentioned recipient", async () => {
+    const { companyId, issueId } = await seed();
+    const [comment] = await db.insert(issueComments).values({
+      companyId,
+      issueId,
+      body: "hey [@board](user://board-user)",
+    }).returning({ id: issueComments.id });
+
+    await request(app(boardActor(companyId, "board-user")))
+      .patch(`/api/companies/${companyId}/decision-retention/mention/${comment.id}:board-user`)
+      .send({ keep: true })
+      .expect(200);
+
+    await request(app(boardActor(companyId, "other-user")))
+      .patch(`/api/companies/${companyId}/decision-retention/mention/${comment.id}:other-user`)
+      .send({ keep: true })
+      .expect(404);
+
+    await request(app(boardActor(companyId, "board-user")))
+      .patch(`/api/companies/${companyId}/decision-retention/mention/${comment.id}:other-user`)
+      .send({ keep: true })
+      .expect(404);
+
+    await request(app(boardActor(companyId, "board-user")))
+      .patch(`/api/companies/${companyId}/decision-retention/mention/${comment.id}`)
+      .send({ keep: true })
+      .expect(404);
   });
 });

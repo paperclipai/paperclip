@@ -18,6 +18,7 @@ import {
   decisions,
   heartbeatRuns,
   issueApprovals,
+  issueComments,
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
@@ -27,11 +28,13 @@ import type {
   AttentionItem,
   AttentionSourceKind,
 } from "@paperclipai/shared";
+import { extractUserMentionIds } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { logActivity } from "./activity-log.js";
 import type { AuthorizationActor } from "./authorization.js";
 import {
   canReadDecisionSource,
+  parseMentionSourceId,
   type DecisionMutationActor,
 } from "./decision-queues.js";
 
@@ -322,7 +325,7 @@ export function decisionRetentionService(
       approval: "approvals", join_request: "join_requests", decision: "decisions",
       issue_thread_interaction: "issue_thread_interactions", recovery_action: "issue_recovery_actions",
       failed_run: "heartbeat_runs", productivity_review: "issues", blocker_attention: "issues", review: "issues",
-      budget_alert: "budget_incidents", agent_error_alert: "agents",
+      budget_alert: "budget_incidents", agent_error_alert: "agents", mention: "issue_comments",
     };
     const existingState = () => database.select({ id: decisionRetention.id }).from(decisionRetention).where(and(
       eq(decisionRetention.companyId, input.companyId), eq(decisionRetention.sourceKind, input.sourceKind),
@@ -352,6 +355,31 @@ export function decisionRetentionService(
       if (!source || (!await existingState() && source.status !== ATTENTION_AGENT_ERROR_STATUS)) throw notFound("Attention source not found");
       await decisionRetentionService(database).syncItems(input.companyId, [{
         sourceKind: input.sourceKind, subject: { id: input.sourceId }, activityAt: source.updatedAt.toISOString(),
+      }]);
+      return;
+    }
+    if (input.sourceKind === "mention") {
+      const parsed = parseMentionSourceId(input.sourceId);
+      if (!parsed || !input.actor.userId || parsed.userId !== input.actor.userId) {
+        throw notFound("Attention source not found");
+      }
+      const [comment] = await database.select().from(issueComments).where(and(
+        eq(issueComments.companyId, input.companyId),
+        eq(issueComments.id, parsed.commentId),
+        isNull(issueComments.deletedAt),
+      )).for("update");
+      if (!comment) throw notFound("Attention source not found");
+      if (!extractUserMentionIds(comment.body).includes(parsed.userId)) {
+        throw notFound("Attention source not found");
+      }
+      if (!await existingState()) {
+        const [visible] = await database.select({ id: issues.id }).from(issues).where(and(
+          eq(issues.companyId, input.companyId), eq(issues.id, comment.issueId), attentionIssueCondition(false),
+        ));
+        if (!visible) throw notFound("Attention source not found");
+      }
+      await decisionRetentionService(database).syncItems(input.companyId, [{
+        sourceKind: input.sourceKind, subject: { id: input.sourceId }, activityAt: comment.updatedAt.toISOString(),
       }]);
       return;
     }
