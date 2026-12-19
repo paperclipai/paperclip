@@ -1006,6 +1006,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         runtimeMode: r.runtimeMode,
         hasStoredOutput: r.hasStoredOutput,
         logBytes: r.logBytes,
+        usageJson: r.usageJson,
       });
     }
     for (const r of liveRuns ?? []) {
@@ -1018,6 +1019,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         hasStoredOutput: map.get(r.id)?.hasStoredOutput,
         logBytes: r.logBytes,
         lastOutputBytes: r.lastOutputBytes,
+        usageJson: map.get(r.id)?.usageJson,
       });
     }
     if (activeRun) {
@@ -1029,6 +1031,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         runtimeMode: activeRun.runtimeMode,
         logBytes: activeRun.logBytes,
         lastOutputBytes: activeRun.lastOutputBytes,
+        usageJson: map.get(activeRun.id)?.usageJson,
       });
     }
     if (settlingRun && !map.has(settlingRun.id)) map.set(settlingRun.id, settlingRun);

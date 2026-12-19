@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { HeartbeatRunEvent } from "@paperclipai/shared";
 import { nativeRunEventsToTranscript } from "./native-run-events";
 import { buildTurnTimelineRows, omitProgressRepeatedByResponse, paperclipRunnerFinalResponse, paperclipRunnerTimelineItems, settledRunChildren, transcriptToTaskChatItems } from "../task-chat/transcript-adapter";
+import { statusNoticePresentation } from "../task-chat/status-notice-presentation";
 
 const RUN_ID = "10000000-0000-4000-8000-000000000001";
 
@@ -36,7 +37,7 @@ function event(
         schemaVersion: 1,
         priority: 1,
         emittedAt: `2026-08-25T18:00:${String(seq).padStart(2, "0")}.000Z`,
-        payload,
+        payload: eventType === "usage.reported" ? { provider: "opencode", ...payload } : payload,
       },
     },
     createdAt: new Date("2026-08-25T18:00:00.000Z"),
@@ -72,6 +73,62 @@ function runResult(summary: string): Record<string, unknown> {
     artifacts: [],
   };
 }
+
+it.each(["codex", "acpx"])('does not present %s last values as a run total', provider => {
+  const transcript = nativeRunEventsToTranscript([
+    event(1, "usage.reported", { provider, runDeltaAvailable: true, runDelta: { inputTokens: 100, outputTokens: 10 } }),
+    event(2, "usage.reported", { provider, runDeltaAvailable: true, runDelta: { inputTokens: 150, outputTokens: 20 } }),
+  ]);
+  expect(transcript.some(entry => entry.kind === "result")).toBe(false);
+  expect(transcript).toContainEqual(expect.objectContaining({ kind: "provider_activity", title: "Token usage unknown" }));
+});
+
+it("shows unknown token usage in the live chat and the settled turn", () => {
+  const transcript = nativeRunEventsToTranscript([
+    event(1, "usage.reported", { provider: "acpx", runDeltaAvailable: true, runDelta: { inputTokens: 100, outputTokens: 10 } }),
+    itemEvent(2, "item.completed", "answer", { kind: "agentMessage", channel: "final", text: "Here is the answer." }),
+  ]);
+  for (const running of [true, false]) {
+    const timeline = paperclipRunnerTimelineItems(transcriptToTaskChatItems(transcript, { runId: RUN_ID, running }));
+    const rows = running ? buildTurnTimelineRows(timeline, true) : settledRunChildren(timeline);
+    const notices = rows.flatMap(row =>
+      row.kind === "protocol" && row.surface === "provider_activity" && row.eventType === "accounting.unknown"
+        ? [statusNoticePresentation(row)] : []);
+    expect(notices).toEqual([expect.objectContaining({
+      detail: "Token usage unknown. Complete request usage is unavailable.",
+    })]);
+  }
+});
+
+it("preserves certified ACPX token usage while leaving an unavailable price unknown", () => {
+  const transcript = nativeRunEventsToTranscript([
+    event(1, "usage.reported", { provider: "acpx", runDeltaAvailable: true, runDelta: { inputTokens: 100, outputTokens: 10 } }),
+  ], { usageSource: "per_run", accountingReceiptReady: true,
+    inputTokens: 8, cachedInputTokens: 2, outputTokens: 3, costStatus: "unpriced" });
+  expect(transcript).toContainEqual(expect.objectContaining({ kind: "result", inputTokens: 8, cachedTokens: 2, outputTokens: 3, costUsd: null }));
+});
+
+it("shows the server's ACPX run totals and price from the saved accounting fields", () => {
+  const transcript = nativeRunEventsToTranscript([
+    event(1, "usage.reported", { provider: "acpx", runDeltaAvailable: true, runDelta: { inputTokens: 100, outputTokens: 10 } }),
+  ], { usageSource: "per_run", accountingReceiptReady: true, inputTokens: 120, cachedInputTokens: 40, outputTokens: 12,
+    costStatus: "reported", costUsd: 0.05 });
+  expect(transcript).toContainEqual(expect.objectContaining({ kind: "result", inputTokens: 120, cachedTokens: 40, outputTokens: 12, costUsd: 0.05 }));
+  expect(transcript.some(entry => entry.kind === "provider_activity" && entry.title === "Token usage unknown")).toBe(false);
+});
+
+it.each([
+  ["a receipt that is not ready", { usageSource: "per_run", accountingReceiptReady: false }],
+  ["session-cumulative usage", { usageSource: "session_cumulative", accountingReceiptReady: true }],
+  ["usage with no source", { accountingReceiptReady: true }],
+  ["missing token counts", { usageSource: "per_run", accountingReceiptReady: true, inputTokens: undefined }],
+])("keeps ACPX usage unknown for %s", (_name, override) => {
+  const transcript = nativeRunEventsToTranscript([
+    event(1, "usage.reported", { provider: "acpx", runDeltaAvailable: true, runDelta: { inputTokens: 100, outputTokens: 10 } }),
+  ], { inputTokens: 8, cachedInputTokens: 2, outputTokens: 3, costStatus: "reported", costUsd: 0.01, ...override });
+  expect(transcript.some(entry => entry.kind === "result")).toBe(false);
+  expect(transcript).toContainEqual(expect.objectContaining({ kind: "provider_activity", title: "Token usage unknown" }));
+});
 
 describe("provider notice presentation", () => {
   it("omits unrelated information from saved chat without removing warnings or responses", () => {

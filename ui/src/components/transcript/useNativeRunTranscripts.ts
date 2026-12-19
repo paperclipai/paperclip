@@ -26,6 +26,7 @@ export interface NativeRunTranscriptSource {
   status: string;
   conversationOnly?: boolean;
   runtimeMode?: "legacy" | "native";
+  usageJson?: Record<string, unknown> | null;
 }
 
 export interface NativeRunTranscriptError {
@@ -42,7 +43,10 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   const { visible } = usePageVisibility();
   const nativeRunsKey = runs
     .filter((run) => run.runtimeMode === "native")
-    .map((run) => `${run.id}:${run.status}:${Boolean(run.conversationOnly)}`)
+    .map((run) => `${run.id}:${run.status}:${Boolean(run.conversationOnly)}:${JSON.stringify([
+      run.usageJson?.usageSource, run.usageJson?.accountingReceiptReady, run.usageJson?.inputTokens, run.usageJson?.cachedInputTokens,
+      run.usageJson?.outputTokens, run.usageJson?.costUsd, run.usageJson?.costStatus,
+    ])}`)
     .sort()
     .join(",");
   const nativeRuns = useMemo(
@@ -69,7 +73,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   const [hydratedStatusByRun, setHydratedStatusByRun] = useState(new Map<string, string>());
   const [retryGeneration, setRetryGeneration] = useState(0);
   const retry = useCallback(() => setRetryGeneration((value) => value + 1), []);
-  const projectionCacheRef = useRef(new Map<string, { events: HeartbeatRunEvent[]; transcript: TranscriptEntry[] }>());
+  const projectionCacheRef = useRef(new Map<string, { events: HeartbeatRunEvent[]; usage: Record<string, unknown> | null; transcript: TranscriptEntry[] }>());
   const cursorByRunRef = useRef(new Map<string, number>());
   const conversationOnlyByRunRef = useRef(new Map<string, boolean>());
 
@@ -395,8 +399,9 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       const events = eventsByRun.get(run.id) ?? savedHistory.get(run.id)?.events;
       if (!events) continue;
       let cached = projectionCacheRef.current.get(run.id);
-      if (!cached || cached.events !== events) {
-        cached = { events, transcript: nativeRunEventsToTranscript(events) };
+      const usage = run.usageJson ?? null;
+      if (!cached || cached.events !== events || cached.usage !== usage) {
+        cached = { events, usage, transcript: nativeRunEventsToTranscript(events, usage) };
         projectionCacheRef.current.set(run.id, cached);
       }
       transcripts.set(run.id, cached.transcript);
