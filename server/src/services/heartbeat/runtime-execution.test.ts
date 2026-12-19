@@ -515,6 +515,23 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
       expect.objectContaining({ pid: 4242, targetKind: expected }));
   });
 
+  it("lists the keys of the task's adapter override in the legacy adapter context", async () => {
+    const { input, adapter } = await fixture();
+    input.config.taskAssigneeOverrides = { adapterConfig: { model: "model-a", effort: "low", env: { EXAMPLE: "1" } } };
+    await executeHeartbeatRuntime(db, input).catch(() => undefined);
+    expect(adapter.execute).toHaveBeenCalledOnce();
+    expect(adapter.execute.mock.calls[0][0].context.paperclipAdapterOverrideKeys).toEqual(["model", "effort", "env"]);
+  });
+
+  it.each([[null], [{ adapterConfig: null }], [undefined]] as const)(
+    "gives an empty override key list when the task has no adapter override, even if the wake context names keys (%j)", async overrides => {
+    const { input, adapter } = await fixture();
+    input.task.context = { paperclipAdapterOverrideKeys: ["command"] };
+    input.config.taskAssigneeOverrides = overrides as typeof input.config.taskAssigneeOverrides;
+    await executeHeartbeatRuntime(db, input).catch(() => undefined);
+    expect(adapter.execute.mock.calls[0][0].context.paperclipAdapterOverrideKeys).toEqual([]);
+  });
+
   it("preserves Stop metadata and marks no-work accounting without manufacturing a receipt", async () => {
     const { input, adapter, run } = await fixture();
     await db.update(heartbeatRuns).set({ status: "cancelled", resultJson: { stoppedByUser: true } }).where(eq(heartbeatRuns.id, run.id));
