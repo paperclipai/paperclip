@@ -1744,6 +1744,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     () => observedRunIds.filter((id) => !loadedRecentRunIds.has(id)),
     [observedRunIds, loadedRecentRunIds],
   );
+  const includeCommentRuns = useMemo(() => !historyExpanded && (
+    conversationMode || comments.some(comment => comment.origin === "fast_response")
+  ), [historyExpanded, conversationMode, comments]);
   // Wait until both the recent run window and comment input facts have settled
   // so commentRuns never races ahead to fetch runs already in chat-bootstrap /
   // recent-window or splits into multiple `/runs?runIds=...` batches.
@@ -1751,12 +1754,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     [...queryKeys.issues.runs(issueQueryRef), "comment-window"],
     missingObservedRunIds,
     ids => activityApi.runsByIdsForIssue(issueQueryRef, ids),
-    !!issueId && !!conversationMode && !historyExpanded && linkedRunHistory !== undefined && !inputFacts.isPending,
+    !!issueId && includeCommentRuns && linkedRunHistory !== undefined && !inputFacts.isPending,
     { staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS },
   );
   const linkedRuns = useMemo(() => {
     const baseRuns = Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? [];
-    if (!conversationMode || historyExpanded) return baseRuns;
+    if (!includeCommentRuns) return baseRuns;
     const observedSet = new Set(observedRunIds);
     const matchedKnownRecent = knownRecentRuns.filter((run) => observedSet.has(run.runId));
     return [...new Map([
@@ -1764,7 +1767,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       ...matchedKnownRecent,
       ...(commentRuns.data ?? []),
     ].map(run => [run.runId, run])).values()];
-  }, [linkedRunHistory, conversationMode, historyExpanded, observedRunIds, knownRecentRuns, commentRuns.data]);
+  }, [linkedRunHistory, includeCommentRuns, observedRunIds, knownRecentRuns, commentRuns.data]);
   const earlierRun = Array.isArray(linkedRunHistory) ? undefined : linkedRunHistory?.earlierRun;
   const hasEarlierRuns = !Array.isArray(linkedRunHistory) && linkedRunHistory?.hasEarlierRuns === true && !(
     earlierRun?.status === "succeeded" && hasVisibleRunAnswer(comments, earlierRun.runId, earlierRun.resultJson)
@@ -2804,7 +2807,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               initialMetadataPending ||
               activityPending ||
               linkedRunsPending ||
-              (conversationMode && !preferImmediateReveal && missingObservedRunIds.length > 0 && commentRuns.isPending) ||
+              (includeCommentRuns && !preferImmediateReveal && missingObservedRunIds.length > 0 && commentRuns.isPending) ||
               inputFacts.isLoading ||
               !runtimeSelectionKnown)
             }
@@ -2813,7 +2816,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               activityError ||
               (!historyExpanded && inputFacts.isError) ||
               linkedRunsError ||
-              (conversationMode && commentRuns.isError) ||
+              (includeCommentRuns && commentRuns.isError) ||
               liveRunsError ||
               (activeRunQueryEnabled && activeRunError)
             }
@@ -2822,7 +2825,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               void refetchActivity();
               if (!historyExpanded && inputCommentIds.length) void inputFacts.refetch();
               void refetchLinkedRuns();
-              if (conversationMode && observedRunIds.length) void commentRuns.refetch();
+              if (includeCommentRuns && missingObservedRunIds.length) void commentRuns.refetch();
               void refetchLiveRuns();
               if (activeRunQueryEnabled) void refetchActiveRun();
             }}
