@@ -31,23 +31,56 @@
 // whole prefix so the closing scan can preserve that container context.
 const FENCE_OPEN_RE =
   /^( {0,3}(?:(?:> ?|(?:[-+*]|\d{1,9}[.)]) +))*)(`{3,}|~{3,})(.*)$/;
-const LIST_MARKER_RE = /(?:[-+*]|\d{1,9}[.)]) +/g;
-const BLOCKQUOTE_MARKER_RE = />/g;
 const FENCE_CLOSE_RE = /^( *)(`{3,}|~{3,})[ \t]*$/;
 // A block-level escaped blockquote marker: `\>` at column 0, allowing only the
 // 0–3 spaces of insignificant leading indent CommonMark permits before a block.
 const ESCAPED_BLOCKQUOTE_RE = /^( {0,3})\\>/;
 
-function stripBlockquotePrefix(line: string, depth: number): string | null {
-  let rest = line;
+type ContainerToken = { kind: "quote" } | { kind: "list"; width: number };
 
-  for (let i = 0; i < depth; i += 1) {
-    const marker = /^ {0,3}> ?/.exec(rest);
-    if (!marker) return null;
-    rest = rest.slice(marker[0].length);
+function parseContainerPrefix(prefix: string): ContainerToken[] {
+  const containers: ContainerToken[] = [];
+  const initialIndent = prefix.length - prefix.trimStart().length;
+  for (const match of prefix.matchAll(/> ?|(?:[-+*]|\d{1,9}[.)]) +/g)) {
+    if (match[0][0] === ">") {
+      containers.push({ kind: "quote" });
+    } else {
+      const indent = containers.length === 0 ? initialIndent : 0;
+      containers.push({ kind: "list", width: indent + match[0].length });
+    }
   }
 
-  return rest;
+  return containers;
+}
+
+function isClosingFence(
+  line: string,
+  containers: readonly ContainerToken[],
+  fenceChar: string,
+  fenceLen: number,
+): boolean {
+  let pos = 0;
+
+  for (const container of containers) {
+    if (container.kind === "list") {
+      if (!line.startsWith(" ".repeat(container.width), pos)) return false;
+      pos += container.width;
+      continue;
+    }
+
+    let indent = 0;
+    while (line[pos + indent] === " ") indent += 1;
+    if (indent > 3) return false;
+    pos += indent;
+    if (line[pos] !== ">") return false;
+    pos += 1;
+    if (line[pos] === " ") pos += 1;
+  }
+
+  const closeMatch = FENCE_CLOSE_RE.exec(line.slice(pos));
+  if (!closeMatch || closeMatch[1].length > 3) return false;
+  const run = closeMatch[2];
+  return run[0] === fenceChar && run.length >= fenceLen;
 }
 
 export function unescapeBlockquoteMarkers(markdown: string): string {
@@ -56,25 +89,16 @@ export function unescapeBlockquoteMarkers(markdown: string): string {
   const lines = markdown.split("\n");
   let fenceChar = ""; // "" when not inside a fenced code block
   let fenceLen = 0;
-  let fenceBlockquoteDepth = 0;
-  let fenceCloseIndentMax = 3;
+  let fenceContainers: ContainerToken[] = [];
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
 
     if (fenceChar) {
-      const closeCandidate = stripBlockquotePrefix(line, fenceBlockquoteDepth);
-      const closeMatch = closeCandidate ? FENCE_CLOSE_RE.exec(closeCandidate) : null;
-
-      if (closeMatch) {
-        const indent = closeMatch[1].length;
-        const run = closeMatch[2];
-        if (indent <= fenceCloseIndentMax && run[0] === fenceChar && run.length >= fenceLen) {
-          fenceChar = "";
-          fenceLen = 0;
-          fenceBlockquoteDepth = 0;
-          fenceCloseIndentMax = 3;
-        }
+      if (isClosingFence(line, fenceContainers, fenceChar, fenceLen)) {
+        fenceChar = "";
+        fenceLen = 0;
+        fenceContainers = [];
       }
 
       continue;
@@ -91,14 +115,9 @@ export function unescapeBlockquoteMarkers(markdown: string): string {
       // A backtick info string may not itself contain a backtick (CommonMark);
       // such a line is not a valid opening fence.
       if (!(char === "`" && rest.includes("`"))) {
-        const listMarkers = prefix.match(LIST_MARKER_RE) ?? [];
         fenceChar = char;
         fenceLen = run.length;
-        fenceBlockquoteDepth = (prefix.match(BLOCKQUOTE_MARKER_RE) ?? []).length;
-        // A list's continuation indent includes its marker and following spaces.
-        // A closing fence may add CommonMark's normal 0–3 spaces after that.
-        fenceCloseIndentMax =
-          (listMarkers.length > 0 ? listMarkers.reduce((sum, marker) => sum + marker.length, 0) : 0) + 3;
+        fenceContainers = parseContainerPrefix(prefix);
         continue;
       }
     }
